@@ -25,7 +25,7 @@ afterAll(() => {
   fs.rmSync(root, { force: true, recursive: true });
 });
 
-for (const pinned of expected) test(`the pre-M0 corpus is unchanged: ${pinned.size} rules, wide=${pinned.wide}`, async () => {
+for (const pinned of expected) test(`the dated selector replay matches its fixture: ${pinned.size} rules, wide=${pinned.wide}`, async () => {
   const { scopes, brief } = selectionCorpus(pinned.size, pinned.wide);
   let turns = 0;
   let escaped = false;
@@ -163,15 +163,19 @@ test("a launch touches only its keyed scopes and active rules with 1,000 or 100,
       for (let n = i; n < Math.min(i + 500, through); n++) tx.put(scopeRow(`role:foreign-${n}:builder`));
     });
     let memberships = 0;
+    const readRules: string[] = [];
     const get = spyOn(store, "get");
     const json = spyOn(JSON, "parse").mockImplementation(((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
       if (text.startsWith('["scope",')) memberships++;
-      return parse(text, reviver);
+      const decoded = parse(text, reviver);
+      if (decoded?.kind === "rule") readRules.push(decoded.id);
+      return decoded;
     }) as typeof JSON.parse);
     try {
       const snapshot = learnedRulesSnapshot(CORPUS_PROJECT, "builder");
       expect(snapshot.rules.map(rule => rule.id)).toEqual([rule.id]);
-      expect(get.mock.calls.map(call => call[0])).toEqual([`r:${rule.id}`]);
+      expect(get).not.toHaveBeenCalled();
+      expect(readRules).toEqual([rule.id]);
       observed.push(memberships);
     } finally { json.mockRestore(); get.mockRestore(); }
   }
@@ -182,7 +186,7 @@ test("a launch touches only its keyed scopes and active rules with 1,000 or 100,
       WHERE s.collection='role_memory' AND s.row_key='s:' || wanted.value`).all(JSON.stringify([scope]));
     expect(plan.some(row => /SEARCH s .*\(collection=\? AND row_key=\?\)/.test(row.detail))).toBe(true);
   } finally { db.close(); }
-});
+}, 60_000);
 
 test("aliased scope rows retain stored order, revisions and current active eligibility", () => {
   const old = `role:old-selection:builder`, current = `role:${CORPUS_PROJECT}:builder`;

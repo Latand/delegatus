@@ -35,7 +35,7 @@ async function until(predicate: () => boolean, timeout = 10_000) {
 function sse(type: string, data: object) {
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 }
-async function fixture() {
+async function fixture(developerInstructions?: string) {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "inj-real-"));
   const model = "fixture-model";
   const requests: Array<{ body: { input?: unknown[] } }> = [];
@@ -88,6 +88,7 @@ plugins = false
   const env: NodeJS.ProcessEnv = { NODE_ENV: "test", PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TMPDIR: path.join(root, "t"), LANG: "C.UTF-8" };
 
   const hostOptions: CodexAppServerHostOptions = {
+    developerInstructions,
     cwd,
     binary: codexBinary,
     codexHome,
@@ -294,3 +295,33 @@ test("real Codex: a resumed thread's next model request carries the Telegram not
     await f.stop();
   }
 }, 60_000 + 2 * STARTUP_ALLOWANCE_MS);
+
+test.each(["absent", "shorter"] as const)("real Codex refreshes %s role memory on the first resumed turn and keeps it once on the next launch", async previous => {
+  const heading = "Learned rules (Delegatus role memory)";
+  const earlier = heading + ": 1 role\n- [r_0000000000000001] Earlier practice.";
+  const full = heading + ": 2 role\n- [r_0000000000000001] Current practice.\n- [r_0000000000000002] " + "確認 ".repeat(20_000);
+  expect(Buffer.byteLength(full)).toBeGreaterThan(131_072);
+  const f = await fixture(previous === "absent" ? undefined : earlier);
+  let host = f.host;
+  try {
+    f.releaseFirst();
+    for (let n = 0; n < 3; n++) {
+      if (n > 0) {
+        await host.release();
+        host = await f.resume({ developerInstructions: full });
+      }
+      expect(host.roleMemoryUnconfirmed).toBe(false);
+      expect(f.requests).toHaveLength(n);
+      await host.send({ id: "read-instructions-" + n, text: "fixture turn " + n });
+      await until(() => f.requests.length === n + 1 && f.notes.filter(note => note.method === "turn/completed").length >= n + 1);
+      const body = JSON.stringify(f.requests[n]!.body);
+      const occurrences = (value: string) => body.split(JSON.stringify(value).slice(1, -1)).length - 1;
+      expect(occurrences(earlier)).toBe(previous === "absent" ? 0 : 1);
+      expect(occurrences(full)).toBe(n > 0 ? 1 : 0);
+    }
+    expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+  } finally {
+    await host.release().catch(() => {});
+    await f.stop();
+  }
+}, 60_000 + 3 * STARTUP_ALLOWANCE_MS);

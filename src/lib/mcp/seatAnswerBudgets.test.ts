@@ -15,6 +15,7 @@ import path from "node:path";
  * operator's state (#1905).
  */
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-seat-answer-budgets-"));
+const originalEnv = { ...process.env };
 for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_STATE_DIR", "TMPDIR"]) {
   process.env[key] = path.join(sandbox, key);
   fs.mkdirSync(process.env[key]!, { recursive: true });
@@ -22,7 +23,12 @@ for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_STATE_DIR",
 process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
 process.env.LLV_RUNTIME_HOST_SOCKET = path.join(sandbox, "absent.sock");
 process.env.LLV_RUNTIME_HOST_CONTROL_SOCKET = path.join(sandbox, "absent-control.sock");
-afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+afterAll(() => {
+  for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_STATE_DIR", "TMPDIR", "LLV_VIEWER_CONTROL_URL", "LLV_RUNTIME_HOST_SOCKET", "LLV_RUNTIME_HOST_CONTROL_SOCKET"]) {
+    if (originalEnv[key] === undefined) delete process.env[key]; else process.env[key] = originalEnv[key];
+  }
+  fs.rmSync(sandbox, { recursive: true, force: true });
+});
 
 const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
 const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -140,7 +146,11 @@ test("seat_tick_settings acknowledges a write in 300 B, edits one note line for 
     const verbose = await mcp.call("seat_tick_settings", { verbose: true });
     expect(verbose.payload.monitorPrompt).toBe(note);
     expect(JSON.stringify(verbose.payload).split(JSON.stringify(note).slice(1, -1)).length - 1).toBe(1);
-    expect(verbose.bytes).toBeLessThanOrEqual(Buffer.byteLength(JSON.stringify(note)) + 1_424);
+    /* The record around the note measures 2,186 B; the note's origins, one
+       entry for each run of lines written together (#5047), have their own bound. */
+    const origins = Buffer.byteLength(JSON.stringify(verbose.payload.monitorPromptOrigins));
+    expect(origins).toBeLessThanOrEqual(480);
+    expect(verbose.bytes - origins).toBeLessThanOrEqual(Buffer.byteLength(JSON.stringify(note)) + 2_300);
 
     console.log(`[#2030] seat_tick_settings: write ${written.bytes} B, cadence write ${cadence.bytes} B, replaceLine sent ${replaced.sentBytes} B / answered ${replaced.bytes} B, verbose ${verbose.bytes} B for a ${Buffer.byteLength(note)} B note`);
   } finally {

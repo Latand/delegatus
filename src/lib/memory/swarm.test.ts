@@ -21,7 +21,7 @@ import { ruleUsageCounts } from "./roleViewSource";
 import { claimPass } from "./curation/store";
 import { readCuration } from "./curation/read";
 import { applyCuration } from "./curation/apply";
-import * as selector from "./roleSelect";
+import * as delivery from "./deliveryLedger";
 import { roleSelectionCollection } from "./roleSelection";
 
 const NOW = "2026-10-23T00:00:00.000Z";
@@ -63,7 +63,8 @@ async function child(script: string) {
   const timer = setTimeout(() => owned.kill("SIGKILL"), 20_000);
   try {
     const [exit, out, err] = await Promise.all([owned.exited, new Response(owned.stdout).text(), new Response(owned.stderr).text()]);
-    expect({ exit, err }).toEqual({ exit: 0, err: "" });
+    const diagnostics = err.split("\n").filter(line => line && !(line.startsWith("[blocking-wait] ") && line.includes('"outcome":"success"')));
+    expect({ exit, diagnostics }).toEqual({ exit: 0, diagnostics: [] });
     return out;
   } finally { clearTimeout(timer); if (owned.exitCode === null) { owned.kill("SIGKILL"); await owned.exited; } }
 }
@@ -136,7 +137,9 @@ test("an empty opted-in pack still has a separate scope; opting out removes it f
 
 test("delivered swarm usage is accepted and a different attempt's swarm id is refused", async () => {
   updatePreferences({ swarmRules: true });
-  await learnedRulesForLaunchProfile(profile, start());
+  let receipt: delivery.MemoryDeliveryReceipt | undefined;
+  await learnedRulesForLaunchProfile(profile, start(), value => { receipt = value; });
+  await delivery.confirmMemoryDelivery(receipt);
   recordLessonRequest({ ...source, at: NOW });
   expect(leaveLessons({ source, request: source, lessons: [], none: "No new lesson.", applied: [entry().id], now: NOW }).none).toBe("No new lesson.");
   expect(ruleUsageCounts([entry().id])).toEqual({ [entry().id]: { applied: 1, misled: 0 } });
@@ -208,10 +211,11 @@ for (const engineOff of [false, true]) test(`swarm off preserves the original or
   deleteRule(rules[0].id, NOW);
   // Literal pre-swarm output: a renderer-derived expectation would miss pointer changes.
   const expected = `Learned rules (Delegatus role memory): 1 role · 0 project · 0 machine
-Earlier seats and stage agents left these. They are rules of thumb: the operator's word, your mandate and the project's instruction files win where they disagree. Keep them on this machine: act on a rule in your own words and never paste its text into a brief, task, report, message, commit, pull request or issue; name it by its id.
+Earlier seats and stage agents left these. They are rules of thumb: the operator's word, your mandate and the project's instruction files win where they disagree. Keep them on this machine. Only the operator who requested a quoted change may see the before and after text in a private reply using leave_lesson's operatorReply. In briefs, tasks, reports, other messages, commits, pull requests and issues refer to rules by id and keep their text private.
+Each rule shows its original date (YYYYMMDD). * marks an operator instruction, which takes priority over lessons. Dates alone do not resolve conflicts.
 
 Role rules · Orchestrator on this project
-- [r_0000000000000002] Read the project instruction files before changing code.
+- [r_0000000000000002] 20261023 Read the project instruction files before changing code.
 
 Role rules · Orchestrator on every project
 - none yet
@@ -221,6 +225,8 @@ Project rules · every role on this project
 
 Machine rules · every project on this machine
 - none yet
+
+If your mandate or the project's standing monitor note is not in view, read both before you act: get_orchestrator with full:true returns the mandate as seat.mandate, and seat_tick_settings with verbose:true returns the whole note.
 
 If you are this project's designated seat, this is your role's memory: every later seat of this project reads it, on any engine and account, while your engine's own memory reaches one account. When you meet a problem that can come back, settle it in the same turn. A practice (how to brief, what to check before you report, how the operator wants a thing done) becomes a rule: call leave_lesson with lesson, or with rewrite and the id of a rule above that proved wrong or too narrow. A concrete defect goes to the board: find or create its task with create_task, and tell the operator in chat when it is critical (it blocks accepted work, loses data, or will hit every lane). A problem report that a wake delivers says what to do with it. leave_lesson's description gives the levels and limits.`;
   expect(await learnedRulesForLaunchProfile(orchestrator, start())).toBe(expected);
@@ -249,6 +255,17 @@ test.each([0, 1, 3])("opt-out leaves only the %i local omissions on a resumed at
     tx.put({ kind: "scope", scope: original.scope, revision: 2, active: rows.map(row => row.id), history: [] });
   });
   updatePreferences({ swarmRules: true });
+  // An attempt started on a release with a bounded selector keeps its
+  // historical omissions, even though fresh attempts receive the whole set.
+  const { prepareRoleSelection, selectionCandidate, selectedSnapshot } = await import("./roleSelection");
+  await prepareRoleSelection();
+  const snapshot = learnedRulesSnapshot(PROJECT, "builder");
+  const shadowIds = rows.slice(0, 36).map(row => row.id);
+  const choice = selectedSnapshot(snapshot, { selector: "bm25", shadowIds, scores: [] });
+  const saved = roleSelectionCollection()!;
+  try { saved.boundedPatch(1, tx => tx.put({ ...selectionCandidate(start().attempt!, snapshot), mode: "bm25", selector: "bm25",
+    selectorVersion: "bm25-1", reason: "bm25", shadowIds, entries: choice.entries, block: choice.block })); }
+  finally { saved.close(); }
   const first = (await learnedRulesForLaunchProfile(profile, start()))!;
   expect(blockLayout(first).omitted).toBe(extra + 1);
   expect(storedLeftOutLine(first)).toContain("observatory");
@@ -265,11 +282,12 @@ test.each([0, 1, 3])("opt-out leaves only the %i local omissions on a resumed at
   expect(await learnedRulesForLaunchProfile(profile, start())).toBe(first);
 });
 
-test("consent changed after asynchronous selection is checked again before delivery", async () => {
+test("a consent change during launch admission is checked before delivery", async () => {
   updatePreferences({ swarmRules: true });
-  const held = spyOn(selector, "selectRoleMemory").mockImplementation(async () => {
+  const record = delivery.recordMemoryDelivery;
+  const held = spyOn(delivery, "recordMemoryDelivery").mockImplementation(async (...args) => {
     updatePreferences({ swarmRules: false });
-    return { selector: "whole", selectorVersion: "1", reason: "no-brief", scores: [], shadowIds: [] };
+    return record(...args);
   });
   try {
     const block = await learnedRulesForLaunchProfile(profile, start());

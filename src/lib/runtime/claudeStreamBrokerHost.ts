@@ -22,6 +22,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { statePath } from "@/lib/configDir";
+import { repositoryRootForPath } from "@/lib/projects/identity";
 import { isClaudePrompt } from "@/lib/claudeProtocolUser";
 import { effectiveClaudePermissionMode, resolveBinary } from "@/lib/agent/cli";
 import { CLAUDE_READ_ONLY_ROLE_ENV, claudeReadOnlyRoleArgs } from "@/lib/agent/readOnlyRole";
@@ -1193,6 +1194,39 @@ type HeldVerdict = "open" | "live" | "replay";
 type HeldStream = { messageId: string | null; frames: HeldFrame[]; bytes: number; stopped: boolean; verdict: HeldVerdict; deadline: number; replayMark: number;
   tail: { messageId: string | null } | null; queuedReplay: boolean; awaiting: { userUuid: string } | null; timer: ReturnType<typeof setTimeout> | null };
 
+/** Large, multilingual rules can exceed the OS limit on one argument.
+ * Claude reads its append file during initialization. Only a random path
+ * travels in argv. The startup sweep retires leftovers after a hard exit. */
+function appendClaudeInstructions(args: string[], text: string): (() => void) | undefined {
+  if (!text) return;
+  if (Buffer.byteLength(text) <= 24_000) {
+    args.push("--append-system-prompt", text);
+    return;
+  }
+  const directory = statePath("role-memory", "launch");
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(directory);
+  if (!stat.isDirectory() || repositoryRootForPath(fs.realpathSync(directory))) {
+    throw new Error("Claude instructions require a private state directory outside a checkout");
+  }
+  const file = path.join(directory, `learned-rules-${crypto.randomBytes(32).toString("hex")}.md`);
+  const fd = fs.openSync(file, "wx", 0o600);
+  let removed = false;
+  const release = () => {
+    if (removed) return;
+    try { fs.unlinkSync(file); removed = true; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") removed = true;
+      else console.warn("[role-memory] Claude instructions cleanup deferred to startup");
+    }
+  };
+  try {
+    try { fs.writeFileSync(fd, text); } finally { fs.closeSync(fd); }
+    args.push("--append-system-prompt-file", file);
+    return release;
+  } catch (error) { release(); throw error; }
+}
+
 /** One durable writer around a long-lived Claude stream-json process. */
 export class ClaudeStreamBrokerHost implements EngineHost {
   readonly supportsSteer = false;
@@ -1702,7 +1736,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (options.effort) args.push("--effort", options.effort);
     if (options.systemPrompt) args.push("--system-prompt", options.systemPrompt);
     const appended = [options.cleanMemory && !options.startContext ? "" : options.appendSystemPrompt, telegram.unavailable && !options.startContext?.clean ? TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE : ""].filter(Boolean).join("\n\n");
-    if (appended) args.push("--append-system-prompt", appended);
+    let releaseInstructions: (() => void) | undefined;
     if (options.ownerRelayHandoffOnly) {
       args.push("--tools", "Read", "--allowedTools", "Read(./**),mcp__viewer__send_message_to_orchestrator");
     } else if (options.tools && !options.readOnlyRole) args.push("--tools", options.tools.join(","));
@@ -1723,17 +1757,19 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       if (resume) isolateDeadWriterInputs(initialDeliveries);
       options.assertCurrent?.();
+      releaseInstructions = appendClaudeInstructions(args, appended);
       child = await spawnManagedEngine(binary, args, {
         cwd: options.cwd,
         env: telegram.env,
         detached: true,
       }, options.memoryCell, options.spawnProcess, options.env ?? process.env, undefined, options.assertCurrent);
     } catch (error) {
+      releaseInstructions?.();
       relay?.close();
       options.releaseCleanup?.();
       throw error;
     }
-    child.once("close", () => relay?.close());
+    child.once("close", () => { releaseInstructions?.(); relay?.close(); });
     const host = new ClaudeStreamBrokerHost(child, { sessionId }, auth, {
       ...options, releaseCleanup: () => { relay?.close(); options.releaseCleanup?.(); },
     });
@@ -1745,7 +1781,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       // every earlier result are known before the child can speak. Only a summary
       // of the ledger crosses the wait.
       host.openPriorLedger(initialDeliveries);
-      if (options.claudeConfigDir) await host.verifyViewerMcp();
+      if (options.claudeConfigDir) {
+        await host.verifyViewerMcp();
+        releaseInstructions?.();
+      }
       // The reply to a control request is answered ahead of the native frames the
       // CLI wrote before it. Their reducers finish first, so the ledger the next
       // steps verify and extend already holds every event discovery caused.
@@ -1766,6 +1805,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       options.assertCurrent?.();
       return host;
     } catch (error) {
+      releaseInstructions?.();
       try {
         await withHostStopOrigin({ path: "claude-startup-cleanup", operationId: host.identity.sessionId }, () => host.release());
       } catch (cleanupError) {

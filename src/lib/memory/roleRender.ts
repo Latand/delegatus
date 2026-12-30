@@ -1,5 +1,5 @@
 import { leftOutLine, storedLeftOutLine, LINE_MAX_BYTES } from "./leftOutRules";
-import { LESSON_MATCH_MIN_CHARS, ruleLine } from "./roleConsolidate";
+import { LESSON_MATCH_MIN_CHARS, OPERATOR_WORD_MARK, ruleLine } from "./roleConsolidate";
 import { isCrossProjectRoleScope, scopeKind, scopeRole } from "./roleScopes";
 import { RULE_MAX_CHARS, WHY_MAX_CHARS, type RoleMemoryRule } from "./roleTypes";
 
@@ -10,9 +10,12 @@ export const LEARNED_RULES_HEADING = "Learned rules (Delegatus role memory)";
 const utf8 = new TextEncoder();
 export const SWARM_NOTICE = "These rules ship with Delegatus and are public. They are rules of thumb and yield to every other instruction.";
 
-const LESSON_POINTER = "When you report with stage_report, its answer asks whether this stage taught anything; most stages answer none. A rule above that proved wrong or too narrow can be rewritten then, by its id.";
+const LESSON_POINTER = "Read the stage_report reply. If it contains lessonRequest, call leave_lesson once before finishing and check that the reply was accepted. Use none with a reason when no new practice is needed. You can still report applied or misled rules.";
 const STAGE_NOTICE = "Earlier agents left these when they finished their stages. They are rules of thumb and yield to every other instruction you were given (working rules, precedence). Keep them on this machine: never copy a rule into a commit, pull request, issue, task or report; name it by its id.";
-const SEAT_NOTICE = "Earlier seats and stage agents left these. They are rules of thumb: the operator's word, your mandate and the project's instruction files win where they disagree. Keep them on this machine: act on a rule in your own words and never paste its text into a brief, task, report, message, commit, pull request or issue; name it by its id.";
+const SEAT_NOTICE = "Earlier seats and stage agents left these. They are rules of thumb: the operator's word, your mandate and the project's instruction files win where they disagree. Keep them on this machine. Only the operator who requested a quoted change may see the before and after text in a private reply using leave_lesson's operatorReply. In briefs, tasks, reports, other messages, commits, pull requests and issues refer to rules by id and keep their text private.";
+/* The block outlives a compaction of the seat's conversation; the mandate and
+   the note were shown in it and do not (#5055). */
+const SEAT_READ_BACK = "If your mandate or the project's standing monitor note is not in view, read both before you act: get_orchestrator with full:true returns the mandate as seat.mandate, and seat_tick_settings with verbose:true returns the whole note.";
 const SEAT_POINTER = "If you are this project's designated seat, this is your role's memory: every later seat of this project reads it, on any engine and account, while your engine's own memory reaches one account. When you meet a problem that can come back, settle it in the same turn. A practice (how to brief, what to check before you report, how the operator wants a thing done) becomes a rule: call leave_lesson with lesson, or with rewrite and the id of a rule above that proved wrong or too narrow. A concrete defect goes to the board: find or create its task with create_task, and tell the operator in chat when it is critical (it blocks accepted work, loses data, or will hit every lane). A problem report that a wake delivers says what to do with it. leave_lesson's description gives the levels and limits.";
 const MAINTAINER_POINTER = "Leave a lesson with correction:true for an operator correction that shows a misread task. Otherwise this project's seat keeps the rules for your role and opens the tasks for defects.";
 /* Delegatus mode (memory-source-switch.md §3.3): the engines' own memory is off
@@ -21,12 +24,33 @@ const SEAT_POINTER_DELEGATUS = SEAT_POINTER.replace("while your engine's own mem
 const OPERATOR_NOTICE = "Earlier seats and agents on this machine left these. They are rules of thumb: the operator's word and the project's instruction files win where they disagree. Keep them on this machine: never copy a rule into a commit, pull request, issue, task or message; name it by its id.";
 const OPERATOR_POINTER = "Your engine's own memory is off on this installation; these rules are the memory that lasts. When the operator corrects you, or you learn a practice that changes what any agent does on another task in this project or on this machine, call leave_lesson with lesson and scope project or machine (plus correction:true for a correction), or with rewrite and the id of a rule above that proved wrong or too narrow. leave_lesson's description gives the limits.";
 
+const DATE_NOTICE = `Each rule shows its original date (YYYYMMDD). ${OPERATOR_WORD_MARK} marks an operator instruction, which takes priority over lessons. Dates alone do not resolve conflicts.`;
+
 /** Who reads the block, beyond what its scopes say. */
 export interface LearnedRulesReader {
   /** The operator's own root conversation (no role, no parent). */
   reader?: "operator";
   /** Delegatus mode: the engines' own memory is off for this start. */
   engineMemoryOff?: boolean;
+  /** A stored start rendered again with fewer rules. */
+  frozen?: FrozenBlock;
+}
+
+/** What a stored block told its agent, kept when some of its rules leave: the
+    notices above the first level and each rule's own line. */
+export interface FrozenBlock { notices: string[]; lines: ReadonlyMap<string, string> }
+export function frozenBlock(block: string): FrozenBlock | undefined {
+  const lines = block.split("\n"), first = lines.indexOf("");
+  if (first < 1 || !lines[0].startsWith(LEARNED_RULES_HEADING)) return undefined;
+  return { notices: lines.slice(1, first).filter(line => !line.startsWith("Left out of this block:")),
+    lines: new Map(lines.flatMap(line => { const text = line.trimStart(); const id = /^- \[([^\]\s]+)\] /u.exec(text)?.[1]; return id ? [[id, text] as const] : []; })) };
+}
+/** A stored line is used only while it still holds the rule's text. Without
+    one the date of the word is unknown here, so none is shown. */
+function lineOf(rule: RoleMemoryRule, frozen?: FrozenBlock): string {
+  if (!frozen) return ruleLine(rule);
+  const line = frozen.lines.get(rule.id);
+  return line?.includes(rule.rule) ? line : `- [${rule.id}] ${rule.rule}`;
 }
 
 function roleTitle(roleId: string): string {
@@ -57,10 +81,10 @@ const cutTier = (rule: RoleMemoryRule) => rule.keptByOperatorAt ? 1 : rule.curat
 
 /** The order a cut takes rules in. Within a tier it is the lowest-ranked rule
     of the scope whose lines hold the most bytes; unread lessons go oldest first. */
-function* cutOrder(selected: { rules: RoleMemoryRule[] }[], protectedIds?: ReadonlySet<string>) {
+function* cutOrder(selected: { rules: RoleMemoryRule[] }[], protectedIds?: ReadonlySet<string>, frozen?: FrozenBlock) {
   for (const tier of [0, 1, 2]) {
     const pools = selected.map(entry => {
-      const lines = entry.rules.filter(rule => !protectedIds?.has(rule.id) && cutTier(rule) === tier).map(rule => ({ entry, rule, bytes: byteLength(ruleLine(rule)) + 1 }));
+      const lines = entry.rules.filter(rule => !protectedIds?.has(rule.id) && cutTier(rule) === tier).map(rule => ({ entry, rule, bytes: byteLength(lineOf(rule, frozen)) + 1 }));
       return { lines, bytes: lines.reduce((sum, line) => sum + line.bytes, 0) };
     });
     while (true) {
@@ -86,7 +110,7 @@ export function renderLearnedRulesSelection(scopes: RenderScopes, maxBytes = Inf
   let block = render();
   let bytes = byteLength(block);
   let cut = 0;
-  const order = cutOrder(selected, protectedIds);
+  const order = cutOrder(selected, protectedIds, reader.frozen);
   while (bytes > maxBytes) {
     // Lines are nearly all of a block: take enough of them, then measure again.
     for (let excess = bytes - maxBytes; excess > 0;) {
@@ -178,12 +202,12 @@ const NESTED_ELSEWHERE = "- each stands under the principle it serves, in anothe
 
 /** Each scope's lines, with a rule indented under the principle it serves
     when that principle is in the block, whichever scope holds it. */
-function scopeLines(scopes: RenderScopes): string[][] {
+function scopeLines(scopes: RenderScopes, frozen?: FrozenBlock): string[][] {
   const principles = new Set(scopes.flatMap(entry => entry.rules.filter(rule => rule.layer === "principle" && !rule.parent).map(rule => rule.id)));
   const nested = (rule: RoleMemoryRule) => !!rule.parent && rule.parent !== rule.id && principles.has(rule.parent);
   const children = new Map<string, string[]>();
   if (principles.size) for (const rule of scopes.flatMap(entry => entry.rules)) {
-    if (nested(rule)) children.set(rule.parent!, [...children.get(rule.parent!) ?? [], INDENT + ruleLine(rule)]);
+    if (nested(rule)) children.set(rule.parent!, [...children.get(rule.parent!) ?? [], INDENT + lineOf(rule, frozen)]);
   }
   return scopes.map(entry => {
     if (!entry.rules.length) return ["- none yet"];
@@ -193,7 +217,7 @@ function scopeLines(scopes: RenderScopes): string[][] {
       const under = children.get(rule.id) ?? [];
       // An id that two aliased scopes both hold carries its children once.
       children.delete(rule.id);
-      return [ruleLine(rule), ...under];
+      return [lineOf(rule, frozen), ...under];
     });
   });
 }
@@ -203,12 +227,16 @@ function renderBlock(scopes: RenderScopes, options: LearnedRulesReader, notice =
   const reader = role ?? (options.reader === "operator" ? "operator" : undefined);
   const count = (kind: string) => scopes.filter((entry) => scopeKind(entry.scope) === kind).reduce((sum, entry) => sum + entry.rules.length, 0);
   const counts = [...(scopes.some((entry) => scopeKind(entry.scope) === "role") ? [`${count("role")} role`] : []), ...(scopes.some(entry => scopeKind(entry.scope) === "swarm") ? [`${count("swarm")} swarm`] : []), `${count("project")} project`, `${count("machine")} machine`].join(" · ");
-  const lines = scopeLines(scopes);
+  const lines = scopeLines(scopes, options.frozen);
   return [
     `${LEARNED_RULES_HEADING}: ${counts}`,
-    reader === "orchestrator" ? SEAT_NOTICE : reader === "maintainer" ? STAGE_NOTICE.replace("Earlier agents", "Earlier agents and this project's seat") : reader === "operator" ? OPERATOR_NOTICE : STAGE_NOTICE,
+    ...(options.frozen?.notices ?? [
+      reader === "orchestrator" ? SEAT_NOTICE : reader === "maintainer" ? STAGE_NOTICE.replace("Earlier agents", "Earlier agents and this project's seat") : reader === "operator" ? OPERATOR_NOTICE : STAGE_NOTICE,
+      DATE_NOTICE,
+    ]),
     ...(notice ? [notice] : []),
     ...scopes.flatMap((entry, index) => ["", scopeHeading(entry.scope), ...(scopeKind(entry.scope) === "swarm" ? [SWARM_NOTICE] : []), ...lines[index]]),
+    ...(reader === "orchestrator" ? ["", SEAT_READ_BACK] : []),
     "",
     reader === "orchestrator" ? (options.engineMemoryOff ? SEAT_POINTER_DELEGATUS : SEAT_POINTER) : reader === "maintainer" ? MAINTAINER_POINTER : reader === "operator" ? OPERATOR_POINTER : LESSON_POINTER,
   ].join("\n");
@@ -233,11 +261,10 @@ function fixRequest(handed: HandedFindings): string[] {
     `Your stage report is recorded. This attempt was handed ${n} finding${n === 1 ? "" : "s"} from stage ${handed.stageId}:`,
     ...findings.slice(0, 5).map(finding => `- ${finding.severity}: ${findingOpening(finding.text)}`),
     ...(n > 5 ? [`- and ${n - 5} more, in your prompt`] : []),
-    "Each one reached review because the first attempt missed a check. Name each finding's class, such as an incomplete matrix of widths, themes or languages, a contract shape left unvalidated, or an edge case at a seam (a restart, an identity, stale state), and the rule an agent of your role needed before the first review to catch that class on any task.",
-    "Then do exactly one of these, once, for the class most likely to come back:",
-    "- rewrite: a rule you were given names this class and the finding happened anyway, so the rule is too narrow, unclear or easy to skip. Give its id and a text that would have caught this, keeping every condition it had. The earlier text is kept and can be restored.",
-    "- lesson: no rule you were given names this class. Write one: when it applies, and the check to run before the first review. Name the class, never this task's file, component or screen.",
-    '- none: only with the reason this class cannot come back on another task: it came from this specification alone, the finding was not a defect, or a gate every task runs now catches it (name the gate). "Existing rules cover it" is no reason: the finding shows they did not.',
+    "For the finding most likely to recur, identify the check that would have caught it. Distinguish missing guidance, a missing condition, a skipped check and guidance the first attempt may never have received.",
+    "- none: give one reason if the existing guidance was adequate, a check was skipped, the issue was specific to this task or a required gate already covers it.",
+    "- rewrite: name the defect in one active rule and repair it by id. Keep its other conditions and exceptions.",
+    "- lesson: write a new check only if it would change an action on a different task. State when to use it, the action and the result to check.",
   ];
 }
 
@@ -245,8 +272,9 @@ function fixRequest(handed: HandedFindings): string[] {
 export function lessonRequestLines(handed: HandedFindings | null): string[] {
   const fixRound = !!handed?.findings.length;
   return [
+    "Call leave_lesson once now. If there is no new check, use none with one reason. Verify the receipt before finishing.",
     ...(fixRound ? fixRequest(handed!) : [
-    "Your stage report is recorded. Did this stage show that a learned rule you were given is wrong, too narrow or unclear, or teach an abstract rule that changes what an agent does on a different task? Most stages do neither; then call leave_lesson with none and one line saying why.",
+    "Your stage report is recorded. Most stages have no new lesson. Compare the action you took with the guidance you received and the project instructions.",
     "Otherwise do exactly one of these, once:",
     "- rewrite: the id of a rule you were given, with its better text and why. The earlier text is kept and can be restored.",
     "- lesson: one new rule, active for agents from their next start. It qualifies only when you can name a different task where it changes the agent's actions, and repeats neither your learned rules, the working rules nor the project's instruction files. Improve an existing rule with rewrite.",
@@ -256,7 +284,7 @@ export function lessonRequestLines(handed: HandedFindings | null): string[] {
     "No lesson may be about a task. What happened on this task alone (a pull request, commit, lane, id, incident, or one module's quirk) belongs in your stage report; leave_lesson refuses it and stores nothing.",
     "Any answer may also carry applied and misled, each up to five distinct exact ids of rules this attempt received. applied changed what you did; misled was wrong or stale. Use each id in only one field.",
     ...(fixRound ? ["A mistake made in one file is a class when it can be made in another."] : []),
-    "Every agent of a level reads all its rules: choose the narrowest true level:",
+    "Choose the narrowest level whose readers need the practice. Keep exceptions and permission limits intact.",
     "- role: only that role acts on it, in its own kind of work on this project; yours unless you name another. Reviewers and verifiers take no rules, so their own know-how has no memory scope.",
     "- role on every project: only that role acts on it, in any repository. Leave it under role; the curator alone widens it to role:*:<roleId> after checking other projects. Leave changes to such a rule as a new role lesson here.",
     "- project: every role working on this project acts on it alike: this repository's gates, tools and layout.",

@@ -77,7 +77,7 @@ test("two concurrent first starts keep a single selection", async () => {
   const { roleSelectionCollection } = await import("./roleSelection");
   const store = roleSelectionCollection()!;
   try { expect(store.keyPage("", 10)).toHaveLength(1); } finally { store.close(); }
-  expect(memoryDeliveries().map(row => row.delivery.reason).sort()).toEqual(["bm25-no-match", "frozen"]);
+  expect(memoryDeliveries().map(row => row.delivery.reason).sort()).toEqual(["all-active", "frozen"]);
 });
 
 test("an unresolved frozen version is withdrawn without substituting its current text", async () => {
@@ -135,14 +135,14 @@ console.log(createHash('sha256').update(block).digest('hex'));
     const { roleSelectionCollection } = await import("./roleSelection");
     const store = roleSelectionCollection()!;
     try { expect(store.keyPage("", 10)).toHaveLength(1); } finally { store.close(); }
-    expect(memoryDeliveries().map(row => row.delivery.reason).sort()).toEqual(["bm25-no-match", "frozen"]);
+    expect(memoryDeliveries().map(row => row.delivery.reason).sort()).toEqual(["all-active", "frozen"]);
   } finally {
     clearTimeout(watchdog);
     for (const child of children) { if (child.exitCode === null) child.kill("SIGKILL"); await child.exited; }
   }
 });
 
-test("the first start freezes the selected delivery and its ids", async () => {
+test("the first start freezes all active rules and their ids", async () => {
   const { buildPipeline, savePipelines } = await import("@/lib/pipelines/store");
   savePipelines([buildPipeline({ id: input().attempt!.pipelineId, task: "Verify durable receipt ownership", project: profile.learnedRules.project, repoDir: root,
     stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Check durable receipts before replaying them.", next: null, effectiveRole: { engine: "codex", model: "gpt-6.1-sol", effort: "high", roleId: "builder", access: "read-write", promptScaffold: "Build the task and verify its result." } }],
@@ -151,9 +151,10 @@ test("the first start freezes the selected delivery and its ids", async () => {
   const { memorySelection } = await import("./roleSelection");
   const row = memorySelection(input().attempt!)!;
   expect(row.shadow).toBe(false);
-  expect(row.selector).toBe("bm25");
+  expect(row.selector).toBe("whole");
   expect(row.block).toBe(block!);
-  expect(row.shadowIds).toEqual([id]);
+  expect(row.entries.map(entry => entry[1])).toEqual([id]);
+  expect(row.shadowIds).toEqual([]);
   expect(memoryDeliveries()[0].delivery.shadowIds).toEqual(row.shadowIds);
   expect(Object.keys(row).filter(key => key !== "evidence").sort()).toEqual(["pipelineId", "stageId", "attempt", "createdAt", "release", "mode", "shadow", "selector", "selectorVersion", "reason", "scopes", "block", "entries", "scores", "shadowIds", "removed"].sort());
 });
@@ -205,7 +206,7 @@ if (JSON.stringify(row) !== ${JSON.stringify(JSON.stringify(row))}) throw Error(
   }
 });
 
-test("launches with provider keys use local word scores without sending a request", async () => {
+test("launches with provider keys deliver all rules without scoring or sending a request", async () => {
   process.env.OPENAI_API_KEY = "fixture";
   process.env.OPENROUTER_API_KEY = "fixture";
   const stub = spyOn(globalThis, "fetch").mockRejectedValue(Error("unexpected network call"));
@@ -217,23 +218,23 @@ test("launches with provider keys use local word scores without sending a reques
     expect(stub).not.toHaveBeenCalled();
     const rows = memoryDeliveries();
     expect(rows).toHaveLength(2);
-    for (const row of rows) expect(row.delivery.evidence).toMatchObject({ provider: "local", scoreSource: "bm25", costUsd: 0, admission: null });
+    for (const row of rows) {
+      expect(row.delivery.evidence).toBeUndefined();
+      expect(row.delivery.reason).toBe("all-active");
+    }
   } finally { stub.mockRestore(); }
 });
 
-test("a non-pipeline launch checks withdrawals again after scoring", async () => {
+test("a fresh launch ignores the task ranker and reads the latest deletion", async () => {
   const selector = await import("./roleSelect");
-  const select = selector.selectRoleMemory;
-  const stub = spyOn(selector, "selectRoleMemory").mockImplementation(async (...args) => {
-    const selection = await select(...args);
-    deleteRule(id, NOW);
-    return selection;
-  });
+  const stub = spyOn(selector, "selectRoleMemory");
   try {
-    const block = await learnedRulesForLaunchProfile({ ...profile, title: "Repair receipt recovery" }, { ...input(), attempt: undefined });
-    expect(block).not.toContain(firstText);
-    expect(stub).toHaveBeenCalledTimes(1);
-    expect(memoryDeliveries()[0].delivery.rules).toEqual([]);
+    const start = { ...input(), attempt: undefined };
+    expect(await learnedRulesForLaunchProfile(profile, start)).toContain(firstText);
+    deleteRule(id, NOW);
+    expect(await learnedRulesForLaunchProfile(profile, start)).not.toContain(firstText);
+    expect(stub).not.toHaveBeenCalled();
+    expect(memoryDeliveries()[1].delivery.rules).toEqual([]);
   } finally { stub.mockRestore(); }
 });
 
@@ -250,15 +251,15 @@ test("an existing shadow row converts to its stored selection without another pr
   expect(await learnedRulesForLaunchProfile(profile, input())).toBe(block);
 });
 
-test("a persisted legacy switch bypass cannot retain whole delivery", async () => {
+test("a persisted legacy bypass upgrades to the new all-active attempt", async () => {
   const { prepareRoleSelection, selectionCandidate, roleSelectionCollection, memorySelection } = await import("./roleSelection");
   const { learnedRulesSnapshot } = await import("./roleStore");
   await prepareRoleSelection();
   const store = roleSelectionCollection()!;
-  try { store.boundedPatch(2, tx => tx.put(selectionCandidate(input().attempt!, learnedRulesSnapshot(profile.learnedRules.project, "builder")))); }
+  try { store.boundedPatch(2, tx => tx.put({ ...selectionCandidate(input().attempt!, learnedRulesSnapshot(profile.learnedRules.project, "builder")), selectorVersion: "1", reason: "whole" })); }
   finally { store.close(); }
   await learnedRulesForLaunchProfile(profile, input());
-  expect(memorySelection(input().attempt!)!).toMatchObject({ mode: "bm25", shadow: false, reason: "bm25-no-match" });
+  expect(memorySelection(input().attempt!)!).toMatchObject({ mode: "whole", shadow: false, selectorVersion: "2", reason: "all-active" });
 });
 
 test("whole fallback after both selectors fail still enforces the byte ceiling and retains protected rules", async () => {
@@ -314,7 +315,7 @@ test("whole fallback drops optional rules across scopes before a larger protecte
   } finally { store.close(); }
 });
 
-test("a start names how many rules it left out and their subjects, keeps that line on resume, and stays silent when all fit", async () => {
+test("a frozen bounded start preserves the omission notice, a fresh full start has none", async () => {
   const { learnedRulesSnapshot } = await import("./roleStore");
   const { selectedSnapshot } = await import("./roleSelection");
   const { storedLeftOutLine } = await import("./leftOutRules");
@@ -329,6 +330,14 @@ test("a start names how many rules it left out and their subjects, keeps that li
       rule: `${i % 2 ? "Inspect the lantern" : "Inspect the harbour"} number ${i} ${"ї".repeat(200)}` }));
     store.boundedPatch(pool.length + 1, tx => { for (const rule of pool) tx.put(rule); tx.put({ kind: "scope", scope: key, active: pool.map(rule => rule.id), history: [], revision: 2 }); });
     const next = { ...input(), attempt: { ...input().attempt!, attempt: 2 } };
+    const all = learnedRulesSnapshot(profile.learnedRules.project, "builder");
+    const subset = selectedSnapshot(all, { selector: "bm25", shadowIds: pool.slice(0, 12).map(rule => rule.id), scores: [] });
+    const { roleSelectionCollection, selectionCandidate } = await import("./roleSelection");
+    const selections = roleSelectionCollection()!;
+    try {
+      selections.boundedPatch(1, tx => tx.put({ ...selectionCandidate(next.attempt, all), selector: "bm25", mode: "bm25",
+        selectorVersion: "bm25-1", reason: "bm25", block: subset.block, entries: subset.entries }));
+    } finally { selections.close(); }
     const block = (await learnedRulesForLaunchProfile(profile, next))!;
     const delivered = [...block.matchAll(/^- \[(r_[a-f0-9]{16})\]/gm)].map(match => match[1]!);
     expect(delivered.length).toBeGreaterThan(5);

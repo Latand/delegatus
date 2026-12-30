@@ -1,5 +1,9 @@
 # Role memory layers: a larger store in levels, role-wide rules for every role, write-quality checks, and selection under one hard maximum
 
+Current behavior is documented in [the launch policy](role-memory-selector-observations.md).
+Eligible agents receive the full set of readable active rules. The earlier
+selection budgets below describe the prior releases and bounded readers.
+
 Implementation update, 2026-11-03: selected delivery is enabled, the shadow
 switch is retired, and connected keys choose the default Decisions provider.
 See [current behavior and replay](role-memory-selector-observations.md) and
@@ -7,8 +11,7 @@ the [evaluation table](../../evals/role-selection/README.md). The shadow pilot,
 rollbacks and future slices below describe the historical design.
 
 Implementation update, 2026-12-25: slices 3 and 5 are built, and slice 4's
-missing parts with them. Where this section and the design below differ, this
-section is what runs.
+missing parts with them. This section records the policy of that release.
 
 - **Store targets** (§4.2) come from one table by scope kind,
   `ROLE_MEMORY_BOUNDS` in `src/lib/memory/roleTypes.ts`, read through

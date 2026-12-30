@@ -1,30 +1,49 @@
 # Role-memory selection
 
-Learned rules reach each eligible engine start through the selected block.
-The role scaffold and working principles keep their existing instruction
-channel. Operator-kept learned rules retain their reserved 3,000 code points,
-principles have 3,000 of their own, and ordinary selections use at most 9,000
-code points. Every rendered block, including whole fallback, has a hard
-24,000-byte ceiling. A block that leaves rules out says how many and how to
-read them.
+See [deployment controls](../verification/role-memory-rollout.md) for the optional
+local BM25 fallback and the separate hold on new temporary exceptions.
 
-At launch, BM25 ranks rules locally by the words of the brief. Launches
-make no provider requests, even with a saved provider and connected keys.
-If scoring cannot finish within the three-second deadline, the renderer
-fits the available rules into the same byte limit. The selection and
-delivery retain the reason, scores, timings and cost.
+## Current launch policy
 
-`LLV_ROLE_MEMORY_SHADOW` has no effect. New rows have `shadow:false`; existing
-shadow rows convert to their saved selected ids on the next engine start,
-using exact retained historical text. Rows written by the retired whole bypass
-are selected again. Other per-attempt selections remain frozen
-across engine changes and restart. Explicit deletion, unresolvable text and
-swarm consent keep their existing withdrawal rules. Historical schema names
-`jev` and `shadowIds` remain readable; `shadowIds` names the chosen ids.
+Memory-enabled roles receive every active rule available to their reader.
+The same scope resolver handles the role here, the role across projects,
+the project, the machine and any opted-in public rules. A title or task
+description cannot exclude an otherwise eligible rule. Clean roles, review
+gates, the installation switch and explicit start-context choices still
+govern eligibility. The seat's standing orders travel separately.
 
-For a launch outside a pipeline, the selector uses the role, launch title and
-goal. Its ledger records the delivered ids and fallback evidence. Pipeline
-launches use the task, specification and stage brief.
+A new pipeline attempt stores mode `whole`, selector version `2`, reason
+`all-active`, and the exact delivered text with its ids and hashes. A
+successor reuses that snapshot. The old size limit only applies to historical
+bounded selections. Withdrawals and changes to public-rule consent are
+checked on resume. A new start outside a pipeline reads the current set at
+ledger admission. Reconnecting to an existing process preserves its context.
+The operator's own root session and explicit clean role contexts keep their
+bounded selection.
+
+Claude reads large blocks via its append prompt file option. An exclusive
+private file outside the checkout holds the text only until the CLI has
+initialized or the child exits. The startup sweep handles an interrupted
+cleanup. Codex receives the text through developer instructions. The delivery
+ledger records identifiers, hashes and byte counts. A delivery receipt alone
+does not demonstrate that a model followed every rule.
+
+## Evidence and compatibility
+
+A new full attempt uses the existing wire format with selector version 2.
+An older runtime can read the row but may apply its own size limit on
+resume. It also cannot enforce new temporary exceptions or replacement
+notices. Rollbacks require a pre-switch snapshot, a check of time-bound
+orders, and a comparison of active and queued work across the switch.
+
+## Historical selector
+
+Before full delivery, BM25 ranked ordinary rules against the role, title and
+goal or the pipeline brief. The first 9,000 code points that fit by score,
+plus the protected allocations, were rendered under a 24,000-byte limit.
+Equal scores used curator order. Historical rows retain their original
+selection and evidence. The ranking functions remain available for bounded
+contexts, search experiments and the replay below.
 
 ## Repeat the offline evaluation
 

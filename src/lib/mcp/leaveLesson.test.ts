@@ -14,7 +14,7 @@ const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal"
 /* stage_report asks for a pipelines tick; this suite's own controller answers it, so nothing reaches a running Viewer. */
 afterAll(registerPipelineTick(async () => {}));
 const { viewerMcpBindings } = await import("./bindings");
-const { createMcpToolService, MCP_TOOL_NAMES, MemoryMcpReceiptStore, MUTATING_MCP_TOOL_NAMES, TOOL_INPUT_SCHEMAS } = await import("./server");
+const { createMcpToolService, mcpToolResponse, MCP_TOOL_NAMES, MemoryMcpReceiptStore, MUTATING_MCP_TOOL_NAMES, TOOL_INPUT_SCHEMAS } = await import("./server");
 const { learnedRulesBlock, lessonRequest, stageLessons, projectView } = await import("@/lib/memory/roleStore");
 const { parseLessons } = await import("@/lib/memory/roleStage");
 const { lessonRequestLines } = await import("@/lib/memory/roleRender");
@@ -67,19 +67,28 @@ function pipeline(): Pipeline {
 }
 
 function serviceAs(conversationId: string, replaced = false, record = pipeline(), role: string | null = null) {
+  let reportCalls = 0;
   const bindings = viewerMcpBindings(undefined, undefined, {
     callerAttribution: () => ({ kind: conversationId === "conversation_seat" ? "manager" : "agent", conversationId, role }),
     callerProject: () => PROJECT,
     authorizedSeats: () => [{ project: PROJECT, conversationId: "conversation_seat" }],
-    reportStageCompletion: async () => ({
-      pipelineId: record.id, stageId: conversationId === "conversation_fix" ? "fix" : "review", attempt: 1, replaced,
-      report: { seq: 1, at: "2026-10-07T12:00:00.000Z", actor: { kind: "agent", role: null, conversationId }, verdict: { status: "pass", findings: [] }, summary: "done", provenance: { state: "pending", head: null, branch: "b", uncommitted: null, pullRequest: null, pullRequestState: "pending", outputs: [] }, calls: 1 },
-    }),
+    reportStageCompletion: async () => {
+      reportCalls++;
+      const stageId = conversationId === "conversation_fix" ? "fix" : "review";
+      const report = {
+        seq: 1, at: "2026-10-07T12:00:00.000Z", actor: { kind: "agent", role: null, conversationId },
+        verdict: { status: "pass", findings: [] }, summary: "done", calls: reportCalls,
+        provenance: { state: "pending", head: null, branch: "b", uncommitted: null, pullRequest: null, pullRequestState: "pending", outputs: [] },
+      };
+      const attempt = record.runs.find(row => row.stageId === stageId)?.attempts[0];
+      if (attempt) attempt.report = report as typeof attempt.report;
+      return { pipelineId: record.id, stageId, attempt: 1, replaced, report };
+    },
     readPipelineRecord: () => record,
     getPipelines: () => ({ pipelines: [record] }),
   } as never);
   const service = createMcpToolService(bindings, new MemoryMcpReceiptStore());
-  return { callTool: (...args: Parameters<typeof service.callTool>) => service.callTool(...args) as Promise<McpToolResult & Record<string, unknown>> };
+  return { reports: () => reportCalls, callTool: (...args: Parameters<typeof service.callTool>) => service.callTool(...args) as Promise<McpToolResult & Record<string, unknown>> };
 }
 
 let fixture = 0;
@@ -93,6 +102,21 @@ test("leave_lesson is a registered, mutating tool with a bounded schema", () => 
   expect(MUTATING_MCP_TOOL_NAMES.has("leave_lesson")).toBe(true);
   expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", lesson: { scope: "role", rule: RULE, why: "w" } }).success).toBe(true);
   expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", lesson: { scope: "team", rule: RULE, why: "w" } }).success).toBe(false);
+  const quote = "Keep that mode for the diagnostic role only.";
+  expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", rewrite: { id: "r_example", rule: RULE, why: "w" }, operatorQuote: quote }).success).toBe(true);
+  expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", lesson: { scope: "role", rule: RULE, why: "w" }, operatorQuote: quote }).success).toBe(false);
+  expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", rewrite: { id: "r_example", rule: RULE, why: "w" }, operatorQuote: "x".repeat(1001) }).success).toBe(false);
+  const accepts = (args: object) => TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", ...args }).success;
+  const lesson = { scope: "role", rule: RULE, why: "w" }, replace = { id: "r_new", replaces: "r_old" };
+  for (const args of [{ replace }, { replace, correction: true }, { replace, operatorQuote: quote }, { lesson: { ...lesson, replaces: "r_old" }, operatorQuote: quote }, { lesson: { ...lesson, until: "2026-12-31T00:00:00Z" } }]) expect(accepts(args)).toBe(true);
+  for (const args of [{ replace, lesson }, { replace, none: "Nothing new." }, { replace, applied: ["r_old"] , correction: true }, { replace: { id: "r_new" } }, { lesson: { ...lesson, until: "tomorrow" } }]) expect(accepts(args)).toBe(false);
+});
+
+test("a stage cannot carry the operator's quoted word into a rewrite; only a project seat can", async () => {
+  await call("conversation_fix", "stage_report", { verdict: "pass" });
+  const answer = { rewrite: { id: "r_0000000000000001", rule: RULE, why: "The operator asked for this in chat." }, operatorQuote: "Keep that mode for the diagnostic role only." };
+  expect(await call("conversation_fix", "leave_lesson", answer)).toMatchObject({ ok: false, details: { code: "LESSON_INVALID" } });
+  expect(await call("conversation_seat", "leave_lesson", answer)).toMatchObject({ ok: false, details: { code: "OPERATOR_QUOTE_NOT_FOUND" } });
 });
 
 test("a stage reports applied and misled from a legacy delivery for its own attempt", async () => {
@@ -155,6 +179,127 @@ test.each(["lesson", "rewrite", "problem"] as const)("a %s answer preserves opti
   expect(lessonRequest(record.id, "fix", 1)).toMatchObject({ applied: [id], misled: [] });
 });
 
+test("a paused exception leaves the same attempt free to answer with an ordinary lesson", async () => {
+  const api = serviceAs("conversation_fix");
+  expect(await api.callTool("stage_report", { clientRequestId: "held-report", verdict: "pass" })).toMatchObject({ ok: true });
+  const lesson = { scope: "role", rule: "Inspect the independent result before claiming the operation succeeded.",
+    why: "A previous report assumed the action finished before inspecting the receipt." };
+  const rejected = await api.callTool("leave_lesson", { clientRequestId: "held-temporary",
+    lesson: { ...lesson, until: "2099-01-01T00:00:00.000Z" } });
+  expect(rejected).toMatchObject({ ok: false, details: { code: "TEMPORARY_RULES_PAUSED" } });
+  expect(JSON.stringify(rejected)).toContain("Temporary rules are paused");
+  expect(await api.callTool("leave_lesson", { clientRequestId: "held-ordinary", lesson })).toMatchObject({ ok: true });
+});
+
+/** The report can commit immediately before another SQLite writer takes the
+ * lease. The memory follow-up must never dispatch that report twice. */
+async function heldMemoryWriter<T>(releaseMs: number | null, run: () => Promise<T>): Promise<T> {
+  const { roleMemoryCollection } = await import("@/lib/memory/roleStore");
+  roleMemoryCollection(true);
+  const db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+  db.exec("BEGIN IMMEDIATE");
+  let released = false;
+  const release = () => { if (!released) { db.exec("ROLLBACK"); released = true; } };
+  const timer = releaseMs !== null ? setTimeout(release, releaseMs) : undefined;
+  try { return await run(); }
+  finally { clearTimeout(timer); release(); db.close(); }
+}
+
+test("a transient memory writer cannot drop the request from an accepted report or duplicate the verdict", async () => {
+  const record = pipeline();
+  const api = serviceAs("conversation_fix", false, record);
+  const report = { clientRequestId: "transient-report", verdict: "pass" };
+  const accepted = await heldMemoryWriter(35, () => api.callTool("stage_report", report));
+  expect(accepted.ok).toBe(true);
+  expectShortLessonReceipt(accepted);
+  expect(lessonRequest(record.id, "fix", 1)).toMatchObject({ conversationId: "conversation_fix", none: null, ruleIds: [] });
+  expect(await api.callTool("stage_report", report)).toEqual({ ...accepted, replayed: true });
+  expect(api.reports()).toBe(1);
+});
+
+test("a transient memory writer during leave_lesson keeps one answer and one receipt", async () => {
+  const record = pipeline();
+  const api = serviceAs("conversation_fix", false, record);
+  await api.callTool("stage_report", { clientRequestId: "answer-ready", verdict: "pass" });
+  const answer = { clientRequestId: "busy-answer", none: "No new practice was needed." };
+  const first = await heldMemoryWriter(35, () => api.callTool("leave_lesson", answer));
+  expect(first).toMatchObject({ ok: true, none: answer.none });
+  expect(lessonRequest(record.id, "fix", 1)?.none).toBe(answer.none);
+  expect(await api.callTool("leave_lesson", answer)).toEqual({ ...first, replayed: true });
+  expect(api.reports()).toBe(1);
+});
+
+test("a lasting memory refusal is visible and the reported attempt can recover with its own answer", async () => {
+  const record = pipeline();
+  const api = serviceAs("conversation_fix", false, record);
+  const accepted = await heldMemoryWriter(null, () => api.callTool("stage_report", {
+    clientRequestId: "persistent-report", verdict: "pass",
+  }));
+  expect(accepted).toMatchObject({ ok: true, lessonRequestStatus: "unavailable" });
+  expect(JSON.stringify(accepted).slice(0, 200)).toContain("leave_lesson");
+  expect(lessonRequest(record.id, "fix", 1)).toBeNull();
+  const saved = await api.callTool("leave_lesson", { clientRequestId: "after-busy",
+    lesson: { scope: "role", rule: "Verify the original durable request after a storage delay.", why: "A held writer delayed the request." } });
+  expect(saved).toMatchObject({ ok: true, pipelineId: record.id, stageId: "fix", attempt: 1 });
+  const row = lessonRequest(record.id, "fix", 1)!;
+  expect(row.ruleIds).toHaveLength(1);
+  expect(row.ruleIds[0]).toBe((saved.left as {id: string}[])[0].id);
+  expect(row.conversationId).toBe("conversation_fix");
+  expect(await api.callTool("leave_lesson", { clientRequestId: "repeat-after-busy", none: "Do not duplicate." }))
+    .toMatchObject({ ok: false, details: { code: "LESSON_LIMIT" } });
+  expect(api.reports()).toBe(1);
+});
+
+test("a persistent answer lock releases only the unadmitted key and can be retried without a duplicate", async () => {
+  const record = pipeline();
+  const api = serviceAs("conversation_fix", false, record);
+  const answer = { clientRequestId: "answer-held", none: "Already covered by an existing check." };
+  await api.callTool("stage_report", { clientRequestId: "answer-held-report", verdict: "pass" });
+  const refused = await heldMemoryWriter(null, () => api.callTool("leave_lesson", answer));
+  expect(refused).toMatchObject({ ok: false, code: "store_busy", retryable: true,
+    details: { outcome: "not-executed", nextAction: "retry-same-key" } });
+  expect(lessonRequest(record.id, "fix", 1)?.none).toBeNull();
+  const saved = await api.callTool("leave_lesson", answer);
+  expect(saved).toMatchObject({ ok: true, replayed: false, none: answer.none });
+  expect(await api.callTool("leave_lesson", answer)).toEqual({ ...saved, replayed: true });
+  expect(lessonRequest(record.id, "fix", 1)?.none).toBe(answer.none);
+});
+
+test.each(["no report", "other author", "completed", "historical", "review", "ambiguous"] as const)(
+  "missing lesson recovery requires a single live eligible attempt with a matching report (%s)", async mode => {
+    const record = pipeline();
+    const attempt = record.runs[1].attempts[0];
+    if (mode !== "no report") attempt.report = {
+      at: "2026-10-07T12:00:00.000Z",
+      actor: { kind: "agent", conversationId: mode === "other author" ? "someone_else" : "conversation_fix", role: "builder" },
+    } as typeof attempt.report;
+    if (mode === "completed") attempt.completedAt = "2026-10-07T13:00:00.000Z";
+    if (mode === "historical") attempt.historical = true;
+    if (mode === "review") attempt.effectiveRole.roleId = "reviewer";
+    if (mode === "ambiguous") record.runs[1].attempts.push({ ...attempt, n: 2 });
+    const result = await serviceAs("conversation_fix", false, record).callTool("leave_lesson", {
+      clientRequestId: "unproven-" + mode.replaceAll(" ", "-"), none: "No new guidance to retain.",
+    });
+    expect(result.ok).toBe(false);
+    expect(lessonRequest(record.id, "fix", 1)).toBeNull();
+    expect(lessonRequest(record.id, "fix", 2)).toBeNull();
+  });
+
+test("a refused repair leaves no artificial answer and a second attempt cannot consume another conversation's request", async () => {
+  const record = pipeline();
+  const api = serviceAs("conversation_fix", false, record);
+  const held = record.runs[1].attempts[0];
+  held.report = { at: "2026-10-07T12:00:00.000Z", actor: { kind: "agent", role: "builder", conversationId: "conversation_fix" } } as typeof held.report;
+  const fail = await api.callTool("leave_lesson", { clientRequestId: "repair-rejected", none: "Nothing new.", applied: ["r_ffffffffffffffee"] });
+  expect(fail).toMatchObject({ ok: false, details: { code: "RULE_NOT_DELIVERED" } });
+  expect(lessonRequest(record.id, "fix", 1)).toBeNull();
+  const { recordLessonRequest } = await import("@/lib/memory/roleStore");
+  recordLessonRequest({ pipelineId: record.id, stageId: "fix", attempt: 1, project: PROJECT, roleId: "builder", conversationId: "conversation_other", at: held.report!.at });
+  const refused = await api.callTool("leave_lesson", { clientRequestId: "another-conversation", none: "Nothing new." });
+  expect(refused).toMatchObject({ ok: false, details: { code: "LESSON_NOT_REQUESTED" } });
+  expect(lessonRequest(record.id, "fix", 1)?.none).toBeNull();
+});
+
 test("an accepted fix report asks for a lesson naming the handed findings, and leave_lesson stores an abstract rule", async () => {
   const review = await call("conversation_review", "stage_report", { verdict: "fail", findings: [{ severity: "P1", text: "empty input throws" }] });
   expect(review.ok).toBe(true);
@@ -175,7 +320,18 @@ test("an accepted fix report asks for a lesson naming the handed findings, and l
   expect(learnedRulesBlock(PROJECT, "builder")).toContain(RULE);
 });
 
-test("a fix request quotes finding classes and asks for the rule needed before the first review", async () => {
+/** Agents often shorten a long receipt. Check the actual MCP envelope and
+ * the direct tool answer for both a first report and a fix round. */
+function expectShortLessonReceipt(result: McpToolResult) {
+  for (const payload of [result, mcpToolResponse(result, true), mcpToolResponse(result, false)]) {
+    const prefix = JSON.stringify(payload).slice(0, 200);
+    expect(prefix).toContain("lessonRequest");
+    expect(prefix).toContain("leave_lesson");
+    expect(prefix).toContain("none");
+  }
+}
+
+test("a fix request puts the answer instruction first and permits a skipped check without a redundant rule", async () => {
   const record = pipeline();
   record.runs[0].attempts[0].verdict!.rankedFindings = [
     { severity: "P3", text: "The endpoint accepts a request without its required field. Another sentence." },
@@ -184,6 +340,10 @@ test("a fix request quotes finding classes and asks for the rule needed before t
   ];
   const response = await serviceAs("conversation_fix", false, record).callTool("stage_report", { clientRequestId: "finding-classes", verdict: "pass" });
   const lines = response.lessonRequest as string[];
+  expectShortLessonReceipt(response);
+  expect(lines[0]).toContain("none");
+  expect(lines.join(" ")).toContain("existing guidance was adequate");
+  expect(lines.join(" ")).toContain("a skipped check");
   expect(lines.filter(line => /^- P\d:/.test(line))).toEqual([
     "- P1: A failed successor can pass the promotion gate.",
     "- P2: The decision row clips at phone width in Ukrainian.",
@@ -221,6 +381,7 @@ test("legacy unranked findings are quoted; attempts without findings retain the 
   first.runs[1].attempts[0].activatedBy = null;
   const initial = await serviceAs("conversation_fix", false, first).callTool("stage_report", { clientRequestId: "first-findings", verdict: "pass" });
   expect(initial.lessonRequest).toEqual(lessonRequestLines(null));
+  expectShortLessonReceipt(initial);
 });
 
 test("none is recorded under the attempt with its gate reason; the server does not judge prose", async () => {
@@ -296,7 +457,7 @@ test("text limits count Unicode code points in the schema and in the store alike
 });
 
 
-test("every exact id in the rendered four-scope block can be rewritten through leave_lesson", async () => {
+test("all four scopes are readable, only the curator can rewrite cross-project role rules", async () => {
   const { roleMemoryCollection, learnedRulesSnapshot } = await import("@/lib/memory/roleStore");
   const previous = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(previous!, "rendered-rewrites");
@@ -322,6 +483,12 @@ test("every exact id in the rendered four-scope block can be rewritten through l
       const rewrite = { id, rule: "Before replaying a durable operation, verify both its owner and its acknowledgement.", why: "A replay accepted a receipt from an earlier owner." };
       const before = store.get(`r:${id}`);
       const result = await service.callTool("leave_lesson", { clientRequestId: `rewrite-${id}`, rewrite });
+      if (scopes[ids.indexOf(id)] === "role:*:builder") {
+        expect(result).toMatchObject({ ok: false, code: "RULE_NOT_READABLE" });
+        expect(store.get(`r:${id}`)).toEqual(before);
+        expect(await service.callTool("leave_lesson", { clientRequestId: `local-${id}`, none: "The curator owns the shared rule." })).toMatchObject({ ok: true });
+        continue;
+      }
       expect(result).toMatchObject({ ok: true, left: [{ id, action: "rewrite", scope: scopes[ids.indexOf(id)] }] });
       const updated = store.get(`r:${id}`);
       if (updated?.kind !== "rule") throw Error("missing rewritten rule");

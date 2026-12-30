@@ -5,6 +5,7 @@ import { memoryKillText, type AgentMemoryKill } from "@/lib/runtime/agentMemoryS
 import type { EffectivePipelineRole, Pipeline, PipelineDecisionAnswer, PipelineEdgeActivation, PipelineStage, PipelineStageAttempt } from "./types";
 import { pipelineStageSandbox } from "./stageSandbox";
 import { isReleasePublishStage } from "./releaseTagPolicy";
+import { automaticMemoryExcluded } from "@/lib/memory/eligibility";
 import { MAX_STAGE_REPORT_SUMMARY_CHARS } from "./limits";
 
 export function isMergerBatchStage(stage: PipelineStage, role: EffectivePipelineRole = stage.effectiveRole): boolean {
@@ -246,6 +247,9 @@ export function renderStagePrompt(
       : []),
     "The server resolves your conversation to this stage's attempt and reads the head, the branch's pull request and the declared outputs itself, so claim none of them.",
     "The call records your intent. The stage settles when this turn ends, so you may keep working after it, and calling again before then replaces the report.",
+    ...(automaticMemoryExcluded({ roleId: role.roleId, stage }) ? [] : [
+      "Check the stage_report reply for lessonRequest or lessonAction before shortening it. Answer once with leave_lesson and verify acceptance. Use none with a reason when no new check is needed. For store_busy with retry-same-key retry the same answer and clientRequestId without repeating the report.",
+    ]),
     "Verdicts: pass when the stage's contract is complete; notes that block nothing go in the summary. fail when the work is not done: for a review, one finding per defect the fix stage must address; for any other stage, what stopped it. needs_decision when only the operator can unblock the stage: put the question, what you tried, the options and your recommendation in the summary and attach no findings, because findings on a stage with a fail edge send it to the fix stage.",
     "",
     "Fallback, only when the stage_report call returned an error or the tool is absent from this session: quote that error, then end the turn with one fenced JSON object as the final block, with nothing after it.",

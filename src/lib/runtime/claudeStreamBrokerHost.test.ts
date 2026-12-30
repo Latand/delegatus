@@ -130,6 +130,36 @@ test("fresh and resumed Claude carry learned rules once in the append channel", 
   }
 });
 
+test.each(["start", "resume", "refuse"])("Claude %s reads oversized instructions privately and releases them after initialization", async mode => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "claude-large-prompt-"));
+  const words = "Перевір назву й текст. ".repeat(4600);
+  expect(Buffer.byteLength(words)).toBeGreaterThan(131_072);
+  const child = new FakeClaude(new RecordingDeliveryLedger());
+  const spawn = fakeSpawn(child, {});
+  let file: string | undefined;
+  let host: ClaudeStreamBrokerHost | undefined;
+  try {
+    const options = {
+      cwd, claudeConfigDir: cwd, appendSystemPrompt: words, eventStore: new MemoryEventStore(), readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      spawnProcess(command: string, args: string[], opts: SpawnOptionsWithoutStdio) {
+        expect(args).not.toContain("--append-system-prompt");
+        expect(args.join(" ")).not.toContain("Перевір");
+        expect(args).toContain("--append-system-prompt-file");
+        file = args[args.indexOf("--append-system-prompt-file") + 1]!;
+        expect(fs.readFileSync(file, "utf8")).toBe(words);
+        if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+        if (mode === "refuse") throw new Error("synthetic spawn refusal");
+        return spawn(command, args, opts);
+      },
+    };
+    if (mode === "refuse") await expect(ClaudeStreamBrokerHost.start(options)).rejects.toThrow("synthetic spawn refusal");
+    else host = mode === "resume" ? await ClaudeStreamBrokerHost.adopt(crypto.randomUUID(), options) : await ClaudeStreamBrokerHost.start(options);
+    expect(file).toBeDefined();
+    expect(fs.existsSync(file!)).toBe(false);
+  } finally { await host?.release(); fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
 test("Claude host persists a media-free copy while its live event retains the response", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-private-media-ledger-"));
   const sessionId = "claude-private-media-session";

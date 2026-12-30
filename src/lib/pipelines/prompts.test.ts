@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +16,9 @@ import { pipelineRoleLookup, resolvePipelineRole } from "./roles";
 import type { PipelineStage } from "./types";
 import { composeStageInput } from "./stageInput";
 import { seededTemplatesFromRoles } from "@/lib/workflows/store";
+
+// Stage input filtering can start the reusable lesson privacy reader.
+afterAll(async () => { await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker(); });
 
 test("stage guidance includes the shared summary bound's value", () => {
   const stage: PipelineStage = { id: "build", kind: "run", prompt: "Build", next: null,

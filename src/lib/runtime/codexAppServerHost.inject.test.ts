@@ -254,6 +254,67 @@ function digestOf(text: string): string {
 /** Every RPC that would touch the turn. None of them may appear. */
 const TURN_MUTATIONS = ["turn/start", "turn/steer", "turn/interrupt"];
 
+const memoryForResume = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Current fixture practice.";
+
+function writeTurn(server: InjectAppServer, messages: { role: string; text: string }[] = []) {
+  const rows = messages.map(({ role, text }) => ({ type: "response_item",
+    payload: { type: "message", role, content: [{ type: "input_text", text }] } }));
+  appendFileSync(server.rolloutPath, [...rows, { type: "turn_context", payload: {} }].map(row => JSON.stringify(row) + "\n").join(""));
+}
+
+test("only the latest developer role snapshot proves delivery after adoption", async () => {
+  const root = scratchRoot();
+  const server = new InjectAppServer(root);
+  writeTurn(server, [
+    { role: "developer", text: memoryForResume },
+    { role: "developer", text: memoryForResume.replace("Current", "Superseded") },
+    { role: "user", text: memoryForResume },
+  ]);
+  server.accountInstructions = "Account guidance stays separate.";
+  const options = { developerInstructions: memoryForResume, runtimeInstructions: "Launch details stay separate." };
+  const first = await startHost(server, options, true);
+  try {
+    const writes = server.requests.filter(r => r.method === "thread/inject_items");
+    expect(writes).toHaveLength(1);
+    const inserted = JSON.stringify(writes[0].params);
+    expect(inserted).toContain("Current fixture practice.");
+    expect(inserted).not.toContain("Account guidance");
+    expect(inserted).not.toContain("Launch details");
+    expect(first.roleMemoryUnconfirmed).toBe(false);
+    expect(server.requests.some(r => TURN_MUTATIONS.includes(r.method))).toBe(false);
+  } finally { await first.release(); }
+  const next = new InjectAppServer(root);
+  const second = await startHost(next, options, true);
+  try {
+    expect(second.roleMemoryUnconfirmed).toBe(false);
+    expect(next.requests.some(r => r.method === "thread/inject_items")).toBe(false);
+  } finally { await second.release(); }
+});
+
+test.each(["refused", "unflushed"] as const)("a resume refresh that is %s keeps the host available and leaves the receipt unconfirmed", async mode => {
+  const server = new InjectAppServer(scratchRoot());
+  writeTurn(server);
+  if (mode === "refused") server.injectErrorCode = -32601;
+  else server.persistOnInject = false;
+  const host = await startHost(server, { developerInstructions: memoryForResume }, true);
+  try {
+    expect(server.requests.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+    expect(host.roleMemoryUnconfirmed).toBe(true);
+    expect(server.requests.some(r => TURN_MUTATIONS.includes(r.method))).toBe(false);
+  } finally { await host.release(); }
+});
+
+test("a clean resume never appends role memory and a new thread never gets two copies", async () => {
+  for (const clean of [false, true]) {
+    const server = new InjectAppServer(scratchRoot());
+    if (clean) writeTurn(server);
+    const host = await startHost(server, { developerInstructions: memoryForResume, cleanMemory: clean }, clean);
+    try {
+      expect(server.requests.some(r => r.method === "thread/inject_items" && JSON.stringify(r.params).includes("Current fixture practice."))).toBe(false);
+    } finally { await host.release(); }
+  }
+});
+
 test("a queued seat context policy waits for idle when Codex cannot bind live context", async () => {
   const root = scratchRoot();
   const server = new InjectAppServer(root);

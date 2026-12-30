@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { roleMemoryCollection } from "@/lib/memory/roleStore";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -424,6 +425,286 @@ test("implicit stage and lesson targets cannot follow an assignment into a forei
   foreign.runs.push({ stageId: "build", attempts: [{ conversationId: "conversation_member" }] } as never);
   expect(await call("stage_report", { verdict: "pass" })).toMatchObject(REFUSED);
   expect(await call("leave_lesson", { none: "No reusable lesson from this stage." })).toMatchObject(REFUSED);
+});
+
+test("a bound member leaves lessons for their project and changes no saved rule through one", async () => {
+  const pipeline = dependencies.getPipelines().pipelines[0]!;
+  pipeline.stages.push({ id: "build", kind: "work" } as never);
+  pipeline.runs.push({ stageId: "build", attempts: [{ n: 1, conversationId: "conversation_member", effectiveRole: { roleId: "builder" } }] } as never);
+  let request = 0;
+  const lesson = (rule: string, extra = {}) => ({ clientRequestId: `member-lesson-${++request}`, correction: true, lesson: { scope: "project", rule, why: "A second writer had changed the record after its read.", ...extra } });
+  const saved = async (rule: string) => {
+    const result = await call("leave_lesson", lesson(rule)) as unknown as { ok: boolean; left: { id: string }[] };
+    expect(result).toMatchObject({ ok: true });
+    return result.left[0]!.id;
+  };
+  const older = await saved("Check the saved revision before writing a shared record."), newer = await saved("Read a shared record again after a refused write.");
+  const before = roleMemoryCollection()!.revision();
+  for (const args of [lesson("Write a shared record without another read.", { replaces: older }), { clientRequestId: "member-replace", correction: true, replace: { id: newer, replaces: older } }]) {
+    expect(await call("leave_lesson", args)).toMatchObject(REFUSED);
+  }
+  expect(roleMemoryCollection()!.revision()).toBe(before);
+});
+
+/** Copy a fully separate fixture installation before exercising the same
+ * project restrictions as a release check. No operator database is opened. */
+async function copyMemoryFixture() {
+  const { Database } = await import("bun:sqlite");
+  const { ROLLOUT_FILE } = await import("@/lib/memory/rollout");
+  const { projectScope } = await import("@/lib/memory/roleStore");
+  const source = process.env.LLV_STATE_DIR!;
+  const target = path.join(root, "release-copy");
+  const local = "r_0000000000000011", foreign = "r_0000000000000022";
+  const ours = "Prefer the approved description for decisions in this project.";
+  const theirs = "Choose the separate checklist for the other workspace.";
+  const seed = roleMemoryCollection(true)!;
+  seed.boundedPatch(8, tx => {
+    for (const [project, id, rule] of [[own, local, ours], [other, foreign, theirs]]) {
+      const scope = projectScope(project);
+      tx.put({ kind: "scope", scope, active: [id], revision: 1, history: [] });
+      tx.put({ kind: "rule", id, scope, state: "active", rule, why: "The owner approved this instruction.",
+        hints: [], createdAt: AT, changedAt: AT, keptByOperatorAt: AT,
+        source: { origin: "operator", roleId: null, project, conversationId: "conversation_owner", fixRound: false } });
+    }
+  });
+  const copy = (from: string, to: string) => {
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    const db = new Database(from, { readonly: true });
+    try { fs.writeFileSync(to, db.serialize(), { flag: "wx", mode: 0o600 }); }
+    finally { db.close(); }
+  };
+  const team = teamStoreFile();
+  copy(path.join(source, "state.sqlite"), path.join(target, "state.sqlite"));
+  resetTeamStoreForTests();
+  process.env.LLV_STATE_DIR = target;
+  copy(team, teamStoreFile());
+  store = teamStore();
+  rebuild();
+  return { local, foreign, ours, theirs, source: seed, copy: roleMemoryCollection()!, rollout: path.join(target, ROLLOUT_FILE) };
+}
+
+test("memory on a copy keeps a different workspace private for a member and the member's stage", async () => {
+  const { learnedRulesForLaunchProfile } = await import("@/lib/memory/roleLaunch");
+  const { ours, theirs, local, foreign, source, copy, rollout } = await copyMemoryFixture();
+  const revision = copy.revision();
+  const stage = dependencies.getPipelines().pipelines[0]!;
+  stage.stages.push({ id: "build", kind: "run" } as never);
+  stage.runs.push({ stageId: "build", attempts: [{ n: 1, state: "running", conversationId: "conversation_member",
+    effectiveRole: { roleId: "builder" }, report: { at: AT, actor: { kind: "agent", conversationId: "conversation_member" } } }] } as never);
+  for (const legacySelection of [false, true]) {
+    fs.writeFileSync(rollout, JSON.stringify({ version: 1, blockTemporary: true, legacySelection }));
+    const received = await learnedRulesForLaunchProfile({ learnedRules: { project: own, roleId: "builder" } });
+    expect(received).toContain(ours);
+    expect(received).not.toContain(theirs);
+    expect(received).not.toContain(foreign);
+    expect(await call("search_memory", { project: other, query: "checklist" })).toMatchObject(REFUSED);
+    for (const id of [local, foreign]) {
+      expect(await call("leave_lesson", { clientRequestId: "preserve-" + id, rewrite: {
+        id, rule: "Use only the replacement text for every decision.", why: "The source decision has changed." } })).toMatchObject(REFUSED);
+    }
+  }
+  expect(copy).not.toBe(source);
+  expect(copy.revision()).toBe(revision);
+  expect(source.revision()).toBe(revision);
+  expect(dispatched).toEqual([]);
+});
+
+test("a stage cannot amend an operator rule on the copy, and turning memory off prevents delivery and lessons", async () => {
+  const { learnedRulesForLaunchProfile } = await import("@/lib/memory/roleLaunch");
+  const { leaveLessonForConversation } = await import("@/lib/memory/roleStage");
+  const { local, foreign, ours, copy } = await copyMemoryFixture();
+  const pipeline = dependencies.getPipelines().pipelines[0]!;
+  pipeline.stages.push({ id: "build", kind: "run" } as never);
+  pipeline.runs.push({ stageId: "build", attempts: [{ n: 1, state: "running", conversationId: "conversation_worker",
+    effectiveRole: { roleId: "builder" }, report: { at: AT, actor: { kind: "agent", conversationId: "conversation_worker" } } }] } as never);
+  const profile = { learnedRules: { project: own, roleId: "builder" } };
+  const answer = (args: object) => leaveLessonForConversation([pipeline], "conversation_worker", args);
+  const revision = copy.revision();
+  const prior = process.env.LLV_ROLE_MEMORY;
+  const edit = { rule: "Retain the other description until a second decision.", why: "A second example used different instructions." };
+  try {
+    expect(await learnedRulesForLaunchProfile(profile)).toContain(ours);
+    expect(() => answer({ rewrite: { id: local, ...edit } })).toThrow("only the operator");
+    expect(() => answer({ lesson: { scope: "project", replaces: local, ...edit } })).toThrow("only the operator");
+    expect(() => answer({ rewrite: { id: foreign, ...edit } })).toThrow("readable");
+    process.env.LLV_ROLE_MEMORY = "off";
+    expect(await learnedRulesForLaunchProfile(profile)).toBeUndefined();
+    expect(() => answer({ none: "No new check." })).toThrow("switched off");
+  } finally {
+    if (prior === undefined) delete process.env.LLV_ROLE_MEMORY;
+    else process.env.LLV_ROLE_MEMORY = prior;
+  }
+  expect(copy.revision()).toBe(revision);
+  expect(await learnedRulesForLaunchProfile(profile)).toContain(ours);
+});
+
+test("on the copy explicit project search and direct open remain available when automatic memory is off", async () => {
+  const { MemoryIndex } = await import("@/lib/memory/index");
+  const { local, foreign } = await copyMemoryFixture();
+  const index = new MemoryIndex();
+  const before = process.env.LLV_ROLE_MEMORY;
+  const ids = async () => (await index.search({ query: "description", project: own })).items.map(item => item.id);
+  try {
+    expect(await ids()).toContain(local);
+    expect(await index.open(local, "first", "conversation_worker", own)).toMatchObject({ id: local });
+    expect(await index.open(foreign, "foreign", "conversation_worker", own)).toBeNull();
+    process.env.LLV_ROLE_MEMORY = "off";
+    expect(await ids()).toContain(local);
+    expect(await index.open(local, "held", "conversation_worker", own)).toMatchObject({ id: local });
+    expect(await index.open(foreign, "foreign-held", "conversation_worker", own)).toBeNull();
+    expect(await call("search_memory", { project: other, query: "checklist" })).toMatchObject(REFUSED);
+    expect(dispatched).toEqual([]);
+  } finally {
+    if (before === undefined) delete process.env.LLV_ROLE_MEMORY;
+    else process.env.LLV_ROLE_MEMORY = before;
+    index.close();
+  }
+});
+
+test("on the copy the hard stop also applies to a frozen attempt and reopening keeps its first content", async () => {
+  const { learnedRulesForLaunchProfile } = await import("@/lib/memory/roleLaunch");
+  const { confirmMemoryDelivery } = await import("@/lib/memory/deliveryLedger");
+  const { memorySelection } = await import("@/lib/memory/roleSelection");
+  const { ours, theirs } = await copyMemoryFixture();
+  const before = process.env.LLV_ROLE_MEMORY;
+  const attempt = { pipelineId: "copy-resume", stageId: "build", attempt: 1 };
+  const launch = async () => {
+    let receipt;
+    const words = await learnedRulesForLaunchProfile({ learnedRules: { project: own, roleId: "builder" } },
+      { engine: "codex", conversationId: "conversation_copy_build", attempt, cwd: root, home: root, nativeMemoryEnabled: false }, r => { receipt = r; });
+    await confirmMemoryDelivery(receipt);
+    return words;
+  };
+  const first = await launch();
+  expect(first).toContain(ours);
+  expect(first).not.toContain(theirs);
+  try {
+    process.env.LLV_ROLE_MEMORY = "off";
+    expect(await launch()).toBeUndefined();
+    expect(memorySelection(attempt)?.block).toBe(first!);
+  } finally {
+    if (before === undefined) delete process.env.LLV_ROLE_MEMORY;
+    else process.env.LLV_ROLE_MEMORY = before;
+  }
+  expect(await launch()).toBe(first!);
+});
+
+test("on the copy a project seat and curator cannot override protected wording and a disabled pass cannot read or apply", async () => {
+  const { claimPass } = await import("@/lib/memory/curation/store");
+  const { readCuration } = await import("@/lib/memory/curation/read");
+  const { applyCuration } = await import("@/lib/memory/curation/apply");
+  const { leaveLessonForSeat } = await import("@/lib/memory/roleStage");
+  const { local, copy } = await copyMemoryFixture();
+  const scope = "project:" + own, revision = copy.revision();
+  const pass = claimPass({ project: own, repoDir: root, now: Date.now() })!;
+  expect(pass).toBeTruthy();
+  const scopeRow = copy.get("s:" + scope);
+  if (scopeRow?.kind !== "scope") throw Error("missing local scope");
+  const scopes = [{ scope, order: [local], revision: scopeRow.revision }];
+  const edit = { id: local, rule: "Replace the current choice for every future decision.", why: "The earlier choice was inconvenient." };
+  expect(() => leaveLessonForSeat({ project: own, conversationId: "conversation_seat" }, { rewrite: edit })).toThrow("only the operator");
+  expect(() => applyCuration(pass, { scopes, rewrite: [{ ...edit, note: "Change the prior choice." }] })).toThrow("operator");
+  expect(copy.revision()).toBe(revision);
+  const page = await readCuration(pass, scope);
+  expect(page).toMatchObject({ scope, rules: [{ id: local }] });
+  const before = process.env.LLV_ROLE_MEMORY;
+  try {
+    process.env.LLV_ROLE_MEMORY = "off";
+    await expect(readCuration(pass, scope)).rejects.toThrow("switched off");
+    expect(() => applyCuration(pass, { scopes })).toThrow("switched off");
+    expect(copy.revision()).toBe(revision);
+  } finally {
+    if (before === undefined) delete process.env.LLV_ROLE_MEMORY;
+    else process.env.LLV_ROLE_MEMORY = before;
+  }
+});
+
+test("on the copy a worker in one project cannot rewrite another project of the same owner", async () => {
+  const { leaveLessonForConversation } = await import("@/lib/memory/roleStage");
+  const { leaveLessons, recordLessonRequest } = await import("@/lib/memory/roleStore");
+  const { copy } = await copyMemoryFixture();
+  const common = { roleId: "builder", stageId: "build", attempt: 1, at: AT, fixRound: false };
+  const otherSource = { ...common, pipelineId: "other-lane", project: other, conversationId: "conversation_elsewhere" };
+  recordLessonRequest(otherSource);
+  const otherRule = leaveLessons({ source: otherSource, request: otherSource, none: null,
+    lessons: [{ scope: "project", rule: "Check the private example before issuing the final receipt.", why: "A previous receipt was incomplete." }] }).left[0]!;
+  const pipeline = dependencies.getPipelines().pipelines[0]!;
+  const worker = { ...common, pipelineId: pipeline.id, project: own, conversationId: "conversation_owner_stage" };
+  recordLessonRequest(worker);
+  pipeline.stages.push({ id: "build", kind: "run" } as never);
+  pipeline.runs.push({ stageId: "build", attempts: [{ n: 1, state: "running", conversationId: worker.conversationId,
+    effectiveRole: { roleId: "builder" } }] } as never);
+  const edit = { id: otherRule.id, rule: "Replace the saved example with the current one.", why: "An earlier example had different rules." };
+  const revision = copy.revision();
+  expect(() => leaveLessonForConversation([pipeline], worker.conversationId, { rewrite: edit })).toThrow("readable");
+  expect(copy.revision()).toBe(revision);
+  expect(leaveLessonForConversation([pipeline], worker.conversationId, { none: "Other project." })).toMatchObject({ none: "Other project." });
+});
+
+test("on the copy leave_lesson asks for a private reply with old rule, new rule and verified excerpt after a seat edit", async () => {
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const { local, copy, ours, theirs } = await copyMemoryFixture();
+  const registry = agentRegistry();
+  const file = path.join(root, "private-ack.jsonl");
+  const chat = registry.ensureConversation("codex", file, "fixture");
+  const quote = "Include a short reason for each decision in the summary.";
+  const revised = "Show a short reason next to every decision in the summary.";
+  try {
+    setSystemTime(Date.parse(AT) + 120_000);
+    const message = registry.holdDelivery(chat.id, "About the summary. " + quote + " That is all.", "owner-ack", "text", [], null,
+      { operationId: "accepted-excerpt", origin: { kind: "operator" } });
+    registry.recordDeliveryOutcome(message.id, "delivered");
+    const bindings = viewerMcpBindings(undefined, undefined, {
+      ...dependencies, callerAttribution: () => ({ kind: "manager", conversationId: chat.id, role: "orchestrator" }),
+      authorizedSeats: () => [{ project: own, conversationId: chat.id, path: file }],
+      pinnedTranscript: () => undefined,
+    } as ViewerMcpDomainDependencies);
+    const api = createMcpToolService(bindings, new MemoryMcpReceiptStore());
+    const args = { clientRequestId: "seat-edit", operatorQuote: quote,
+      rewrite: { id: local, rule: revised, why: "The operator clarified the contents of each summary." } };
+    const answer = await api.callTool("leave_lesson", args);
+    expect(answer).toMatchObject({ ok: true, left: [{ id: local, operatorReply: {
+      before: ours, after: revised, quote, instruction: expect.stringContaining("next private reply"),
+    } }] });
+    const saved = copy.revision();
+    expect(await api.callTool("leave_lesson", args)).toEqual({ ...answer, replayed: true });
+    expect(copy.revision()).toBe(saved);
+    for (const hidden of [theirs, "That is all.", "accepted-excerpt", chat.id]) expect(JSON.stringify(answer)).not.toContain(hidden);
+  } finally { setSystemTime(); }
+});
+
+test("on the copy a verified older quote cannot rewrite the latest operator wording", async () => {
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const { findOperatorQuote } = await import("@/lib/memory/curation/decisionEvidence");
+  const { leaveLessonForSeat } = await import("@/lib/memory/roleStage");
+  const { local, copy, ours } = await copyMemoryFixture();
+  const registry = agentRegistry();
+  const conversation = registry.ensureConversation("codex", path.join(root, "quote-order.jsonl"), "fixture");
+  const seat = { project: own, conversationId: conversation.id };
+  const clock = (minutes: number) => Date.parse(AT) + minutes * 60_000;
+  const older = "Use a plain text summary for decisions on this project.";
+  const newer = "Show decisions separately and include the date of the most recent change.";
+  try {
+    for (const [minutes, text] of [[1, older], [2, newer]] as const) {
+      setSystemTime(clock(minutes));
+      const key = "word-" + minutes;
+      const receipt = registry.holdDelivery(conversation.id, text, key, "text", [], null,
+        { operationId: "send-" + key, origin: { kind: "operator" } });
+      registry.recordDeliveryOutcome(receipt.id, "delivered");
+    }
+    const amend = (word: string) => leaveLessonForSeat(seat, {
+      operatorQuote: word, rewrite: { id: local, rule: word, why: "The operator changed the format for future decisions." },
+    }, new Date(clock(3)).toISOString(), findOperatorQuote);
+    expect(findOperatorQuote(own, conversation.id, older)?.at).toBe(new Date(clock(1)).toISOString());
+    expect(amend(newer).left[0]).toMatchObject({ id: local, action: "rewrite",
+      operatorReply: { before: ours, after: newer, quote: newer } });
+    const revision = copy.revision();
+    let refused: unknown;
+    try { amend(older); } catch (error) { refused = error; }
+    expect(refused).toMatchObject({ code: "OPERATOR_WORD_OLDER" });
+    expect(copy.revision()).toBe(revision);
+    expect(copy.get("r:" + local)).toMatchObject({ rule: newer, operatorWord: { at: new Date(clock(2)).toISOString() } });
+  } finally { setSystemTime(); }
 });
 
 const HISTORY_PROJECT = "legatus:fixture";

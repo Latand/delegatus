@@ -1,3 +1,5 @@
+import type { SpawnedTurnObservation } from "@/lib/agent/autonomousConversation";
+import { LAUNCH_GRACE_MS } from "./launchState";
 import { defaultSeatTickAdmissionSources, type SeatTickAdmissionSources } from "@/lib/monitor/seatTickAdmissionSources";
 import { archiveConversationPaths } from "@/lib/board/archivePlacement";
 import { applyBoardCommand } from "@/lib/board/command";
@@ -14,7 +16,10 @@ import { RoleMemoryRefusal } from "../roleStore";
 import { CURATION_TURN_LIMIT_MS } from "../roleTypes";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
-import { machinePassAuthority, patchPass, readPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { isLegatusScope } from "./decisionEvidence";
+import { IMPORT_GAP, judgePass } from "./outcome";
+import { committedScopes, machinePassAuthority, openDecisions, patchPass, readPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { curatorCallerOf, curatorOwnerOf } from "./guard";
 import { importBatchAccountingGap } from "../importCuration";
@@ -108,12 +113,13 @@ export function curationAvailable(project: string, sources = defaultSeatTickAdmi
 }
 
 /** Whether a pass could read `scope`. Every host's pass covers the machine and
- * cross-project role scopes, so any active seat can host a pass for them; a
+ * cross-project role scopes, so any active seat can host a pass for them. The
+ * service project's scopes travel the same way, because it hosts no pass. A
  * project's own scopes belong to that project's host alone. */
 export function curationAvailableForScope(scope: string, writer: string, sources = defaultSeatTickAdmissionSources()): boolean {
-  const shared = scope === MACHINE_SCOPE || isCrossProjectRoleScope(scope);
+  const shared = scope === MACHINE_SCOPE || isCrossProjectRoleScope(scope) || isLegatusScope(scope);
   const hosts = shared ? [...sources.activeSeats(), writer] : [scopeProject(scope) ?? writer];
-  return [...new Set(hosts.map(canonicalProject))].sort().some(project => curationAvailable(project, sources));
+  return [...new Set(hosts.map(canonicalProject))].filter(project => !isLegatusProject(project)).sort().some(project => curationAvailable(project, sources));
 }
 
 export async function hostAdmission(project: string, ports: CurationAdmissionPorts, pass?: CuratorPass, callerId?: string) {
@@ -137,6 +143,26 @@ export async function hostAdmission(project: string, ports: CurationAdmissionPor
   return held ? { held } as const : { held: null, wakeAt: evidence.wakeAt, custody: evidence.custody, guard, verify } as const;
 }
 
+/** Only the intended conversation may supply terminal evidence. Defer
+ * loading the turn observer on the scanner's ordinary admission path. */
+export async function observeCuratorTurn(pass: CuratorPass, sources: SeatTickAdmissionSources) {
+  const { observeSpawnedTurn } = await import("@/lib/agent/autonomousConversation");
+  return observeSpawnedTurn(pass, {
+    registry: sources.registry, now: sources.now,
+    liveness: async query => (await sources.liveness(query)).filter(row => row.conversationId === query?.conversationId),
+  }, undefined, LAUNCH_GRACE_MS);
+}
+
+/** A delayed poll may still find a timely completion. Require the recorded
+ * end of the same conversation and launch, within the original window. */
+export function completedByDeadline(pass: CuratorPass, observed: SpawnedTurnObservation) {
+  if (observed.state !== "ended" || !observed.completedAt || !observed.conversationId
+    || observed.conversationId !== pass.conversationId || (pass.launchId && pass.launchId !== observed.launchId)) return false;
+  const start = Date.parse(pass.launchedAt ?? pass.claimedAt);
+  const end = Date.parse(observed.completedAt);
+  return end >= start && end <= start + CURATION_TURN_LIMIT_MS;
+}
+
 /** Admission shared by ordinary message/resume recovery for curator conversations. */
 export async function curatorRecoveryGuard(conversationId: string, sources = defaultSeatTickAdmissionSources()): Promise<() => CuratorPass> {
   const snapshot = withViewerOperation("memory.curation-admission", () => sources.registry().curatorConversationSnapshot(conversationId));
@@ -147,13 +173,20 @@ export async function curatorRecoveryGuard(conversationId: string, sources = def
     settle(pass, ports, `abandoned: ${host.held}`);
     throw new DeliveryAdmissionRefusedError(`curation pass abandoned: ${host.held}`);
   }
+  const terminal = curationTimedOut(pass, sources.now()) ? await observeCuratorTurn(pass, sources) : undefined;
   const assert = () => {
     const current = readPassAuthority(pass.id);
     if (!current || !passIsLive(current) || machinePassAuthority()?.id !== pass.id || current.project !== pass.project) {
       throw new DeliveryAdmissionRefusedError("curation pass is no longer live on its admitted host");
     }
     if (curationTimedOut(current, sources.now())) {
-      settle(current, ports, "timed-out");
+      // A previously returned synchronous guard cannot observe a completion.
+      // Refuse the write and leave settlement to the next sweep in that case.
+      if (terminal && completedByDeadline(current, terminal)) {
+        settle(current, ports, terminal.turnError ? "turn-error" : null, terminal.finalText);
+        throw new DeliveryAdmissionRefusedError("curation pass has already ended");
+      }
+      if (terminal) settle(current, ports, "timed-out");
       throw new DeliveryAdmissionRefusedError("curation pass timed-out");
     }
     const verified = host.verify();
@@ -176,23 +209,28 @@ function archive(pass: CuratorPass, sources: SeatTickAdmissionSources) {
   const paths = [...new Set([...(conversation?.generations.map(g => g.path) ?? []), ...(pass.transcriptPath ? [pass.transcriptPath] : []), ...(pass.launchId ? [`spawn:${pass.launchId}`] : [])])];
   if (paths.length) archiveConversationPaths(pass.project, "archive", paths, snapshot, { boardFor, applyBoardCommand: (input, record) => applyBoardCommand(input, { registrySnapshot: () => record }) });
 }
-export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure: string | null, finalText?: string | null) {
+export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure: string | null, finalText?: string | null, detail: string | null = null) {
   const current = readPassAuthority(pass.id);
   if (!current || !passIsLive(current)) return current?.failure?.startsWith("abandoned:") ? `curation: failed, ${current.failure}` : null;
   const accountingGap = !failure ? importBatchAccountingGap(current) : null;
-  const settledFailure = failure ?? (accountingGap ? `import-accounting: ${accountingGap}` : null);
+  const settledFailure = failure ?? (accountingGap ? `${IMPORT_GAP}: ${accountingGap}` : null);
+  // A pass claimed by an earlier release left no record of its reads. It keeps
+  // the reading that release gave it.
+  const verdict = current.evidence
+    ? judgePass(current, settledFailure, readPass(current.id)?.counts ?? current.counts, committedScopes(current),
+      settledFailure ? openDecisions(current, []) : 0)
+    : settledFailure === "timed-out" ? { state: "partial" as const, failure: null, partialReason: "timed-out" as const }
+      : { state: settledFailure ? "failed" as const : "succeeded" as const, failure: settledFailure };
   // Final state releases the machine claim even if archive placement is unavailable.
-  const partial = settledFailure === "timed-out";
   const next = patchPass(pass.id, {
-    state: partial ? "partial" : settledFailure ? "failed" : "succeeded",
-    failure: partial ? null : settledFailure, ...(partial ? { partialReason: "timed-out" } : {}),
-    endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}),
+    ...verdict, endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}), launchWait: null,
+    launchDetail: detail ?? (verdict.state !== "succeeded" ? current.evidence?.readFailure ?? null : null),
   })!;
   const counts = readPass(next.id)?.counts ?? next.counts;
-  const status = next.state === "partial" ? `partial, resumable (${next.partialReason})` : "settled";
-  const detail = next.state === "failed" ? `curation: failed, ${next.failure}`
+  const status = next.state === "partial" ? `partial, resumable (${next.failure ?? next.partialReason})` : "settled";
+  const message = next.state === "failed" ? `curation: failed, ${next.failure}${detail ? `: ${detail}` : ""}`
     : `curation: ${status} ${pass.id}, ${counts.calls} calls, ${counts.changed} rules changed`;
   try { (ports.archive ?? (p => archive(p, ports.sources)))(next); }
-  catch { return `${detail}; archive placement pending`; }
-  return detail;
+  catch { return `${message}; archive placement pending`; }
+  return message;
 }

@@ -5,6 +5,7 @@ import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransactionSync } from "@/lib/state/fileTransaction";
 import metadata from "../../../package.json";
+import { readMemoryRollout, ROLLOUT_FILE } from "./rollout";
 import { memorySource } from "./source";
 import { preferences } from "@/lib/telemetry/store";
 
@@ -44,4 +45,23 @@ export function roleMemorySelectorEnabled(): boolean {
     together. Existing stores and launch selectors are retained. */
 export function roleMemoryEnabled(): boolean {
   return roleMemorySelectorEnabled() && memorySource().choice !== "engines";
+}
+
+const logOwner = globalThis as typeof globalThis & { __llvRoleRollout?: { file: string; signature: string } };
+
+/** Private machine controls are read again on the next launch or write.
+ * Log only the resolved policy. Never include a path or the input text. */
+export function roleMemoryRollout() {
+  const file = statePath(ROLLOUT_FILE);
+  const current = readMemoryRollout(file);
+  const signature = JSON.stringify(current);
+  const previous = logOwner.__llvRoleRollout;
+  if (previous?.file !== file || previous.signature !== signature) {
+    logOwner.__llvRoleRollout = { file, signature };
+    // A fresh process using normal defaults has no change to report.
+    // Removal of an observed settings file is a change and stays visible.
+    if (current.source === "missing" && previous?.file !== file) return current;
+    console.warn(`[role-memory] rollout ${current.source} settings: temporary writes ${current.blockTemporary ? "paused" : "enabled"}, selection ${current.legacySelection ? "local BM25" : "all active"}`);
+  }
+  return current;
 }

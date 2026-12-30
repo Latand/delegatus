@@ -8,8 +8,15 @@ definition.
 
 ## Learned rules
 
-When a stage reports, its agent gives one answer about learned rules, and the
-default is none.
+After a stage reports, its agent checks the reply for `lessonRequest` or
+`lessonAction`. The agent answers once with `leave_lesson` and checks the
+receipt. A short storage delay retries just the affected write. If the request
+could not be saved, the same live attempt can recover it from its accepted
+report while recording the answer. For `store_busy` with `retry-same-key`,
+retry the answer with its original `clientRequestId`. Leave the report intact.
+
+An explicit `none` is a valid answer even after a fix, for example
+when a suitable check was skipped. A missing answer remains visible as such.
 
 ### What an agent can leave
 
@@ -24,10 +31,25 @@ default is none.
   another id of one task is refused, and that detail belongs in the stage
   report.
 
-At launch, Delegatus matches words in the task to rules locally. The block
-holds up to 24,000 bytes. It reserves up to 3,000 characters for principles
-and groups related practices and details under them. Review and verification
-stages get none and leave none.
+By default, a new agent with memory receives all active rules for its role here, its
+role across projects, this project and this machine. Public rules are
+included only when enabled. A project orchestrator reads the current set at
+each new engine start. A stage keeps its initial set across resumes and
+account changes. A withdrawn rule can still leave that set. The next attempt
+starts with a fresh set.
+
+The date on a delivered rule uses YYYYMMDD, the day of the original
+instruction. A star marks an operator instruction. A temporary exception
+can suspend a standing rule until the exception expires. On resuming an
+earlier attempt, check any replacement notice for updated instructions.
+
+The installation owner can pause new temporary exceptions or switch new
+launches to local BM25 without restarting. New exceptions are paused by
+default. See [rollout settings and rollback](../verification/role-memory-rollout.md).
+
+The search tool remains available. Reviewers, verifiers, issue reporters and
+curators stay independent of automatic memory. Your own root conversations
+and the optional role in a clean window keep their separate context policies.
 
 A role can keep 20,000 characters of rules for this project and 30,000
 across projects. The project and machine each have a target of 15,000.

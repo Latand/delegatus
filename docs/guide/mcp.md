@@ -121,6 +121,13 @@ panel is unavailable. It returns `partial:true`, `omissions:["curation"]`
 and `curation.status:"unavailable"` with the reason in `runsError`.
 Caller cancellation or expiry of the whole call still refuses that call.
 
+A line an agent writes into the standing note with `monitorPrompt` or
+`appendLine` is recorded as its own conclusion. `noteOrigin: "operator"` or
+`"decision"` records an order or a decision and needs `noteSource`, the
+message, form or link it comes from. `verbose:true` returns the origins as
+`monitorPromptOrigins`. The seat tick panel lists the agents' own conclusions,
+and the operator removes one there with one click.
+
 ## Approving an external Claude session
 
 A Claude session started outside Delegatus needs your explicit approval before

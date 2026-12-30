@@ -81,3 +81,21 @@ test("decision provenance survives exact duplicate merges and excludes their sur
     expect(result.active.map(row => row.id)).toContain(protectedRule.id);
   }
 });
+
+test("emergency eviction keeps a rule that another holds back, and an ended rule leaves before any standing one", () => {
+  const later = "2026-11-24T00:00:00.000Z", ended = "2026-10-23T00:00:00.000Z";
+  const newest = rule("z", { createdAt: later }), held = rule("a"), merged = rule("m"), spare = rule("s");
+  const policy = (extra = {}) => ({ canCurate: false, evidence: () => new Map(), ...extra });
+  const left = (rules: RoleMemoryRule[], lookup?: (id: string) => RoleMemoryRule | undefined, extra = {}) => retainRules(rules, at, new Set(), 1, policy(extra), lookup).archived;
+  const exception = rule("e", { expiresAt: later, covers: ["a", "gone"], keptByOperatorAt: at });
+  const gone = rule("gone", { state: "merged", mergedInto: "m" });
+  // The cover follows a merge, and holds from another scope as well.
+  expect(left([held, merged, spare, exception, newest], id => [gone, merged].find(row => row.id === id))).toEqual(["s"]);
+  expect(left([held, spare, newest])).toEqual(["a", "s"]);
+  expect(left([held, spare, newest], undefined, { holders: () => [exception] })).toEqual(["s"]);
+  // Once it ends it holds nothing back and goes first, whoever gave it.
+  for (const extra of [{}, { keptByOperatorAt: at }, { operatorWord: { at } }, { operatorCorrection: true as const }, { createdAt: later }]) {
+    const over = rule("x", { expiresAt: ended, covers: ["a"], ...extra }), rules = [held, spare, over];
+    expect(retainRules(rules, at, new Set(), scopeChars([held, spare]) / 1.25, policy()).archived).toEqual(["x"]);
+  }
+});

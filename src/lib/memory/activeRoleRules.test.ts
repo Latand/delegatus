@@ -76,6 +76,19 @@ test("search answers from current active membership", () => {
   expect(ids(activeRoleRuleRows({ project: PROJECT, limit: 20 }))).toEqual(["r_one", "r_three", "r_two"]);
 });
 
+test("search leaves out what no start delivers now: a covered rule, a held one and an ended exception", () => {
+  const builder = roleScope(PROJECT, "builder"), hour = 3_600_000, end = (delta: number) => new Date(Date.now() + delta).toISOString();
+  rule(builder, "r_standing", "Run the repository checks before publication.");
+  rule(builder, "r_exception", "Skip the repository checks for this release.", { expiresAt: end(hour), covers: ["r_standing"] });
+  rule(builder, "r_strict", "Publish after the operator has read the checks.", { holdsOver: ["r_loose"], conflictsWith: ["r_loose"] });
+  rule(builder, "r_loose", "Publish as soon as the checks pass.", { conflictsWith: ["r_strict"] });
+  scopeRow(builder, ["r_standing", "r_exception", "r_strict", "r_loose"]);
+  expect(ids(activeRoleRuleRows({ project: PROJECT, limit: 20 }))).toEqual(["r_exception", "r_strict"]);
+  expect(activeRoleRuleRows({ project: PROJECT, id: "r_standing", limit: 1 })).toEqual([]);
+  rule(builder, "r_exception", "Skip the repository checks for this release.", { expiresAt: end(-hour), covers: ["r_standing"] });
+  expect(ids(activeRoleRuleRows({ project: PROJECT, terms: ["checks"], limit: 20 }))).toEqual(["r_standing", "r_strict"]);
+});
+
 test("a search over unchanged scopes decodes no scope row", () => {
   const builder = roleScope(PROJECT, "builder"), reviewer = roleScope(PROJECT, "reviewer");
   rule(builder, "r_one", "Run the repository checks before publication.");

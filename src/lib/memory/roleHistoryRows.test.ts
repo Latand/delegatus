@@ -139,7 +139,10 @@ test.skipIf(!linux)("reads of current content cost the same whatever history a s
   expect(largeBody).toBeGreaterThan(6_000_000);
   expect(await drainAll()).toBeGreaterThan(0);
   expect(body(large)).toBeLessThan(1_000);
-  // Each read is the first one after the write: no digest or view is held yet.
+  // Open the shared read connection without loading either measured
+  // scope. Otherwise only the first arm pays for reading SQLite's schema.
+  roleScopeReadMetadata("role:history-probe:builder", "warm-reader");
+  // Each measured scope is cold. No digest or view for it is held yet.
   const cost = {
     small: readBytes(() => roleScopeReadMetadata(small, "p_3")).bytes,
     large: readBytes(() => roleScopeReadMetadata(large, "p_3")).bytes,
@@ -218,6 +221,8 @@ test.skipIf(!linux)("a curator apply costs the same whatever undo payloads its s
     const retained = Buffer.byteLength(JSON.stringify(stored(scope))) + Buffer.byteLength(JSON.stringify(stored(other)));
     await drainAll();
     const p = claimPass({ project, repoDir: dir, now: NOW })!;
+    // Pay the same connection setup in both arms without reading a measured scope.
+    roleScopeReadMetadata("role:history-probe:builder", "warm-reader");
     const applied = readBytes(() => applyCuration(p, curate({ [scope]: ["r_00000000000000aa"] }), at(300_000)));
     expect(applied.value.counts).toMatchObject({ calls: 1 });
     expect(whole(scope).history.at(-1)).toMatchObject({ pass: p.id, by: "curator" });
@@ -565,24 +570,30 @@ test("a refused scope row is not read again until it changes", async () => {
    memory, or SQL. */
 const HISTORY_TOUCHES: Record<string, number> = {
   "scripts/memory-replay.ts": 1,
+  "scripts/profile-role-selection.ts": 3,
   "scripts/replay-viewer-readers.ts": 1,
+  "src/app/api/role-memory/route.ts": 1,
   "src/components/ProjectDashboard.tsx": 1,
-  "src/components/Viewer.tsx": 1,
+  "src/components/Viewer.tsx": 2,
   "src/components/kanban/PipelineSection.tsx": 3,
-  "src/components/roleMemory/LearnedRules.tsx": 4,
+  "src/components/roleMemory/LearnedRules.tsx": 3,
+  "src/components/roleMemory/ProfilePages.tsx": 11,
   "src/lib/agent/registry.ts": 3,
-  "src/lib/i18n/en.ts": 9,
-  "src/lib/i18n/uk.ts": 9,
+  "src/lib/i18n/en.ts": 13,
+  "src/lib/i18n/uk.ts": 13,
   "src/lib/mcp/bindings.ts": 6,
-  "src/lib/memory/curation/apply.ts": 9,
+  "src/lib/memory/curation/apply.ts": 10,
+  "src/lib/memory/curation/inventory.ts": 2,
   "src/lib/memory/curation/store.ts": 2,
   "src/lib/memory/importLifecycle.ts": 1,
   "src/lib/memory/roleHistoryDrain.ts": 7,
   "src/lib/memory/roleHistoryRows.ts": 4,
   "src/lib/memory/roleStore.ts": 9,
   "src/lib/memory/roleTypes.ts": 1,
-  "src/lib/memory/roleViewSource.ts": 10,
+  "src/lib/memory/roleViewSource.ts": 16,
   "src/lib/memory/weeklyMetrics.ts": 4,
+  "src/lib/pipelines/engine.ts": 1,
+  "src/lib/pipelines/git.ts": 1,
   "src/lib/pipelines/types.ts": 1,
   "src/lib/runtime/contracts.ts": 1,
   "src/lib/transfer/exporter.ts": 1,

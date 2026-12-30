@@ -580,7 +580,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
       claimed.claimEpoch,
     );
     assertAdoptionCurrent();
-    await confirmMemoryDelivery(memoryDelivery);
+    if (!host.roleMemoryUnconfirmed) await confirmMemoryDelivery(memoryDelivery);
     assertAdoptionCurrent();
     unregister = await publishStructuredDeliveryHost({ key, host }, input.ownsOperation);
     assertAdoptionCurrent();

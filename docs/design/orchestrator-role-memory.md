@@ -66,7 +66,7 @@ both, inside the memory every other role already uses.
 | Place | What it is | Why a successor does not get it |
 | --- | --- | --- |
 | The engine's own memory | For a Claude seat, the auto-memory directory of one account. On this machine it holds 44 notes for this project, written 2026-10-01 to 2026-10-12 (26 on how to work, 7 on running work, 11 pointers; at most 10 in one day) | It belongs to one engine and one account. A Codex seat, a seat on another account and a successor on another engine read none of it |
-| The monitor note | `seat_tick_settings` `monitorPrompt`, up to 16 000 characters (`src/lib/monitor/seatTickSettings.ts:60`), stored per project | It is the seat's standing note for the tick. A wake shows it only when it changed; it has no versions, no levels, no curator and no place in the rules window |
+| The monitor note | `seat_tick_settings` `monitorPrompt`, up to 16 000 characters (`src/lib/monitor/seatTickSettings.ts:60`), stored per project | It is the seat's standing note for the tick. A wake shows it when it changed and on the first wake after a compaction of the seat's conversation (#5055). Each line keeps its author, date and origin beside the text in `monitorPromptLines` (#5047); the note has no versions, no levels, no curator and no place in the rules window |
 | The rotation digest | 4 096 bytes of history in a rotation's mandate (`src/lib/orchestrator/handoffDigest.ts:41`) | It summarises what happened; a practice is lost at the first rotation that trims it |
 
 The five examples in the pinned specification all sit in the first row.

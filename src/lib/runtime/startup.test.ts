@@ -219,7 +219,9 @@ test.each(["codex", "claude"] as const)("legacy %s seat profiles receive the cur
   expect(instructions).toContain(rule);
 });
 
-test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the rule from its new instructions", async engine => {
+test.each(["codex", "claude", "unconfirmed Codex"] as const)("a replacement %s boot host only credits confirmed rule delivery", async kind => {
+  const unconfirmed = kind === "unconfirmed Codex";
+  const engine = unconfirmed ? "codex" : kind;
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-legatus-"));
   const savedState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(directory, "state");
@@ -250,6 +252,7 @@ test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the
   const opened: string[] = [];
   const open = async (text: string | undefined) => {
     expect(text).toContain(instruction);
+    if (unconfirmed) Object.assign(host, { roleMemoryUnconfirmed: true });
     expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ conversationId: conversation.id, confirmed: false });
     expect(() => legatusDecisionRule(project, conversation.id, left.id)).toThrow("received or opened");
     opened.push(left.id);
@@ -271,7 +274,9 @@ test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the
     });
     expect(adopted.map(item => item.key)).toEqual([key]);
     expect(opened).toEqual([left.id]);
-    expect(legatusDecisionRule(project, conversation.id, left.id)?.ruleId).toBe(left.id);
+    expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ conversationId: conversation.id, confirmed: !unconfirmed });
+    if (unconfirmed) expect(() => legatusDecisionRule(project, conversation.id, left.id)).toThrow("received or opened");
+    else expect(legatusDecisionRule(project, conversation.id, left.id)?.ruleId).toBe(left.id);
   } finally {
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close(); registry.close();
@@ -3548,12 +3553,16 @@ test("viewer boot re-hosts the orchestrator seats whose own turn was severed and
         candidate.idempotencyKey.startsWith("interruption-continuation-"));
       expect(receipt).toBeDefined();
       const conversation = registry.conversation(session.conversationId as `conversation_${string}`)!;
+      // Both engines receive the same opening, but the instructions diverge
+      // after the receipt preview. Replay this session's actual delivery.
+      const delivered = ledgers.get(`${session.sessionKey.engine}:${session.sessionKey.sessionId}`)!.writes;
+      expect(delivered).toHaveLength(1);
       const replay = await enqueueStructuredMessage({
         path: conversation.generations.at(-1)!.path,
         conversationId: session.conversationId,
         clientMessageId: receipt!.idempotencyKey,
-        /* The receipt keeps a preview; the replay carries the text delivered. */
-        text: writes.find((entry) => entry.text?.startsWith(receipt!.text ?? ""))?.text ?? "",
+        text: delivered[0]!.text!,
+        origin: delivered[0]!.origin,
         images: [],
       }, {
         enabled: () => true,

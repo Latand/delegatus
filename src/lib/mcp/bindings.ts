@@ -61,6 +61,7 @@ import { autonomyActive, proactiveActive, autonomyMandate, autonomyReportKey, pe
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { endedTurbo, turboActive, turboMandate, turboNeedsPlan, turboProgress } from "@/lib/monitor/turbo";
 import { turboChangeContext } from "@/lib/monitor/turboRuntime";
+import { seatTickNoteOrigins } from "@/lib/monitor/seatTickNote";
 import { autoRotateMaxAgeHours, changeSeatTickSettings, markAutonomyReported, markAutonomyDecisionReview } from "@/lib/monitor/seatTickSettings";
 import { publicationChallengeFor } from "@/lib/pipelines/publicationGrant";
 import { pipelinePublishesRemoteBranch } from "@/lib/pipelines/publication";
@@ -87,6 +88,8 @@ import { boardMaintenanceAnswer } from "@/lib/boardMaintenance/answer";
 import { curatorCallerOf } from "@/lib/memory/curation/guard";
 import { applyCuration, readCurationOperation, curationOperationResult, completeCurationMaintenance, type CurationOperationContext, type CurationApply } from "@/lib/memory/curation/apply";
 import { readCuration } from "@/lib/memory/curation/read";
+import { recordApplyRefusal } from "@/lib/memory/curation/store";
+import { findOperatorQuote } from "@/lib/memory/curation/decisionEvidence";
 import { isMutatingMcpTool } from "./server";
 import { ROLE_WRITE_BOUNDARIES, revokedSeatMayCall, type McpToolVerdict } from "./toolAllowlist";
 import { boardSelection } from "./boardSelection";
@@ -243,7 +246,8 @@ import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/o
 import { contextReading, readOrchestratorTranscriptFacts, rotationRecommendation } from "@/lib/orchestrator/health";
 import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
 import { splitRelayMessageText } from "@/lib/orchestrator/relayText";
-import { leaveCorrectionForRole, leaveLessonForOperator, leaveLessonForSeat, leaveLessonForConversation, lessonRequestForReport } from "@/lib/memory/roleStage";
+import { prepareDecisionWordDates } from "@/lib/memory/roleViewSource";
+import { leaveCorrectionForRole, leaveLessonForOperator, leaveLessonForSeat, leaveLessonForConversation, lessonRequestForReport, stageMemoryExcluded } from "@/lib/memory/roleStage";
 import { operatorMemoryEnabled, storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import { readMemoryProblem } from "@/lib/memory/roleProblems";
 import { RoleMemoryRefusal, storedLessonRevision } from "@/lib/memory/roleStore";
@@ -3363,7 +3367,7 @@ async function pipelineDismissal(pipelineId: string, action: "dismiss" | "undism
  * refusal carries the code and, where the answer turns on which stage, the
  * live slots the caller does hold.
  */
-async function stageReport(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
+async function stageReport(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   const request = withoutKeys(args, ["clientRequestId"]) as StageCompletionRequest;
   const result = await dependencies.reportStageCompletion(request, pauseResumeActorOf(dependencies));
   if (!result.report) {
@@ -3377,37 +3381,66 @@ async function stageReport(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
      intent, and the attempt settles when its turn ends. Asking for a tick here
      only shortens the wait between the turn ending and the stage moving. */
   requestPipelineTick();
-  const pipeline = result.pipelineId ? dependencies.readPipelineRecord?.(result.pipelineId) : undefined;
-  const stage = pipeline?.stages.find(stage => stage.id === result.stageId);
-  const attempt = pipeline?.runs.find(run => run.stageId === result.stageId)?.attempts.find(attempt => attempt.n === result.attempt);
   return {
-    ...(stage && attempt ? { execution: boundedStageExecution(stage, attempt) } : {}),
+    // Keep the next action visible even in a shortened tool response.
+    ...await stageReportDetails(result, dependencies, context),
     pipelineId: result.pipelineId,
     stageId: result.stageId,
     attempt: result.attempt,
     replaced: result.replaced ?? false,
     report: stageReportAcknowledgement(result.report),
     ...(result.report.excludedRecordedChecks?.length ? { excludedRecordedChecks: result.report.excludedRecordedChecks } : {}),
-    ...stageLessonRequest(result, dependencies),
   };
 }
 
 
-/** Role memory's stage-end prompt (docs/design/role-memory.md §2.4): the first
-    accepted report of an eligible attempt carries the request for a lesson. A
-    failure to read or record it never costs the report. */
-function stageLessonRequest(result: { pipelineId?: string; stageId?: string; attempt?: number; replaced?: boolean }, dependencies: ViewerMcpDomainDependencies): { lessonRequest?: string[] } {
-  const conversationId = attributionOf(dependencies).conversationId;
-  if (result.replaced || !result.pipelineId || !result.stageId || !result.attempt || !conversationId) return {};
+/** The report already committed. Only retry the idempotent request insert,
+ * never the report, its tick, or a potentially admitted lesson answer. */
+async function stageReportDetails(result: { pipelineId?: string; stageId?: string; attempt?: number; replaced?: boolean },
+  dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  const { pipelineId, stageId, attempt: n } = result;
+  if (!pipelineId || !stageId || !n) return {};
+  let eligible = false;
   try {
-    const pipeline = dependencies.readPipelineRecord
-      ? dependencies.readPipelineRecord(result.pipelineId)
-      : dependencies.getPipelines?.().pipelines.find((item) => item.id === result.pipelineId) ?? null;
-    const lines = pipeline ? lessonRequestForReport(pipeline, result.stageId, result.attempt, conversationId) : null;
-    return lines ? { lessonRequest: lines } : {};
+    return await waitForStateLock("memory.lesson-request", () => {
+      eligible = false;
+      context?.assertCaller?.();
+      const pipeline = dependencies.readPipelineRecord ? dependencies.readPipelineRecord(pipelineId)
+        : dependencies.getPipelines?.().pipelines.find(row => row.id === pipelineId);
+      const stage = pipeline?.stages.find(row => row.id === stageId);
+      const attempt = pipeline?.runs.find(row => row.stageId === stageId)?.attempts.find(row => row.n === n);
+      if (!pipeline || !stage || !attempt) return {};
+      const execution = boundedStageExecution(stage, attempt);
+      const caller = attributionOf(dependencies).conversationId;
+      if (result.replaced || !caller || attempt.historical || attempt.conversationId !== caller
+        || stageMemoryExcluded(stage, attempt.effectiveRole.roleId ?? null)) return { execution };
+      eligible = true;
+      const lines = lessonRequestForReport(pipeline, stageId, n, caller);
+      return { ...(lines ? { lessonRequest: lines } : {}), execution };
+    }, { waitMs: 500, signal: context?.signal });
   } catch (error) {
-    console.warn(`[role-memory] lesson request unavailable: ${error instanceof Error ? error.message : String(error)}`);
-    return {};
+    // Keep the accepted report and log only the failure class.
+    const cause = error instanceof FileTransactionBusyError || stateLockDeferral(error) ? "store busy" : "request unavailable";
+    console.warn(`[role-memory] lesson request unavailable after accepted stage report (${cause})`);
+    return { lessonRequestStatus: "unavailable", ...(eligible ? {
+      lessonAction: "Call leave_lesson once now. The report is saved. Do not resend stage_report. Use none with a reason when appropriate.",
+    } : {}) };
+  }
+}
+
+/** Only a typed refusal before any writer entered permits replay. Recheck
+ * caller and live stage membership after yielding, under the same MCP claim. */
+async function leaveLessonWithAdmission(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext) {
+  const delays = [10, 40, 120];
+  for (let i = 0; ; i++) {
+    context?.assertCaller?.();
+    try { return await leaveLesson(args, dependencies); }
+    catch (error) {
+      if (!(error instanceof McpUnadmittedRefusal) || error.details.code !== "store_busy"
+        || !noWriterAdmitted() || context?.signal?.aborted || i >= delays.length) throw error;
+      await new Promise(resolve => setTimeout(resolve, delays[i]));
+      if (context?.signal?.aborted) throw error;
+    }
   }
 }
 
@@ -3421,6 +3454,8 @@ function rethrowStoreWriteError(error: unknown): never {
 
 async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
   try {
+    // Recover dates before reading the live caller and seat designation.
+    await prepareDecisionWordDates();
     const caller = attributionOf(dependencies);
     /* Root conversations stay gateway-attributed for ordinary tool behavior,
        but a freshly authorized designation is enough to establish seat
@@ -3428,7 +3463,7 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     const seat = caller.conversationId && (caller.kind === "manager" || caller.kind === "gateway" || caller.role === "legatus")
       ? (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources())).find(row => row.conversationId === caller.conversationId)
       : null;
-    const answer = { correction: args.correction, lesson: args.lesson, rewrite: args.rewrite, none: args.none, problem: args.problem, applied: args.applied, misled: args.misled };
+    const answer = { correction: args.correction, lesson: args.lesson, rewrite: args.rewrite, none: args.none, problem: args.problem, applied: args.applied, misled: args.misled, replace: args.replace, operatorQuote: args.operatorQuote };
     /* The operator's own root conversation, in Delegatus mode only: proven by
        the registry, never by an argument (memory-source-switch.md §3.3). */
     const operator = () => {
@@ -3456,7 +3491,8 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
       if (own) return { ...leaveLessonForOperator(own, answer) };
       throw new RoleMemoryRefusal("LESSON_NOT_A_SEAT", "this gateway conversation has no active project designation");
     }
-    if (seat) return { ...leaveLessonForSeat({ ...seat, ...(seat.project?.startsWith("legatus:") ? { roleId: "legatus" as const } : {}) }, answer) };
+    if (seat) return { ...leaveLessonForSeat({ ...seat, ...(seat.project?.startsWith("legatus:") ? { roleId: "legatus" as const } : {}) }, answer, undefined,
+      (project, conversationId, quote) => findOperatorQuote(project, conversationId, quote, id => conversationAgentTexts(id, dependencies))) };
     try {
       return { ...leaveLessonForConversation(dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? [], caller.conversationId, answer) };
     } catch (error) {
@@ -5954,6 +5990,8 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
   if (args.wakeIntervalMinutes !== undefined) change.wakeIntervalMinutes = args.wakeIntervalMinutes as number | null;
   if (args.reason !== undefined) change.reason = args.reason as string | null;
   if (args.monitorPrompt !== undefined) change.monitorPrompt = args.monitorPrompt as string | null;
+  if (args.noteOrigin !== undefined) change.noteOrigin = args.noteOrigin as SeatTickSettingsChange["noteOrigin"];
+  if (args.noteSource !== undefined) change.noteSource = args.noteSource as string;
   const lineEdits: SeatTickNoteLineEdits = {
     ...(args.replaceLine !== undefined ? { replaceLine: args.replaceLine as SeatTickNoteLineEdits["replaceLine"] } : {}),
     ...(args.removeLine !== undefined ? { removeLine: args.removeLine as SeatTickNoteLineEdits["removeLine"] } : {}),
@@ -6059,7 +6097,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
   const verbose = args.verbose === true || args.full === true;
   const curationRead = changed && !verbose ? null : await readSeatCuration(project, settings, readSettings, context);
   if (curationRead) settings = curationRead.settings;
-  const { monitorPrompt: storedPrompt, reason: storedReason, instructionLines: storedInstructions, ...settingsWithoutPrompt } = settings;
+  const { monitorPrompt: storedPrompt, reason: storedReason, instructionLines: storedInstructions, monitorPromptLines: _noteLines, ...settingsWithoutPrompt } = settings;
   if (!verbose) delete settingsWithoutPrompt.legatusScheduleHistory;
   delete settingsWithoutPrompt.maintenance;
   delete settingsWithoutPrompt.curation;
@@ -6092,6 +6130,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
      `monitorPrompt` (#2030); every other answer carries its length, which is
      how a caller sees it is there. */
   const echoPrompt = verbose;
+  const noteOrigins = verbose ? seatTickNoteOrigins(settings) : [];
   /* The same rule for the other repeats: the stored reason is carried once,
      under `effective`, unless an expiry has already set the two apart, and the
      defaults block and the fence sentence are a verbose read's. */
@@ -6108,7 +6147,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
     settings: verbose ? { ...settingsWithoutPrompt, reason: storedReason, instructionLines: storedInstructions } : compactSettings,
     /* The stored note is an explicit read; its length acknowledges a write. The wake shows
        only a marked preview of a long note; this is the whole of it. */
-    ...(echoPrompt ? { monitorPrompt: storedPrompt } : {}),
+    ...(echoPrompt ? { monitorPrompt: storedPrompt, ...(noteOrigins.length ? { monitorPromptOrigins: noteOrigins } : {}) } : {}),
     /* Every order in force now, whole; null says the list could not be read. */
     ...(verbose ? { operatorOrders: seatOrders(project) } : {}),
     monitorPromptLength: storedPrompt?.length ?? 0,
@@ -10745,7 +10784,7 @@ export function viewerMcpBindings(
         if (refusal) throw new Error(refusal.error);
       } },
     ),
-    stage_report: (args) => unadmittedBeforeMutation(() => stageReport(args, domainDependencies)),
+    stage_report: (args, context) => unadmittedBeforeMutation(() => stageReport(args, domainDependencies, context)),
     recorded_check: Object.assign(async (args: McpToolArgs, context?: McpToolCallContext) => {
       const capability = callerCapability();
       if (!capability) throw new McpToolRefusal("recorded checks require an identified launch", { status: 403 });
@@ -10775,7 +10814,7 @@ export function viewerMcpBindings(
       if (!capability) throw new McpToolRefusal("recorded checks require an identified launch", { status: 403 });
       return capability;
     } }),
-    leave_lesson: (args) => leaveLesson(args, domainDependencies),
+    leave_lesson: (args, context) => leaveLessonWithAdmission(args, domainDependencies, context),
     curate_rules: Object.assign(async (args: McpToolArgs, context?: McpToolCallContext) => {
       try {
         const authority = await curatorApplyAuthority(args, domainDependencies);
@@ -10794,7 +10833,11 @@ export function viewerMcpBindings(
           if (saved) return curationOperationResult(saved);
           await withViewerOperation("memory.import.curation", () => waitForStateLock("memory.import.curate", () => {
             assertCurrent();
-            return applyCuration(authority.pass, args as unknown as CurationApply, undefined, { refreshKnownValues: false, operation });
+            try { return applyCuration(authority.pass, args as unknown as CurationApply, undefined, { refreshKnownValues: false, operation }); }
+            catch (error) {
+              if (error instanceof RoleMemoryRefusal) recordApplyRefusal(authority.pass.id, args.scopes);
+              throw error;
+            }
           }, { signal: context?.signal }));
           assertCurrent();
           // Ancillary maintenance is attempted once, outside the apply retry.

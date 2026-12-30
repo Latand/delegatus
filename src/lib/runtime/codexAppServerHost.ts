@@ -9,6 +9,7 @@ import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity"
 import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, type HostStopDiagnostic } from "./hostExit";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { engineMemoryOff } from "@/lib/memory/source";
+import { carriesRoleMemory, codexMemoryEvidence } from "./codexRoleMemory";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
 import type { LaunchedWorker } from "@/lib/agent/launchedWorker";
 import { codexNativeToolPolicy } from "@/lib/agent/operatorQuestionPolicy";
@@ -1326,6 +1327,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private readonly compactEvidenceTimeoutMs: number;
   private readonly shutdownGraceMs: number;
   private readonly eventStore: RuntimeEventStore;
+  /** An unverified resume must not produce a confirmed memory receipt. */
+  private unconfirmedRoleMemory = false;
+  get roleMemoryUnconfirmed(): boolean { return this.unconfirmedRoleMemory; }
   private readonly eventSync = new HostEventSync(
     seq => this.eventStore.pendingSync?.(this.identity.threadId, seq),
     error => {
@@ -1936,6 +1940,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       options.assertCurrent?.();
       /* Before the queue's head can start a turn, so the first turn of this
          run already reads it. */
+      if (threadId && !clean && !options.socketOwner && carriesRoleMemory(learnedInstructions)) {
+        provisional.unconfirmedRoleMemory = !await provisional.refreshRoleMemory(learnedInstructions, resumedTurns(result).length > 0);
+        if (provisional.unconfirmedRoleMemory) console.warn("[role-memory] Codex resume could not confirm the role memory block");
+        options.assertCurrent?.();
+      }
       if (noticeIntoHistory) await provisional.injectRunNotice(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       options.assertCurrent?.();
       if (threadId && !deliberatelyPaused && threadStatus(result)?.type === "idle") await provisional.recoverIdleNativeQueue();
@@ -2042,6 +2051,31 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       return;
     }
     if (this.imageInputSupport === "supported") this.setSessionStatus(this.engineStatus, this.activeFlags);
+  }
+
+  /** Acknowledging thread/resume does not put new instructions into the
+   * next model request. Refresh an idle thread before its queued work starts.
+   * A missing proof leaves the delivery unconfirmed without preventing
+   * recovery of the operator's conversation. */
+  private async refreshRoleMemory(text: string, hasTurns: boolean): Promise<boolean> {
+    const path = this.identity.path;
+    const prior = await codexMemoryEvidence(path, text, hasTurns);
+    if (prior === "current" || prior === "empty") return true;
+    if (prior !== "refresh" || this.injectCapability !== "supported" || !this.idleQueueRecoveryAllowed()) return false;
+    const update = "Use this current Delegatus role memory in place of earlier learned-rule blocks. Keep later operator corrections in force.\n\n" + text;
+    try {
+      await this.rpc("thread/inject_items", {
+        threadId: this.identity.threadId,
+        items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: update }] }],
+      }, this.requestTimeoutMs, true);
+    } catch {
+      // A lost reply can still mean the write reached history. Never resend.
+    }
+    for (const delay of [0, 25, 75, 150]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (await codexMemoryEvidence(path, text, true) === "current") return true;
+    }
+    return false;
   }
 
   /**

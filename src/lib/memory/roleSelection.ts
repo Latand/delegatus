@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { initializeStateCollectionsAsync, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
-import { blockLayout, renderLearnedRulesSelection } from "./roleRender";
+import { blockLayout, frozenBlock, renderLearnedRulesSelection } from "./roleRender";
+import { canonicalScope, roleMemoryCollection, type learnedRulesSnapshot } from "./roleStore";
+import { heldBack, mergeSurvivor, ruleExpired } from "./roleConsolidate";
+import { launchRuleRows, scopeMembershipRows } from "./roleViewSource";
 import { localLeftOutLine, storedLeftOutLine } from "./leftOutRules";
-import { roleMemoryCollection, type learnedRulesSnapshot } from "./roleStore";
 import type { MemoryEngineStart } from "./deliveryLedger";
 import type { RoleMemoryRule } from "./roleTypes";
 import metadata from "../../../package.json";
@@ -70,7 +72,7 @@ export function memorySelection(attempt: Attempt): RoleMemorySelection | null {
 }
 export function selectionCandidate(attempt: Attempt, snapshot: Snapshot): RoleMemorySelection {
   return { ...attempt, createdAt: new Date().toISOString(), release: process.env.DELEGATUS_HOT_STATE_RELEASE_REVISION ?? process.env.LLV_HOT_STATE_RELEASE_REVISION ?? metadata.version,
-    mode: "whole", shadow: false, selector: "whole", selectorVersion: "1", reason: "whole", scopes: snapshot.scopes.map(scope => scope.scope), block: snapshot.block,
+    mode: "whole", shadow: false, selector: "whole", selectorVersion: "2", reason: "all-active", scopes: snapshot.scopes.map(scope => scope.scope), block: snapshot.block,
     entries: snapshot.entries, scores: [], shadowIds: [], removed: [] };
 }
 /** Project the selected ids through the real byte-bounded renderer once. The
@@ -88,9 +90,11 @@ export function selectedSnapshot(snapshot: Snapshot, selection: Pick<ShadowSelec
 }
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 /** Only explicit withdrawal or loss of the exact stored text changes a block.
- * Moves, rewrites and all other archives retain the first start's content. */
+ * Moves, rewrites and all other archives retain the first start's content.
+ * Every later rendering of this row reuses the lines it already gave. */
 function withdrawn(row: RoleMemorySelection) {
-  const store = roleMemoryCollection();
+  const frozen = frozenBlock(row.block);
+  const currentRows = launchRuleRows(row.entries.flatMap(([index, id]) => scopeKind(row.scopes[index] ?? "") === "swarm" ? [] : [id]));
   const removed = [...row.removed];
   const scopes = row.scopes.map(scope => ({ scope, rules: [] as RoleMemoryRule[] }));
   // A layer or parent a curator changed since stays out of a frozen block.
@@ -103,34 +107,111 @@ function withdrawn(row: RoleMemorySelection) {
       removed.push({ id, reason: "unresolved", at: new Date().toISOString() });
       return false;
     }
-    const current = store?.get(`r:${id}`);
+    const current = currentRows.get(id);
     let reason: SelectionRemoval["reason"] | null = current?.kind === "rule" && current.reason === "deleted" ? "deleted" : null;
-    const versions = current?.kind === "rule" ? [current, ...(current.versions ?? []).map(version => store?.get(`r:${version}`))] : [];
-    const exact = versions.find(rule => rule?.kind === "rule" && hash(rule.rule) === digest);
+    // New full blocks usually reference the current wording. Reading all
+    // previous versions of every matching rule would stall the launch.
+    let exact = current?.kind === "rule" && hash(current.rule) === digest ? current : undefined;
+    if (!exact && !reason && current?.kind === "rule") {
+      for (const version of current.versions ?? []) {
+        const prior = roleMemoryCollection()?.get(`r:${version}`);
+        if (prior?.kind === "rule" && hash(prior.rule) === digest) { exact = prior; break; }
+      }
+    }
     if (exact?.kind !== "rule" || !scopes[index]) reason ??= "unresolved";
     if (reason) { removed.push({ id, reason, at: new Date().toISOString() }); return false; }
     scopes[index].rules.push({ ...exact as RoleMemoryRule, id, scope: row.scopes[index],
       ...(principles.has(id) ? { layer: "principle", parent: undefined } : { parent: layout.parents.get(id) }) });
     return true;
   });
-  return { scopes, row: entries.length === row.entries.length ? row : { ...row, block: renderLearnedRulesSelection(scopes, Infinity, {}, undefined, [], storedLeftOutLine(row.block)).block, entries,
+  return { scopes, frozen, currentRows, row: entries.length === row.entries.length ? row : { ...row, block: renderLearnedRulesSelection(scopes, Infinity, { frozen }, undefined, [], storedLeftOutLine(row.block)).block, entries,
     scores: row.scores.filter(([id]) => entries.some(([, retained]) => retained === id)), removed } };
 }
 
-/** Called inside ledger admission; every contender reads the row the single
- * state transaction kept. No network or asynchronous work holds this lock. */
+/** The rule that took over from a delivered one, or null while it still holds:
+ * its replacement, the rule that holds it back for now, or the standing rule
+ * that is back after a temporary one ended. */
+function successorOf(id: string, now: string, exceptions: ReadonlyMap<string, string>,
+  lookup: Parameters<typeof mergeSurvivor>[1]): string | null {
+  const delivered = lookup(id);
+  // An exception can itself be covered by a longer one: name the last.
+  const holding = (key: string) => {
+    const seen = new Set<string>();
+    for (; exceptions.has(key) && !seen.has(key); key = exceptions.get(key)!) seen.add(key);
+    return key;
+  };
+  // An ended exception may since have left the list; its standing rule is back.
+  if (delivered?.kind === "rule" && (delivered.state === "active" || delivered.state === "archived" && delivered.reason !== "contradicted" && ruleExpired(delivered, now))) {
+    if (exceptions.has(id)) return holding(id);
+    const standing = ruleExpired(delivered, now) ? (delivered.covers ?? []).map(key => mergeSurvivor(key, lookup)).find(row => row?.state === "active" && !ruleExpired(row, now)) : undefined;
+    return standing ? holding(standing.id) : null;
+  }
+  const seen = new Set<string>();
+  let current = mergeSurvivor(id, lookup);
+  while (current && current.state === "archived" && current.reason === "contradicted" && current.against && !seen.has(current.id)) {
+    seen.add(current.id);
+    current = mergeSurvivor(current.against, lookup);
+  }
+  return seen.size && current?.state === "active" && current.id !== id && !ruleExpired(current, now) ? current.id : null;
+}
+/** A resumed attempt keeps its first text; this one line tells it which of
+ * those rules no longer hold. It is added to this start and never stored. */
+function replacedNotice(scopes: readonly string[], entries: RoleMemorySelection["entries"], now: string,
+  currentRows: Map<string, RoleMemoryRule>): string {
+  if (!entries.length) return "";
+  // Reuse the exact rows read for withdrawal. Look up additional rules in a
+  // single query, even when every standing rule needs an exception check.
+  const active = scopeMembershipRows(scopes.filter(scope => scopeKind(scope) !== "swarm")).flatMap(row => row.active);
+  for (const [id, row] of launchRuleRows(active.filter(id => !currentRows.has(id)))) currentRows.set(id, row);
+  const lookup = (id: string) => currentRows.get(id) ?? roleMemoryCollection()?.get(`r:${id}`);
+  const exceptions = new Map<string, string>();
+  for (const id of active) {
+    const row = currentRows.get(id);
+    if (row?.state === "active") for (const covered of heldBack(row, now, lookup)) exceptions.set(covered, id);
+  }
+  // An old archive can name a rule that this attempt's levels never read.
+  const own = new Set(scopes.map(canonicalScope));
+  const pairs = [...new Set(entries.map(([, id]) => id))].flatMap(id => {
+    const successor = successorOf(id, now, exceptions, lookup), row = successor ? currentRows.get(successor) : undefined;
+    return row?.kind === "rule" && own.has(canonicalScope(row.scope)) ? [`${id} by ${successor}`] : [];
+  });
+  return pairs.length ? `\n\nReplaced since these rules were first given: ${pairs.join("; ")}. Follow the successor, and read it with search_memory by its id.` : "";
+}
+
+/** Prepare the full set only when there is no saved selection. Paired
+ * starts share one writer transaction and one read of the attempt row. */
+export function fullAttemptSelection(attempt: Attempt, read: () => Snapshot | undefined) {
+  return freeze(attempt, () => {
+    const snapshot = read();
+    return snapshot && { candidate: selectionCandidate(attempt, snapshot), snapshot };
+  }, SHADOW_BLOCK_MAX_BYTES);
+}
+
 export function frozenSelection(candidate: RoleMemorySelection, snapshot?: Snapshot, maxBytes = SHADOW_BLOCK_MAX_BYTES) {
+  return freeze(candidate, () => ({ candidate, snapshot }), maxBytes)!;
+}
+
+/** Called inside ledger admission. No network or asynchronous work holds this lock. */
+function freeze(attempt: Attempt, create: () => { candidate: RoleMemorySelection; snapshot?: Snapshot } | undefined, maxBytes: number) {
   const store = roleSelectionCollection();
   if (!store) throw Error("memory selection is not prepared");
   try { return store.boundedPatch(2, tx => {
-    const saved = tx.get(key(candidate));
+    const saved = tx.get(key(attempt));
     const existing = saved && !legacySelectionBypass(saved) ? saved : null;
-    let { row, scopes } = withdrawn(existing ?? candidate);
-    if (row.shadow || Buffer.byteLength(row.block) > maxBytes) {
+    const created = existing ? undefined : create();
+    const candidate = existing ?? created?.candidate;
+    if (!candidate) return undefined;
+    const snapshot = created?.snapshot;
+    const first = withdrawn(candidate), { frozen } = first;
+    let { row, scopes } = first;
+    // A new full attempt is frozen even when its block exceeds the old
+    // selection limit. A legacy selection keeps its original size policy.
+    const full = row.selector === "whole" && row.selectorVersion === "2" && row.reason === "all-active";
+    if (row.shadow || (!full && Buffer.byteLength(row.block) > maxBytes)) {
       // Retire persisted shadow rows too. Their chosen ids and exact historical
       // texts already exist; conversion needs no new decision or current rewrite.
       const selected = scopes.map(scope => ({ ...scope, rules: scope.rules.filter(rule => !row.shadow || row.selector === "whole" || row.shadowIds.includes(rule.id)) }));
-      const rendered = renderLearnedRulesSelection(selected, maxBytes, { engineMemoryOff: engineMemoryOff() }, alwaysOn(selected.flatMap(scope => scope.rules)), scopes.flatMap(scope => scope.rules), storedLeftOutLine(row.block));
+      const rendered = renderLearnedRulesSelection(selected, maxBytes, { engineMemoryOff: engineMemoryOff(), frozen }, alwaysOn(selected.flatMap(scope => scope.rules)), scopes.flatMap(scope => scope.rules), storedLeftOutLine(row.block));
       const ids = new Set(rendered.rules.map(rule => rule.id));
       row = { ...row, mode: row.selector, shadow: false, block: rendered.block, entries: row.entries.filter(([, id]) => ids.has(id)), scores: row.scores.filter(([id]) => ids.has(id)) };
       scopes = selected.map(scope => ({ ...scope, rules: scope.rules.filter(rule => ids.has(rule.id)) }));
@@ -144,8 +225,8 @@ export function frozenSelection(candidate: RoleMemorySelection, snapshot?: Snaps
       return next < 0 ? [] : [[next, id, digest] as [number, string, string]];
     });
     const delivered = { scopes: visible.map(scope => scope.scope), entries,
-      block: visible.length === scopes.length ? row.block : renderLearnedRulesSelection(visible, Infinity, { engineMemoryOff: engineMemoryOff() }, undefined, [], localLeftOutLine(row.block)).block };
-    return { block: delivered.block, scopes: !existing && snapshot ? snapshot.scopes.filter(scope => delivered.scopes.includes(scope.scope)) : delivered.scopes.map(scope => ({ scope, revisions: [] })),
+      block: visible.length === scopes.length ? row.block : renderLearnedRulesSelection(visible, Infinity, { engineMemoryOff: engineMemoryOff(), frozen }, undefined, [], localLeftOutLine(row.block)).block };
+    return { block: delivered.block + (existing ? replacedNotice(delivered.scopes, delivered.entries, new Date().toISOString(), first.currentRows) : ""), scopes: !existing && snapshot ? snapshot.scopes.filter(scope => delivered.scopes.includes(scope.scope)) : delivered.scopes.map(scope => ({ scope, revisions: [] })),
       rules: delivered.entries.map(([, id, hash]) => ({ id, hash })), entries: delivered.entries,
       reason: existing ? "frozen" : row.reason, shadowIds: row.shadowIds, removed: row.removed, evidence: row.evidence };
   }); } finally { store.close(); }

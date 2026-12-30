@@ -150,9 +150,9 @@ test("rule refresh neither clones unchanged histories nor reads retained pass au
     if (row?.kind === "scope" && Array.isArray(row.history)) histories += row.history.length;
     return clone(value);
   });
-  const held = store.curationCollection()!, get = held.get.bind(held);
+  const held = store.curationCollection()!, get = held.readRowIfChanged.bind(held);
   let passReads = 0;
-  const reading = spyOn(held, "get").mockImplementation(key => { if (key.startsWith("r:")) passReads++; return get(key); });
+  const reading = spyOn(held, "readRowIfChanged").mockImplementation((key, revision) => { if (key.startsWith("r:")) passReads++; return get(key, revision); });
   try {
     expect(store.curationStatus(PROJECT, NOW, SETTING)).toMatchObject({ newLessons: expected.newLessons, pressure: true, due: false });
     expect(histories).toBe(0);
@@ -690,10 +690,10 @@ for (const stop of ["cancel", "deadline"] as const) test(stop + " during depende
 test("a restarted panel cannot reuse counts derived from an older pass record", async () => {
   seed();
   const pass = store.claimPass({ project: PROJECT, repoDir: null, now: NOW, setting: SETTING })!;
-  const collection = store.curationCollection()!, get = collection.get.bind(collection);
+  const collection = store.curationCollection()!, get = collection.readRowIfChanged.bind(collection);
   let reads = 0, changed = false;
-  const hook = spyOn(collection, "get").mockImplementation(key => {
-    const row = get(key);
+  const hook = spyOn(collection, "readRowIfChanged").mockImplementation((key, revision) => {
+    const row = get(key, revision);
     // Panel selection reads the pass twice; count reconstruction reads it next.
     if (key === "r:" + pass.id && ++reads === 3) {
       changed = true;
