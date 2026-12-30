@@ -4314,6 +4314,7 @@ async function adoptStructuredHostsPass(
           const decision: StructuredHostClaimDecision = { refusal: null };
           const claimed = registry.claimStructuredHost(entry.key, owner, {
             allowUnhosted: true, reconnectCodex: socketOwner, requiredDelivery, decision,
+            managedListener: matchesManagedListener(latest, managedListeners.get(sessionKeyId(entry.key))),
           });
           if (decision.refusal === "work-settled") skippedHostKeys.add(sessionKeyId(entry.key));
           return claimed;
@@ -4744,6 +4745,20 @@ async function adoptStructuredHostsPass(
         const entry = registry.hostEntry(item.key);
         return !!entry && hasCurrentRegistration(entry, item.host);
       });
+      // Claiming the row advances the writer before Codex opens its socket.
+      // Hold promotion until that exact adapter can actually receive work.
+      for (const item of nextAdoptedHosts) {
+        const listener = managedListeners.get(sessionKeyId(item.key));
+        if (!listener || registry.hostEntry(item.key)?.pendingManagedListenerEpoch !== listener.epoch) continue;
+        await registry.deliveryWriteOrBusy({ label: "registry.publishManagedListener" }, () => {
+          assertActive();
+          const entry = registry.hostEntry(item.key);
+          if (!entry?.claimOwner || !hasCurrentRegistration(entry, item.host)
+            || !registry.publishManagedListener(item.key, entry.claimOwner, listener.epoch)) {
+            throw new Error("the managed listener changed before delivery registration");
+          }
+        });
+      }
     }
     const waitingContinuationHostKeys = new Set(checkout.waiting);
     if (client) {

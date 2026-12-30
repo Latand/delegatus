@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -12,14 +12,15 @@ import { candidateHandoffAdopted, candidateHandoffAtFence } from "@/runtime-host
 import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { createFakeDeliveryLedger, FakeEngineHost } from "./fixtures/fakeEngineHost";
+import { adoptCodexRegistryHosts } from "./registry";
 import { adoptStructuredHostsAtStartup } from "./startup";
-import { addStructuredRestartConversation, recipientDispatchPipeline, runtimeJournalClient, waitFor } from "./startupRecipient.fixture";
+import { addStructuredRestartConversation, recipientDispatchPipeline, runtimeJournalClient } from "./startupRecipient.fixture";
 import { startupRowRetries } from "./startupRowRetries";
 import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost } from "./structuredDeliveryController";
 
 test.skipIf(process.platform === "win32").each([
   "current", "already-ready", "paused", "other-epoch", "other-writer", "other-release", "unfenced",
-  "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass",
+  "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass", "retry-failed",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -27,7 +28,8 @@ test.skipIf(process.platform === "win32").each([
     const server = net.createServer(client => { client.on("error", () => {}); client.end(); });
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socket, resolve); });
     fs.chmodSync(socket, 0o600);
-    const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+    const retry = scenario === "retry" || scenario === "retry-failed";
+    const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: retry ? "sqlite" : "off" });
     const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
     const sessionId = randomUUID();
     const key = { engine: "codex" as const, sessionId };
@@ -42,7 +44,7 @@ test.skipIf(process.platform === "win32").each([
       status: "idle", sessionKey: sessionId, endpoint, pid: process.pid,
       processStartIdentity: identity.startIdentity, eventCursor: 0, protocolVersion: "fake-v1",
       activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null,
-    }), { onStateChange: () => () => {}, release: async () => {} });
+    }), { setWriterFence: () => {}, onStateChange: () => () => {}, release: async () => {} });
     try {
       const { conversation } = addStructuredRestartConversation(registry, directory, {
         sessionId, status: "idle", turn: "terminal", endpoint,
@@ -78,6 +80,7 @@ test.skipIf(process.platform === "win32").each([
       if (scenario === "missing-socket") fs.unlinkSync(socket);
       const timers: { run: () => void | Promise<void>; delay: number }[] = [];
       let claims = 0;
+      const observed: { completed: number; preserveQueue?: boolean; samePid: boolean }[] = [];
       const deferred = scenario === "second-pass" ? addStructuredRestartConversation(registry, directory,
         { sessionId: randomUUID(), status: "idle", turn: "terminal" }).conversation.id : undefined;
       let defer = true;
@@ -87,43 +90,38 @@ test.skipIf(process.platform === "win32").each([
           settled: new Set<string>(), deferred: new Set<string>(scenario === "deferred" ? [conversation.id] : deferred && defer ? [deferred] : []),
         }),
         schedule: (run, delay) => { timers.push({ run, delay }); return { unref() {} }; },
-        adopt: async (_received, optionsFor, _env, shouldAdopt = () => true, _progress, hooks) => {
+        adopt: async (received, optionsFor, env, shouldAdopt = () => true, progress, hooks) => {
           if (!shouldAdopt(read())) return [];
           if (scenario === "lost-socket") {
             fs.unlinkSync(socket);
             expect(await hooks!.claimHost!(read(), identity)).toBeNull();
             return [];
           }
-          const claimed = await hooks!.claimHost!(read(), identity);
-          expect(claimed?.structuredHost?.process).toEqual(identity);
-          expect(shouldAdopt(claimed!)).toBe(true);
-          claims++;
-          if (scenario === "retry" && claims === 1) {
-            hooks!.onFailure!(claimed!, new Error("initial connection closed"));
-            expect(registry.releaseStructuredHostClaim(key, claimed!.claimOwner!, claimed!.claimEpoch)).toBe(true);
-            return [];
-          }
-          if (scenario === "paused") expect((await optionsFor(claimed!)).preserveIdleQueue).toBe(true);
-          const item = { key, host: host as never };
-          hooks!.onAdopted!(item);
-          return [item];
+          return adoptCodexRegistryHosts(received, optionsFor, env, shouldAdopt, progress, {
+            ...hooks, admit: () => null,
+            adoptHost: async (_thread, options) => {
+              claims++;
+              const { completed } = candidateHandoffAdopted(census.hosts, readRows(), () => true);
+              observed.push({ completed, preserveQueue: options.preserveIdleQueue, samePid: options.socketOwner?.process.pid === identity.pid });
+              if (retry && (claims === 1 || scenario === "retry-failed")) throw new Error("initial connection closed");
+              return host as never;
+            },
+          });
         },
         adoptClaude: async () => [],
       });
-      if (scenario === "retry" || scenario === "second-pass") {
+      if (retry || scenario === "second-pass") {
         defer = false;
         const timer = timers.shift()!;
         expect(timer).toBeDefined();
-        if (scenario === "retry") {
+        if (retry) {
           expect(read().claimEpoch).toBe(4);
-          await Bun.sleep(timer.delay + 5);
-        }
-        await timer.run();
-        if (scenario === "retry") {
-          await waitFor(() => !startupRowRetries(registry).get(id) || timers.length > 0, 4000);
+          const due = spyOn(startupRowRetries(registry), "due").mockReturnValue(true);
+          try { await timer.run(); } finally { due.mockRestore(); }
           expect(claims).toBe(2);
           expect(read().claimEpoch).toBe(5);
         } else {
+          await timer.run();
           expect(claims).toBe(1);
           expect(read().claimEpoch).toBe(4);
         }
@@ -131,7 +129,9 @@ test.skipIf(process.platform === "win32").each([
       const expected = ["current", "already-ready", "paused", "retry", "second-pass"].includes(scenario);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });
-      if (scenario !== "retry") expect(adopted.filter(item => item.key.sessionId === sessionId)).toHaveLength(Number(expected));
+      expect(observed).toEqual(Array.from({ length: retry ? 2 : Number(expected) },
+        () => ({ completed: 0, preserveQueue: true, samePid: true })));
+      if (!retry) expect(adopted.filter(item => item.key.sessionId === sessionId)).toHaveLength(Number(expected));
       expect(hasStructuredDeliveryHost(key)).toBe(expected);
       expect(registry.conversation(conversation.id)?.turn.state).toBe("terminal");
       expect(ledger.writes).toEqual([]);

@@ -148,7 +148,7 @@ export class StartupRowRetries {
         }
         await withViewerOperation("runtime.startup-row", retry);
       });
-      void this.tail.catch(() => {}); // The caller records and reschedules failures.
+      return this.tail.catch(() => {}); // The caller records and reschedules failures.
     }, Math.max(INITIAL_MS, row.nextAt - Date.now())).unref?.();
   }
 

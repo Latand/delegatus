@@ -309,6 +309,8 @@ export interface AgentRegistryEntry {
   claimEpoch: number;
   claimOwner: string | null;
   pendingAction: "spawn" | "resume" | "handoff" | null;
+  /** A surviving socket is visible before the new writer has connected. */
+  pendingManagedListenerEpoch?: number;
   structuredHostOperationId?: string | null;
   /** Migration or stage replacement revoked this generation's writer. Its original custody stays
       recorded until native teardown has accounted for the process tree. */
@@ -12374,6 +12376,8 @@ export class AgentRegistry {
       allowUnhosted?: boolean;
       /** Reattach this exact native Codex listener after its writer died. */
       reconnectCodex?: { endpoint: string; process: ProcessIdentity };
+      /** Require publication to the delivery controller for a managed update. */
+      managedListener?: boolean;
       reclaimUnverifiedOwner?: boolean;
       setupHost?: StructuredHostColumns;
       setupEntry?: Pick<AgentRegistryEntry, "artifactPath" | "cwd" | "accountId" | "launchProfile">;
@@ -12459,6 +12463,8 @@ export class AgentRegistry {
       entry.claimOwner = requestedOwner;
       entry.claimEpoch += 1;
       entry.structuredHost = claimedHost;
+      if (options.managedListener && options.reconnectCodex) entry.pendingManagedListenerEpoch = entry.claimEpoch;
+      else delete entry.pendingManagedListenerEpoch;
       entry.updatedAt = now();
       if (!existing) {
         const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, entry);
@@ -12508,6 +12514,19 @@ export class AgentRegistry {
     });
   }
 
+  /** Only the registered owner can finish its own in-flight reconnect. */
+  publishManagedListener(key: SessionKey, owner: string, epoch: number): boolean {
+    return this.mutate((file) => {
+      const entry = file.entries[sessionKeyId(key)];
+      if (!entry?.structuredHost?.process || entry.claimOwner !== owner || entry.claimEpoch !== epoch
+        || entry.structuredHost.writerClaimEpoch !== epoch || entry.pendingManagedListenerEpoch !== epoch
+        || entry.structuredWriterRetired || entry.pendingAction === "handoff") return false;
+      delete entry.pendingManagedListenerEpoch;
+      entry.updatedAt = now();
+      return true;
+    });
+  }
+
   /** Releases a structured writer only while both ownership fences still match. */
   releaseStructuredHostClaim(key: SessionKey, owner: string, claimEpoch: number): boolean {
     invalidateAgentState(this.filename, key);
@@ -12518,6 +12537,7 @@ export class AgentRegistry {
         || entry.claimEpoch !== claimEpoch
         || entry.structuredHost.writerClaimEpoch !== claimEpoch) return false;
       entry.claimOwner = null;
+      delete entry.pendingManagedListenerEpoch;
       entry.updatedAt = now();
       return true;
     });

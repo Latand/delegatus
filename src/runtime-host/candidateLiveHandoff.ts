@@ -9,7 +9,8 @@ import type { HotStateAuthority } from "@/lib/state/hotStateAuthority";
 import { sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
 import { HANDOFF_BLOCKING_MARKERS, HANDOFF_PHASE_MAX_LENGTH } from "./deploymentHotState";
 
-type HostRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "structuredHost" | "hostExitProcess" | "pendingHostExits" | "structuredTerminationSurvivors" | "paneAgent" | "structuredWriterRetired">;
+type HostRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "pendingManagedListenerEpoch"
+  | "structuredHost" | "hostExitProcess" | "pendingHostExits" | "structuredTerminationSurvivors" | "paneAgent" | "structuredWriterRetired">;
 export type CandidateHandoffCensus = Record<string, number>;
 
 type HandoffRowSelection =
@@ -288,6 +289,7 @@ export function candidateHandoffBlockingHosts(
 function hasAdoptedHandoff(row: HostRow | undefined, epoch: number, owns: (owner: string, process: ProcessIdentity) => boolean) {
   const host = row?.structuredHost;
   return row?.claimOwner && (row.status === "live" || row.status === "idle")
+    && row.pendingManagedListenerEpoch !== row.claimEpoch
     && row.pendingAction !== "handoff" && Number.isSafeInteger(row.claimEpoch) && row.claimEpoch > epoch
     && host?.writerClaimEpoch === row.claimEpoch && host.process && owns(row.claimOwner, host.process);
 }
