@@ -13,6 +13,7 @@ import { startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, wit
 import { readStartupPendingOperationSet, startupPendingOperationSetDigest, type StartupOperationEvidence } from "./deploymentLedger";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
+import { managedListenerHandoff, matchesManagedListener, type ManagedListeners } from "./managedListenerHandoff";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
 import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys } from "./orphanedHostAlarm";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -2590,6 +2591,7 @@ export async function structuredStartupAdoptionFilter(
   lastEventByHost: Map<string, number | null> = new Map(),
   interruptedHostKeys: ReadonlySet<string> = new Set(),
   scope: ReadonlySet<string> | null = null,
+  managedListeners: ManagedListeners = new Map(),
 ): Promise<StartupAdoptionFilter> {
   const snapshot = prepared ?? await preparedStartupSnapshot(registry);
   const conversationsByCurrentEntry = new Map<string, AdoptionConversation>();
@@ -2622,7 +2624,7 @@ export async function structuredStartupAdoptionFilter(
   // SWC from moving the factory back into this scope during minification.
   return /*#__NOINLINE__*/ startupAdoptionPredicate(registry, { signals, conversationsByCurrentEntry, pendingDeliveryConversationIds, orchestratorRecoveries,
     orchestratorSeats, unreadableTranscriptHostKeys, settledStageConversationIds, deferredStageConversationIds,
-    lastEventByHost, interruptedHostKeys });
+    lastEventByHost, interruptedHostKeys, managedListeners });
 }
 
 function startupAdoptionPredicate(registry: AgentRegistry, facts: {
@@ -2636,6 +2638,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
   deferredStageConversationIds: ReadonlySet<string>;
   lastEventByHost: ReadonlyMap<string, number | null>;
   interruptedHostKeys: ReadonlySet<string>;
+  managedListeners: ManagedListeners;
 }): StartupAdoptionFilter {
   const { signals, conversationsByCurrentEntry, pendingDeliveryConversationIds, orchestratorRecoveries,
     orchestratorSeats, unreadableTranscriptHostKeys, settledStageConversationIds, deferredStageConversationIds,
@@ -2679,6 +2682,9 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
     }
     const conversationId = registry.canonicalConversationId(conversation.id);
     if (pendingWork(entry, includeDelivery)) return true;
+    // Even a completed stage can have a surviving socket in the deployment
+    // census. Reconnect that exact process without resuming its turn.
+    if (matchesManagedListener(entry, facts.managedListeners.get(sessionKeyId(entry.key)))) return true;
     // An idle current seat still needs its surviving native connection. This
     // reconnects its socket without launching a process or a continuation turn.
     if (entry.key.engine === "codex" && (entry.status === "idle" || entry.status === "live")
@@ -3732,6 +3738,8 @@ async function adoptStructuredHostsPass(
     assertActive();
   }
   const initialSnapshot = await preparedStartupSnapshot(registry);
+  const managedListeners = managedListenerHandoff(path.dirname(registry.filename), initialSnapshot);
+  for (const key of managedListeners.keys()) work.add(key);
   const orchestratorSeats = dependencies.orchestratorSeats ?? activeOrchestratorSeats;
   /* Capture hosted seat ownership before any awaited startup work can refresh
      a terminal transcript or reconcile away the predecessor host wrapper. */
@@ -4050,7 +4058,7 @@ async function adoptStructuredHostsPass(
     const unresolvedInterruptions = await settleInterruptions();
     const interruptionHostKeys = new Set(unresolvedInterruptions.map((obligation) => obligation.hostKey));
     const interruptedHostKeys = new Set(interruptionHostKeys);
-    const retainedRecoveryHostKeys = () => new Set([...orchestratorHostKeys, ...interruptedHostKeys]);
+    const retainedRecoveryHostKeys = () => new Set([...orchestratorHostKeys, ...interruptedHostKeys, ...managedListeners.keys()]);
     const changedCustody = startupPassState(registry).replacedHosts ??= new Map();
     const onReplacement = (key: SessionKey) => { changedCustody.set(sessionKeyId(key), key); };
     const inPass = (key: string) => !resumeDeferred || resumeDeferred.has(key);
@@ -4150,6 +4158,7 @@ async function adoptStructuredHostsPass(
       lastEventByHost,
       interruptedHostKeys,
       resumeDeferred,
+      managedListeners,
     );
     if (nextAdoptedHosts.length) {
       nextAdoptedHosts = await revalidateRetainedStartupHosts(registry, nextAdoptedHosts, retainedRecoveryHostKeys(), orchestratorSeats, onReplacement);
@@ -4662,6 +4671,7 @@ async function adoptStructuredHostsPass(
       lastEventByHost,
       interruptedHostKeys,
       resumeDeferred,
+      managedListeners,
     );
     assertActive();
     const finalHostKeys = new Set(nextAdoptedHosts.map((item) => sessionKeyId(item.key)));

@@ -1,0 +1,59 @@
+import fs from "node:fs";
+import path from "node:path";
+
+import type { AgentRegistryEntry, RegistryFile } from "@/lib/agent/registry";
+import { sessionKeyId } from "@/lib/agent/sessionKey";
+import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
+import { captureProcessIdentity, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { HOT_STATE_BACKEND, hotStateWriterRevision, readHotStateAuthority, readHotStateReleaseTarget } from "@/lib/state/hotStateAuthority";
+import { artifactKey } from "@/runtime-host/deploymentArtifacts";
+import { verifiedCodexSocketOwner } from "./codexSocketTransport";
+
+type Listener = { endpoint: string; process: ProcessIdentity; epoch: number };
+export type ManagedListeners = ReadonlyMap<string, Listener>;
+
+/** A deployment requests a writer for each live process it fenced. An idle
+ * listener may have no pending turn to select it during normal startup.
+ * Capture just its socket identity, never the registry snapshot. */
+export function managedListenerHandoff(directory: string, snapshot: RegistryFile): ManagedListeners {
+  const listeners = new Map<string, Listener>();
+  const target = readHotStateReleaseTarget(directory);
+  if (target?.hotStateBackend !== HOT_STATE_BACKEND || !("container" in target) || typeof target.container !== "string"
+    || !("artifactEvidence" in target) || target.artifactEvidence !== true || hotStateWriterRevision(directory) !== target.revision) return listeners;
+  const authority = readHotStateAuthority(directory);
+  // HTTP readiness can be published while structured startup reads its
+  // snapshot. Bind to the active writer and epoch throughout that window.
+  if (authority?.mode !== "sqlite" || authority.releaseRevision !== target.revision
+    || !authority.activationOwner?.bootEpoch || !authority.activationOwner.startIdentity
+    || !sameRecordedProcessIdentity(captureProcessIdentity(process.pid), authority.activationOwner)) return listeners;
+  const file = path.join(directory, "deployments", "artifact-evidence", artifactKey(target.container) + ".handoff.json");
+  let record;
+  try { record = JSON.parse(fs.readFileSync(file, "utf8")); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return listeners;
+    throw error;
+  }
+  if (record?.fenced !== true || record.revision !== target.revision || record.fenceEpoch !== authority.epoch - 1) return listeners;
+  for (const [key, epoch] of Object.entries(record.census?.hosts ?? {})) {
+    if (!key.startsWith("codex:") || typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) continue;
+    const entry = snapshot.entries[key];
+    const host = entry?.structuredHost;
+    if (entry?.claimOwner !== null || entry.claimEpoch !== epoch || sessionKeyId(entry.key) !== key || !host?.process?.bootEpoch) continue;
+    const listener = { endpoint: host.endpoint, process: host.process, epoch };
+    if (matchesManagedListener(entry, listener)) listeners.set(key, listener);
+  }
+  return listeners;
+}
+
+/** The adoption filter runs on both sides of claiming the same native
+ * socket. A replacement or a lost socket must never trigger a fresh launch. */
+export function matchesManagedListener(entry: AgentRegistryEntry, listener: Listener | undefined): boolean {
+  const host = entry.structuredHost;
+  if (!listener || entry.key.engine !== "codex" || entry.status !== "idle" || entry.pendingAction !== null
+    || host?.kind !== "codex-app-server" || host.activeTurnRef !== null || host.pendingAttention?.length !== 0
+    || host.writerClaimEpoch !== entry.claimEpoch || !host.process || host.endpoint !== listener.endpoint
+    || !sameRecordedProcessIdentity(host.process, listener.process) || !verifiedCodexSocketOwner(listener)) return false;
+  if (entry.claimOwner === null) return entry.claimEpoch === listener.epoch;
+  const owner = structuredClaimIdentity(entry.claimOwner);
+  return !!owner && entry.claimEpoch === listener.epoch + 1 && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner);
+}
