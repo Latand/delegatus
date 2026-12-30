@@ -1891,6 +1891,11 @@ function priorManagedStop(source: ViewerReleaseIdentity) {
   return file ? readManagedStop(file) : null;
 }
 
+function stopOutstanding(source: ViewerReleaseIdentity): boolean {
+  const stop = priorManagedStop(source);
+  return !!stop && !stop.refused && !stop.restartAdmitted;
+}
+
 async function retireProvisioningSource(
   source: ViewerReleaseIdentity,
   request: HotStateAuthority,
@@ -1931,6 +1936,7 @@ async function retireProvisioningSource(
       return JSON.parse(result) as ManagedContainerIdentity;
     },
     stop: id => stopManagedViewer(id, stopWithinFence, commandResult, managedStopPath(source)),
+    stopOutstanding: () => stopOutstanding(source),
     preserveNativeProcesses: async (owner, id) => {
       await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: withinFence(5_000, "native process preservation") });
     },
@@ -2081,10 +2087,11 @@ async function fenceCurrentSqliteRelease(
   try {
     return await checkpointHotStateFence(request, revision, deadline, legacy, retiringCandidate, () => { retired = true; });
   } catch (error) {
-    // Keep the fence only after the old writer has crossed its durable
-    // retirement boundary; before that, the still serving release retains its
-    // original authority and may retry its checkpoint.
-    if (!retired) restoreHotStateAuthority(stateDir, previous, request);
+    // An acknowledged exit and an unresolved stop both bar the old writer.
+    // Rollback reconciles the recorded ID under the original fence.
+    if (!retired && !(retiringCandidate && stopOutstanding(retiringCandidate))) {
+      restoreHotStateAuthority(stateDir, previous, request);
+    }
     throw error;
   }
 }
@@ -2563,7 +2570,9 @@ async function main(): Promise<unknown> {
       ? await checkpointHotStateFence(retainedIncumbentFence, previous.revision, checkpointFenceDeadline(),
         await legacyRollbackMirrorBudget(stateDir), previous)
       : await fenceCurrentSqliteRelease(candidate.revision, previous, candidate));
-    if (!alreadyServing && fence?.mode === "fencing") await requireProvisioningQuiescence(currentTarget, fence);
+    if (fence?.mode === "fencing" && (!alreadyServing || stopOutstanding(currentTarget))) {
+      await requireProvisioningQuiescence(currentTarget, fence);
+    }
     // A native writer can outlive both its Viewer and the pre-v1 deferral.
     // Check the kernel fences while the outgoing controller cannot dispatch.
     if (!alreadyServing || !authorityMatchesRelease(currentAuthority, previous)) {

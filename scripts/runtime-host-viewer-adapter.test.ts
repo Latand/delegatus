@@ -2657,7 +2657,7 @@ test.each([
           fs.writeFileSync(file, JSON.stringify({ ready, number: (boot?.number ?? 0) + 1 }));
           if (scenario === "changed-fence-during-restart" && action === "restart") changeFence();
         } else if (action === "container" && subcommand === "wait" && scenario === "pending-promotion-stop") {
-          if (args[0] !== id) process.exit(1);
+          if (args[0] !== id || authority.mode !== "fencing") process.exit(1);
           fs.unlinkSync(file);
           console.log("137");
         } else if (action === "container" && subcommand === "inspect") {
@@ -2712,6 +2712,7 @@ test.each([
         const outgoing = scenario === "outgoing-fenced" ? candidate : previous;
         initializeHotStateFixture(directory, outgoing);
         publishHotStateAuthority(directory, "fencing", outgoing.revision, {
+          ...(scenario === "pending-promotion-stop" ? { activationOwner: { pid: 2_147_483_647, startIdentity: "2147483647:1" } } : {}),
           checkpoint: { acknowledgedAt: "2026-01-01T00:00:01Z", revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
         });
         if (alreadyFailed) {
@@ -3471,12 +3472,42 @@ exit 1
     const completed = state === "exited" || state === "late";
     expect(result.code).toBe(completed ? 0 : 1);
     expect(result.target).toEqual(completed ? candidate : from);
+    if (!completed) expect(result.authority?.mode).toBe(state.startsWith("refused") ? "sqlite" : "fencing");
     if (state.startsWith("refused")) expect(result.stderr).toContain("already refused");
     else expect(result.dockerCalls.some(line => line.startsWith("container inspect"))).toBe(true);
     expect(result.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop --time 5 ${id}`]);
     expect(result.dockerCalls.filter(line => line.startsWith("container wait"))).toEqual(
       state === "running" || state === "late" ? [`container wait ${id}`] : [],
     );
+  },
+);
+
+test.skipIf(process.platform !== "linux").each([true, false])(
+  "managed retirement resumes a held writer only after a definitive refusal (outstanding=%s)", async outstanding => {
+    const { retireFencedManagedViewer } = await import("../src/runtime-host/managedRetirement");
+    const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
+    const identity = captureProcessIdentity(child.pid);
+    const held = () => fs.readFileSync(`/proc/${identity.pid}/status`, "utf8").includes("T (stopped)");
+    const id = "b".repeat(64);
+    try {
+      await expect(retireFencedManagedViewer(release, identity, {
+        inspect: async () => ({ id, image: release.image, revision: release.revision, managed: "1", running: true }),
+        ownsContainer: () => true, fenceStands: () => true,
+        preserveNativeProcesses: async () => {
+          expect(signalFixtureIdentity(identity, "SIGSTOP")).toBe(true);
+          for (let n = 0; !held() && n < 100; n++) await Bun.sleep(5);
+          expect(held()).toBe(true);
+        },
+        recordBoundary: async () => {},
+        stop: async () => { throw new Error("stop did not complete"); },
+        stopOutstanding: () => outstanding,
+      })).rejects.toThrow("stop did not complete");
+      for (let n = 0; !outstanding && held() && n < 100; n++) await Bun.sleep(5);
+      expect(held()).toBe(outstanding);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
   },
 );
 
