@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { dirname } from "node:path";
-import { managedListenerHandoff } from "./managedListenerHandoff";
+import { managedListenerHandoff, matchesManagedListener, SETTLED_STAGE_ATTEMPT_STATES } from "./managedListenerHandoff";
 import { withHostStopOrigin } from "./hostExit";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
@@ -717,9 +717,12 @@ async function recoverCandidate(
             assertPipelineTurnAllowed(current!.conversationId, registry);
           };
           authorize();
+          let settledAttempt = false;
           const claim = await withPipelineStartupAdmission(async available => {
             if (!available) throw new StructuredRecoveryHeldForUpdateError("pipeline authority is unavailable for native reconnect");
             const owners = await loadPipelineOwnershipForStartupAsync(recipient.ids,new Set(recipient.conversationIds),recipient);
+            settledAttempt = owners.some(row => row.attempts.some(attempt =>
+              pipelineStartupAttemptMatches(attempt, recipient) && SETTLED_STAGE_ATTEMPT_STATES.has(attempt.state)));
             if (owners.some(row => row.survivors.some(identity => processIdentityStatus(identity) !== "dead")
               || row.attempts.some(attempt => pipelineStartupAttemptMatches(attempt,recipient) && attempt.suspended))) {
               throw new StructuredRecoveryHeldForUpdateError("recipient pipeline custody is unresolved for native reconnect");
@@ -735,6 +738,9 @@ async function recoverCandidate(
               // startup sweep. Its writer must pass the same publication check.
               const listener = managedListenerHandoff(dirname(registry.filename), snapshot)
                 .get(sessionKeyId(current!.key));
+              if (listener && !matchesManagedListener(snapshot.entries[sessionKeyId(current!.key)]!, listener)) {
+                throw new StructuredRecoveryHeldForUpdateError("managed socket could not be verified for reconnect");
+              }
               return registry.claimStructuredHost(current!.key, owner, {
                 allowUnhosted: true, reconnectCodex: socketOwner, managedListener: listener,
               });
@@ -759,8 +765,13 @@ async function recoverCandidate(
               // initialization. A current seat or an earlier acknowledged
               // submission at the observed native head can still resume.
               const operationId = request.operationId;
-              const canRecoverIdleQueue = claim.pendingManagedListenerEpoch === claim.claimEpoch && operationId
+              const canRecoverIdleQueue = claim.pendingManagedListenerEpoch === claim.claimEpoch
                 ? (nativeHead?: string) => {
+                    // The final native dispatch occurs after initialization.
+                    // Keep the recipient's lease evidence current here too.
+                    if (settledAttempt) return false;
+                    authorize();
+                    if (!operationId) return true;
                     const ids = conversationIdsResolvingTo(registry.startupHostSnapshot(claim.key), current!.conversationId);
                     if (activeOrchestratorSeats().some(seat => seat.state === "active"
                       && ids.some(id => id === seat.conversationId))) return true;

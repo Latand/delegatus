@@ -21,6 +21,7 @@ type Listener = {
   epoch: number;
 };
 export type ManagedListeners = ReadonlyMap<string, Listener>;
+export const SETTLED_STAGE_ATTEMPT_STATES: ReadonlySet<string> = new Set(["passed", "failed", "needs_decision", "skipped"]);
 
 function deadWriter(claim: string): boolean {
   const writer = structuredClaimIdentity(claim);
@@ -73,7 +74,7 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
     const retained = previous?.get(key);
     if (retained?.activation === activation && retained.fenceClaim === epoch) {
       // A retry scoped to a different row has no snapshot of this key.
-      if (!entry || matchesManagedListener(entry, retained) || awaitingPublication(entry, retained)) {
+      if (!entry || matchesListenerRecord(entry, retained) || awaitingPublication(entry, retained)) {
         listeners.set(key, retained);
         continue;
       }
@@ -96,7 +97,9 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
     }
     // Forced retirement can leave the exact former writer in the row.
     if (entry.claimOwner !== null && !deadWriter(entry.claimOwner)) continue;
-    if (matchesManagedListener(entry, listener)) listeners.set(key, listener);
+    // This is an obligation, not permission to attach. An unavailable
+    // socket here must not turn a later reconnect into an ordinary launch.
+    if (matchesListenerRecord(entry, listener)) listeners.set(key, listener);
   }
   // Retry an unavailable journal only when a socket needs an admission
   // decision. A definitive miss above also skips old census files on disk.
@@ -114,26 +117,29 @@ function awaitingPublication(entry: AgentRegistryEntry, listener: Listener): boo
     && entry.claimEpoch === listener.epoch && entry.pendingManagedListenerEpoch === listener.epoch
     && recordedListenerClaim(entry, listener.activation, listener.fenceClaim)
     && host?.writerClaimEpoch === listener.epoch && host.endpoint === listener.endpoint && !!host.process
-    && sameRecordedProcessIdentity(host.process, listener.process) && verifiedCodexSocketOwner(listener);
+    && sameRecordedProcessIdentity(host.process, listener.process);
 }
 
 export function pendingListenerPublication(entry: AgentRegistryEntry, listener: Listener): boolean {
   return entry.claimEpoch >= listener.epoch && awaitingPublication(entry, { ...listener, epoch: entry.claimEpoch });
 }
 
-/** The adoption filter runs on both sides of claiming the same native
- * socket. A replacement or a lost socket must never trigger a fresh launch. */
-export function matchesManagedListener(entry: AgentRegistryEntry, listener: Listener | undefined): boolean {
+function matchesListenerRecord(entry: AgentRegistryEntry, listener: Listener | undefined): boolean {
   const host = entry.structuredHost;
   if (!listener || entry.key.engine !== "codex" || (entry.status !== "idle" && entry.status !== "live") || entry.pendingAction !== null
     || host?.kind !== "codex-app-server"
     || host.writerClaimEpoch !== entry.claimEpoch || !host.process || host.endpoint !== listener.endpoint
-    || !sameRecordedProcessIdentity(host.process, listener.process) || !verifiedCodexSocketOwner(listener)) return false;
+    || !host.endpoint.startsWith("codex-unix:") || !sameRecordedProcessIdentity(host.process, listener.process)) return false;
   if (entry.claimEpoch !== listener.epoch) return false;
   if (entry.claimOwner === null) return true;
   if (entry.claimOwner === listener.predecessor) return deadWriter(entry.claimOwner);
   const owner = structuredClaimIdentity(entry.claimOwner);
   return !!owner && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner);
+}
+
+/** Verify the live socket on both sides of the writer claim. */
+export function matchesManagedListener(entry: AgentRegistryEntry, listener: Listener | undefined): boolean {
+  return !!listener && matchesListenerRecord(entry, listener) && verifiedCodexSocketOwner(listener);
 }
 
 /** A failed addressed reconnect can advance a passive row before selection.
@@ -146,10 +152,10 @@ export function managedListenerEligible(entry: AgentRegistryEntry, listener: Lis
   const idle = entry.status === "idle" && entry.structuredHost?.activeTurnRef === null
     && entry.structuredHost.pendingAttention?.length === 0;
   if (!idle && !recordedListenerClaim(entry, listener.activation, listener.fenceClaim)) return false;
-  if (entry.claimEpoch === listener.epoch) return matchesManagedListener(entry, listener);
+  if (entry.claimEpoch === listener.epoch) return matchesListenerRecord(entry, listener);
   return entry.claimEpoch > listener.epoch && entry.claimOwner === null
     && recordedListenerClaim(entry, listener.activation, listener.fenceClaim)
-    && matchesManagedListener(entry, { ...listener, epoch: entry.claimEpoch });
+    && matchesListenerRecord(entry, { ...listener, epoch: entry.claimEpoch });
 }
 
 /** A failed socket open releases the writer without rolling back its epoch.
@@ -157,7 +163,7 @@ export function managedListenerEligible(entry: AgentRegistryEntry, listener: Lis
 export function rememberManagedClaim(listeners: ManagedListeners, claimed: AgentRegistryEntry): void {
   const listener = listeners.get(sessionKeyId(claimed.key));
   if (listener && claimed.claimOwner && claimed.claimEpoch === listener.epoch + 1
-    && matchesManagedListener(claimed, { ...listener, epoch: claimed.claimEpoch })) listener.epoch = claimed.claimEpoch;
+    && matchesListenerRecord(claimed, { ...listener, epoch: claimed.claimEpoch })) listener.epoch = claimed.claimEpoch;
 }
 
 /** An addressed send may have attempted the same reconnect since the

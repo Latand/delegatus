@@ -3536,20 +3536,24 @@ test.each([
 ])("managed Viewer stop $stop and confirmation $wait ($failure)", async ({ stop, wait, failure }) => {
   const id = "a".repeat(64);
   const calls: string[][] = [];
+  const clock = confirmationClock();
   const stopped = stopManagedViewer(id, ceiling => {
     if (calls.length && !wait) throw new Error("fence expired");
-    return Math.min(ceiling, 25_000 - calls.length * 20_000);
+    return Math.min(ceiling, 25_000 - clock.now());
   }, async (argv, options) => {
     calls.push(argv);
-    expect(options?.timeoutMs).toBe(calls.length === 1 ? 20_000 : 5_000);
+    expect(options?.timeoutMs).toBe(calls.length === 1 ? 20_000 : 2_500);
+    if (argv[2] === "inspect") return { code: 1, stdout: "", stderr: "No such container", timedOut: false };
     const outcome = calls.length === 1 ? stop : wait;
+    if (outcome === "timeout") await clock.sleep(options!.timeoutMs!);
     return { code: outcome === "ok" ? 0 : 1, timedOut: outcome === "timeout",
       stdout: argv[2] === "wait" ? "137" : id, stderr: outcome === "refused" ? argv[2] + " refused" : "" };
-  });
+  }, undefined, 5, { clock });
   if (failure) await expect(stopped).rejects.toThrow(failure);
   else await stopped;
   const commands = [["docker", "container", "stop", "--time", "5", id]];
   if (wait) commands.push(["docker", "container", "wait", id]);
+  if (wait === "timeout") commands.push(["docker", "container", "inspect", "--format", "{{.Id}} {{.State.Status}}", id]);
   expect(calls).toEqual(commands);
 });
 
@@ -3557,9 +3561,10 @@ test("managed Viewer stop reports a lost response and the failed observation tog
   const calls: string[] = [];
   await expect(stopManagedViewer("f".repeat(64), limit => limit, async argv => {
     calls.push(argv[2]!);
+    if (argv[2] === "inspect") return { code: 1, stdout: "", stderr: "No such container", timedOut: false };
     return { code: 1, stdout: "", stderr: argv[2] === "stop" ? "unexpected EOF" : "", timedOut: argv[2] === "wait" };
   })).rejects.toThrow(/unexpected EOF.*timed out waiting/);
-  expect(calls).toEqual(["stop", "wait"]);
+  expect(calls).toEqual(["stop", "wait", "inspect"]);
 });
 
 test("managed Viewer stop confirms exit in the same attempt after reading the reply throws", async () => {
@@ -3594,6 +3599,29 @@ function confirmationClock() {
   let elapsed = 0;
   return { now: () => elapsed, wall: () => 1_800_000_000_000 + elapsed, sleep: async (ms: number) => { elapsed += ms; } };
 }
+
+test.each(["exited", "running", "replaced"] as const)("managed Viewer stop checks the original ID after a hung wait (%s)", async status => {
+  const id = "b".repeat(64);
+  const calls: string[] = [];
+  const clock = confirmationClock();
+  const attempt = stopManagedViewer(id, limit => limit, async (argv, options) => {
+    expect(argv.at(-1)).toBe(id);
+    calls.push(argv[2]!);
+    const budget = options!.timeoutMs!;
+    if (argv[2] !== "inspect") {
+      await clock.sleep(budget);
+      return { code: 137, stdout: "", stderr: "lost response", timedOut: true };
+    }
+    expect(budget).toBeGreaterThan(0);
+    expect(clock.now() + budget).toBeLessThanOrEqual(30_000);
+    return { code: 0, stdout: status === "replaced" ? "a".repeat(64) + " exited" : id + " " + status, stderr: "", timedOut: false };
+  }, undefined, 5, { clock });
+  if (status === "exited") await attempt;
+  else await expect(attempt).rejects.toThrow(status === "running" ? "Timed out observing" : "identity is unverifiable");
+  expect(calls.slice(0, 3)).toEqual(["stop", "wait", "inspect"]);
+  expect(calls.slice(2).every(command => command === "inspect")).toBeTrue();
+  expect(clock.now()).toBe(status === "running" ? 30_000 : 25_000);
+});
 
 test.each(["unexpected EOF", "failed to read the server response", "connection reset by peer"])(
   "managed Viewer stop observes delayed exit after both replies disconnect (%s)", async detail => {
@@ -3799,6 +3827,33 @@ test.each(["late", "lost", "resume", "present"] as const)("retirement cleanup re
   const candidate = { ...release, artifactEvidence: true, hotStateBackend: HOT_STATE_BACKEND };
   const old = { id, image: candidate.image, revision: candidate.revision, managed: "1", status: "running", startedAt: "2026-01-01T00:00:00Z" };
   const file = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(candidate.container));
+  const clock = path.join(sandbox, "clock.ts");
+  const timed = mode === "late" || mode === "present";
+  // Only charge the removal once the fake daemon has seen it. No part
+  // of the adapter's simulated deadline depends on scheduling the shell.
+  if (timed) fs.writeFileSync(clock, `
+    import fs from "node:fs";
+    const log = process.env.FAKE_DOCKER_LOG;
+    const spawn = Bun.spawn.bind(Bun), schedule = globalThis.setTimeout;
+    let elapsed = 0, removing = false;
+    Object.defineProperty(performance, "now", { value: () => elapsed });
+    Bun.sleep = async ms => { elapsed += ms; };
+    Bun.spawn = (argv, options) => {
+      removing = Array.isArray(argv) && argv.includes("container") && argv.includes("rm");
+      return spawn(argv, options);
+    };
+    globalThis.setTimeout = (expire, ms, ...args) => {
+      if (!removing) return schedule(expire, ms, ...args);
+      removing = false;
+      const admit = () => {
+        if (!fs.existsSync(log + ".waiting")) return schedule(admit, 5);
+        fs.writeFileSync(log + ".timeout", String(ms));
+        elapsed += ms;
+        expire(...args);
+      };
+      return schedule(admit, 0);
+    };
+  `);
   const dockerScript = `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
@@ -3817,7 +3872,7 @@ case "$1 $2" in
     echo '${JSON.stringify(old)}' ;;
   "container rm")
     if [ "${mode}" != "present" ]; then touch "$FAKE_DOCKER_LOG.removed"; fi
-    ${mode === "late" || mode === "present" ? "exec sleep 60" : "echo 'unexpected EOF' >&2; exit 1"} ;;
+    ${timed ? 'touch "$FAKE_DOCKER_LOG.waiting"; exec sleep 60' : "echo 'unexpected EOF' >&2; exit 1"} ;;
   "image rm") exit 0 ;;
   *) exit 1 ;;
 esac
@@ -3832,13 +3887,14 @@ esac
   };
   const result = await runAction({
     sandbox, preserveSandbox: true, dockerScript, setupState,
-    environment: { LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS: "12500" },
+    environment: { LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS: "12500", ...(timed ? { BUN_OPTIONS: `--preload=${clock}` } : {}) },
     action: mode === "resume" ? "retain-only" : "retire",
     input: mode === "resume" ? { releases: [
       { ...release, container: "viewer-serving", image: "viewer:other" }, { ...release, container: "viewer-backup", image: "viewer:old" },
     ] } : { release: candidate },
   });
   expect(result.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(mode === "resume" ? [] : [`container rm -f ${id}`]);
+  if (timed) expect(fs.readFileSync(path.join(sandbox, "docker.log.timeout"), "utf8")).toBe("2500");
   if (mode === "present") {
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("timed out");
@@ -4278,7 +4334,7 @@ test("managed Viewer stop confirmation inherits the first adapter's deadline", a
     }
   `], { stdout: "pipe", stderr: "pipe" });
   expect(child.exitCode, child.stderr.toString()).toBe(0);
-  expect(child.stdout.toString().trim().split("\n")).toEqual(["wait 1000", "expired"]);
+  expect(child.stdout.toString().trim().split("\n")).toEqual(["wait 500", "expired"]);
 });
 
 test("managed Viewer stop carries an outstanding request across deployment IDs for the same activation", async () => {
@@ -4291,6 +4347,7 @@ test("managed Viewer stop carries an outstanding request across deployment IDs f
   const calls: string[] = [];
   const run = async (args: string[]) => {
     calls.push(args[2]!);
+    if (args[2] === "inspect") return { code: 1, stdout: "", stderr: "No such container", timedOut: false };
     return { code: 1, stdout: "", stderr: "unexpected EOF", timedOut: args[2] === "wait" };
   };
   await expect(stopManagedViewer(id, ms => ms, run, first, 5, { activation })).rejects.toThrow("timed out waiting");
@@ -4298,7 +4355,7 @@ test("managed Viewer stop carries an outstanding request across deployment IDs f
   const deadlineMs = Date.now() - 100;
   fs.writeFileSync(first, JSON.stringify({ ...original, deadlineMs }));
   await expect(stopManagedViewer(id, ms => ms, run, second, 5, { activation })).rejects.toThrow("timed out waiting");
-  expect(calls).toEqual(["stop", "wait"]);
+  expect(calls).toEqual(["stop", "wait", "inspect"]);
   expect(JSON.parse(fs.readFileSync(second, "utf8"))).toMatchObject({ id, deadlineMs });
 });
 

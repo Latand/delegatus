@@ -2348,21 +2348,24 @@ async function waitForManagedStop(
 ): Promise<void> {
   reportAdapterPhase(adapterAction, "waiting for Docker to confirm the managed Viewer stop");
   const remaining = remainingStopBudget(deadlineMs, started, clock);
-  const timeoutMs = withinFence(remaining, "managed Viewer stop confirmation");
-  const until = clock.now() + timeoutMs;
+  const windowMs = withinFence(remaining, "managed Viewer stop confirmation");
+  const until = clock.now() + windowMs;
+  // The wait stream itself can hang after teardown. Leave one inspection
+  // within this same window, including when resuming a short deadline.
+  const timeoutMs = windowMs - Math.min(PROBE_TIMEOUT_MS, Math.floor(windowMs / 2));
   let wait;
   try { wait = await run(["docker", "container", "wait", id], { timeoutMs }); }
   catch (error) {
     wait = { code: -1, timedOut: false, stderr: error instanceof Error ? error.message : "lost Docker wait reply" };
   }
-  if (wait.timedOut) throw new Error("timed out waiting for Docker to confirm the managed Viewer stop");
-  if (wait.code === 0) return;
+  if (!wait.timedOut && wait.code === 0) return;
   // A broken wait connection says nothing about whether teardown is still
   // in progress. Observe the same ID within the original wait window. The
   // caller still checks name, writer death and the release fence.
   const refused = (message: string) => /wait refused|permission denied|operation not permitted|access denied|authorization denied|forbidden|no such (container|object)/i.test(message);
-  const failure = (wait.stderr || "docker container wait failed").slice(0, 220);
-  if (refused(failure)) throw new Error(failure);
+  if (refused(wait.stderr)) throw new Error(wait.stderr.slice(0, 220));
+  const failure = wait.timedOut ? "timed out waiting for Docker to confirm the managed Viewer stop"
+    : (wait.stderr || "docker container wait failed").slice(0, 220);
   const left = () => Math.floor(Math.min(deadlineMs - clock.wall(), until - clock.now(), MANAGED_STOP_BUDGET_MS - (clock.now() - started)));
   for (let ms = left(); ms > 0; ms = left()) {
     const budget = withinFence(Math.min(PROBE_TIMEOUT_MS, ms), "managed Viewer exit inspection");

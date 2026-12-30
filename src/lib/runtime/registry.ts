@@ -1661,6 +1661,9 @@ export async function adoptCodexRegistryHosts(
   dependencies: {
     adoptHost?: (sessionId: string, options: CodexAppServerHostOptions) => Promise<CodexAppServerHost>;
     onAdopted?: (item: AdoptedCodexHost) => void;
+    /** A deployment census can require this exact socket even when a
+        delivery would ordinarily allow retiring an unreachable orphan. */
+    reconnectOnly?: { has(key: string): boolean };
     onFailure?: (entry: AgentRegistryEntry, error: unknown) => void;
     claimHost?: (entry: AgentRegistryEntry, owner: ProcessIdentity) => Promise<AgentRegistryEntry | null>;
     /** The ownership check before `adopt`; production resolves the tasks. */
@@ -1696,6 +1699,7 @@ export async function adoptCodexRegistryHosts(
             signalDomain: current.structuredHost.signalDomain, signalBoundary: current.structuredHost.signalBoundary,
             supportProcesses: current.structuredHost.supportProcesses,
           } : undefined;
+        if (!socketOwner && dependencies.reconnectOnly?.has(sessionKeyId(entry.key))) return;
         if (!socketOwner && current.structuredHost.process && processIdentityStatus(current.structuredHost.process) === "alive") {
           if (!settledOrphanWithPendingDelivery(registry, current)
             || !await stopSettledOrphanForPendingDelivery(registry, current, dependencies.orphanStop,
