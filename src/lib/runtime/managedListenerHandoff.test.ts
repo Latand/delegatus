@@ -24,8 +24,8 @@ import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost } from "./struct
 test.skipIf(process.platform === "win32").each([
   "current", "already-ready", "paused", "other-epoch", "other-writer", "other-release", "unfenced",
   "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass", "retry-failed",
-  "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "missing-launch",
-  "interrupted-claim", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass", "active-seat",
+  "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "settled-send", "missing-launch",
+  "interrupted-claim", "interrupted-publication", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass", "active-seat",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -35,7 +35,8 @@ test.skipIf(process.platform === "win32").each([
     fs.chmodSync(socket, 0o600);
     const retry = scenario === "retry" || scenario === "retry-failed";
     const interrupted = ["interrupted-claim", "replaced-socket", "completed-promotion"].includes(scenario);
-    const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: retry || interrupted ? "sqlite" : "off" });
+    const interruptPublication = scenario === "interrupted-publication";
+    const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: retry || interrupted || interruptPublication ? "sqlite" : "off" });
     const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true });
     const sessionId = randomUUID();
     const key = { engine: "codex" as const, sessionId };
@@ -46,11 +47,12 @@ test.skipIf(process.platform === "win32").each([
     const previousRevision = process.env[HOT_STATE_RELEASE_REVISION_ENV];
     const previousState = process.env.LLV_STATE_DIR;
     process.env.LLV_STATE_DIR = directory;
+    let releases = 0;
     const host = Object.assign(new FakeEngineHost(ledger, {
       status: "idle", sessionKey: sessionId, endpoint, pid: process.pid,
       processStartIdentity: identity.startIdentity, eventCursor: 0, protocolVersion: "fake-v1",
       activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null,
-    }), { setWriterFence: () => {}, onStateChange: () => () => {}, release: async () => {} });
+    }), { setWriterFence: () => {}, onStateChange: () => () => {}, release: async () => { releases++; } });
     try {
       const { conversation, artifactPath } = addStructuredRestartConversation(registry, directory, {
         sessionId, status: "idle", turn: "terminal", endpoint,
@@ -58,7 +60,7 @@ test.skipIf(process.platform === "win32").each([
       });
       if (scenario !== "active-seat") registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
         slot: "build:1", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
-      const guarded = scenario === "guarded-pause" || scenario === "missing-launch";
+      const guarded = scenario === "guarded-pause" || scenario === "settled-send" || scenario === "missing-launch" || interruptPublication;
       const paused = scenario === "paused" || guarded || interrupted;
       const worktree = path.join(directory, "repo-pipeline-paused");
       if (paused) {
@@ -152,6 +154,8 @@ test.skipIf(process.platform === "win32").each([
       const deferred = scenario === "second-pass" || scenario === "late-pass" ? addStructuredRestartConversation(registry, directory,
         { sessionId: randomUUID(), status: "idle", turn: "terminal" }).conversation.id : undefined;
       let defer = true;
+      let interrupt = interruptPublication;
+      const send = scenario === "settled-send" ? registry.holdDelivery(conversation.id, "in flight", "settled-at-claim") : null;
       const start = () => adoptStructuredHostsAtStartup({
         registry, client: runtimeJournalClient(journal), resolveCodexOwner: () => null,
         orchestratorSeats: () => scenario === "active-seat" ? [activeSeat("current", 1, conversation.id, artifactPath)] : [],
@@ -161,6 +165,7 @@ test.skipIf(process.platform === "win32").each([
         schedule: (run, delay) => { timers.push({ run, delay }); return { unref() {} }; },
         adopt: async (received, optionsFor, env, shouldAdopt = () => true, progress, hooks) => {
           if (!shouldAdopt(read())) return [];
+          if (send) registry.recordDeliveryOutcome(send.id, "delivered");
           if (scenario === "lost-socket") {
             fs.unlinkSync(socket);
             expect(await hooks!.claimHost!(read(), identity)).toBeNull();
@@ -177,8 +182,19 @@ test.skipIf(process.platform === "win32").each([
             },
           });
         },
-        adoptClaude: async () => [],
+        adoptClaude: async () => {
+          if (interrupt) {
+            interrupt = false;
+            throw new Error("interrupted after Codex bind");
+          }
+          return [];
+        },
       });
+      if (interruptPublication) {
+        await expect(start()).rejects.toThrow("interrupted after Codex bind");
+        expect(read().pendingManagedListenerEpoch).toBe(4);
+        expect(candidateHandoffAdopted(census.hosts, readRows(), () => true)).toEqual({ completed: 0, total: 1 });
+      }
       if (scenario === "ledger-retry") {
         const previous = process.env.LLV_RUNTIME_JOURNAL;
         process.env.LLV_RUNTIME_JOURNAL = path.join(directory, "missing-journal.sqlite");
@@ -196,6 +212,12 @@ test.skipIf(process.platform === "win32").each([
         }
       }
       const adopted = await start();
+      if (interruptPublication) {
+        expect(releases).toBe(0);
+        expect(claims).toBe(1);
+        expect(read().claimEpoch).toBe(4);
+        expect(read().pendingManagedListenerEpoch).toBeUndefined();
+      }
       if (retry || deferred) {
         if (scenario === "late-pass") journal.updateViewerDeployment(deployment.deploymentId, { phase: "succeeded", terminal: true });
         defer = false;
@@ -213,7 +235,7 @@ test.skipIf(process.platform === "win32").each([
           expect(read().claimEpoch).toBe(4);
         }
       }
-      const expected = ["current", "already-ready", "paused", "guarded-pause", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass", "active-seat"].includes(scenario);
+      const expected = interruptPublication || ["current", "already-ready", "paused", "guarded-pause", "settled-send", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass", "active-seat"].includes(scenario);
       if (scenario === "interrupted-claim") expect(read().claimEpoch).toBe(5);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });

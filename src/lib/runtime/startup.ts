@@ -194,9 +194,9 @@ function startupPassState(registry: AgentRegistry): StartupPassState {
     Held here, every host adopted at boot stayed reachable for the life of
     the process with all it kept in memory. */
 const releasedStartupHosts = new WeakSet<object>();
-// Deployment evidence admits a new claim only during promotion. Later
-// passes can keep the exact registered host for the life of this Viewer.
-const publishedManagedListeners = new WeakSet<object>();
+// A pass can fail between binding a socket and publishing its writer.
+// Keep the same adapter on retry while its custody is still current.
+const boundManagedListeners = new WeakSet<object>();
 const startupHostCustody = new WeakMap<object, AdoptedHostCustody>();
 type StartupHostHandle = { key: SessionKey; host: object };
 
@@ -291,7 +291,7 @@ function retainedStartupHostIsCurrent(
   return Boolean(conversation
     && !conversation.supersededBy
     && (conversation.turn.state !== "terminal" || retainedTerminalHostKeys.has(key) || currentIdleSeat
-      || publishedManagedListeners.has(item.host)));
+      || boundManagedListeners.has(item.host)));
 }
 
 function rememberStartupHostCustody(registry: AgentRegistry, item: AdoptedStructuredHost): void {
@@ -2744,9 +2744,13 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
     if (requirePending ? pendingWork(entry, false) : eligible(entry, false)) return;
     return conversation.id;
   };
-  // A seat or queued delivery eligible without the census must still
-  // perform its normal native queue recovery.
-  const ordinarilyEligible = (entry: AgentRegistryEntry) => eligible(entry, true, false);
+  // The census permits a reconnect even after the last send settles. Only
+  // still-open work or an independent reason can start the native queue.
+  const ordinarilyEligible = (entry: AgentRegistryEntry) => {
+    if (eligible(entry, false, false)) return true;
+    const conversation = conversationsByCurrentEntry.get(sessionKeyId(entry.key));
+    return !!conversation && eligible(entry, true, false) && registry.hasOpenStartupDelivery(conversation.id);
+  };
   return Object.assign((entry: AgentRegistryEntry) => eligible(entry), { pendingWork, requiredDelivery, ordinarilyEligible });
 }
 
@@ -4360,6 +4364,7 @@ async function adoptStructuredHostsPass(
     };
     const onAdopted = (item: AdoptedStructuredHost) => {
       rememberStartupHostCustody(registry, item);
+      if (passiveListeners.has(sessionKeyId(item.key))) boundManagedListeners.add(item.host);
       nextAdoptedHosts = retainAdoptedHosts(nextAdoptedHosts, [item]);
       rememberStructuredStartupRetry(registry, nextAdoptedHosts, orchestratorRecoveries);
       if (!controllerBoundEarly || rowRetry) return;
@@ -4781,7 +4786,6 @@ async function adoptStructuredHostsPass(
             throw new Error("the managed listener changed before delivery registration");
           }
         });
-        if (passiveListeners.has(sessionKeyId(item.key))) publishedManagedListeners.add(item.host);
       }
     }
     const waitingContinuationHostKeys = new Set(checkout.waiting);

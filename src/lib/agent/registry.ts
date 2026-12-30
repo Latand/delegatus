@@ -252,6 +252,12 @@ export interface StructuredHostColumns {
 
 export { structuredClaimIdentity };
 
+function hasOpenStartupDelivery(file: RegistryFile, conversationId: ViewerConversationId): boolean {
+  const canonical = resolveConversationAlias(file, conversationId);
+  return conversationIdsResolvingTo(file, canonical).some(id =>
+    registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length);
+}
+
 function structuredClaimOwner(identity: ProcessIdentity): string {
   // Upgrade only our own verified token; never stamp a foreign legacy identity
   // with this process's boot domain. Every comparison uses this same encoder.
@@ -12410,11 +12416,9 @@ export class AgentRegistry {
       if (!entry) return refuse("missing-entry");
       if (options.requiredDelivery) {
         const conversation = file.conversations[options.requiredDelivery];
-        const canonical = resolveConversationAlias(file, options.requiredDelivery);
         if (!conversation || conversation.supersededBy || conversation.engine !== key.engine
           || conversation.generations.at(-1)?.id !== key.sessionId
-          || !conversationIdsResolvingTo(file, canonical).some(id =>
-            registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length)) {
+          || !hasOpenStartupDelivery(file, options.requiredDelivery)) {
           return refuse("work-settled");
         }
       }
@@ -15220,6 +15224,10 @@ export class AgentRegistry {
       };
     }
     return { outcome: "not-executed" };
+  }
+
+  hasOpenStartupDelivery(conversationId: ViewerConversationId): boolean {
+    return this.readKeyed(file => hasOpenStartupDelivery(file, conversationId), { skipColdKeyInitialization: true });
   }
 
   pendingDeliveries(conversationId: ViewerConversationId): HeldDelivery[] {
