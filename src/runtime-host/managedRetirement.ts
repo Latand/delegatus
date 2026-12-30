@@ -44,7 +44,8 @@ export async function retireFencedManagedViewer(
   const first = await ports.inspect(candidate.container);
   const matches = (current: ManagedContainerIdentity) => /^[a-f0-9]{64}$/.test(current.id)
     && current.id === first.id && current.image === candidate.image
-    && current.revision === candidate.revision && current.managed === "1";
+    && current.revision === candidate.revision && current.managed === "1"
+    && typeof current.running === "boolean";
   if (!ports.fenceStands() || !matches(first)) throw new Error("managed retirement identity or fence is unavailable");
   if (status(owner) === "dead") return;
   if (status(owner) !== "alive" || !first.running || !belongs(owner, first.id)) {

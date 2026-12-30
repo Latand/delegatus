@@ -46,7 +46,7 @@ import { initializeStateCollections, readStateImport } from "../src/lib/state/sq
 import { pipelineEvidenceSchemaReady } from "../src/lib/state/pipelineEvidenceIndex";
 import { importLegacyTasks } from "../src/lib/tasks/store";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
-import { candidateRehearsalBaseline, candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
+import { candidateRehearsalBaseline, candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease, stopManagedViewer } from "./runtime-host-viewer-adapter";
 import { CANDIDATE_PERFORMANCE_BOUNDS } from "../src/runtime-host/candidatePerformance";
 import { RUNTIME_HOST_REHEARSAL_REPORT_PREFIX } from "../src/runtime-host/hostRehearsal";
 import { CANDIDATE_ARTIFACT_CHECK, candidateArtifactExternalId } from "../src/runtime-host/candidateArtifactEvidence";
@@ -3245,6 +3245,47 @@ exit 1
   }
 });
 
+test.each(["acknowledged", "late", "refused", "wait-timeout", "wait-refused", "fence-expired"] as const)(
+  "managed Viewer stop handles %s without issuing another stop", async scenario => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-stop-"));
+    mirrorSandboxes.push(sandbox);
+    const log = path.join(sandbox, "calls");
+    const id = "a".repeat(64);
+    // Model a Docker daemon which has accepted the request but whose CLI
+    // connection outlives the adapter's first deadline.
+    fs.writeFileSync(path.join(sandbox, "docker"), `#!/bin/sh
+echo "$*" >> "\${0%/*}/calls"
+case "${scenario}:$2" in
+  acknowledged:stop) exit 0 ;;
+  refused:stop) echo 'stop refused' >&2; exit 1 ;;
+  *:stop|wait-timeout:wait) exec sleep 60 ;;
+  wait-refused:wait) echo 'wait refused' >&2; exit 1 ;;
+  late:wait) echo 137 ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
+    const previous = process.env.PATH;
+    process.env.PATH = `${sandbox}:${previous}`;
+    try {
+      let calls = 0;
+      const stopped = stopManagedViewer(id, ceiling => {
+        if (++calls === 2 && scenario === "fence-expired") throw new Error("fence expired");
+        return Math.min(ceiling, 500);
+      });
+      if (scenario === "refused") await expect(stopped).rejects.toThrow("stop refused");
+      else if (scenario === "wait-timeout") await expect(stopped).rejects.toThrow("timed out waiting for Docker");
+      else if (scenario === "wait-refused") await expect(stopped).rejects.toThrow("wait refused");
+      else if (scenario === "fence-expired") await expect(stopped).rejects.toThrow("fence expired");
+      else await stopped;
+      const commands = [`container stop --time 5 ${id}`];
+      if (scenario === "late" || scenario.startsWith("wait-")) commands.push(`container wait ${id}`);
+      expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual(commands);
+    } finally {
+      process.env.PATH = previous;
+    }
+  },
+);
+
 test.each([false, true])("managed fallback preserves queue keys and a native worker (owner exits at boundary=%s)", async ownerExitsAtBoundary => {
   const { retireFencedManagedViewer } = await import("../src/runtime-host/managedRetirement");
   const { captureProcessIdentity, processIdentityStatus } = await import("../src/lib/processIdentity");
@@ -3314,6 +3355,28 @@ test.each(["unknown-owner", "wrong-container", "new-fence", "new-container", "pr
       stop: async () => { stops++; if (fault === "stop-refused") throw new Error("stop refused"); },
     })).rejects.toThrow();
     expect(stops).toBe(fault === "stop-refused" || fault === "owner-survives" ? 1 : 0);
+  },
+);
+
+test.each(["new-fence", "new-container", "running", "unknown-state", "unverified-owner"] as const)(
+  "managed fallback rejects %s after the stop completes", async fault => {
+    const { retireFencedManagedViewer } = await import("../src/runtime-host/managedRetirement");
+    const id = "a".repeat(64);
+    let stopped = false;
+    await expect(retireFencedManagedViewer(release, { pid: 123, startIdentity: "recorded-owner" }, {
+      inspect: async () => ({
+        id: stopped && fault === "new-container" ? "b".repeat(64) : id,
+        image: release.image, revision: release.revision, managed: "1",
+        running: stopped && fault === "unknown-state" ? JSON.parse("null") : !stopped || fault === "running",
+      }),
+      ownerStatus: () => !stopped ? "alive" : fault === "unverified-owner" ? "unverified" : "dead",
+      ownsContainer: () => true,
+      preserveNativeProcesses: async () => {},
+      recordBoundary: async () => {},
+      fenceStands: () => !(stopped && fault === "new-fence"),
+      stop: async () => { stopped = true; },
+    })).rejects.toThrow("no positive activation-owner death proof");
+    expect(stopped).toBe(true);
   },
 );
 
@@ -3422,7 +3485,16 @@ for (const legacyGuard of [false, true]) {
       dockerScript: `#!/bin/sh
 set -eu
 if [ "$1 $2" = "container inspect" ] && [ "$3" = "--format" ]; then exec /usr/bin/docker "$@"; fi
-if [ "$1 $2" = "container stop" ]; then exec /usr/bin/docker "$@"; fi
+if [ "$1 $2" = "container stop" ]; then
+  echo "$*" >> "$FAKE_DOCKER_LOG"
+  /usr/bin/docker "$@"
+  # Lose the acknowledgement after the real stop. Only a read may follow.
+  exec sleep 60
+fi
+if [ "$1 $2" = "container wait" ]; then
+  echo "$*" >> "$FAKE_DOCKER_LOG"
+  exec /usr/bin/docker "$@"
+fi
 if [ "$1" = exec ]; then exec /usr/bin/docker "$@"; fi
 if [ "$1 $2" = "container inspect" ]; then exit 0; fi
 if [ "$1" = inspect ]; then echo running; exit 0; fi
@@ -3437,6 +3509,7 @@ exit 1
       console.error((await docker("/usr/bin/docker", ["logs", container!], { timeout: 2_000 })).stderr);
     }
     expectAdapterSuccess(result);
+    if (!legacyGuard) expect(result.dockerCalls).toEqual([`container stop --time 5 ${container}`, `container wait ${container}`]);
     expect(result.target).toEqual(previous);
     expect(result.authority?.checkpoint).toBeDefined();
     expect(retainedRows(result.state)).toEqual(retainedBefore);
@@ -3456,7 +3529,7 @@ exit 1
     await server.stop(true);
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
-}, 60_000);
+}, 90_000);
 }
 
 /* The deploy of 2026-11-26: the fence checkpoint ran past its budget, and the

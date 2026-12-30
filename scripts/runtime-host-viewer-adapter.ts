@@ -1742,6 +1742,24 @@ async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
   return previous;
 }
 
+export async function stopManagedViewer(id: string, withinFence: (ceilingMs: number, step: string) => number): Promise<void> {
+  // Native preservation holds the Viewer with SIGSTOP. Docker can spend
+  // all five seconds on TERM and several more reaping the container shim.
+  const stop = await commandResult(["docker", "container", "stop", "--time", "5", id],
+    { timeoutMs: withinFence(20_000, "managed Viewer stop") });
+  if (!stop.timedOut) {
+    if (stop.code !== 0) throw new Error((stop.stderr || "docker container stop failed").slice(0, 1000));
+    return;
+  }
+  // Only the CLI timed out. Observe the original request by immutable ID.
+  // retireFencedManagedViewer still checks the fence, container and owner.
+  reportAdapterPhase(adapterAction, "waiting for Docker to confirm the managed Viewer stop");
+  const wait = await commandResult(["docker", "container", "wait", id],
+    { timeoutMs: withinFence(10_000, "managed Viewer stop confirmation") });
+  if (wait.timedOut) throw new Error("timed out waiting for Docker to confirm the managed Viewer stop");
+  if (wait.code !== 0) throw new Error((wait.stderr || "docker container wait failed").slice(0, 1000));
+}
+
 async function retireProvisioningSource(
   source: ViewerReleaseIdentity,
   request: HotStateAuthority,
@@ -1761,7 +1779,7 @@ async function retireProvisioningSource(
         '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"running":{{json .State.Running}}}', container], { timeoutMs: withinFence(2_000, "container inspection") });
       return JSON.parse(result) as ManagedContainerIdentity;
     },
-    stop: async id => { await command(["docker", "container", "stop", "--time", "5", id], { timeoutMs: withinFence(8_000, "managed Viewer stop") }); },
+    stop: id => stopManagedViewer(id, withinFence),
     preserveNativeProcesses: async (owner, id) => {
       await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: withinFence(5_000, "native process preservation") });
     },
@@ -1832,7 +1850,7 @@ async function checkpointHotStateFence(
       // A live or unreadable identity keeps its startup/release barrier.
       if (processIdentityStatus(request.activationOwner) === "dead") break;
       if (candidate && performance.now() - started >= 10_000) {
-        reportAdapterPhase("rollback", "retiring the unresponsive managed Viewer");
+        reportAdapterPhase(adapterAction, "retiring the unresponsive managed Viewer");
         await retireProvisioningSource(candidate, request, withinFence);
         retired?.();
         break;
