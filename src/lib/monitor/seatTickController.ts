@@ -3985,6 +3985,7 @@ function enqueueSeatCheck(check: WaitingCheck) {
     }
     const selected = next ?? oldest;
     waiting.splice(waiting.indexOf(selected), 1);
+    let ranInactive = false;
     await selected.run(phase => {
       // Recheck a selection that may have switched off during admission.
       // Charge only the actual inactive path, after provisional seat recovery.
@@ -3993,8 +3994,14 @@ function enqueueSeatCheck(check: WaitingCheck) {
       const blocked = waiting.some(candidate => candidate.waitedBehindInactive && candidate.enabled(current));
       if (blocked || phase === "inactive") for (const candidate of round) candidate.inRound = false;
       if (blocked) return false;
-      if (phase === "inactive") for (const candidate of waiting) candidate.waitedBehindInactive = true;
+      if (phase === "inactive") ranInactive = true;
       return true;
+    }).finally(() => {
+      // The slot is serial. Count arrivals during the check too, before
+      // the next selection, but exclude the check's own retry.
+      if (ranInactive) for (const candidate of waiting) {
+        if (candidate !== selected) candidate.waitedBehindInactive = true;
+      }
     });
   })).catch(error => console.error("[seat tick] queue failed", error instanceof Error ? error.name : "unknown"));
 }

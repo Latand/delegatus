@@ -784,6 +784,54 @@ test("a second selected seat switching off yields to the waiting foreground chec
   expect(rig.journal.map(row => row.project)).toEqual(started);
 });
 
+test.each(["selection", "reconciliation"])("a foreground arrival during paused maintenance precedes a seat disabled during %s", async phase => {
+  const rig = harness({ state: RECENT, turn: "busy" });
+  const sources = rig.deps.sources!;
+  const projects = ["paused", "foreground", "older"];
+  const callbacks: Promise<unknown>[] = [], maintained: string[] = [];
+  let olderEnabled = true, active = 0, peak = 0;
+  sources.activeSeats = () => projects;
+  sources.settings = project => {
+    if (project === "older" && phase === "selection") queueMicrotask(() => { olderEnabled = false; });
+    return project === "paused" || (project === "older" && !olderEnabled)
+      ? offSettings({ project }) : defaultSeatTickSettings(project);
+  };
+  for (const [project, age] of [["foreground", 60_000], ["older", 240_000]] as const) {
+    rig.deps.writeState!(project, { ...rig.deps.readState!(project), lastCheckAt: new Date(NOW - age).toISOString() });
+  }
+  Object.assign(rig.deps, sweepPorts);
+  rig.deps.workStarted = work => {
+    peak = Math.max(peak, ++active);
+    work.signal.addEventListener("abort", () => { active--; }, { once: true });
+  };
+  rig.deps.reconcileSeat = async project => {
+    if (project === "older" && phase === "reconciliation") {
+      await turn();
+      olderEnabled = false;
+    }
+    return null;
+  };
+  rig.deps.maintenance = {
+    reconcile: async project => {
+      maintained.push(project);
+      if (project === "paused") {
+        for (const arrival of ["foreground", "older"]) {
+          callbacks.push(outsideSeatTickWork(() => reconcileSeatTick(rig.deps, [arrival])));
+          await turn();
+        }
+      }
+      return null;
+    },
+    launchIfDue: async () => null,
+  };
+  await reconcileSeatTick(rig.deps, ["paused"]);
+  await Promise.all(callbacks);
+  expect(peak).toBe(1);
+  expect(olderEnabled).toBe(false);
+  expect(rig.journal.map(row => row.project)).toEqual(projects);
+  expect(maintained).toEqual(projects);
+});
+
 test("demotion at final admission fences both delivery guards and maintenance submission", async () => {
   let owns = true;
   const refused: string[] = [];
