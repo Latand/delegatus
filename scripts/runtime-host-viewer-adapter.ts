@@ -711,10 +711,22 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
     if (rollback.hotStateBackend === HOT_STATE_BACKEND) {
       // A fenced retirement can already have stopped this rollback slot.
       const incumbent = await inspectRollbackIncumbent(rollback);
-      const stop = rollback === releases[1] ? readManagedStop(stopFile(releases[0]!.container, "promote")) : null;
-      if (stop) assertStoppedContainer(incumbent, stop.id);
-      else if (incumbent?.status === "running" || incumbent?.status === "restarting") {
-        await command(["docker", "container", "stop", "--time", "10", incumbent.id]);
+      const file = rollback === releases[1] ? stopFile(releases[0]!.container, "promote")
+        : stopFile(rollback.container, "rollback");
+      const prior = readManagedStop(file);
+      if (prior && incumbent?.id !== prior.id) throw new Error("retained Viewer identity changed after stop admission");
+      if (prior?.refused) throw new Error("the retained Viewer stop was already refused");
+      if (incumbent?.status === "running" || incumbent?.status === "restarting") {
+        const withinRetention = (ceiling: number) => {
+          if (!targetMatches(readCurrentRelease(), releases[0]!)) throw new Error("serving Viewer changed during retention");
+          const remaining = Math.floor(hostActionDeadlineMs() - (performance.now() - adapterActionStarted) - PROBE_TIMEOUT_MS);
+          if (remaining <= 0) throw new Error("retention deadline exhausted during managed Viewer stop");
+          return Math.min(remaining, ceiling);
+        };
+        await stopManagedViewer(incumbent.id, withinRetention, commandResult, file, 10);
+        assertStoppedContainer(await inspectRollbackIncumbent(rollback), incumbent.id);
+      } else if (prior) {
+        assertStoppedContainer(incumbent, prior.id);
       }
     } else if (await containerExists(rollback.container)) {
       await command(["docker", "container", "stop", "--time", "10", rollback.container]);
@@ -1820,6 +1832,7 @@ export async function stopManagedViewer(
   withinFence: (ceilingMs: number, step: string) => number,
   run = commandResult,
   receipt?: string,
+  graceSeconds = 5,
 ): Promise<void> {
   const budget = () => withinFence(20_000, "managed Viewer stop");
   const timeoutMs = !receipt ? budget() : withFileTransactionAttempt(path.join(path.dirname(receipt), "managed-stop"), "managed Viewer stop admission is busy", () => {
@@ -1836,11 +1849,14 @@ export async function stopManagedViewer(
     catch (error) { removeDurableFile(receipt); throw error; }
   });
   if (timeoutMs !== null) {
-    // Native preservation holds the Viewer with SIGSTOP. Docker can spend
-    // all five seconds on TERM and several more reaping the container shim.
-    const stop = await run(["docker", "container", "stop", "--time", "5", id], { timeoutMs });
-    if (!stop.timedOut) {
-      if (stop.code === 0) return;
+    // A held Viewer spends its full TERM grace before Docker reaps the shim.
+    const stop = await run(["docker", "container", "stop", "--time", String(graceSeconds), id], { timeoutMs });
+    if (!stop.timedOut && stop.code === 0) return;
+    // A broken CLI connection can exit nonzero after dockerd has accepted
+    // the request. Only an explicit refusal disposes of the observation.
+    const disconnected = stop.timedOut || stop.code >= 128 || !stop.stderr.trim()
+      || /\b(?:EOF|connection (?:reset|closed|lost|aborted)|broken pipe|i\/o timeout|context (?:canceled|deadline exceeded)|transport is closing|timed out)\b/i.test(stop.stderr);
+    if (!disconnected) {
       if (receipt) writeJsonDurably(receipt, { id, refused: true });
       throw new Error((stop.stderr || "docker container stop failed").slice(0, 1000));
     }

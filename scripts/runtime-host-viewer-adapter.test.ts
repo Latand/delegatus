@@ -2178,12 +2178,15 @@ test.each(["exited", "running", "replaced"] as const)("retention checks the mana
     image: state === "replaced" ? "viewer:other" : previous.image, status: state === "replaced" ? "running" : state };
   const result = await runAction({
     action: "retain-only", input: { releases: [release, previous] },
+    setupState: state => fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(release)),
     dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
   "container ls") echo viewer-rollback ;;
-  "container inspect") echo '${JSON.stringify(inspection)}' ;;
-  "container stop") exit 0 ;;
+  "container inspect")
+    if [ -e "$FAKE_DOCKER_LOG.stopped" ]; then echo '${JSON.stringify({ ...inspection, status: "exited" })}';
+    else echo '${JSON.stringify(inspection)}'; fi ;;
+  "container stop") touch "$FAKE_DOCKER_LOG.stopped" ;;
   *) exit 1 ;;
 esac
 `,
@@ -2192,6 +2195,38 @@ esac
   expect(result.dockerCalls.filter(call => call.startsWith("container stop"))).toEqual(
     state === "running" ? [`container stop --time 10 ${id}`] : [],
   );
+});
+
+test("retention replays only the observation after a lost Docker response", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "retained-stop-"));
+  mirrorSandboxes.push(sandbox);
+  const id = "d".repeat(64);
+  const previous = { ...release, hotStateBackend: HOT_STATE_BACKEND, container: "viewer-rollback", image: "viewer:rollback" };
+  const inspection = { id, revision: previous.revision, managed: "1", startedAt: "2026-01-01T00:00:00Z", image: previous.image };
+  const run = () => runAction({
+    sandbox, preserveSandbox: true, action: "retain-only", input: { releases: [release, previous] },
+    setupState: state => fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(release)),
+    dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$1 $2" in
+  "container ls") echo viewer-rollback ;;
+  "container inspect")
+    if [ -e "$FAKE_DOCKER_LOG.done" ]; then echo '${JSON.stringify({ ...inspection, status: "exited" })}';
+    else echo '${JSON.stringify({ ...inspection, status: "running" })}'; fi ;;
+  "container stop") echo 'error during connect: Post: unexpected EOF' >&2; exit 1 ;;
+  "container wait")
+    if [ ! -e "$FAKE_DOCKER_LOG.first" ]; then touch "$FAKE_DOCKER_LOG.first"; exit 1; fi
+    touch "$FAKE_DOCKER_LOG.done"; echo 137 ;;
+  *) exit 1 ;;
+esac
+`,
+  });
+  expect((await run()).code).toBe(1);
+  const retry = await run();
+  expectAdapterSuccess(retry);
+  expect(retry.dockerCalls.filter(call => /^container (stop|wait) /.test(call))).toEqual([
+    `container stop --time 10 ${id}`, `container wait ${id}`, `container wait ${id}`,
+  ]);
 });
 
 test("managed retention prunes the install builder at the successful build cutoff and protects both release IDs", async () => {
