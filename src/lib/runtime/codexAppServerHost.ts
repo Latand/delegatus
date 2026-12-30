@@ -240,6 +240,8 @@ export interface CodexAppServerHostOptions {
   assertCurrent?: () => void;
   /** Exact surviving owner admitted under the registry writer claim. */
   socketOwner?: CodexSocketOwner;
+  /** A deployment can need a writer for an idle socket with no work to dispatch. */
+  preserveIdleQueue?: boolean;
   /** Test seam; production uses the reviewed native socket on current Codex. */
   persistentCallbacks?: boolean;
   serviceTier?: string;
@@ -1938,7 +1940,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
          run already reads it. */
       if (noticeIntoHistory) await provisional.injectRunNotice(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       options.assertCurrent?.();
-      if (threadId && !deliberatelyPaused && threadStatus(result)?.type === "idle") await provisional.recoverIdleNativeQueue();
+      if (threadId && !options.preserveIdleQueue && !deliberatelyPaused && threadStatus(result)?.type === "idle") {
+        await provisional.recoverIdleNativeQueue();
+      }
       options.assertCurrent?.();
       await provisional.eventSync.through();
       options.assertCurrent?.();

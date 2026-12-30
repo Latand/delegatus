@@ -13,7 +13,7 @@ import { startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, wit
 import { readStartupPendingOperationSet, startupPendingOperationSetDigest, type StartupOperationEvidence } from "./deploymentLedger";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
-import { managedListenerHandoff, matchesManagedListener, type ManagedListeners } from "./managedListenerHandoff";
+import { managedListenerHandoff, matchesManagedListener, rememberManagedClaim, type ManagedListeners } from "./managedListenerHandoff";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
 import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys } from "./orphanedHostAlarm";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -154,6 +154,7 @@ type StartupPassState = {
   generation?: string | null;
   checkpoint?: StartupPassCheckpoint;
   replacedHosts?: Map<string, SessionKey>;
+  managedListeners?: ManagedListeners;
   retained?: AdoptedStructuredHost[];
   recoveries?: OrchestratorRestartRecoveryTarget[];
   pending?: Promise<AdoptedStructuredHost[]>;
@@ -3738,7 +3739,9 @@ async function adoptStructuredHostsPass(
     assertActive();
   }
   const initialSnapshot = await preparedStartupSnapshot(registry);
-  const managedListeners = managedListenerHandoff(path.dirname(registry.filename), initialSnapshot);
+  const passState = startupPassState(registry);
+  const managedListeners = managedListenerHandoff(path.dirname(registry.filename), initialSnapshot, passState.managedListeners);
+  passState.managedListeners = managedListeners;
   for (const key of managedListeners.keys()) work.add(key);
   const orchestratorSeats = dependencies.orchestratorSeats ?? activeOrchestratorSeats;
   /* Capture hosted seat ownership before any awaited startup work can refresh
@@ -3869,8 +3872,7 @@ async function adoptStructuredHostsPass(
     checkoutKeys,
   );
   assertActive();
-  const passState = startupPasses.get(registry);
-  const cutHostKeys = passState ? passState.cutHostKeys ??= new Set<string>() : new Set<string>();
+  const cutHostKeys = passState.cutHostKeys ??= new Set<string>();
   /* A cut is a proposal until its row is taken: one the turn's own evidence
      has since disproved is withdrawn before anything answers it. */
   const unwithdrawn = recognition.cuts.length || recognition.disproved.length ? await admitInterruptions(store => {
@@ -4299,7 +4301,7 @@ async function adoptStructuredHostsPass(
         if (!current || !shouldAdopt(current)) return null;
         const socketOwner = current.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: current.structuredHost.endpoint, process: current.structuredHost.process })
           ? { endpoint: current.structuredHost.endpoint, process: current.structuredHost.process, signalDomain: current.structuredHost.signalDomain, signalBoundary: current.structuredHost.signalBoundary } : undefined;
-        return registry.deliveryWriteOrBusy({ label: "registry.claimStructuredHost" }, () => {
+        const result = await registry.deliveryWriteOrBusy({ label: "registry.claimStructuredHost" }, () => {
           assertActive();
           if (evidence.membershipIdentity !== undefined && evidence.membershipIdentity !== startupMembershipIdentity(pipelineStartupMemberships(registry, entry))) {
             skippedHostKeys.add(sessionKeyId(entry.key));
@@ -4316,6 +4318,8 @@ async function adoptStructuredHostsPass(
           if (decision.refusal === "work-settled") skippedHostKeys.add(sessionKeyId(entry.key));
           return claimed;
         });
+        if (result) rememberManagedClaim(managedListeners, result);
+        return result;
       }, "claiming startup host");
     const codexCandidateCount = adoptionCandidates.filter((entry) => entry.key.engine === "codex").length;
     const claudeCandidateCount = adoptionCandidates.length - codexCandidateCount;
@@ -4409,6 +4413,7 @@ async function adoptStructuredHostsPass(
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
+            preserveIdleQueue: matchesManagedListener(entry, managedListeners.get(sessionKeyId(entry.key))),
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }

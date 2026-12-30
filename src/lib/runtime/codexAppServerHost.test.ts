@@ -5034,7 +5034,7 @@ describe("CodexAppServerHost", () => {
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
-  for (const scenario of ["idle", "active", "attention", "paused", "unknown-status", "system-error", "start-during-list"]) {
+  for (const scenario of ["idle", "active", "attention", "paused", "managed-handoff", "unknown-status", "system-error", "start-during-list"]) {
     test(`native cold recovery starts only an observed idle unblocked head (${scenario})`, async () => {
       const threadId = `cold-queue-${scenario}`;
       const eventStore = new MemoryEventStore();
@@ -5052,10 +5052,15 @@ describe("CodexAppServerHost", () => {
       if (scenario === "start-during-list") server.nativeQueueListNotification = {
         method: "turn/started", params: { threadId, turn: { id: "auto-dispatched-turn" } },
       };
-      const host = await CodexAppServerHost.adopt(threadId, { cwd: "/repo", eventStore, spawnProcess: fakeSpawn(server) });
+      const host = await CodexAppServerHost.adopt(threadId, { cwd: "/repo", eventStore, spawnProcess: fakeSpawn(server),
+        preserveIdleQueue: scenario === "managed-handoff" });
       try {
         const starts = server.requests.filter(request => request.method === "thread/queue/start");
         expect(starts).toHaveLength(scenario === "idle" ? 1 : 0);
+        if (scenario === "managed-handoff") {
+          expect(server.nativeQueueItems.map(item => item.id)).toEqual(["retained-head"]);
+          expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+        }
         expect(server.requests.filter(request => request.method === "thread/queue/add" || request.method === "turn/start")).toHaveLength(0);
         if (scenario === "idle") {
           expect(starts[0]?.params).toEqual({ threadId, queuedSubmissionId: "retained-head" });

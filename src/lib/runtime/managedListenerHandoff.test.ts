@@ -13,12 +13,13 @@ import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { createFakeDeliveryLedger, FakeEngineHost } from "./fixtures/fakeEngineHost";
 import { adoptStructuredHostsAtStartup } from "./startup";
-import { addStructuredRestartConversation, recipientDispatchPipeline, runtimeJournalClient } from "./startupRecipient.fixture";
+import { addStructuredRestartConversation, recipientDispatchPipeline, runtimeJournalClient, waitFor } from "./startupRecipient.fixture";
+import { startupRowRetries } from "./startupRowRetries";
 import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost } from "./structuredDeliveryController";
 
 test.skipIf(process.platform === "win32").each([
   "current", "already-ready", "paused", "other-epoch", "other-writer", "other-release", "unfenced",
-  "deferred", "missing-socket", "lost-socket", "normal-boot",
+  "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -75,13 +76,18 @@ test.skipIf(process.platform === "win32").each([
           fenced: scenario !== "unfenced", fenceEpoch: authority.epoch - (scenario === "other-epoch" ? 3 : 1),
           census: scenario === "other-writer" ? { ...census, hosts: { [id]: 2 } } : census }));
       if (scenario === "missing-socket") fs.unlinkSync(socket);
+      const timers: { run: () => void | Promise<void>; delay: number }[] = [];
+      let claims = 0;
+      const deferred = scenario === "second-pass" ? addStructuredRestartConversation(registry, directory,
+        { sessionId: randomUUID(), status: "idle", turn: "terminal" }).conversation.id : undefined;
+      let defer = true;
       const adopted = await adoptStructuredHostsAtStartup({
-        registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [],
+        registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [], resolveCodexOwner: () => null,
         pipelineEvidence: scenario === "paused" ? undefined : () => ({
-          settled: new Set<string>(), deferred: new Set<string>(scenario === "deferred" ? [conversation.id] : []),
+          settled: new Set<string>(), deferred: new Set<string>(scenario === "deferred" ? [conversation.id] : deferred && defer ? [deferred] : []),
         }),
-        schedule: () => ({ unref() {} }),
-        adopt: async (_received, _options, _env, shouldAdopt = () => true, _progress, hooks) => {
+        schedule: (run, delay) => { timers.push({ run, delay }); return { unref() {} }; },
+        adopt: async (_received, optionsFor, _env, shouldAdopt = () => true, _progress, hooks) => {
           if (!shouldAdopt(read())) return [];
           if (scenario === "lost-socket") {
             fs.unlinkSync(socket);
@@ -91,16 +97,41 @@ test.skipIf(process.platform === "win32").each([
           const claimed = await hooks!.claimHost!(read(), identity);
           expect(claimed?.structuredHost?.process).toEqual(identity);
           expect(shouldAdopt(claimed!)).toBe(true);
+          claims++;
+          if (scenario === "retry" && claims === 1) {
+            hooks!.onFailure!(claimed!, new Error("initial connection closed"));
+            expect(registry.releaseStructuredHostClaim(key, claimed!.claimOwner!, claimed!.claimEpoch)).toBe(true);
+            return [];
+          }
+          if (scenario === "paused") expect((await optionsFor(claimed!)).preserveIdleQueue).toBe(true);
           const item = { key, host: host as never };
           hooks!.onAdopted!(item);
           return [item];
         },
         adoptClaude: async () => [],
       });
-      const expected = scenario === "current" || scenario === "already-ready" || scenario === "paused";
+      if (scenario === "retry" || scenario === "second-pass") {
+        defer = false;
+        const timer = timers.shift()!;
+        expect(timer).toBeDefined();
+        if (scenario === "retry") {
+          expect(read().claimEpoch).toBe(4);
+          await Bun.sleep(timer.delay + 5);
+        }
+        await timer.run();
+        if (scenario === "retry") {
+          await waitFor(() => !startupRowRetries(registry).get(id) || timers.length > 0, 4000);
+          expect(claims).toBe(2);
+          expect(read().claimEpoch).toBe(5);
+        } else {
+          expect(claims).toBe(1);
+          expect(read().claimEpoch).toBe(4);
+        }
+      }
+      const expected = ["current", "already-ready", "paused", "retry", "second-pass"].includes(scenario);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });
-      expect(adopted.filter(item => item.key.sessionId === sessionId)).toHaveLength(Number(expected));
+      if (scenario !== "retry") expect(adopted.filter(item => item.key.sessionId === sessionId)).toHaveLength(Number(expected));
       expect(hasStructuredDeliveryHost(key)).toBe(expected);
       expect(registry.conversation(conversation.id)?.turn.state).toBe("terminal");
       expect(ledger.writes).toEqual([]);

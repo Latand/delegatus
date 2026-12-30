@@ -9,13 +9,20 @@ import { HOT_STATE_BACKEND, hotStateWriterRevision, readHotStateAuthority, readH
 import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 
-type Listener = { endpoint: string; process: ProcessIdentity; epoch: number };
+type Listener = {
+  endpoint: string;
+  process: ProcessIdentity;
+  activation: string;
+  fenceClaim: number;
+  /** Only advances when this Viewer commits a claim on this socket. */
+  epoch: number;
+};
 export type ManagedListeners = ReadonlyMap<string, Listener>;
 
 /** A deployment requests a writer for each live process it fenced. An idle
  * listener may have no pending turn to select it during normal startup.
  * Capture just its socket identity, never the registry snapshot. */
-export function managedListenerHandoff(directory: string, snapshot: RegistryFile): ManagedListeners {
+export function managedListenerHandoff(directory: string, snapshot: RegistryFile, previous?: ManagedListeners): ManagedListeners {
   const listeners = new Map<string, Listener>();
   const target = readHotStateReleaseTarget(directory);
   if (target?.hotStateBackend !== HOT_STATE_BACKEND || !("container" in target) || typeof target.container !== "string"
@@ -34,12 +41,19 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
     throw error;
   }
   if (record?.fenced !== true || record.revision !== target.revision || record.fenceEpoch !== authority.epoch - 1) return listeners;
+  const activation = JSON.stringify([target.container, target.revision, authority.epoch]);
   for (const [key, epoch] of Object.entries(record.census?.hosts ?? {})) {
     if (!key.startsWith("codex:") || typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) continue;
     const entry = snapshot.entries[key];
+    const retained = previous?.get(key);
+    if (retained?.activation === activation && retained.fenceClaim === epoch) {
+      // A retry scoped to a different row has no snapshot of this key.
+      if (!entry || matchesManagedListener(entry, retained)) listeners.set(key, retained);
+      continue;
+    }
     const host = entry?.structuredHost;
     if (entry?.claimOwner !== null || entry.claimEpoch !== epoch || sessionKeyId(entry.key) !== key || !host?.process?.bootEpoch) continue;
-    const listener = { endpoint: host.endpoint, process: host.process, epoch };
+    const listener = { endpoint: host.endpoint, process: host.process, epoch, activation, fenceClaim: epoch };
     if (matchesManagedListener(entry, listener)) listeners.set(key, listener);
   }
   return listeners;
@@ -53,7 +67,16 @@ export function matchesManagedListener(entry: AgentRegistryEntry, listener: List
     || host?.kind !== "codex-app-server" || host.activeTurnRef !== null || host.pendingAttention?.length !== 0
     || host.writerClaimEpoch !== entry.claimEpoch || !host.process || host.endpoint !== listener.endpoint
     || !sameRecordedProcessIdentity(host.process, listener.process) || !verifiedCodexSocketOwner(listener)) return false;
-  if (entry.claimOwner === null) return entry.claimEpoch === listener.epoch;
+  if (entry.claimEpoch !== listener.epoch) return false;
+  if (entry.claimOwner === null) return true;
   const owner = structuredClaimIdentity(entry.claimOwner);
-  return !!owner && entry.claimEpoch === listener.epoch + 1 && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner);
+  return !!owner && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner);
+}
+
+/** A failed socket open releases the writer without rolling back its epoch.
+ * Keep that exact increment for retries and later reconciliation passes. */
+export function rememberManagedClaim(listeners: ManagedListeners, claimed: AgentRegistryEntry): void {
+  const listener = listeners.get(sessionKeyId(claimed.key));
+  if (listener && claimed.claimOwner && claimed.claimEpoch === listener.epoch + 1
+    && matchesManagedListener(claimed, { ...listener, epoch: claimed.claimEpoch })) listener.epoch = claimed.claimEpoch;
 }
