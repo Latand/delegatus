@@ -2236,7 +2236,43 @@ esac
   expect(retry.dockerCalls.filter(call => /^container (stop|wait) /.test(call))).toEqual([
     `container stop --time 10 ${id}`, `container wait ${id}`, `container wait ${id}`,
   ]);
+  const file = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(release.container) + ".promote-stop.json");
+  expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ id, refused: false, exitConfirmed: true });
 });
+
+test.each(["confirmed", "uncertain", "renamed", "wrong-image", "no-snapshot"] as const)(
+  "retention checks that an absent managed standby can be recreated (%s)", async scenario => {
+    const id = "d".repeat(64);
+    const image = "sha256:" + "a".repeat(64);
+    const previous = { ...release, container: "viewer-previous", hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };
+    const result = await runAction({
+      action: "retain-only", input: { releases: [release, previous] },
+      snapshots: scenario === "no-snapshot" ? [] : [previous.container],
+      setupState: directory => {
+        const store = path.join(directory, "deployments", "artifact-evidence");
+        fs.mkdirSync(store, { recursive: true });
+        fs.writeFileSync(path.join(store, artifactKey(previous.container) + ".json"), JSON.stringify({ candidateImage: image, containerId: id }));
+        fs.writeFileSync(path.join(store, artifactKey(release.container) + ".promote-stop.json"), JSON.stringify({
+          id, refused: false, deadlineMs: Date.now() - 1, ...(scenario === "uncertain" ? {} : { exitConfirmed: true }),
+        }));
+      },
+      dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$1 $2" in
+  "container ls") exit 0 ;;
+  "container inspect")
+    for last do :; done
+    if [ "${scenario}" = "renamed" ] && [ "$last" = "${id}" ]; then exit 0; fi
+    echo "No such container: $last" >&2; exit 1 ;;
+  "image inspect") echo "${scenario === "wrong-image" ? "sha256:" + "b".repeat(64) : image}" ;;
+  *) exit 1 ;;
+esac
+`,
+    });
+    expect(result.code).toBe(scenario === "confirmed" ? 0 : 1);
+    expect(result.dockerCalls.some(line => /^container (stop|rm|wait) /.test(line))).toBeFalse();
+  },
+);
 
 test("managed retention prunes the install builder at the successful build cutoff and protects both release IDs", async () => {
   const { releaseBuilderName, viewerCandidateContainerName, viewerCandidateImageName } = await import("../src/runtime-host/deploymentArtifacts");
@@ -2607,6 +2643,7 @@ test.each([
   "changed-fence", "changed-target", "changed-container", "changed-generation",
   "recreate", "recreate-lost", "recreate-interrupted", "recreate-unrelated",
   "recreate-confirmed", "recreate-confirmed-interrupted", "recreate-unconfirmed", "recreate-failed",
+  "recreate-failed-inspection",
   "changed-fence-during-inspect", "changed-target-during-reinspect", "changed-fence-during-restart", "logs-unavailable", "unverifiable",
 ] as const)(
   "rollback handles an incumbent with %s startup evidence", async (scenario) => {
@@ -2663,7 +2700,7 @@ test.each([
           const flag = argv.indexOf("--cidfile");
           if (flag !== -1) fs.writeFileSync(argv[flag + 1], id);
           fs.writeFileSync(file, JSON.stringify({ ready: true, number: 1 }));
-          if (scenario === "recreate-failed") { console.error("Docker could not start the standby because the mount failed"); process.exit(1); }
+          if (scenario.startsWith("recreate-failed")) { console.error("Docker could not start the standby because the mount failed"); process.exit(1); }
           if (scenario === "recreate-lost") { console.error("unexpected EOF"); process.exit(1); }
           console.log(id);
         } else if (scenario.startsWith("recreate") && action === "image" && subcommand === "inspect") {
@@ -2688,6 +2725,7 @@ test.each([
         } else if (action === "container" && subcommand === "inspect") {
           if (scenario.startsWith("recreate")) {
             if (!boot || args.at(-1) === "a".repeat(64)) { console.error("No such container: " + args.at(-1)); process.exit(1); }
+            if (scenario === "recreate-failed-inspection") { console.error("Docker is unavailable"); process.exit(1); }
             if (args[1] === "{{.Image}}") { console.log(${JSON.stringify(imageId)}); process.exit(0); }
           }
           if (args[0] !== "--format") process.exit(0);
@@ -2775,10 +2813,14 @@ test.each([
       } });
       const dockerStartFile = path.join(state, "docker-start.jsonl");
       if (recreate) {
-        if (scenario === "recreate-failed") {
+        if (scenario.startsWith("recreate-failed")) {
           expect(result.code).toBe(1);
-          expect(adapterFailureReason(result.stderr)).toContain("mount failed");
-          expect(JSON.parse(fs.readFileSync(proof + ".json", "utf8")).containerId).toBe(id);
+          const failure = adapterFailureReason(result.stderr);
+          expect(failure).toContain("mount failed");
+          if (scenario === "recreate-failed-inspection") {
+            expect(failure).toMatch(/mount failed.*rollback incumbent identity is unverifiable/);
+            expect(JSON.parse(fs.readFileSync(proof + ".json", "utf8")).containerId).toBe("a".repeat(64));
+          } else expect(JSON.parse(fs.readFileSync(proof + ".json", "utf8")).containerId).toBe(id);
           return;
         }
         if (scenario === "recreate-unrelated" || scenario === "recreate-unconfirmed") {
