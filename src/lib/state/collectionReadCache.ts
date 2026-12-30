@@ -31,7 +31,8 @@ export const READ_CACHE_MAX_SLOTS = 64;
 const MAX_SLOTS = READ_CACHE_MAX_SLOTS;
 // The task and pipeline lists reached 268.85 MB of UTF-16 input together,
 // just over 256 MiB, so alternating reads kept evicting and decoding them.
-const MAX_BYTES = 512 * 1024 * 1024;
+export const READ_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+const MAX_BYTES = READ_CACHE_MAX_BYTES;
 // A single compact archive projection across compiled modules. Its bytes
 // are charged separately so refreshing history cannot evict hot state.
 const ARCHIVE_MAX_BYTES = 1024 * 1024 * 1024;

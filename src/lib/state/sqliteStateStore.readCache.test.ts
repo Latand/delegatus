@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { initializeStateCollections, SqliteStateCollection } from "./sqliteStateStore";
 import { DatabaseReplacedError } from "./currentDatabase";
-import { READ_CACHE_MAX_SLOTS } from "./collectionReadCache";
+import { READ_CACHE_MAX_BYTES, READ_CACHE_MAX_SLOTS } from "./collectionReadCache";
 
 type Row = { id: string; nested: { text: string } };
 const row = (id: string, text = id): Row => ({ id, nested: { text } });
@@ -117,14 +117,16 @@ test("thirty live collections keep the first one decoded (#3809)", () => fixture
 test("oversized collections are returned but never retained by the shared cache", () => fixture(async filename => {
   let decodes = 0;
   const store = new SqliteStateCollection(filename, options(v => { decodes++; return v as Row; }));
-  store.boundedPatch(1, tx => tx.put(row("large", "x".repeat(129 * 1024 * 1024))));
-  expect(store.loadReadonly()).toHaveLength(3);
+  // The cache charges two bytes per character, so these rows together exceed the limit.
+  const large = "x".repeat(READ_CACHE_MAX_BYTES / 16 + 1);
+  for (let n = 0; n < 8; n++) store.boundedPatch(1, tx => tx.put(row(`large-${n}`, large)));
+  expect(store.loadReadonly()).toHaveLength(10);
   const before = decodes;
-  expect(store.loadReadonly()).toHaveLength(3);
-  expect(decodes).toBe(before + 3);
+  expect(store.loadReadonly()).toHaveLength(10);
+  expect(decodes).toBe(before + 10);
   const asynchronous = decodes;
-  expect(await store.snapshotAsync()).toHaveLength(3);
-  expect(decodes).toBe(asynchronous + 3);
+  expect(await store.snapshotAsync()).toHaveLength(10);
+  expect(decodes).toBe(asynchronous + 10);
 }));
 
 test("a cold asynchronous read refuses an authority change during decoding", () => fixture(async filename => {
