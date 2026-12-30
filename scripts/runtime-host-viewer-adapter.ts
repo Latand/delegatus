@@ -583,19 +583,27 @@ interface RollbackIncumbent {
   status: "created" | "exited" | "restarting" | "running";
 }
 
-async function inspectRollbackIncumbent(previous: Pick<ViewerReleaseIdentity, "container" | "image" | "revision">, timeoutMs = PROBE_TIMEOUT_MS): Promise<RollbackIncumbent | null> {
+async function inspectRollbackIncumbent(
+  previous: Pick<ViewerReleaseIdentity, "container" | "image" | "revision">,
+  timeoutMs = PROBE_TIMEOUT_MS,
+  removingId?: string,
+): Promise<RollbackIncumbent | null> {
   const result = await commandResult(["docker", "container", "inspect", "--format",
     '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"status":{{json .State.Status}},"startedAt":{{json .State.StartedAt}}}',
     previous.container], { timeoutMs });
   if (result.code !== 0 && /No such (?:container|object)/.test(result.stderr)) return null;
   try {
     if (result.code !== 0) throw new Error("container inspection failed");
-    const value = JSON.parse(result.stdout) as Partial<RollbackIncumbent & ManagedContainerIdentity>;
+    const value = JSON.parse(result.stdout) as Partial<Omit<RollbackIncumbent, "status"> & ManagedContainerIdentity> & { status?: string };
     if (typeof value.id !== "string" || !/^[a-f0-9]{64}$/.test(value.id)
       || value.image !== previous.image || value.revision !== previous.revision || value.managed !== "1"
       || typeof value.startedAt !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(value.startedAt)
-      || !Number.isFinite(Date.parse(value.startedAt))
-      || (value.status !== "created" && value.status !== "exited" && value.status !== "restarting" && value.status !== "running")
+      || !Number.isFinite(Date.parse(value.startedAt))) throw new Error("container identity did not match");
+    if (value.status === "removing" && value.id === removingId) {
+      if (await removalConfirmed(value.id, removalDeadline(), true)) return null;
+      throw new Error("container removal is still in progress");
+    }
+    if ((value.status !== "created" && value.status !== "exited" && value.status !== "restarting" && value.status !== "running")
       || (value.status === "running" && value.startedAt.startsWith("0001-"))) throw new Error("container identity did not match");
     return { id: value.id, startedAt: value.startedAt, status: value.status };
   } catch (error) {
@@ -610,6 +618,9 @@ async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRes
   }
   let incumbent = await inspectRollbackIncumbent(previous);
   assertRestored();
+  if (incumbent && previous.artifactEvidence && artifactContainerId(previous.container) !== incumbent.id) {
+    throw new Error("rollback incumbent identity differs from the launched artifact");
+  }
   // A promotion stop can outlive its adapter even if publication never
   // moved the target. Do not accept a health reply ahead of that stop.
   const file = managedStopPath(previous);
@@ -688,23 +699,32 @@ function readRetirement(container: string): { id: string | null; image: string; 
   return saved;
 }
 
+function removalDeadline(): number {
+  return Math.min(adapterActionStarted + hostActionDeadlineMs() - PROBE_TIMEOUT_MS, performance.now() + 30_000);
+}
+
+async function removalConfirmed(id: string, deadline: number, wait: boolean): Promise<boolean> {
+  for (;;) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) return false;
+    if (!await containerExists(id, Math.min(remaining, PROBE_TIMEOUT_MS))) return true;
+    if (!wait) return false;
+    await Bun.sleep(Math.min(250, Math.max(0, deadline - performance.now())));
+  }
+}
+
 /** Docker may complete rm after the client has lost its reply. No name
     lookup or second removal can settle that first request. */
 async function removeViewerContainer(id: string, force: boolean): Promise<void> {
   if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("invalid container ID for retirement");
-  const deadline = Math.min(adapterActionStarted + hostActionDeadlineMs() - PROBE_TIMEOUT_MS, performance.now() + 30_000);
-  const remaining = () => Math.floor(deadline - performance.now());
-  const timeoutMs = Math.min(20_000, remaining() - PROBE_TIMEOUT_MS);
+  const deadline = removalDeadline();
+  const timeoutMs = Math.min(20_000, Math.floor(deadline - performance.now()) - PROBE_TIMEOUT_MS);
   if (timeoutMs <= 0) throw new Error("container retirement deadline exhausted before removal");
   try {
     await command(["docker", "container", "rm", ...(force ? ["-f"] : []), id], { timeoutMs });
   } catch (error) {
     const uncertain = /timed out|timeout|unexpected EOF|connection reset|removal .*in progress/i.test(String(error));
-    while (remaining() > 0) {
-      if (!await containerExists(id, Math.min(remaining(), PROBE_TIMEOUT_MS))) return;
-      if (!uncertain) break;
-      await Bun.sleep(Math.min(250, Math.max(0, remaining())));
-    }
+    if (await removalConfirmed(id, deadline, uncertain)) return;
     throw error;
   }
 }
@@ -734,6 +754,7 @@ async function retireRelease(candidate: Omit<ViewerReleaseIdentity, "endpoint">,
   const artifactId = !prior && candidate.artifactEvidence ? artifactContainerId(candidate.container) : undefined;
   const container = prior?.id === null ? null : await inspectRollbackIncumbent(
     prior?.id ? { ...candidate, container: prior.id } : candidate,
+    PROBE_TIMEOUT_MS, prior?.id ?? artifactId ?? stop?.id,
   );
   // A build can fail before creating any container. An absent ID permits
   // artifact cleanup only after Docker has confirmed the name is absent.
@@ -826,6 +847,11 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
     if (rollback.hotStateBackend === HOT_STATE_BACKEND) {
       // A fenced retirement can already have stopped this rollback slot.
       const incumbent = await inspectRollbackIncumbent(rollback);
+      const bound = artifactContainerId(rollback.container);
+      if (containers.get(rollback.container) !== incumbent?.id
+        || ((rollback.artifactEvidence || bound !== undefined) && (!bound || bound !== incumbent?.id))) {
+        throw new Error("retained Viewer identity differs from the Docker inventory or launched artifact");
+      }
       const file = rollback === releases[1] ? stopFile(releases[0]!.container, "promote")
         : stopFile(rollback.container, "rollback");
       const prior = readManagedStop(file);

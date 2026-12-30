@@ -2171,18 +2171,27 @@ exit 1
   expect(result.dockerCalls).toContain(`container rm -f ${"c".repeat(64)}`);
 });
 
-test.each(["exited", "running", "replaced"] as const)("retention checks the managed rollback container before stopping it (%s)", async state => {
+test.each(["exited", "running", "replaced", "changed-id", "changed-after-list"] as const)("retention checks the managed rollback container before stopping it (%s)", async state => {
   const id = "d".repeat(64);
-  const previous = { ...release, hotStateBackend: HOT_STATE_BACKEND, container: "viewer-rollback", image: "viewer:rollback" };
+  const original = "b".repeat(64);
+  const previous = { ...release, hotStateBackend: HOT_STATE_BACKEND, container: "viewer-rollback", image: "viewer:rollback",
+    artifactEvidence: state === "changed-id" };
   const inspection = { id, revision: previous.revision, managed: "1", startedAt: "2026-01-01T00:00:00Z",
-    image: state === "replaced" ? "viewer:other" : previous.image, status: state === "replaced" ? "running" : state };
+    image: state === "replaced" ? "viewer:other" : previous.image, status: state === "exited" ? "exited" : "running" };
   const result = await runAction({
     action: "retain-only", input: { releases: [release, previous] },
-    setupState: state => fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(release)),
+    setupState: directory => {
+      fs.writeFileSync(path.join(directory, "viewer-release.json"), JSON.stringify(release));
+      if (previous.artifactEvidence) {
+        const store = path.join(directory, "deployments", "artifact-evidence");
+        fs.mkdirSync(store, { recursive: true });
+        fs.writeFileSync(path.join(store, artifactKey(previous.container) + ".json"), JSON.stringify({ containerId: original }));
+      }
+    },
     dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
-  "container ls") echo "${id} viewer-rollback" ;;
+  "container ls") echo "${state === "changed-after-list" ? original : id} viewer-rollback" ;;
   "container inspect")
     if [ -e "$FAKE_DOCKER_LOG.stopped" ]; then echo '${JSON.stringify({ ...inspection, status: "exited" })}';
     else echo '${JSON.stringify(inspection)}'; fi ;;
@@ -2191,7 +2200,7 @@ case "$1 $2" in
 esac
 `,
   });
-  expect(result.code).toBe(state === "replaced" ? 1 : 0);
+  expect(result.code).toBe(state === "exited" || state === "running" ? 0 : 1);
   expect(result.dockerCalls.filter(call => call.startsWith("container stop"))).toEqual(
     state === "running" ? [`container stop --time 10 ${id}`] : [],
   );
@@ -3650,9 +3659,10 @@ exit 0
   expect(fs.existsSync(path.join(sandbox, "state", "deployments", "compose", viewerComposeSnapshotName(candidate.container)))).toBeFalse();
 });
 
-test("retirement cleanup resumes from the original ID after losing the artifact file", async () => {
+test.each(["absent", "removing"] as const)("retirement cleanup resumes from the original ID after losing the artifact file (%s)", async state => {
   const id = "c".repeat(64);
   const candidate = { ...release, hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };
+  const removing = { id, status: "removing", managed: "1", image: candidate.image, revision: candidate.revision, startedAt: "2026-01-01T00:00:00Z" };
   const result = await runAction({
     action: "retire", input: { release: candidate },
     setupState: directory => {
@@ -3665,6 +3675,11 @@ test("retirement cleanup resumes from the original ID after losing the artifact 
 echo "$*" >> "$FAKE_DOCKER_LOG"
 if [ "$1 $2" = "container inspect" ]; then
   for last do :; done
+  if [ "${state}" = "removing" ] && [ ! -e "$FAKE_DOCKER_LOG.seen" ]; then
+    touch "$FAKE_DOCKER_LOG.seen"
+    echo '${JSON.stringify(removing)}'
+    exit 0
+  fi
   if [ "$last" = "${id}" ]; then echo "No such container: $last" >&2; exit 1; fi
   exit 0
 fi
@@ -3672,7 +3687,8 @@ exit 0
 `,
   });
   expectAdapterSuccess(result);
-  expect(result.dockerCalls.filter(line => line.startsWith("container inspect")).map(line => line.split(" ").at(-1))).toEqual([id]);
+  expect(result.dockerCalls.filter(line => line.startsWith("container inspect")).map(line => line.split(" ").at(-1)))
+    .toEqual(state === "removing" ? [id, id] : [id]);
   expect(result.dockerCalls.some(line => line.startsWith("container rm"))).toBeFalse();
 });
 
