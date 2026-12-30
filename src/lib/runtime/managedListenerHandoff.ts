@@ -130,3 +130,19 @@ export function rememberManagedClaim(listeners: ManagedListeners, claimed: Agent
   if (listener && claimed.claimOwner && claimed.claimEpoch === listener.epoch + 1
     && matchesManagedListener(claimed, { ...listener, epoch: claimed.claimEpoch })) listener.epoch = claimed.claimEpoch;
 }
+
+/** An addressed send may have attempted the same reconnect since the
+ * startup census. Never downgrade its successor to an ordinary claim. */
+export function listenerForStartupClaim(directory: string, snapshot: RegistryFile, entry: AgentRegistryEntry, listeners: ManagedListeners) {
+  const key = sessionKeyId(entry.key);
+  const prior = listeners.get(key);
+  if (!prior || matchesManagedListener(entry, prior)) return prior;
+  const fresh = managedListenerHandoff(directory, snapshot, listeners).get(key);
+  if (!fresh || fresh.activation !== prior.activation || fresh.fenceClaim !== prior.fenceClaim
+    || fresh.epoch <= prior.epoch || !matchesManagedListener(entry, fresh)) {
+    throw new RuntimeHostUnavailableError("managed listener changed before startup could claim it");
+  }
+  prior.epoch = fresh.epoch;
+  prior.predecessor = fresh.predecessor;
+  return prior;
+}

@@ -15,7 +15,7 @@ import { hasOpenStartupOperation, readStartupPendingOperationSet, startupPending
 import { StructuredSendRefusedError } from "./engineHost";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
-import { managedListenerHandoff, matchesManagedListener, rememberManagedClaim, type ManagedListeners } from "./managedListenerHandoff";
+import { listenerForStartupClaim, managedListenerHandoff, matchesManagedListener, rememberManagedClaim, type ManagedListeners } from "./managedListenerHandoff";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
 import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys } from "./orphanedHostAlarm";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -4342,14 +4342,15 @@ async function adoptStructuredHostsPass(
             deferredHostKeys.add(sessionKeyId(entry.key));
             return null;
           }
-          const latest = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
+          const snapshot = startupHostSnapshot(registry, entry.key);
+          const latest = snapshot.entries[sessionKeyId(entry.key)];
           if (!latest || !shouldAdopt(latest)) return null;
           const requiredDelivery = eligible.requiredDelivery(latest, evidenceMoved(latest));
           const decision: StructuredHostClaimDecision = { refusal: null };
-          const listener = managedListeners.get(sessionKeyId(entry.key));
+          const listener = listenerForStartupClaim(path.dirname(registry.filename), snapshot, latest, managedListeners);
           const claimed = registry.claimStructuredHost(entry.key, owner, {
             allowUnhosted: true, reconnectCodex: socketOwner, requiredDelivery, decision,
-            managedListener: matchesManagedListener(latest, listener) ? listener : undefined,
+            managedListener: listener,
           });
           if (decision.refusal === "work-settled") skippedHostKeys.add(sessionKeyId(entry.key));
           return claimed;

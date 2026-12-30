@@ -3347,8 +3347,9 @@ test.each([
   expect(calls).toEqual(commands);
 });
 
-test.each(["unexpected EOF", "net/http: timeout awaiting response headers", "failed to read the server response"])(
-  "an early disconnect leaves time to observe a thirteen second managed stop (%s)", async detail => {
+test.each(["unexpected EOF", "net/http: timeout awaiting response headers", "failed to read the server response",
+  "unexpected EOF\nError response from daemon: permission denied"])(
+  "an early disconnect leaves time to observe a thirteen second managed stop (%#)", async detail => {
     const calls: string[] = [];
     await stopManagedViewer("b".repeat(64), limit => limit, async (argv, options) => {
       calls.push(argv[2]!);
@@ -3360,15 +3361,17 @@ test.each(["unexpected EOF", "net/http: timeout awaiting response headers", "fai
   },
 );
 
-test("an explicit daemon refusal leaves the writer eligible to resume", async () => {
-  const id = "a".repeat(64);
-  const calls: string[] = [];
-  await expect(stopManagedViewer(id, limit => limit, async argv => {
-    calls.push(argv[2]!);
-    return { code: 1, stdout: "", stderr: `Error response from daemon: cannot stop container: ${id}: permission denied`, timedOut: false };
-  })).rejects.toThrow("permission denied");
-  expect(calls).toEqual(["stop"]);
-});
+test.each(["", "WARNING: unable to load optional client settings\n", 'time="2026-01-01T00:00:00Z" level=warning msg="client warning"\n'])(
+  "an explicit daemon refusal leaves the writer eligible to resume (%#)", async warning => {
+    const id = "a".repeat(64);
+    const calls: string[] = [];
+    await expect(stopManagedViewer(id, limit => limit, async argv => {
+      calls.push(argv[2]!);
+      return { code: 1, stdout: "", stderr: warning + `Error response from daemon: cannot stop container: ${id}: permission denied`, timedOut: false };
+    })).rejects.toThrow("permission denied");
+    expect(calls).toEqual(["stop"]);
+  },
+);
 
 test.each(["refused", "uncertain", "lost-response"] as const)(
   "a rollback retry observes the original managed stop (%s)", async fault => {
@@ -3424,7 +3427,10 @@ test.each(["matched", "replaced", "restarted"] as const)(
     const candidate = { ...release, hotStateBackend: HOT_STATE_BACKEND };
     const observation = { id: state === "replaced" ? "b".repeat(64) : id, revision: candidate.revision,
       managed: "1", image: candidate.image, startedAt: "2026-01-01T00:00:00Z", status: state === "restarted" ? "running" : "exited" };
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-replay-"));
+    mirrorSandboxes.push(sandbox);
     const result = await runAction({
+      sandbox, preserveSandbox: true,
       action: "retire", input: { release: candidate },
       setupState: directory => {
         const store = path.join(directory, "deployments", "artifact-evidence");
@@ -3441,6 +3447,33 @@ exit 0
     expect(result.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(
       state === "matched" ? [`container rm ${id}`] : [],
     );
+    if (state === "matched") {
+      // The coordinator can lose its terminal write after retire returns.
+      // Replay in a new adapter after someone else took the container name.
+      const replay = await runAction({
+        sandbox, preserveSandbox: true, action: "retire", input: { release: candidate },
+        dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then echo '${JSON.stringify({ ...observation, id: "b".repeat(64), status: "running" })}'; fi
+exit 0
+`,
+      });
+      expectAdapterSuccess(replay);
+      expect(replay.dockerCalls).toEqual(result.dockerCalls);
+      const sweep = await runAction({
+        sandbox, action: "retain-only", input: { releases: [
+          { ...release, container: "viewer-serving" }, { ...release, container: "viewer-backup" },
+        ] },
+        dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container ls" ]; then echo '${candidate.container}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then echo "No such container: viewer-backup" >&2; exit 1; fi
+exit 1
+`,
+      });
+      expectAdapterSuccess(sweep);
+      expect(sweep.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual([`container rm ${id}`]);
+    }
   },
 );
 

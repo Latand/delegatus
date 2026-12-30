@@ -17,6 +17,7 @@ import { RuntimeJournal } from "@/runtime-host/journal";
 import { CodexAppServerHost } from "./codexAppServerHost";
 import { RUNTIME_DELIVERY_DISCARDED_REASON } from "./contracts";
 import { FakeAppServer, MemoryEventStore, fakeSpawn } from "./codexAppServerHost.fixture";
+import { managedListenerHandoff } from "./managedListenerHandoff";
 import { createFakeDeliveryLedger, FakeEngineHost } from "./fixtures/fakeEngineHost";
 import { adoptCodexRegistryHosts } from "./registry";
 import { adoptStructuredHostsAtStartup } from "./startup";
@@ -30,7 +31,7 @@ test.skipIf(process.platform === "win32").each([
   "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "settled-send", "missing-launch",
   "interrupted-claim", "interrupted-publication", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass", "active-seat",
   "incoming", "incoming-retry", "incoming-discard", "incoming-seat", "discarded-operation", "discard-during-bind",
-  "paused-queued", "guarded-queued", "active-seat-retry",
+  "paused-queued", "guarded-queued", "active-seat-retry", "intervening-reconnect",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -40,12 +41,13 @@ test.skipIf(process.platform === "win32").each([
     fs.chmodSync(socket, 0o600);
     const retry = scenario === "retry" || scenario === "retry-failed";
     const interrupted = ["interrupted-claim", "replaced-socket", "completed-promotion"].includes(scenario);
-    const seat = scenario === "active-seat" || scenario === "active-seat-retry";
+    const intervening = scenario === "intervening-reconnect";
+    const seat = scenario === "active-seat" || scenario === "active-seat-retry" || intervening;
     const queued = scenario === "paused-queued" || scenario === "guarded-queued";
     const interruptPublication = scenario === "interrupted-publication" || scenario === "active-seat-retry";
     const incomingDiscard = scenario === "incoming-discard" || scenario === "incoming-seat";
     const incoming = scenario === "incoming" || scenario === "incoming-retry" || incomingDiscard;
-    const useSqlite = retry || interrupted || interruptPublication || incoming;
+    const useSqlite = retry || interrupted || interruptPublication || incoming || intervening;
     const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: useSqlite ? "sqlite" : "off" });
     const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true });
     const sessionId = randomUUID();
@@ -270,6 +272,16 @@ test.skipIf(process.platform === "win32").each([
         schedule: (run, delay) => { timers.push({ run, delay }); return { unref() {} }; },
         adopt: async (received, optionsFor, env, shouldAdopt = () => true, progress, hooks) => {
           if (!shouldAdopt(read())) return [];
+          if (intervening) {
+            // An addressed reconnect took and released the writer after
+            // startup had selected the active seat at its original epoch.
+            const proof = managedListenerHandoff(directory, registry.readOnlySnapshot()).get(id)!;
+            const other = registry.claimStructuredHost(key, identity, {
+              allowUnhosted: true, reconnectCodex: proof, managedListener: proof,
+            })!;
+            expect(other.pendingManagedListenerEpoch).toBe(4);
+            expect(registry.releaseStructuredHostClaim(key, other.claimOwner!, other.claimEpoch)).toBeTrue();
+          }
           if (send) registry.recordDeliveryOutcome(send.id, "delivered");
           if (scenario === "discarded-operation") discardOperation();
           if (scenario === "lost-socket") {
@@ -352,9 +364,9 @@ test.skipIf(process.platform === "win32").each([
           expect(read().claimEpoch).toBe(4);
         }
       }
-      const expected = interruptPublication || discard || queued || ["current", "already-ready", "paused", "guarded-pause",
+      const expected = intervening || interruptPublication || discard || queued || ["current", "already-ready", "paused", "guarded-pause",
         "settled-send", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass", "active-seat"].includes(scenario);
-      if (scenario === "interrupted-claim") expect(read().claimEpoch).toBe(5);
+      if (scenario === "interrupted-claim" || intervening) expect(read().claimEpoch).toBe(5);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });
       expect(observed).toEqual(Array.from({ length: retry ? 2 : Number(expected) },

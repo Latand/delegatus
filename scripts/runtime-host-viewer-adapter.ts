@@ -341,11 +341,6 @@ function stopFile(candidate: string, slot: "promote" | "rollback"): string {
   return path.join(deploymentDir, "artifact-evidence", `${artifactKey(candidate)}.${slot}-stop.json`);
 }
 
-function removeStopReceipts(container: string): void {
-  fs.rmSync(stopFile(container, "promote"), { force: true });
-  fs.rmSync(stopFile(container, "rollback"), { force: true });
-}
-
 function candidateRehearsalDirectory(container: string): string {
   return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.rehearsal`);
 }
@@ -675,7 +670,9 @@ async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRes
 }
 
 async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
-  const stop = readManagedStop(stopFile(candidate.container, "rollback"));
+  const receipt = stopFile(candidate.container, "rollback");
+  const stop = readManagedStop(receipt);
+  if (stop?.retired) return;
   if (stop) {
     const container = await inspectRollbackIncumbent(candidate);
     if (container) {
@@ -689,10 +686,13 @@ async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
   await removeCandidateGateImage(candidate.image);
   fs.rmSync(artifactFile(candidate.container), { force: true });
   fs.rmSync(handoffFile(candidate.container), { force: true });
-  removeStopReceipts(candidate.container);
+  fs.rmSync(stopFile(candidate.container, "promote"), { force: true });
   fs.rmSync(candidateRehearsalDirectory(candidate.container), { recursive: true, force: true });
   fs.rmSync(composeConfigFile(candidate.container), { force: true });
   if (candidate.mcpRuntime) mcpRuntimeStore.retire(candidate.mcpRuntime);
+  // The journal records terminal rollback after this action returns. Keep
+  // the original ID across that gap, including a crash after Docker removal.
+  if (stop) writeJsonDurably(receipt, { ...stop, retired: true });
 }
 
 async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
@@ -701,12 +701,18 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
   const containers = output.split("\n").map((item) => item.trim()).filter(Boolean);
   const retainedImages = new Set(releases.map((item) => item.image));
   for (const container of obsoleteManagedViewerContainers(containers, releases.map((item) => item.container))) {
+    // A reused candidate name belongs to a different container. Never
+    // force-remove it during a later sweep of retired deployments.
+    const stop = readManagedStop(stopFile(container, "rollback"));
+    if (stop?.retired) continue;
+    if (stop && (await command(["docker", "container", "inspect", "--format", "{{.Id}}", container])) !== stop.id) continue;
     const image = await command(["docker", "container", "inspect", "--format", "{{.Config.Image}}", container]);
-    await command(["docker", "container", "rm", "-f", container]);
+    await command(stop ? ["docker", "container", "rm", stop.id] : ["docker", "container", "rm", "-f", container]);
     fs.rmSync(composeConfigFile(container), { force: true });
     fs.rmSync(artifactFile(container), { force: true });
     fs.rmSync(handoffFile(container), { force: true });
-    removeStopReceipts(container);
+    fs.rmSync(stopFile(container, "promote"), { force: true });
+    if (stop) writeJsonDurably(stopFile(container, "rollback"), { ...stop, retired: true });
     fs.rmSync(candidateRehearsalDirectory(container), { recursive: true, force: true });
     if (image && !retainedImages.has(image)) {
       try { await command(["docker", "image", "rm", image]); } catch { /* another container may use this image */ }
@@ -1816,7 +1822,7 @@ async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
 
 // Each deployment has a unique candidate name. Promotion and rollback can
 // recover in fresh adapter processes, each with its own outgoing container.
-function readManagedStop(file: string): { id: string; deadlineMs: number; refused: boolean; restartAdmitted?: boolean } | null {
+function readManagedStop(file: string): { id: string; deadlineMs: number; refused: boolean; restartAdmitted?: boolean; retired?: boolean } | null {
   let saved: string;
   try { saved = fs.readFileSync(file, "utf8"); }
   catch (error) {
@@ -1826,6 +1832,7 @@ function readManagedStop(file: string): { id: string; deadlineMs: number; refuse
   const prior = JSON.parse(saved);
   if (typeof prior?.id !== "string" || !/^[a-f0-9]{64}$/.test(prior.id) || typeof prior.refused !== "boolean"
     || !Number.isSafeInteger(prior.deadlineMs) || prior.deadlineMs <= 0
+    || (prior.retired !== undefined && prior.retired !== true)
     || (prior.restartAdmitted !== undefined && (prior.restartAdmitted !== true || prior.refused))) {
     throw new Error("managed Viewer stop receipt is invalid");
   }
@@ -1891,8 +1898,11 @@ export async function stopManagedViewer(
     }
     // A nonzero CLI exit can follow acceptance by dockerd. Unknown replies
     // remain outstanding. Only explicit denials let the writer resume.
+    const diagnostics = stop.stderr.trim().split(/\r?\n/);
+    const refusal = diagnostics.pop() ?? "";
     const refused = !stop.timedOut && stop.code > 0 && stop.code < 128
-      && /^(?:stop refused|permission denied|error response from daemon: (?:cannot stop container: [^:\n]+: )?(?:permission denied|operation not permitted|access denied|authorization denied|forbidden|stop refused))\b/i.test(stop.stderr.trim());
+      && diagnostics.every(line => /^(?:warning:|time="[^"]+" level=warning )/i.test(line))
+      && /^(?:stop refused|permission denied|error response from daemon: (?:cannot stop container: [^:\n]+: )?(?:permission denied|operation not permitted|access denied|authorization denied|forbidden|stop refused))\b/i.test(refusal);
     if (refused) {
       if (receipt) writeJsonDurably(receipt, { id, deadlineMs, refused: true });
       throw new Error((stop.stderr || "docker container stop failed").slice(0, 1000));
