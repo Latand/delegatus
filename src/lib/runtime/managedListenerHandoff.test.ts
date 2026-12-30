@@ -7,7 +7,7 @@ import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { loadPipelines, savePipelines } from "@/lib/pipelines/store";
 import { captureProcessIdentity } from "@/lib/processIdentity";
-import { HOT_STATE_BACKEND, HOT_STATE_RELEASE_REVISION_ENV, markHotStateActivationReady, markViewerReleaseReady, publishHotStateAuthority } from "@/lib/state/hotStateAuthority";
+import { HOT_STATE_BACKEND, HOT_STATE_RELEASE_REVISION_ENV, markHotStateActivationReady, markViewerReleaseReady, publishHotStateAuthority, readHotStateAuthority } from "@/lib/state/hotStateAuthority";
 import { candidateHandoffAdopted, candidateHandoffAtFence } from "@/runtime-host/candidateLiveHandoff";
 import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -22,6 +22,7 @@ test.skipIf(process.platform === "win32").each([
   "current", "already-ready", "paused", "other-epoch", "other-writer", "other-release", "unfenced",
   "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass", "retry-failed",
   "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "missing-launch",
+  "interrupted-claim", "replaced-socket",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -30,7 +31,8 @@ test.skipIf(process.platform === "win32").each([
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socket, resolve); });
     fs.chmodSync(socket, 0o600);
     const retry = scenario === "retry" || scenario === "retry-failed";
-    const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: retry ? "sqlite" : "off" });
+    const interrupted = scenario === "interrupted-claim" || scenario === "replaced-socket";
+    const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: retry || interrupted ? "sqlite" : "off" });
     const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
     const sessionId = randomUUID();
     const key = { engine: "codex" as const, sessionId };
@@ -54,7 +56,7 @@ test.skipIf(process.platform === "win32").each([
       registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
         slot: "build:1", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
       const guarded = scenario === "guarded-pause" || scenario === "missing-launch";
-      const paused = scenario === "paused" || guarded;
+      const paused = scenario === "paused" || guarded || interrupted;
       const worktree = path.join(directory, "repo-pipeline-paused");
       if (paused) {
         const pipeline = recipientDispatchPipeline(conversation.id, "paused");
@@ -95,6 +97,35 @@ test.skipIf(process.platform === "win32").each([
           fenced: scenario !== "unfenced", fenceEpoch: authority.epoch - (scenario === "other-epoch" ? 3 : 1),
           census: scenario === "other-writer" ? { ...census, hosts: { [id]: 2 } } : census }));
       if (scenario === "missing-socket") fs.unlinkSync(socket);
+      if (interrupted) {
+        // A separate Viewer takes the SQLite writer and exits before it
+        // publishes the connection. Only its durable evidence can survive.
+        const prior = Bun.spawn([process.execPath, "-e", `
+          import { AgentRegistry } from "./src/lib/agent/registry";
+          import { captureProcessIdentity } from "./src/lib/processIdentity";
+          import { managedListenerHandoff } from "./src/lib/runtime/managedListenerHandoff";
+          import { markHotStateActivationReady, readHotStateAuthority } from "./src/lib/state/hotStateAuthority";
+          const directory = ${JSON.stringify(directory)};
+          markHotStateActivationReady(directory, readHotStateAuthority(directory));
+          const registry = new AgentRegistry(${JSON.stringify(registry.filename)}, undefined, undefined, { sqliteMode: "sqlite" });
+          const proof = managedListenerHandoff(directory, registry.readOnlySnapshot()).get(${JSON.stringify(id)});
+          if (!proof || !registry.claimStructuredHost(${JSON.stringify(key)}, captureProcessIdentity(process.pid), {
+            allowUnhosted: true, reconnectCodex: proof, managedListener: proof,
+          })) throw new Error("fixture could not acquire the listener");
+          registry.close();
+        `], { stdout: "ignore", stderr: "pipe" });
+        expect(await prior.exited, await new Response(prior.stderr).text()).toBe(0);
+        expect(read().pendingManagedListenerEpoch).toBe(4);
+        markHotStateActivationReady(directory, readHotStateAuthority(directory)!);
+        if (scenario === "replaced-socket") {
+          const other = path.join(directory, "other");
+          fs.mkdirSync(other, { mode: 0o700 });
+          const next = path.join(other, "rpc.sock");
+          fs.renameSync(socket, next);
+          const current = read();
+          registry.upsert({ ...current, structuredHost: { ...current.structuredHost!, endpoint: "codex-unix:" + next } });
+        }
+      }
       const timers: { run: () => void | Promise<void>; delay: number }[] = [];
       let claims = 0;
       const observed: { completed: number; preserveQueue?: boolean; samePid: boolean }[] = [];
@@ -143,7 +174,8 @@ test.skipIf(process.platform === "win32").each([
           expect(read().claimEpoch).toBe(4);
         }
       }
-      const expected = ["current", "already-ready", "paused", "guarded-pause", "dead-owner", "retry", "second-pass"].includes(scenario);
+      const expected = ["current", "already-ready", "paused", "guarded-pause", "dead-owner", "retry", "second-pass", "interrupted-claim"].includes(scenario);
+      if (scenario === "interrupted-claim") expect(read().claimEpoch).toBe(5);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });
       expect(observed).toEqual(Array.from({ length: retry ? 2 : Number(expected) },

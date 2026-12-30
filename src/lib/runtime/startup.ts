@@ -4312,9 +4312,10 @@ async function adoptStructuredHostsPass(
           if (!latest || !shouldAdopt(latest)) return null;
           const requiredDelivery = eligible.requiredDelivery(latest, evidenceMoved(latest));
           const decision: StructuredHostClaimDecision = { refusal: null };
+          const listener = managedListeners.get(sessionKeyId(entry.key));
           const claimed = registry.claimStructuredHost(entry.key, owner, {
             allowUnhosted: true, reconnectCodex: socketOwner, requiredDelivery, decision,
-            managedListener: matchesManagedListener(latest, managedListeners.get(sessionKeyId(entry.key))),
+            managedListener: matchesManagedListener(latest, listener) ? listener : undefined,
           });
           if (decision.refusal === "work-settled") skippedHostKeys.add(sessionKeyId(entry.key));
           return claimed;

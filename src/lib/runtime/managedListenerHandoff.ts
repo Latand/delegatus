@@ -60,10 +60,19 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
       continue;
     }
     const host = entry?.structuredHost;
-    if (!entry || entry.claimEpoch !== epoch || sessionKeyId(entry.key) !== key || !host?.process?.bootEpoch) continue;
+    if (!entry || sessionKeyId(entry.key) !== key || !host?.process?.bootEpoch) continue;
+    if (entry.claimEpoch !== epoch) {
+      // A replacement Viewer can see a later writer epoch even before
+      // publication. Only this activation's recorded socket can carry it.
+      const saved = entry.managedListenerClaim;
+      if (!saved || saved.activation !== activation || saved.fenceClaim !== epoch
+        || !Number.isSafeInteger(entry.claimEpoch) || entry.claimEpoch <= epoch || saved.epoch !== entry.claimEpoch
+        || saved.endpoint !== host.endpoint || !saved.process?.bootEpoch
+        || !sameRecordedProcessIdentity(host.process, saved.process)) continue;
+    }
     // Forced retirement can leave the exact former writer in the row.
     if (entry.claimOwner !== null && !deadWriter(entry.claimOwner)) continue;
-    const listener = { endpoint: host.endpoint, process: host.process, epoch, activation, fenceClaim: epoch, predecessor: entry.claimOwner };
+    const listener = { endpoint: host.endpoint, process: host.process, epoch: entry.claimEpoch, activation, fenceClaim: epoch, predecessor: entry.claimOwner };
     if (matchesManagedListener(entry, listener)) listeners.set(key, listener);
   }
   return listeners;
@@ -79,7 +88,7 @@ export function matchesManagedListener(entry: AgentRegistryEntry, listener: List
     || !sameRecordedProcessIdentity(host.process, listener.process) || !verifiedCodexSocketOwner(listener)) return false;
   if (entry.claimEpoch !== listener.epoch) return false;
   if (entry.claimOwner === null) return true;
-  if (entry.claimOwner === listener.predecessor && entry.claimEpoch === listener.fenceClaim) return deadWriter(entry.claimOwner);
+  if (entry.claimOwner === listener.predecessor) return deadWriter(entry.claimOwner);
   const owner = structuredClaimIdentity(entry.claimOwner);
   return !!owner && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner);
 }

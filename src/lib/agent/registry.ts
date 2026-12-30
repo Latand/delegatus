@@ -311,6 +311,14 @@ export interface AgentRegistryEntry {
   pendingAction: "spawn" | "resume" | "handoff" | null;
   /** A surviving socket is visible before the new writer has connected. */
   pendingManagedListenerEpoch?: number;
+  /** Provenance for a reconnect that must survive replacement of the Viewer. */
+  managedListenerClaim?: {
+    activation: string;
+    fenceClaim: number;
+    epoch: number;
+    endpoint: string;
+    process: ProcessIdentity;
+  };
   structuredHostOperationId?: string | null;
   /** Migration or stage replacement revoked this generation's writer. Its original custody stays
       recorded until native teardown has accounted for the process tree. */
@@ -12377,7 +12385,7 @@ export class AgentRegistry {
       /** Reattach this exact native Codex listener after its writer died. */
       reconnectCodex?: { endpoint: string; process: ProcessIdentity };
       /** Require publication to the delivery controller for a managed update. */
-      managedListener?: boolean;
+      managedListener?: { activation: string; fenceClaim: number };
       reclaimUnverifiedOwner?: boolean;
       setupHost?: StructuredHostColumns;
       setupEntry?: Pick<AgentRegistryEntry, "artifactPath" | "cwd" | "accountId" | "launchProfile">;
@@ -12463,8 +12471,16 @@ export class AgentRegistry {
       entry.claimOwner = requestedOwner;
       entry.claimEpoch += 1;
       entry.structuredHost = claimedHost;
-      if (options.managedListener && options.reconnectCodex) entry.pendingManagedListenerEpoch = entry.claimEpoch;
-      else delete entry.pendingManagedListenerEpoch;
+      if (options.managedListener && options.reconnectCodex) {
+        entry.pendingManagedListenerEpoch = entry.claimEpoch;
+        entry.managedListenerClaim = {
+          activation: options.managedListener.activation, fenceClaim: options.managedListener.fenceClaim,
+          epoch: entry.claimEpoch, endpoint: options.reconnectCodex.endpoint, process: options.reconnectCodex.process,
+        };
+      } else {
+        delete entry.pendingManagedListenerEpoch;
+        delete entry.managedListenerClaim;
+      }
       entry.updatedAt = now();
       if (!existing) {
         const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, entry);
