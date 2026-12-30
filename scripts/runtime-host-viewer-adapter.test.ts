@@ -3940,6 +3940,25 @@ exit 0
   expect(result.dockerCalls.some(line => /^(container|image) rm/.test(line))).toBeFalse();
   expect(fs.existsSync(key + ".json")).toBeTrue();
   expect(fs.existsSync(key + ".retirement.json")).toBeFalse();
+  const retained = await runAction({
+    sandbox, preserveSandbox: true, action: "retain-only", input: { releases: [
+      { ...release, container: "viewer-serving" }, { ...release, container: "viewer-backup" },
+    ] },
+    dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$1 $2" in
+  "container ls") echo "${id} under-a-different-name" ;;
+  "container inspect")
+    for last do :; done
+    if [ "$last" = "viewer-backup" ]; then echo "No such container" >&2; exit 1; fi
+    echo "viewer:renamed" ;;
+  *) exit 0 ;;
+esac
+`,
+  });
+  expectAdapterSuccess(retained);
+  expect(retained.dockerCalls.some(line => /^(container|image) rm/.test(line))).toBeFalse();
+  expect(fs.existsSync(key + ".json")).toBeTrue();
 });
 
 test("retirement cleanup clears staged artifacts after candidate creation failed", async () => {
@@ -3998,6 +4017,71 @@ exit 0
     .toEqual(state === "removing" ? [id, id] : [id]);
   expect(result.dockerCalls.some(line => line.startsWith("container rm"))).toBeFalse();
 });
+
+test.each(["restored", "other-owner", "other-image", "later-container", "original-survives", "no-restore"] as const)(
+  "promotion recovery checks the previous adapter's recreated standby (%s)", async scenario => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-standby-"));
+    mirrorSandboxes.push(sandbox);
+    const state = path.join(sandbox, "state");
+    const store = path.join(state, "deployments", "artifact-evidence");
+    const bin = path.join(sandbox, "bin");
+    fs.mkdirSync(store, { recursive: true });
+    fs.mkdirSync(bin);
+    const owner = captureProcessIdentity(process.pid);
+    const current = { ...sqliteCandidate("a".repeat(40), "legacy-release"), artifactEvidence: true };
+    const old = "a".repeat(64);
+    const id = "b".repeat(64);
+    const digest = "sha256:" + "f".repeat(64);
+    const artifact = path.join(store, artifactKey(current.container) + ".json");
+    fs.writeFileSync(artifact, JSON.stringify({ containerId: old, candidateImage: digest }));
+    const snapshot = path.join(state, "deployments", "compose", viewerComposeSnapshotName(current.container));
+    fs.mkdirSync(path.dirname(snapshot));
+    fs.writeFileSync(snapshot, composeSnapshot());
+    initializeHotStateFixture(state, current);
+    const base = Date.now() - 10_000;
+    const instant = (offset: number) => new Date(base + offset).toISOString();
+    publishHotStateAuthority(state, "sqlite", current.revision, {
+      activationOwner: owner, activationReadyAt: instant(5000), releaseReadyAt: instant(6000),
+    });
+    let now = base;
+    const journal = new RuntimeJournal(path.join(state, "runtime-events.sqlite"), { now: () => now, structuredHosts: true });
+    try {
+      const revision = "d".repeat(40);
+      const receipt = journal.admitViewerDeployment({ idempotencyKey: "fixture", requestedRevision: revision, revision }, owner);
+      if (receipt.state !== "accepted") throw new Error("fixture refused");
+      now = base + 7000;
+      journal.updateViewerDeployment(receipt.deploymentId, {
+        phase: "rolled-back", terminal: true, previous: current,
+        mcpRuntime: { candidate: null, previous: current.mcpRuntime, health: [],
+          publications: scenario === "no-restore" ? []
+            : [{ ...current.mcpRuntime, action: "restore", durable: true, publishedAt: instant(4000) }] },
+      });
+    } finally { journal.close(); }
+    const actual = { id, name: "/" + current.container, revision: current.revision, image: current.image, managed: "1", status: "running",
+      created: instant(scenario === "later-container" ? 8500 : 3000), startedAt: instant(3500),
+      pid: scenario === "other-owner" ? owner.pid + 1 : owner.pid,
+      imageId: scenario === "other-image" ? "sha256:" + "e".repeat(64) : digest };
+    fs.writeFileSync(path.join(bin, "docker"), `#!/bin/sh
+for last do :; done
+if [ "$1 $2" = "image inspect" ]; then echo '${digest}'; exit 0; fi
+if [ "$1 $2" != "container inspect" ]; then touch "$LLV_STATE_DIR/side-effect"; exit 1; fi
+if [ "$last" = "${old}" ] && [ "${scenario}" != "original-survives" ]; then echo "No such container: $last" >&2; exit 1; fi
+echo '${JSON.stringify(actual)}'
+`, { mode: 0o755 });
+    const preflight = () => Bun.spawnSync([process.execPath, "-e",
+      'import { preflightCandidateRollback } from "./scripts/runtime-host-viewer-adapter"; await preflightCandidateRollback();'], {
+      cwd: root, env: { ...process.env, HOME: sandbox, PATH: bin + ":" + process.env.PATH,
+        LLV_STATE_DIR: state, LLV_RUNTIME_JOURNAL: path.join(state, "runtime-events.sqlite") },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const result = preflight();
+    expect(result.exitCode, result.stderr.toString()).toBe(scenario === "restored" ? 0 : 1);
+    expect(JSON.parse(fs.readFileSync(artifact, "utf8")).containerId).toBe(scenario === "restored" ? id : old);
+    if (scenario === "restored") expect(preflight().exitCode).toBe(0);
+    else expect(result.stderr.toString()).toContain("rollback incumbent identity");
+    expect(fs.existsSync(path.join(state, "side-effect"))).toBeFalse();
+  }, 15_000,
+);
 
 test("promotion recovery refuses a different artifact-bound incumbent before fencing", async () => {
   const from = { ...release, hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };

@@ -41,6 +41,7 @@ import {
   publishHotStateAuthority,
   readHotStateAuthority,
   restoreHotStateAuthority,
+  withHotStateAuthorityAttempt,
   type HotStateAuthority,
 } from "../src/lib/state/hotStateAuthority";
 import {
@@ -632,12 +633,53 @@ async function inspectRollbackIncumbent(
   }
 }
 
+/** Older adapters did not save the new ID when recreating a missing
+    standby. Restrict repair to the active, ready writer of a proven
+    rollback, before fencing and with the originally bound ID gone. */
+async function recoverLegacyBinding(previous: ViewerReleaseIdentity, incumbent: RollbackIncumbent, oldId: string): Promise<boolean> {
+  const authority = readHotStateAuthority(stateDir);
+  const owner = authority?.activationOwner;
+  const runtime = previous.mcpRuntime;
+  if (incumbent.status !== "running" || authority?.mode !== "sqlite" || authority.releaseRevision !== previous.revision
+    || !authority.activationReadyAt || !authority.releaseReadyAt || !owner?.startIdentity || !owner.bootEpoch
+    || processIdentityStatus(owner) !== "alive" || !targetMatches(readCurrentRelease(), previous)
+    || runtime?.source !== "managed" || runtime.revision !== previous.revision
+    || readLaunchId(launchIdFile(previous.container)) !== undefined || readLaunchId(launchIdFile(previous.container, true)) !== undefined
+    || await containerExists(oldId)) return false;
+  const file = artifactFile(previous.container);
+  const original = fs.readFileSync(file, "utf8");
+  const saved = JSON.parse(original);
+  if (oldId !== saved.containerId || !/^sha256:[a-f0-9]{64}$/.test(saved.candidateImage)) return false;
+  const observed = JSON.parse(await command(["docker", "container", "inspect", "--format",
+    '{"id":{{json .Id}},"name":{{json .Name}},"imageId":{{json .Image}},"pid":{{json .State.Pid}},"created":{{json .Created}}}',
+    previous.container], { timeoutMs: PROBE_TIMEOUT_MS }));
+  const created = Date.parse(observed.created);
+  if (observed.id !== incumbent.id || observed.name !== "/" + previous.container || observed.pid !== owner.pid
+    || observed.imageId !== saved.candidateImage || !(created <= Date.parse(incumbent.startedAt)
+      && Date.parse(incumbent.startedAt) <= Date.parse(authority.activationReadyAt))) return false;
+  const { rollbackAtCreation } = await import("../src/lib/runtime/deploymentLedger");
+  const rollback = rollbackAtCreation(stateDir, created);
+  if (!rollback?.previous || !releasesEqual(rollback.previous, previous)
+    || !rollback.mcpRuntime.publications.some(publication => publication.action === "restore" && publication.durable
+      && publication.revision === runtime.revision && publication.releaseId === runtime.releaseId
+      && publication.artifactDigest === runtime.artifactDigest
+      && Date.parse(rollback.createdAt) <= Date.parse(publication.publishedAt)
+      && Date.parse(publication.publishedAt) <= Date.parse(rollback.updatedAt))) return false;
+  return withHotStateAuthorityAttempt(stateDir, () => {
+    if (!sameAuthority(authority, readHotStateAuthority(stateDir)) || !targetMatches(readCurrentRelease(), previous)
+      || processIdentityStatus(owner) !== "alive" || fs.readFileSync(file, "utf8") !== original) return false;
+    writeJsonDurably(file, { ...saved, containerId: incumbent.id, reboundFrom: oldId, rollback: rollback.deploymentId });
+    return true;
+  });
+}
+
 /** The host that verified the candidate need not be the one promoting it.
     Check the immutable predecessor binding again before fencing the writer. */
 async function checkRollbackBinding(previous: ViewerReleaseIdentity, incumbent: RollbackIncumbent | null): Promise<void> {
   if (!previous.artifactEvidence) return;
   const expected = artifactContainerId(previous.container);
-  if (!expected || (incumbent ? expected !== incumbent.id : await containerExists(expected))) {
+  if (!expected || (incumbent ? expected !== incumbent.id && !await recoverLegacyBinding(previous, incumbent, expected)
+    : await containerExists(expected))) {
     throw new Error("rollback incumbent identity differs from the launched artifact");
   }
   if (!incumbent) {
@@ -919,7 +961,11 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
   }
   const keep = releases.map(item => item.container);
   const retainedImages = new Set(releases.map((item) => item.image));
-  const pendingIds = new Map<string, string>();
+  const inventoryKeys = new Map([...containers].map(([name, id]) => [id, artifactKey(name)]));
+  const renamedIds = new Set<string>();
+  const protectBinding = (key: string, id: unknown) => {
+    if (typeof id === "string" && inventoryKeys.has(id) && inventoryKeys.get(id) !== key) renamedIds.add(id);
+  };
   // Docker preserves the managed label across a rename. Check retained
   // identities before an obsolete-name sweep can touch either release.
   const protectedIds = new Map<string, string>();
@@ -947,13 +993,32 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
   // receipt. Finish the artifacts after confirming the original ID is gone.
   const evidence = path.dirname(retirementFile(releases[0]!.container));
   if (fs.statSync(evidence, { throwIfNoEntry: false })) {
+    const absent: string[] = [];
     for (const file of fs.readdirSync(evidence)) {
+      // A name mismatch can refuse retirement before its first receipt.
+      // Include the identity captured at creation in every later sweep.
+      const launch = /^([a-f0-9]{24})(?:\.rollback)?\.cid$/.exec(file);
+      if (launch) {
+        protectBinding(launch[1]!, readLaunchId(path.join(evidence, file)));
+        continue;
+      }
+      const binding = /^([a-f0-9]{24})(\.rollback-stop)?\.json$/.exec(file);
+      if (binding) {
+        const value = JSON.parse(fs.readFileSync(path.join(evidence, file), "utf8"));
+        protectBinding(binding[1]!, binding[2] ? value?.id : value?.containerId);
+        continue;
+      }
       if (!/^[a-f0-9]{24}\.retirement\.json$/.test(file)) continue;
       const pending = JSON.parse(fs.readFileSync(path.join(evidence, file), "utf8"));
       const name = pending?.container;
-      if (pending?.retired === false && typeof pending.id === "string") pendingIds.set(pending.id, file);
+      protectBinding(file.slice(0, 24), pending?.id);
       if (pending?.retired !== false || typeof name !== "string" || !/^[\w.-]+$/.test(name)
         || path.basename(retirementFile(name)) !== file || keep.includes(name) || containers.has(name)) continue;
+      absent.push(name);
+    }
+    // Retiring even an absent candidate deletes its evidence. Finish
+    // indexing every name before any of those files can be removed.
+    for (const name of absent) {
       const prior = readRetirement(name);
       if (!prior || prior.retired || (prior.id && (protectedIds.has(prior.id) || await containerExists(prior.id)))) continue;
       await retireRelease({ container: name, image: prior.image, revision: prior.revision }, retainedImages);
@@ -961,7 +1026,7 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
   }
   for (const container of obsoleteManagedViewerContainers([...containers.keys()], keep)) {
     const id = containers.get(container)!;
-    if (pendingIds.has(id) && pendingIds.get(id) !== path.basename(retirementFile(container))) continue;
+    if (renamedIds.has(id)) continue;
     // A health refusal may have reached its terminal write even though
     // Docker removal failed. Only resume cleanup for the original ID.
     const retirement = readRetirement(container);
@@ -2095,7 +2160,7 @@ async function priorRollbackMirrorSizes() {
   return sizes;
 }
 
-async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
+export async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
   const previous = readCurrentRelease();
   if (!previous) throw new Error("the serving release identity is missing");
   const image = await command(["docker", "image", "inspect", "--format", "{{.Id}}", previous.image], { timeoutMs: PROBE_TIMEOUT_MS })

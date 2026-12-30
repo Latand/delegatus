@@ -148,6 +148,22 @@ function deploymentStatus(raw: string, expectedId: string, db: Database): Viewer
   }
 }
 
+/** A prior adapter could recreate a standby without updating its ID. Only
+    the terminal deployment covering that Docker creation can attest it. */
+export function rollbackAtCreation(directory: string, created: number): ViewerDeploymentStatus | null {
+  const db = openViewerLedger(directory);
+  if (!db) return null;
+  try {
+    const row = db.query<{ deployment_id: string; status_json: string }, [number]>(
+      "SELECT deployment_id, status_json FROM viewer_deployments WHERE active = 0 AND updated_at >= ? ORDER BY updated_at ASC LIMIT 1",
+    ).get(created);
+    if (!row) return null;
+    const status = deploymentStatus(row.status_json, row.deployment_id, db);
+    return status?.phase === "rolled-back" && status.terminal === true
+      && Date.parse(status.createdAt) <= created && created <= Date.parse(status.updatedAt) ? status : null;
+  } finally { db.close(); }
+}
+
 /** Only the active deployment can request listener adoption. The release
  * target, epoch and census also survive ordinary restarts after success. */
 export function activePromotion(directory: string): DeploymentLedgerRead<ViewerDeploymentStatus | null> {
