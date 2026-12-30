@@ -114,6 +114,8 @@ export interface StructuredRecoveryRequest {
   stalledClaudeRequest?: { id: string; at: number; transcriptIdentity: string; claimEpoch: number };
   /** Fresh autonomous seat authority, re-read after recovery's lock waits. */
   admissionGuard?: DeliveryAdmissionGuard;
+  /** Await off the writer before reserving a recovery host. */
+  admissionGuardAsync?: () => Promise<void>;
   /** Seat authority after reservation, independent of this launch's new identity. */
   authorityGuard?: () => void;
   /** Hand predecessor evidence to the verified successor before attachment
@@ -713,6 +715,7 @@ async function recoverCandidate(
             assertRestartCutEvidenceDecided(current!.key);
             assertPipelineTurnAllowed(current!.conversationId, registry);
           };
+          if (request.admissionGuardAsync) await request.admissionGuardAsync();
           authorize();
           const claim = await withPipelineStartupAdmission(async available => {
             if (!available) throw new StructuredRecoveryHeldForUpdateError("pipeline authority is unavailable for native reconnect");
@@ -933,6 +936,7 @@ async function recoverCandidate(
     let begun: SpawnBeginResult;
     try {
       await assertAccountAuthorized();
+      if (request.admissionGuardAsync) await request.admissionGuardAsync();
       begun = await registry.beginSpawnRequestAsync({
           engine: current.engine,
           cwd: current.spec.cwd,

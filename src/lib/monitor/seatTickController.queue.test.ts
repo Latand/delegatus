@@ -887,6 +887,7 @@ for (const answer of ["approve", "deny", "pending", "reject", "delayed", "demote
       process.env.PORT = "3101";
     }
     try {
+      await message.admissionGuardAsync?.();
       message.admissionGuard!();
       message.recoveryAuthorityGuard!();
       admitted++;
@@ -925,6 +926,7 @@ test("delayed traffic approval is renewed after maintenance evidence and admits 
     launch: async (_, authorize) => {
       submitted++;
       await turn();
+      await authorize?.refresh?.();
       authorize!();
       admitted++;
       return { status: 202, body: { launchId: "fixture-delayed", conversationId: "conversation_fixture_delayed" } };
@@ -937,3 +939,76 @@ test("delayed traffic approval is renewed after maintenance evidence and admits 
   await reconcileSeatTick(deps, [project]);
   expect({ submitted, admitted }).toEqual({ submitted: 1, admitted: 1 });
 });
+
+for (const boundary of ["wake", "recovery", "maintenance"] as const) {
+  for (const answer of ["approve", "deny", "reject", "demote", "sync-only"] as const) {
+    test(`settled traffic at ${boundary} reservation: ${answer}`, async () => {
+      const project = boundary === "maintenance" ? `reservation-${answer}` : PROJECT;
+      const target = statePath("viewer-release.json");
+      const port = process.env.PORT;
+      let reserving = false, settled = false, demoted = false;
+      const actuations: boolean[] = [];
+      const ownsTraffic = async () => {
+        const final = reserving;
+        await turn();
+        if (!final) return true;
+        settled = true;
+        if (answer === "reject") throw new Error("traffic unavailable");
+        return answer === "approve" || answer === "demote";
+      };
+      const reserve = async (guard: () => void, refresh?: () => Promise<void>) => {
+        // Preparation may already have approved, as in recovery before enqueue.
+        if (answer !== "sync-only") await refresh?.();
+        reserving = true;
+        try {
+          if (answer !== "sync-only") await refresh?.();
+          if (answer === "demote") {
+            fs.writeFileSync(target, JSON.stringify({ endpoint: "http://127.0.0.1:3102" }), { flag: "wx" });
+            demoted = true;
+            process.env.PORT = "3101";
+          }
+          guard();
+          actuations.push(settled);
+        } finally { reserving = false; }
+      };
+      const rig = harness({ state: boundary === "maintenance" ? RECENT : OVERDUE,
+        turn: boundary === "maintenance" ? "busy" : "idle", pipelines: OPEN_LANE, deliverWith: async message => {
+          await reserve(boundary === "wake" ? message.admissionGuard! : message.recoveryAuthorityGuard!, message.admissionGuardAsync);
+          return { ok: true, target: "structured", outcome: "delivered", structured: true };
+        } });
+      const sources = rig.deps.sources!;
+      let maintenance;
+      if (boundary === "maintenance") {
+        const { productionBoardMaintenanceController } = await import("@/lib/boardMaintenance/run");
+        const registry = sources.registry, pipelines = sources.pipelines;
+        sources.registry = () => Object.assign(registry(), { spawnReceiptForClientAttempt: () => null });
+        sources.pipelines = () => pipelines().map(lane => ({ ...lane, project, repoDir: "/fixtures/repository" }));
+        sources.activeSeats = () => [project];
+        sources.settings = () => defaultSeatTickSettings(project);
+        maintenance = productionBoardMaintenanceController(sources, {
+          evidence: async () => [],
+          launch: async (_, authorize) => {
+            await reserve(authorize!, authorize?.refresh);
+            return { status: 202, body: { launchId: "fixture-launch" } };
+          },
+        });
+      }
+      try {
+        await reconcileSeatTick({ ...rig.deps, ...sweepPorts, maintenance: maintenance ?? null, ownsTraffic }, [project]);
+        await turn();
+      } finally {
+        if (demoted) {
+          if (port === undefined) delete process.env.PORT;
+          else process.env.PORT = port;
+          fs.rmSync(target, { force: true });
+        }
+      }
+      expect(settled).toBe(true);
+      const approved = answer === "approve";
+      expect({ actuations, lastWakeAt: rig.deps.readState!(project).lastWakeAt }).toEqual({
+        actuations: approved ? [true] : [],
+        lastWakeAt: boundary === "maintenance" ? RECENT.lastWakeAt : approved ? new Date(NOW).toISOString() : OVERDUE.lastWakeAt,
+      });
+    });
+  }
+}

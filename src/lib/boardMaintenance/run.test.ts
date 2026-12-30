@@ -648,3 +648,26 @@ test("maintenance keeps a launch admitted while the traffic check was waiting", 
   expect(h.bodies).toHaveLength(0);
   expect(h.run()).toMatchObject({ state: "running", launchId: "fixture-admitted" });
 });
+
+test("a receipt admitted during a delayed reservation refusal still settles", async () => {
+  const receipt = { launchId: "fixture-admitted", conversationId: "conversation_fixture_worker" };
+  let refreshed = false;
+  const h = harness(true, { launch: async (body, authorize) => {
+    await authorize?.refresh?.();
+    authorize?.();
+    expect(h.registry.spawnReceiptForClientAttempt(String(body.clientAttemptId))).toEqual(receipt);
+    return { status: 202, body: receipt };
+  } });
+  const current = Object.assign(() => true, {
+    forReservation: () => Object.assign(() => false, { refresh: async () => {
+      const attempt = h.run().clientAttemptId;
+      await Promise.resolve();
+      h.registry.spawnReceiptForClientAttempt = key => key === attempt ? receipt as never : null;
+      refreshed = true;
+      return false;
+    } }),
+  });
+  await h.controller.launchIfDue({ ...input(), sweepIsCurrent: current });
+  expect(refreshed).toBe(true);
+  expect(h.run()).toMatchObject({ state: "running", ...receipt });
+});

@@ -122,6 +122,7 @@ import type {
   SeatQuotaWaitReason,
   SeatTickCard,
   SeatTickCheckInput,
+  SeatTrafficGuard,
   SeatTickOutstandingWake,
   SeatTickPolicy,
   SeatTickProjectState,
@@ -1636,32 +1637,32 @@ export async function runSeatTickCheck(project: string, dependencies: SeatTickCo
   return runSeatTickCheckWithJournal(project, { ...dependencies, policy }, journal);
 }
 
-// One approval belongs to one dispatch or maintenance launch. The last
-// synchronous guard can always read the live Viewer target. An async adapter
-// must first have approved at the last awaitable admission point.
+// A synchronous caller cannot wait for an authority read. Only an explicit
+// refresh at this admission can supply a delayed answer. The release target
+// is still checked synchronously when the caller takes the reservation.
 function trafficGuard(work: SeatTickWork, read: NonNullable<SeatTickControllerDependencies["ownsTraffic"]>) {
-  let delayedApproval = false, revoked = false;
+  let approval: Promise<boolean> | undefined;
   const guard = work.ports({
     async refresh() {
       const answer = read();
-      const delayed = typeof answer !== "boolean" && Bun.peek.status(answer) === "pending";
-      const owns = await Promise.resolve(answer).catch(() => false);
-      delayedApproval = delayed && owns;
-      return owns;
+      // Keep the actual promise so a pending refresh supersedes any earlier
+      // answer immediately. Synchronous readers run again at reservation.
+      approval = typeof answer === "boolean" ? undefined : answer;
+      return Promise.resolve(answer).catch(() => false);
     },
     current() {
-      if (revoked || (delayedApproval && !releaseOwnsTraffic())) return false;
-      const answer = read();
+      if (read !== releaseOwnsTraffic && !releaseOwnsTraffic()) return false;
+      const answer = approval ?? read();
       if (typeof answer === "boolean") return answer;
-      const status = Bun.peek.status(answer);
-      if (status === "fulfilled") return Bun.peek(answer) === true;
-      // An immediate reader that becomes pending has no delayed approval.
-      // A late refusal also fences any subsequent recovery or reservation.
-      void answer.then(owns => { if (!owns) revoked = true; }, () => { revoked = true; });
-      return status === "pending" && delayedApproval;
+      if (Bun.peek.status(answer) === "fulfilled") return Bun.peek(answer) === true;
+      void answer.catch(() => {});
+      return false;
     },
   }, "check.traffic");
-  return Object.assign(guard.current, { refresh: guard.refresh });
+  return Object.assign(guard.current, {
+    refresh: guard.refresh,
+    forReservation: (): SeatTrafficGuard => trafficGuard(work, read),
+  });
 }
 
 type SeatTickCheckDependencies = SeatTickControllerDependencies & { trafficGuard: () => ReturnType<typeof trafficGuard> };
@@ -2593,7 +2594,6 @@ async function check(
       // answer for the token, and this check's sources are closed by then.
       if (successorLaunching()) throw new DeliveryAdmissionRefusedError("successor-launch-pending");
     };
-    const trafficCurrent = dependencies.trafficGuard();
     const admissionGuard = message.admissionGuard;
     const recoveryAuthorityGuard = message.recoveryAuthorityGuard;
     const activeSeat = sources.seatFor(canonical).active;
@@ -2601,7 +2601,7 @@ async function check(
     try {
       assertDispatch();
       admissionGuard?.();
-      if (!await trafficCurrent.refresh()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+      if (!await dependencies.trafficGuard().refresh()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
       assertDispatch();
       admissionGuard?.();
     }
@@ -2613,11 +2613,17 @@ async function check(
         dispatchStore.returnedDispatch(caller.clientMessageId, caller.token, true, undefined, error.code));
       return { ok: false, outcome: "failed", status: 409, error: error.message, code: error.code, admission: "refused" };
     }
+    const trafficCurrent = dependencies.trafficGuard();
     const assertCurrentDispatch = () => {
       assertDispatch();
       if (!trafficCurrent()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
     };
     const outcome = await deliver({ ...message,
+      admissionGuardAsync: async () => {
+        assertDispatch();
+        if (!await trafficCurrent.refresh()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+        assertDispatch();
+      },
       admissionGuard: reconciled => { assertCurrentDispatch(); admissionGuard?.(reconciled); },
       recoveryAuthorityGuard: () => { assertCurrentDispatch(); recoveryAuthorityGuard?.(); } });
     if (!seat || seat.conversationId !== message.conversationId) return outcome;

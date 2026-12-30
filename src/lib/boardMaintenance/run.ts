@@ -1,7 +1,7 @@
 import { maintenanceWindowOpen } from "./window";
 import { statePath } from "@/lib/configDir";
 import { activeDrain } from "@/lib/selfUpdate/drain";
-import { launchAutonomousConversation as launchMaintenanceConversation, observeSpawnedTurn } from "@/lib/agent/autonomousConversation";
+import { launchAutonomousConversation as launchMaintenanceConversation, observeSpawnedTurn, type AutonomousLaunchGuard } from "@/lib/agent/autonomousConversation";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createTask, patchTask } from "@/lib/tasks/commands";
@@ -25,7 +25,6 @@ import { SEAT_TICK_WAKE_INTERVAL_MS } from "@/lib/monitor/seatTick";
 import type { SeatTickCheckInput } from "@/lib/monitor/types";
 import { redactMonitorText } from "@/lib/monitor/redact";
 import { spawnNoticeFinalMessage } from "@/lib/spawnNotice/production";
-import type { ReportSpawnResult } from "@/lib/telegram/reportSpawn";
 import { claimMaintenanceRun, readMaintenanceProject, readMaintenanceRun, maintenanceRuns, previousMaintenanceRun, patchMaintenanceRun, recordMaintenanceTriage } from "./store";
 import { triageStuckLanes, type StuckLaneTriagePorts } from "./triage";
 import { maintenanceRunIsLive, MAINTENANCE_LAUNCH_TIMEOUT_MS, MAINTENANCE_LAUNCH_GRACE_MS, MAINTENANCE_RUN_TIMEOUT_MS, type MaintenanceRun } from "./types";
@@ -47,7 +46,7 @@ export interface MaintenanceObservation {
 }
 export interface BoardMaintenancePorts {
   sources: SeatTickSources;
-  launch?: (body: Record<string, unknown>, authorize?: () => void) => Promise<ReportSpawnResult>;
+  launch?: typeof launchMaintenanceConversation;
   observe?: (run: MaintenanceRun) => Promise<MaintenanceObservation>;
   evidence?: (project: string, now: number, repoDir: string | null) => Promise<TaskWorkEvidence[]>;
   /** Replaces what the stuck-lane triage reads and does (`triage.ts`). */
@@ -258,10 +257,19 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, swee
   // Spawn calls this again under the reservation lock. A receipt already
   // bound to this attempt keeps its launch and settlement across succession.
   let replaced = false;
-  const authorize = () => {
-    if (!sweepIsCurrent || ports.sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId) || sweepIsCurrent()) return;
+  const reservation = sweepIsCurrent?.forReservation?.() ?? sweepIsCurrent;
+  const admitted = () => ports.sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId);
+  const refuse = () => {
     replaced = true;
     throw new Error("maintenance: viewer release replaced");
+  };
+  const authorize: AutonomousLaunchGuard = () => {
+    if (reservation && !admitted() && !reservation()) refuse();
+  };
+  const refresh = reservation?.refresh;
+  if (refresh) authorize.refresh = async () => {
+    if (admitted()) return;
+    if (!await refresh() && !admitted()) refuse();
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const response = await Promise.race([
