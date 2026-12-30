@@ -10,7 +10,9 @@ import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, withStartupRowScope, startupHostInScope, startupStructuredHostKeys, startupWorkKeys, withStartupWork, outsideStartupWork, type StartupWorkKeys } from "./startupSnapshot";
+import { assertPipelineTurnAllowed } from "./accountCreditGuard";
 import { hasOpenStartupOperation, readStartupPendingOperationSet, startupPendingOperationSetDigest, type StartupOperationEvidence } from "./deploymentLedger";
+import { StructuredSendRefusedError } from "./engineHost";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { managedListenerHandoff, matchesManagedListener, rememberManagedClaim, type ManagedListeners } from "./managedListenerHandoff";
@@ -2747,13 +2749,21 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
   // The census permits a reconnect even after the last send settles. Only
   // still-open work or an independent reason can start the native queue.
   const managedQueueGuard = (entry: AgentRegistryEntry) => {
-    if (eligible(entry, "independent")) return undefined;
     const conversation = conversationsByCurrentEntry.get(sessionKeyId(entry.key));
     if (!conversation) return () => false;
     const id = registry.canonicalConversationId(conversation.id);
+    // An acknowledged native submission still has a queued receipt. It
+    // cannot reopen a settled stage or resume a suspended pipeline.
+    if (settledStageConversationIds.has(id)) return () => false;
+    if (eligible(entry, "independent")) return undefined;
     const delivery = pendingDeliveryConversationIds.has(id);
     const runtime = signals.pendingOperationConversationIds.has(id);
     return () => {
+      try { assertPipelineTurnAllowed(id, registry); }
+      catch (error) {
+        if (error instanceof StructuredSendRefusedError) return false;
+        throw error;
+      }
       // A discard settles the journal before projecting the delivery row.
       if (!runtime) return delivery && registry.hasOpenStartupDelivery(id);
       const aliases = conversationIdsResolvingTo(registry.startupHostSnapshot(entry.key), id);

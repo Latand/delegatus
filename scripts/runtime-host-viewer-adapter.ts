@@ -217,7 +217,7 @@ async function commandResult(argv: string[], options: { cwd?: string; timeoutMs?
     cwd: options.cwd,
     stdout: "pipe",
     stderr: "pipe",
-    env: withoutUnsupportedApiCredentials(process.env),
+    env: { ...withoutUnsupportedApiCredentials(process.env), ...(options.onSpawnFailure ? { LC_ALL: "C" } : {}) },
   });
   let child: ReturnType<typeof launch>;
   try { child = launch(); }
@@ -1882,6 +1882,13 @@ export async function stopManagedViewer(
       timeoutMs, onSpawnFailure: receipt ? () => removeDurableFile(receipt) : undefined,
     });
     if (!stop.timedOut && stop.code === 0) return;
+    // A wrapper that could not exec the next command never reached Docker.
+    // A Docker error with the same exit code alone is still ambiguous.
+    if (!stop.timedOut && (stop.code === 126 || stop.code === 127) && !stop.stdout
+      && /^(?:setpriv: failed to execute docker|setsid: failed to execute \/usr\/bin\/setpriv): [^\r\n]+$/.test(stop.stderr)) {
+      if (receipt) removeDurableFile(receipt);
+      throw new Error(stop.stderr.slice(0, 1000));
+    }
     // A nonzero CLI exit can follow acceptance by dockerd. Unknown replies
     // remain outstanding. Only explicit denials let the writer resume.
     const refused = !stop.timedOut && stop.code > 0 && stop.code < 128

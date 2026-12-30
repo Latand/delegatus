@@ -3529,7 +3529,7 @@ test("managed Viewer stop confirmation inherits the first adapter's deadline", a
   expect(child.stdout.toString().trim().split("\n")).toEqual(["wait 1000", "expired"]);
 });
 
-test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed", "sync-failed"] as const)(
+test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed", "sync-failed", "missing-client"] as const)(
   "managed retirement resumes a held writer only after a definitive refusal (%s)", async fault => {
     const { retireFencedManagedViewer } = await import("../src/runtime-host/managedRetirement");
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "retirement-stop-"));
@@ -3551,6 +3551,20 @@ test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed
         },
         recordBoundary: async () => {},
         stop: async selected => {
+          if (fault === "missing-client") {
+            // Launch the actual setsid/setpriv wrapper with no Docker binary.
+            const saved = { PATH: process.env.PATH, DOCKER_HOST: process.env.DOCKER_HOST };
+            process.env.PATH = directory;
+            process.env.DOCKER_HOST = "unix://" + path.join(directory, "missing.sock");
+            try { await stopManagedViewer(selected, limit => limit, undefined, receipt); }
+            finally {
+              for (const [key, value] of Object.entries(saved)) {
+                if (value === undefined) delete process.env[key];
+                else process.env[key] = value;
+              }
+            }
+            return;
+          }
           if (fault === "sync-failed") {
             const sync = fs.fsyncSync;
             const flush = spyOn(fs, "fsyncSync").mockImplementation(fd => {
@@ -3568,7 +3582,8 @@ test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed
           finally { spawn.mockRestore(); }
         },
         stopOutstanding: () => outstanding || fs.existsSync(receipt),
-      })).rejects.toThrow(fault === "spawn-failed" ? "cannot spawn Docker" : "stop did not complete");
+      })).rejects.toThrow(fault === "spawn-failed" ? "cannot spawn Docker"
+        : fault === "missing-client" ? "failed to execute docker" : "stop did not complete");
       for (let n = 0; !outstanding && held() && n < 100; n++) await Bun.sleep(5);
       expect(held()).toBe(outstanding);
       expect(fs.existsSync(receipt)).toBe(false);

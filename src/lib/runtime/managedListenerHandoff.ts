@@ -64,7 +64,7 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
     const retained = previous?.get(key);
     if (retained?.activation === activation && retained.fenceClaim === epoch) {
       // A retry scoped to a different row has no snapshot of this key.
-      if (!entry || matchesManagedListener(entry, retained)) {
+      if (!entry || matchesManagedListener(entry, retained) || awaitingPublication(entry, retained)) {
         listeners.set(key, retained);
         continue;
       }
@@ -92,6 +92,20 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
   // decision. A definitive miss above also skips old census files on disk.
   if (listeners.size && active.state === "unreadable") throw new RuntimeHostUnavailableError(active.error);
   return listeners;
+}
+
+// A bound adapter can start work before another startup row fails. Retry
+// publication of its exact local claim without ever admitting a new writer.
+function awaitingPublication(entry: AgentRegistryEntry, listener: Listener): boolean {
+  const owner = entry.claimOwner && structuredClaimIdentity(entry.claimOwner);
+  const host = entry.structuredHost;
+  const saved = entry.managedListenerClaim;
+  return !!owner && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner)
+    && (entry.status === "live" || entry.status === "idle") && entry.pendingAction === null
+    && entry.claimEpoch === listener.epoch && entry.pendingManagedListenerEpoch === listener.epoch
+    && saved?.activation === listener.activation && saved.fenceClaim === listener.fenceClaim && saved.epoch === listener.epoch
+    && host?.writerClaimEpoch === listener.epoch && host.endpoint === listener.endpoint && !!host.process
+    && sameRecordedProcessIdentity(host.process, listener.process) && verifiedCodexSocketOwner(listener);
 }
 
 /** The adoption filter runs on both sides of claiming the same native
