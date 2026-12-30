@@ -16,6 +16,7 @@ import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { CodexAppServerHost } from "./codexAppServerHost";
 import { RUNTIME_DELIVERY_DISCARDED_REASON } from "./contracts";
+import { hasOpenStartupOperation } from "./deploymentLedger";
 import { FakeAppServer, MemoryEventStore, fakeSpawn } from "./codexAppServerHost.fixture";
 import { managedListenerHandoff } from "./managedListenerHandoff";
 import { createFakeDeliveryLedger, FakeEngineHost } from "./fixtures/fakeEngineHost";
@@ -39,6 +40,7 @@ test.skipIf(process.platform === "win32").each([
   "socket-returns", "socket-returns-on-retry", "settled-during-bind", "running-during-bind", "incoming-settled",
   "incoming-missing-socket", "link-during-bind",
   "native-exited", "paused-native-exited", "seat-revoked", "writer-revoked", "release-revoked", "discard-before-boot",
+  "direct-only", "direct-followup", "direct-paused", "direct-other-head", "direct-incoming",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -57,11 +59,13 @@ test.skipIf(process.platform === "win32").each([
     const seat = revoked || scenario === "active-seat" || scenario === "active-seat-retry" || scenario === "intervening-reconnect"
       || scenario === "active-interrupted-claim";
     const pipelineChanged = scenario === "settled-during-bind" || scenario === "link-during-bind";
-    const runningStage = pipelineChanged || scenario === "running-during-bind" || scenario === "native-exited";
+    const direct = scenario.startsWith("direct-");
+    const runningStage = pipelineChanged || scenario === "running-during-bind" || scenario === "native-exited"
+      || (direct && scenario !== "direct-paused");
     const socketRetry = scenario === "socket-returns-on-retry";
-    const queued = exited || scenario === "paused-queued" || scenario === "guarded-queued" || scenario === "socket-returns" || socketRetry || runningStage;
+    const queued = direct || exited || scenario === "paused-queued" || scenario === "guarded-queued" || scenario === "socket-returns" || socketRetry || runningStage;
     const interruptPublication = scenario === "interrupted-publication" || scenario === "active-seat-retry";
-    const earlier = scenario === "incoming-earlier" || scenario === "incoming-other-head";
+    const earlier = scenario === "incoming-earlier" || scenario === "incoming-other-head" || scenario === "direct-incoming";
     const incomingDiscard = earlier || scenario === "incoming-discard" || scenario === "incoming-seat";
     const incomingSettled = scenario === "incoming-settled";
     const incomingMissing = scenario === "incoming-missing-socket";
@@ -209,7 +213,8 @@ test.skipIf(process.platform === "win32").each([
       const openNative = CodexAppServerHost.adopt.bind(CodexAppServerHost);
       const exerciseQueue = async (preserveIdleQueue?: boolean, canRecoverIdleQueue?: () => boolean) => {
         const active = (seat && !revoked) || incomingMissing || scenario === "incoming-seat" || scenario === "incoming-earlier"
-          || scenario === "running-during-bind" || scenario === "link-during-bind";
+          || scenario === "running-during-bind" || scenario === "link-during-bind"
+          || (direct && runningStage && scenario !== "direct-other-head");
         const native = new FakeAppServer(sessionId, sessionId, false, [], { type: "idle" });
         native.userAgent = "codex_desktop_app/0.159.0 (Linux)";
         native.paginatedHistory = true;
@@ -220,6 +225,7 @@ test.skipIf(process.platform === "win32").each([
         });
         try {
           const starts = native.requests.filter(request => request.method === "thread/queue/start");
+          expect(native.requests.some(request => request.method === "thread/queue/add")).toBeFalse();
           expect(starts.map(request => request.params)).toEqual(active ? [{ threadId: sessionId, queuedSubmissionId: "waiting" }] : []);
           expect(native.nativeQueueItems.map(item => item.id)).toEqual(active ? [] : ["waiting"]);
         } finally { await connection.release(); }
@@ -231,12 +237,26 @@ test.skipIf(process.platform === "win32").each([
           conversationId: conversation.id, sessionKey: key, hostKind: "codex-app-server", host: "hosted",
           turn: "idle", accountId: null, capabilities: { steer: true, nativeQueue: true, structuredAttention: true },
         } });
-        journal.executeOperation({ kind: "send", operationId: "original", idempotencyKey: "original",
+        if (direct) journal.executeOperation({ kind: "native-queue", action: "add", operationId: "original", idempotencyKey: "original",
+          conversationId: conversation.id, text: "queued", binding: { threadId: sessionId, accountId: null } });
+        else journal.executeOperation({ kind: "send", operationId: "original", idempotencyKey: "original",
           conversationId: conversation.id, text: "queued", policy: "queue", turnId: null });
         journal.nativeQueueTransition("original", { phase: "prepared", input: [{ type: "text", text: "queued" }] });
         journal.nativeQueueTransition("original", { phase: "acknowledged",
-          nativeSubmissionId: scenario === "incoming-other-head" ? "different" : "waiting" });
-        expect(journal.operationResult("original")?.receipt.status).toBe("queued");
+          nativeSubmissionId: scenario.endsWith("other-head") ? "different" : "waiting" });
+        expect(journal.operationResult("original")?.receipt.status).toBe(direct ? "applied" : "queued");
+        if (scenario === "direct-only") {
+          for (const binding of [{ threadId: sessionId, accountId: "another-account" }, { threadId: randomUUID(), accountId: null }]) {
+            expect(hasOpenStartupOperation(directory, [conversation.id], binding, undefined, "waiting"))
+              .toEqual({ state: "ok", value: false });
+          }
+        }
+        if (direct && !earlier && scenario !== "direct-only") {
+          expect(journal.executeOperation({ kind: "send", operationId: "later", idempotencyKey: "later",
+            conversationId: conversation.id, text: "followup", policy: "queue", turnId: null }).receipt.status).toBe("queued");
+          journal.nativeQueueTransition("later", { phase: "prepared", input: [{ type: "text", text: "followup" }] });
+          journal.nativeQueueTransition("later", { phase: "acknowledged", nativeSubmissionId: "second" });
+        }
       }
       if (discard || incomingDiscard) {
         projectHostedRestart(journal, "codex", conversation.id, sessionId, directory, artifactPath);
@@ -567,8 +587,10 @@ test.skipIf(process.platform === "win32").each([
         (_, index) => ({ completed: 0, preserveQueue: (index === 1 && scenario === "settled-during-bind")
           || (!seat && !runningStage && scenario !== "discard-during-bind"), samePid: true })));
       if (queued) {
-        expect(journal.operationResult("original")?.receipt.status).toBe("queued");
-        expect(journal.nativeQueueRead(conversation.id).map(item => item.nativeSubmissionId)).toEqual(["waiting"]);
+        expect(journal.operationResult("original")?.receipt.status).toBe(direct ? "applied" : "queued");
+        expect(journal.nativeQueueRead(conversation.id).find(item => item.entryId === "original")).toMatchObject({
+          state: "queued", nativeSubmissionId: scenario === "direct-other-head" ? "different" : "waiting",
+        });
       }
       if (seat || oldRetry || settleAtClaim || scenario === "guarded-pause" || discard || queued || intervening || overlap) {
         await exerciseQueue(observed.at(-1)!.preserveQueue, canRecoverIdleQueue);

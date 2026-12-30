@@ -776,11 +776,13 @@ async function recoverCandidate(
                     // Keep the recipient's lease evidence current here too.
                     if (settledAttempt) return false;
                     assertCurrent();
-                    if (!operationId) return true;
+                    const generation = registry.conversation(current!.conversationId)?.generations.at(-1);
+                    if (!generation || generation.id !== current!.key.sessionId) return false;
                     const ids = conversationIdsResolvingTo(registry.startupHostSnapshot(claim.key), current!.conversationId);
                     if (activeOrchestratorSeats().some(seat => seat.state === "active"
                       && ids.some(id => id === seat.conversationId))) return true;
-                    const open = hasOpenStartupOperation(dirname(registry.filename), ids, operationId, nativeHead);
+                    const open = hasOpenStartupOperation(dirname(registry.filename), ids,
+                      { threadId: generation.id, accountId: generation.accountId }, operationId, nativeHead);
                     if (open.state === "unreadable") throw new RuntimeHostUnavailableError(open.error);
                     return open.value;
                   } : undefined;

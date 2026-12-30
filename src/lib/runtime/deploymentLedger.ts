@@ -6,6 +6,7 @@ import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 
 import type { RuntimeOperationReceipt, RuntimeStartupOperationCursor, ViewerDeploymentStatus } from "./contracts";
+import type { NativeQueueBinding } from "./nativeQueueContracts";
 import { activeStartupOperation, startupPendingOperationPage } from "./startupOperationLedger";
 
 export type DeploymentLedgerRead<T> =
@@ -63,23 +64,44 @@ function openViewerLedger(directory: string): Database | null {
 /** A send can be discarded while a managed socket reconnects. Recheck the
     recipient's receipts immediately before starting the retained queue. */
 export function hasOpenStartupOperation(
-  directory: string, recipients: readonly string[], operationId?: string, nativeHead?: string,
+  directory: string, recipients: readonly string[], binding: NativeQueueBinding, operationId?: string, nativeHead?: string,
 ): DeploymentLedgerRead<boolean> {
   const db = openViewerLedger(directory);
   if (!db) return unreadable();
   try {
-    const row = db.query<{ present: number }, [string, string | null, string | null]>(`
+    // A direct add is already applied when the native queue accepts it.
+    // A mapped send stays queued. Neither a later operation nor a prior
+    // generation can authorize dispatch of the head actually observed.
+    const ids = JSON.stringify(recipients);
+    const queued = db.query<{ present: number }, [string, string, string | null, string | null]>(`
+      SELECT 1 AS present FROM native_queue_entries AS q
+      JOIN operations AS o ON o.operation_id = q.entry_id AND o.conversation_id = q.conversation_id
+      WHERE q.conversation_id IN (SELECT value FROM json_each(?1))
+        AND json_extract(q.state_json, '$.binding.threadId') = ?2
+        AND json_type(q.state_json, '$.binding.accountId') IN ('null', 'text')
+        AND json_extract(q.state_json, '$.binding.accountId') IS ?3
+        AND json_extract(q.state_json, '$.state') = 'queued'
+        AND json_extract(q.state_json, '$.mutationOperationId') IS NULL
+        AND json_extract(q.state_json, '$.proof') IS NULL
+        AND json_extract(q.state_json, '$.nativeSubmissionId') IS NOT NULL
+        AND (?4 IS NULL OR json_extract(q.state_json, '$.nativeSubmissionId') = ?4)
+        AND ((json_extract(o.request_json, '$.kind') = 'native-queue'
+          AND json_extract(o.request_json, '$.action') = 'add'
+          AND json_extract(o.receipt_json, '$.status') = 'applied')
+          OR (json_extract(o.request_json, '$.kind') = 'send'
+          AND json_extract(o.receipt_json, '$.status') = 'queued'))
+      LIMIT 1`).get(ids, binding.threadId, binding.accountId, nativeHead ?? null);
+    if (nativeHead !== undefined || queued) return { state: "ok", value: !!queued };
+    const row = db.query<{ present: number }, [string, string | null]>(`
       SELECT 1 AS present FROM operations
       WHERE conversation_id IN (SELECT value FROM json_each(?))
-        AND ((?2 IS NULL AND ?3 IS NULL) OR operation_id = ?2 OR (
-          json_extract(receipt_json, '$.status') = 'queued'
-          AND json_extract(receipt_json, '$.nativeQueue.nativeSubmissionId') = ?3))
+        AND (?2 IS NULL OR operation_id = ?2)
         AND ${activeStartupOperation()}
         AND json_extract(request_json, '$.kind') != 'kill'
         AND (json_extract(request_json, '$.kind') != 'reconfigure'
           OR json_extract(receipt_json, '$.status') = 'applying'
           OR json_extract(request_json, '$.accountId') IS NULL)
-      LIMIT 1`).get(JSON.stringify(recipients), operationId ?? null, nativeHead ?? null);
+      LIMIT 1`).get(ids, operationId ?? null);
     return { state: "ok", value: !!row };
   } catch { return unreadable(); }
   finally { db.close(); }

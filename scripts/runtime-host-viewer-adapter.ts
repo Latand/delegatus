@@ -2297,7 +2297,8 @@ export async function stopManagedViewer(
     let launchFailed = false;
     let stop;
     try {
-      stop = await run(["docker", "container", "stop", "--time", String(graceSeconds), id], {
+      // Both older --time and current --timeout clients support -t.
+      stop = await run(["docker", "container", "stop", "-t", String(graceSeconds), id], {
         timeoutMs, onSpawnFailure: () => {
           launchFailed = true;
           if (receipt) removeDurableFile(receipt);
@@ -2323,7 +2324,8 @@ export async function stopManagedViewer(
     const diagnostics = stop.stderr.trim().split(/\r?\n/);
     const refusal = diagnostics.pop() ?? "";
     const refused = !stop.timedOut && stop.code > 0 && stop.code < 128
-      && diagnostics.every(line => /^(?:warning:|time="[^"]+" level=warning )/i.test(line))
+      && diagnostics.every(line => /^(?:warning:|time="[^"]+" level=warning )/i.test(line)
+        || line === "Flag --time has been deprecated, use --timeout instead")
       && /^(?:stop refused|permission denied|error response from daemon: (?:cannot stop container: [^:\n]+: )?(?:permission denied|operation not permitted|access denied|authorization denied|forbidden|stop refused))\b/i.test(refusal);
     if (refused) {
       if (receipt) writeJsonDurably(receipt, { id, deadlineMs, refused: true, activation });

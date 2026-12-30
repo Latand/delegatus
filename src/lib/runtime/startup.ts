@@ -2757,9 +2757,10 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
     // cannot reopen a settled stage or resume a suspended pipeline.
     if (settledStageConversationIds.has(id)) return () => false;
     const independent = eligible(entry, "independent");
-    const delivery = pendingDeliveryConversationIds.has(id);
-    const runtime = signals.pendingOperationConversationIds.has(id);
     return (nativeHead?: string) => {
+      const current = registry.conversation(id);
+      const generation = current?.generations.at(-1);
+      if (current?.supersededBy || !generation || generation.id !== entry.key.sessionId) return false;
       try { assertPipelineTurnAllowed(id, registry); }
       catch (error) {
         if (error instanceof StructuredSendRefusedError) return false;
@@ -2768,9 +2769,9 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
       if (independent && eligible(entry, "independent")) return true;
       // An assigned delivery can outlive its discard in the journal.
       // Recheck the observed native head even on a registry-only wakeup.
-      if (!runtime && !delivery) return false;
       const aliases = conversationIdsResolvingTo(registry.startupHostSnapshot(entry.key), id);
-      const open = hasOpenStartupOperation(path.dirname(registry.filename), aliases, undefined, nativeHead);
+      const open = hasOpenStartupOperation(path.dirname(registry.filename), aliases,
+        { threadId: generation.id, accountId: generation.accountId }, undefined, nativeHead);
       if (open.state === "unreadable") throw new RuntimeHostUnavailableError(open.error);
       return open.value;
     };

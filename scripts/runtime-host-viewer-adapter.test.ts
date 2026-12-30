@@ -2211,7 +2211,7 @@ esac
   });
   expect(result.code).toBe(state === "exited" || state === "running" ? 0 : 1);
   expect(result.dockerCalls.filter(call => call.startsWith("container stop"))).toEqual(
-    state === "running" ? [`container stop --time 10 ${id}`] : [],
+    state === "running" ? [`container stop -t 10 ${id}`] : [],
   );
 });
 
@@ -2243,7 +2243,7 @@ esac
   const retry = await run();
   expectAdapterSuccess(retry);
   expect(retry.dockerCalls.filter(call => /^container (stop|wait) /.test(call))).toEqual([
-    `container stop --time 10 ${id}`, `container wait ${id}`, `container wait ${id}`,
+    `container stop -t 10 ${id}`, `container wait ${id}`, `container wait ${id}`,
   ]);
   const file = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(release.container) + ".promote-stop.json");
   expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ id, refused: false, exitConfirmed: true });
@@ -2343,7 +2343,7 @@ esac
 `,
   });
   expect(result.code).toBe(0);
-  expect(result.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop --time 10 ${id}`]);
+  expect(result.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop -t 10 ${id}`]);
   expect(JSON.parse(fs.readFileSync(budget, "utf8"))).toEqual({ elapsed: 38_000, ms: 17_000 });
   expect(JSON.parse(fs.readFileSync(path.join(state, "deployments/docker-retention.json"), "utf8")).state).toBe("incomplete");
   expect(result.stderr).toContain("Docker retention incomplete");
@@ -2934,7 +2934,7 @@ esac
 `,
         });
         expectAdapterSuccess(sweep);
-        expect(sweep.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop --time 10 ${id}`]);
+        expect(sweep.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop -t 10 ${id}`]);
       } else if (scenario === "pending-promotion-stop") {
         expectAdapterSuccess(result);
         const actions = (calls: string[]) => calls.filter(call => /^(container (wait|stop)|start|restart) /.test(call));
@@ -3551,7 +3551,7 @@ test.each([
   }, undefined, 5, { clock });
   if (failure) await expect(stopped).rejects.toThrow(failure);
   else await stopped;
-  const commands = [["docker", "container", "stop", "--time", "5", id]];
+  const commands = [["docker", "container", "stop", "-t", "5", id]];
   if (wait) commands.push(["docker", "container", "wait", id]);
   if (wait === "timeout") commands.push(["docker", "container", "inspect", "--format", "{{.Id}} {{.State.Status}}", id]);
   expect(calls).toEqual(commands);
@@ -3657,11 +3657,12 @@ test("managed Viewer stop cannot renew an expired confirmation window while the 
   expect(calls).toEqual(["stop", "wait", "inspect"]);
 });
 
-test.each(["", "WARNING: unable to load optional client settings\n", 'time="2026-01-01T00:00:00Z" level=warning msg="client warning"\n'])(
+const stopFlagWarning = "Flag --time has been deprecated, use --timeout instead\n";
+test.each(["", stopFlagWarning, "WARNING: unable to load optional client settings\n", 'time="2026-01-01T00:00:00Z" level=warning msg="client warning"\n'])(
   "an explicit daemon refusal leaves the writer eligible to resume (%#)", async warning => {
     const id = "a".repeat(64);
     const calls: string[] = [];
-    await expect(stopManagedViewer(id, limit => limit, async argv => {
+    await expect(stopManagedViewer(id, limit => Math.min(500, limit), async argv => {
       calls.push(argv[2]!);
       return { code: 1, stdout: "", stderr: warning + `Error response from daemon: cannot stop container: ${id}: permission denied`, timedOut: false };
     })).rejects.toThrow("permission denied");
@@ -4297,7 +4298,7 @@ exit 1
     if (!completed) expect(result.authority?.mode).toBe(state.startsWith("refused") ? "sqlite" : "fencing");
     if (state.startsWith("refused")) expect(result.stderr).toContain("already refused");
     else expect(result.dockerCalls.some(line => line.startsWith("container inspect"))).toBe(true);
-    expect(result.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop --time 5 ${id}`]);
+    expect(result.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop -t 5 ${id}`]);
     expect(result.dockerCalls.filter(line => line.startsWith("container wait"))).toEqual(
       state === "running" || state === "late" || state.startsWith("wait-") ? [`container wait ${id}`] : [],
     );
@@ -4411,13 +4412,14 @@ exit 1
   },
 );
 
-test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed", "sync-failed", "missing-client", "inner-exec"] as const)(
+test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed", "sync-failed", "missing-client", "inner-exec", "deprecated-flag"] as const)(
   "managed retirement resumes a held writer only after a definitive refusal (%s)", async fault => {
     const { retireFencedManagedViewer } = await import("../src/runtime-host/managedRetirement");
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "retirement-stop-"));
     mirrorSandboxes.push(directory);
     const receipt = path.join(directory, "stop.json");
     const outstanding = fault === "lost";
+    const stopCalls: string[] = [];
     const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
     const identity = captureProcessIdentity(child.pid);
     const held = () => fs.readFileSync(`/proc/${identity.pid}/status`, "utf8").includes("T (stopped)");
@@ -4433,6 +4435,14 @@ test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed
         },
         recordBoundary: async () => {},
         stop: async selected => {
+          if (fault === "deprecated-flag") {
+            await stopManagedViewer(selected, ms => Math.min(500, ms), async args => {
+              stopCalls.push(args[2]!);
+              return { code: 1, stdout: "", timedOut: false,
+                stderr: stopFlagWarning + `Error response from daemon: cannot stop container: ${selected}: permission denied` };
+            }, receipt);
+            return;
+          }
           if (fault === "inner-exec") {
             await stopManagedViewer(selected, limit => Math.min(limit, 200), async args => {
               if (args[2] !== "stop") throw new Error("unexpected wait");
@@ -4470,12 +4480,16 @@ test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed
           try { await stopManagedViewer(selected, limit => limit, undefined, receipt); }
           finally { spawn.mockRestore(); }
         },
-        stopOutstanding: () => outstanding || fs.existsSync(receipt),
+        stopOutstanding: () => outstanding || (fs.existsSync(receipt) && !JSON.parse(fs.readFileSync(receipt, "utf8")).refused),
       })).rejects.toThrow(fault === "spawn-failed" ? "cannot spawn Docker"
-        : fault === "missing-client" ? "failed to execute docker" : fault === "inner-exec" ? "/usr/bin/docker" : "stop did not complete");
+        : fault === "missing-client" ? "failed to execute docker" : fault === "inner-exec" ? "/usr/bin/docker"
+          : fault === "deprecated-flag" ? "permission denied" : "stop did not complete");
       for (let n = 0; !outstanding && held() && n < 100; n++) await Bun.sleep(5);
       expect(held()).toBe(outstanding);
-      expect(fs.existsSync(receipt)).toBe(false);
+      if (fault === "deprecated-flag") {
+        expect(stopCalls).toEqual(["stop"]);
+        expect(JSON.parse(fs.readFileSync(receipt, "utf8"))).toMatchObject({ id, refused: true });
+      } else expect(fs.existsSync(receipt)).toBe(false);
     } finally {
       child.kill("SIGKILL");
       await child.exited;
@@ -4706,7 +4720,7 @@ exit 1
       console.error((await docker("/usr/bin/docker", ["logs", container!], { timeout: 2_000 })).stderr);
     }
     expectAdapterSuccess(result);
-    if (!legacyGuard) expect(result.dockerCalls).toEqual([`container stop --time 5 ${container}`, `container wait ${container}`]);
+    if (!legacyGuard) expect(result.dockerCalls).toEqual([`container stop -t 5 ${container}`, `container wait ${container}`]);
     expect(result.target).toEqual(previous);
     expect(result.authority?.checkpoint).toBeDefined();
     expect(retainedRows(result.state)).toEqual(retainedBefore);
