@@ -633,18 +633,20 @@ async function inspectRollbackIncumbent(
   }
 }
 
-/** Older adapters did not save the new ID when recreating a missing
-    standby. Restrict repair to the active, ready writer of a proven
-    rollback, before fencing and with the originally bound ID gone. */
-async function recoverLegacyBinding(previous: ViewerReleaseIdentity, incumbent: RollbackIncumbent, oldId: string): Promise<boolean> {
+/** A rollback can lose its inspection reply after Docker starts the new
+    standby. Older adapters left no creation receipt. In either case require
+    the active ready writer, original image and proof that the old ID is gone. */
+async function recoverStandbyBinding(previous: ViewerReleaseIdentity, incumbent: RollbackIncumbent, oldId: string): Promise<boolean> {
   const authority = readHotStateAuthority(stateDir);
   const owner = authority?.activationOwner;
   const runtime = previous.mcpRuntime;
+  const receipt = launchIdFile(previous.container, true);
+  const createdId = readLaunchId(receipt);
   if (incumbent.status !== "running" || authority?.mode !== "sqlite" || authority.releaseRevision !== previous.revision
     || !authority.activationReadyAt || !authority.releaseReadyAt || !owner?.startIdentity || !owner.bootEpoch
     || processIdentityStatus(owner) !== "alive" || !targetMatches(readCurrentRelease(), previous)
     || runtime?.source !== "managed" || runtime.revision !== previous.revision
-    || readLaunchId(launchIdFile(previous.container)) !== undefined || readLaunchId(launchIdFile(previous.container, true)) !== undefined
+    || readLaunchId(launchIdFile(previous.container)) !== undefined || (createdId !== undefined && createdId !== incumbent.id)
     || await containerExists(oldId)) return false;
   const file = artifactFile(previous.container);
   const original = fs.readFileSync(file, "utf8");
@@ -658,17 +660,21 @@ async function recoverLegacyBinding(previous: ViewerReleaseIdentity, incumbent: 
     || observed.imageId !== saved.candidateImage || !(created <= Date.parse(incumbent.startedAt)
       && Date.parse(incumbent.startedAt) <= Date.parse(authority.activationReadyAt))) return false;
   const { rollbackAtCreation } = await import("../src/lib/runtime/deploymentLedger");
-  const rollback = rollbackAtCreation(stateDir, created);
-  if (!rollback?.previous || !releasesEqual(rollback.previous, previous)
-    || !rollback.mcpRuntime.publications.some(publication => publication.action === "restore" && publication.durable
+  const rollback = rollbackAtCreation(stateDir, created, createdId === incumbent.id);
+  if (!rollback?.previous || !releasesEqual(rollback.previous, previous)) return false;
+  // If inspection failed the adapter did not return its MCP publication.
+  // Only Docker's receipt for this exact launch replaces that witness.
+  if (createdId === undefined && !rollback.mcpRuntime.publications.some(publication => publication.action === "restore" && publication.durable
       && publication.revision === runtime.revision && publication.releaseId === runtime.releaseId
       && publication.artifactDigest === runtime.artifactDigest
       && Date.parse(rollback.createdAt) <= Date.parse(publication.publishedAt)
       && Date.parse(publication.publishedAt) <= Date.parse(rollback.updatedAt))) return false;
   return withHotStateAuthorityAttempt(stateDir, () => {
     if (!sameAuthority(authority, readHotStateAuthority(stateDir)) || !targetMatches(readCurrentRelease(), previous)
+      || readLaunchId(receipt) !== createdId || readLaunchId(launchIdFile(previous.container)) !== undefined
       || processIdentityStatus(owner) !== "alive" || fs.readFileSync(file, "utf8") !== original) return false;
     writeJsonDurably(file, { ...saved, containerId: incumbent.id, reboundFrom: oldId, rollback: rollback.deploymentId });
+    if (createdId) removeDurableFile(receipt);
     return true;
   });
 }
@@ -678,7 +684,7 @@ async function recoverLegacyBinding(previous: ViewerReleaseIdentity, incumbent: 
 async function checkRollbackBinding(previous: ViewerReleaseIdentity, incumbent: RollbackIncumbent | null): Promise<void> {
   if (!previous.artifactEvidence) return;
   const expected = artifactContainerId(previous.container);
-  if (!expected || (incumbent ? expected !== incumbent.id && !await recoverLegacyBinding(previous, incumbent, expected)
+  if (!expected || (incumbent ? expected !== incumbent.id && !await recoverStandbyBinding(previous, incumbent, expected)
     : await containerExists(expected))) {
     throw new Error("rollback incumbent identity differs from the launched artifact");
   }

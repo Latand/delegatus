@@ -45,6 +45,7 @@ test.skipIf(process.platform === "win32").each([
   "queued-revocation", "incoming-revocation",
   "direct-paused-session", "direct-paused-path-incoming", "direct-parked-failed", "direct-parked-decision",
   "direct-parked-answered", "direct-parked-failed-incoming", "direct-cutoff", "direct-cutoff-incoming",
+  "accepted-delete-race", "accepted-update-race",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -61,7 +62,8 @@ test.skipIf(process.platform === "win32").each([
     const staleDelivery = scenario === "discard-before-boot";
     const exited = scenario === "native-exited" || scenario === "paused-native-exited";
     const rotation = scenario === "queued-revocation" || scenario === "incoming-revocation";
-    const seat = rotation || revoked || scenario === "active-seat" || scenario === "active-seat-retry" || scenario === "intervening-reconnect"
+    const changingHead = scenario === "accepted-delete-race" || scenario === "accepted-update-race";
+    const seat = changingHead || rotation || revoked || scenario === "active-seat" || scenario === "active-seat-retry" || scenario === "intervening-reconnect"
       || scenario === "active-interrupted-claim";
     const pipelineChanged = scenario === "settled-during-bind" || scenario === "link-during-bind";
     const accepted = scenario.startsWith("accepted-");
@@ -245,13 +247,30 @@ test.skipIf(process.platform === "win32").each([
       queueClient.nativeQueueRead = async id => journal.nativeQueueRead(id);
       queueClient.nativeQueueTransition = async (operationId, transition) => {
         transitions.push(transition.phase);
-        return journal.nativeQueueTransition(operationId, transition);
+        const result = journal.nativeQueueTransition(operationId, transition);
+        if (changingHead && transition.phase === "observed-queued") {
+          const mutation = journal.executeOperation({ kind: "native-queue", operationId: "mutation", idempotencyKey: "mutation",
+            action: scenario === "accepted-delete-race" ? "delete" : "update", conversationId: conversation.id,
+            binding: { threadId: sessionId, accountId }, entryId: "original", expectedRevision: 1,
+            ...(scenario === "accepted-update-race" ? { text: "updated" } : {}) });
+          expect(mutation.receipt.status, mutation.receipt.reason ?? "new mutation").not.toBe("rejected");
+          expect(journal.nativeQueueRead(conversation.id)[0]).toMatchObject({ mutationOperationId: "mutation" });
+        }
+        return result;
       };
       const exerciseQueue = async (preserveIdleQueue?: boolean, canRecoverIdleQueue?: () => boolean) => {
-        const active = (seat && !revoked && !rotation) || incomingMissing || scenario === "incoming-seat" || scenario === "incoming-earlier"
+        const active = (seat && !revoked && !rotation && !changingHead) || incomingMissing || scenario === "incoming-seat" || scenario === "incoming-earlier"
           || scenario === "running-during-bind" || scenario === "link-during-bind"
-          || (direct && runningStage && !passiveAttempt && !cutoff && scenario !== "direct-other-head" && scenario !== "accepted-mismatch");
+          || (direct && runningStage && !changingHead && !passiveAttempt && !cutoff && scenario !== "direct-other-head" && scenario !== "accepted-mismatch");
         const native = new FakeAppServer(sessionId, sessionId, false, [], { type: "idle" });
+        if (changingHead) {
+          // The lightweight host used for the registration assertion has
+          // no native queue. Restore the real capability before admission.
+          journal.append({ scope: `session:${conversation.id}`, kind: "session-status", payload: {
+            conversationId: conversation.id, sessionKey: key, hostKind: "codex-app-server", host: "hosted",
+            turn: "idle", accountId, capabilities: { steer: true, nativeQueue: true, structuredAttention: true },
+          } });
+        }
         native.userAgent = "codex_desktop_app/0.159.0 (Linux)";
         native.paginatedHistory = true;
         native.nativeQueueItems = [{ id: "waiting", clientUserMessageId: "original", input: [{ type: "text", text: "queued" }] }];
@@ -276,7 +295,8 @@ test.skipIf(process.platform === "win32").each([
           expect(native.requests.some(request => request.method === "thread/queue/add")).toBeFalse();
           expect(starts.map(request => request.params)).toEqual(active ? [{ threadId: sessionId, queuedSubmissionId: "waiting" }] : []);
           expect(native.nativeQueueItems.map(item => item.id)).toEqual(active ? [] : ["waiting"]);
-          if (accepted) expect(transitions).toEqual(active ? ["observed-queued"] : []);
+          if (accepted) expect(transitions).toEqual(active || changingHead ? ["observed-queued"] : []);
+          if (changingHead) expect(journal.nativeQueueRead(conversation.id)[0]).toMatchObject({ mutationOperationId: "mutation" });
           if (rotation) expect(journal.nativeQueueRead(conversation.id)[0]).toMatchObject({ state: "queued", nativeSubmissionId: "waiting" });
         } finally { await connection.release(); }
       };

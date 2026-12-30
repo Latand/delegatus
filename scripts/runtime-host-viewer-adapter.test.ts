@@ -2215,20 +2215,37 @@ esac
   );
 });
 
-test("retention replays only the observation after a lost Docker response", async () => {
+test.each(["in time", "expired"])("retention replays only the observation after a lost Docker response (%s)", async timing => {
+  const expired = timing === "expired";
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "retained-stop-"));
   mirrorSandboxes.push(sandbox);
   const id = "d".repeat(64);
   const previous = { ...release, hotStateBackend: HOT_STATE_BACKEND, container: "viewer-rollback", image: "viewer:rollback" };
   const inspection = { id, revision: previous.revision, managed: "1", startedAt: "2026-01-01T00:00:00Z", image: previous.image };
-  const run = () => runAction({
+  const clock = path.join(sandbox, "clock.ts");
+  fs.writeFileSync(clock, `
+    import fs from "node:fs";
+    Date.now = () => Number(process.env.FIXTURE_NOW);
+    const sleep = Bun.sleep;
+    Bun.sleep = async ms => {
+      if (fs.existsSync(process.env.FAKE_DOCKER_LOG + ".observed")) throw new Error("adapter interrupted during inspection");
+      await sleep(ms);
+    };
+  `);
+  const start = 1_800_000_000_000;
+  const run = (now: number) => runAction({
     sandbox, preserveSandbox: true, action: "retain-only", input: { releases: [release, previous] },
+    environment: { BUN_OPTIONS: `--preload=${clock}`, FIXTURE_NOW: String(now) },
     setupState: state => fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(release)),
     dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
   "container ls") echo "${id} viewer-rollback" ;;
   "container inspect")
+    if [ "$4" = "{{.Id}} {{.State.Status}}" ]; then
+      touch "$FAKE_DOCKER_LOG.observed"
+      echo "${id} running"; exit 0
+    fi
     if [ -e "$FAKE_DOCKER_LOG.done" ]; then echo '${JSON.stringify({ ...inspection, status: "exited" })}';
     else echo '${JSON.stringify({ ...inspection, status: "running" })}'; fi ;;
   "container stop") echo 'error during connect: Post: unexpected EOF' >&2; exit 1 ;;
@@ -2239,14 +2256,27 @@ case "$1 $2" in
 esac
 `,
   });
-  expect((await run()).code).toBe(1);
-  const retry = await run();
+  const initial = await run(start);
+  expect(initial.code).toBe(1);
+  expect(initial.stderr).toContain("adapter interrupted during inspection");
+  const file = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(release.container) + ".promote-stop.json");
+  const saved = fs.readFileSync(file, "utf8");
+  expect(JSON.parse(saved)).toMatchObject({ id, refused: false, deadlineMs: start + 30_000 });
+  const retry = await run(start + (expired ? 30_000 : 12_000));
+  if (expired) {
+    expect(retry.code).toBe(1);
+    expect(retry.stderr).toContain("timed out waiting for Docker");
+    expect(retry.dockerCalls.filter(call => /^container (stop|wait) /.test(call))).toEqual([
+      `container stop -t 10 ${id}`, `container wait ${id}`,
+    ]);
+    expect(fs.readFileSync(file, "utf8")).toBe(saved);
+    return;
+  }
   expectAdapterSuccess(retry);
   expect(retry.dockerCalls.filter(call => /^container (stop|wait) /.test(call))).toEqual([
     `container stop -t 10 ${id}`, `container wait ${id}`, `container wait ${id}`,
   ]);
-  const file = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(release.container) + ".promote-stop.json");
-  expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ id, refused: false, exitConfirmed: true });
+  expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ id, refused: false, exitConfirmed: true, deadlineMs: start + 30_000 });
 });
 
 test.each(["confirmed", "uncertain", "renamed", "renamed-inventory", "wrong-image", "no-snapshot"] as const)(
@@ -4143,7 +4173,9 @@ exit 0
   expect(result.dockerCalls.some(line => line.startsWith("container rm"))).toBeFalse();
 });
 
-test.each(["restored", "other-owner", "other-image", "later-container", "original-survives", "no-restore"] as const)(
+test.each(["restored", "other-owner", "other-image", "later-container", "original-survives", "no-restore",
+  "interrupted", "interrupted-replacement", "interrupted-missing", "interrupted-image", "interrupted-owner",
+  "interrupted-original", "interrupted-other-target"] as const)(
   "promotion recovery checks the previous adapter's recreated standby (%s)", async scenario => {
     const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-standby-"));
     mirrorSandboxes.push(sandbox);
@@ -4159,6 +4191,11 @@ test.each(["restored", "other-owner", "other-image", "later-container", "origina
     const digest = "sha256:" + "f".repeat(64);
     const artifact = path.join(store, artifactKey(current.container) + ".json");
     fs.writeFileSync(artifact, JSON.stringify({ containerId: old, candidateImage: digest }));
+    const interrupted = scenario.startsWith("interrupted");
+    const cid = path.join(store, artifactKey(current.container) + ".rollback.cid");
+    if (interrupted && scenario !== "interrupted-missing") {
+      fs.writeFileSync(cid, scenario === "interrupted-replacement" ? "e".repeat(64) : id);
+    }
     const snapshot = path.join(state, "deployments", "compose", viewerComposeSnapshotName(current.container));
     fs.mkdirSync(path.dirname(snapshot));
     fs.writeFileSync(snapshot, composeSnapshot());
@@ -4176,21 +4213,22 @@ test.each(["restored", "other-owner", "other-image", "later-container", "origina
       if (receipt.state !== "accepted") throw new Error("fixture refused");
       now = base + 7000;
       journal.updateViewerDeployment(receipt.deploymentId, {
-        phase: "rolled-back", terminal: true, previous: current,
+        phase: interrupted ? "failed" : "rolled-back", terminal: true,
+        previous: scenario === "interrupted-other-target" ? { ...current, container: "other-standby" } : current,
         mcpRuntime: { candidate: null, previous: current.mcpRuntime, health: [],
-          publications: scenario === "no-restore" ? []
+          publications: interrupted || scenario === "no-restore" ? []
             : [{ ...current.mcpRuntime, action: "restore", durable: true, publishedAt: instant(4000) }] },
       });
     } finally { journal.close(); }
     const actual = { id, name: "/" + current.container, revision: current.revision, image: current.image, managed: "1", status: "running",
       created: instant(scenario === "later-container" ? 8500 : 3000), startedAt: instant(3500),
-      pid: scenario === "other-owner" ? owner.pid + 1 : owner.pid,
-      imageId: scenario === "other-image" ? "sha256:" + "e".repeat(64) : digest };
+      pid: scenario === "other-owner" || scenario === "interrupted-owner" ? owner.pid + 1 : owner.pid,
+      imageId: scenario === "other-image" || scenario === "interrupted-image" ? "sha256:" + "e".repeat(64) : digest };
     fs.writeFileSync(path.join(bin, "docker"), `#!/bin/sh
 for last do :; done
 if [ "$1 $2" = "image inspect" ]; then echo '${digest}'; exit 0; fi
 if [ "$1 $2" != "container inspect" ]; then touch "$LLV_STATE_DIR/side-effect"; exit 1; fi
-if [ "$last" = "${old}" ] && [ "${scenario}" != "original-survives" ]; then echo "No such container: $last" >&2; exit 1; fi
+if [ "$last" = "${old}" ] && [ "${scenario}" != "original-survives" ] && [ "${scenario}" != "interrupted-original" ]; then echo "No such container: $last" >&2; exit 1; fi
 echo '${JSON.stringify(actual)}'
 `, { mode: 0o755 });
     const preflight = () => Bun.spawnSync([process.execPath, "-e",
@@ -4200,9 +4238,11 @@ echo '${JSON.stringify(actual)}'
       stdout: "pipe", stderr: "pipe",
     });
     const result = preflight();
-    expect(result.exitCode, result.stderr.toString()).toBe(scenario === "restored" ? 0 : 1);
-    expect(JSON.parse(fs.readFileSync(artifact, "utf8")).containerId).toBe(scenario === "restored" ? id : old);
-    if (scenario === "restored") expect(preflight().exitCode).toBe(0);
+    const valid = scenario === "restored" || scenario === "interrupted";
+    expect(result.exitCode, result.stderr.toString()).toBe(valid ? 0 : 1);
+    expect(JSON.parse(fs.readFileSync(artifact, "utf8")).containerId).toBe(valid ? id : old);
+    expect(fs.existsSync(cid)).toBe(interrupted && !valid && scenario !== "interrupted-missing");
+    if (valid) expect(preflight().exitCode).toBe(0);
     else expect(result.stderr.toString()).toContain("rollback incumbent identity");
     expect(fs.existsSync(path.join(state, "side-effect"))).toBeFalse();
   }, 15_000,

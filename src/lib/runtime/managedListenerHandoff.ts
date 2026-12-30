@@ -114,6 +114,7 @@ export async function managedQueueRecovery(
 ) {
   const recipients = () => conversationIdsResolvingTo(registry.startupHostSnapshot(entry.key), id);
   const activeAttempt = await pipelineAllowsQueue(registry, entry, id);
+  let observed: { id: string; entryId: string; revision: number | null } | undefined;
   const canRecoverIdleQueue = (head?: string) => {
     if (!activeAttempt) return false;
     const standing = orchestratorSeatWriteStanding(recipients());
@@ -124,6 +125,21 @@ export async function managedQueueRecovery(
       if (error instanceof StructuredSendRefusedError) return false;
       throw error;
     }
+    // An edit or delete can win while the acknowledgement is in flight.
+    // Independent seat work cannot override the entry's mutation fence.
+    if (head !== undefined) {
+      if (!observed || observed.id !== head) return false;
+      const latest = startupQueueEntry(path.dirname(registry.filename), observed.entryId);
+      if (latest.state === "unreadable") throw new RuntimeHostUnavailableError(latest.error);
+      const record = latest.value;
+      if (!record || observed.revision === null) return !record && observed.revision === null;
+      const generation = registry.conversation(id)?.generations.at(-1);
+      return !!generation && generation.id === entry.key.sessionId && record.state === "queued"
+        && record.mutationOperationId === null && !record.proof && record.revision === observed.revision
+        && record.nativeSubmissionId === head && record.entryId === observed.entryId && record.clientUserMessageId === observed.entryId
+        && recipients().includes(record.conversationId as ViewerConversationId)
+        && sameNativeQueueBinding(record.binding, { threadId: generation.id, accountId: generation.accountId });
+    }
     return true;
   };
   const observeIdleQueue = async (items: readonly NativeQueuedSubmission[]) => {
@@ -132,6 +148,7 @@ export async function managedQueueRecovery(
     const row = startupQueueEntry(path.dirname(registry.filename), head.clientUserMessageId);
     if (row.state === "unreadable") throw new RuntimeHostUnavailableError(row.error);
     const record = row.value;
+    observed = { id: head.id, entryId: head.clientUserMessageId, revision: record?.revision ?? null };
     // Non-Viewer input still needs independent authority at dispatch.
     if (!record) return true;
     const generation = registry.conversation(id)?.generations.at(-1);

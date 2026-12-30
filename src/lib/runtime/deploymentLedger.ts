@@ -184,9 +184,9 @@ function deploymentStatus(raw: string, expectedId: string, db: Database): Viewer
   }
 }
 
-/** A prior adapter could recreate a standby without updating its ID. Only
-    the terminal deployment covering that Docker creation can attest it. */
-export function rollbackAtCreation(directory: string, created: number): ViewerDeploymentStatus | null {
+/** A failed restore can attest a recreation only when Docker's own
+    creation receipt survived. Legacy recovery requires a completed rollback. */
+export function rollbackAtCreation(directory: string, created: number, witnessedCreation = false): ViewerDeploymentStatus | null {
   const db = openViewerLedger(directory);
   if (!db) return null;
   try {
@@ -195,7 +195,7 @@ export function rollbackAtCreation(directory: string, created: number): ViewerDe
     ).get(created);
     if (!row) return null;
     const status = deploymentStatus(row.status_json, row.deployment_id, db);
-    return status?.phase === "rolled-back" && status.terminal === true
+    return (status?.phase === "rolled-back" || (witnessedCreation && status?.phase === "failed")) && status.terminal === true
       && Date.parse(status.createdAt) <= created && created <= Date.parse(status.updatedAt) ? status : null;
   } finally { db.close(); }
 }
