@@ -455,15 +455,18 @@ test("admission deferred by the production spawn lane retries its payload after 
   await h.controller.reconcile(PROJECT);
   expect(h.bodies).toEqual([run.launchBody!]); expect(h.run().admissionDeferred).toBe(false);
 });
-test("a maintenance receipt arriving before its binding checkpoint remains recoverable under hold", async () => {
+test.each(["recorded", "pending"])("a maintenance receipt before binding settles under hold with dispatch %s", async dispatch => {
   const h = harness(); const run = claim();
   const { patchMaintenanceRun } = await import("./store");
-  patchMaintenanceRun(run.runId, { state: "launching", launchedAt: new Date(NOW).toISOString() });
-  const receipt = { state: "completed", conversationId: "conversation_fixture_submitted", launchId: "submitted-launch" };
+  const createdAt = new Date(NOW).toISOString();
+  patchMaintenanceRun(run.runId, { state: "launching", launchedAt: dispatch === "recorded" ? createdAt : null, launchBody: { clientAttemptId: run.runId } });
+  const receipt = { state: "completed", createdAt, conversationId: "conversation_fixture_submitted", launchId: "submitted-launch" };
+  h.now(NOW + 60_000);
   const original = h.registry.spawnReceiptForClientAttempt.bind(h.registry);
   h.registry.spawnReceiptForClientAttempt = id => id === run.clientAttemptId ? receipt as never : original(id);
   h.observe({ state: "ended", conversationId: receipt.conversationId, launchId: receipt.launchId, finalText: "Verdict: pass" });
   holdUpdate(); await h.controller.reconcile(PROJECT);
+  expect(readMaintenanceProject(PROJECT)?.lastLaunchAt).toBe(createdAt);
   expect(maintenanceRuns(PROJECT)[0].state).toBe("succeeded"); expect(h.bodies).toHaveLength(0);
 });
 

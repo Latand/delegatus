@@ -2695,7 +2695,8 @@ async function check(
   const enabled = enabledSeat(canonical, sources);
   // A selected seat may have switched off during asynchronous admission.
   // Charge the slot where the check actually chooses its evidence path.
-  if (!enabled && sweep && !sweep.inactive()) return null;
+  let inactiveAdmitted = !enabled;
+  if (inactiveAdmitted && sweep && !sweep.inactive()) return null;
   const deployPending = enabled && await seatTickDeployPending(canonical, launch?.late || launchState.lateLaunchAlarm ? readState(canonical) : launchState, policy, sources);
   // Deploy settlement cannot wait for the global memory collection. Keep its
   // preparation alive and carry opening credit durably until it is ready.
@@ -3198,7 +3199,15 @@ async function check(
   if (!priorityInput) for (const name of upkeep) {
     const controller = dependencies[name];
     if (!controller) continue;
-    if (sweep) await sweep.assertCurrent();
+    if (sweep) {
+      await sweep.assertCurrent();
+      // Preparation or an earlier controller may have outlived the switch.
+      // Take the inactive slot before doing any more upkeep.
+      if (!inactiveAdmitted && !enabledSeat(canonical, sources)) {
+        if (!sweep.inactive()) return null;
+        inactiveAdmitted = true;
+      }
+    }
     try {
       const detail = await controller.reconcile(canonical, name === "maintenance" ? dependencies.trafficGuard() : undefined);
       if (detail) maintenanceDetails.push(detail);
@@ -3206,7 +3215,7 @@ async function check(
   }
   if (sweep) await sweep.assertCurrent();
   const inactive = priorityInput ? null : await inactiveSeatTickInput(canonical, settled, policy, sources);
-  if (inactive && enabled && sweep && !sweep.inactive()) return null;
+  if (inactive && !inactiveAdmitted && sweep && !sweep.inactive()) return null;
   const gathered = priorityInput ?? inactive ?? await gatherSeatTickInput(canonical, settled, policy, sources);
   await yieldToRuntime();
   if (sweep) await sweep.assertCurrent();
@@ -3928,7 +3937,7 @@ const MAX_SEAT_CHECK_RETRIES = 2;
 type ActiveProjectCheck = { promise: Promise<SeatTickRunRecord | null>; work?: SeatTickWork; owed: boolean };
 type WaitingCheck = {
   enabled: (rosters: Map<SeatTickSources, Set<string>>) => boolean;
-  inRound?: boolean | "catch-up";
+  round?: { turns: number };
   waitedBehindInactive?: boolean;
   lastCheck?: number;
   readLastCheck: () => number;
@@ -3938,11 +3947,11 @@ type WaitingCheck = {
 
 /** Pick at admission, including callbacks arriving mid-sweep. A newly
  * enabled seat can wait for the current inactive check only. Give other
- * seats their first attempt before retrying one slow source. Once a full
- * interval of retry budgets is waiting, serve those by age in this group. */
+ * seats time for a first attempt, then admit first retries by age after
+ * four turns (one interval of check budgets), even for a single cut. */
 function enqueueSeatCheck(check: WaitingCheck) {
   const waiting = tickHost.__llvSeatTickWaiting ??= [];
-  check.inRound = false;
+  check.round = undefined;
   waiting.push(check);
   const queue = tickHost.__llvSeatTickQueue ??= Array.from({ length: SEAT_TICK_CHECK_CONCURRENCY }, () => Promise.resolve());
   const slot = (tickHost.__llvSeatTickQueueNext ?? 0) % SEAT_TICK_CHECK_CONCURRENCY;
@@ -3953,24 +3962,26 @@ function enqueueSeatCheck(check: WaitingCheck) {
       candidate.lastCheck ??= candidate.readLastCheck();
     }, { timeBudgetMs: 4 });
     // Check the enabled members of a fixed group, then its oldest inactive
-    // member. Callbacks and retries join the next group, so an enabled seat
+    // member. Callbacks join the next group, so an enabled seat
     // waits behind at most one inactive check even under continuous callbacks.
-    const round = waiting.filter(candidate => candidate.inRound);
+    const round = waiting.filter(candidate => candidate.round);
+    const group = round[0]?.round ?? { turns: 0 };
     if (!round.length) {
       for (const candidate of waiting) {
-        candidate.inRound = true;
+        candidate.round = group;
         round.push(candidate);
       }
     }
     const oldest = round[0]!;
-    const repeats = waiting.filter(candidate => !candidate.inRound && candidate.retries === 1 && candidate.lastCheck);
-    // Each attempt can spend a quarter of the interval. Admit only first
-    // repeats here so a broken source cannot monopolize this group.
-    if (repeats.length >= 4) {
-      for (const candidate of repeats) candidate.inRound = "catch-up";
-      round.push(...repeats);
+    // Give a first retry a turn to refresh the sweep's shared lists. A
+    // second cut still waits for the next group, as do new callbacks.
+    const catchUp = group.turns++ >= 4;
+    if (catchUp) for (const candidate of waiting) {
+      if (candidate.round || candidate.retries !== 1 || !candidate.lastCheck) continue;
+      candidate.round = group;
+      round.push(candidate);
     }
-    const priority = (candidate: WaitingCheck) => candidate.inRound === "catch-up" ? 0 : candidate.retries;
+    const priority = (candidate: WaitingCheck) => catchUp && candidate.retries === 1 && candidate.lastCheck ? 0 : candidate.retries;
     round.sort((a, b) => priority(a) - priority(b) || a.lastCheck! - b.lastCheck!);
     // Resolve moved seats once per admission. A seatFor miss would otherwise
     // walk every seat's launch directory for each unseated project.
@@ -3992,7 +4003,7 @@ function enqueueSeatCheck(check: WaitingCheck) {
       const current = new Map<SeatTickSources, Set<string>>();
       if (phase === "start" && (!next || !selected.waitedBehindInactive || selected.enabled(current))) return true;
       const blocked = waiting.some(candidate => candidate.waitedBehindInactive && candidate.enabled(current));
-      if (blocked || phase === "inactive") for (const candidate of round) candidate.inRound = false;
+      if (blocked || phase === "inactive") for (const candidate of round) candidate.round = undefined;
       if (blocked) return false;
       if (phase === "inactive") ranInactive = true;
       return true;

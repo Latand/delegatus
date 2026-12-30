@@ -251,9 +251,6 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, swee
   // Keep the prepared claim for the successor. A submitted launch still
   // records its receipt below, even if traffic moves while it is in flight.
   if (sweepIsCurrent && !sweepIsCurrent()) return "maintenance: viewer release replaced";
-  if (!run.launchedAt || run.admissionDeferred) {
-    run = patchMaintenanceRun(run.runId, { launchedAt: new Date(ports.sources.now()).toISOString(), admissionDeferred: false })!;
-  }
   // Spawn calls this again under the reservation lock. A receipt already
   // bound to this attempt keeps its launch and settlement across succession.
   let replaced = false;
@@ -264,12 +261,17 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, swee
     throw new Error("maintenance: viewer release replaced");
   };
   const authorize: AutonomousLaunchGuard = () => {
-    if (reservation && !admitted() && !reservation()) refuse();
+    if (!reservation || admitted()) return;
+    try { if (reservation()) return; }
+    catch { /* The check deadline can throw before the guard returns. */ }
+    refuse();
   };
   const refresh = reservation?.refresh;
   if (refresh) authorize.refresh = async () => {
     if (admitted()) return;
-    if (!await refresh() && !admitted()) refuse();
+    try { if (await refresh()) return; }
+    catch { /* A receipt can still have won while the read was pending. */ }
+    if (!admitted()) refuse();
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const response = await Promise.race([
@@ -285,6 +287,12 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, swee
   if (response.body.code === "AUTO_UPDATE_DRAIN") {
     patchMaintenanceRun(run.runId, { admissionDeferred: true });
     return "maintenance: held for the automatic update";
+  }
+  // Until spawn answers, the deadline can still fence the reservation.
+  // Leave the payload replayable under its original key without a cooldown.
+  if (!run.launchedAt || run.admissionDeferred) {
+    const launchedAt = admitted()?.createdAt ?? new Date(ports.sources.now()).toISOString();
+    run = patchMaintenanceRun(run.runId, { launchedAt, admissionDeferred: false })!;
   }
   if (response.status < 200 || response.status >= 300) {
     const kind = ["project_account_refused", "ENGINE_NOT_CONNECTED", "service_tier_unavailable"].includes(String(response.body.code)) ? "no-account" : "launch-refused";
@@ -304,7 +312,13 @@ export async function reconcileBoardMaintenance(project: string, ports: BoardMai
     // A restarted controller never spends the same slot twice.
     return launchRun(run, ports, sweepIsCurrent);
   }
-  if (run.state === "launching" && (!run.launchedAt || run.admissionDeferred)) return launchRun(run, ports, sweepIsCurrent);
+  if (run.state === "launching" && (!run.launchedAt || run.admissionDeferred)) {
+    // The receipt can outlive a lost reply or an expired check. Observe that
+    // launch even under a hold, before considering another reservation.
+    const receipt = ports.sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId);
+    if (!receipt) return launchRun(run, ports, sweepIsCurrent);
+    run = patchMaintenanceRun(run.runId, { launchedAt: receipt.createdAt, admissionDeferred: false })!;
+  }
   const observed = await (ports.observe ?? (r => observeMaintenanceRun(r, ports.sources)))(run);
   if (observed.conversationId) run = patchMaintenanceRun(run.runId, { conversationId: observed.conversationId, launchId: observed.launchId ?? run.launchId, transcriptPath: observed.path ?? run.transcriptPath })!;
   if (observed.state === "failed") settle(run, { state: "failed", failure: observed.failure ?? { kind: "launch-failed", detail: "launch failed" } }, ports);

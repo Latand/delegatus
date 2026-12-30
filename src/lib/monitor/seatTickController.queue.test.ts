@@ -451,7 +451,10 @@ test("release succession refuses a queued retry before it can dispatch", async (
   expect(rig.sent).toHaveLength(0);
 });
 
-test.each([[24, 1], [24, 4], [27, 4]] as const)("nine enabled seats in %i projects through %i clustered cuts", async (count, interruptions) => {
+test.each([
+  [24, 1, 22], [24, 4, 22], [27, 4, 22],
+  [24, 3, 22], [27, 3, 22], [24, 3, 27], [27, 3, 27],
+] as const)("nine enabled seats in %i projects through %i clustered cuts with %i s reads", async (count, interruptions, steady) => {
   const rig = harness({ state: RECENT, turn: "busy" });
   const clock = virtualClock();
   const projects = Array.from({ length: count }, (_, i) => `board-${String(i).padStart(2, "0")}`);
@@ -466,7 +469,7 @@ test.each([[24, 1], [24, 4], [27, 4]] as const)("nine enabled seats in %i projec
   s.seatFor = project => empty(project) ? { active: null, pending: null, history: [] } : seat(project);
   s.settings = project => empty(project) || completed.has(project) ? defaultSeatTickSettings(project) : offSettings({ project });
   s.now = () => NOW + clock.now();
-  const cut = new Set(interruptions === 1 ? [4] : [1, 4, 7, 10]);
+  const cut = new Set(interruptions === 1 ? [4] : [1, 4, 7, 10].slice(0, interruptions));
   let retries = 0;
   const observed = new Set<string>();
   const lifecycle = s.lifecycleJournal;
@@ -489,8 +492,8 @@ test.each([[24, 1], [24, 4], [27, 4]] as const)("nine enabled seats in %i projec
     const i = projects.indexOf(current);
     const retry = !cold.delete(current);
     if (retry) retries++;
-    const seconds = retry ? 22 : cut.has(i) ? [22, 85, 53][round % 3]!
-      : completed.has(current) ? 22 : empty(current) ? 53 : i < 19 ? 85 : 36;
+    const seconds = retry ? 22 : cut.has(i) ? [steady, 85, 53][round % 3]!
+      : completed.has(current) ? steady : empty(current) ? 53 : i < 19 ? 85 : 36;
     clock.advance(seconds * 1000 - 100);
     if (seconds === 53) throw new StateSnapshotChangedError();
     await board.prepare();
@@ -784,11 +787,12 @@ test("a second selected seat switching off yields to the waiting foreground chec
   expect(rig.journal.map(row => row.project)).toEqual(started);
 });
 
-test.each(["selection", "reconciliation"])("a foreground arrival during paused maintenance precedes a seat disabled during %s", async phase => {
+test.each(["selection", "reconciliation", "preparation"])("a foreground arrival during paused maintenance precedes a seat disabled during %s", async phase => {
   const rig = harness({ state: RECENT, turn: "busy" });
   const sources = rig.deps.sources!;
   const projects = ["paused", "foreground", "older"];
   const callbacks: Promise<unknown>[] = [], maintained: string[] = [];
+  let current = "";
   let olderEnabled = true, active = 0, peak = 0;
   sources.activeSeats = () => projects;
   sources.settings = project => {
@@ -801,8 +805,15 @@ test.each(["selection", "reconciliation"])("a foreground arrival during paused m
   }
   Object.assign(rig.deps, sweepPorts);
   rig.deps.workStarted = work => {
+    current = work.project;
     peak = Math.max(peak, ++active);
     work.signal.addEventListener("abort", () => { active--; }, { once: true });
+  };
+  sources.prepareRead = async () => {
+    if (current === "older" && phase === "preparation") {
+      await turn();
+      olderEnabled = false;
+    }
   };
   rig.deps.reconcileSeat = async project => {
     if (project === "older" && phase === "reconciliation") {
@@ -1060,3 +1071,44 @@ for (const boundary of ["wake", "recovery", "maintenance"] as const) {
     });
   }
 }
+
+test.each(["throw", "response"])("expiry before maintenance reservation keeps the prepared key without charging cooldown (%s)", async failure => {
+  const { productionBoardMaintenanceController } = await import("@/lib/boardMaintenance/run");
+  const { claimMaintenanceRun, patchMaintenanceRun, readMaintenanceProject, readMaintenanceRun } = await import("@/lib/boardMaintenance/store");
+  const project = `budget-maintenance-${failure}`;
+  const clock = virtualClock();
+  const rig = harness({ state: RECENT, turn: "busy", pipelines: OPEN_LANE });
+  const sources = rig.deps.sources!, registry = sources.registry;
+  sources.now = () => NOW + clock.now();
+  sources.activeSeats = () => [project];
+  sources.settings = () => defaultSeatTickSettings(project);
+  sources.registry = () => Object.assign(registry(), { spawnReceiptForClientAttempt: () => null });
+  const { run } = claimMaintenanceRun({ project, now: NOW - 16 * 60_000, intervalHours: 3,
+    seat: { seatEpoch: 1, conversationId: CONVERSATION }, repoDir: "/fixtures/repository" });
+  const launchBody = { clientAttemptId: run.runId };
+  patchMaintenanceRun(run.runId, { state: "launching", launchBody });
+  const attempts: unknown[] = [], launches: unknown[] = [];
+  let cooldown: string | null | undefined;
+  const maintenance = productionBoardMaintenanceController(sources, {
+    launch: async (body, authorize) => {
+      attempts.push(body);
+      if (attempts.length === 1) {
+        clock.advance(75_000);
+        cooldown = readMaintenanceProject(project)?.lastLaunchAt;
+      }
+      try {
+        await authorize?.refresh?.();
+        authorize?.();
+      } catch (error) {
+        if (failure === "throw") throw error;
+        return { status: 500, body: { error: "reservation refused" } };
+      }
+      launches.push(body.clientAttemptId);
+      return { status: 202, body: { launchId: "fixture-launch" } };
+    },
+  });
+  await reconcileSeatTick({ ...rig.deps, ...sweepPorts, workClock: clock.now, workScheduler: clock.scheduler, maintenance }, [project]);
+  expect({ cooldown, attempts, launches }).toEqual({ cooldown: null, attempts: [launchBody, launchBody], launches: [run.runId] });
+  expect(readMaintenanceRun(run.runId)).toMatchObject({ state: "running", failure: null, launchId: "fixture-launch" });
+  expect(readMaintenanceProject(project)?.lastLaunchAt).toBe(new Date(NOW + 75_000).toISOString());
+});
