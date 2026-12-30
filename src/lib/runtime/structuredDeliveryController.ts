@@ -14,7 +14,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { startupHostSnapshot, startupStructuredHostKeys } from "./startupSnapshot";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { runtimeJournalPath } from "./deploymentLedger";
-import { pipelineAllowsQueue } from "./managedListenerHandoff";
+import { pipelineQueueState } from "./managedListenerHandoff";
 import { verifiedBackgroundWork, type VerifiedBackgroundWorkCache, BACKGROUND_TASK_WAIT_CEILING_MS } from "@/lib/pipelines/backgroundTasks";
 import { AgentTranscriptCache } from "@/lib/agentState/transcript";
 import { registryRowsMatching, registryStartupSelectionUnchanged } from "@/lib/agent/sqliteRegistryStore";
@@ -1154,7 +1154,7 @@ export async function bindStructuredDeliveryQueue(
     return seatRecipientVerdict(conversationIdsResolvingTo(snapshot, lookup.canonicalConversationId(conversationId as ViewerConversationId)),
       id => lookup.canonicalConversationId(id as ViewerConversationId));
   };
-  const authorizeAccountDispatch = (conversationId: string, operationId: string) => {
+  const authorizeAccountDispatch = (conversationId: string, operationId: string, startsRetainedInput = false) => {
     const guard = startupRecipientGuards.get(conversationId);
     if (guard) {
       try {
@@ -1185,15 +1185,27 @@ export async function bindStructuredDeliveryQueue(
     // Startup drains pending effects as soon as registration finishes.
     // Recheck indexed ownership here too: an attempt can name this host by
     // session or transcript before its membership row has been written.
-    const id = conversationId as ViewerConversationId;
-    const conversation = registry.conversation(id);
-    const generation = conversation?.generations.at(-1);
-    if (conversation?.engine === "codex" && generation) {
-      const entry = registry.hostEntry({ engine: "codex", sessionId: generation.id });
-      if (entry?.managedListenerClaim?.epoch !== undefined && entry.managedListenerClaim.epoch === entry.claimEpoch
-        && (entry.pendingManagedListenerEpoch === entry.claimEpoch || !pipelineAllowsQueue(registry, entry, conversation.id))) {
-        throw new StructuredDispatchDeferredError("managed listener is waiting for pipeline dispatch authority");
+    try {
+      const conversation = registry.conversation(conversationId as ViewerConversationId);
+      const generation = conversation?.generations.at(-1);
+      if (conversation?.engine === "codex" && generation) {
+        const entry = registry.hostEntry({ engine: "codex", sessionId: generation.id });
+        if (entry?.managedListenerClaim && entry.managedListenerClaim.epoch === entry.claimEpoch) {
+          const phase = pipelineQueueState(registry, entry, conversation.id);
+          if (entry.pendingManagedListenerEpoch === entry.claimEpoch || phase === "paused") {
+            throw new StructuredDispatchDeferredError("managed listener is waiting for pipeline dispatch authority");
+          }
+          // Settlement ends a pending start, releasing its mutation. New
+          // deliveries (including a publication repair to a passed producer)
+          // remain subject to the controller's own admission rules.
+          if (phase === "settled" && startsRetainedInput) {
+            throw new StructuredSendRefusedError("the pipeline attempt settled before native queue dispatch");
+          }
+        }
       }
+    } catch (error) {
+      if (error instanceof StructuredSendRefusedError || error instanceof StructuredDispatchDeferredError) throw error;
+      throw new StructuredDispatchDeferredError("recipient pipeline ownership is temporarily unavailable");
     }
     assertConversationDispatchAllowed(registry, conversationId);
   };
@@ -1227,7 +1239,7 @@ export async function bindStructuredDeliveryQueue(
       || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry))
       || teammateInputHeldFromNativeQueue(lookup, origin),
     holdsAdd: origin => teammateInputHeldFromNativeQueue(lookup, origin),
-    authorizeDispatch: (conversationId, operationId, origin) => {
+    authorizeDispatch: (conversationId, operationId, origin, action) => {
       if (operationId.startsWith("project-start-message-")) {
         try { assertProjectStartSend(operationId, conversationId, registry); }
         catch { throw new StructuredSendRefusedError("project start authority changed before native dispatch"); }
@@ -1237,7 +1249,7 @@ export async function bindStructuredDeliveryQueue(
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
       assertTelegramFence(conversationId, origin);
-      authorizeAccountDispatch(conversationId, operationId);
+      authorizeAccountDispatch(conversationId, operationId, action === "start" || action === "send-now");
       recordTelegramTurn(conversationId, origin, hostResolver(registry, hosts)(conversationId)?.agentControlState?.().idle);
     },
     dispatchRefused: async (conversationId, operationId, reason) => {

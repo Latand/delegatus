@@ -81,7 +81,8 @@ export function assertManagedListenerWriter(registry: AgentRegistry, entry: Agen
 /** Membership is optional for older attempts. Use the same indexed path,
  * session and alias references as startup admission. Its revision fence
  * remains in force until dispatch. */
-export function pipelineAllowsQueue(registry: AgentRegistry, entry: AgentRegistryEntry, id: ViewerConversationId, parked?: string[]): boolean {
+export function pipelineQueueState(registry: AgentRegistry, entry: AgentRegistryEntry, id: ViewerConversationId,
+  parked?: string[]): "ready" | "paused" | "settled" {
   const snapshot = registry.startupHostSnapshot(entry.key);
   const conversationIds = conversationIdsResolvingTo(snapshot, id);
   const memberships = conversationIds.flatMap(key => snapshot.memberships[key] ?? []).filter(item => item.kind === "pipeline");
@@ -90,22 +91,24 @@ export function pipelineAllowsQueue(registry: AgentRegistry, entry: AgentRegistr
     ids: [...new Set(memberships.map(item => item.containerId))], conversationIds, sessionIds: [entry.key.sessionId],
     agentPaths: [entry.artifactPath, generation?.path].filter((value): value is string => !!value),
   };
+  let settled = false;
   for (const { key, value } of readRecipientPipelineEvidence(statePath("state.sqlite"), recipient)) {
     if (!isStoredPipeline(value) || value.id !== key) throw new RuntimeHostUnavailableError("recipient pipeline cannot be verified");
-    if (value.state === "paused" || value.state === "closed" || value.state === "completed" || value.closedAt) return false;
+    if (value.state === "paused") return "paused";
+    if (value.state === "closed" || value.state === "completed" || value.closedAt) settled = true;
     for (const run of value.runs) {
       for (const attempt of run.attempts) {
         if (!pipelineStartupAttemptMatches(attempt, recipient)
           && !memberships.some(member => member.containerId === key && member.stageId === run.stageId && member.round === attempt.n)) continue;
-        if (attempt.suspension) return false;
+        if (attempt.suspension) return "paused";
         if (SETTLED_STAGE_ATTEMPT_STATES.has(attempt.state)) {
-          if (!attemptAwaitsAnswer(value, run.stageId, attempt) || !attempt.launchId) return false;
-          parked?.push(attempt.launchId);
+          if (!attemptAwaitsAnswer(value, run.stageId, attempt) || !attempt.launchId) settled = true;
+          else parked?.push(attempt.launchId);
         }
       }
     }
   }
-  return true;
+  return settled ? "settled" : "ready";
 }
 
 /** A seat can be revoked while its previously accepted input is awaiting
@@ -116,7 +119,7 @@ export async function managedQueueRecovery(
 ) {
   const recipients = () => conversationIdsResolvingTo(registry.startupHostSnapshot(entry.key), id);
   const parked: string[] = [];
-  const activeAttempt = pipelineAllowsQueue(registry, entry, id, parked)
+  const activeAttempt = pipelineQueueState(registry, entry, id, parked) === "ready"
     && !(await Promise.all(parked.map(stageGitGuardIsRetired))).some(Boolean);
   let observed: { id: string; entryId: string; revision: number | null } | undefined;
   const canRecoverIdleQueue = (head?: string) => {
