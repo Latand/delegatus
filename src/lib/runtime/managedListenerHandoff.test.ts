@@ -12,10 +12,12 @@ import { classifyStructuredHostStartupError } from "@/lib/viewerInstrumentation"
 import { candidateHandoffAdopted, candidateHandoffAtFence } from "@/runtime-host/candidateLiveHandoff";
 import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { RuntimeJournal } from "@/runtime-host/journal";
+import { CodexAppServerHost } from "./codexAppServerHost";
+import { FakeAppServer, MemoryEventStore, fakeSpawn } from "./codexAppServerHost.fixture";
 import { createFakeDeliveryLedger, FakeEngineHost } from "./fixtures/fakeEngineHost";
 import { adoptCodexRegistryHosts } from "./registry";
 import { adoptStructuredHostsAtStartup } from "./startup";
-import { addStructuredRestartConversation, recipientDispatchPipeline, runtimeJournalClient } from "./startupRecipient.fixture";
+import { activeSeat, addStructuredRestartConversation, recipientDispatchPipeline, runtimeJournalClient } from "./startupRecipient.fixture";
 import { startupRowRetries } from "./startupRowRetries";
 import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost } from "./structuredDeliveryController";
 
@@ -23,7 +25,7 @@ test.skipIf(process.platform === "win32").each([
   "current", "already-ready", "paused", "other-epoch", "other-writer", "other-release", "unfenced",
   "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass", "retry-failed",
   "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "missing-launch",
-  "interrupted-claim", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass",
+  "interrupted-claim", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass", "active-seat",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -50,11 +52,11 @@ test.skipIf(process.platform === "win32").each([
       activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null,
     }), { setWriterFence: () => {}, onStateChange: () => () => {}, release: async () => {} });
     try {
-      const { conversation } = addStructuredRestartConversation(registry, directory, {
+      const { conversation, artifactPath } = addStructuredRestartConversation(registry, directory, {
         sessionId, status: "idle", turn: "terminal", endpoint,
         transcriptRecords: [{ type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_complete", turn_id: "turn" } }],
       });
-      registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
+      if (scenario !== "active-seat") registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
         slot: "build:1", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
       const guarded = scenario === "guarded-pause" || scenario === "missing-launch";
       const paused = scenario === "paused" || guarded || interrupted;
@@ -151,7 +153,8 @@ test.skipIf(process.platform === "win32").each([
         { sessionId: randomUUID(), status: "idle", turn: "terminal" }).conversation.id : undefined;
       let defer = true;
       const start = () => adoptStructuredHostsAtStartup({
-        registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [], resolveCodexOwner: () => null,
+        registry, client: runtimeJournalClient(journal), resolveCodexOwner: () => null,
+        orchestratorSeats: () => scenario === "active-seat" ? [activeSeat("current", 1, conversation.id, artifactPath)] : [],
         pipelineEvidence: paused ? undefined : () => ({
           settled: new Set<string>(), deferred: new Set<string>(scenario === "deferred" ? [conversation.id] : deferred && defer ? [deferred] : []),
         }),
@@ -210,12 +213,29 @@ test.skipIf(process.platform === "win32").each([
           expect(read().claimEpoch).toBe(4);
         }
       }
-      const expected = ["current", "already-ready", "paused", "guarded-pause", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass"].includes(scenario);
+      const expected = ["current", "already-ready", "paused", "guarded-pause", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass", "active-seat"].includes(scenario);
       if (scenario === "interrupted-claim") expect(read().claimEpoch).toBe(5);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });
       expect(observed).toEqual(Array.from({ length: retry ? 2 : Number(expected) },
-        () => ({ completed: 0, preserveQueue: true, samePid: true })));
+        () => ({ completed: 0, preserveQueue: scenario !== "active-seat", samePid: true })));
+      if (scenario === "active-seat" || scenario === "guarded-pause") {
+        // Exercise the selected policy against the same retained head.
+        const native = new FakeAppServer(sessionId, sessionId, false, [], { type: "idle" });
+        native.userAgent = "codex_desktop_app/0.159.0 (Linux)";
+        native.paginatedHistory = true;
+        native.nativeQueueItems = [{ id: "waiting", clientUserMessageId: "original", input: [{ type: "text", text: "queued" }] }];
+        const connection = await CodexAppServerHost.adopt(sessionId, {
+          cwd: directory, eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(native),
+          readProtocolVersion: () => "0.162.1", preserveIdleQueue: observed[0]!.preserveQueue,
+        });
+        try {
+          const starts = native.requests.filter(request => request.method === "thread/queue/start");
+          expect(starts.map(request => request.params)).toEqual(scenario === "active-seat"
+            ? [{ threadId: sessionId, queuedSubmissionId: "waiting" }] : []);
+          expect(native.nativeQueueItems.map(item => item.id)).toEqual(scenario === "active-seat" ? [] : ["waiting"]);
+        } finally { await connection.release(); }
+      }
       if (!retry) expect(adopted.filter(item => item.key.sessionId === sessionId)).toHaveLength(Number(expected));
       expect(hasStructuredDeliveryHost(key)).toBe(expected);
       expect(registry.conversation(conversation.id)?.turn.state).toBe("terminal");

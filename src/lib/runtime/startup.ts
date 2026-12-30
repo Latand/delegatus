@@ -2662,7 +2662,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
         || signals.pendingOperationConversationIds.has(conversationId)
         || entry.pendingAction === "handoff");
   };
-  const eligible = (entry: AgentRegistryEntry, includeDelivery = true) => {
+  const eligible = (entry: AgentRegistryEntry, includeDelivery = true, includeManaged = true) => {
     const conversation = conversationsByCurrentEntry.get(sessionKeyId(entry.key));
     if (!conversation || codexBootAdoptionRetired(entry)) return false;
     if (recordedHostHeld(conversation.id)) return !!entry.structuredHost?.process
@@ -2689,7 +2689,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
     if (pendingWork(entry, includeDelivery)) return true;
     // Even a completed stage can have a surviving socket in the deployment
     // census. Reconnect that exact process without resuming its turn.
-    if (matchesManagedListener(entry, facts.managedListeners.get(sessionKeyId(entry.key)))) return true;
+    if (includeManaged && matchesManagedListener(entry, facts.managedListeners.get(sessionKeyId(entry.key)))) return true;
     // An idle current seat still needs its surviving native connection. This
     // reconnects its socket without launching a process or a continuation turn.
     if (entry.key.engine === "codex" && (entry.status === "idle" || entry.status === "live")
@@ -2744,13 +2744,17 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
     if (requirePending ? pendingWork(entry, false) : eligible(entry, false)) return;
     return conversation.id;
   };
-  return Object.assign((entry: AgentRegistryEntry) => eligible(entry), { pendingWork, requiredDelivery });
+  // A seat or queued delivery eligible without the census must still
+  // perform its normal native queue recovery.
+  const ordinarilyEligible = (entry: AgentRegistryEntry) => eligible(entry, true, false);
+  return Object.assign((entry: AgentRegistryEntry) => eligible(entry), { pendingWork, requiredDelivery, ordinarilyEligible });
 }
 
 /** The adoption filter, and its answer to whether a row has work waiting on
     it: a held delivery, a pending runtime operation, a handoff. */
 type StartupAdoptionFilter = StructuredHostAdoptionFilter & {
   pendingWork(entry: AgentRegistryEntry): boolean;
+  ordinarilyEligible(entry: AgentRegistryEntry): boolean;
   requiredDelivery(entry: AgentRegistryEntry, requirePending: boolean): ViewerConversationId | undefined;
 };
 
@@ -4064,7 +4068,8 @@ async function adoptStructuredHostsPass(
     const unresolvedInterruptions = await settleInterruptions();
     const interruptionHostKeys = new Set(unresolvedInterruptions.map((obligation) => obligation.hostKey));
     const interruptedHostKeys = new Set(interruptionHostKeys);
-    const retainedRecoveryHostKeys = () => new Set([...orchestratorHostKeys, ...interruptedHostKeys, ...managedListeners.keys()]);
+    const passiveListeners = new Set<string>();
+    const retainedRecoveryHostKeys = () => new Set([...orchestratorHostKeys, ...interruptedHostKeys, ...passiveListeners]);
     const changedCustody = startupPassState(registry).replacedHosts ??= new Map();
     const onReplacement = (key: SessionKey) => { changedCustody.set(sessionKeyId(key), key); };
     const inPass = (key: string) => !resumeDeferred || resumeDeferred.has(key);
@@ -4417,11 +4422,13 @@ async function adoptStructuredHostsPass(
         const listener = managedListeners.get(sessionKeyId(entry.key));
         const reconnect = matchesManagedListener(entry, listener);
         if (listener && !reconnect) throw new Error("managed listener unavailable during startup");
+        const passive = reconnect && !eligible.ordinarilyEligible(entry);
+        if (passive) passiveListeners.add(sessionKeyId(entry.key));
         const guard = await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd)
           .catch((error: unknown) => {
             // A settled attempt has no new Git grant. Its live socket can
             // still change writers without launching a replacement process.
-            if (error instanceof StageAttemptSettledError && reconnect && !eligible.pendingWork(entry)) return {};
+            if (error instanceof StageAttemptSettledError && passive) return {};
             throw error;
           });
         const stageEnvironment = { ...startupEnvironment, ...guard };
@@ -4429,7 +4436,7 @@ async function adoptStructuredHostsPass(
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
-            preserveIdleQueue: reconnect,
+            preserveIdleQueue: passive,
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }
@@ -4774,7 +4781,7 @@ async function adoptStructuredHostsPass(
             throw new Error("the managed listener changed before delivery registration");
           }
         });
-        publishedManagedListeners.add(item.host);
+        if (passiveListeners.has(sessionKeyId(item.key))) publishedManagedListeners.add(item.host);
       }
     }
     const waitingContinuationHostKeys = new Set(checkout.waiting);
