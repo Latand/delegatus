@@ -105,6 +105,15 @@ export function telegramAbsentLabel(t: TFunction, chat: TelegramBotChatView): st
   return t(chat.type === "private" ? "telegram.bot.personBlocked" : "telegram.bot.notInChat");
 }
 
+/** What the person's side did to stop the bot, as far as Delegatus knows: from
+    the bot's place in the chat, else from the last refused post. */
+export function personStops(chat: TelegramBotChatView): "blocked" | "neverStarted" | null {
+  if (chat.type !== "private") return null;
+  if (!chat.member) return "blocked";
+  const reasons = chat.lastDelivery?.state === "refused" ? chat.lastDelivery.refusals.filter((refusal) => !refusal.clone).map((refusal) => refusal.reason) : [];
+  return reasons.includes(PERSON_BLOCKED_BOT) ? "blocked" : reasons.includes(PERSON_NEVER_STARTED) ? "neverStarted" : null;
+}
+
 /** The line for a failed action on a chat's own page. */
 export function chatFailureKey(chat: TelegramBotChatView | undefined, code: string): Key {
   if (chat?.type === "private" && (code === "bot_not_in_chat" || code === "forbidden")) return "telegram.bot.err.person_unreachable";

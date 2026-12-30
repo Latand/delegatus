@@ -675,6 +675,11 @@ string unchanged. That is the one visible change to the personal side.
   apply"). The last post time and the posting conversation's title follow
   when there is one. A collapsed "No longer a member (n)" group holds left and
   kicked chats.
+- **A person's row** names the permission: "Agents may write" or "Agents may
+  not write". When the person blocked the bot or never opened it, the status
+  popover says so in one sentence, and the chat's page adds the cure (they open
+  the bot and press Start) and no longer says that the person opened the bot.
+  The folded group is named "Bot has no access (n)" once it holds a person.
 - **Limits:** the bot-wide privacy state ("Privacy mode on: …") and the three
   sentences, as one collapsed "What a bot can see" note, plus the
   mention-the-bot hint when the list is empty. The receiving state is spelled

@@ -480,8 +480,11 @@ const noteOf = (section: HTMLElement, chatId: string) => rowOf(section, chatId).
 
 test("a person's chat reads as posting with nothing set up, and switching it off is one save", async () => {
   const { saves, section } = await mount();
-  expect(rowOf(section, PERSON).textContent).toContain(translate("en", "settings.telegram.chat.posting"));
-  expect(rowOf(section, PERSON).textContent).not.toContain(translate("en", "settings.telegram.chat.off"));
+  const wordOf = (chatId: string) => rowOf(section, chatId).querySelector("[data-settings-row-value]")!.textContent;
+  expect(wordOf(PERSON)).toBe(translate("en", "settings.telegram.chat.personOpen"));
+  /* A group keeps its own words. */
+  expect(wordOf("-1000000000101")).toBe(translate("en", "settings.telegram.chat.posting"));
+  expect(wordOf("-1000000000606")).toBe(translate("en", "settings.telegram.chat.off"));
   await openChat(section, PERSON);
   const button = switchOf(section);
   expect(button.getAttribute("aria-checked")).toBe("true");
@@ -493,7 +496,8 @@ test("a person's chat reads as posting with nothing set up, and switching it off
 
 test("a person's chat turned off reads as off with its own words, and switching it on is one save", async () => {
   const { saves, section } = await mount(undefined, { chats: [chat({ chatId: PERSON, title: "Person A", type: "private", alias: "person-a" })] });
-  expect(rowOf(section, PERSON).textContent).toContain(translate("en", "settings.telegram.chat.off"));
+  expect(rowOf(section, PERSON).querySelector("[data-settings-row-value]")!.textContent).toBe(translate("en", "settings.telegram.chat.personOff"));
+  expect(noteOf(section, PERSON)).toContain(translate("en", "settings.telegram.chat.personOffNote"));
   await openChat(section, PERSON);
   expect(switchOf(section).getAttribute("aria-checked")).toBe("false");
   expect(section.textContent).toContain(translate("en", "telegram.bot.privateOff"));
@@ -511,11 +515,42 @@ test("a person who blocked the bot, or never opened it, is named as the reason a
     chat({ ...person, chatId: "700000305", title: "Person C", lastDelivery: refusals(PERSON_NEVER_STARTED, "bot_not_in_chat") }),
     chat({ ...person, chatId: "700000306", title: "Person D", member: false }),
   ] });
-  expect(noteOf(section, "700000304")).toContain(translate("en", "telegram.bot.personBlocked"));
-  expect(noteOf(section, "700000305")).toContain(translate("en", "telegram.bot.personNeverStarted"));
+  expect(noteOf(section, "700000304")).toContain(translate("en", "settings.telegram.note.personBlocked"));
+  expect(noteOf(section, "700000305")).toContain(translate("en", "settings.telegram.note.personNeverStarted"));
   await act(async () => section.querySelector<HTMLButtonElement>("[data-telegram-inactive-fold]")!.click());
   expect(rowOf(section, "700000306").textContent).toContain(translate("en", "settings.telegram.chat.blockedBot"));
   expect(rowOf(section, "700000306").textContent).not.toContain(translate("en", "settings.telegram.chat.notMember"));
+});
+
+test("the page of a person who stopped the bot names the cure once, and its switch promises no delivery", async () => {
+  const refused = (reason: string) => ({ at: "2026-11-05T08:00:00.000Z", state: "refused" as const,
+    refusals: [{ bot: { name: "Report Bot", username: "report_test_bot" }, code: "forbidden" as const, reason, source: "send" as const, at: "2026-11-05T08:00:00.000Z" }] });
+  const cases = [
+    { over: { member: false }, folded: true, line: translate("en", "telegram.bot.personBlockedLine") },
+    { over: { member: false, lastDelivery: refused(PERSON_BLOCKED_BOT) }, folded: false, line: translate("en", "telegram.bot.personBlocked") },
+    { over: { lastDelivery: refused(PERSON_BLOCKED_BOT) }, folded: false, line: translate("en", "telegram.bot.personBlocked") },
+    { over: { lastDelivery: refused(PERSON_NEVER_STARTED) }, folded: false, line: translate("en", "telegram.bot.personNeverStarted") },
+  ];
+  for (const { over, folded, line } of cases) {
+    const { section } = await mount(undefined, { chats: [chat({ chatId: PERSON, title: "Person A", type: "private", postAllowed: true, ...over })] });
+    if (folded) await act(async () => section.querySelector<HTMLButtonElement>("[data-telegram-inactive-fold]")!.click());
+    await openChat(section, PERSON);
+    const text = section.querySelector("[data-telegram-chat-page]")!.textContent!;
+    expect(text).toContain(line);
+    expect(text.split("pressing Start").length + text.split("press Start").length).toBe(3);
+    expect(text).toContain(translate("en", "telegram.bot.privateOnStopped"));
+    expect(text).not.toContain(translate("en", "telegram.bot.privateOn"));
+    expect(switchOf(section).getAttribute("aria-checked")).toBe("true");
+    await act(async () => root!.unmount());
+    root = null;
+    container!.remove();
+  }
+});
+
+test("a person the operator turned off reads so in the list even after a refused post", async () => {
+  const { section } = await mount(undefined, { chats: [chat({ chatId: PERSON, title: "Person A", type: "private", alias: "person-a", lastDelivery: { at: "2026-11-05T08:00:00.000Z", state: "refused",
+    refusals: [{ bot: { name: "Report Bot", username: "report_test_bot" }, code: "forbidden", reason: PERSON_BLOCKED_BOT, source: "send", at: "2026-11-05T08:00:00.000Z" }] } })] });
+  expect(rowOf(section, PERSON).querySelector("[data-settings-row-value]")!.textContent).toBe(translate("en", "settings.telegram.chat.personOff"));
 });
 
 test("a refused test post on a person's page names the person's side, and the same code on a group's page does not", async () => {
