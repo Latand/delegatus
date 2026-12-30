@@ -2606,6 +2606,7 @@ test.each([
   "healthy-with-fence-log", "fence-log-with-503", "unrelated-500", "changed-fence-during-http", "pending-promotion-stop",
   "changed-fence", "changed-target", "changed-container", "changed-generation",
   "recreate", "recreate-lost", "recreate-interrupted", "recreate-unrelated",
+  "recreate-confirmed", "recreate-confirmed-interrupted", "recreate-unconfirmed", "recreate-failed",
   "changed-fence-during-inspect", "changed-target-during-reinspect", "changed-fence-during-restart", "logs-unavailable", "unverifiable",
 ] as const)(
   "rollback handles an incumbent with %s startup evidence", async (scenario) => {
@@ -2637,6 +2638,7 @@ test.each([
       const previous = { ...sqliteIncumbent, endpoint: server.url.origin, ...(recreate ? { artifactEvidence: true } : {}) };
       const candidate = sqliteCandidate("3".repeat(40), "deploy-fenced-incumbent");
       const proof = path.join(state, "deployments", "artifact-evidence", artifactKey(previous.container));
+      const promotionStop = path.join(path.dirname(proof), artifactKey(candidate.container) + ".promote-stop.json");
       const imageId = "sha256:" + "d".repeat(64);
       fs.writeFileSync(fixture, `
         import fs from "node:fs";
@@ -2654,13 +2656,14 @@ test.each([
         const boot = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
         const generations = ["0001-01-01T00:00:00Z", "2026-01-01T00:00:00.000000001Z", "2026-01-01T00:00:00.000000002Z"];
         const identity = { id, image: previous.image, revision: previous.revision, managed: "1",
-          status: boot ? "running" : "exited", startedAt: generations[boot?.number ?? 0] };
+          status: boot ? (scenario === "recreate-failed" ? "created" : "running") : "exited", startedAt: generations[boot?.number ?? 0] };
         if (process.env.FAKE_DOCKER_LOG) fs.appendFileSync(process.env.FAKE_DOCKER_LOG, process.argv.slice(2).join(" ") + "\\n");
         if (scenario.startsWith("recreate") && action === "run") {
           const argv = [subcommand, ...args];
           const flag = argv.indexOf("--cidfile");
           if (flag !== -1) fs.writeFileSync(argv[flag + 1], id);
           fs.writeFileSync(file, JSON.stringify({ ready: true, number: 1 }));
+          if (scenario === "recreate-failed") { console.error("Docker could not start the standby because the mount failed"); process.exit(1); }
           if (scenario === "recreate-lost") { console.error("unexpected EOF"); process.exit(1); }
           console.log(id);
         } else if (scenario.startsWith("recreate") && action === "image" && subcommand === "inspect") {
@@ -2738,15 +2741,23 @@ test.each([
         const outgoing = scenario === "outgoing-fenced" ? candidate : previous;
         initializeHotStateFixture(directory, outgoing);
         publishHotStateAuthority(directory, "fencing", outgoing.revision, {
-          ...(scenario === "pending-promotion-stop" ? { activationOwner: { pid: 2_147_483_647, startIdentity: "2147483647:1" } } : {}),
+          ...(scenario === "pending-promotion-stop" || scenario.includes("confirmed")
+            ? { activationOwner: { pid: 2_147_483_647, startIdentity: "2147483647:1" } } : {}),
           checkpoint: { acknowledgedAt: "2026-01-01T00:00:01Z", revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
         });
         if (recreate) {
           fs.mkdirSync(path.dirname(proof), { recursive: true });
           fs.writeFileSync(proof + ".json", JSON.stringify({ containerId: "a".repeat(64), candidateImage: imageId }));
-          if (scenario === "recreate-interrupted" || scenario === "recreate-unrelated") {
+          if (scenario.includes("confirmed")) {
+            fs.writeFileSync(promotionStop, JSON.stringify({
+              id: "a".repeat(64), deadlineMs: Date.now() - 1000, refused: false,
+              ...(scenario === "recreate-unconfirmed" ? {} : { exitConfirmed: true }),
+              ...(scenario.endsWith("interrupted") ? { restartAdmitted: true } : {}),
+            }));
+          }
+          if (scenario.endsWith("interrupted") || scenario === "recreate-unrelated") {
             fs.writeFileSync(bootFile, JSON.stringify({ ready: true, number: 1 }));
-            if (scenario === "recreate-interrupted") fs.writeFileSync(proof + ".rollback.cid", id);
+            if (scenario.endsWith("interrupted")) fs.writeFileSync(proof + ".rollback.cid", id);
           }
         }
         if (alreadyFailed) {
@@ -2764,7 +2775,13 @@ test.each([
       } });
       const dockerStartFile = path.join(state, "docker-start.jsonl");
       if (recreate) {
-        if (scenario === "recreate-unrelated") {
+        if (scenario === "recreate-failed") {
+          expect(result.code).toBe(1);
+          expect(adapterFailureReason(result.stderr)).toContain("mount failed");
+          expect(JSON.parse(fs.readFileSync(proof + ".json", "utf8")).containerId).toBe(id);
+          return;
+        }
+        if (scenario === "recreate-unrelated" || scenario === "recreate-unconfirmed") {
           expect(result.code).toBe(1);
           expect(JSON.parse(fs.readFileSync(proof + ".json", "utf8")).containerId).toBe("a".repeat(64));
           expect(result.dockerCalls.some(line => /^(?:run|start|restart|container stop) /.test(line))).toBeFalse();
@@ -2775,11 +2792,18 @@ test.each([
         expect(fs.existsSync(proof + ".rollback.cid")).toBeFalse();
         const replay = await runAction(options);
         expectAdapterSuccess(replay);
-        expect(replay.dockerCalls.filter(line => line.startsWith("run "))).toHaveLength(scenario === "recreate-interrupted" ? 0 : 1);
+        expect(replay.dockerCalls.filter(line => line.startsWith("run "))).toHaveLength(scenario.endsWith("interrupted") ? 0 : 1);
+        expect(replay.dockerCalls.some(line => /^container (stop|wait) /.test(line))).toBeFalse();
+        if (scenario.includes("confirmed")) {
+          expect(JSON.parse(fs.readFileSync(promotionStop, "utf8"))).toMatchObject({
+            id: "a".repeat(64), exitConfirmed: true, restartAdmitted: true, recreatedId: id,
+          });
+        }
         const observed = { id, revision: previous.revision, managed: "1", image: previous.image, startedAt: "2026-01-01T00:00:00Z" };
+        const next = { ...candidate, container: "viewer-next" };
         const sweep = await runAction({
-          action: "retain-only", sandbox, preserveSandbox: true, input: { releases: [candidate, previous] },
-          setupState: directory => fs.writeFileSync(path.join(directory, "viewer-release.json"), JSON.stringify(candidate)),
+          action: "retain-only", sandbox, preserveSandbox: true, input: { releases: [next, previous] },
+          setupState: directory => fs.writeFileSync(path.join(directory, "viewer-release.json"), JSON.stringify(next)),
           dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
@@ -3836,8 +3860,14 @@ test.each(["exited", "late", "replacement", "running", "refused-exited", "refuse
     const id = "a".repeat(64);
     const observation = { id: state === "replacement" ? "b".repeat(64) : id, revision: from.revision,
       managed: "1", image: from.image, startedAt: "2026-01-01T00:00:00Z", status: state.endsWith("running") || state === "late" ? "running" : "exited" };
+    let exitConfirmed = false;
     const result = await runAction({
       action: "promote", input: { candidate },
+      observe: async (directory, child) => {
+        await child.exited;
+        const file = path.join(directory, "deployments", "artifact-evidence", artifactKey(candidate.container) + ".promote-stop.json");
+        exitConfirmed = JSON.parse(fs.readFileSync(file, "utf8")).exitConfirmed === true;
+      },
       setupState: async directory => {
         initializeHotStateFixture(directory, from);
         publishHotStateAuthority(directory, "sqlite", from.revision, {
@@ -3864,6 +3894,7 @@ exit 1
 `,
     });
     const completed = state === "exited" || state === "late";
+    expect(exitConfirmed).toBe(completed);
     expect(result.code).toBe(completed ? 0 : 1);
     expect(result.target).toEqual(completed ? candidate : from);
     if (!completed) expect(result.authority?.mode).toBe(state.startsWith("refused") ? "sqlite" : "fencing");
