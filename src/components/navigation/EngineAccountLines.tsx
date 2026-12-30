@@ -69,7 +69,11 @@ export function EngineAccountLines({ engine, label, limits: snapshot, host }: {
     const show = (account: string) => setOpen({ account, chart: null });
     const pending = consumePendingAccountPanel(engine);
     if (pending) show(pending.accountId);
-    return onAccountPanelRequest((request) => { if (request.engine === engine) show(request.accountId); });
+    return onAccountPanelRequest((request) => {
+      if (request.engine !== engine) return;
+      consumePendingAccountPanel(engine);
+      show(request.accountId);
+    });
   }, [engine]);
 
   /* A switch of account, or a fresher reading an account's row fetched, makes the polled payload old. */

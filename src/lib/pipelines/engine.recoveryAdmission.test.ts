@@ -585,6 +585,48 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
 });
 
 
+test("a stage parked beside a full account says which sign-in to repair, and starts there once it is repaired", async () => {
+  const h = harness();
+  await create(h.ports, [{ id: "plan", kind: "run", engine: "claude", model: "fable",
+    role: { roleId: "builder" }, prompt: "Build {{task}}", next: null }] as never);
+  const project = loadPipelines()[0]!.project;
+  let repaired = false;
+  const pool = [LIMITED_ACCOUNT, SPARE_ACCOUNT];
+  const observations: DurableQuotaObservation[] = [{ engine: "claude", accountId: LIMITED_ACCOUNT, authenticated: true,
+    observedAt: h.ports.now(), authCheckedAt: h.ports.now(), bootId: "fixture",
+    limits: { session: { usedPercent: 100, resetsAt: Math.floor(Date.parse(h.ports.now()) / 1000) + 86_400 }, weekly: null,
+      plan: "pro", capturedAt: Date.parse(h.ports.now()) }, provenance: { source: "live", reason: null, staleSince: null } }];
+  h.ports.allowedAccountIds = () => pool;
+  h.ports.accountRecovered = (_engine, id) => repaired && id === SPARE_ACCOUNT;
+  h.ports.resolveProjectSpawn = (_engine, input) => {
+    const selected = selectProjectAccount({ engine: "claude", project, observations, inactiveIds: [], now: Date.parse(h.ports.now()),
+      accounts: [{ id: LIMITED_ACCOUNT, authPresent: true }, { id: SPARE_ACCOUNT, authPresent: true, ...(repaired ? {} : { credentialGap: "no_subscription" as const }) }],
+      bindings: pool.map(accountId => ({ engine: "claude" as const, project, accountId, createdAt: h.ports.now() })),
+      requestedId: input.requestedId, unavailableIds: input.unavailableIds, model: input.model });
+    return selected.kind === "available" ? { kind: "available", account: { engine: "claude", accountId: selected.accountId!, kind: "managed",
+      home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } } : selected;
+  };
+  const spawn = h.ports.spawnAgent;
+  h.ports.spawnAgent = async (input, reserved) => {
+    const selected = h.ports.resolveProjectSpawn!("claude", { project, model: input.role.model,
+      requestedId: input.requestedAccountId, unavailableIds: input.unavailableAccountIds });
+    if (selected.kind !== "available") throw new ProjectAccountRefusedError(selected, "claude", project);
+    return spawn({ ...input, requestedAccountId: selected.account.accountId }, reserved);
+  };
+  await tickPipelines([], h.ports);
+  const parked = loadPipelines()[0]!;
+  expect(parked.state).toBe("needs_decision");
+  expect(parked.stateDetail).toContain(`sign in again: ${SPARE_ACCOUNT}`);
+  h.advanceWallClock(10 * 60_000);
+  await tickPipelines([], h.ports);
+  expect(h.spawnInputs).toHaveLength(0);
+  repaired = true;
+  for (let tick = 0; tick < 4; tick++) await tickPipelines([], h.ports);
+  expect(h.spawnInputs.map(input => input.requestedAccountId)).toEqual([SPARE_ACCOUNT]);
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+});
+
+
 /* Claude work never moves to another account by itself (operator decision,
    2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
 test.each(parkedAccountCases.filter(item => item.engine === "codex").flatMap(item => (["binding", "login", "capacity"] as const).map(event => ({ ...item, event }))))

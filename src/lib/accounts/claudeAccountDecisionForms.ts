@@ -187,15 +187,21 @@ export async function tickClaudeAccountDecisions(ports: ClaudeAccountDecisionPor
   return active;
 }
 
+/** The accounts a form may offer: a sign-in without its token or its plan could
+    not take the work, so moving there is no choice to offer. */
+export function signedInClaudeAccounts(project: string): ClaudeAccountOption[] {
+  const allowed = allowedAccountIdsForProject(project, "claude");
+  return listClaudeAccounts().filter(account => account.authPresent && !account.credentialGap && (allowed === null || allowed.includes(account.id)))
+    .map(account => ({ id: account.id, label: account.label }));
+}
+
 /* Production ports. Each heavy graph loads on first use, in the Viewer only. */
 const productionPorts: ClaudeAccountDecisionPorts = {
   now: Date.now,
   locale: () => operatorLocale() === "en" ? "en" : "uk",
   timeZone: () => operatorTimeZone(),
   accounts(project) {
-    const allowed = allowedAccountIdsForProject(project, "claude");
-    return listClaudeAccounts().filter(account => account.authPresent && (allowed === null || allowed.includes(account.id)))
-      .map(account => ({ id: account.id, label: account.label }));
+    return signedInClaudeAccounts(project);
   },
   label(accountId) {
     return listClaudeAccounts().find(account => account.id === accountId)?.label ?? accountId;

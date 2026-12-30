@@ -8,7 +8,7 @@ import { TeamStore, resetTeamStoreForTests, teamStore, teamStoreFile } from "./s
 import { createWorkspace, placeProject } from "./workspaces";
 import { parseWorkspaceDefaults, workspaceDefaultsForProject } from "./workspaceDefaultsRead";
 import { setWorkspaceDefaults } from "./workspaceDefaults";
-import { allowedAccountIdsForProject, bindAccountToProject } from "@/lib/accounts/projectBindings";
+import { accountProjectBindings, allowedAccountIdsForProject, bindAccountToProject, chooseProjectAccounts } from "@/lib/accounts/projectBindings";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { effectiveReportTelegram, setReportTelegram } from "@/lib/projects/settings";
 import { mintSession } from "./sessions";
@@ -195,4 +195,20 @@ for (const unavailable of [false, true]) test(`a project report choice rechecks 
     expect(response.status).toBe(unavailable ? 503 : 403); expect(add).toHaveBeenCalledTimes(1);
     expect(effectiveReportTelegram("project-alpha")).toBeNull();
   } finally { add.mockRestore(); }
+});
+
+test("a project's choice made before its workspace's list was set or changed writes nothing", async () => {
+  const accounts = ["account-a", "account-b", "account-c"];
+  const choose = (chosen: string[] | null, workspace: string[] | null) =>
+    chooseProjectAccounts("claude", chosen, { accountIds: null, workspace, accounts }, "project-alpha", accounts);
+  await setWorkspaceDefaults(store, owner, W1, { ...defaults, accounts: { claude: ["account-a", "account-c"], codex: [] } });
+  expect(choose(["account-a", "account-b"], null)).toMatchObject({ ok: false, code: "CHANGED", bindings: [] });
+  expect(allowedAccountIdsForProject("project-alpha", "claude")).toEqual(["account-a", "account-c"]);
+  /* Still inheriting: an account the workspace adds later reaches the project. */
+  await setWorkspaceDefaults(store, owner, W1, { ...defaults, accounts: { claude: accounts, codex: [] } });
+  expect(allowedAccountIdsForProject("project-alpha", "claude")).toEqual(accounts);
+  expect(choose(["account-a"], ["account-a", "account-c"])).toMatchObject({ ok: false, code: "CHANGED" });
+  expect(accountProjectBindings()).toEqual([]);
+  expect(choose(["account-a"], accounts)).toMatchObject({ ok: true, changed: true });
+  expect(allowedAccountIdsForProject("project-alpha", "claude")).toEqual(["account-a"]);
 });

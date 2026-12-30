@@ -159,7 +159,7 @@ function account(id: string, expiresAt: number, authPresent = true, refreshable 
   homes.push(home);
   fs.writeFileSync(path.join(home, ".credentials.json"), JSON.stringify({
     claudeAiOauth: {
-      ["access" + "Token"]: crypto.randomUUID(),
+      subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(),
       ...(refreshable ? { refreshToken: crypto.randomUUID() } : {}),
       expiresAt,
     },
@@ -233,7 +233,7 @@ test("Claude health cannot substitute a fallback-only account for an automatic s
     fallback = createManagedClaudeAccount("account-fallback", undefined, { id: "account-fallback" });
     for (const [candidate, token] of [[primary, "primary-token"], [fallback, "fallback-token"]] as const) {
       fs.writeFileSync(path.join(candidate.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-        ["access" + "Token"]: token, expiresAt: Math.max(now, wallClock) + 3_600_000,
+        subscriptionType: "max", ["access" + "Token"]: token, expiresAt: Math.max(now, wallClock) + 3_600_000,
       } }), { mode: 0o600 });
     }
     bindAccountToProject("claude", primary.id, project, () => new Date(NOW).toISOString());
@@ -306,7 +306,7 @@ for (const kind of ["legacy", "managed"] as const) {
       fs.mkdirSync(process.env.LLV_CLAUDE_HOME!, { recursive: true, mode: 0o700 });
       const requested = kind === "legacy" ? listClaudeAccounts()[0] : createManagedClaudeAccount("Account A");
       const fallback = createManagedClaudeAccount("Account B");
-      const document = { claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 3600_000 } };
+      const document = { claudeAiOauth: { subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 3600_000 } };
       let requestedReads = 0;
       read.mockImplementation(async home => {
         if (home === requested.home) {
@@ -365,7 +365,7 @@ for (const [healthyKind, kind] of [["legacy", "managed"], ["managed", "legacy"],
       let injectedReads = 0;
       const expiry = Date.now() + 3600_000;
       const document = { claudeAiOauth: {
-        ["access" + "Token"]: crypto.randomUUID(),
+        subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(),
         ["refresh" + "Token"]: crypto.randomUUID(),
         expiresAt: expiry,
       } };
@@ -705,7 +705,7 @@ test("Claude provider checks waiting behind deletion re-resolve retired accounts
     fs.chmodSync(home, 0o700);
     fs.writeFileSync(path.join(home, ".credentials.json"), JSON.stringify({
       claudeAiOauth: {
-        ["access" + "Token"]: crypto.randomUUID(),
+        subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(),
         ["refresh" + "Token"]: crypto.randomUUID(),
         expiresAt,
       },
@@ -764,7 +764,7 @@ test("Claude provider checks waiting behind deletion re-resolve retired accounts
 test("a validity probe whose catalog revision moved returns replayable admission contention", async () => {
   const { createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
   const created = createManagedClaudeAccount("Revision fixture");
-  fs.writeFileSync(path.join(created.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
+  fs.writeFileSync(path.join(created.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
   const selected = listClaudeAccounts().find(candidate => candidate.id === created.id)!;
   providerReply = () => {
     createManagedClaudeAccount("Concurrent catalog writer");
@@ -783,7 +783,7 @@ test.each(["revision", "busy"] as const)("automatic bound-project admission pres
   const { ACCOUNT_STORE_BUSY_MESSAGE } = mutation;
   const { foreignAccountHolder } = await import("./accountMutation.fixture");
   const created = createManagedClaudeAccount("Bound admission fixture");
-  fs.writeFileSync(path.join(created.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
+  fs.writeFileSync(path.join(created.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
   const project = `repo-bound-admission-${failure}`;
   expect(bindAccountToProject("claude", created.id, project).ok).toBe(true);
   let holder: Awaited<ReturnType<typeof foreignAccountHolder>> | undefined;
@@ -957,12 +957,12 @@ for (const withFallback of [false, true]) test(`a pinned expired Claude account 
   removeStateDir();
   const created = createManagedClaudeAccount("Expired pinned fixture");
   fs.writeFileSync(path.join(created.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-    ["access" + "Token"]: crypto.randomUUID(), refreshToken: crypto.randomUUID(), expiresAt: Date.now() - 1,
+    subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), refreshToken: crypto.randomUUID(), expiresAt: Date.now() - 1,
   } }), { mode: 0o600 });
   if (withFallback) {
     const fallback = createManagedClaudeAccount("Current refresh fallback");
     fs.writeFileSync(path.join(fallback.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-      ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000,
+      subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000,
     } }), { mode: 0o600 });
   }
   let requests = 0;
@@ -971,7 +971,7 @@ for (const withFallback of [false, true]) test(`a pinned expired Claude account 
     if (requests === 1) {
       if (change === "credentials during refresh") {
         fs.writeFileSync(path.join(created.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-          ["access" + "Token"]: crypto.randomUUID(), refreshToken: crypto.randomUUID(), expiresAt: Date.now() + 60_000,
+          subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), refreshToken: crypto.randomUUID(), expiresAt: Date.now() + 60_000,
         } }), { mode: 0o600 });
       } else if (change !== "unrelated") {
         const read = readAccountSource("claude-accounts.json");
@@ -1017,10 +1017,10 @@ async function rejectedAdmission(outcome: typeof rejectionOutcomes[number], fail
   const pin = createManagedClaudeAccount("Rejected refresh pin");
   const fallback = createManagedClaudeAccount("Rejected refresh fallback");
   fs.writeFileSync(path.join(pin.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-    ["access" + "Token"]: crypto.randomUUID(), refreshToken: crypto.randomUUID(), expiresAt: Date.now() + (outcome === "current queued credentials" ? 60_000 : -1),
+    subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), refreshToken: crypto.randomUUID(), expiresAt: Date.now() + (outcome === "current queued credentials" ? 60_000 : -1),
   } }), { mode: 0o600 });
   fs.writeFileSync(path.join(fallback.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-    ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000,
+    subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000,
   } }), { mode: 0o600 });
   const cwd = fs.mkdtempSync(path.join(STATE_SANDBOX, "rejected-refresh-"));
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -1048,7 +1048,7 @@ async function rejectedAdmission(outcome: typeof rejectionOutcomes[number], fail
           if (outcome.endsWith("removal")) fs.unlinkSync(filename);
           else if (outcome.endsWith("unreadable")) fs.writeFileSync(filename, "invalid-json");
           else fs.writeFileSync(filename, JSON.stringify({ claudeAiOauth: {
-            ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000,
+            subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000,
           } }), { mode: 0o600 });
           release();
         }, 40);
@@ -1109,7 +1109,7 @@ async function rejectedAdmission(outcome: typeof rejectionOutcomes[number], fail
           writeAccountSource("claude-accounts.json", catalog);
         } else {
           fs.writeFileSync(path.join(pin.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-            ["access" + "Token"]: crypto.randomUUID(), refreshToken: crypto.randomUUID(), expiresAt: Date.now() + 60_000,
+            subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), refreshToken: crypto.randomUUID(), expiresAt: Date.now() + 60_000,
           } }), { mode: 0o600 });
         }
       });
@@ -1145,7 +1145,7 @@ for (const change of ["rotation", "removal", "unreadable", "probe unreadable"] a
   setSubscriptionApiConsent(true);
   const pin = createManagedClaudeAccount("Keychain probe fixture");
   let credential: ReturnType<typeof store.readClaudeCredentials> = { state: "present", source: "keychain", document: {
-    claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 },
+    claudeAiOauth: { subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 },
   } };
   let reachedProbe = false;
   const reader = spyOn(store, "readClaudeCredentialsAsync").mockImplementation(async home => {
@@ -1187,7 +1187,7 @@ for (const change of ["rotation", "removal", "unreadable", "probe unreadable"] a
     before = accountProbeIdentity(pin);
     timer = setTimeout(() => {
       credential = change === "removal" ? { state: "absent" } : change === "unreadable" ? { state: "unknown" } : {
-        state: "present", source: "keychain", document: { claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } },
+        state: "present", source: "keychain", document: { claudeAiOauth: { subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } },
       };
       after = accountProbeIdentity(pin);
       release();

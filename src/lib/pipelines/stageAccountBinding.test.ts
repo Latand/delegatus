@@ -725,7 +725,7 @@ test.each(["claude", "codex"] as const)("an unpinned %s stage reserves its fallb
     const account = engine === "claude" ? createManagedClaudeAccount(label) : createManagedCodexAccount(label);
     // A Claude launch needs a current OAuth expiry before its health probe runs.
     fs.writeFileSync(path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json"), engine === "claude"
-      ? JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: `token-${label}`, expiresAt: now + 3_600_000 } }) : "{}", { mode: 0o600 });
+      ? JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: `token-${label}`, expiresAt: now + 3_600_000, subscriptionType: "max" } }) : "{}", { mode: 0o600 });
     return account.id;
   };
   const primary = create("Account A");

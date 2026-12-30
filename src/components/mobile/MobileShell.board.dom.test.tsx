@@ -315,7 +315,7 @@ test("⋯ opens the board menu over the board: create cells, the places as rows,
      (#2098). The header's entries follow docs/design/header-menu.md:
      Activity, Team and Update as cells, then Settings and Help and learning;
      the project's switches and Archive are a page behind «Project rules». */
-  expect(rows()).toEqual(["new-agent", "new-task", "new-pipeline", "review-history", "tasks", "pipelines", "hidden", "view-board", "view-catalog", "accounts", "host", "activity", "team", "self-update", "settings", "help", "rules"]);
+  expect(rows()).toEqual(["new-agent", "new-task", "new-pipeline", "review-history", "tasks", "pipelines", "hidden", "view-board", "view-catalog", "accounts-claude", "accounts-codex", "accounts", "host", "activity", "team", "self-update", "settings", "help", "rules"]);
   expect(q(root, '[data-mobile2-menu-row="pipelines"]')!.getAttribute("data-mobile2-go")).toBe("pipelines");
   /* Every target is at least 44 px: a row by its own height, a cell by its 60. */
   for (const row of root.querySelectorAll("[data-mobile2-menu-row]")) expect((row as unknown as HTMLElement).className).toMatch(/min-h-11|min-h-\[60px\]/);
