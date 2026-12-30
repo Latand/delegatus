@@ -31,7 +31,7 @@ test.skipIf(process.platform === "win32").each([
   "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "settled-send", "missing-launch",
   "interrupted-claim", "interrupted-publication", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass", "active-seat",
   "incoming", "incoming-retry", "incoming-discard", "incoming-seat", "discarded-operation", "discard-during-bind",
-  "paused-queued", "guarded-queued", "active-seat-retry", "intervening-reconnect",
+  "paused-queued", "guarded-queued", "active-seat-retry", "intervening-reconnect", "passive-reconnect",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -41,8 +41,8 @@ test.skipIf(process.platform === "win32").each([
     fs.chmodSync(socket, 0o600);
     const retry = scenario === "retry" || scenario === "retry-failed";
     const interrupted = ["interrupted-claim", "replaced-socket", "completed-promotion"].includes(scenario);
-    const intervening = scenario === "intervening-reconnect";
-    const seat = scenario === "active-seat" || scenario === "active-seat-retry" || intervening;
+    const intervening = scenario === "intervening-reconnect" || scenario === "passive-reconnect";
+    const seat = scenario === "active-seat" || scenario === "active-seat-retry" || scenario === "intervening-reconnect";
     const queued = scenario === "paused-queued" || scenario === "guarded-queued";
     const interruptPublication = scenario === "interrupted-publication" || scenario === "active-seat-retry";
     const incomingDiscard = scenario === "incoming-discard" || scenario === "incoming-seat";
@@ -375,7 +375,7 @@ test.skipIf(process.platform === "win32").each([
         expect(journal.operationResult("original")?.receipt.status).toBe("queued");
         expect(journal.nativeQueueRead(conversation.id).map(item => item.nativeSubmissionId)).toEqual(["waiting"]);
       }
-      if (seat || scenario === "guarded-pause" || discard || queued) {
+      if (seat || scenario === "guarded-pause" || discard || queued || intervening) {
         await exerciseQueue(observed[0]!.preserveQueue, canRecoverIdleQueue);
       }
       if (!retry) expect(adopted.filter(item => item.key.sessionId === sessionId)).toHaveLength(Number(expected));

@@ -3421,12 +3421,13 @@ test.each([1, 2])("a stop refused before dispatch leaves admission open for a re
   expect(calls).toEqual(["stop"]);
 });
 
-test.each(["matched", "replaced", "restarted"] as const)(
+test.each(["matched", "replaced", "restarted", "cooperative", "cooperative-replaced", "cooperative-unbound"] as const)(
   "retirement cleanup checks the exact stopped candidate (%s)", async state => {
     const id = "a".repeat(64);
-    const candidate = { ...release, hotStateBackend: HOT_STATE_BACKEND };
-    const observation = { id: state === "replaced" ? "b".repeat(64) : id, revision: candidate.revision,
-      managed: "1", image: candidate.image, startedAt: "2026-01-01T00:00:00Z", status: state === "restarted" ? "running" : "exited" };
+    const cooperative = state.startsWith("cooperative");
+    const candidate = { ...release, hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: cooperative };
+    const observation = { id: state.endsWith("replaced") ? "b".repeat(64) : id, revision: candidate.revision,
+      managed: "1", image: candidate.image, startedAt: "2026-01-01T00:00:00Z", status: state === "restarted" || cooperative ? "running" : "exited" };
     const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-replay-"));
     mirrorSandboxes.push(sandbox);
     const result = await runAction({
@@ -3435,7 +3436,11 @@ test.each(["matched", "replaced", "restarted"] as const)(
       setupState: directory => {
         const store = path.join(directory, "deployments", "artifact-evidence");
         fs.mkdirSync(store, { recursive: true });
-        fs.writeFileSync(path.join(store, artifactKey(candidate.container) + ".rollback-stop.json"), JSON.stringify({ id, deadlineMs: Date.now() + 30_000, refused: false }));
+        const key = path.join(store, artifactKey(candidate.container));
+        if (cooperative) {
+          fs.writeFileSync(key + ".json", JSON.stringify(state === "cooperative-unbound" ? {} : { containerId: id }));
+          fs.writeFileSync(key + ".promote-stop.json", JSON.stringify({ id: "e".repeat(64), deadlineMs: Date.now() + 30_000, refused: false }));
+        } else fs.writeFileSync(key + ".rollback-stop.json", JSON.stringify({ id, deadlineMs: Date.now() + 30_000, refused: false }));
       },
       dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
@@ -3443,11 +3448,11 @@ if [ "$1 $2" = "container inspect" ]; then echo '${JSON.stringify(observation)}'
 exit 0
 `,
     });
-    expect(result.code).toBe(state === "matched" ? 0 : 1);
-    expect(result.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(
-      state === "matched" ? [`container rm ${id}`] : [],
-    );
-    if (state === "matched") {
+    const matched = state === "matched" || state === "cooperative";
+    const expectedRemovals = matched ? [`container rm ${cooperative ? "-f " : ""}${id}`] : [];
+    expect(result.code).toBe(matched ? 0 : 1);
+    expect(result.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(expectedRemovals);
+    if (matched) {
       // The coordinator can lose its terminal write after retire returns.
       // Replay in a new adapter after someone else took the container name.
       const replay = await runAction({
@@ -3472,10 +3477,36 @@ exit 1
 `,
       });
       expectAdapterSuccess(sweep);
-      expect(sweep.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual([`container rm ${id}`]);
+      expect(sweep.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(expectedRemovals);
     }
   },
 );
+
+test("retirement cleanup resumes from the original ID after losing the artifact file", async () => {
+  const id = "c".repeat(64);
+  const candidate = { ...release, hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };
+  const result = await runAction({
+    action: "retire", input: { release: candidate },
+    setupState: directory => {
+      const store = path.join(directory, "deployments", "artifact-evidence");
+      fs.mkdirSync(store, { recursive: true });
+      fs.writeFileSync(path.join(store, artifactKey(candidate.container) + ".retirement.json"),
+        JSON.stringify({ id, image: candidate.image, revision: candidate.revision, retired: false }));
+    },
+    dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then
+  for last do :; done
+  if [ "$last" = "${id}" ]; then echo "No such container: $last" >&2; exit 1; fi
+  exit 0
+fi
+exit 0
+`,
+  });
+  expectAdapterSuccess(result);
+  expect(result.dockerCalls.filter(line => line.startsWith("container inspect")).map(line => line.split(" ").at(-1))).toEqual([id]);
+  expect(result.dockerCalls.some(line => line.startsWith("container rm"))).toBeFalse();
+});
 
 test.each(["exited", "late", "replacement", "running", "refused-exited", "refused-running"] as const)(
   "promotion recovery reconciles a prior stop even after activation owner death (%s)", async state => {

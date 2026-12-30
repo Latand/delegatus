@@ -15,7 +15,7 @@ import { hasOpenStartupOperation, readStartupPendingOperationSet, startupPending
 import { StructuredSendRefusedError } from "./engineHost";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
-import { listenerForStartupClaim, managedListenerHandoff, matchesManagedListener, rememberManagedClaim, type ManagedListeners } from "./managedListenerHandoff";
+import { listenerForStartupClaim, managedListenerEligible, managedListenerHandoff, matchesManagedListener, rememberManagedClaim, type ManagedListeners } from "./managedListenerHandoff";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
 import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys } from "./orphanedHostAlarm";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -2691,7 +2691,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
     if (pendingWork(entry, selection === "all", selection !== "independent")) return true;
     // Even a completed stage can have a surviving socket in the deployment
     // census. Reconnect that exact process without resuming its turn.
-    if (selection !== "independent" && matchesManagedListener(entry, facts.managedListeners.get(sessionKeyId(entry.key)))) return true;
+    if (selection !== "independent" && managedListenerEligible(entry, facts.managedListeners.get(sessionKeyId(entry.key)))) return true;
     // An idle current seat still needs its surviving native connection. This
     // reconnects its socket without launching a process or a continuation turn.
     if (entry.key.engine === "codex" && (entry.status === "idle" || entry.status === "live")

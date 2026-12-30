@@ -29,6 +29,15 @@ function deadWriter(claim: string): boolean {
   return processIdentityStatus(writer) === "dead";
 }
 
+function recordedListenerClaim(entry: AgentRegistryEntry, activation: string, fenceClaim: number): boolean {
+  const saved = entry.managedListenerClaim;
+  const host = entry.structuredHost;
+  return !!saved && saved.activation === activation && saved.fenceClaim === fenceClaim
+    && Number.isSafeInteger(entry.claimEpoch) && entry.claimEpoch > fenceClaim && saved.epoch === entry.claimEpoch
+    && !!host?.process && saved.endpoint === host.endpoint && !!saved.process?.bootEpoch
+    && sameRecordedProcessIdentity(host.process, saved.process);
+}
+
 /** A deployment requests a writer for each live process it fenced. An idle
  * listener may have no pending turn to select it during normal startup.
  * Capture just its socket identity, never the registry snapshot. */
@@ -74,15 +83,9 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
     }
     const host = entry?.structuredHost;
     if (!entry || sessionKeyId(entry.key) !== key || !host?.process?.bootEpoch) continue;
-    if (entry.claimEpoch !== epoch) {
-      // A replacement Viewer can see a later writer epoch even before
-      // publication. Only this activation's recorded socket can carry it.
-      const saved = entry.managedListenerClaim;
-      if (!saved || saved.activation !== activation || saved.fenceClaim !== epoch
-        || !Number.isSafeInteger(entry.claimEpoch) || entry.claimEpoch <= epoch || saved.epoch !== entry.claimEpoch
-        || saved.endpoint !== host.endpoint || !saved.process?.bootEpoch
-        || !sameRecordedProcessIdentity(host.process, saved.process)) continue;
-    }
+    // A replacement Viewer can see a later writer epoch even before
+    // publication. Only this activation's recorded socket can carry it.
+    if (entry.claimEpoch !== epoch && !recordedListenerClaim(entry, activation, epoch)) continue;
     // Forced retirement can leave the exact former writer in the row.
     if (entry.claimOwner !== null && !deadWriter(entry.claimOwner)) continue;
     const listener = { endpoint: host.endpoint, process: host.process, epoch: entry.claimEpoch, activation, fenceClaim: epoch, predecessor: entry.claimOwner };
@@ -99,11 +102,10 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
 function awaitingPublication(entry: AgentRegistryEntry, listener: Listener): boolean {
   const owner = entry.claimOwner && structuredClaimIdentity(entry.claimOwner);
   const host = entry.structuredHost;
-  const saved = entry.managedListenerClaim;
   return !!owner && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner)
     && (entry.status === "live" || entry.status === "idle") && entry.pendingAction === null
     && entry.claimEpoch === listener.epoch && entry.pendingManagedListenerEpoch === listener.epoch
-    && saved?.activation === listener.activation && saved.fenceClaim === listener.fenceClaim && saved.epoch === listener.epoch
+    && recordedListenerClaim(entry, listener.activation, listener.fenceClaim)
     && host?.writerClaimEpoch === listener.epoch && host.endpoint === listener.endpoint && !!host.process
     && sameRecordedProcessIdentity(host.process, listener.process) && verifiedCodexSocketOwner(listener);
 }
@@ -121,6 +123,16 @@ export function matchesManagedListener(entry: AgentRegistryEntry, listener: List
   if (entry.claimOwner === listener.predecessor) return deadWriter(entry.claimOwner);
   const owner = structuredClaimIdentity(entry.claimOwner);
   return !!owner && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner);
+}
+
+/** A failed addressed reconnect can advance a passive row before selection.
+ * The claim re-reads the deployment evidence before accepting that epoch. */
+export function managedListenerEligible(entry: AgentRegistryEntry, listener: Listener | undefined): boolean {
+  if (!listener) return false;
+  if (entry.claimEpoch === listener.epoch) return matchesManagedListener(entry, listener);
+  return entry.claimEpoch > listener.epoch && entry.claimOwner === null
+    && recordedListenerClaim(entry, listener.activation, listener.fenceClaim)
+    && matchesManagedListener(entry, { ...listener, epoch: entry.claimEpoch });
 }
 
 /** A failed socket open releases the writer without rolling back its epoch.
