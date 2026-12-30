@@ -153,3 +153,32 @@ test("retained coverage, pending decisions and earlier frozen starts survive a r
   }
   await active(first);
 }, 15_000);
+
+test("an existing replacement chain keeps one effective rule across a blocked and a successful restore", () => {
+  save([{ ...one, state: "archived", reason: "contradicted", against: second },
+    { ...two, state: "archived", reason: "contradicted", against: third, replaces: [first] },
+    row(third, "Send the daily report to the project channel.", { replaces: [second] }),
+    row(strict, "Share the report with the rehearsal owner only.", { expiresAt: at(4), covers: [third] })]);
+  const before = roleMemoryCollection()!.snapshot();
+  expect(errorCode(() => restoreRule(first, at(2)))).toBe("RULE_REPLACEMENT_CHAIN");
+  expect(roleMemoryCollection()!.snapshot()).toEqual(before);
+  expect(visible()).toEqual([strict]);
+  setSystemTime(new Date(at(5)));
+  restoreRule(first, at(5));
+  expect(visible()).toEqual([first]);
+  expect(roleMemoryCollection()!.get("r:" + third)).toMatchObject({ state: "archived", against: first });
+});
+
+test("a curator can still archive a contradicted lesson without creating a replacement or superseding an operator decision", () => {
+  const archive = (id: string, against: string) => ({ id, reason: "contradicted" as const, against, note: why });
+  save([one, two, row(loose, "Ask for approval before publishing the summary.", { operatorWord: { at: at(1) } }),
+    row(strict, "Wait until the manager signs the summary.", { operatorWord: { at: at(2) } })]);
+  const p = claimPass({ project, repoDir: root, now: Date.now() })!;
+  const before = roleMemoryCollection()!.snapshot();
+  expect(errorCode(() => applyCuration(p, { scopes: [{ scope, revision: 1, order: [first, second, strict] }],
+    archive: [archive(loose, strict)] }))).toBe("CURATE_DECISION");
+  expect(roleMemoryCollection()!.snapshot()).toEqual(before);
+  applyCuration(p, { scopes: [{ scope, revision: 1, order: [second, loose, strict] }], archive: [archive(first, second)] });
+  expect(roleMemoryCollection()!.get("r:" + first)).toMatchObject({ state: "archived", against: second });
+  expect(roleMemoryCollection()!.get("r:" + second)).not.toHaveProperty("replaces");
+});

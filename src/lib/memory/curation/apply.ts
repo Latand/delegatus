@@ -13,7 +13,7 @@ import { roleIsClean } from "../eligibility";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "../settings";
 import { swarmRulesForRole } from "../swarmPack";
 import { archivedRule, isPrinciple, isRuleParent, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, scopeChars,
-  heldBack, operatorHeld, operatorWordDate, ruleExpired, withoutConflict } from "../roleConsolidate";
+  heldBack, operatorHeld, operatorWordDate, withoutConflict } from "../roleConsolidate";
 import { taskIdentifier } from "../roleStage";
 import { assertGenericRule, problemInput } from "../roleProblems";
 import { checkTemporaryRevision, ruleActionPaused, requireTemporaryWrites, canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, recoverCuratorWording, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
@@ -341,7 +341,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const words = rules.flatMap(rule => { const at = operatorWordDate(rule, source, decisionWordDate); return at ? [{ rule, at }] : []; });
       if (!words.length || recoversDecision(rules.map(rule => rule.id))) return;
       if (words.some(({ rule }) => (before.get(rule.id) ?? rule).scope !== into.scope)) {
-        refuse("CURATE_WIDENS", "the operator's rule moves to a wider level only on the operator's yes; keep both rules and report the pair with conflict {ids, note, statement, evidence}");
+        refuse("CURATE_WIDENS", "keep the operator's instruction at its existing level");
       }
       const newest = words.sort((a, b) => a.at.localeCompare(b.at)).at(-1)!.rule;
       if (lessonText(merged) !== lessonText(newest.rule)) refuse("CURATE_DECISION", "a merge keeps the words of the operator's newest rule; when another condition also holds, keep both rules and link them");
@@ -375,21 +375,19 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const against = item.against === undefined ? undefined : placeholders[item.against] ?? item.against;
       const counterpart = against === undefined ? undefined : source(against);
       const standing = get(item.id);
-      // The operator's newest word holds over their earlier one. A lesson never
-      // does, and an ended temporary rule has nothing left to protect.
+      // Retain ordinary contradiction archives. A later operator decision
+      // cannot authorize the curator to replace another operator decision.
       const newer = counterpart?.kind === "rule" && operatorWordDate(counterpart, source, decisionWordDate);
       const older = operatorWordDate(standing, source, decisionWordDate);
-      const yields = standing.state === "active" && (item.reason === "contradicted" && !!newer && !!older && newer > older
-        || item.reason === "stale" && ruleExpired(standing, now));
       if (against !== undefined && (standing.holdsOver?.includes(against) || covered.get(item.id) === against && !(counterpart?.kind === "rule" && counterpart.expiresAt))) {
         refuse("CURATE_CONFLICT", "the operator has not answered which of these two rules holds; keep both until then");
       }
-      if (item.reason === "contradicted" && older && !yields) refuse("CURATE_DECISION", "the operator's word stands above a lesson and an earlier word; keep it, or report two operator words with conflict");
+      if (item.reason === "contradicted" && older) refuse("CURATE_DECISION", "keep the operator decision active until the operator changes it");
       if (standing.state === "active" && counterpart?.kind === "rule") {
         // One rule takes another's place only as its equal: same readers, same
         // authority, same term. Anything else would widen it, or end with it.
-        if (item.reason === "contradicted" && canonicalScope(counterpart.scope) !== standing.scope) refuse("CURATE_REPLACES", "a rule replaces another only inside one scope; keep both and record the pair with conflict");
-        if (item.reason === "contradicted" && !!newer !== !!older) refuse("CURATE_REPLACES", "a start already says the operator's word stands above a lesson; keep both and record the pair with conflict");
+        if (item.reason === "contradicted" && canonicalScope(counterpart.scope) !== standing.scope) refuse("CURATE_REPLACES", "a rule replaces another only inside one scope; keep both instructions");
+        if (item.reason === "contradicted" && !!newer !== !!older) refuse("CURATE_REPLACES", "a start already says the operator's word stands above a lesson; keep both instructions");
         if ((item.reason === "contradicted" || item.reason === "duplicate") && counterpart.expiresAt !== standing.expiresAt) refuse("CURATE_TEMPORARY", "a temporary rule never takes the place of one that ends at another time; let it cover the standing rule with temporary");
       }
       // A rule leaves as a copy only when each of its readers also reads the
@@ -400,7 +398,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       }
       // An exception ends; the standing rule it covers has to be there then.
       if (item.reason === "budget" && standing.state === "active") requireUncovered(item.id);
-      const rule = dispose(item.id, !yields); if (!yields) requireCuratorEdit(rule);
+      const rule = dispose(item.id, true); requireCuratorEdit(rule);
       if (moved.has(item.id) || mergedTargets.has(item.id) || !reasons.includes(item.reason)) refuse("CURATE_PARTITION", "archive needs one valid disposition");
       note(item.note);
       if (item.where?.startsWith("swarm:")) {
@@ -432,10 +430,6 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       } else {
         work.set(item.id, { ...archivedRule(rule, now, item.reason, true), sweepReviewedAt: undefined, note: item.note, where: item.where, against });
       }
-    }
-    for (const item of archives) if (item.reason === "contradicted") {
-      const kept = work.get(work.get(item.id)!.against!);
-      if (kept?.state === "active") work.set(kept.id, { ...kept, replaces: [...new Set([...(kept.replaces ?? []), item.id])] });
     }
     const problems = (input.problem ?? []).filter(item => !fresh.importBatch?.candidates.includes(item.id));
     for (const item of problems) {
