@@ -1855,11 +1855,11 @@ export async function stopManagedViewer(
     // A held Viewer spends its full TERM grace before Docker reaps the shim.
     const stop = await run(["docker", "container", "stop", "--time", String(graceSeconds), id], { timeoutMs });
     if (!stop.timedOut && stop.code === 0) return;
-    // A broken CLI connection can exit nonzero after dockerd has accepted
-    // the request. Only an explicit refusal disposes of the observation.
-    const disconnected = stop.timedOut || stop.code >= 128 || !stop.stderr.trim()
-      || /\b(?:EOF|connection (?:reset|closed|lost|aborted)|broken pipe|i\/o timeout|context (?:canceled|deadline exceeded)|transport is closing|timed out)\b/i.test(stop.stderr);
-    if (!disconnected) {
+    // A nonzero CLI exit can follow acceptance by dockerd. Unknown replies
+    // remain outstanding. Only explicit denials let the writer resume.
+    const refused = !stop.timedOut && stop.code > 0 && stop.code < 128
+      && /^(?:stop refused|permission denied|error response from daemon: (?:cannot stop container: [^:\n]+: )?(?:permission denied|operation not permitted|access denied|authorization denied|forbidden|stop refused))\b/i.test(stop.stderr.trim());
+    if (refused) {
       if (receipt) writeJsonDurably(receipt, { id, refused: true });
       throw new Error((stop.stderr || "docker container stop failed").slice(0, 1000));
     }

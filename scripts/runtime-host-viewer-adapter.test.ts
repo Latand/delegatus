@@ -3347,15 +3347,27 @@ test.each([
   expect(calls).toEqual(commands);
 });
 
-test("an early EOF leaves time to observe a thirteen second managed stop", async () => {
+test.each(["unexpected EOF", "net/http: timeout awaiting response headers", "failed to read the server response"])(
+  "an early disconnect leaves time to observe a thirteen second managed stop (%s)", async detail => {
+    const calls: string[] = [];
+    await stopManagedViewer("b".repeat(64), limit => limit, async (argv, options) => {
+      calls.push(argv[2]!);
+      if (argv[2] === "stop") return { code: 1, stderr: detail, stdout: "", timedOut: false };
+      expect(options?.timeoutMs).toBeLessThanOrEqual(30_000);
+      return { code: 0, stderr: "", stdout: "137", timedOut: options!.timeoutMs! < 13_000 };
+    });
+    expect(calls).toEqual(["stop", "wait"]);
+  },
+);
+
+test("an explicit daemon refusal leaves the writer eligible to resume", async () => {
+  const id = "a".repeat(64);
   const calls: string[] = [];
-  await stopManagedViewer("b".repeat(64), limit => limit, async (argv, options) => {
+  await expect(stopManagedViewer(id, limit => limit, async argv => {
     calls.push(argv[2]!);
-    if (argv[2] === "stop") return { code: 1, stderr: "unexpected EOF", stdout: "", timedOut: false };
-    expect(options?.timeoutMs).toBeLessThanOrEqual(30_000);
-    return { code: 0, stderr: "", stdout: "137", timedOut: options!.timeoutMs! < 13_000 };
-  });
-  expect(calls).toEqual(["stop", "wait"]);
+    return { code: 1, stdout: "", stderr: `Error response from daemon: cannot stop container: ${id}: permission denied`, timedOut: false };
+  })).rejects.toThrow("permission denied");
+  expect(calls).toEqual(["stop"]);
 });
 
 test.each(["refused", "uncertain", "lost-response"] as const)(

@@ -194,6 +194,9 @@ function startupPassState(registry: AgentRegistry): StartupPassState {
     Held here, every host adopted at boot stayed reachable for the life of
     the process with all it kept in memory. */
 const releasedStartupHosts = new WeakSet<object>();
+// Deployment evidence admits a new claim only during promotion. Later
+// passes can keep the exact registered host for the life of this Viewer.
+const publishedManagedListeners = new WeakSet<object>();
 const startupHostCustody = new WeakMap<object, AdoptedHostCustody>();
 type StartupHostHandle = { key: SessionKey; host: object };
 
@@ -287,7 +290,8 @@ function retainedStartupHostIsCurrent(
       && resolveConversationAlias(snapshot, seat.conversationId as ViewerConversationId) === conversation.id);
   return Boolean(conversation
     && !conversation.supersededBy
-    && (conversation.turn.state !== "terminal" || retainedTerminalHostKeys.has(key) || currentIdleSeat));
+    && (conversation.turn.state !== "terminal" || retainedTerminalHostKeys.has(key) || currentIdleSeat
+      || publishedManagedListeners.has(item.host)));
 }
 
 function rememberStartupHostCustody(registry: AgentRegistry, item: AdoptedStructuredHost): void {
@@ -4770,6 +4774,7 @@ async function adoptStructuredHostsPass(
             throw new Error("the managed listener changed before delivery registration");
           }
         });
+        publishedManagedListeners.add(item.host);
       }
     }
     const waitingContinuationHostKeys = new Set(checkout.waiting);

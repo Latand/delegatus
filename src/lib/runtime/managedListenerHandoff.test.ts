@@ -8,6 +8,7 @@ import { AgentRegistry } from "@/lib/agent/registry";
 import { loadPipelines, savePipelines } from "@/lib/pipelines/store";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { HOT_STATE_BACKEND, HOT_STATE_RELEASE_REVISION_ENV, markHotStateActivationReady, markViewerReleaseReady, publishHotStateAuthority, readHotStateAuthority } from "@/lib/state/hotStateAuthority";
+import { classifyStructuredHostStartupError } from "@/lib/viewerInstrumentation";
 import { candidateHandoffAdopted, candidateHandoffAtFence } from "@/runtime-host/candidateLiveHandoff";
 import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -22,7 +23,7 @@ test.skipIf(process.platform === "win32").each([
   "current", "already-ready", "paused", "other-epoch", "other-writer", "other-release", "unfenced",
   "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass", "retry-failed",
   "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "missing-launch",
-  "interrupted-claim", "replaced-socket", "completed-promotion", "different-candidate",
+  "interrupted-claim", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -146,10 +147,10 @@ test.skipIf(process.platform === "win32").each([
       const timers: { run: () => void | Promise<void>; delay: number }[] = [];
       let claims = 0;
       const observed: { completed: number; preserveQueue?: boolean; samePid: boolean }[] = [];
-      const deferred = scenario === "second-pass" ? addStructuredRestartConversation(registry, directory,
+      const deferred = scenario === "second-pass" || scenario === "late-pass" ? addStructuredRestartConversation(registry, directory,
         { sessionId: randomUUID(), status: "idle", turn: "terminal" }).conversation.id : undefined;
       let defer = true;
-      const adopted = await adoptStructuredHostsAtStartup({
+      const start = () => adoptStructuredHostsAtStartup({
         registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [], resolveCodexOwner: () => null,
         pipelineEvidence: paused ? undefined : () => ({
           settled: new Set<string>(), deferred: new Set<string>(scenario === "deferred" ? [conversation.id] : deferred && defer ? [deferred] : []),
@@ -175,7 +176,25 @@ test.skipIf(process.platform === "win32").each([
         },
         adoptClaude: async () => [],
       });
-      if (retry || scenario === "second-pass") {
+      if (scenario === "ledger-retry") {
+        const previous = process.env.LLV_RUNTIME_JOURNAL;
+        process.env.LLV_RUNTIME_JOURNAL = path.join(directory, "missing-journal.sqlite");
+        try {
+          const failure = await start().then(() => null, error => error);
+          expect(failure).not.toBeNull();
+          expect(classifyStructuredHostStartupError(failure)).toMatchObject({
+            disposition: "recoverable", category: "runtime-host-unavailable",
+          });
+          expect(read().claimEpoch).toBe(3);
+          expect(claims).toBe(0);
+        } finally {
+          if (previous === undefined) delete process.env.LLV_RUNTIME_JOURNAL;
+          else process.env.LLV_RUNTIME_JOURNAL = previous;
+        }
+      }
+      const adopted = await start();
+      if (retry || deferred) {
+        if (scenario === "late-pass") journal.updateViewerDeployment(deployment.deploymentId, { phase: "succeeded", terminal: true });
         defer = false;
         const timer = timers.shift()!;
         expect(timer).toBeDefined();
@@ -191,7 +210,7 @@ test.skipIf(process.platform === "win32").each([
           expect(read().claimEpoch).toBe(4);
         }
       }
-      const expected = ["current", "already-ready", "paused", "guarded-pause", "dead-owner", "retry", "second-pass", "interrupted-claim"].includes(scenario);
+      const expected = ["current", "already-ready", "paused", "guarded-pause", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass"].includes(scenario);
       if (scenario === "interrupted-claim") expect(read().claimEpoch).toBe(5);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });
