@@ -500,3 +500,10 @@ const STRIP_OWN_CONTROLS: ControlName[] = ["stop", "compact", "terminal"];
 export function stripHasVisibleControls(caps: StripCapabilities): boolean {
   return STRIP_OWN_CONTROLS.some((name) => caps.controls[name].state !== "hidden");
 }
+
+/** Conversations that accept a message without a live pane: root sessions
+    reopen through resume; subagents relay through their root conversation. */
+export function canMessageWithoutPane(file: FileEntry): boolean {
+  if (file.root === "claude-projects") return file.kind === "session" || file.kind === "subagent";
+  return file.root === "codex-sessions";
+}

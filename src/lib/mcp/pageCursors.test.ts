@@ -172,7 +172,11 @@ test("upstream cursor state that looks like a commit hash round-trips byte for b
 test("the declared cursor families cover every public cursor input", async () => {
   const { TOOL_INPUT_SCHEMAS } = await import("./server");
   const { MCP_PAGE_CURSOR_TOOLS } = await import("./pageCursors");
-  const discovered = Object.entries(TOOL_INPUT_SCHEMAS).filter(([, schema]) => "cursor" in schema.shape).map(([name]) => name);
+  // The recorded check uses a numeric offset into the receipt log.
+  expect(TOOL_INPUT_SCHEMAS.recorded_check.parse({ action: "read", clientRequestId: "offset", cursor: "7" })).toMatchObject({ cursor: 7 });
+  const discovered = Object.entries(TOOL_INPUT_SCHEMAS)
+    .filter(([name, schema]) => name !== "recorded_check" && "cursor" in schema.shape)
+    .map(([name]) => name);
   expect([...MCP_PAGE_CURSOR_TOOLS].sort()).toEqual([...discovered, "relay_service_tools"].sort());
 });
 
@@ -303,7 +307,7 @@ test("nested relay tool cursors bind caller and subtool, retain empty continuati
   expect(await call("one", {}, (held.results as Array<Record<string, unknown>>)[0]!.next_cursor)).toMatchObject({ cursorReset: true });
 });
 
-test("relay pages correlate full original arguments before displayed ids are shortened", async () => {
+test("relay pages correlate full original arguments and return them exactly", async () => {
   const { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES } = await import("./server");
   const ids = ["a".repeat(64), "a".repeat(8) + "b".repeat(56)];
   const received: Array<Record<string, unknown>> = [];
@@ -320,9 +324,9 @@ test("relay pages correlate full original arguments before displayed ids are sho
   const first = await call(ids.map(id => ({ tool: "read", arguments: { id } })));
   const rows = first.results as Array<Record<string, unknown>>;
   expect(rows.map(row => row.next_cursor)).toEqual([expect.any(String), expect.any(String)]);
-  expect(rows[0]!.arguments).toMatchObject({ id: "aaaaaaaa" });
-  expect(rows[1]!.arguments).toMatchObject({ id: "aaaaaaaa" });
-  expect((rows[0]!.arguments as Record<string, unknown>).id).toBe((rows[1]!.arguments as Record<string, unknown>).id);
+  // Relay results preserve both full ids even when their short prefixes match.
+  expect(rows.map(row => (row.arguments as Record<string, unknown>).id)).toEqual(ids);
+  expect(rows[0]!.next_cursor).not.toBe(rows[1]!.next_cursor);
   const next = await call(rows.map((row, index) => ({ tool: "read", arguments: { id: ids[index]! }, cursor: row.next_cursor as string })));
   expect(next.results).toHaveLength(2);
   expect((next.results as Array<Record<string, unknown>>).map(row => row.page_of)).toEqual(rows.map(row => row.next_cursor));

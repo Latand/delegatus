@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AgentRegistry, normalizeRegistry, setAgentRegistryForTests } from "./registry";
-import { registryRowProjection, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
+import { registryRowKeys, registryRowProjection, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 import { installRegistryArchive } from "./registryArchive";
 import { databaseFileIdentity, DatabaseReplacedError } from "@/lib/state/currentDatabase";
 import { backupsDue, runBackupPass } from "@/lib/state/durability";
@@ -391,6 +391,131 @@ for (const invalidFirst of [true,false]) {
   });
 }
 
+test("settling a delivery batches archive replay and keeps earlier delivery and owner views pinned", () => {
+  const { store } = fixture(1025);
+  const before = store.readOnlySnapshot().file;
+  const deliveries = [...registryRowKeys(before.heldDeliveries)];
+  const owners = [...registryRowKeys(before.deliveryOperationOwners)];
+  const id = "appended-delivery";
+  const operationId = "appended-operation";
+  const delivery = before.heldDeliveries["retention-delivery-0"]!;
+  const owner = before.deliveryOperationOwners[delivery.command.operationId]!;
+  const command = { ...delivery.command, operationId };
+  store.mutate(file => {
+    file.heldDeliveries[id] = { ...delivery, command, id, clientMessageId: id };
+    file.deliveryOperationOwners[operationId] = { ...owner, command, deliveryId: id, clientMessageId: id };
+  }, false);
+  const pending = store.readOnlySnapshot().file;
+  store.mutate(file => {
+    const at = "2026-10-04T00:00:00.000Z";
+    Object.assign(file.heldDeliveries[id]!, { state: "delivered", deliveredAt: at });
+    Object.assign(file.deliveryOperationOwners[operationId]!, { terminalState: "delivered", settledAt: at });
+  }, false);
+
+  // Count actual iterator results consumed by a synchronous snapshot.
+  // A yield per retained header alone would exceed this bound.
+  const replay = store as unknown as { refreshSnapshotSteps(): Generator<void, unknown> };
+  const refresh = replay.refreshSnapshotSteps.bind(store);
+  let steps = 0;
+  const probe = spyOn(replay, "refreshSnapshotSteps").mockImplementation(() => {
+    const iterator = refresh();
+    const next = iterator.next.bind(iterator);
+    iterator.next = () => { steps++; return next(); };
+    return iterator;
+  });
+  try {
+    const settled = store.readOnlySnapshot().file;
+    expect(registryRowKeys(before.heldDeliveries)).toEqual(deliveries);
+    expect(registryRowKeys(before.deliveryOperationOwners)).toEqual(owners);
+    expect(before.heldDeliveries[id]).toBeUndefined();
+    expect(before.deliveryOperationOwners[operationId]).toBeUndefined();
+    expect(pending.heldDeliveries[id]!.state).toBe("held");
+    expect(pending.deliveryOperationOwners[operationId]!.terminalState).toBeNull();
+    expect(registryRowKeys(settled.heldDeliveries)).toEqual([...deliveries, id]);
+    expect(registryRowKeys(settled.deliveryOperationOwners)).toEqual([...owners, operationId]);
+    expect(settled.heldDeliveries[id]!.state).toBe("delivered");
+    expect(settled.deliveryOperationOwners[operationId]!.terminalState).toBe("delivered");
+    expect(steps).toBeGreaterThan(0);
+    expect(steps).toBeLessThan(1024);
+  } finally { probe.mockRestore(); }
+}, 30_000);
+
+test("hot replay keeps frozen views separate across edits and same-size key changes", () => {
+  const { store } = fixture(8);
+  const { conversations } = store.readOnlySnapshot().file;
+  const first = conversations.conversation_retention_0!.id;
+  const second = conversations.conversation_retention_1!.id;
+  const aliases = () => store.readOnlySnapshot().file.conversationAliases;
+  const memo = () => (store as unknown as {
+    readerViews: { rows: Map<string, Map<string, unknown>> };
+  }).readerViews.rows.get("conversationAliases")!;
+  store.mutate(file => { file.conversationAliases.conversation_old = first; }, false);
+  const pinned = aliases();
+  const cached = memo();
+  store.mutate(file => { file.conversationAliases.conversation_old = second; }, false);
+  const changed = aliases();
+  expect(memo()).toBe(cached);
+  store.mutate(file => {
+    delete file.conversationAliases.conversation_old;
+    file.conversationAliases.conversation_new = first;
+  }, false);
+  const latest = aliases();
+  expect([...memo().keys()]).toEqual(["conversation_new"]);
+  expect(pinned).toEqual({ conversation_old: first });
+  expect(changed).toEqual({ conversation_old: second });
+  expect(latest).toEqual({ conversation_new: first });
+  for (const view of [pinned, changed, latest]) expect(Object.isFrozen(view)).toBe(true);
+});
+
+test("appended receipt versions share one prefix, roll over and replay replacements in order", async () => {
+  const { store, filename } = fixture(8);
+  const original = store.readOnlySnapshot().file;
+  const receipt = original.receipts["retention-launch-5"]!;
+  const keys = [...registryRowKeys(original.receipts)];
+  const index = () => (store as unknown as { coldViewCache: {
+    coldIds: Map<string, { prefix?: object; size: number; keys(): Iterable<string> }>;
+  } }).coldViewCache.coldIds.get("receipts")!;
+  const prefix = index();
+  const append = (from: number, count: number) => {
+    store.mutate(file => {
+      for (let i = from; i < from + count; i++) {
+        const launchId = "added-" + i;
+        keys.push(launchId);
+        file.receipts[launchId] = { ...receipt, launchId, clientAttemptId: "attempt-" + i };
+      }
+    }, false);
+    const view = store.readOnlySnapshot().file;
+    expect(registryRowKeys(view.receipts)).toEqual(keys);
+    expect(view.receipts[keys.at(-1)!]!.launchId).toBe(keys.at(-1)!);
+    return view;
+  };
+  const first = append(0, 1);
+  const firstIndex = index();
+  expect(firstIndex.prefix).toBe(prefix);
+  const projector = { id: "version-append", collection: "receipts" as const, project: (row: { launchId: string }) => row.launchId };
+  const atLimit = append(1, 511);
+  expect(registryRowProjection(atLimit, projector).map(([,id]) => id)).toEqual(keys);
+  expect(index().prefix).toBe(prefix);
+  expect(index().size).toBe(prefix.size + 512);
+  expect([...index().keys()].slice(-2)).toEqual(["added-510", "added-511"]);
+  const rolled = append(512, 1);
+  expect(index().prefix).toBeUndefined();
+  expect(index().size).toBe(prefix.size + 513);
+  expect(firstIndex.size).toBe(prefix.size + 1);
+  expect(original.receipts["added-0"]).toBeUndefined();
+  expect(first.receipts["added-1"]).toBeUndefined();
+  expect(registryRowProjection(rolled, projector).map(([,id]) => id)).toEqual(keys);
+  append(513, 1);
+  store.mutate(file => { file.receipts["added-513"]!.error = "updated"; }, false);
+  const replaced = store.readOnlySnapshot().file;
+  expect(index().prefix).toBeUndefined();
+  expect(replaced.receipts["added-513"]!.error).toBe("updated");
+  expect(registryRowKeys(replaced.receipts)).toEqual(keys);
+  const [exit, output] = await child(filename, "receipt-versions");
+  expect(exit).toBe(0);
+  expect(JSON.parse(output)).toEqual({ keys, error: "updated" });
+}, 60_000);
+
 test("a peer observation preserves the warm writer source without walking cold keys", () => {
   const { filename,store,db } = fixture(2401);
   const reader = new SqliteAgentRegistryStore(filename,{ normalize: normalizeRegistry,
@@ -401,11 +526,11 @@ test("a peer observation preserves the warm writer source without walking cold k
   const warm = reader.snapshot();
   const cache = reader as unknown as {
     writerSnapshotCache: { source: object; stamp: string; rowCount: number };
-    coldViewCache: { coldKeys: Map<string, Set<string>> };
+    coldViewCache: { coldIds: Map<string, Map<string, number>> };
   };
   const { source, stamp, rowCount } = cache.writerSnapshotCache;
   expect(rowCount).toBeLessThan(8192);
-  const keys = cache.coldViewCache.coldKeys.get("receipts")!;
+  const keys = cache.coldViewCache.coldIds.get("receipts")!;
   expect(keys.size).toBeGreaterThan(2000);
   const visits = spyOn(keys,"has");
   try {
@@ -448,31 +573,37 @@ test("observation and retirement preserve the snapshot without visiting retained
   expect(reader.readOnlySnapshot().file.receipts["retention-launch-10"]!.error).toBe("raw edit");
 },30_000);
 
-test("the usual hourly pass backs up committed retirement with the same logical revision", () => {
+test("the usual hourly pass backs up committed retirement with the same logical revision", async () => {
   const { root,filename,db,store } = fixture();
   db.run("PRAGMA wal_checkpoint(TRUNCATE)");
   const name = "agent-registry.sqlite";
   const revisions = new Map<string,string>();
   const at = (elapsed: number) => new Date(RETIREMENT_NOW+elapsed);
-  const pass = (elapsed: number) => runBackupPass(root,revisions,{ now: at(elapsed),freeBytes: () => Number.MAX_SAFE_INTEGER }).get(name);
-  const first = pass(0);
+  const pass = async (elapsed: number) => (await runBackupPass(root,revisions,{ now: at(elapsed),freeBytes: () => Number.MAX_SAFE_INTEGER })).get(name);
+  const first = await pass(0);
   expect(first?.state).toBe("taken");
   if (first?.state !== "taken") throw new Error("missing first backup");
   const revision = store.revision();
   approveFixture(filename);
   expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW)).toBe(0);
   expect(backupsDue(root,revisions,at(RETIREMENT_GRACE_MS))).toEqual([]);
-  expect(pass(RETIREMENT_GRACE_MS)?.state).toBe("unchanged");
+  expect((await pass(RETIREMENT_GRACE_MS))?.state).toBe("unchanged");
   const retired = store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS);
   expect(retired).toBe(76);
   expect(store.revision()).toBe(revision);
   expect(backupsDue(root,revisions,at(RETIREMENT_GRACE_MS-1))).toEqual([]);
   expect(backupsDue(root,revisions,at(RETIREMENT_GRACE_MS))).toEqual([name]);
-  const second = pass(RETIREMENT_GRACE_MS);
+  const second = await pass(RETIREMENT_GRACE_MS);
   expect(second?.state).toBe("taken");
   if (second?.state !== "taken") throw new Error("missing retirement backup");
-  expect(second.bytes).toBeLessThan(first.bytes);
-  expect(pass(2*RETIREMENT_GRACE_MS)?.state).toBe("unchanged");
+  // A page copy keeps free pages. Check the actual rows in both snapshots.
+  function archiveRows(file: string) {
+    const copy = new Database(file,{ readonly: true });
+    try { return copy.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM registry_archive").get()!.n; }
+    finally { copy.close(); }
+  }
+  expect(archiveRows(second.file)).toBe(archiveRows(first.file)-retired);
+  expect((await pass(2*RETIREMENT_GRACE_MS))?.state).toBe("unchanged");
 });
 
 test("reports superseded payloads protected by the high-water fence, including archive-only collections", () => {

@@ -1,5 +1,10 @@
 # Context tokens per tool call
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 Brief for the builder. Status: design, ready to implement.
 
 ## 0. Originating requirement

@@ -90,7 +90,9 @@ export function readStartupPendingOperationSet(env = process.env): RuntimeOperat
 }
 
 /** The facts startup reads from an active operation receipt. */
-export function startupPendingOperationSetDigest(operations: readonly RuntimeOperationReceipt[]): string {
+export type StartupOperationEvidence = Pick<RuntimeOperationReceipt, "operationId" | "conversationId" | "kind" | "status">;
+
+export function startupPendingOperationSetDigest(operations: readonly StartupOperationEvidence[]): string {
   return JSON.stringify(operations.map(receipt => [receipt.operationId, receipt.conversationId, receipt.kind, receipt.status]).sort());
 }
 

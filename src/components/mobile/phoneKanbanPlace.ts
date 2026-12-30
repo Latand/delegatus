@@ -4,7 +4,7 @@ import { useSyncExternalStore } from "react";
 
 import type { TaskStatus } from "@/lib/tasks/types";
 
-import { DEFAULT_COLUMN, DONE_WINDOW } from "./phoneKanbanModel";
+import { DEFAULT_COLUMN, DONE_WINDOW } from "./phoneKanbanDefaults";
 
 /*
  * Where the operator stands on a project's phone board (#2072 slice 4;

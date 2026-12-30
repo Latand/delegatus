@@ -15,6 +15,7 @@ import { canonicalRelayProject } from "@/lib/externalRelay/trustedRequesters";
 import { activeOrchestratorSeats, canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { projectAliasSnapshot } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { ownerToolsView } from "@/lib/externalRelay/ownerToolsSwitch";
 export const runtime = "nodejs";
 
 /** Projects a relay target can hand the owner's requests to: those with a designated seat. */
@@ -47,5 +48,7 @@ export async function GET(req: NextRequest) {
     pending: store.pending.map(publicPending),
     status: externalRelayRows(),
     projects: relayProjectOptions(),
+    // The owner-tools switch (clone-telegram-hands.md D0): read-only here; an agent proposes and the owner approves.
+    ownerTools: ownerToolsView(),
   });
 }

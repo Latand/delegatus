@@ -21,7 +21,7 @@ import * as startupStatus from "./startupStatus";
 import { structuredStartupStatus } from "./startupStatus";
 import { STRUCTURED_STARTUP_PASS_DEADLINE_MS } from "./startupWork";
 import { runtimeScope, type RuntimePendingEffect } from "./contracts";
-import type { RuntimeHostClient } from "./client";
+import { RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { runStructuredHostStartup } from "@/lib/viewerInstrumentation";
 
 const NOW = Date.parse("2026-10-16T00:00:00Z");
@@ -421,6 +421,81 @@ test.each(["slices", "admission"] as const)("Viewer startup finishes with contin
   }
 }, 60_000);
 
+test("consecutive passes that exhaust their budget inside one resumed census each retry at the first delay", async () => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-census-resume-"));
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = root;
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
+  let clock = 0;
+  const time = spyOn(performance, "now").mockImplementation(() => clock);
+  setSystemTime(NOW);
+  const report = startupStatus.markStructuredHostStartupProgress;
+  const abort = new AbortController();
+  let retry = Promise.withResolvers<() => void>();
+  const failures: Array<{ delayMs: number; phase: string | undefined; completed: number | undefined }> = [];
+  const completedByAttempt: number[][] = [];
+  let lastMembership: number | undefined;
+  let completion: Promise<void> | undefined;
+  const progress = spyOn(startupStatus, "markStructuredHostStartupProgress").mockImplementation(value => {
+    report(value);
+    if (!value.membership) return;
+    completedByAttempt.at(-1)!.push(value.membership.completed);
+    lastMembership = value.membership.completed;
+    // Each census report costs just over a third of the pass budget, so a
+    // pass ends after its third report and 96 rows take three passes.
+    clock += STRUCTURED_STARTUP_PASS_DEADLINE_MS / 3 + 1;
+  });
+  try {
+    for (let index = 0; index < 96; index++) addStructuredRestartConversation(registry, root, {
+      sessionId: retirementSession(index), status: "idle", turn: "idle",
+    });
+    completion = runStructuredHostStartup(() => {
+      completedByAttempt.push([]);
+      return adoptStructuredHostsAtStartup({
+        registry, client: runtimeJournalClient(journal), signal: abort.signal, orchestratorSeats: () => [],
+        refreshTranscriptState: async () => {}, adopt: async () => [], adoptClaude: async () => [], schedule: () => ({}),
+      });
+    }, () => {}, {
+      signal: abort.signal, waitUntilReady: true, jitterRatio: 0,
+      schedule: (callback, delayMs) => {
+        const status = structuredStartupStatus();
+        failures.push({ delayMs, phase: status?.phase, completed: lastMembership });
+        retry.resolve(callback);
+        return {};
+      },
+    });
+    void completion.catch(() => {});
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const callback = await Promise.race([retry.promise, completion.then(() => null)]);
+      if (!callback) break;
+      retry = Promise.withResolvers<() => void>();
+      callback();
+    }
+    await completion;
+    expect(structuredStartupStatus()).toMatchObject({ state: "ready" });
+    const inCensus = failures.filter(failure => failure.phase === "reading startup memberships");
+    expect(inCensus.length, JSON.stringify({ failures, completedByAttempt })).toBeGreaterThanOrEqual(2);
+    // The first two attempts both ran out inside the census; the second
+    // continued the same census from the first one's cursor.
+    expect(failures[0]!.phase).toBe("reading startup memberships");
+    expect(failures[1]!.phase).toBe("reading startup memberships");
+    expect(completedByAttempt[1]![0]).toBe(failures[0]!.completed!);
+    expect(failures[1]!.completed!).toBeGreaterThan(failures[0]!.completed!);
+    for (const failure of inCensus) expect(failure.delayMs).toBe(5_000);
+  } finally {
+    abort.abort();
+    await completion?.catch(() => {});
+    progress.mockRestore(); time.mockRestore(); setSystemTime();
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close(); registry.close();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
 test.each(["off", "sqlite"] as const)("Viewer startup checkpoints transcript batches and re-reads changed transcripts (%s)", async sqliteMode => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-transcript-checkpoint-"));
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode });
@@ -775,6 +850,7 @@ test("Viewer completes runtime evidence across session and operation deadlines a
   let candidateEvidence: boolean[] = [];
   let witnessReads = 0;
   let unrelatedWrites = 0;
+  const retryDelays: number[] = [];
   try {
     const fixtures = Array.from({ length: 257 }, (_, index) => addStructuredRestartConversation(registry, root, {
       sessionId: retirementSession(index), status: "idle", turn: "idle",
@@ -851,7 +927,7 @@ test("Viewer completes runtime evidence across session and operation deadlines a
       return adoptStructuredHostsAtStartup(startup);
     }, () => {}, {
       signal: abort.signal, waitUntilReady: true, jitterRatio: 0,
-      schedule: callback => { retry.resolve(callback); return {}; },
+      schedule: (callback, delayMs) => { retryDelays.push(delayMs); retry.resolve(callback); return {}; },
     });
     void completion.catch(() => {});
     const advance = async () => {
@@ -881,6 +957,10 @@ test("Viewer completes runtime evidence across session and operation deadlines a
     expect(visits.get(added!.conversation.id)).toBe(2);
     expect([...visits.values()].filter(count => count === 1)).toHaveLength(255);
     expect(effectCursors).toEqual([0, 100, 200, 0, 100, 200]);
+    // Every exhausted pass added to its checkpoint, so each retry resumed
+    // at the first delay instead of backing off.
+    expect(retryDelays.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(retryDelays)).toEqual(new Set([5_000]));
     expect(candidateEvidence).toEqual([false, true]);
     expect(unrelatedWrites).toBeGreaterThan(6);
     expect(visits.has("conversation_unselected")).toBe(false);
@@ -1098,8 +1178,8 @@ test("startup terminal selection reads current uncertain and failed deliveries w
         expect(select().map(row => row.id).sort()).toEqual(["terminal-fixture-1", "terminal-fixture-2"]);
       } finally { peer.close(); registry.close(); }
     }
-    expect(reads[0]).toBeGreaterThan(0);
-    expect(reads[1]).toBe(reads[0]);
+    expect(reads).toEqual([0, 0]);
+
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -1699,6 +1779,46 @@ test("startup host selection yields while materializing rows before its mutation
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test.each(["queue", "generation"])("adoption samples pending work after the session census (%s changes)", async change => {
+  const { structuredStartupSignals } = await import("./startup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-queue-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    const id = registry.ensureConversation("codex", path.join(root, retirementSession(0) + ".jsonl"), null).id;
+    let generation = "first", revision = 0, scans = 0, pending = true;
+    const client: Pick<RuntimeHostClient, "effectBatch" | "startupSessionEvidence"> = {
+      effectBatch: async () => [],
+      startupSessionEvidence: async (keys, options) => {
+        if (keys.length && !options?.includeEvidence) {
+          // An unrelated delivery advances the queue on every census, even
+          // when the session is cached. Bound the old retry loop in the test.
+          if (++scans > 3) throw new Error("startup keeps re-reading stable sessions");
+          revision++;
+        }
+        // A host replacement just after the detail read invalidates that read.
+        const observed = generation;
+        if (change === "generation" && options?.includeEvidence) generation = "second";
+        return {
+          generation: observed, version: "session", effectsVersion: String(revision), sessions: keys.map(() => 1),
+          pendingOperations: options?.pendingOperationsAfter && pending ? [{
+            operationId: "queued", idempotencyKey: "queued", kind: "send", status: "queued",
+            conversationId: id, revision: 1, at: CREATED,
+          }] : [],
+        };
+      },
+    };
+    const signals = await structuredStartupSignals(registry, client as RuntimeHostClient, new Set([id]), null, undefined, { adoption: {} });
+    expect(scans).toBe(change === "generation" ? 2 : 1);
+    expect(signals.pendingOperationConversationIds.has(id)).toBe(true);
+    pending = false;
+    revision++;
+    expect(await signals.changedForAdoption!(new Set([id]))).toEqual(new Set([id]));
+  } finally {
+    registry.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("startup adopts stable candidates while unrelated sessions stream and retries only a moving host", async () => {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
   const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
@@ -1763,4 +1883,156 @@ test("startup adopts stable candidates while unrelated sessions stream and retri
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close(); registry.close(); fs.rmSync(root, { recursive: true, force: true });
   }
+}, 60_000);
+
+async function startupRetries(
+  prepare: (context: {
+    registry: AgentRegistry;
+    journal: import("@/runtime-host/journal").RuntimeJournal;
+    client: RuntimeHostClient;
+    root: string;
+    spend(ms: number): void;
+  }) => (pass: number) => void,
+) {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-retry-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
+  const client = runtimeJournalClient(journal);
+  const abort = new AbortController();
+  const delays: number[] = [];
+  let clock = 0, pass = 0;
+  const time = spyOn(performance, "now").mockImplementation(() => clock);
+  setSystemTime(NOW);
+  let completion: Promise<void> | undefined;
+  try {
+    const start = prepare({ registry, journal, client, root, spend: ms => { clock += ms; } });
+    let retry = Promise.withResolvers<() => void>();
+    completion = runStructuredHostStartup(() => adoptStructuredHostsAtStartup({
+      registry, client, signal: abort.signal, orchestratorSeats: () => [],
+      refreshTranscriptState: async () => { start(++pass); },
+      pipelineEvidence: () => ({ settled: new Set(), deferred: new Set() }),
+      adopt: async () => [], adoptClaude: async () => [], schedule: () => ({}),
+    }), () => {}, {
+      signal: abort.signal, waitUntilReady: true, jitterRatio: 0,
+      schedule: (callback, delay) => { delays.push(delay); retry.resolve(callback); return {}; },
+    });
+    for (;;) {
+      const resume = await Promise.race([retry.promise, completion.then(() => null)]);
+      if (!resume) break;
+      if (delays.length > 6) throw new Error("startup repeatedly exhausted its pass budget");
+      retry = Promise.withResolvers<() => void>();
+      resume();
+    }
+    expect(structuredStartupStatus()?.state).toBe("ready");
+    return delays;
+  } finally {
+    abort.abort();
+    await completion?.catch(() => {});
+    setSystemTime();
+    time.mockRestore();
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    registry.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test.each(["stable", "changed"])("hostless pending sends resume at the unread session (stamp %s)", async stamp => {
+  const changed = stamp === "changed";
+  const visits: number[][] = [];
+  const delays = await startupRetries(({ client, registry, journal, root, spend }) => {
+    const ids = Array.from({ length: 193 }, (_, i) =>
+      registry.ensureConversation("codex", path.join(root, retirementSession(i) + ".jsonl"), null).id);
+    client.effectBatch = async (kinds, after = 0) => kinds?.includes("runtime.spawn")
+      ? ids.slice(after, after + 100).map((conversationId, i) => ({
+        kind: "runtime.send", id: `pending-${after + i}`, eventSeq: after + i + 1, payload: { conversationId },
+      })) : [];
+    client.startupSessionEvidence = async (keys, options) => {
+      if (options?.includeEvidence) {
+        const batch = visits.at(-1)!;
+        const count = batch.push(ids.findIndex(id => id === keys[0]));
+        await Promise.resolve();
+        if (count % 16 === 0) spend(25_000);
+      }
+      return journal.startupSessionEvidence(keys, options?.includeEvidence, options?.pendingOperationsAfter);
+    };
+    return pass => {
+      visits.push([]);
+      if (changed && pass === 2) journal.append({ scope: runtimeScope("session", ids[0]!), kind: "session-status", payload: { turn: "idle" } });
+    };
+  });
+  expect(delays).toEqual([5_000]);
+  expect(visits).toEqual([Array.from({ length: 192 }, (_, i) => i), changed ? [0, 192] : [192]]);
+}, 60_000);
+
+test.each(["stable", "between passes", "during page"])("pending receipts resume under a verified revision (%s)", async change => {
+  const pages: number[][] = [];
+  const reads: number[] = [];
+  const delays = await startupRetries(({ client, registry, journal, root, spend }) => {
+    const ids = Array.from({ length: 3 }, (_, i) =>
+      registry.ensureConversation("codex", path.join(root, retirementSession(i) + ".jsonl"), null).id);
+    let revised = false;
+    client.startupSessionEvidence = async (keys, options) => {
+      const start = options?.pendingOperationsAfter?.eventSeq;
+      if (change === "during page" && start === 1200) revised = true;
+      const witness = { ...journal.startupSessionEvidence(keys, options?.includeEvidence), effectsVersion: revised ? "changed" : "initial" };
+      if (options?.includeEvidence) reads.push(ids.findIndex(id => id === keys[0]));
+      if (start === undefined) return witness;
+      pages.at(-1)!.push(start);
+      spend(25_000);
+      return {
+        ...witness,
+        pendingOperations: Array.from({ length: 100 }, (_, i) => ({
+          operationId: `send-${start + i}`, idempotencyKey: `key-${start + i}`, kind: "send" as const, status: "queued" as const,
+          conversationId: ids[start === 0 ? (revised ? 1 : 0) : 2]!, revision: 1, at: CREATED,
+        })),
+        pendingOperationsNext: start < 1200 ? { eventSeq: start + 100, rowId: start + 100 } : undefined,
+      };
+    };
+    return pass => {
+      pages.push([]);
+      if (pass === 2 && change === "between passes") revised = true;
+    };
+  });
+  const prefix = Array.from({ length: 12 }, (_, i) => i * 100);
+  if (change === "stable") expect(pages).toEqual([prefix, [1200]]);
+  if (change === "between passes") expect(pages).toEqual([prefix, prefix, [1200]]);
+  if (change === "during page") expect(pages).toEqual([prefix, [1200, ...prefix.slice(0, 11)], [1100, 1200]]);
+  expect(delays).toEqual(change === "stable" ? [5_000] : [5_000, 5_000]);
+  expect(reads).toEqual([change === "stable" ? 0 : 1, 2]);
+}, 30_000);
+
+test("RPCs at the pass deadline retry promptly while reads advance and back off when stalled", async () => {
+  const saved = new Set<string>();
+  const progress: number[] = [];
+  const deadlines: number[] = [];
+  const delays = await startupRetries(({ client, registry, journal, root, spend }) => {
+    for (let i = 0; i < 50; i++) addStructuredRestartConversation(registry, root, {
+      sessionId: retirementSession(i), status: "idle", turn: "idle",
+    });
+    let count = 0, stalled = false;
+    client.startupSessionEvidence = async (keys, options) => {
+      if (options?.includeEvidence) {
+        if (stalled || ++count === 16) {
+          progress.push(saved.size);
+          deadlines.push(options.timeoutMs!);
+          spend(options.timeoutMs!);
+          throw new RuntimeHostUnavailableError("runtime host request timed out");
+        }
+        saved.add(keys[0]!);
+      }
+      return journal.startupSessionEvidence(keys, options?.includeEvidence, options?.pendingOperationsAfter);
+    };
+    return pass => {
+      count = 0;
+      stalled = pass >= 4 && pass <= 6;
+      spend(STRUCTURED_STARTUP_PASS_DEADLINE_MS - 10_000);
+    };
+  });
+  expect(progress).toEqual([15, 30, 45, 45, 45, 45]);
+  expect(deadlines).toEqual(Array(6).fill(10_000));
+  expect(delays).toEqual([5_000, 5_000, 5_000, 5_000, 10_000, 20_000]);
+  expect(saved.size).toBe(50);
 }, 60_000);

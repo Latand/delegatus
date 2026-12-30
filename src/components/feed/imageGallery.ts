@@ -4,11 +4,11 @@ import { useCallback, useLayoutEffect, useRef } from "react";
 
 import type { FileGrant } from "@/components/preview/artifactResource";
 
-import { imageCardText } from "./cards/ImageCard";
+import { imageCardText } from "./imageText";
 import { parseProtocolPayload, protocolProse } from "./cards/ProtocolMessage";
 import { reviewTexts } from "./cards/ReviewCard";
-import { resolveDeliveredItem } from "./FeedItem";
-import { inboxImageSrc } from "./InboxImage";
+import { resolveDeliveredItem } from "./deliveredItem";
+import { inboxImageSrc } from "./inboxImageSrc";
 import type { GalleryImage } from "./Lightbox";
 import { mandateMessage } from "./mandateMessage";
 import { mdImages } from "./markdown";
@@ -38,7 +38,7 @@ function markdownTexts(item: Item): string[] {
 }
 
 /* The pictures one feed row draws, in the order it draws them, named the way
-   the card that draws each one names it. `item` is the row as `FeedItem`
+   the card that draws each one names it. `item` is the row as the feed
    draws it; `owner` is the feed's own record for it. */
 function itemImages(item: Item, owner: Item, grant: FileGrant | null): GalleryImage[] {
   if (item.kind === "image") {
@@ -50,7 +50,6 @@ function itemImages(item: Item, owner: Item, grant: FileGrant | null): GalleryIm
     return [{ src: inboxImageSrc(item.name, grant?.taskId ?? null), alt: tr("inbox.attachedAlt", { name: item.name }), caption: item.path, owner }];
   }
   if (item.kind === "tool") {
-    if (item.mcp || item.wakeup) return [];
     return (item.outputBlocks ?? []).flatMap((block) => {
       if (block.type !== "image" || !(block.data || block.path)) return [];
       const { src, label, caption, name } = imageCardText(block, null, grant);

@@ -154,9 +154,12 @@ interface CurrentReleaseControllerLoaders {
   loadFormDeadlineClock?: () => Promise<{ startFormDeadlineClock: () => void }>;
   loadSecretRequestSweep?: () => Promise<{ startSecretRequestSweep: () => void }>;
   loadAppConnect?: () => Promise<{ startAppConnectPoller: () => void }>;
+  /** Decision forms for Claude work that waits on its own account. */
+  loadClaudeAccountDecisions?: () => Promise<{ startClaudeAccountDecisionPoller: () => void }>;
   loadVoiceTimers?: () => Promise<{ startVoiceTimers: () => void }>;
   loadSelfUpdateAuto?: () => Promise<{ startSelfUpdateAuto: () => Promise<void> | void }>;
   loadCloudEnvironmentController?: () => Promise<{ startCloudEnvironmentController: () => void }>;
+  loadProjectStart?: () => Promise<{ startProjectController: () => void }>;
 }
 
 interface ViewerRuntimeActivationSteps {
@@ -463,7 +466,7 @@ export async function initializeHotStateStoresAtStartup(
   options.onStep?.();
   flows.loadFlows();
   pipelines.loadPipelines();
-  pipelines.loadArchivedPipelinesForList();
+  // Archive consumers prepare their own verified snapshot on demand.
   workflows.loadWorkflows();
   options.onStep?.();
   // Requests consume the persisted narrow projections from their first call.
@@ -517,9 +520,11 @@ export async function startCurrentReleaseControllers(
     loadSecretRequestSweep: () => import("@/lib/secretRequests/outcome"),
     loadMemberRevocations: () => import("@/lib/team/memberRevocation"),
     loadAppConnect: () => import("@/lib/forge/appConnect"),
+    loadClaudeAccountDecisions: () => import("@/lib/accounts/claudeAccountDecisionForms"),
     loadVoiceTimers: () => import("@/lib/voiceCompanion/voiceTimersServer"),
     loadSelfUpdateAuto: () => import("@/lib/selfUpdate/auto"),
     loadCloudEnvironmentController: () => import("@/lib/projects/cloudEnvironmentController"),
+    loadProjectStart: () => import("@/lib/projects/start"),
   },
   options: { beforeSeatTick?: Promise<unknown>; onStep?: () => void } = {},
 ): Promise<void> {
@@ -553,6 +558,8 @@ export async function startCurrentReleaseControllers(
   }
   const { startFlowPipelineController } = await loaded(loaders.loadFlowPipelineController());
   startFlowPipelineController();
+  try { (await loaded(loaders.loadProjectStart?.()))?.startProjectController(); }
+  catch { console.error("[project start] controller unavailable"); }
   try { (await loaded(loaders.loadCloudEnvironmentController?.()))?.startCloudEnvironmentController(); }
   catch { console.error("[cloud environments] preparation controller unavailable"); }
   /* The shared Telegram connector dies with the viewer container it is a child
@@ -754,6 +761,8 @@ export async function startCurrentReleaseControllers(
   catch { console.error("[team revocation] recovery worker unavailable"); }
   try { (await loaded(loaders.loadAppConnect?.()))?.startAppConnectPoller(); }
   catch (error) { console.error("[forge app connect] start failed", error instanceof Error ? error.name : "unknown"); }
+  try { (await loaded(loaders.loadClaudeAccountDecisions?.()))?.startClaudeAccountDecisionPoller(); }
+  catch (error) { console.error("[claude account decisions] start failed", error instanceof Error ? error.name : "unknown"); }
   /* Voice timers fire whether or not a page is open, and one that came due during a restart fires now. */
   try {
     const voiceTimers = await loaded(loaders.loadVoiceTimers?.());
@@ -987,7 +996,8 @@ export async function runStructuredHostStartup(
   const maxRetryMs = options.maxRetryMs ?? 300_000;
   const jitterRatio = Math.min(Math.max(options.jitterRatio ?? 0.2, 0), 1);
   const random = options.random ?? Math.random;
-  let retryMs = options.initialRetryMs ?? 5_000;
+  const initialRetryMs = options.initialRetryMs ?? 5_000;
+  let retryMs = initialRetryMs;
   let retryPending = false;
   let running = false;
   let finished = false;
@@ -1040,9 +1050,13 @@ export async function runStructuredHostStartup(
         throw error;
       }
       if (retryPending) return;
+      /* A pass that ran out of budget after adding to its checkpoint resumes
+         from it at the first retry delay; only an attempt that read nothing
+         new backs off further. */
+      const resumable = typeof error === "object" && error !== null && (error as { resumable?: unknown }).resumable === true;
       const jitter = 1 + ((Math.min(Math.max(random(), 0), 1) * 2) - 1) * jitterRatio;
-      const delayMs = Math.min(maxRetryMs, Math.max(0, Math.round(retryMs * jitter)));
-      retryMs = Math.min(retryMs * 2, maxRetryMs);
+      const delayMs = Math.min(maxRetryMs, Math.max(0, Math.round((resumable ? initialRetryMs : retryMs) * jitter)));
+      if (!resumable) retryMs = Math.min(retryMs * 2, maxRetryMs);
       retryPending = true;
       markStructuredHostStartupFailed(classification.category, {
         deadline, hostKey: diagnostic.hostKey, nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
@@ -1050,6 +1064,7 @@ export async function runStructuredHostStartup(
       log("[structured hosts] startup adoption failed; retry scheduled", {
         ...diagnostic,
         category: classification.category, attempt: attempts, retryInMs: delayMs,
+        ...(resumable ? { resumesFromCheckpoint: true } : {}),
       });
       schedule(() => {
         if (!retryPending || running || finished) return;
@@ -1148,6 +1163,19 @@ export async function checkStateDatabasesBeforeStores(
   }
 }
 
+/** The cleanup needs every archived lane. When those cannot be read it changes
+    nothing and leaves its marker unset, so the next startup runs it again;
+    the server still serves. A retired release still stops here. */
+export async function cleanupFinishedWorkWithoutBlockingStartup(signal: AbortSignal, assertActive: () => void): Promise<void> {
+  try {
+    const { cleanupFinishedWorkAtStartup } = await import("@/lib/attention/finishedWorkCleanup");
+    await cleanupFinishedWorkAtStartup(undefined, assertActive);
+  } catch (error) {
+    signal.throwIfAborted();
+    console.error("[finished work] startup cleanup skipped until the next startup", error instanceof Error ? error.message : String(error));
+  }
+}
+
 /** Retirement waits for startup mutations already admitted, and a late result
     cannot advance activation after its controller has aborted. */
 export function createViewerStartupBarrier(controller: AbortController) {
@@ -1237,13 +1265,18 @@ export async function gatePhoneAccessBeforeServing(
 
 /** The identity gate in the proxy verifies an agent's capability against the
     registry (sign-in-and-team §4.2), through a lookup installed here because
-    the proxy's own bundle must not import the registry. Installed before the
-    Viewer serves anything; the registry itself opens on the first lookup. */
+    the proxy's own bundle must not import the registry. The seat write judge
+    its mutation gate asks is installed beside it for the same reason (#5490).
+    Installed before the Viewer serves anything; the registry itself opens on
+    the first lookup. */
 export async function installSpawnCapabilityResolverAtStartup(): Promise<void> {
-  const [{ installSpawnCapabilityResolver }, { agentRegistry }] = await Promise.all([
+  const [{ installSpawnCapabilityResolver }, { agentRegistry }, { installSeatWriteJudge }, { agentSeatWriteRefusal }] = await Promise.all([
     import("@/lib/agent/callerClaims"),
     import("@/lib/agent/registry"),
+    import("@/lib/orchestrator/seatMutationGate"),
+    import("@/lib/orchestrator/seatAuthority"),
   ]);
+  installSeatWriteJudge(agentSeatWriteRefusal);
   installSpawnCapabilityResolver((digest) => agentRegistry().conversationIdForSpawnCapabilityDigest(digest));
 }
 
@@ -1393,8 +1426,7 @@ export async function registerViewerRuntime(): Promise<void> {
     startup.begin("activation");
     let activationSteps = 0;
     const activationStep = () => startup.progress(++activationSteps, 0);
-    const { cleanupFinishedWorkAtStartup } = await import("@/lib/attention/finishedWorkCleanup");
-    await startupBarrier.run(() => cleanupFinishedWorkAtStartup(undefined, assertStartupActive));
+    await startupBarrier.run(() => cleanupFinishedWorkWithoutBlockingStartup(startupAbort.signal, assertStartupActive));
     assertStartupActive();
     activationStep();
     let activatedAuthority: HotStateAuthority | null = null;
@@ -1431,6 +1463,9 @@ export async function registerViewerRuntime(): Promise<void> {
                 () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal, deploymentHandoff: handoff }),
                 console.error, { waitUntilReady: true, signal: startupAbort.signal },
               );
+              void import("@/lib/runtime/structuredDeliveryController")
+                .then(({ reconcileOlderFailedDeliveries }) => reconcileOlderFailedDeliveries(assertStartupActive))
+                .catch(error => console.error("[structured hosts] historical delivery reconciliation failed", error));
             });
             void startup.catch((error) => console.error("[structured hosts] background startup aborted", error));
           }

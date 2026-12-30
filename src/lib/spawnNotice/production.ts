@@ -4,11 +4,11 @@ import fs from "node:fs";
 
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { agentRegistry, type SpawnReceipt } from "@/lib/agent/registry";
+import { agentRegistry, resolveConversationAlias, type SpawnReceipt } from "@/lib/agent/registry";
 import { boardFor } from "@/lib/board/store";
 import { deliverConversationMessage } from "@/lib/delivery";
 import { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
-import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
+import { agentMessageOrigin, delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { readRuntimeSession, runtimeHostClient } from "@/lib/runtime/client";
 import { tailRecords } from "@/lib/scanner/activity";
 import { recordValue, recordsValue, stringValue } from "@/lib/scanner/json";
@@ -197,7 +197,15 @@ function productionPorts(): SpawnNoticeSweepPorts {
       turnStartedAt: turn?.startedAt,
       turnEndedAt: turn?.endedAt,
     }),
-    origin: (child) => agentMessageOrigin(agentRegistry().conversationDeliverySnapshot({ conversationId: child }), child),
+    origin(child, outcome) {
+      const snapshot = agentRegistry().conversationDeliverySnapshot({ conversationId: child });
+      // The controller reports a failed launch even when no conversation
+      // was created. Only a registered helper can speak for a teammate.
+      if (outcome === "lost" && !snapshot.conversations[resolveConversationAlias(snapshot, child as ViewerConversationId)]) {
+        return delegatusMessageOrigin("spawn-notice");
+      }
+      return agentMessageOrigin(snapshot, child);
+    },
     recordAttempt: recordSpawnNoticeAttempt,
     settle: settleSpawnNotices,
     clearAttempt: clearRevokedSpawnNoticeAttempt,

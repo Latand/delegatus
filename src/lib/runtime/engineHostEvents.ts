@@ -6,6 +6,7 @@ import { codexRequestDigest } from "./codexRequestReceipt";
 import { codexServerRequestKind } from "./codexServerRequests";
 import { RUNTIME_EVENT_PAYLOAD_LIMIT_BYTES, runtimeHostKindForEngine, type RuntimeAttentionKind, type RuntimeAttentionRequest, type RuntimeEngine, type RuntimeEventInput } from "./contracts";
 import type { RuntimeEvent } from "./engineHost";
+import { visualArgs } from "@/lib/visual/tool";
 import { boundedToolArgs } from "./liveTurn";
 import { isPermissionRequest, permissionCommandExcerpt } from "./permissionRequests";
 import { streamingVoiceDelivery, terminalVoiceResponse } from "./voiceDelivery";
@@ -66,7 +67,7 @@ function reducedToolBlock(block: JsonObject, keepArgs: boolean): JsonObject | nu
       type,
       ...(text(block.id) ? { id: text(block.id) } : {}),
       ...(text(block.name) ? { name: text(block.name) } : {}),
-      ...(keepArgs ? { input: boundedToolArgs(block.input) } : { input: {}, inputOmitted: true }),
+      ...(keepArgs ? { input: boundedToolArgs(block.input, text(block.name) ?? "") } : { input: {}, inputOmitted: true }),
     };
   }
   if (type === "tool_result") {
@@ -124,7 +125,7 @@ function truncatedItemProjection(source: JsonObject, maxBytes: number): JsonObje
     ...reducedStrings,
     ...outcome,
     ...(record(source.arguments) && Object.keys(record(source.arguments)).length
-      ? { arguments: boundedToolArgs(source.arguments) }
+      ? { arguments: boundedToolArgs(source.arguments, text(source.tool) ?? "") }
       : {}),
   };
   if (!blocks) return base;
@@ -180,11 +181,26 @@ function truncatedItemProjection(source: JsonObject, maxBytes: number): JsonObje
   }
 }
 
+/** Room for the figures an item shows, on top of what every item has. Their
+    arguments are bounded by their own tool, in characters, and a figure drawn
+    live needs them whole. */
+const FIGURE_BYTES_MAX = 32 * 1024;
+function figureBytes(source: JsonObject): number {
+  const message = record(source.message);
+  const blocks = Array.isArray(message.content) ? message.content.map(record) : [];
+  const figures = [
+    visualArgs(text(source.tool) ?? "", source.arguments),
+    ...blocks.map((block) => block.type === "tool_use" ? visualArgs(text(block.name) ?? "", block.input) : null),
+  ].flatMap((figure) => figure ? [projectionBytes(figure)] : []);
+  return Math.min(FIGURE_BYTES_MAX, figures.reduce((total, bytes) => total + bytes, 0));
+}
+
 /** An item payload bounded for the journal: small items pass through, an
     oversized one is reduced to its live-turn projection, and a projection that
     is still too large falls back to bare identity. */
-function boundedItem(value: unknown, maxBytes = 8 * 1024): unknown {
+function boundedItem(value: unknown, itemBytes = 8 * 1024): unknown {
   value = redactMediaProjection(value);
+  const maxBytes = itemBytes + figureBytes(record(value));
   let serialized: string;
   try { serialized = JSON.stringify(value); } catch { return { truncated: true }; }
   if (Buffer.byteLength(serialized) <= maxBytes) return value;
@@ -350,7 +366,9 @@ export function coalesceReadyEngineDeltas(
         if (!ready) break;
         pending = null;
         const value = "result" in ready && !ready.result.done ? ready.result.value : null;
+        /* A fold never joins two text parts: the part key has to survive it. */
         const added = value?.kind === "delta" && value.turnId === merged.turnId && value.seq === merged.seq + 1
+          && value.partKey === merged.partKey
           ? Buffer.byteLength(value.text)
           : null;
         const addedPayload = value?.kind === "delta" ? serializedTextBytes(value.text) : 0;
@@ -409,7 +427,7 @@ export function createEngineHostLedgerProjection(): LedgerProjection {
   const project = ((event: RuntimeEvent) => {
     const projected = redactMediaProjection(event) as RuntimeEvent;
     if (event.kind === "delta") {
-      const { turnId, seq } = event;
+      const { turnId, seq, partKey } = event;
       const folded = (event as CoalescedEngineEvent & { foldedTextLengths?: number[] }).foldedTextLengths;
       let offset = 0;
       // Credit belongs to each source delta even when privacy lookbehind moves
@@ -418,7 +436,9 @@ export function createEngineHostLedgerProjection(): LedgerProjection {
       const pieces = (folded ?? [event.text.length]).map(length => {
         const source = event.text.slice(offset, offset + length);
         offset += length;
-        return projectText(turnId, "delta", "", source, text => ({ kind: "delta", turnId, seq, text }));
+        /* One privacy stream per text part, so a suffix held back for
+           lookbehind is released under its own part and never into the next. */
+        return projectText(turnId, "delta", partKey ?? "", source, text => ({ kind: "delta", turnId, seq, text, ...(partKey ? { partKey } : {}) }));
       });
       return { ...projected, text: pieces.join(""), ...(folded ? { foldedTextLengths: pieces.map(piece => piece.length) } : {}) };
     }
@@ -473,7 +493,7 @@ export function projectEngineHostEvent(
   if (event.kind === "delta") {
     const text = redactMediaText(clipped(event.text, 8 * 1024));
     const folded = "foldedTextLengths" in event && text === event.text ? { foldedTextLengths: event.foldedTextLengths } : {};
-    return { ...base, kind: "delta", payload: { conversationId, turnId: event.turnId, text }, ...folded };
+    return { ...base, kind: "delta", payload: { conversationId, turnId: event.turnId, text, ...(event.partKey ? { partKey: event.partKey } : {}) }, ...folded };
   }
   if (event.kind === "voice-transcript") {
     return {

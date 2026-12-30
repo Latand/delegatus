@@ -129,8 +129,10 @@ test.each(["symlink", "hardlink", "linked info", "read-only"])("a %s exclude pat
   } finally { access.mockRestore(); f.close(); }
 });
 
-test.skipIf(process.platform !== "linux" && process.platform !== "darwin")("recovery clears an abandoned checkout scratch after the exclude file becomes linked", async () => {
+test.skipIf(process.platform !== "linux" && process.platform !== "darwin").each(["removed", "remaining"] as const)(
+  "recovery warns about a linked exclude with %s scratch", async outcome => {
   const f = fixture();
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
   try {
     const checkout = f.pipeline.worktreeDir;
     expect((await realExec("git", ["init"], checkout)).code).toBe(0);
@@ -141,11 +143,25 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")("reco
     fs.unlinkSync(exclude);
     fs.writeFileSync(target, "keep these bytes");
     fs.symlinkSync(target, exclude);
+    const legacy = ".delegatus-dependencies-legacy";
+    if (outcome === "remaining") {
+      fs.mkdirSync(path.join(checkout, legacy));
+      fs.writeFileSync(path.join(checkout, legacy, "package.json"), "{}\n");
+    }
     await recoverDependencyScratch(checkout, () => {});
-    expect(scratchNames(checkout)).toEqual([]);
+    expect(scratchNames(checkout)).toEqual(outcome === "remaining" ? [legacy] : []);
     expect(fs.readdirSync(path.join(checkout, ".git/delegatus-dependency-scratch"))).toEqual([]);
     expect(fs.readFileSync(target, "utf8")).toBe("keep these bytes");
-  } finally { f.close(); }
+    const warnings = warn.mock.calls.map(args => String(args[0]));
+    expect(warnings[0]).toContain("invalid repository exclude file");
+    expect(warnings[0]).toContain(checkout);
+    if (outcome === "remaining") {
+      expect(warnings).toHaveLength(2);
+      expect(warnings[1]).toContain(checkout);
+      expect(warnings[1]).toContain(legacy);
+      expect(warnings[1]).toContain("without a verified Git exclude rule");
+    } else expect(warnings).toHaveLength(1);
+  } finally { warn.mockRestore(); f.close(); }
 });
 
 test("recovery leaves an unregistered lease available to its creator", async () => {

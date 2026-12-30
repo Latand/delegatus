@@ -19,7 +19,14 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
     files,
     tasks,
     flows: source.flows.filter(row => allowed(row.project)),
-    pipelines: source.pipelines.filter(row => allowed(row.project)),
+    /* A lane names the left-out tasks its conversations link by the task's
+       project: a member gets the ids of the projects they read. */
+    pipelines: source.pipelines.filter(row => allowed(row.project)).map((row) => {
+      if (!row.boardLinkedTaskIds) return row;
+      const { boardLinkedTaskIds, ...lane } = row;
+      const linked = keyed(boardLinkedTaskIds);
+      return Object.keys(linked).length ? { ...lane, boardLinkedTaskIds: linked } : lane;
+    }),
     workflows: source.workflows.filter(row => allowed(row.project)),
     projectCatalog: source.projectCatalog?.filter(row => allowed(row.project)),
     projectCwds: keyed(source.projectCwds),
@@ -35,6 +42,9 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
     seatDecisions: source.seatDecisions?.filter(row => allowed(row.project)),
     systemHealth: {},
     ...(source.readProjection ? { readProjection: source.readProjection } : {}),
+    /* The per-project counts of omitted tasks name activity, so a member gets
+       only their projects' counts. */
+    ...(source.boardWindow ? { boardWindow: { ...source.boardWindow, omitted: keyed(source.boardWindow.omitted) } } : {}),
   };
 }
 

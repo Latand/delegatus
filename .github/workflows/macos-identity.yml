@@ -49,6 +49,7 @@ jobs:
   # check at all. A doubt runs the job: anything this job cannot establish,
   # its own failure included, runs the macOS job.
   scope:
+    if: (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository)
     timeout-minutes: 3
     name: Scope (macOS)
     runs-on: ubuntu-latest
@@ -77,7 +78,7 @@ jobs:
   darwin-identity:
     timeout-minutes: 20
     needs: scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.run == 'true') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.run == 'true') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -118,7 +119,7 @@ jobs:
             x86_64) arch=x64 ;;
             *) exit 1 ;;
           esac
-          npm install --prefix "$RUNNER_TEMP/claude-provider" --ignore-scripts --no-audit --no-fund --package-lock=false "@anthropic-ai/claude-code-darwin-$arch@2.1.337"
+          npm install --prefix "$RUNNER_TEMP/claude-provider" --ignore-scripts --no-audit --no-fund --package-lock=false "@anthropic-ai/claude-code-darwin-$arch@2.1.358"
           echo "LLV_TEST_CLAUDE_BINARY=$RUNNER_TEMP/claude-provider/node_modules/@anthropic-ai/claude-code-darwin-$arch/claude" >> "$GITHUB_ENV"
 
       - name: Preserve the legacy identity interpreter and resolve the image pin
@@ -149,6 +150,7 @@ jobs:
           # The Git fixtures remove both timeout utilities from the command PATH.
           # Executor cases also verify owned-child cleanup after deadline/abort.
           portable_tests = {
+              "src/lib/runtime/attemptDarwin.test.ts": "^scratch ",
               "src/lib/pipelines/git.test.ts": "^(portable |async exec reports|the approval's remote head read)",
               "src/lib/pipelines/engine.provisioning.test.ts": "^portable provisioning controller",
               "src/lib/pipelines/stageBranch.test.ts": "^portable stage protection",

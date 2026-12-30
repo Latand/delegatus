@@ -1,6 +1,6 @@
 import { LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed, refuseTickLegatusAgenda } from "@/lib/monitor/legatusRelay";
 import { withClaudeVideoDigests } from "./videoAttachmentIntake";
-import { settlementDeadlineForRow } from "./sendSettlement";
+import { OPERATOR_RESUME_LIMIT_MS, resolveSendReceipt, settlementDeadlineForRow } from "./sendSettlement";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
 import { seatRecipientVerdict, seatRecipientVerdictAsync, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { spawnDiagnosticError, spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
@@ -15,7 +15,7 @@ import {
   readOnlyConversationLookupFromSnapshot,
   DeliveryReservationConflictError,
   REGISTRY_WRITER_BUSY,
-  RegistryWriterBusyError,
+  isRegistryWriterBusyError,
   type AgentRegistry,
   type RegistryConversation,
 } from "@/lib/agent/registry";
@@ -53,7 +53,8 @@ import {
   runtimeIdleKillMatches,
 } from "./contracts";
 import { republishStructuredDeliveryHost } from "./structuredDeliveryController";
-import { deadStageHostReason, recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError, StructuredResumeUnpublishedError } from "./structuredRecovery";
+import { admitAgentInput } from "./telegramAuthority";
+import { deadStageHostReason, recoverDeadStructuredConversation, waitingForOrchestrator, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError, StructuredResumeUnpublishedError } from "./structuredRecovery";
 import { STAGE_ATTEMPT_SETTLED_CODE, StageAttemptSettledError } from "./stageGitEnvironment";
 import { runtimeImageCapability, runtimeImageRefsForUploads, runtimeImageStore, type RuntimeImageUpload } from "./runtimeImageStore";
 import { admitRuntimeImagePayload } from "./runtimeImageAdmission";
@@ -335,6 +336,8 @@ export interface HeldStructuredMessageRequest {
   command?: HeldDeliveryCommand;
   /** The coordinator is reconciling an attempt that may have reached the host. */
   reconcileUncertain?: boolean;
+  /** A released send can let the next claim through once the journal owns it. */
+  onJournalAdmission?: () => void;
 }
 
 export interface HeldStructuredMessageDependencies {
@@ -358,6 +361,9 @@ export interface HeldForRetry {
   cause: string;
   /** What the send waits on meanwhile, for its progress record. */
   waitReason?: DeliveryWaitReason;
+  /** The wait is an orphaned host's grace or held stop, which carries its own
+      deadline: the drain gives the attempt back instead of spending it. */
+  orphanStop?: true;
 }
 
 /** A payload the host the drain reached cannot take (Note 2): never
@@ -596,6 +602,7 @@ type PersistedMessageOwner = {
 async function persistedCurrentOwner(
   request: Pick<StructuredMessageRequest, "conversationId" | "path">,
   registry: AgentRegistry,
+  options: { exitedHost?: boolean } = {},
 ): Promise<PersistedMessageOwner | null> {
   const conversation = request.conversationId?.startsWith("conversation_")
     ? registry.conversation(request.conversationId as ViewerConversationId)
@@ -606,6 +613,12 @@ async function persistedCurrentOwner(
   const entry = snapshot.entries[`${conversation.engine}:${generation.id}`];
   if (!entry || entry.artifactPath !== generation.path) return null;
   if (entry.structuredHost !== null && entry.structuredHost !== undefined) {
+    return { kind: "structured", conversation };
+  }
+  /* Startup clears a dead host's claim and keeps the exit of its process on
+     the row. That row still names the conversation's owner, and recovery
+     itself refuses one whose old agent process may still run. */
+  if (options.exitedHost && (entry.status === "dead" || entry.status === "unhosted") && entry.hostExitProcess) {
     return { kind: "structured", conversation };
   }
   return null;
@@ -652,6 +665,9 @@ interface HeldAdmissionWait {
     spawn admission refuses that account, so reseating onto it would fail the
     message. An unreadable accounts registry keeps the routing as it is. */
 function deliveryRoutingAccountId(registry: AgentRegistry, engine: AgentEngine): string | null {
+  // The delivery-only drain has no successor provider. A lazy switch
+  // would hold this send indefinitely, even on an idle structured host.
+  if (process.env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") return null;
   const routed = registry.engineRouting(engine).activeAccountId;
   if (!routed || (engine !== "claude" && engine !== "codex")) return routed;
   const retired = readRetiredAccountIds(engine);
@@ -1027,7 +1043,7 @@ async function recoverReclaimedMessage(
        recovered; its own message says what it waits for. */
     const orphanWait = error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError;
     recordAdmissionWait(progress, registry, reservation, {
-      reason: orphanWait ? "recovering-host" : "awaiting-host",
+      reason: waitingForOrchestrator(error) ? "awaiting-orchestrator" : orphanWait ? "recovering-host" : "awaiting-host",
       detail: orphanWait ? error.message : `starting a host failed: ${error instanceof Error ? error.message : String(error)}`,
     });
     requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
@@ -1247,6 +1263,35 @@ async function deliverHeldAttempt(
     progress.unreadable("runtime host client is unavailable");
     return heldOutcomeDuringRuntimeSynchronization(request, registry, "runtime host client is unavailable");
   }
+  const acknowledge = (result: RuntimeOperationResult) => {
+    if (!request.onJournalAdmission) return true;
+    const receipt = result.receipt;
+    if (!request.command || result.operationId !== operationId || receipt.operationId !== operationId
+      || receipt.conversationId !== (request.runtimeConversationId ?? request.conversationId)
+      || receipt.kind !== request.command.kind
+      || receipt.idempotencyKey !== continuationJournalKey(request.command, request.clientMessageId)) {
+      progress.unreadable("the runtime receipt does not match the released send");
+      return false;
+    }
+    request.onJournalAdmission();
+    return true;
+  };
+  const journalOutcome = ({ receipt }: RuntimeOperationResult): "delivered" | "failed" | "delivery-uncertain" => {
+    if (["delivered", "turn-started", "steered"].includes(receipt.status)) return "delivered";
+    if (receipt.status === "failed" || receipt.status === "rejected") return "failed";
+    return "delivery-uncertain";
+  };
+  if (request.reconcileUncertain && request.onJournalAdmission) {
+    // A restart can also land after admission. Avoid resuming the host or
+    // issuing another command when the journal already has this operation.
+    let prior: RuntimeOperationResult | null;
+    try { prior = await progress.step("checking the released send's journal admission", () => client.operationStatus(operationId)); }
+    catch (error) {
+      progress.unreadable(error instanceof Error ? error.message : String(error));
+      return "delivery-uncertain";
+    }
+    if (prior) return acknowledge(prior) ? journalOutcome(prior) : "delivery-uncertain";
+  }
   let session: RuntimeSession | null;
   try {
     session = await progress.step("reading the recipient's runtime session",
@@ -1342,7 +1387,16 @@ async function deliverHeldAttempt(
         if (authority !== undefined) return authority;
         return journal ? "delivery-uncertain" : { outcome: "rejected", cause: error.refusal };
       }
-      return heldForRetry(`${deliverabilityFailureMessage({ condition: "reclaimed" })}: ${error instanceof Error ? error.message : String(error)}`);
+      const failure = `${deliverabilityFailureMessage({ condition: "reclaimed" })}: ${error instanceof Error ? error.message : String(error)}`;
+      /* An orphan with work in flight is stopped when its grace ends, and a
+         refused stop holds the send to its own bound. Nothing was dispatched;
+         the send waits for that stop instead of spending its attempts. */
+      if (error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError && error.holding) {
+        return { ...heldForRetry(failure, waitingForOrchestrator(error) ? "awaiting-orchestrator" : "recovering-host"), orphanStop: true };
+      }
+      if (error instanceof StructuredOrphanStopRefusedError && error.protectedSeat)
+        return { outcome: "rejected", cause: failure };
+      return heldForRetry(failure);
     }
   }
   try {
@@ -1378,6 +1432,8 @@ async function deliverHeldAttempt(
       kind: "send" as const,
       policy: "interrupt-active" as const,
     };
+    if (command.origin?.kind === "operator" && (session.host === "registering" || session.host === "recovering"))
+      progress.wait("recovering-host");
     progress.wait("dispatching");
     if (legatusHandoff ? !ownerRelayOperationAuthorized(operationId, request.conversationId, request.clientMessageId)
       : !ownerFirstPromptAllowed(registry, operationId))
@@ -1412,6 +1468,7 @@ async function deliverHeldAttempt(
     });
     if ("blocked" in fenced) return fenced.blocked;
     const result = fenced.dispatched;
+    if (!acknowledge(result)) return "delivery-uncertain";
     if (result.receipt.status === "queued" || result.receipt.status === "pending") progress.admitted();
     try {
       await (dependencies.kick ?? kickStructuredDeliveryQueue)();
@@ -1419,9 +1476,8 @@ async function deliverHeldAttempt(
       // The journal receipt below remains authoritative after a drain failure.
     }
     const latest = await client.operationStatus(result.operationId) ?? result;
-    if (["delivered", "turn-started", "steered"].includes(latest.receipt.status)) return "delivered";
-    if (latest.receipt.status === "failed" || latest.receipt.status === "rejected") return "failed";
-    return "delivery-uncertain";
+    if (latest !== result && !acknowledge(latest)) return "delivery-uncertain";
+    return journalOutcome(latest);
   } catch {
     if (legatusHandoff) {
       const ownerRefusal = await refuseOwnerPrompt();
@@ -1564,6 +1620,9 @@ export async function enqueueStructuredMessage(
     }
     return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", ...refusedRecipient });
   }
+  // Before any host is raised: its start reads the authority recorded here.
+  try { request = { ...request, origin: admitAgentInput(id => registry.conversation(id as ViewerConversationId), request.origin, recipient?.id) }; }
+  catch { return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: "conversation authority could not be recorded", status: 503 }); }
   const callerGuard = request.admissionGuard;
   request = { ...request, admissionGuard: reconciled => {
     callerGuard?.(reconciled);
@@ -1617,7 +1676,7 @@ export async function enqueueStructuredMessage(
        forever on an unhosted session. Recover only the durable current owner,
        without reserving a send that the drain could deliver past this guard. */
     if (!session || session.host === "dead" || session.host === "unhosted") {
-      const owner = await persistedCurrentOwner(request, registry);
+      const owner = await persistedCurrentOwner(request, registry, { exitedHost: true });
       if (owner?.kind !== "structured") return continuationRefused("no durable structured owner is available for recovery");
       const retired = supersededRejection(registry, owner.conversation);
       if (retired) return retired;
@@ -1877,7 +1936,7 @@ export async function enqueueStructuredMessage(
      duplicated work against the blob store for bytes that are already there
      under the same content address. */
   let publishedImages = false;
-  const admitDurably = () => withAdmissionSection(admissionKey, async () => {
+  const admitDurably = (recovering = false) => withAdmissionSection(admissionKey, async () => {
     const replay = registry.preflightDeliveryReservation(
       conversation.id,
       content.content.text,
@@ -1913,6 +1972,9 @@ export async function enqueueStructuredMessage(
         content.contentDigest,
         commandInput(request, conversation.engine),
         { admissionGuard: request.admissionGuard,
+          // The orphan can exit before the recovery call or the first drain.
+          // Commit ownership of this resume with the message itself.
+          recoveryIntent: recovering && request.kind !== "inject" ? "reclaimed-host" : null,
           ...(needsAccountReseat && request.kind !== "inject" ? { reseatToActiveAccount: { launchId: request.launchId } } : {}) },
         request.admissionGuardAsync,
       );
@@ -2058,7 +2120,7 @@ export async function enqueueStructuredMessage(
        closure, lock included, so the payload that survives a failed resume is
        the whole message rather than the half of it that needed no bytes. */
     try {
-      recoveryReservation = await admitDurably();
+      recoveryReservation = await admitDurably(true);
     } catch (error) {
       return deliveryFailure(error);
     }
@@ -2113,7 +2175,7 @@ export async function enqueueStructuredMessage(
       if (!recoveryReservation) return ownershipUnavailable("reclaimed");
       /* Accepted, and its resume failed: the drain retries it. */
       recordAdmissionWait(progress, registry, recoveryReservation, {
-        reason: "awaiting-host",
+        reason: waitingForOrchestrator(error) ? "awaiting-orchestrator" : "awaiting-host",
         detail: `starting a host failed: ${error instanceof Error ? error.message : String(error)}`,
       });
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
@@ -2189,14 +2251,23 @@ export async function enqueueStructuredMessage(
      send whose fate is unknown, and it answers with this handle. */
   let claimedOperationId: string | null = null;
   try {
-    /* The same admission the recovery branch already ran. Re-entering it is
-       how the reservation's CURRENT state is read: a hold the drain assigned
-       to the host that just came back comes back `assigned`, and the command
-       below delivers it in this request. */
-    let reservation = await admitDurably();
+    // A competing drain may have claimed or even ended this send during
+    // recovery. Re-admission can re-arm a loss and reset its assignment clock.
+    // Continue only the existing reservation, never a terminal attempt.
+    const resumed = recoveryRequired && recoveryReservation?.command.origin?.kind === "operator"
+      && recoveryReservation.command.kind === "send" ? recoveryReservation : null;
+    if (resumed && Date.now() >= Date.parse(resumed.createdAt) + OPERATOR_RESUME_LIMIT_MS) {
+      await resolveSendReceipt(resumed.command.operationId, { registry, client });
+    }
+    let reservation = resumed ? reservationFor(registry, resumed.command.operationId) : await admitDurably();
+    if (!reservation) return ownershipUnavailable("reclaimed");
     const replay = reservation.attempts > 0 ? await liveReplay(reservation) : null;
     if (replay) return replay;
     let claimedReservationId: string | null = null;
+    if (resumed && (reservation.state === "delivery-uncertain"
+      || reservation.state === "assigned" && Date.now() >= Date.parse(resumed.createdAt) + OPERATOR_RESUME_LIMIT_MS)) {
+      return acceptedHeld(resumed.command.operationId, conversation.id);
+    }
     if (reservation.state === "delivery-uncertain") {
       /* The same-key resend re-arms its reservation (P16), off the loop; one
          the lock refused stays uncertain and answers so. */
@@ -2262,6 +2333,7 @@ export async function enqueueStructuredMessage(
         structured: true,
         outcome: "failed",
         error: reservation.error || "delivery target is unavailable",
+        operationId: reservation.command.operationId,
         status: 409,
       };
     }
@@ -2272,7 +2344,8 @@ export async function enqueueStructuredMessage(
        wake: the request itself is in them, and every one is bounded (the
        lock 5 s, the socket call 3 s, the section by its holder's bounds). */
     let written = recordWait(progress, registry, accepted, {
-      reason: "checking",
+      reason: accepted.command.origin?.kind === "operator" && (activeSession.host === "registering" || activeSession.host === "recovering")
+        ? "recovering-host" : "checking",
       detail: "claiming the delivery record",
       nextWakeMs: null,
     });
@@ -2315,7 +2388,7 @@ export async function enqueueStructuredMessage(
         if (!ownerFirstPromptAllowed(registry, assigned.command.operationId)) throw new Error("owner relay first prompt authorization revoked");
       }
       catch (error) {
-        if (error instanceof RegistryWriterBusyError) {
+        if (isRegistryWriterBusyError(error)) {
           // Admission failed before client.command: this attempt never wrote
           // to the journal. Another process may have re-armed this reservation
           // during authorization or writer admission. Decide loss from the

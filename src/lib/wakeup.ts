@@ -1,12 +1,8 @@
 /* Source-agnostic parsing for the harness self-scheduling tools an orchestrator
-   calls — `ScheduleWakeup` above all. A wakeup card exists to surface WHEN the
-   agent wakes, how long is left, and what it plans to check on wake, which a
-   generic tool row hides. This module is pure (no React, no DOM) so both the
-   feed card and the scanner (board timer chip) derive the same fire time. */
+   calls — `ScheduleWakeup` above all, whose fire time the board timer chip
+   counts down to. This module is pure (no React, no DOM). */
 
-/** The harness tools that get a human summary. Only `ScheduleWakeup` earns the
-    full countdown card; the others get a readable summary so their arguments
-    render as prose and never as a raw JSON blob (issue #161 §4). */
+/** The harness tools that schedule work for later (issue #161 §4). */
 export type HarnessKind = "wakeup" | "cron" | "monitor";
 
 export const HARNESS_TOOLS: Record<string, HarnessKind> = {
@@ -28,10 +24,8 @@ export interface WakeupInfo {
   fireAt: number | null;
   /** The delay the agent requested (or recovered from the result), in seconds. */
   delaySeconds: number | null;
-  /** The one-line "why" — the card's visible summary. */
+  /** The one-line "why". */
   reason: string;
-  /** The wake plan/report — what the agent intends to check on wake. */
-  prompt: string;
 }
 
 /* The paired tool result reads e.g.
@@ -87,7 +81,6 @@ function fireAtFromClock(clock: string, tsMs: number | null): number | null {
 export function parseScheduleWakeup(input: unknown, tsMs: number | null, resultText?: string | null): WakeupInfo {
   const rec = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
   const reason = str(rec.reason);
-  const prompt = str(rec.prompt);
   const requestedDelay = num(rec.delaySeconds);
 
   const match = typeof resultText === "string" ? resultText.match(NEXT_WAKEUP_RE) : null;
@@ -106,24 +99,5 @@ export function parseScheduleWakeup(input: unknown, tsMs: number | null, resultT
   else if (clock) fireAt = fireAtFromClock(clock, tsMs);
   else if (tsMs !== null && requestedDelay !== null) fireAt = tsMs + requestedDelay * 1000;
 
-  return { fireAt, delaySeconds, reason, prompt };
-}
-
-/** Refines a parsed wakeup once its tool_result attaches. The result carries the
-    RESOLVED schedule, so it overrides the requested-delay fire time computed at
-    call time (issue #161 review); the original is kept only if the result yields
-    no schedule of its own. */
-export function refineWakeupFromResult(info: WakeupInfo, tsMs: number | null, resultText: string): WakeupInfo {
-  const refined = parseScheduleWakeup({ reason: info.reason, prompt: info.prompt }, tsMs, resultText);
-  return refined.fireAt !== null ? refined : info;
-}
-
-export type WakeupPhase = "pending" | "fired" | "unknown";
-
-/** Whether a wakeup still lies in the future (pending) or has fired (past).
-    A wakeup with no known fire time is "unknown" — the card shows its reason
-    without a countdown. */
-export function wakeupPhase(fireAt: number | null, now: number): WakeupPhase {
-  if (fireAt === null) return "unknown";
-  return fireAt > now ? "pending" : "fired";
+  return { fireAt, delaySeconds, reason };
 }

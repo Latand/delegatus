@@ -389,6 +389,15 @@ describe("durable request recovery", () => {
     expect(attempt.at).toBe(2_000_000_000_123);
   });
 
+  test("the choices of the New agent window survive a reload, and altered ones are not replayed", () => {
+    const startContext = { clean: true, repository: false, role: "builder" as const, rules: ["Answer in one paragraph."] };
+    const recovered = JSON.parse(JSON.stringify(createSpawnAttempt("attempt_clean_1", 2_000_000_000_123, { ...baseRequest, startContext }))) as SpawnAttempt;
+    if (!hasRecoverableRequest(recovered)) throw new Error("expected a recoverable clean request");
+    expect(spawnRequestBody(recovered)).toMatchObject({ clientAttemptId: "attempt_clean_1", startContext });
+    (recovered.request as { startContext: unknown }).startContext = { ...startContext, role: "someone" };
+    expect(hasRecoverableRequest(recovered as SpawnAttempt)).toBe(false);
+  });
+
   test("transport loss re-POST uses the same id and exact original request", () => {
     const attempt = createSpawnAttempt("attempt_transport_1", 2_000_000_000_123, baseRequest);
     const before = spawnRequestBody(attempt);

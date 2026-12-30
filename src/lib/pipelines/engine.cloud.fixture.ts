@@ -1,4 +1,4 @@
-import { expect, harness, create as fixtureCreate, loadPipelines, savePipelines, tickPipelines, path } from "./engine.fixture";
+import { expect, harness, create as fixtureCreate, loadPipelines, savePipelines, tickPipelines, path, spyOn } from "./engine.fixture";
 
 import crypto from "node:crypto";
 
@@ -34,9 +34,19 @@ export const attempt = () => lane().runs[0]!.attempts.at(-1)!;
 
 export const privacyDigest = (value: string) => crypto.createHash("sha256").update(value).digest("hex");
 
-export async function fixture(options: { accountId?: string; enabled?: boolean; publication?: "internal" | "remote-branch"; stages?: PipelineStageInput[]; repoDir?: string; deliveryBranch?: string } = {}) {
+export async function fixture(options: { accountId?: string; enabled?: boolean; publication?: "internal" | "remote-branch"; stages?: PipelineStageInput[]; repoDir?: string; deliveryBranch?: string; origin?: string } = {}) {
   await settlePipelineControllerJobs();
   const h = harness();
+  const origin = options.origin;
+  if (origin) {
+    const execute = h.ports.exec;
+    h.ports.exec = (command, args, ...rest) => {
+      if (command === "git" && args[0] === "remote" && args[1] === "get-url" && args.at(-1) === "origin") {
+        return { code: 0, stdout: origin + "\n", stderr: "" };
+      }
+      return execute(command, args, ...rest);
+    };
+  }
   if (options.deliveryBranch) {
     const execute = h.ports.exec;
     h.ports.exec = async (command, args, cwd, env, execOptions) => {
@@ -108,3 +118,22 @@ export async function submitted(h: ReturnType<typeof harness>, expectedTaskId = 
   expect({ phase: attempt().cloud?.phase, error: attempt().error, cloudError: attempt().cloud?.error }).toEqual({ phase: "polling", error: null, cloudError: undefined });
   expect(attempt().cloud?.taskId).toBe(expectedTaskId);
 }
+
+/** Record the 30 second deadlines as they are armed, so a case can expire the
+ * one over its own read without waiting for it. */
+export function armedDeadlines() {
+  const armed: (() => void)[] = [], realTimer = globalThis.setTimeout;
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms: number) => {
+    if (ms === 30_000) armed.push(callback);
+    return realTimer(callback, ms);
+  }) as typeof setTimeout);
+  return {
+    /** Settles once the read's own signal has aborted. */
+    expire: (signal: AbortSignal) => new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      while (!signal.aborted && armed.length) armed.pop()!();
+    }),
+    restore: () => timer.mockRestore(),
+  };
+}
+export type Deadlines = ReturnType<typeof armedDeadlines>;

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
-import WebSocket from "ws";
+import type WebSocket from "ws";
 import { procBackend } from "@/lib/proc";
 import { redactBounded } from "@/lib/monitor/redact";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
@@ -16,7 +16,17 @@ import type { ProcessIdentity, StructuredSetupCleanupEvidence } from "@/lib/agen
 import { startupStderrText } from "./startupStderr";
 import { bindSignalDomain, guardedFallbackCleanupVerified, nativeProcessId, normalizeSignalBoundaryOff, recordSignalBoundaryOff, signalAgentDomain, signalBoundaryOff, signalDomain, type AgentSignalDomain, type SignalBoundaryOff } from "./agentSignalSandbox";
 
-export interface CodexSocketOwner { endpoint: string; process: ProcessIdentity; signalDomain?: AgentSignalDomain; signalBoundary?: SignalBoundaryOff }
+// Keep socket initialization behind the vacuum worker dispatch in the Bun bundle.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const CallbackWebSocket = require("ws") as typeof WebSocket;
+
+export interface CodexSocketOwner {
+  endpoint: string;
+  process: ProcessIdentity;
+  signalDomain?: AgentSignalDomain;
+  signalBoundary?: SignalBoundaryOff;
+  supportProcesses?: readonly ProcessIdentity[];
+}
 export type CodexTransport = Pick<ChildProcessWithoutNullStreams, "pid" | "stdin" | "stdout" | "stderr" | "kill"> & EventEmitter;
 const prefix = "codex-unix:";
 
@@ -91,7 +101,7 @@ export function verifiedCodexSocketOwner(owner: CodexSocketOwner): boolean { ret
 /** Bytes of native stderr kept for a startup diagnostic. Everything after is discarded. */
 const STDERR_KEEP_BYTES = 16 * 1024;
 
-interface StderrDrain { writer: number; finished: Promise<void> }
+interface StderrDrain { writer: number; finished: Promise<void>; identity: ProcessIdentity }
 
 /** Native stderr goes to a FIFO read by a detached drain that keeps the first
  * STDERR_KEEP_BYTES in `file` and discards the rest, so a listener that outlives
@@ -135,7 +145,7 @@ cat <&3 >/dev/null`;
       drain.once("close", () => { clearTimeout(timer); resolve(false); });
     });
     drain.stdout!.destroy();
-    if (ready) return { writer, finished };
+    if (ready) return { writer, finished, identity: captureProcessIdentity(drain.pid!) };
     drain.kill("SIGKILL");
   } catch { /* fall through to discarding */ }
   if (writer !== undefined) fs.closeSync(writer);
@@ -152,6 +162,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
   readonly endpoint: string;
   readonly startIdentity: string;
   readonly bootEpoch: string;
+  readonly supportProcesses: readonly ProcessIdentity[];
   /** Settles once every writer of the startup stderr drain closed, which is
    * a moment after the native process ended. Resolved for a reconnected owner. */
   stderrDrained: Promise<void> = Promise.resolve();
@@ -167,10 +178,11 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
     this.startIdentity = owner.process.startIdentity!;
     this.bootEpoch = owner.process.bootEpoch!;
     this.endpoint = owner.endpoint;
+    this.supportProcesses = owner.supportProcesses ?? [];
     this.durableExitExpected = hostExitWriterPending(owner.process) || Boolean(readHostExit(owner.process)?.exit);
     this.directoryIdentity = fs.lstatSync(path.dirname(codexSocketPath(owner.endpoint)!));
     this.stdin = new Writable({ write: (chunk, _encoding, callback) => {
-      if (this.socket?.readyState !== WebSocket.OPEN) { callback(new Error("Codex callback connection is closed")); return; }
+      if (this.socket?.readyState !== CallbackWebSocket.OPEN) { callback(new Error("Codex callback connection is closed")); return; }
       this.socket.send(String(chunk).trimEnd(), callback);
     }, final: callback => { this.socket?.close(); callback(); } });
     // Install connection error handlers before a caller can send any bytes.
@@ -402,7 +414,11 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
       if (!pid || !identity) throw startupFailure(failure ? redactBounded(failure.message, 300)
         : child.exitCode !== null || child.signalCode !== null || nativeExit() ? endedReason() : "process identity is unavailable",
       !failure && !nativeExit() && child.exitCode === null && child.signalCode === null);
-      const owner = { endpoint: prefix + file, process: captureProcessIdentity(pid, undefined, identity), signalDomain: signalDomain(child), signalBoundary: signalBoundaryOff(child) };
+      const owner = {
+        endpoint: prefix + file, process: captureProcessIdentity(pid, undefined, identity),
+        signalDomain: signalDomain(child), signalBoundary: signalBoundaryOff(child),
+        supportProcesses: [launchWaiter, drain?.identity].filter((helper): helper is ProcessIdentity => !!helper),
+      };
       while (!verifiedCodexSocketOwner(owner)) {
         if (failure || child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) {
           const reason = failure ? redactBounded(failure.message, 300)
@@ -493,7 +509,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
     const physical = verifiedSocket({ endpoint: this.endpoint, process: { pid: this.pid, startIdentity: this.startIdentity, bootEpoch: this.bootEpoch } });
     if (!physical) throw new Error("Codex callback socket changed before connection");
     // Older reviewed servers reject compression extension negotiation.
-    const socket = new WebSocket(`ws+unix://${physical}:/`, { perMessageDeflate: false, handshakeTimeout: 5_000, maxPayload: 64 * 1024 * 1024 });
+    const socket = new CallbackWebSocket(`ws+unix://${physical}:/`, { perMessageDeflate: false, handshakeTimeout: 5_000, maxPayload: 64 * 1024 * 1024 });
     this.socket = socket;
     socket.on("error", error => this.emit("error", error));
     socket.on("message", data => this.stdout.write(`${data.toString()}\n`));

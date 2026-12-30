@@ -219,7 +219,10 @@ describe("read-only diagnostics registry", () => {
       }
       host.viewer = async () => "reachable";
       expect(findAgentBinary("codex", { home: root, envPath: "" })).toBe(candidates[1]);
-      expect(capability(await runDoctor({ host }), "engine.codex").state).toBe("available");
+      const report = await runDoctor({ host });
+      expect(capability(report, "engine.codex").state).toBe("available");
+      expect(formatDoctor(report)).toContain("Version unchecked");
+      expect(formatDoctor(report, "uk")).toContain("Версію не перевірено");
       expect(await readdir(root)).not.toContain("executed");
     } finally { await rm(root, { recursive: true, force: true }); }
   });

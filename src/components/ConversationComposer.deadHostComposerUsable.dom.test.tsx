@@ -58,7 +58,6 @@ import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
 import { installConversationComposerRuntimeForTests, resetConversationComposerRuntimeForTests } from "@/test-helpers/conversationComposerRuntime";
 import { agentCapabilitiesFromViews } from "./useAgentCapabilities";
-import { composerSlotKind } from "./ComposerBar";
 import { readOutbox, resetOutboxForTests } from "./conversation/outbox";
 
 const dom = new Window();
@@ -382,24 +381,6 @@ test.each(["conv-reclaimed", "conv-dead-structured"] as const)(
     }
   },
 );
-
-/* ── GATE D: the phone replaced Send with Respawn ───────────────────────────── */
-
-/**
- * The phone's one control under the field takes a kind from `composerSlotKind`,
- * and a stopped host used to turn it into «Respawn». The operator does not
- * want a restart action at all (2026-12-01): the send in the field raises the
- * host by itself, so a stopped host's slot is the ordinary send, empty draft
- * or not.
- */
-test("gate D — a stopped host keeps the phone's slot on Send", () => {
-  const stopped = { offline: false, working: false, hasDraft: false };
-  expect(composerSlotKind({ ...stopped, hasDraft: true })).toBe("send");
-  expect(composerSlotKind(stopped)).toBe("send");
-  /* A runtime bus that is down cannot admit the send at all, so the honest kind
-     there stays the queue. */
-  expect(composerSlotKind({ ...stopped, hasDraft: true, offline: true })).toBe("queue");
-});
 
 /* ── The draft survives the reload that a dead host usually comes with ──────── */
 

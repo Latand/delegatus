@@ -5,6 +5,7 @@ import { stageGitEnvironment } from "@/lib/runtime/stageGitEnvironment";
 import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import path from "node:path";
 import { yieldToRuntime } from "@/lib/cooperative";
@@ -33,12 +34,15 @@ import { CodexAppServerHost } from "@/lib/runtime/codexAppServerHost";
 import { StructuredHostAdoptionCleanupError } from "@/lib/runtime/engineHost";
 import { hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost, requireStructuredDeliveryControllerPublication } from "@/lib/runtime/structuredDeliveryController";
 import { bindClaudeHostPersistence, bindCodexHostPersistence, structuredHostsEnabled } from "@/lib/runtime/registry";
-import { claudeHostLaunchPaths, materializeStructuredHostAccess, materializeOwnedStructuredHostAccess, tempOwnerForConversation, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "@/lib/runtime/structuredSpawn";
-import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "@/lib/runtime/telegramConnectorEnv";
+import { readOnlyRoleProfile } from "@/lib/agent/readOnlyRole";
+import { claudeHostLaunchPaths, materializeStructuredHostAccess, materializeOwnedStructuredHostAccess, tempOwnerForConversation, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost, assertReadOnlyRoleSandbox } from "@/lib/runtime/structuredSpawn";
+import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH, type TelegramGrantCheck } from "@/lib/runtime/telegramConnectorEnv";
+import { telegramWithheld } from "@/lib/runtime/telegramAuthority";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 
 import { launchProfileCodexSandbox, launchProfileEngineReadOnly, type LaunchProfile, type ProviderReceipt, type SuccessorProviderPort, type ViewerConversationId } from "./contracts";
 import { forkClaudeHistoryAsync, hashValidatedHistoryAsync, HistorySecurityError, MissingSourceAncestorError, MigrationTargetUnavailableError, safeCopyHistoryAsync, validateHistorySource } from "./safeHistoryCopy";
+import { readCodexSessionMeta } from "./codexSessionMeta";
 import { validateMigrationTargetRoot } from "./targetRoot";
 
 interface StructuredHostPublicationInput {
@@ -54,7 +58,7 @@ interface StructuredHostPublicationInput {
 
 export interface ProviderDependencies {
   accounts: Pick<AccountManager, "resolveSpawn" | "resolveTranscriptOwner">;
-  startCodex(home: string, assertCurrent?: () => void): Promise<CodexAppServerClient>;
+  startCodex(home: string, assertCurrent?: () => void, context?: LaunchProfile["startContext"]): Promise<CodexAppServerClient>;
   claudeStatus(home: string): Promise<{ loggedIn: boolean; indeterminate?: boolean }>;
   /** Liveness and retirement of a successor an older release launched in a
       terminal pane. A receipt persisted before viewer-written forks still
@@ -98,7 +102,10 @@ export class CodexForkOutcomeUnknownError extends Error {
 
 const defaultDependencies: ProviderDependencies = {
   accounts: accountManager,
-  startCodex: (home, assertCurrent) => CodexAppServerClient.start({ home, protocolProfile: "thread-control", assertCurrent }),
+  startCodex: (home, assertCurrent, context) => CodexAppServerClient.start({
+    home, protocolProfile: "thread-control", assertCurrent,
+    cleanRepository: context?.clean ? context.repository : undefined,
+  }),
   claudeStatus: (home) => realClaudeLoginPorts.status(home),
   verifyClaudeHost: async (host) => paneSuccessorProcessAlive(host),
   /* No release can close a terminal pane. A successor whose process is gone
@@ -256,11 +263,6 @@ export function captureCodexSourceAuthority(
   };
 }
 
-interface CodexSessionMeta {
-  id: string;
-  forkedFromId: string | null;
-}
-
 interface CodexForkArtifact {
   id: string;
   path: string;
@@ -302,7 +304,6 @@ interface CodexProviderOperationJournal {
   supersededForks: CodexForkArtifact[];
 }
 
-const CODEX_META_SCAN_BYTES = 256 * 1024;
 /** Directory-entry bound on a fork-recovery scan. A cross-operation scan walks
     an account's whole session tree, so it is bounded the same way the rollout
     lookup is; running short returns the candidates found rather than throwing,
@@ -408,7 +409,7 @@ export async function successorCapability(input: StructuredHostPublicationInput,
  * the conversation's own record is the grant. A grant withdrawn since then
  * refuses the launch, and so does a seat child whose seat has moved on.
  */
-function successorTelegramGrantCheck(input: StructuredHostPublicationInput): (() => void) | undefined {
+function successorTelegramGrantCheck(input: StructuredHostPublicationInput): TelegramGrantCheck | undefined {
   if (!input.profile.mcpServers.includes("telegram")) return undefined;
   return () => {
     const profile = input.conversationId
@@ -418,6 +419,7 @@ function successorTelegramGrantCheck(input: StructuredHostPublicationInput): (()
     if (profile.parentConversationId && !isCurrentOperatorSeat(profile.parentConversationId, input.registry)) {
       throw new Error(TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH);
     }
+    if (telegramWithheld(id => input.registry.conversation(id as ViewerConversationId), input.conversationId)) return "withheld";
   };
 }
 
@@ -535,15 +537,17 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
     if (input.ownsOperation && !await input.ownsOperation()
       || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during memory preparation");
     assertAdoptionCurrent();
+    const migrating = input.conversationId ? input.registry.conversation(input.conversationId as ViewerConversationId) : null;
     const options = {
       assertCurrent: assertAdoptionCurrent,
       cwd: input.profile.cwd,
       codexHome: input.target.home,
+      startContext: input.profile.startContext,
       cleanMemory: input.profile.cleanMemory === true,
       nativeMemoryEnabled,
-      omitSkillsInstructions: input.profile.omitSkillsInstructions === true || sessionOriginFor(
-        input.conversationId ? input.registry.conversation(input.conversationId as ViewerConversationId) ?? {} : {},
-      ) === "delegated",
+      omitSkillsInstructions: input.profile.omitSkillsInstructions === true || sessionOriginFor(migrating ?? {}) === "delegated",
+      /* The source path: a seat stays designated under it until the move settles. */
+      launchedWorker: launchedWorkerFromRecords(migrating, null, migrating?.generations.at(-1)?.path ?? input.receipt.path),
       developerInstructions,
       fileAuthCredentials: input.target.kind === "managed",
       model: input.profile.model ?? undefined,
@@ -564,6 +568,8 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
       await prepareDiskCleanerHost({ engine: "codex", receipt: cleanerReceipt, spec: { cwd: input.profile.cwd, launchProfile: input.profile }, registry: input.registry }, access, options, cleanerReceipt);
       assertAdoptionCurrent();
     }
+    await assertReadOnlyRoleSandbox(access, options);
+    assertAdoptionCurrent();
     host = await CodexAppServerHost.adopt(input.receipt.nativeId, options);
     assertAdoptionCurrent();
     stopPersistence = await bindCodexHostPersistence(
@@ -713,6 +719,7 @@ async function publishClaudeSuccessorHost(
     host = await ClaudeStreamBrokerHost.adopt(input.receipt.nativeId, {
       cwd: input.profile.cwd,
       claudeProjectsDir: input.target.transcriptRoot,
+      startContext: input.profile.startContext,
       cleanMemory: input.profile.cleanMemory === true,
       appendSystemPrompt,
       /* The successor is a re-host like any other, so it carries the grant the
@@ -855,37 +862,6 @@ async function withCodexOperationLease<T>(
     throw new Error("Codex provider operation is busy");
   } finally {
     removeProviderLockIfOwned(ticketPath, owner.token);
-  }
-}
-
-function readCodexSessionMeta(pathname: string): CodexSessionMeta | null {
-  let descriptor: number | null = null;
-  try {
-    const listed = fs.lstatSync(pathname);
-    if (!listed.isFile() || listed.isSymbolicLink()) return null;
-    descriptor = fs.openSync(pathname, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    const buffer = Buffer.alloc(Math.min(CODEX_META_SCAN_BYTES, Math.max(1, listed.size)));
-    const bytes = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
-    for (const line of buffer.subarray(0, bytes).toString("utf8").split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const record = JSON.parse(line) as { type?: unknown; payload?: unknown };
-        if (record.type !== "session_meta" || !record.payload || typeof record.payload !== "object" || Array.isArray(record.payload)) continue;
-        const payload = record.payload as { id?: unknown; forked_from_id?: unknown };
-        if (typeof payload.id !== "string" || !payload.id) return null;
-        if (payload.forked_from_id !== undefined && payload.forked_from_id !== null
-          && (typeof payload.forked_from_id !== "string" || !payload.forked_from_id)) return null;
-        return {
-          id: payload.id,
-          forkedFromId: typeof payload.forked_from_id === "string" && payload.forked_from_id ? payload.forked_from_id : null,
-        };
-      } catch { /* continue through bounded metadata rows */ }
-    }
-    return null;
-  } catch {
-    return null;
-  } finally {
-    if (descriptor !== null) fs.closeSync(descriptor);
   }
 }
 
@@ -1670,7 +1646,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
       }
       return;
     }
-    const client = await this.dependencies.startCodex(target.home, input.assertCurrent);
+    const client = await this.dependencies.startCodex(target.home, input.assertCurrent, input.launchProfile.startContext);
     try {
       input.assertCurrent?.();
       const account = await client.readAccount();
@@ -1726,13 +1702,13 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
         : null;
       const seatProject = seatMembership?.containerId ?? null;
       const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? input.launchProfile.project;
-      const profile = roleMemoryProfileForIdentity(
+      const profile = readOnlyRoleProfile(conversation?.agentRole, input.engine, roleMemoryProfileForIdentity(
         input.launchProfile,
         memoryRole,
         memoryProject,
         Boolean(seatMembership && seatMembership.containerId === memoryProject),
         storedOperatorRoot(conversation, conversation ? registry.readOnlySnapshot().memberships[conversation.id] : undefined),
-      ) ?? input.launchProfile;
+      ) ?? input.launchProfile);
       const publicationInput = {
         receipt,
         target,
@@ -1986,7 +1962,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
     if (!fork && !refork && !prepared.fresh && journal.forkRequestedAtMs !== null) throw new CodexForkOutcomeUnknownError();
     if (!fork) {
       assertLeaseOwned();
-      const sourceClient = await this.dependencies.startCodex(source.home, assertLeaseOwned);
+      const sourceClient = await this.dependencies.startCodex(source.home, assertLeaseOwned, profile.startContext);
       let created: Awaited<ReturnType<CodexAppServerClient["forkThread"]>>;
       try {
         assertLeaseOwned();
@@ -2085,7 +2061,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
     assertLeaseOwned();
     await recordContinuityPath(copied.path);
     assertLeaseOwned();
-    const targetClient = await this.dependencies.startCodex(target.home, assertLeaseOwned);
+    const targetClient = await this.dependencies.startCodex(target.home, assertLeaseOwned, profile.startContext);
     try {
       assertLeaseOwned();
       const account = await targetClient.readAccount();

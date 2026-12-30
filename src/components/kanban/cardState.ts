@@ -2,7 +2,7 @@ import { attentionReason } from "@/components/attention";
 import { roleNameById } from "@/components/builderCopy";
 import { clearedByText, laneStageLabel, needLabel } from "@/components/attention/decision";
 import { laneNeed, needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
-import { laneMergeWord, pendingCheckNames, mergeReasonText, pipelineMovedAtMs } from "@/components/pipelines/pipelineBlockModel";
+import { laneMergeWord, mergeHoldText, pendingCheckNames, mergeReasonText, pipelineMovedAtMs } from "@/components/pipelines/pipelineBlockModel";
 import { laneAnswerDelivery, laneQuestion } from "@/components/pipelines/laneQuestion";
 import { stageDisplayName } from "@/components/pipelines/pipelineModel";
 import { laneRouteNow, type AttentionRouteMark } from "@/lib/attention/routeTypes";
@@ -10,6 +10,7 @@ import { draftDetail, timedOutChecks } from "@/lib/forge/mergeReasons";
 import type { TFunction } from "@/lib/i18n";
 import type { PrototypeReviewTarget } from "@/hooks/usePrototypeReview";
 import { laneStopKind, type LaneStop } from "@/lib/pipelines/laneStop";
+import { laneHasUnpublishedChanges } from "@/lib/pipelines/taskFinish";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
@@ -45,6 +46,7 @@ export interface LaneState {
   /** The operator's answer to a stage's question (#5088): the question waits
       on the lane's own form, or the accepted answer waits for its launch. */
   answer?: "question" | "delivery";
+  unpublished?: true;
 }
 
 const parseMs = (stamp: string | null | undefined): number | null => {
@@ -89,7 +91,8 @@ export function laneState(pipeline: Pipeline): LaneState {
     case "completed": {
       const word = laneMergeWord(pipeline);
       if (word === "updating" || word === "merging") return { ...base, owner: "working", sinceMs: parseMs(merge?.updatedAt) ?? moved };
-      if (word === "waiting" || word === "stopped") return { ...base, owner: "waiting", sinceMs: parseMs(merge?.requestedAt) ?? moved };
+      if (word === "held" || word === "waiting" || word === "stopped") return { ...base, owner: "waiting", sinceMs: parseMs(merge?.requestedAt) ?? moved };
+      if (laneHasUnpublishedChanges(pipeline)) return { ...base, owner: "waiting", unpublished: true, sinceMs: parseMs(pipeline.closedAt) ?? moved };
       return { ...base, owner: "done", sinceMs: parseMs(merge?.mergedAt) ?? parseMs(pipeline.closedAt) ?? moved };
     }
     case "closed":
@@ -163,7 +166,7 @@ export function cardState(card: CardInput, nowSeconds: number): CardState | null
     return { owner: "working", subject: lead?.owner === "working" && card.motion.key !== "working" ? { kind: "lane", lane: lead } : { kind: "motion" }, lanes, sinceMs: motionSince ?? lead?.sinceMs ?? null };
   }
   /* A lane that waits on something it names (a retry's time, a clearing, a stop, a merge's checks) says it. */
-  const namedWait = lanes.find((lane) => lane.owner === "waiting" && (lane.retryAtMs !== null || lane.cleared || lane.stop || lane.answer === "delivery" || laneMergeWord(lane.pipeline) === "waiting"));
+  const namedWait = lanes.find((lane) => lane.owner === "waiting" && (lane.retryAtMs !== null || lane.cleared || lane.stop || lane.unpublished || lane.answer === "delivery" || lane.pipeline.mergeHeldBy || laneMergeWord(lane.pipeline) === "waiting"));
   if (namedWait) return { owner: "waiting", subject: { kind: "lane", lane: namedWait }, lanes, sinceMs: namedWait.sinceMs };
   switch (card.motion.key) {
     case "needs-you":
@@ -233,7 +236,7 @@ export function cardCheckLane(state: CardState | null): string | null {
  * (the component draws `TaskMotionLine` then). `clock` writes an epoch-ms
  * time as HH:MM in the operator's locale.
  */
-export function cardStateText(t: TFunction, state: CardState, clock: (ms: number) => string): string | null {
+export function cardStateText(t: TFunction, state: CardState, clock: (ms: number) => string, laneVisible = false): string | null {
   const subject = state.subject;
   if (subject.kind === "form") return subject.title ? t("cardState.you.form", { title: subject.title }) : t("cardState.you.plain");
   if (subject.kind === "conversation") return t("cardState.you.conversation", { need: needLabel(t, subject.need) });
@@ -260,9 +263,14 @@ export function cardStateText(t: TFunction, state: CardState, clock: (ms: number
   }
   if (state.owner === "you") return lane.stop ? t("cardState.you.lane", { why: laneStopWhy(t, lane.pipeline, lane.stop) }) : t("cardState.you.plain");
   if (state.owner === "seat") return lane.stop ? t("cardState.seat.lane", { why: laneStopWhy(t, lane.pipeline, lane.stop) }) : t("cardState.seat.plain");
+  if (lane.unpublished) return t("taskHistory.unpublished");
   if (state.owner === "waiting" && lane.retryAtMs !== null) return t("cardState.waiting.retry", { time: clock(lane.retryAtMs) });
   if (state.owner === "waiting" && lane.cleared) return t("cardState.waiting.cleared", { who: clearedWho(t, lane.cleared) });
   if (state.owner === "waiting" && lane.stop) return t("cardState.waiting.stop", { why: laneStopWhy(t, lane.pipeline, lane.stop) });
+  if (lane.pipeline.mergeHeldBy) {
+    if (!laneVisible) return mergeHoldText(t, lane.pipeline.mergeHeldBy);
+    return state.owner === "waiting" ? t("kanban.motion.waiting") : null;
+  }
   const pr = lane.pipeline.merge?.prNumber ?? null;
   if (state.owner === "waiting" && laneMergeWord(lane.pipeline) === "waiting") {
     const status = pr ? t("cardState.waiting.checks", { pr }) : t("cardState.waiting.checksNoPr");

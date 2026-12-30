@@ -15,6 +15,8 @@ import { runStructuredHostRetirementSweep } from "@/lib/runtime/structuredHostRe
 import { determined } from "@/lib/runtime/determinable";
 import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
 import { RuntimeJournal } from "@/runtime-host/journal";
+import { FileRuntimeEventStore } from "@/lib/runtime/eventStore";
+import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { cachedAgentObservation, clearAgentObservations } from "./projectionCache";
 import { AGENT_STATE_POLICY, centralIdleEligible } from "./model";
 import { readAgentProjection, readAgentStateMetrics, subjectId } from "./store";
@@ -37,6 +39,68 @@ function fixture(engine: FixtureEngine = "codex", backgroundWork?: (transcriptPa
   return { root, registry, service, transcript, entry: () => registry.hostEntry({ engine, sessionId: FIXTURE_SESSION })!,
     demote: () => { owns = false; }, advance: (ms: number) => { clock += ms; }, publications: () => publications };
 }
+
+test.each([false, true])("the successor records the orphaned Claude turn end once across a journal error (committed=%s)", async committed => {
+  const f = fixture("claude");
+  const key = f.entry().key;
+  const turnId = f.entry().structuredHost!.activeTurnRef!;
+  const events = new FileRuntimeEventStore(path.join(f.root, "structured-host-events"));
+  events.append(key.sessionId, { kind: "turn-started", seq: 1, turnId });
+  const journal = new RuntimeJournal(path.join(f.root, "runtime.sqlite"), { structuredHosts: true, now: () => FIXTURE_NOW + 3000 });
+  try {
+    journal.append({ scope: { type: "session", id: FIXTURE_CONVERSATION }, kind: "session-status",
+      payload: { sessionKey: key, host: "unhosted", turn: "running", activeTurnId: turnId } });
+    let serving = false;
+    const client = {
+      readSession: async identity => journal.readSession(identity),
+      producerCursor: async (kind, prefix) => journal.producerCursor(kind, prefix),
+      appendSessionFenced: async input => {
+        if (!serving && !committed) throw new Error("runtime unavailable during succession");
+        const event = journal.append(input);
+        if (!serving) throw new Error("runtime response lost during succession");
+        return event;
+      },
+    } satisfies Pick<RuntimeHostClient, "readSession" | "producerCursor" | "appendSessionFenced">;
+    f.service.ports.runtimeClient = () => client;
+    await events.pendingSync(key.sessionId);
+    const file = events.ledgerPath(key.sessionId);
+    const prior = fs.readFileSync(file);
+    const syncing = Promise.withResolvers<(error: Error | null) => void>();
+    const realSync = fs.fsync.bind(fs);
+    const held = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
+      if (fs.fstatSync(fd).ino !== fs.statSync(file).ino) return realSync(fd, done);
+      syncing.resolve(done);
+    }) as typeof fs.fsync);
+    try {
+      const recovery = f.service.reconcile(f.entry());
+      const finish = await Promise.race([syncing.promise, recovery.then(() => { throw new Error("recovery skipped sync"); })]);
+      expect(events.load(key.sessionId)).toHaveLength(2);
+      expect(f.entry().structuredHost!.activeTurnRef).toBe(turnId);
+      expect(journal.replay(0).events.some(event => event.kind === "turn-ended")).toBe(false);
+      finish(new Error("recovery sync failed"));
+      await expect(recovery).rejects.toThrow("recovery sync failed");
+    } finally { held.mockRestore(); }
+    expect(journal.replay(0).events.some(event => event.kind === "turn-ended")).toBe(false);
+    // A power cut loses the suffix. A process crash leaves it in the page
+    // cache. In either case the retry owes a sync before journal publication.
+    if (!committed) fs.writeFileSync(file, prior);
+    await f.service.reconcile(f.entry());
+    expect(events.load(key.sessionId).map(event => event.kind)).toEqual(["turn-started", "turn-ended"]);
+    expect(f.entry().structuredHost!.activeTurnRef).toBe(turnId);
+    expect(journal.replay(0).events.filter(event => event.kind === "turn-ended")).toHaveLength(committed ? 1 : 0);
+
+    serving = true;
+    const successor = new AgentStateService(f.service.ports);
+    await successor.reconcile(f.entry());
+    await successor.reconcile(f.entry());
+    expect(f.entry().structuredHost!.activeTurnRef).toBeNull();
+    expect(events.load(key.sessionId)).toHaveLength(2);
+    expect(journal.replay(0).events.filter(event => event.kind === "turn-ended")).toMatchObject([
+      { payload: { conversationId: FIXTURE_CONVERSATION, turnId, outcome: "completed" } },
+    ]);
+  } finally { journal.close(); }
+});
+
 test("cycle discovery reuses verified processless archive versions and observes peer changes", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "central-discovery-"));
   roots.push(root);

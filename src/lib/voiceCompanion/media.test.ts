@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { fakeAudioSession } from "@/test-helpers/audioSession";
 import { activeVoiceInput, configureVoiceDeviceStorage, setVoiceDeviceChoice } from "@/lib/audio/voiceDevices";
 import { BrowserCompanionMedia } from "./media";
 
@@ -16,7 +17,7 @@ afterEach(() => {
 });
 const callbacks = () => ({ playback: () => {}, input: () => {}, lost: () => {}, connection: () => {} });
 
-test("replacing a peer keeps one microphone, audio output and context, preserves mute and ignores retired peer events", async () => {
+test("replacing a peer keeps one audio session, microphone, output and context, preserves mute and ignores retired peer events", async () => {
   let captures = 0, outputs = 0, contexts = 0, stops = 0;
   const track = { enabled: true, stop() { stops++; } };
   const peers: Peer[] = [];
@@ -34,6 +35,7 @@ test("replacing a peer keeps one microphone, audio output and context, preserves
   const lost: string[] = [], connections: string[] = [];
   const cb = { ...callbacks(), lost: (code: string) => { lost.push(code); }, connection: (state: string) => { connections.push(state); } };
   const media = new BrowserCompanionMedia(cb);
+  const { changes } = fakeAudioSession();
   media.mute(true); await media.open();
   peers[0].connectionState = "disconnected"; peers[0].dispatchEvent(new Event("connectionstatechange"));
   await media.restart(cb);
@@ -42,6 +44,7 @@ test("replacing a peer keeps one microphone, audio output and context, preserves
   expect([captures, outputs, contexts, stops]).toEqual([1, 1, 1, 0]); expect(track.enabled).toBe(false);
   expect(lost).toEqual([]); expect(connections).toEqual(["disconnected", "connected"]);
   await media.close(); expect(stops).toBe(1);
+  expect(changes).toEqual(["auto", "play-and-record", "ambient"]);
 });
 
 test("hangup while microphone permission is pending stops the subsequently granted tracks", async () => {

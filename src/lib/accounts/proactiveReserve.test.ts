@@ -24,3 +24,16 @@ test.each(["pool", "missing", "auth", "auth-age", "age", "future", "source", "we
   if (kind === "invalid") sample.limits!.weekly!.usedPercent = NaN;
   expect(proactiveAccountReserveError(sample.accountId, pool, kind === "missing" ? undefined : sample, now)).toBeString();
 });
+
+test("a governing window whose reset passed or whose own reading aged reserves nothing until it is read again", () => {
+  const nowSec = now / 1_000;
+  const current = proactiveObservation();
+  current.limits!.weekly = { usedPercent: 20, resetsAt: nowSec + 3_600, observedAt: nowSec - 299 };
+  expect(proactiveAccountReserveError(current.accountId, [current.accountId], current, now)).toBeNull();
+  const reset = proactiveObservation();
+  reset.limits!.weekly = { usedPercent: 20, resetsAt: nowSec };
+  expect(proactiveAccountReserveError(reset.accountId, [reset.accountId], reset, now)).toBe("proactive capacity observation is stale");
+  const aged = proactiveObservation();
+  aged.limits!.session = { usedPercent: 10, resetsAt: nowSec + 3_600, observedAt: nowSec - 301 };
+  expect(proactiveAccountReserveError(aged.accountId, [aged.accountId], aged, now)).toBe("proactive capacity observation is stale");
+});

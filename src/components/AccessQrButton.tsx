@@ -167,7 +167,7 @@ export function AccessQrButton() {
         <QrCode className="h-4 w-4" aria-hidden />
       </button>
       {open ? (
-        /* The button sits near the right edge of the 248px-wide left rail, so
+        /* The button sits near the right edge of the 240 px sidebar, so
            a right-aligned panel would run past the left viewport edge. On sm+
            the panel opens rightward over the content area; below sm it is
            fixed and centered. */

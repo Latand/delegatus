@@ -1938,6 +1938,73 @@ test("a reclaimed admission survives the migration orphan sweep until recovery p
   expect(registry.pendingDeliveries(conversation.id)).toEqual([]);
 });
 
+/* Recorded 2026-12-17: a seat send to a stage whose engine outlived a restart
+   with a background task found the orphan in its three minute grace. Each
+   drain pass claimed the send, recovery refused for the grace and the send went
+   back to the queue: twelve passes in under two minutes spent the attempt limit
+   and failed it as "delivery attempt limit reached" a minute before the orphan
+   would have been stopped. */
+test.each(["grace", "held stop", "other refusal"] as const)("a held send waiting for an orphaned host's %s keeps its attempts until the host can take it", async wait => {
+  const { registry, conversation } = registryWithConversation();
+  let recovered = false;
+  const commands: string[] = [];
+  const delivered = (operationId: string, idempotencyKey: string) => ({ operationId, replayed: false, receipt: {
+    operationId, idempotencyKey, conversationId: conversation.id, kind: "send" as const, status: "delivered" as const,
+    queuePosition: null, at: "2026-12-17T12:41:30.000Z", revision: 1 } });
+  const client = {
+    readSession: sessionReader(async () => recovered ? snapshot(conversation.id) : { ...snapshot(conversation.id), sessions: [] }),
+    command: async (command: { operationId: string; idempotencyKey: string }) => {
+      commands.push(command.idempotencyKey);
+      return delivered(command.operationId, command.idempotencyKey);
+    },
+    operationStatus: async (operationId: string) => commands.length ? delivered(operationId, "seat-to-surviving-stage") : null,
+  } as unknown as RuntimeHostClient;
+  const { StructuredOrphanGraceError, StructuredOrphanStopRefusedError } = await import("./structuredRecovery");
+  const refuse = () => {
+    if (wait === "grace") throw new StructuredOrphanGraceError("the orphaned host still has in-flight work (background work (background task b1)); it is stopped at 2026-12-17T12:41:27.052Z unless it settles first");
+    if (wait === "held stop") throw new StructuredOrphanStopRefusedError("a pending stop owns the row", Date.parse("2026-12-17T12:43:00.000Z"), true);
+    throw new Error("the resume was refused");
+  };
+  const recover = async () => {
+    if (!recovered) refuse();
+    recordStructuredOwner(registry, conversation);
+    return { target: null, path: artifactPath, conversationId: conversation.id, spawned: true };
+  };
+  const port = {
+    async deliver({ delivery: held, path: heldPath, clientMessageId }: { delivery: HeldDelivery; path: string; clientMessageId: string }) {
+      return await deliverHeldStructuredMessage({ conversationId: held.conversationId, runtimeConversationId: held.runtimeConversationId,
+        path: heldPath, deliveryId: held.id, clientMessageId, text: held.text, command: held.command },
+      { enabled: () => true, client: () => client, registry: () => registry, kick: () => {}, recover }) ?? "delivery-uncertain";
+    },
+  };
+  expect(await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+    clientMessageId: "seat-to-surviving-stage", text: "finish the fix and call stage_report", hasImages: false },
+  { enabled: () => true, client: () => client, registry: () => registry, requestMigrationTick: () => {}, recover, kick: () => {} }))
+    .toMatchObject({ ok: true, outcome: "held" });
+  const row = () => registry.pendingDeliveries(conversation.id).find(delivery => delivery.clientMessageId === "seat-to-surviving-stage")
+    ?? Object.values(registry.snapshot().heldDeliveries).find(delivery => delivery.clientMessageId === "seat-to-surviving-stage")!;
+
+  for (let pass = 1; pass <= 15; pass++) await reconcileMigrations({} as never, port, registry);
+  if (wait === "other refusal") {
+    // Any other pre-dispatch refusal keeps the bound it always had.
+    expect(row()).toMatchObject({ state: "failed", attempts: 12, error: expect.stringContaining("attempt limit") });
+    expect(commands).toEqual([]);
+    return;
+  }
+  expect(row()).toMatchObject({ state: "assigned", attempts: 0,
+    error: expect.stringContaining(wait === "grace" ? "orphaned host still has in-flight work" : "the send is held until") });
+  expect(commands).toEqual([]);
+
+  // The grace ends, the orphan is stopped and the conversation resumes.
+  recovered = true;
+  await reconcileMigrations({} as never, port, registry);
+  await reconcileMigrations({} as never, port, registry);
+  expect(commands).toEqual(["seat-to-surviving-stage"]);
+  // At most the resume's own pass and the dispatch count, never the waits.
+  expect(row()).toMatchObject({ state: "delivered" });
+  expect(row().attempts).toBeLessThanOrEqual(2);
+});
+
 test("the migration orphan sweep still terminalizes upgrade-era residue without recovery intent", async () => {
   const { registry, conversation } = registryWithConversation();
   const orphan = registry.holdDelivery(
@@ -5025,7 +5092,7 @@ test.each(["runtime", "session", "session-error", "journal", "journal-error", "s
 });
 
 
-test.each(["unhosted", "dead", "missing", "republish"] as const)("a restart-cut continuation recovers idle ownership before admission: %s", async stateAtRestart => {
+test.each(["unhosted", "dead", "missing", "republish", "claim cleared"] as const)("a restart-cut continuation recovers idle ownership before admission: %s", async stateAtRestart => {
   const { registry, conversation, journal, session, state, client } = idleContinuationFixture();
   let recoveries = 0;
   let republications = 0;
@@ -5038,6 +5105,13 @@ test.each(["unhosted", "dead", "missing", "republish"] as const)("a restart-cut 
   expect(first).toMatchObject({ ok: true });
   Object.assign(session, { host: stateAtRestart === "dead" ? "dead" : "unhosted", writerClaim: null, turn: "idle", activeTurnId: null });
   publish();
+  const owned = registry.readOnlySnapshot().entries[`codex:${conversation.generations.at(-1)!.id}`]!;
+  if (stateAtRestart === "claim cleared") {
+    // Startup found the agent process gone: the row keeps its exit and no host claim.
+    registry.upsert({ ...owned, status: "dead", structuredHost: null,
+      hostExitProcess: { pid: 2_147_483_647, startIdentity: "exited-start", bootEpoch: "exited-boot" } });
+    expect(registry.readOnlySnapshot().entries[`codex:${owned.key.sessionId}`]).toMatchObject({ status: "dead", structuredHost: null });
+  }
   let missing = stateAtRestart === "missing";
   const restartedClient = { ...client, readSession: async () => missing ? null : journal.readSession({ conversationId: conversation.id }) } as RuntimeHostClient;
   const request = { path: artifactPath, conversationId: conversation.id,
@@ -5055,6 +5129,7 @@ test.each(["unhosted", "dead", "missing", "republish"] as const)("a restart-cut 
       expect(input.authorityGuard).toBe(request.recoveryAuthorityGuard);
       input.authorityGuard?.();
       recoveries++; missing = false;
+      if (stateAtRestart === "claim cleared") registry.upsert(owned);
       Object.assign(session, { host: "hosted", writerClaim: "fixture:2" }); publish();
       return { target: null, path: artifactPath, conversationId: conversation.id, spawned: true } as const;
     },
@@ -5072,6 +5147,28 @@ test.each(["unhosted", "dead", "missing", "republish"] as const)("a restart-cut 
     expect(state.deliveries).toBe(2);
     expect(state.commands).toBe(2);
   } finally { journal.close(); registry.close(); }
+});
+
+test("a continuation refuses an unhosted row that never recorded its agent's exit", async () => {
+  const { registry, conversation } = registryWithConversation();
+  const generation = conversation.generations.at(-1)!;
+  registry.upsert({ key: { engine: conversation.engine, sessionId: generation.id }, artifactPath: generation.path,
+    cwd: generation.launchProfile.cwd, accountId: generation.accountId, launchProfile: generation.launchProfile,
+    status: "unhosted", host: null, structuredHost: null, claimEpoch: 4, claimOwner: null, pendingAction: null });
+  let recoveries = 0;
+  let commands = 0;
+  const session = { ...snapshot(conversation.id).sessions[0]!, host: "unhosted" as const, writerClaim: null };
+  const client = { readSession: async () => session, operationStatus: async () => null,
+    command: async () => { commands++; throw new Error("nothing may be sent"); } } as unknown as RuntimeHostClient;
+  try {
+    expect(await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id, clientMessageId: "stage-no-exit",
+      text: "Continue", origin: { kind: "agent", role: "pipeline" } }, {
+      enabled: () => true, registry: () => registry, client: () => client, kick: () => {}, idleContinuationAllowed: () => true,
+      republish: async () => false,
+      recover: async () => { recoveries++; throw new Error("nothing proves the old agent exited"); },
+    })).toMatchObject({ ok: false });
+    expect({ recoveries, commands }).toEqual({ recoveries: 0, commands: 0 });
+  } finally { registry.close(); }
 });
 
 test.each([

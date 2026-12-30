@@ -168,24 +168,23 @@ const APPROVED_COSTUMES: Record<Exclude<FrameRole, "curator" | "legatus">, Costu
 };
 
 /* Legatus, the operator's deputy over every seat (docs/design/legatus/build-plan.md,
-   slice 14a): a Roman galea seen from the front. A steel bowl over the crown,
-   cheek guards that pass under the glasses and show below them, and a crimson
-   horsehair crest standing upright on a short gold holder at the bowl's
-   midline. The crest fans out above the bowl, narrower than it, so the
-   silhouette's top is the crest with steel on each side; nothing sweeps to one
-   side as the plain mark's hair does. No band crosses the brow, so nothing
-   reads as a goggle strap, and the crest's crimson is separated from the red
-   body by the steel. */
-const LEGATUS_BOWL = "M10 22C9.6 14.2 14.2 10 22 9.2H42C49.8 10 54.4 14.2 54 22C46 19.8 18 19.8 10 22Z";
-const LEGATUS_CHEEK = "M10.6 20.6H20.4C21 29.4 20.6 38.6 18.4 43.4C14.6 42.6 11.8 39.4 10.8 34.6C10.2 30 10.2 25 10.6 20.6Z";
-const LEGATUS_CREST = "M25.6 14.4C21.6 12.2 18 9 17.8 5.8C22.4 2.6 41.6 2.6 46.2 5.8C46 9 42.4 12.2 38.4 14.4Z";
+   slice 14a): a Roman galea seen from the front. A steel bowl that comes down
+   to the glasses, cheek guards that hang below them, and a red horsehair crest
+   that arches over the bowl from temple to temple and stands out past the head
+   on both sides. The arch is the silhouette: it holds at 14 px, where the
+   pleats are gone. The crest's red is a step brighter than the role's crimson,
+   so its edge holds on the dark card, and the steel keeps it apart from the
+   red body. The guards start under the glasses, never beside them, where they
+   ran into a grey band at 14 px. */
+const LEGATUS_BOWL = "M12 27V22.8C12.6 16 20 12.4 32 12.4S51.4 16 52 22.8V27Z";
+const LEGATUS_CHEEK = "M10.4 34H20.5C21 40 20.4 46 17.6 50.4C13 48 10 42.6 10.4 34Z";
+const LEGATUS_CREST = "M5.2 22C4.8 10 16.6 3.4 32 3.4S59.2 10 58.8 22H51.2C50 15.6 42 12.8 32 12.8S14 15.6 12.8 22Z";
 const LEGATUS_COSTUME: Costume = {
   hair: "none",
-  under: `<path d="${LEGATUS_CHEEK}" fill="#C3CDD9" ${OUT}/><path transform="matrix(-1 0 0 1 64 0)" d="${LEGATUS_CHEEK}" fill="#C3CDD9" ${OUT}/>`,
-  front: `<path d="${LEGATUS_BOWL}" fill="#C3CDD9" ${OUT}/>`
-    + `<path d="${LEGATUS_CREST}" fill="#B91C1C" ${OUT}/>`
-    + `<rect x="25.4" y="13.2" width="13.2" height="5" rx="1.4" fill="#F2B530" ${OUT}/>`
-    + `<path d="M28 12.2 23.6 6.2M32 12.2V4.6M36 12.2 40.4 6.2" stroke="#7F1D1D" stroke-width="2" stroke-linecap="round"/>`,
+  under: `<path d="${LEGATUS_BOWL}" fill="#C3CDD9" ${OUT}/>`
+    + `<path d="${LEGATUS_CHEEK}" fill="#C3CDD9" ${OUT}/><path transform="matrix(-1 0 0 1 64 0)" d="${LEGATUS_CHEEK}" fill="#C3CDD9" ${OUT}/>`,
+  front: `<path d="${LEGATUS_CREST}" fill="#DC2626" ${OUT}/>`
+    + `<path d="M10.1 14.5 12.8 16.9M18.4 7.9 20 12.4M32 5V10.4M45.6 7.9 44 12.4M53.9 14.5 51.2 16.9" stroke="#991B1B" stroke-width="2" stroke-linecap="round"/>`,
 };
 
 /* The curator shares the cleaner's drawing; only the cap fabric changes to

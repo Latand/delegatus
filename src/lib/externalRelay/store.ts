@@ -3,6 +3,7 @@ import { yieldToRuntime } from "@/lib/cooperative";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { mayRunStateStartupMutation } from "@/lib/stateOwnership";
 import { statePath } from "@/lib/configDir";
 import { procBackend } from "@/lib/proc";
 import type { ExternalRelayAnswer, ExternalRelayCompletion, ExternalRelayOwner, ExternalRelayTarget } from "./protocol";
@@ -10,6 +11,7 @@ import type { OwnerBridgeContext } from "./ownerBridgeContext";
 import type { OwnerTurnDiagnostic } from "./diagnostic";
 import { ACTION_VERIFICATION_READS } from "./actionOutcome";
 import { ExternalRelayError } from "./errors";
+import { recordRelayPrincipals } from "./relayPrincipals";
 import { canonicalRelayProject, requesterEntries, type RelayRunEntry, type TrustedRequesterEntry, type TrustedRequesterSettings } from "./trustedRequesters";
 import type { RelayGrantStatus } from "./settingsView";
 
@@ -140,9 +142,13 @@ export type RunRecord = {
     entry?: RelayRunEntry;
     leaseDeadlineAt?: number;
     delivery?: import("./protocol").OwnerDelivery;
+    /** A service refusal closed this lease. Recovery may settle local custody only. */
+    leaseLoss?: { at: string; delivery: "unconfirmed" | null; answerStartedAt?: string };
     /** Persisted before /complete; an absent ACK never authorizes /send. */
     completionAttempt?: { body: ExternalRelayCompletion; files: import("./attachments").StagedAttachment[] };
     lateAnswer?: { body: ExternalRelayCompletion; files: import("./attachments").StagedAttachment[];
+      /** Local outcome and private cause for a converted handoff. */
+      failureNotice?: OwnerTurnDiagnostic;
       clientKey?: string; payload?: import("./cloneSend").CloneSendInput; firstAttemptAt?: number; nextAttemptAt?: number;
       parts?: { payload: import("./cloneSend").CloneSendInput; firstAttemptAt?: number;
         receipt?: Extract<import("./cloneSend").CloneSendResult, { kind: "sent" }> }[];
@@ -150,7 +156,9 @@ export type RunRecord = {
     diagnostic?: OwnerTurnDiagnostic; continuation?: { operationId: string; retryOfOperationId?: string; deadlineAt?: string; failureReason?: string; primaryFailure?: OwnerTurnDiagnostic["primaryFailure"]; quota?: import("./ownerQuota").OwnerQuotaRetry }; clientAttemptId: string; prototype?: true;
     /** A carried switch still has to be present when a prototype decision is written. */
     prototypeGrant?: Pick<TrustedRequesterEntry, "id" | "project">;
-    request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext; admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
+    request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext;
+    publications?: import("./ownerPublications").OwnerPublication[];
+    admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
     /** When the cutoff was first written; older rows are stamped on recovery. */
     cancelledAt?: string;
     /** Terminal local recovery; executor termination is still unproven. The
@@ -241,9 +249,10 @@ function custodyDatabase(file: string, readonly = false): Database {
   return new sqlite.Database(file, readonly ? { readonly: true } : { readwrite: true, create: true });
 }
 
+const custodyIndex = "CREATE INDEX IF NOT EXISTS by_conversation ON custody(conversation)";
 const custodySchema = `CREATE TABLE source(identity TEXT NOT NULL);
   CREATE TABLE custody(request TEXT PRIMARY KEY, conversation TEXT NOT NULL, entry TEXT NOT NULL);
-  CREATE INDEX by_conversation ON custody(conversation)`;
+  ${custodyIndex}`;
 
 type CustodyChange = { requestId: string; run?: RunRecord };
 
@@ -309,6 +318,7 @@ function advanceCustodyIndex(file: string, before: string | null, next: string, 
     if (!db.query("SELECT 1 FROM pragma_table_info('custody') WHERE name = 'request'").get()
       || !db.query("SELECT 1 FROM source WHERE identity = ?").get(before)) return false;
     db.transaction(() => {
+      if (mayRunStateStartupMutation(path.dirname(file))) db.exec(custodyIndex);
       writeCustody(db, change);
       db.query("UPDATE source SET identity = ?").run(next);
     })();
@@ -451,7 +461,10 @@ export function updateRunLedger(
   return withFileLock(file, () => {
     const current = readRunLedger();
     const next = change(current);
-    if (next !== current) writeRelayFile(file, next, custodyChange);
+    if (next !== current) {
+      recordRelayPrincipals(next.runs);
+      writeRelayFile(file, next, custodyChange);
+    }
     return next;
   }, waitMs);
 }
@@ -565,7 +578,10 @@ async function updateRunLedgerAsync(change: (ledger: RunLedger) => RunLedger, un
     const ledger: RunLedger = before ? JSON.parse(await fs.promises.readFile(file, "utf8")) : { v: 1, runs: [] };
     if (ledger.v !== 1 || !Array.isArray(ledger.runs)) throw new Error("invalid run ledger");
     const next = change(ledger);
-    if (next !== ledger) await publishChangedRun(file, next, custodyChange, before, until);
+    if (next !== ledger) {
+      recordRelayPrincipals(next.runs);
+      await publishChangedRun(file, next, custodyChange, before, until);
+    }
     return next;
   }, until);
 }
@@ -628,7 +644,7 @@ export async function reserveRunAsync(
   let outcome: "added" | "duplicate" | "full" = "full";
   await updateRunLedgerAsync((ledger) => {
     const previous = ledger.runs.find(run => run.requestId === record.requestId);
-    if (previous && !(replaceStoppedOwner && previous.ownerTurn?.confirmed
+    if (previous && !(replaceStoppedOwner && previous.ownerTurn?.confirmed && !previous.ownerTurn.leaseLoss
       && record.ownerTurn?.restartRetries === 1 && previous.relayId === record.relayId && previous.targetId === record.targetId)) {
       outcome = "duplicate";
       return ledger;

@@ -72,7 +72,7 @@ test("a transcript names the file behind each added memory and the turn where no
   expect(offeredMemoryForTranscript(transcript)).toEqual(memory.offers);
 
   const feed = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-  const users = feed.feed([quiet.line, added.line], 0, false).items.map(entry => entry.item).filter(item => item.kind === "user");
+  const users = feed.feed([quiet.line, added.line], 0).items.map(entry => entry.item).filter(item => item.kind === "user");
   const lookup = provenanceLookupFor({ memoryOffers: memory.offers, memoryPaths: memory.paths, memoryNone: memory.none }, users);
   expect(lookup.memoryOn!(users[0])).toEqual({ added: [], none: true });
   expect(lookup.memoryOn!(users[1])).toEqual({ added: [{ title: "Widget parser", path: source }], none: false });

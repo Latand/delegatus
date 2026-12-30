@@ -84,7 +84,6 @@ function Harness() {
       leftSlot={<button type="button">model picker</button>}
       sendLabelIdle="Send"
       sendLabelRecording="Stop"
-      sendIdleClassName="bg-accent"
     />
   );
 }

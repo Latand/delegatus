@@ -15,7 +15,6 @@ import { lookupDoneFrame } from "./frames";
 import { DONE_PROJECTION_THROTTLE_MS, projectDoneItems, resetDoneProjectionThrottleForTests, type DoneWorld } from "./project";
 import { acknowledgeDoneItems, DONE_ACKNOWLEDGED_RETENTION_MS, DONE_MAX_ROWS, DONE_SETTLED_RETENTION_MS, doneRevision, readDoneMemory, readDoneRows, resetDoneCollectionsForTests, unacknowledgedDoneItems, writeDoneProjection } from "./store";
 import { DONE_SWEEP_INTERVAL_MS, runDoneSweepOnce, startDoneSweep, stopDoneSweep } from "./sweep";
-import type { DoneFrame } from "./types";
 import { preserveDoneFrame, removeDoneMedia } from "./media";
 import { copyDoneFrameSource } from "./source";
 import { GET as imageGET } from "@/app/api/image/route";
@@ -86,7 +85,7 @@ interface World {
   reports: BridgeReportV1[];
   limits: Record<string, LimitSample[]>;
   rounds: Record<string, PrototypeRoundRead[]>;
-  album: (taskId: string, pipeline: Pipeline) => Promise<{ frame: DoneFrame | null; settled: boolean }>;
+  album: DoneWorld["album"];
 }
 
 function world(over: Partial<World> = {}): World {
@@ -759,4 +758,21 @@ test("thumbnail tiers yield to native peers before the next lane's checks", asyn
   }, { force: true });
   expect(reads).toBe(12);
   expect(peers).toBe(12);
+});
+
+test("linked task titles avoid reading deferred lane text for both PRs and internal completions", async () => {
+  await activate();
+  let reads = 0;
+  const lanes = ["direct", "internal"].map(id => {
+    const pipeline = lane(id, { taskIds: [id] });
+    Object.defineProperty(pipeline, "task", { get() { reads++; return "fallback"; } });
+    return pipeline;
+  });
+  const state = world({
+    pipelines: lanes, tasks: [task("direct", "Direct result"), task("internal", "Internal result")],
+    forge: forge([{ number: 10, head: "pipeline/direct", state: "merged", mergedAt: iso(T0 + HOUR) }]),
+  });
+  await projectDoneItems(ports(state), { force: true });
+  expect(unacknowledgedDoneItems().map(item => item.title).sort()).toEqual(["Direct result", "Internal result"]);
+  expect(reads).toBe(0);
 });

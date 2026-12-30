@@ -176,7 +176,7 @@ test("a model of another engine re-defaults the launch account to that engine's 
   await settle();
 
   /* The pick belonged to Claude's catalog: the face drops it, and Codex starts on its own active account. */
-  expect(pill(host).textContent).toContain("Codex · 6-Astra");
+  expect(pill(host).title).toContain("Codex · 6-Astra");
   expect(pill(host).querySelector("[data-runtime-pill-next-account]")).toBeNull();
   click(pill(host));
   expect(popover("[data-runtime-popover-account]")!.textContent).toBe("starts on terra");
@@ -196,7 +196,7 @@ test("the ukrainian locale words the pill's default tier and its account line", 
   const host = mount("uk-account-draft");
   await settle();
 
-  expect(pill(host).textContent).toContain("Claude · Opus 5.5 · Типово");
+  expect(pill(host).title).toContain("Claude · Opus 5.5 · Типово");
   click(pill(host));
   expect(popover("[data-runtime-popover-account]")!.textContent).toBe("стартує на anna");
 });
@@ -486,8 +486,8 @@ test("a member sees only the engines the pool can start, and a draft on another 
   installMember(CLAUDE_ONLY, [], []);
   const host = mount("member-one-engine");
   await settle();
-  await until(() => pill(host).textContent!.includes("Claude"));
-  expect(pill(host).textContent).toContain("Claude");
+  await until(() => pill(host).title.includes("Claude"));
+  expect(pill(host).title).toContain("Claude");
   expect(engines(await openModels(host))).toEqual(["Claude"]);
 });
 
@@ -644,6 +644,6 @@ test("a member whose draft stands on Copilot moves to an engine the pool can sta
   installMember(BOTH, [], []);
   const host = mount("member-copilot");
   await settle();
-  await until(() => pill(host).textContent!.includes("Claude"));
+  await until(() => pill(host).title.includes("Claude"));
   expect(engines(await openModels(host))).toEqual(["Claude", "Codex"]);
 });

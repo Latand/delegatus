@@ -1,5 +1,11 @@
 # Team workspaces: what a workspace is, and how far isolation can go
 
+**Where the sidebar differs now.** The header chip with its menu and the
+sections of the All view (D1 to D3 of the desktop table) gave way to the filter
+at the head of the project list: `docs/design/navigation-rewrite/README.md`.
+The rule for what a workspace shows, the Team page and the phone are as
+described here.
+
 Status: research, 2026-10-20, read-only design stage. Nothing here is built;
 the operator chooses first. Every code claim was checked against `main` at
 `144c87e12` (the worktree's starting commit). The companion deliverables are a
@@ -627,7 +633,7 @@ no-store` from `teamJson`. None of them is added to the gate's sign-in list
 
 | Route | Who | Body / query | Answer |
 |---|---|---|---|
-| `GET /api/team/workspaces` (`workspaces/route.ts`) | solo: anyone; team: `requireMember` | `?catalog=1` adds `catalog` | `WorkspacesView`; `canManage` is true for the owner |
+| `GET /api/team/workspaces` (`workspaces/route.ts`) | solo: anyone; team: `requireMember` | `?catalog=1` adds `catalog` | `WorkspacesView`; `reader` is the caller, whom the browser compares a saved board with, and `canManage` is true for the owner |
 | `POST /api/team/workspaces` | `requireOwner` | `{ id, name, color?, projects?: string[] }` | `201 { workspace }`. A replay with the same `id` and the same name answers `200` with the stored row, so a lost answer retried with its key does not create a second workspace (rule 15). The same `id` with another name is `409 id_taken` |
 | `PATCH /api/team/workspaces/[id]` (`workspaces/[id]/route.ts`) | `requireOwner` | `{ name?, color? }` | `{ workspace }` |
 | `DELETE /api/team/workspaces/[id]` | `requireOwner` | none | `{ ok: true, deleted: boolean }`; `409 workspace_not_empty`; deleting an id that is already gone answers `deleted: false` |
@@ -1006,6 +1012,66 @@ chat scoping: it covers the chats the agent route serves. Once a conversation
 leaves the seat map, its launch marker (`workspace.fromMessage`) restores
 ordinary message-authority resolution. Ordinary conversations continue to use
 their launch binding or latest admitted member, including revocation checks.
+
+The owner's Telegram connector (the `telegram` MCP server and its token) follows
+the same authority at every host start: launch, message wake, boot re-host and
+account migration (`src/lib/runtime/telegramAuthority.ts`). A conversation whose
+current authority is a teammate, or cannot be read, starts without the server
+and the token. Its durable grant stays, so the next start the owner causes has
+both. An installation-owned seat keeps the connector whoever writes. For this
+decision alone, resolution also ends at a current installation seat it meets
+among the ancestors: a teammate's message to the seat does not take the
+connector from the seat's granted agents, while one written to such an agent
+does. Their project reach keeps the ordinary ancestry rule above. An engine
+that already runs with the connector never takes a teammate's turn: once idle it
+is restarted without it. A teammate's answer to its open question or tool
+request is refused, and so is a teammate's queued message the owner has written
+after. A member cannot designate a conversation that holds the connector as
+their seat.
+
+A signed-in person's message, queue entry and answer are named by their session,
+whatever Fetch Metadata the request carries. An answer keeps its author in the
+journal, so one still waiting when the owner writes is refused as well. An
+answer journaled without an author is judged by the conversation's latest author.
+
+An agent's message carries the authority of the turn that wrote it
+(`turnWorkspacePrincipal`): a teammate's while that turn may hold a teammate's
+input, even after the owner has queued or steered in a message of their own.
+Whatever the turn launches or creates is bound the same way (agents, pipelines,
+a rotated seat), and it reaches none of the owner's voice connectors, relay
+clones or relay requester enrolment. An installation seat's turn is its own. When
+the authority is a teammate's, or cannot be read, the message counts as the teammate's
+own: `admitAgentInput` records it on the recipient before a host is started and
+marks the message or answer, so the next agent down the chain inherits it. Every message
+delivery and Codex queue entry passes that admission, and the delivery fence
+resolves the sender again at dispatch.
+
+A teammate's input never enters Codex's own queue, whether or not the agent holds
+the Telegram grant. Codex starts a retained entry itself, after a turn or a
+restart, with no Delegatus write that could record whose turn it is. Delegatus
+keeps the input until the conversation is idle and then opens the teammate's own
+turn with it, once and in order. Until then the queue panel and the receipt say
+that it waits for the current turn to end. The owner can still steer, interrupt
+or replace that turn, while messages that would open a turn wait behind the held
+one. If the agent's host is gone, after a Delegatus restart for example, the held
+input brings it back as an ordinary send does. An account switch carries it to
+the successor. Stopping the agent, or a host that cannot be recovered, ends it
+with a reason. A teammate's edit of an entry Codex already holds is refused.
+
+A continuation carries the authority of the turn it resumes. Who wrote last does
+not say whose turn is running, because the owner can steer into a teammate's.
+The team store therefore keeps, for each conversation, whether its newest turn
+may hold a teammate's input: set when that input is admitted and again when it
+is written to the engine, cleared when the owner or an agent of theirs opens a
+turn of their own or writes to an engine that takes no teammate's input. A turn cut by a restart, a release, the paid-credit guard or a Turbo speed change
+reads that record before a host starts for its continuation. Where a teammate
+gave input, they become the latest author again, so the host starts without the
+connector, and the continuation is marked as a teammate's input. The team store
+keeps that answer under the cut's id. The owner's next own message restores the connector. A cut turn only
+the owner drove, and an installation seat's, resume with it. Unreadable or
+unrecorded authorship counts as a teammate's, and so does an owner's message the
+engine started itself behind a teammate's turn, which Delegatus did not write as
+a new turn.
 
 `publish_prototype_review` and `read_prototype_review` also pass through their
 HTTP workspace fence. Taskless form routes resolve their project from the

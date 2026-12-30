@@ -512,9 +512,10 @@ test("a reply withdraws the quota retry card promise before a far-future reset",
 });
 
 
+// Failover to another account is Codex-only since the operator decision of 2026-12-19.
 test("a reply during fresh target termination cancels failover before replacement", async () => {
-  const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000);
-  f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed", home: "/account-b", transcriptRoot: "/account-b/sessions", env: { NODE_ENV: "test" } } });
+  const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000);
+  f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: "/account-b", transcriptRoot: "/account-b/sessions", env: { NODE_ENV: "test" } } });
   const options: unknown[] = [];
   f.h.ports.stopStageAgent = async (_target, option) => {
     options.push(option);
@@ -531,10 +532,12 @@ test("a reply during fresh target termination cancels failover before replacemen
 
 
 
-for (const engine of ["claude", "codex"] as const) {
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+for (const engine of ["codex"] as const) {
   for (const paneAlive of [false, null]) {
     test(`${engine} idle-only provider failover observes pane liveness=${paneAlive} without killing it`, async () => {
-      const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded",
+      const f = await providerRecoveryHarness(engine, "usage_limit_exceeded",
         "You've hit your session limit", 120_000);
       const lane = loadPipelines()[0]!;
       lane.runs[0]!.attempts[0]!.paneId = "%recorded-stage";
@@ -572,7 +575,7 @@ for (const engine of ["claude", "codex"] as const) {
     });
   }
   test(`${engine} provider failover preserves an answered pane after registry absence`, async () => {
-    const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded",
+    const f = await providerRecoveryHarness(engine, "usage_limit_exceeded",
       "You've hit your session limit", 120_000);
     const lane = loadPipelines()[0]!;
     lane.runs[0]!.attempts[0]!.paneId = "%recorded-stage";
@@ -601,9 +604,11 @@ for (const engine of ["claude", "codex"] as const) {
 }
 
 
-for (const engine of ["claude", "codex"] as const) {
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+for (const engine of ["codex"] as const) {
   test.each(["tier", "prompt", "host"] as const)(`${engine} unreserved target %s failure preserves the source reset`, async cause => {
-    const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 120_000);
+    const f = await providerRecoveryHarness(engine, "usage_limit_exceeded", "You've hit your session limit", 120_000);
     f.h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT];
     f.h.ports.resolveProjectSpawn = (_engine, request) => {
       const target = [LIMITED_ACCOUNT, SPARE_ACCOUNT].find(id => !request.unavailableIds?.includes(id));
@@ -631,13 +636,14 @@ for (const engine of ["claude", "codex"] as const) {
 }
 
 
+// Failover to another account is Codex-only since the operator decision of 2026-12-19.
 test.each([false, true])("fresh quota target preflight failure retains reset retry only before reservation=%s", async reserved => {
-  const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000);
-  f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed", home: "/account-b", transcriptRoot: "/account-b/sessions", env: { NODE_ENV: "test" } } });
+  const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000);
+  f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: "/account-b", transcriptRoot: "/account-b/sessions", env: { NODE_ENV: "test" } } });
   const baseSpawn = f.h.ports.spawnAgent;
   f.h.ports.spawnAgent = async (input, onReserved) => {
     if (reserved) await baseSpawn(input, onReserved);
-    throw new (await import("@/lib/accounts/manager")).AccountAuthenticationRequiredError("claude", SPARE_ACCOUNT);
+    throw new (await import("@/lib/accounts/manager")).AccountAuthenticationRequiredError("codex", SPARE_ACCOUNT);
   };
   for (let n = 0; n < 3; n++) await tickPipelines([], f.h.ports);
   const lane = loadPipelines()[0]!;

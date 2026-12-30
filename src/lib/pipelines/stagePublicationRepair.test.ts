@@ -59,11 +59,23 @@ test.each(["declined", "deadline", "second refusal"])("an unrepairable publicati
 
 test("publication repair can rewrite its own refused metadata without restoring the refused commit as a parent", async () => {
   const h = fixture();
+  const { prepareStageGitGuard, stageGitReceiptDirectory } = await import("@/lib/git/stageAttemptGuard");
+  const { agentPublicationIdentityEnv } = await import("@/lib/git/agentPublicationIdentity");
   try {
+    const identity = agentPublicationIdentityEnv(process.env);
+    h.git("commit", "-q", "--amend", "--no-edit", `--author=${identity.GIT_AUTHOR_NAME} <${identity.GIT_AUTHOR_EMAIL}>`);
+    h.accepted = h.git("rev-parse", "HEAD");
+    const lane = h.current();
+    lane.lastPassedCommit = h.accepted;
+    lane.runs[0]!.attempts[0]!.launchId = "metadata-producer"; savePipelines([lane]);
+    const guard = await prepareStageGitGuard("metadata-producer", h.repo, h.ports.exec, h.ports.now(), async () => {});
     fs.writeFileSync(h.hook, "#!/bin/sh\ntest \"$(git log -1 --format=%s)\" = 'safe metadata' && exit 0\necho 'identity check refused the accepted commit message' >&2\nexit 1\n", { mode: 0o700 });
     await h.tick();
     expect(h.requests).toHaveLength(1);
-    h.git("commit", "-q", "--amend", "-m", "safe metadata");
+    const amended = await h.ports.exec("git", ["commit", "-q", "--amend", "-m", "safe metadata"], h.repo,
+      { ...guard, ...agentPublicationIdentityEnv({ ...process.env, ...guard }) });
+    expect(amended.code, amended.stderr).toBe(0);
+    expect(fs.existsSync(path.join(stageGitReceiptDirectory("metadata-producer"), "commits", h.git("rev-parse", "HEAD")))).toBe(true);
     h.endTurn(); await h.tick();
     expect(h.current().state).toBe("completed");
     expect(h.current().lastPassedCommit).toBe(h.git("rev-parse", "HEAD"));

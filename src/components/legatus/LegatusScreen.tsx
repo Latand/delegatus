@@ -33,6 +33,7 @@ import { LegatusIncident } from "./LegatusIncident";
 import { LegatusAutonomy, LegatusSeatLines } from "./LegatusSeatLines";
 import { OrchestratorGrid } from "./OrchestratorGrid";
 import { startLegatus, useLegatusScreen, type LegatusScreenState } from "./useLegatusScreen";
+import { SidebarRestore } from "@/components/navigation/SidebarRestore";
 
 /*
  * The Legatus screen (docs/design/legatus/build-plan.md, slice 4; accepted
@@ -382,10 +383,13 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
       <div className="kb flex h-full min-h-0 min-w-0 flex-1 flex-col" data-legatus-screen={state} aria-label={t("legatus.screenAria")}>
         <DashboardBar
           lead={() => (
+            <>
+            <SidebarRestore />
             <h1 data-bar-whole="" className="m-0 flex min-w-0 items-center gap-1.5 text-body font-bold text-primary">
               <span className="truncate">{t("legatus.title")}</span>
               <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={18} /></span>
             </h1>
+            </>
           )}
           status={null}
           find={null}

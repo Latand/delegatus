@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { summarizePipeline } from "@/components/kanban/pipelineSummary";
+import { emptyRepositoryEntry, updateForgeCache } from "@/lib/forge/cache";
 import { buildPipeline } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -88,6 +89,8 @@ test("a row past the bounds is dropped alone: nine stages, 4 097 bytes, a fail e
   expect(decodeLaneRow({ ...good, g: [{ ...good.g[0], f: { to: "nowhere", max: 2, u: 0 } }] }, projects)).toBeNull();
   expect(decodeLaneRow({ ...good, g: [{ ...good.g[0], st: "exploded" }] }, projects)).toBeNull();
   expect(decodeLaneRow({ ...good, s: "draft" }, projects)).toBeNull();
+  expect(decodeLaneRow({ ...good, unpublished: 1 }, projects)).toBeNull();
+  expect(decodeLaneRow({ ...good, s: "completed", unpublished: "1" }, projects)).toBeNull();
   expect(decodeLaneRow({ ...good, p: `repo-${"c".repeat(32)}` }, projects)).toBeNull();
   expect(decodeLaneRow({ ...good, g: [{ id: "a", st: "passed" }, { id: "a", st: "passed" }] }, projects)).toBeNull();
   expect(decodeLaneRow({ ...good, tk: [] }, projects)).toBeNull();
@@ -102,6 +105,42 @@ test("a row past the bounds is dropped alone: nine stages, 4 097 bytes, a fail e
 
 const file = (n: number) => ({ conversationId: `conversation_${n}`, project, path: `/sandbox/${n}.jsonl`, title: "PROMPT", engine: "claude", model: "claude-opus-5", proc: "running", activity: "live",
   mtime: Math.floor(Date.now() / 1000), lastAgentWorkAt: Date.now(), pendingQuestion: null, waitingInput: null }) as unknown as FileEntry;
+
+test("a matching external merge alone clears the owner's publication wait on a synced card", () => {
+  const at = "2026-09-25T10:00:00Z";
+  const repository = "acme/widgets";
+  const source = lane("5e0a41c2", [taskId(1)], "completed", [
+    { id: "build", role: "builder", attempt: "passed" },
+  ], Date.parse(at));
+  source.publication = "internal";
+  source.baseRef = "b".repeat(40);
+  source.lastPassedCommit = "a".repeat(40);
+  source.workLinks = [{ kind: "pr", repository, number: 7, addedAt: at, addedBy: "operator" }];
+  const tasks = [task(1)], pipelines = [source];
+  const feed = new AgentFeed("lane-publication", () => null, () => tasks, () => pipelines, () => owns);
+  const id = "publication-receiver";
+  const setState = (state: "merged" | "draft") => updateForgeCache(cache => {
+    cache.repositories[repository] = { ...emptyRepositoryEntry(), canonical: repository, prs: {
+      "7": { state, headRefOid: source.lastPassedCommit, url: `https://github.com/${repository}/pull/7`, headRefName: "topic", createdAt: at, checkedAt: at, closes: [] },
+    } };
+  });
+  try {
+    setState("draft");
+    const first = feed.page(null, projects);
+    expect(acceptAgents(id, { ...first, cursor: encodeCursor(first.cursor) }, projects)).toBe(true);
+    expect(receivedLaneRows(id)[0]).toMatchObject({ s: "completed", unpublished: 1 });
+    expect(feed.page(first.cursor, projects).rows).toBeUndefined();
+    setState("merged");
+    const delta = feed.page(first.cursor, projects);
+    expect(delta.rows).toHaveLength(1);
+    expect(acceptAgents(id, { ...delta, cursor: encodeCursor(delta.cursor) }, projects)).toBe(true);
+    expect(receivedLaneRows(id)[0]).toEqual(expect.objectContaining({ s: "completed" }));
+    expect(receivedLaneRows(id)[0]).not.toHaveProperty("unpublished");
+    expect(feed.page(null, projects).rows).toEqual(delta.rows);
+  } finally {
+    updateForgeCache(cache => { delete cache.repositories[repository]; });
+  }
+});
 
 test("lanes share the agents part: one changed stage is one row, a lane that leaves is one marker, and a quiet pipeline write sends nothing", () => {
   let pipelines = [three("5e0a41c2", [taskId(1)])];

@@ -8,7 +8,6 @@ import { useLocale } from "@/lib/i18n";
 import { Z } from "@/components/layers";
 import { relativeTime } from "@/components/team/ui";
 
-import { OPEN_LINKED_SETTINGS_EVENT } from "./openLinkedSettings";
 import { LinkConnectForm } from "./LinkConnectForm";
 import { LinkCopyButton } from "./LinkCopyButton";
 import { LinkStep } from "./LinkStep";
@@ -482,14 +481,4 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
       </section>
     </div>
   );
-}
-
-export function LinkedSettingsHost() {
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    const onOpen = () => setOpen(true);
-    window.addEventListener(OPEN_LINKED_SETTINGS_EVENT, onOpen);
-    return () => window.removeEventListener(OPEN_LINKED_SETTINGS_EVENT, onOpen);
-  }, []);
-  return open ? <LinkedSettingsDialog onClose={() => setOpen(false)} /> : null;
 }

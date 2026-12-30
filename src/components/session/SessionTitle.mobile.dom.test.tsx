@@ -155,7 +155,12 @@ async function mount(files: FileEntry[]): Promise<{ host: HTMLElement; root: Roo
   const root = createRoot(host as unknown as HTMLElement);
   roots.add(root);
   flushSync(() => root.render(view(files)));
-  await settle(root, view(files));
+  // Let React finish the deferred reader without interrupting it with another render.
+  const deadline = performance.now() + 2_000;
+  while (!host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')) {
+    if (performance.now() >= deadline) throw new Error("Phone reader did not mount");
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
   return { host: host as unknown as HTMLElement, root };
 }
 

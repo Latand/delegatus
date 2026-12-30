@@ -1,6 +1,6 @@
 import { stageDigest } from "./stageDigest";
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { stageExecution, cloudPollDelay, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, isCloudStageAttempt,
+import { CLAUDE_SUBMISSION_FORMAT, stageExecution, cloudPollDelay, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, isCloudStageAttempt,
   validCloudTaskReference, validCloudThreadReference, type CloudStageAttempt, type CloudStageClient } from "./cloudStage";
 import type { PipelineStage } from "./types";
 
@@ -69,7 +69,12 @@ describe("durable cloud attempts", () => {
       { ...reserved, phase: "failed", error: "Cloud unavailable", failures: 3, accountId: "account-a", fallbackEligible: true,
         fallback: { at: reserved.nextPollAt, reason: "Cloud unavailable" } },
       { ...reserved, ...reference, phase: "completed", result: { output: "Built", verdict: { status: "pass", findings: [] } },
-        patch: { digest: "b".repeat(64), tree: "c".repeat(40), applying: true, applied: true } }]) {
+        patch: { digest: "b".repeat(64), tree: "c".repeat(40), applying: true, applied: true } },
+      { ...reserved, ...reference, phase: "failed", error: "Cloud operation timed out", save: { failures: 2, nextAt: reserved.nextPollAt, completed: true } },
+      { ...reserved, ...reference, phase: "failed", error: "Cloud gone", save: { failures: 3, offline: 3, nextAt: reserved.nextPollAt, ended: "offline" } },
+      { ...reserved, ...reference, phase: "polling", observed: { state: "pending", at: reserved.nextPollAt } },
+      // Written by an earlier build of this branch; still readable.
+      { ...reserved, ...reference, phase: "polling", patch: { digest: "b".repeat(64), tree: "c".repeat(40), source: "provider-record" } }]) {
       expect(isCloudStageAttempt(JSON.parse(JSON.stringify(value)))).toBe(true);
     }
   });
@@ -78,7 +83,9 @@ describe("durable cloud attempts", () => {
       { phase: "failed" }, { polls: -1 }, { polls: 0.5 }, { headSha: "bad" }, { deadlineAt: "bad" },
       { nextPollAt: "bad" }, { taskId: "id", taskUrl: null }, { model: 3 },
       { ...reference, taskUrl: "http://example.com/task" }, { result: { verdict: "pass" } }, { fallback: { at: "bad", reason: "x" } }, { failures: 4 },
-      { patch: { digest: "bad", tree: "a".repeat(40) } }, { fallbackEligible: "yes" }, { failureConfirmed: "yes" }, { submissionUnresolved: "yes" }]) {
+      { patch: { digest: "bad", tree: "a".repeat(40) } }, { fallbackEligible: "yes" }, { failureConfirmed: "yes" }, { submissionUnresolved: "yes" },
+      { save: { failures: -1, nextAt: reserved.nextPollAt } }, { save: { failures: 1, nextAt: "bad" } }, { save: { failures: 1, nextAt: reserved.nextPollAt, ended: 3 } }, { save: { failures: 1, nextAt: reserved.nextPollAt, completed: "yes" } }, { save: { failures: 1, nextAt: reserved.nextPollAt, offline: 0 } },
+      { observed: { state: "running", at: reserved.nextPollAt } }, { observed: { state: "pending", at: "bad" } }]) {
       expect(isCloudStageAttempt({ ...reserved, ...change })).toBe(false);
     }
   });
@@ -138,7 +145,8 @@ test("claude-cloud admits Claude read-only and builder stages with a bound model
 test("Claude submission journals and recovery decisions round-trip through the durable reader", () => {
   const journal = { nonce: "a".repeat(32), startedAt: Date.UTC(2026, 10, 1), sent: ["b".repeat(64)] };
   for (const claudeSubmission of [journal, { ...journal, sessionId: "cse_fixture", sending: { digest: "c".repeat(64), token: "d".repeat(32), final: true } },
-    { ...journal, sessionId: "cse_fixture", lastToken: "d".repeat(32), complete: true }]) {
+    { ...journal, sessionId: "cse_fixture", lastToken: "d".repeat(32), complete: true },
+    { ...journal, format: CLAUDE_SUBMISSION_FORMAT }, { ...journal, format: CLAUDE_SUBMISSION_FORMAT + 1 }]) {
     for (const state of ["running", "found", "absent", "unknown"]) {
       const cloud = { ...reserved, phase: "submitting", claudeSubmission, submissionUnresolved: true,
         submissionRecovery: { state, deadlineAt: reserved.deadlineAt }, submissionAbandoned: { at: reserved.nextPollAt, reason: "Explicit local retry" } };
@@ -146,7 +154,8 @@ test("Claude submission journals and recovery decisions round-trip through the d
     }
   }
   for (const claudeSubmission of [{ ...journal, nonce: "bad" }, { ...journal, sent: ["bad"] }, { ...journal, sent: Array(101).fill("b".repeat(64)) },
-    { ...journal, startedAt: -1 }, { ...journal, sessionId: "bad" }, { ...journal, complete: true }, { ...journal, sending: { digest: "bad" } }]) {
+    { ...journal, startedAt: -1 }, { ...journal, sessionId: "bad" }, { ...journal, complete: true }, { ...journal, sending: { digest: "bad" } },
+    ...[0, -1, 2.5, "2", null, 2 ** 53].map(format => ({ ...journal, format }))]) {
     expect(isCloudStageAttempt({ ...reserved, claudeSubmission })).toBe(false);
   }
   expect(isCloudStageAttempt({ ...reserved, submissionRecovery: { state: "retry", deadlineAt: reserved.deadlineAt } })).toBe(false);

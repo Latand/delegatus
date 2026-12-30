@@ -1,5 +1,6 @@
 "use client";
 
+import { allowSharedAudio } from "@/lib/audio/session";
 import { playSound, soundGraphFor, type SmallSoundId } from "@/lib/audio/synth";
 
 /**
@@ -85,8 +86,12 @@ export function hasLiveFeed(conversationId: string): boolean {
 
 let ctx: AudioContext | null = null;
 
+export function resetSharedAudioForTests(): void {
+  ctx = null;
+}
+
 function audioCtx(): AudioContext | null {
-  if (typeof window === "undefined") return null;
+  if (typeof window === "undefined" || !allowSharedAudio()) return null;
   if (!ctx) {
     const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return null;

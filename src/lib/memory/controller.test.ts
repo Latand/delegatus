@@ -188,7 +188,7 @@ for (const mode of ["delayed input", "delayed body", "delayed confirmation", "co
       const offers = offeredMemoryForTranscript(transcript);
       expect(offers[reloaded[0].requestId]).toEqual(["Widget parser"]);
       const feed = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-      const entries = feed.feed(fs.readFileSync(transcript, "utf8").trim().split("\n"), 0, false).items;
+      const entries = feed.feed(fs.readFileSync(transcript, "utf8").trim().split("\n"), 0).items;
       const lookup = provenanceLookupFor({ memoryOffers: offers }, entries.map(entry => entry.item));
       expect(lookup.memoryFor!(entries.find(entry => entry.item.kind === "user")!.item)).toEqual(["Widget parser"]);
     }
@@ -436,6 +436,8 @@ for (const mode of ["unproven authorship", "expired deadline", "agent delivery",
   globalThis.fetch = (() => { throw Error("No provider call expected"); }) as unknown as typeof fetch;
   expect(await prepareForHook(request, input)).toBe("");
   expect(memoryIndex().injectionActivity().skipped).toBe(mode === "agent delivery" || mode === "no capability" ? 0 : 1);
+  // A request that reached the Viewer after the hook's own window has a reason of its own: no memory work had started.
+  if (mode === "expired deadline") expect(memoryIndex().lastTurn(projectInfoFromCwd(root)!.project)).toBe("late");
 });
 
 for (const oldKey of ["directory", "local repository", "path", "alias", "unlinked deleted directory", "unlinked deleted path", "aliased deleted directory", "aliased deleted path"] as const) for (const sourceEngine of ["claude", "codex"] as const) test(`Claude seat operator hook selects ${sourceEngine} (${oldKey}) memories after a relay with old folder keys and no asks store`, async () => {
@@ -533,7 +535,7 @@ for (const oldKey of ["directory", "local repository", "path", "alias", "unlinke
     const names = offeredMemoryForTranscript(transcript);
     expect(names["fixture-current"]).toHaveLength(expectedCandidates); expect(names["fixture-relay"]).toBeUndefined();
     const feed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-    const items = feed.feed(fs.readFileSync(transcript, "utf8").trim().split("\n"), 0, false).items.map(e => e.item);
+    const items = feed.feed(fs.readFileSync(transcript, "utf8").trim().split("\n"), 0).items.map(e => e.item);
     expect(provenanceLookupFor({ memoryOffers: names }, items).memoryFor!(items.find(i => i.kind === "sysmsg" && i.deliveredMessage?.engineMessageId === "fixture-current")!)).toHaveLength(expectedCandidates);
     expect(memoryIndex().lastTurn(project)).toBe("delivered");
     // Codex's default operator envelope also occurs on delegated starts. The

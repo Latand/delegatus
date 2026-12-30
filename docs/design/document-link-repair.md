@@ -1,5 +1,10 @@
 # Repair document links in agent messages
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 Originating requirement, 2026-10-30: make document links in agent messages reliably open the intended file, adjusting link guidance or the opening behavior as needed.
 
 The operator repeated the requirement on 2026-11-05: an agent's document link opens a 404 in another window. Open the intended file through authenticated Delegatus on desktop and phone. The full incident quote, source identities, destinations and provenance remain in the private task and primary transcripts. This brief uses neutral examples throughout.

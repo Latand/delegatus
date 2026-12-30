@@ -165,25 +165,24 @@ test("the memory frame's example rules fit the product's limits in both language
   }
 });
 
-test("the new sections' fallback text is the English copy", () => {
+test("the later sections' and the release note's fallback text is the English copy", () => {
   const { en } = strings();
   const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
-  for (const key of Object.keys(en).filter((name) => /^(auto|mem|use)\.(title|c\d|tab\d|note)$/.test(name))) {
+  for (const key of Object.keys(en).filter((name) => /^(auto|mem|news|use)\.(title|c\d|tab\d|note)$/.test(name))) {
     expect(html, key).toContain(`data-i18n="${key}">${en[key]}<`);
   }
 });
 
-test("both app downloads link to one official release and name their platform and file", () => {
+test("both app downloads link to the newest-release routes and name their platform and file", () => {
   const { en, uk } = strings();
   const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
   const links = Object.fromEntries([...html.matchAll(/data-download="(\w+)" href="([^"]+)"/g)].map((match) => [match[1]!, match[2]!]));
   expect(Object.keys(links).sort()).toEqual(["deb", "mac"]);
-  const shown = /\/releases\/download\/v(\d+\.\d+\.\d+)\//.exec(links.mac ?? "")?.[1];
-  expect(shown).toMatch(/^\d+\.\d+\.\d+$/);
-  const release = `https://github.com/Latand/delegatus/releases/download/v${shown}/`;
-  /* The names publish.yml attaches; a copy of an installer elsewhere would break the prefix. */
-  expect(links.mac).toBe(`${release}Delegatus-${shown}-mac.dmg`);
-  expect(links.deb).toBe(`${release}delegatus_${shown}_all.deb`);
+  /* landing/worker.ts redirects both; a release number in the page would go stale. */
+  expect(links).toEqual({ mac: "/download/mac", deb: "/download/deb" });
+  expect(html).not.toContain("/releases/download/");
+  /* The footer shows a version only once npm has named it. */
+  expect(html).toContain('<span hidden><span data-i18n="foot.version">version</span> <span class="num" data-version></span></span>');
   /* A no-break space keeps each format with its platform when the label wraps. */
   expect(en["app.mac"]).toBe("Download for macOS\u00a0(.dmg)");
   expect(en["app.deb"]).toBe("Download for Debian/Ubuntu\u00a0(.deb)");

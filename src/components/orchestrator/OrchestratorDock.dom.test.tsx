@@ -176,7 +176,7 @@ test("dock and preview sheet share ONE budget: the board keeps 320px at every de
      defaults. The sheet is the half that yields — it opens at 560 and the dock
      is a surface the operator sized — so the board lands exactly on its floor
      instead of the 192px it used to get. */
-  expect(sheetWidth(1_440, RAIL_WIDTH + DEFAULT_WIDTH)).toBe(432);
+  expect(sheetWidth(1_440, RAIL_WIDTH + DEFAULT_WIDTH)).toBe(440);
   expect(visibleBoard(1_440, DEFAULT_WIDTH)).toBe(MIN_BOARD);
 
   /* Wider viewports need no yielding at all: the sheet keeps its full width. */
@@ -217,7 +217,7 @@ test("the dock publishes the row it occupies, live through a drag, and gives it 
   const handle = host.querySelector("[data-orchestrator-dock-resize]") as unknown as HTMLElement;
   flushSync(() => handle.dispatchEvent(new dom.MouseEvent("pointerdown", { bubbles: true }) as unknown as Event));
   Object.defineProperty(dom, "innerWidth", { value: 1_920, configurable: true });
-  flushSync(() => dom.dispatchEvent(Object.assign(new dom.Event("pointermove"), { clientX: 848 })));
+  flushSync(() => dom.dispatchEvent(Object.assign(new dom.Event("pointermove"), { clientX: RAIL_WIDTH + 600 })));
   expect(leftShellInset()).toBe(RAIL_WIDTH + 600);
   expect(visibleBoard(1_920, 600)).toBeGreaterThanOrEqual(MIN_BOARD);
   flushSync(() => dom.dispatchEvent(new dom.Event("pointerup")));

@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { loginServiceHost, renderLoginService, runServiceCommand, serviceEnvironment, SERVICE_MARKER } from "./login-service.mjs";
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
-import { managerConfigHome } from "./service-manager.mjs";
-import { readStartIdentity } from "./self-update-supervisor.mjs";
+import { consumeRestartIntent, restartIntentFile, stopKeepsAgents } from "./restart-intent.mjs";
+import { managerConfigHome, serviceCommand } from "./service-manager.mjs";
+import { currentBootEpoch, readStartIdentity } from "./self-update-supervisor.mjs";
 import { detectWsl, detectWslKind } from "./wsl-environment.mjs";
 import { keepaliveScript } from "./wsl-service.mjs";
 
@@ -54,6 +55,7 @@ function fixture(platform: "linux" | "darwin" = "linux") {
       if (cmd === "start") manager.active = "active";
       if (cmd === "reset-failed") manager.active = "inactive";
       if (cmd === "disable") { manager.enabled = "disabled"; manager.active = "inactive"; }
+      if (cmd === "stop") manager.active = "inactive";
       if (cmd === "daemon-reload") {
         manager.priority.clear();
         const activeManagerConfig = managerConfigHome(manager.environment, path.join(home, ".config"));
@@ -79,6 +81,18 @@ function fixture(platform: "linux" | "darwin" = "linux") {
   return { base, root, home, host, file, manager, calls, output, run, mutations };
 }
 
+test.each(["linux", "darwin"] as const)("%s service stop asks its manager to stop the owned service and preserves its installation", async platform => {
+  const f = fixture(platform);
+  expect(await f.run()).toBe(0);
+  const before = readFileSync(f.file, "utf8");
+  f.calls.length = 0;
+  expect(await f.run(["stop"])).toBe(0);
+  expect(f.mutations()).toEqual(platform === "linux"
+    ? [["--user", "stop", "delegatus.service"]] : [["bootout", "gui/501/org.delegatus.server"]]);
+  expect(readFileSync(f.file, "utf8")).toBe(before);
+  expect(f.manager.active).toBe("inactive");
+});
+
 function unitEnvironment(bytes: string) {
   return Object.fromEntries(bytes.split("\n").filter(line => line.startsWith("Environment=")).map(line => {
     const value = line.slice('Environment="'.length, -1).replaceAll("%%", "%").replaceAll("\\\\", "\\");
@@ -86,17 +100,24 @@ function unitEnvironment(bytes: string) {
   }));
 }
 
-test("service commands refuse a checkout before launcher startup", () => {
+test("service commands refuse a checkout before launcher startup", async () => {
   const f = fixture();
   mkdirSync(path.join(f.root, "bin"));
   for (const name of readdirSync("bin").filter(name => name.endsWith(".mjs"))) copyFileSync(path.join("bin", name), path.join(f.root, "bin", name));
   writeFileSync(path.join(f.root, "package.json"), "{}");
   writeFileSync(path.join(f.root, ".git"), "gitdir: fixture");
+  // Always exercise the checkout guard as an ordinary login user. The
+  // actual CLI may refuse its root or container caller even earlier.
+  expect(await f.run()).toBe(1);
+  expect(f.output.join("\n")).toContain("checkout");
+  expect(f.calls).toEqual([]);
+  expect(existsSync(f.file)).toBe(false);
   const result = spawnSync(process.execPath, [path.join(f.root, "bin/cli.mjs"), "service", "install"], {
     env: { ...process.env, LLV_LANG: "en" }, encoding: "utf8",
   });
   expect(result.status).toBe(1);
-  expect(result.stdout + result.stderr).toContain("checkout");
+  const caller = loginServiceHost();
+  expect(result.stdout + result.stderr).toContain(caller.uid === 0 ? "without sudo" : caller.container ? "container's restart policy" : "checkout");
   expect(result.stdout + result.stderr).not.toContain("Unknown option");
 });
 
@@ -503,13 +524,72 @@ for (const name of ["LLV_STATE_DIR", "DELEGATUS_STATE_DIR", "XDG_CONFIG_HOME", "
   expect(f.calls).toEqual([]); expect(existsSync(f.file)).toBe(false);
 });
 
+test.each(["linux", "darwin"] as const)("%s refuses a configuration restart for another launcher", async platform => {
+  const f = fixture(platform);
+  expect(await f.run()).toBe(0);
+  const config = cliRuntimeHostConfig(f.root, { env: f.host.env, home: f.home });
+  const dir = path.join(config.stateDirectory, "self-update");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, `launcher-${config.installId}.json`), JSON.stringify({ socket: config.socketPath,
+    launcher: { pid: 999999, startIdentity: "stale", bootEpoch: "old" } }));
+  f.calls.length = 0;
+  expect(await f.run(["restart"])).toBe(1);
+  expect(f.mutations()).toEqual([]);
+  expect(readdirSync(dir)).toHaveLength(1);
+});
+
+for (const platform of ["linux", "darwin"] as const) for (const outcome of ["interrupted", "truncated", "refused"] as const) {
+  test(`${platform} restart keeps its intent when the manager client is ${outcome}`, async () => {
+    const f = fixture(platform);
+    expect(await f.run()).toBe(0);
+    f.manager.active = "active";
+    const config = cliRuntimeHostConfig(f.root, { env: f.host.env, home: f.home });
+    const dir = path.join(config.stateDirectory, "self-update");
+    mkdirSync(dir, { recursive: true });
+    const launcher = { pid: process.pid, startIdentity: readStartIdentity(process.pid), bootEpoch: currentBootEpoch() };
+    const record = path.join(dir, `launcher-${config.installId}.json`);
+    writeFileSync(record, JSON.stringify({ socket: config.socketPath, launcher }));
+    const answer = f.host.run;
+    const script = { interrupted: "echo submitted; kill -TERM $$", truncated: "head -c 70000 /dev/zero", refused: "exit 1" }[outcome];
+    f.host.run = async (command, args, options) => {
+      if (args.includes("restart") || args[0] === "bootout") return serviceCommand("/bin/sh", ["-c", script]);
+      const result = await answer(command, args, options);
+      return { ...result, stdout: args[0] === "list" ? `{ "PID" = ${process.pid}; }`
+        : args.includes("delegatus.service") ? `${result.stdout}MainPID=${process.pid}\n` : result.stdout };
+    };
+    expect(await f.run(["restart"])).toBe(1);
+    expect(consumeRestartIntent(restartIntentFile(record), launcher)?.reason).toBe(outcome === "refused" ? undefined : "configuration");
+  });
+}
+
+test("macOS stop declares a full stop to the launcher launchd boots out", async () => {
+  const f = fixture("darwin");
+  expect(await f.run()).toBe(0);
+  const config = cliRuntimeHostConfig(f.root, { env: f.host.env, home: f.home });
+  const dir = path.join(config.stateDirectory, "self-update");
+  mkdirSync(dir, { recursive: true });
+  const launcher = { pid: process.pid, startIdentity: readStartIdentity(process.pid), bootEpoch: currentBootEpoch() };
+  const record = path.join(dir, `launcher-${config.installId}.json`);
+  writeFileSync(record, JSON.stringify({ socket: config.socketPath, launcher }));
+  const answer = f.host.run;
+  let kept: boolean | undefined;
+  f.host.run = async (command, args, options) => {
+    if (args[0] === "bootout") kept = stopKeepsAgents(restartIntentFile(record), launcher, { launchd: () => true }).keep;
+    const result = await answer(command, args, options);
+    return args[0] === "list" ? { ...result, stdout: `{ "PID" = ${process.pid}; }` } : result;
+  };
+  expect(await f.run(["stop"])).toBe(0);
+  expect(kept).toBe(false);
+  expect(f.output.join("\n")).not.toContain("stop --all");
+});
+
 test("changing a running service rewrites and reloads without restarting it", async () => {
   const f = fixture(); await f.run(); f.calls.length = 0;
   const bun = path.join(f.base, "new bun"); writeFileSync(bun, ""); f.host.bun = bun;
   expect(await f.run()).toBe(0);
   expect(f.mutations().map(args => args[1])).toEqual(["daemon-reload"]);
   expect(readFileSync(f.file, "utf8")).toContain(bun);
-  expect(f.output.join("\n")).toContain("next start");
+  expect(f.output.join("\n")).toContain("delegatus service restart");
 });
 
 test("Linux install refuses conflicting retained priority and confirms both loaded units on reinstall", async () => {
@@ -691,9 +771,9 @@ fs.writeFileSync(file, JSON.stringify(value)); process.exit(code);
   writeFileSync(driver, `
 import { loginServiceHost, runServiceCommand } from ${JSON.stringify(path.resolve("bin/login-service.mjs"))};
 import { inspectLoginService } from ${JSON.stringify(path.resolve("bin/login-service-status.mjs"))};
-const host = { ...loginServiceHost(), platform: "darwin", uid: process.getuid(), home: ${JSON.stringify(f.home)}, accountHome: ${JSON.stringify(f.home)}, container: false, temp: ${JSON.stringify(f.host.temp)}, live: () => false, portFree: async () => true };
+const host = { ...loginServiceHost(), platform: "darwin", uid: ${f.host.uid}, home: ${JSON.stringify(f.home)}, accountHome: ${JSON.stringify(f.home)}, container: false, temp: ${JSON.stringify(f.host.temp)}, live: () => false, portFree: async () => true };
 if (process.argv[2] === "doctor") {
-  host.inspect = async file => (await import("node:fs")).existsSync(file) ? "present" : "absent";
+  host.inspect = async file => file === ${JSON.stringify(f.file)} && (await import("node:fs")).existsSync(file) ? "present" : "absent";
   console.log(JSON.stringify(await inspectLoginService(host, new AbortController().signal)));
 } else process.exitCode = await runServiceCommand([process.argv[2]], { root: ${JSON.stringify(f.root)}, host });
 `);

@@ -402,7 +402,13 @@ for (const length of [60 * 1024, 74_999]) test(`F5: internal output of ${length}
     // The writer's real output must always be accepted by its durable reader.
     expect(() => savePipelines([lane])).not.toThrow();
     expect(result).toEqual({ ok: true });
-    expect(loadPipelines().find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh?.summary).toBe("Fix stage passed.");
+    const saved = loadPipelines().find(row => row.id === lane.id)!;
+    expect(saved.delivery!.pendingPullRequestRefresh).toMatchObject({ summary: "Fix stage passed.", summarySource: "stage-summary" });
+    // A pre-upgrade writer could persist the shorter transcript verbatim.
+    const pending = saved.delivery!.pendingPullRequestRefresh!;
+    delete pending.summarySource;
+    pending.summary = producer.output.slice(0, 60 * 1024);
+    savePipelines([saved]);
     expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
     const restarted = await fixtureCommand(["-e", `
       const { loadPipelines, savePipelines } = await import("@/lib/pipelines/store");
@@ -507,7 +513,7 @@ test("a completed lane refreshes its deferred PR body after a process restart", 
     fs.rmSync(replaceMarker, { force: true });
     expect(refused.code, refused.stderr).toBe(0);
     expect(JSON.parse(refused.stdout.trim())).toMatchObject({ state: "completed", owner: deferred.id,
-      publish: "disabled", epoch: deferred.delivery!.epoch, pending: { sha: deferred.publishedCommit },
+      publish: "disabled", epoch: deferred.delivery!.epoch, pending: null,
       successor: { state: "provisioning", owner: "d3e1beef", publish: "enabled", active: true,
         epoch: deferred.delivery!.epoch + 1 } });
     expect(JSON.parse(fs.readFileSync(prFile, "utf8")).patches).toBe(0);

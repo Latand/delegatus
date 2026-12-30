@@ -28,6 +28,7 @@ import {
   type SeatTickRetirementReason,
   type SeatTickSourceGap,
   type SeatTickTelegramFailureShown,
+  type SeatWakeStop,
   type SeatTickWakeCommit,
   type SeatTickWakeReasonKind,
 } from "./types";
@@ -53,6 +54,17 @@ interface SeatTickStateFile {
 
 export function seatTickStatePath(): string {
   return process.env.LLV_SEAT_TICK_STATE_FILE?.trim() || statePath("seat-tick.json");
+}
+
+/** Accepts every episode `seatWakeStop.ts` stores; anything else is dropped. */
+function normalizeSeatWakeStop(value: unknown): SeatWakeStop | undefined {
+  const row = value as SeatWakeStop | null;
+  return row && typeof row === "object" && typeof row.episode === "string" && row.episode
+    && (row.cause === "limit" || row.cause === "sign-in") && typeof row.conversationId === "string"
+    && (row.engine === "claude" || row.engine === "codex") && typeof row.accountId === "string"
+    && Number.isFinite(row.refusedAt) && (row.resetsAt === null || Number.isFinite(row.resetsAt))
+    && (row.phase === "stopped" || row.phase === "resumed") && Number.isFinite(Date.parse(row.phaseAt))
+    && typeof row.operatorTold === "boolean" && typeof row.legatusTold === "boolean" ? row : undefined;
 }
 
 function isoOrNull(value: unknown): string | null {
@@ -128,6 +140,8 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
     announcedDeploys: conversationIds(raw.announcedDeploys),
     /* A plan from before #2030 records no note, so the next wake shows it. */
     ...(typeof raw.autonomyShown === "string" ? { autonomyShown: raw.autonomyShown } : {}),
+    ...(typeof raw.rotationRefusalShown === "string" ? { rotationRefusalShown: raw.rotationRefusalShown } : {}),
+    ...(typeof raw.ordersShown === "string" ? { ordersShown: raw.ordersShown } : {}),
     ...(typeof raw.turboShown === "string" ? { turboShown: raw.turboShown } : {}),
     ...(typeof raw.autonomySummaryFor === "string" ? { autonomySummaryFor: raw.autonomySummaryFor } : {}),
     ...(validFormPage(raw.formPage) ? { formPage: raw.formPage } : {}),
@@ -343,10 +357,13 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
       ? raw.localFinishedLaneCursor : null,
     ...(isoOrNull(raw.wakeDecidedSince) ? { wakeDecidedSince: isoOrNull(raw.wakeDecidedSince) } : {}),
     ...(typeof raw.quotaAlarmPending === "boolean" ? { quotaAlarmPending: raw.quotaAlarmPending } : {}),
+    ...(typeof raw.lateLaunchAlarm === "boolean" ? { lateLaunchAlarm: raw.lateLaunchAlarm } : {}),
     ...(raw.quotaAlarm && typeof raw.quotaAlarm === "object" && "seatEpoch" in raw.quotaAlarm && "reason" in raw.quotaAlarm
       && typeof raw.quotaAlarm.seatEpoch === "number" && Number.isSafeInteger(raw.quotaAlarm.seatEpoch)
       && SEAT_QUOTA_WAIT_REASONS.some(reason => reason === (raw.quotaAlarm as { reason: unknown }).reason)
       ? { quotaAlarm: raw.quotaAlarm as SeatTickProjectState["quotaAlarm"] } : {}),
+    ...(normalizeSeatWakeStop(raw.wakeStop) ? { wakeStop: normalizeSeatWakeStop(raw.wakeStop) } : {}),
+    ...(normalizeSeatWakeStop(raw.authWakeStop) ? { authWakeStop: normalizeSeatWakeStop(raw.authWakeStop) } : {}),
     ...(typeof raw.checkErrorAlarmPending === "boolean" ? { checkErrorAlarmPending: raw.checkErrorAlarmPending } : {}),
     ...(typeof raw.checkErrorAlarmEpisodeActive === "boolean" ? { checkErrorAlarmEpisodeActive: raw.checkErrorAlarmEpisodeActive } : {}),
     ...(Number.isSafeInteger(raw.checkErrorAlarmVersion) && Number(raw.checkErrorAlarmVersion) >= 0 ? { checkErrorAlarmVersion: Number(raw.checkErrorAlarmVersion) } : {}),
@@ -358,6 +375,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
         from: String((raw.catchUpProgress as Record<string, unknown>).from), through: String((raw.catchUpProgress as Record<string, unknown>).through),
         covers: conversationIds((raw.catchUpProgress as Record<string, unknown>).covers),
         ...(typeof (raw.catchUpProgress as Record<string, unknown>).after === "string" ? { after: String((raw.catchUpProgress as Record<string, unknown>).after) } : {}) } } : {}),
+    ...(Array.isArray(raw.itemsShown) ? { itemsShown: conversationIds(raw.itemsShown) } : {}),
     lastWakeAt: isoOrNull(raw.lastWakeAt),
     ...(lastTaskWakeAt ? { lastTaskWakeAt } : {}),
     lastWakeReasons: (Array.isArray(raw.lastWakeReasons) ? raw.lastWakeReasons : [])
@@ -396,6 +414,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     /* Absent on every row from before #2030: a seat remembered as having been
        shown no note is shown it. */
     ...(typeof raw.autonomyShown === "string" ? { autonomyShown: raw.autonomyShown } : {}),
+    ...(typeof raw.ordersShown === "string" ? { ordersShown: raw.ordersShown } : {}),
     ...(typeof raw.turboShown === "string" ? { turboShown: raw.turboShown } : {}),
     ...(typeof raw.autonomySummaryFor === "string" ? { autonomySummaryFor: raw.autonomySummaryFor } : {}),
     ...(noteRevision(raw.noteShown) === undefined ? {} : { noteShown: noteRevision(raw.noteShown) }),
@@ -471,11 +490,16 @@ function readFile(filePath: string): SeatTickStateFile {
 // own clock when work is decided, while the uncredited backlog stays owed.
 export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: number | null): SeatTickProjectState {
   if (row.seatEpoch === seatEpoch) return row;
-  const itemsShown = row.itemsShown?.filter(version => isReminderVersion(version) || version.startsWith(SEAT_AGENDA_VERSION_PREFIX));
+  const itemsShown = row.itemsShown?.filter(version => isReminderVersion(version)
+    || version.startsWith(SEAT_AGENDA_VERSION_PREFIX) || version.startsWith("child-ledger:missing:")
+    || version.startsWith("release-settled:"));
   return {
     ...emptySeatTickState(),
     seatEpoch,
     ...(row.quotaAlarmPending !== undefined ? { quotaAlarmPending: row.quotaAlarmPending } : {}),
+    ...(row.lateLaunchAlarm !== undefined ? { lateLaunchAlarm: row.lateLaunchAlarm } : {}),
+    ...(row.wakeStop ? { wakeStop: row.wakeStop } : {}),
+    ...(row.authWakeStop ? { authWakeStop: row.authWakeStop } : {}),
     ...(row.checkErrorAlarmPending !== undefined ? { checkErrorAlarmPending: row.checkErrorAlarmPending } : {}),
     ...(row.checkErrorAlarmEpisodeActive !== undefined ? { checkErrorAlarmEpisodeActive: row.checkErrorAlarmEpisodeActive } : {}),
     ...(row.checkErrorAlarmVersion !== undefined ? { checkErrorAlarmVersion: row.checkErrorAlarmVersion } : {}),

@@ -194,7 +194,7 @@ test("malformed capability retry adopts structured image limits, and the pill's 
   click(document.querySelector('[data-runtime-popover] [data-runtime-value="model"]')!);
   click(document.querySelector('[data-runtime-popover] [data-runtime-value="codex/gpt-6-astra"]')!);
   await settle();
-  expect(host.querySelector("[data-runtime-pill]")!.textContent).toContain("Codex · 6-Astra");
+  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Codex · 6-Astra");
   expect(sessionStorage.getItem("llvDraftPane:image-retry-structured:engine")).toBe("codex");
   expect((host.querySelector('button[aria-label="Add images to the prompt"]') as HTMLButtonElement).disabled).toBe(false);
 });
@@ -215,7 +215,7 @@ test("the form is the composer alone: no role, directory, select or radio, and t
   expect(host.querySelector('input[type="file"]')!.getAttribute("accept")).toBe("image/*");
   expect(document.activeElement).toBe(host.querySelector("textarea"));
   /* With no tier chosen the face says the engine's default; none is sent. */
-  expect(host.querySelector("[data-runtime-pill]")!.textContent).toContain("Claude · Opus 5.5 · Default");
+  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Claude · Opus 5.5 · Default");
 });
 
 test("Send launches at once in the directory the draft was opened with, with what the pill shows and no role", async () => {
@@ -231,7 +231,7 @@ test("Send launches at once in the directory the draft was opened with, with wha
 
   click(host.querySelector("[data-runtime-pill]")!);
   click(document.querySelector('[data-runtime-popover] [data-runtime-value="tier-high"]')!);
-  expect(host.querySelector("[data-runtime-pill]")!.textContent).toContain("Claude · Opus 5.5 · High");
+  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Claude · Opus 5.5 · High");
   type(host, "Compare the two export screens");
   submit(host);
   await settle();
@@ -269,7 +269,7 @@ test("a restored old-form reviewer draft keeps its prompt and directory and laun
   const host = mount(draftId);
   await settle();
   expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("Review the export change");
-  expect(host.querySelector("[data-runtime-pill]")!.textContent).toContain("Codex · 6-Astra");
+  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Codex · 6-Astra");
   expect(host.querySelectorAll("select, [data-directory-trigger]")).toHaveLength(0);
   submit(host);
   await settle();
@@ -311,7 +311,7 @@ test("a picture with no words opens as the image count alone, with no stand-in t
   const host = mount("picture-only-draft");
   await settle();
   const row = host.querySelector("[data-draft-opening] [data-message-row]")!;
-  expect(row.querySelector("[data-user-bubble]")!.textContent).toBe("1 image");
+  expect(row.querySelector("[data-user-bubble]")!.textContent).toMatch(/^1 image\d\d:\d\d$/);
 });
 
 test("a handoff carries its source and its parent into the launch, and no field comes back for them", async () => {
@@ -324,7 +324,7 @@ test("a handoff carries its source and its parent into the launch, and no field 
 
   /* The source rides in the first message, which is what the new agent reads, and the draft starts on its engine. */
   expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toContain(implementer.path);
-  expect(host.querySelector("[data-runtime-pill]")!.textContent).toContain("Codex");
+  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Codex");
   expect(host.querySelectorAll('select, [role="radio"], input:not([type="file"])')).toHaveLength(0);
   submit(host);
   await settle();
@@ -518,14 +518,14 @@ test("a level the next model does not have goes back to the default, and one it 
   click(pillOf(host));
   click(row("tier-high"));
   pickModel(host, "gpt-6-luna");
-  expect(pillOf(host).textContent).toContain("Codex · 6-Luna · High");
+  expect(pillOf(host).title).toContain("Codex · 6-Luna · High");
 
   pickModel(host, "gpt-6.1-sol");
   click(pillOf(host));
   click(row("tier-ultra"));
-  expect(pillOf(host).textContent).toContain("Codex · 6.1-Sol · Ultra");
+  expect(pillOf(host).title).toContain("Codex · 6.1-Sol · Ultra");
   pickModel(host, "gpt-6-luna");
-  expect(pillOf(host).textContent).toContain("Codex · 6-Luna · Default");
+  expect(pillOf(host).title).toContain("Codex · 6-Luna · Default");
 
   type(host, "Run on Luna");
   submit(host);
@@ -545,7 +545,7 @@ test("a stored level from another model is neither shown nor sent", async () => 
   const host = mount("stale-effort-draft");
   await settle();
 
-  expect(pillOf(host).textContent).toContain("Codex · 6-Luna · Default");
+  expect(pillOf(host).title).toContain("Codex · 6-Luna · Default");
   type(host, "Run on Luna");
   submit(host);
   await settle();
@@ -563,11 +563,11 @@ test("Codex's speed is said and sent for Codex alone", async () => {
   click(pillOf(host));
   click(row("speed"));
   click(row("fast"));
-  expect(pillOf(host).textContent).toContain("Fast");
+  expect(pillOf(host).title).toContain("Fast");
 
   pickModel(host, "claude/opus");
-  expect(pillOf(host).textContent).toContain("Claude · Opus 5.5 · Default");
-  expect(pillOf(host).textContent).not.toContain("Fast");
+  expect(pillOf(host).title).toContain("Claude · Opus 5.5 · Default");
+  expect(pillOf(host).title).not.toContain("Fast");
   expect(pillOf(host).getAttribute("aria-label")).not.toContain("Fast");
   click(pillOf(host));
   expect(row("speed")).toBeNull();
@@ -575,7 +575,7 @@ test("Codex's speed is said and sent for Codex alone", async () => {
 
   /* Back on Codex the choice stands, and the launch carries it. */
   pickModel(host, "codex/gpt-6.1-sol");
-  expect(pillOf(host).textContent).toContain("Fast");
+  expect(pillOf(host).title).toContain("Fast");
   type(host, "Run fast");
   submit(host);
   await settle();
@@ -590,7 +590,7 @@ test("a launch on Claude after Codex's fast speed carries no speed", async () =>
   const host = mount("speed-claude-draft");
   await settle();
 
-  expect(pillOf(host).textContent).not.toContain("Fast");
+  expect(pillOf(host).title).not.toContain("Fast");
   type(host, "Run on Claude");
   submit(host);
   await settle();

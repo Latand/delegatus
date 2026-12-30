@@ -762,6 +762,8 @@ test("held pending cursors let the real controller idle and release one successo
   const heartbeats: import("./controller").FlowPipelineControllerHeartbeat[] = [];
   h.ports.drainHold = () => held ? { id: "hold", target: "a".repeat(40), since: "2026-01-01T00:00:00Z", until: Number.MAX_SAFE_INTEGER } : null;
   await create(h.ports);
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.cursor?.state).toBe("pending");
   const controller = new FlowPipelineController({
     tickPipelines: (entries) => tickPipelines(entries, h.ports),
     scan: async () => ({ files: [], complete: true }),
@@ -1027,6 +1029,10 @@ test("pipeline account admission retains reserved custody without parking or con
 test.each(["early", "drain-switch-off"] as const)("managed %s admission holds actual pipeline launches across recovery until terminal status", async (admission) => {
   const h = harness();
   savePipelines([]);
+  // Bun can stop a fixture's worker when the preceding test times out.
+  // Retire that transport before this case prepares its launch input.
+  const { shutdownTaskPageWorker } = await import("@/lib/links/taskPageWorker");
+  await shutdownTaskPageWorker();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "managed-pipeline-custody-"));
   const target = "a".repeat(40);
   const old = "b".repeat(40);

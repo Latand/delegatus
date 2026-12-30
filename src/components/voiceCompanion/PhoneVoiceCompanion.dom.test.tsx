@@ -21,6 +21,7 @@ Object.assign(globalThis, {
 });
 const { createRoot } = await import("react-dom/client");
 const { PhoneVoiceCompanion } = await import("./PhoneVoiceCompanion");
+const { publishPhoneVoiceSlot } = await import("./phoneVoiceStore");
 
 let starts = 0;
 const adapter: VoiceCompanionAdapter = {
@@ -65,6 +66,30 @@ test("before the first conversation the head is not drawn over a card, keeps the
   } finally {
     await act(async () => root.unmount());
     host.remove();
+    card.remove();
+    Reflect.deleteProperty(document, "elementsFromPoint");
+  }
+});
+
+test("in a conversation the head keeps its place in the composer's row, whatever lies under the round head's own", async () => {
+  const card = document.createElement("article");
+  card.setAttribute("data-mobile-message", "agent");
+  const slot = document.createElement("span");
+  document.body.append(card, slot);
+  document.elementsFromPoint = () => [card];
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const release = publishPhoneVoiceSlot(slot);
+  try {
+    await act(async () => { root.render(<PhoneVoiceCompanion adapter={adapter} project="atlas" />); await settle(); });
+    expect(slot.contains(head())).toBe(true);
+    await act(async () => { release?.(); await settle(); });
+    expect(head()).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    slot.remove();
     card.remove();
     Reflect.deleteProperty(document, "elementsFromPoint");
   }

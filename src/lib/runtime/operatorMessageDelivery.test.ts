@@ -63,6 +63,8 @@ test("an open claim belongs to its own queue and current turn wait, then expires
   const row = reserve("claim");
   registry.beginDeliveryAttempt(row.id, sessionId);
   expect(await read("claim")).toEqual([{ operationId: "claim", state: "accepted" }]);
+  progress.note("claim", row.conversationId, { kind: "send", originalKey: row.clientMessageId, waitReason: "recovering-host" });
+  expect(await read("claim")).toMatchObject([{ state: "accepted", wait: "recovering-host" }]);
   progress.note("claim", row.conversationId, { kind: "send", originalKey: row.clientMessageId, waitReason: "awaiting-turn" });
   expect(await read("claim")).toMatchObject([{ state: "accepted", wait: "awaiting-turn" }]);
   progress.deadline("claim", new Date(Date.parse(at) + 60_000).toISOString(), "settlement-window");
@@ -194,6 +196,34 @@ test("the text read answers an agent's whole message, and nothing for an operati
   expect(await texts("operationId=from-agent")).toBeUndefined();
 });
 
+test("two claims replaying one pre-dispatch refusal still prove loss after restart", async () => {
+  const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true });
+  const conversationId = registry.ensureConversation("codex", history, null).id;
+  const operationId = "registration-refusal";
+  const command = { operationId, origin, policy: "interrupt-active" as const, kind: "send" as const };
+  const submit = () => registry.holdDelivery(conversationId, input.content.text, "same-send", "text", [], input.contentDigest, command);
+  const admit = () => journal.executeOperation({ ...command, conversationId, text: input.content.text, idempotencyKey: "same-send" });
+  try {
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "conflict", turn: "idle",
+    } });
+    const row = submit();
+    expect(registry.beginDeliveryAttempt(row.id, sessionId)?.attempts).toBe(1);
+    expect(admit().receipt).toMatchObject({ status: "rejected", reason: "no-claim" });
+    registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost");
+    setSystemTime(Date.parse(at) + 15_000);
+    expect(registry.beginDeliveryAttempt(submit().id, sessionId)?.attempts).toBe(2);
+    expect(admit().replayed).toBe(true);
+    registry.recordDeliveryOutcome(row.id, "failed", "no-claim", "lost", null, { status: "rejected", reason: "no-claim" });
+  } finally { journal.close(); }
+  registry.close();
+  open();
+  expect(await read(operationId)).toMatchObject([{ state: "lost", proof: "rejected" }]);
+  expect(await operatorMessageDelivery(registry, [{ operationId }], {
+    arrivals: async () => new Map([[operationId, "codex-rollout" as const]]),
+  })).toMatchObject([{ state: "unknown" }]);
+});
+
 test("only an actual admission refusal or a closed pristine journal effect proves loss", async () => {
   const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true, now: () => Date.parse(at) });
   const admit = (id: string) => {
@@ -209,6 +239,18 @@ test("only an actual admission refusal or a closed pristine journal effect prove
       sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "idle",
       activeTurnId: null, provenance: "structured",
     } });
+    for (const id of ["waiting", "claimed"]) {
+      admit(id);
+      if (id === "waiting") {
+        journal.transitionOperation(id, "queued", { reason: "input-window-full" }, { fromStatuses: ["queued"] });
+      } else {
+        journal.transitionOperation(id, "delivering");
+      }
+      journal.transitionOperation(id, "failed", { reason: SEND_LOST_REASON });
+    }
+    expect(await read("waiting", "claimed")).toMatchObject([
+      { state: "lost", proof: "journal-fence" }, { state: "unknown" },
+    ]);
     for (const id of ["first", "second", "raced", "late"]) {
       admit(id);
       if (id === "raced" || id === "late") {

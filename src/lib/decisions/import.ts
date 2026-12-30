@@ -43,6 +43,7 @@ import { statePath } from "@/lib/configDir";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { assertStateWriteAuthority, initializeStateCollectionsAsync, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
+import { carryLegatusLog } from "./legatusLog";
 import {
   MIGRATED_SOURCES, decisionRowsSql, legatusImportRounds, projectionStatements, revisionRowsSql, roundCensusSql,
   seatImportRounds, snapshotImportRounds, taskImportRounds,
@@ -194,11 +195,12 @@ const REVISION_JSON = `json_object('revision_key', revision_key, 'decision_id', 
   'form_revision', form_revision, 'answered_by', answered_by, 'answered_via', answered_via, 'outcome', outcome,
   'choice_json', choice_json, 'chose_recommended', chose_recommended, 'comment', comment, 'form_comment', form_comment,
   'quote', quote, 'message_ref', message_ref, 'message_conversation_id', message_conversation_id,
-  'cited_rule_id', cited_rule_id, 'answered_at', answered_at, 'recorded_at', recorded_at)`;
+  'cited_rule_id', cited_rule_id, 'answered_at', answered_at, 'recorded_at', recorded_at,
+  'answered_by_conversation_id', answered_by_conversation_id, 'cited_rule_hash', cited_rule_hash)`;
 const DECISION_JSON = `json_object('id', id, 'decision_key', decision_key, 'kind', kind, 'project', project,
   'review_id', review_id, 'task_id', task_id, 'question_id', question_id, 'question', question,
   'options_json', options_json, 'recommendation', recommendation, 'asked_in', asked_in, 'asked_at', asked_at,
-  'superseded_by', superseded_by)`;
+  'superseded_by', superseded_by, 'form_title', form_title, 'question_index', question_index)`;
 /** Decision heads that hold no revision except imported ones. */
 const IMPORTED_ONLY = `NOT EXISTS (SELECT 1 FROM operator_decision_revisions r
   WHERE r.decision_id = operator_decisions.id AND r.source NOT GLOB 'migrated-*')`;
@@ -291,6 +293,8 @@ export async function importOperatorDecisions(options: OperatorDecisionImportOpt
     options.assertActive?.();
     sources.push(await importSource(context, source));
   }
+  options.assertActive?.();
+  await tx(db => carryLegatusLog(db, now().toISOString()));
   return { version, rolledBack, sources };
 }
 

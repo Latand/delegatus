@@ -34,7 +34,7 @@ How this design reads points that admit more than one reading:
 - Point 4 covers rules drawn from decisions. The curator's other work (merging,
   rewording and archiving learned rules from stage lessons) is unchanged.
 - "Who answered" is a role: operator, team member, Legatus or seat. No member
-  identity is stored, as the stage brief requires.
+  identity is stored, as the stage brief requires, except on an adoption (§3.6).
 
 ## 2. Inventory: where decisions live and are written today
 
@@ -170,9 +170,13 @@ SELECT d.project, d.question, r.answered_by, r.outcome, r.choice_json,
 FROM operator_decisions d
 JOIN operator_decision_revisions r ON r.revision_key = (
   SELECT revision_key FROM operator_decision_revisions
-  WHERE decision_id = d.id ORDER BY answered_at DESC, revision_key DESC LIMIT 1)
+  WHERE decision_id = d.id AND source <> 'adoption'
+  ORDER BY answered_at DESC, revision_key DESC LIMIT 1)
 WHERE d.superseded_by IS NULL;
 ```
+
+An adoption repeats Legatus's choice and may stand after an answer that
+replaced it (§3.6), so it never is the latest answer.
 
 `project` keeps the key the source recorded. A folder that later became a
 repository has two keys (`AGENTS.md`, "the same folder can change key"); the
@@ -389,6 +393,56 @@ the existing answer path.
 Legatus answer, `answered_by` operator or member, same choice. It still keeps
 the cited rule for the operator (`legatusDecisionMarks.ts:80`).
 
+**As built in S3.** Where this differs from the text above, this list holds.
+
+- Identity is the message and the question: `chat:<operationId>#<16 hex of the
+  normalised question>`, with revision keys `<decision_key>@<message
+  time>#<number>`. The same message and question with a changed decision or
+  comment appends a revision, so `item` and `decision_already_recorded` do not
+  exist. A decision the operator changes in a later message is a new decision
+  that names the earlier one.
+- Two agents word one question differently, and one "Yes" may answer two
+  questions, so the server never guesses that two questions mean one decision. A
+  new question on a message that already holds decisions writes nothing and is
+  refused with `message_holds_decisions`, which lists the ids, questions,
+  choices and comments. The caller leaves it when the decision is listed as it
+  stands, repeats a listed question to change that decision or its comment, or
+  names the listed ids in `separateFrom` to record one more.
+- Only words the operator typed count (`src/lib/decisions/operatorWords.ts`).
+  What Delegatus put into the message answers `quote_agent_authored`: pending
+  bridge reports, task chips, the view line, the redirect note, a task sent with
+  its button, and the lines around the operator's words in a Telegram reply to a
+  report or a Telegram request that became a task. Markdown quotes, fenced
+  blocks and triple-backtick spans answer `quote_in_quoted_block`. A quote
+  answers `quote_repeats_agent` when it, or the sentence around it, is five or more words long and stands in something
+  an agent wrote earlier in the conversation: a delivered message, or the
+  newest 200 messages of the conversation's own agent within the transcript
+  reader's bound. Shorter answers count, because they often name an option the
+  agent offered. Unmarked text pasted from anywhere else, and a copy of up to
+  four words, cannot be told from typed words.
+- `choice` is `decision` and `supersedes` is `replaces`. `replaces` takes a
+  decision id; a form answer's is `form:<reviewId>/<questionId>`.
+- `conversationId` names another conversation the caller may read, and
+  `messageRef` picks one of the candidates a `quote_ambiguous` refusal lists.
+- An agent's text answers `quote_agent_authored` and a form answer
+  `form_answer_recorded`; both write nothing.
+- `operator_decisions` gains `form_title` and `question_index`, and
+  `operator_decision_revisions` gains `answered_by_conversation_id` and
+  `cited_rule_hash`, so the Legatus log answers as before from the table. The
+  startup import fills them once from the old log.
+- Until S5 the previous release must find its log complete after a rollback
+  (§3.5). Its trigger keeps writing `legatus_decision_log`, and «It's mine»
+  also writes `legatus_decision_marks`. This release reads neither: only the
+  startup import does. The prune clock is gone; the trigger still trims the log
+  with every Legatus answer. The 90-day window and the 2,000-row cap are now
+  bounds of the read.
+- Every start turns each mark without an adoption into one, with its time and
+  its author, also a mark set after somebody had replaced Legatus's answer. A
+  new adoption of a replaced answer is refused (409).
+- `operator_decision_revisions.adopted_by_member_id` keeps the member who
+  adopted, as the mark did. It is the one member identity in the table: S5 drops
+  the marks, and the log has shown who adopted since before this table.
+
 ### 3.7 Curator: nightly analysis and the morning form
 
 **Night.** Decision evidence moves from every curation pass to one pass per
@@ -470,8 +524,8 @@ nightly analysis starts once its first seat is designated.
 
 | Writer | Retirement | Lane |
 |---|---|---|
-| `legatus_decision_log` trigger and table (C) | Reader moves to the table in S3; the trigger and table are dropped in S5 with `DROP TRIGGER IF EXISTS` / `DROP TABLE IF EXISTS` in the fenced schema path, as `sqliteStateStore.ts:1002-1010` already drops retired objects | S3, S5 |
-| `legatus_decision_marks` (D) and the prune clock (`formDeadlineClock.ts:32`) | Replaced by adoption revisions in S3; dropped in S5 | S3, S5 |
+| `legatus_decision_log` trigger and table (C) | Reader moves to the table in S3; the trigger keeps the log for a rollback until it and the table are dropped in S5 with `DROP TRIGGER IF EXISTS` / `DROP TABLE IF EXISTS` in the fenced schema path, as `sqliteStateStore.ts:1002-1010` already drops retired objects | S3, S5 |
+| `legatus_decision_marks` (D) and the prune clock (`formDeadlineClock.ts:32`) | Replaced by adoption revisions in S3, with the marks still written for a rollback; dropped in S5 | S3, S5 |
 | Curator `adoptDecision` and the registry message scan (E) | Replaced by proposals and table evidence | S4 |
 | Seat and Legatus instructions | The seat directive (`src/lib/orchestrator/prompt.ts:582`) and the Legatus scaffold (`src/lib/roles/defaults.ts:274`) gain one sentence each: a decision the operator gives in chat is recorded with `record_operator_decision` in the same turn | S3 |
 | QUEUE.md (G) | Operational, outside the repository: the seat rewrites the Legatus learned rule that asks for a QUEUE.md entry per decision, so the file keeps only the WORK slot queue, with the operator's answer of 2026-12-11 as its reason. No new form, since point 6 already decided it | S5 |
@@ -479,6 +533,115 @@ nightly analysis starts once its first seat is designated.
 Sources A and B stay: the rounds are the forms themselves and drive delivery,
 waiting and review. The table is the one record of decisions for analysis; the
 rounds remain the live working copy of open forms.
+
+### 3.9 Orders: a decision that stands for the next seat
+
+**Why it is needed.** A chat decision was recorded, but no seat read it back.
+The curator reads chat only from the Legatus project's deliveries and may adopt
+chat evidence only into the Legatus scope. The learned-rule selection reserves
+room for operator-kept rules, never for decisions. The seat's standing note is
+free text that nothing compares with a decision, and everything except that
+note is off when learned memory is off. An order given to a project seat ended
+with that seat.
+
+An **order** is a chat decision recorded with `order`. It is that decision's
+row and nothing else: its words stay in `operator_decision_revisions`, and
+`operator_decisions` gains the columns below. It is no learned rule, because a
+rule waits for a curator pass, is missing when learned memory is off and loses
+its place when it is reworded.
+
+| Column | Values |
+| --- | --- |
+| `order_scope` | `task` (one task), `project`, `machine` (every project of this installation); empty for a decision that is no order |
+| `order_term` | `task` (ends when the task is done), `date` (`order_until`; a date alone means through that day, by the machine's clock), `changed` (until the operator says otherwise) |
+| `order_task_id` | The task of scope `task` or term `task` |
+| `order_about` | `money`, `deletion`, `publication`, `production`, `other`, or `runtime`: engine, model, effort and account, only a pointer to the role table |
+| `order_given_by` | `operator` or `member`; the installation's owner signed in as a member is the operator |
+| `order_struck_at` | When the operator struck it out in the seat panel |
+| `order_ended_notes` | Lines of the standing note this decision ended, as JSON |
+
+A decision recorded without `order` is settled history and no seat starts with
+it. The term is never guessed towards longer: `project` or `machine` without
+`until` or a task needs `term: changed` said outright. Wishes about the present
+work have scope `task`.
+
+**In force** is one read, `ordersInForce`, computed each time: the scope
+applies, `order_until` has not passed, `superseded_by` and `order_struck_at` are
+empty, the task exists and is not `done`. A reopened task brings its orders
+back. No curator, selection or learning switch has a part in it. The start, the
+wakes, `seat_tick_settings verbose:true` (`operatorOrders`) and the seat panel
+all use it.
+
+**Ending.** The call records at once and lists under `related` the orders in
+force and the lines of the standing note that speak of the same subject
+(shared word beginnings, or the same `about`). The seat repeats the call with
+`ends`, and the named orders and note lines end in the transaction that writes
+the decision; a refusal writes nothing. An order ends by the decision's
+`superseded_by`, the same mark `replaces` sets.
+
+- An order ends another only when it reaches at least as far and holds at least
+  as long. An exception for one task or until a date leaves the standing order,
+  and `related` marks that one `holdsOn`. `replaces` follows the same rule.
+- `ends` without `order` lifts what it names.
+- What nobody named stays in force. Lessons, curation and the learned-memory
+  switch have no path to an order.
+- A member's words give no machine order and end no order of the operator;
+  `related` marks those `holdsOn` whatever their reach and term.
+- A member's order never loosens or replaces an order of the operator, whatever
+  its reach or term: where they conflict, the operator's applies. The start
+  block and the full list in a wake say so, and mark each member's order.
+  Otherwise, of two orders on one subject the narrower or time-limited one
+  applies where it reaches.
+- An order that ended does not return from the same message; it takes a new one.
+
+**Requests from Telegram.** A task sent in a private chat with the relay bot
+carries the operator's origin only when the installation's owner wrote it. A
+trusted requester's task is delivered as the owner relay's handoffs are, with
+an agent origin, and gives no decision and no order. Earlier releases stamped
+both alike and under one header, so a message with that header counts as
+nobody's words.
+
+**The bound is checked when an order is saved.** A seat's block holds at most
+6,000 characters. A write that leaves some seat's block above that and larger
+than it was records nothing: the refusal `orders_full` answers with the list,
+and the seat joins orders into the new one or ends some. An order for the whole
+machine is measured in every project that has orders. A list that is already
+above the bound is delivered whole and can only shrink.
+
+**At a start.** `learnedRulesForLaunchProfile` puts every order in force, whole,
+in front of the learned rules, into `appendSystemPrompt` (Claude, Antigravity)
+or `developerInstructions` (Codex), which the engines keep through compaction.
+It does so for seats only: a stage under a seat's role name, a review, a clean
+start and every other role get nothing. An order reaches a review through the
+acceptance criteria of its lane. Standing restrictions come first however old,
+with money, deletion, publication and production at their head; then other
+standing orders, then those that pass with a task or a date, then pointers to
+the role table.
+
+**At a wake.** Every wake, the urgent one with a message from Legatus included,
+says how many orders are in force and the version of the list (a hash of its
+lines). It carries the whole list when this seat was not shown that version yet
+or its transcript records a compaction since; when the transcript cannot tell,
+it carries the whole list. What was shown (`ordersShown`) is stored only once
+the wake reached the seat and belongs to the seat's epoch, so a successor's
+first wake shows the list again. The urgent wake carries the operator's
+instructions for every wake as well.
+
+**An unreadable list** is said to be unreadable, at a start and at a wake, and
+the seat is told to read it before it launches an agent, deploys or changes
+roles. A refusal by the server is left to a later lane.
+
+Orders the operator typed as learned rules are delivered as before. Moving them
+into this list is a later lane.
+
+**In the seat panel** the operator sees the same list with dates and their
+words and strikes orders out with Save. Only the operator's own browser may.
+
+**Upgrade and rollback.** The columns are new and nullable, added like the log
+columns by `upgradeOperatorDecisionTables`. An older release names the columns
+it writes and never touches these, so the orders survive a rollback and the
+next upgrade. While it runs, its seats start without the orders. A decision it
+records with `replaces` ends the order it names.
 
 ## 4. Implementation lanes
 

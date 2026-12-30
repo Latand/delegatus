@@ -101,13 +101,13 @@ const sameFile = (a: fs.Stats, b: fs.Stats) => a.dev === b.dev && a.ino === b.in
   && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && b.isFile();
 
 /** The removal decision for one regular file, or the reason it stays. */
-function decide(entry: Entry, now: number, probe: WriterProbe): { removal: FilesResponseRemovalReason } | { kept: FilesResponseKeptReason } {
+function decide(entry: Entry, now: number, probe: WriterProbe, minAgeMs: number): { removal: FilesResponseRemovalReason } | { kept: FilesResponseKeptReason } {
   const { name, stat } = entry;
   if (DELTA_BASE.test(name)) return { kept: "delta-base" };
   const writer = PID_RESULT.exec(name)?.[1] ?? BASE_TEMPORARY.exec(name)?.[1];
   if (!writer && !SEAT_AGENDA.test(name)) return { kept: "unrecognized" };
   // A future timestamp is not evidence of age.
-  if (now - changedAt(stat) < FILES_RESPONSE_RESULT_MIN_AGE_MS) return { kept: "young" };
+  if (now - changedAt(stat) < minAgeMs) return { kept: "young" };
   // The seat agenda's writer removes it when its bounded request ends, so an
   // old one belongs to a request that ended without that cleanup.
   if (!writer) return { removal: "request-ended" };
@@ -135,12 +135,15 @@ export function sweepFilesResponseResults(options: {
   now?: () => number;
   probe?: WriterProbe;
   uid?: number | null;
+  /** The memory directory (filesResponseHandover.ts) holds RAM and names its own, shorter age. */
+  minAgeMs?: number;
   remove?: (file: string) => void;
 }): FilesResponseSweepReport {
   const now = options.now ?? Date.now;
   const probe = options.probe ?? defaultWriterProbe;
+  const minAgeMs = options.minAgeMs ?? FILES_RESPONSE_RESULT_MIN_AGE_MS;
   const report: FilesResponseSweepReport = {
-    at: new Date(now()).toISOString(), mode: options.mode, minAgeHours: FILES_RESPONSE_RESULT_MIN_AGE_MS / 3_600_000,
+    at: new Date(now()).toISOString(), mode: options.mode, minAgeHours: minAgeMs / 3_600_000,
     removed: [], removedBytes: 0, kept: emptyCounts(), keptBytes: emptyCounts(), errors: [],
   };
   const keep = (reason: FilesResponseKeptReason, stat?: fs.Stats) => {
@@ -171,12 +174,12 @@ export function sweepFilesResponseResults(options: {
       const stat = fs.lstatSync(file);
       if (!stat.isFile()) { keep("not-a-file", stat); continue; }
       if (uid !== null && stat.uid !== uid) { keep("foreign-owner", stat); continue; }
-      const verdict = decide({ name, file, stat }, now(), probe);
+      const verdict = decide({ name, file, stat }, now(), probe, minAgeMs);
       if ("kept" in verdict) { keep(verdict.kept, stat); continue; }
       // Re-read the file, the directory and the writer right before the unlink.
       const current = fs.lstatSync(file);
       const parent = fs.lstatSync(directory);
-      const again = decide({ name, file, stat: current }, now(), probe);
+      const again = decide({ name, file, stat: current }, now(), probe, minAgeMs);
       if (!sameFile(stat, current) || parent.dev !== root.dev || parent.ino !== root.ino || !parent.isDirectory() || !("removal" in again)) {
         keep("changed", current); continue;
       }
@@ -190,6 +193,14 @@ export function sweepFilesResponseResults(options: {
     }
   }
   return report;
+}
+
+/** One report over both directories; the state directory's age is the one it names. */
+export function mergeFilesResponseSweeps(state: FilesResponseSweepReport, memory: FilesResponseSweepReport): FilesResponseSweepReport {
+  const sum = (a: Record<FilesResponseKeptReason, number>, b: Record<FilesResponseKeptReason, number>) =>
+    Object.fromEntries(Object.entries(a).map(([reason, count]) => [reason, count + b[reason as FilesResponseKeptReason]])) as Record<FilesResponseKeptReason, number>;
+  return { ...state, removed: [...state.removed, ...memory.removed], removedBytes: state.removedBytes + memory.removedBytes,
+    kept: sum(state.kept, memory.kept), keptBytes: sum(state.keptBytes, memory.keptBytes), errors: [...state.errors, ...memory.errors] };
 }
 
 const REPORT_FILE = () => statePath("files-response-sweep-report.json");

@@ -8,16 +8,17 @@ for (const engine of ["claude", "codex"] as const) {
       f.advance(Date.parse("2026-10-05T17:22:09Z") - f.now());
       const third = "fixture-account-c";
       let reset = CHAIN_RESET["10pm"];
-      if (pool) {
+      const canSwitch = pool && engine === "codex";
+      if (canSwitch) {
         f.h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT, third];
         f.h.ports.accountForTranscript = (_engine, pathname) => ({ accountId: pathname.includes("stage-1") ? LIMITED_ACCOUNT : pathname.includes("stage-2") ? SPARE_ACCOUNT : third, label: "selected account" });
         f.h.ports.resolveProjectSpawn = (_engine, request) => ({ kind: "available", account: { engine,
           accountId: request.unavailableIds?.includes(SPARE_ACCOUNT) ? third : SPARE_ACCOUNT,
           kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } });
       } else {
-        // A pane-less host relaunches on its pinned account at the reset.
+        // A pane-less host relaunches on its own account at the reset.
         f.h.ports.resumeSeveredTurn = undefined;
-        f.h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT];
+        f.h.ports.allowedAccountIds = () => pool ? [LIMITED_ACCOUNT, SPARE_ACCOUNT] : [LIMITED_ACCOUNT];
         f.h.ports.resolveProjectSpawn = () => f.now() >= reset * 1000 + 60_000
           ? { kind: "available", account: { engine, accountId: LIMITED_ACCOUNT, kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } }
           : { kind: "exhausted", resetsAt: reset, allowedAccountIds: [LIMITED_ACCOUNT] };
@@ -32,7 +33,7 @@ for (const engine of ["claude", "codex"] as const) {
       readFixtures(f.h, { "/codex/stage-1.jsonl": firstFile, "/codex/stage-2.jsonl": file });
       const tick = async () => { await tickPipelines([], { ...f.h.ports }); };
       await tick();
-      if (!pool) f.advance(Date.parse("2026-10-05T19:01:05Z") - f.now());
+      if (!canSwitch) f.advance(Date.parse("2026-10-05T19:01:05Z") - f.now());
       for (let n = 0; n < 3 && f.h.spawnInputs.length < 2; n++) await tick();
       expect(f.h.spawnInputs).toHaveLength(2);
       expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.providerWait?.turnTs).toBe(0);
@@ -52,23 +53,23 @@ for (const engine of ["claude", "codex"] as const) {
       if (activity.endsWith("operator") || activity === "three-ticked") k.operator("Continue reviewing"); else await k.harnessWake();
       f.advance(1_000);
       k.output();
-      f.advance(pool ? 1_000 : Date.parse("2026-10-05T21:30:00Z") - f.now());
-      reset = CHAIN_RESET[pool ? "2am" : "3am"];
-      k.notice(pool ? "2am" : "3am", reset);
+      f.advance(canSwitch ? 1_000 : Date.parse("2026-10-05T21:30:00Z") - f.now());
+      reset = CHAIN_RESET[canSwitch ? "2am" : "3am"];
+      k.notice(canSwitch ? "2am" : "3am", reset);
       if (activity === "three" || activity === "three-ticked") {
         if (activity === "three-ticked") { k.write(); await tick(); }
         f.advance(1_000);
         await k.harnessWake();
         f.advance(1_000);
         k.output();
-        f.advance(pool ? 1_000 : 10 * 60_000);
-        if (!pool) reset = CHAIN_RESET["3am"] + 3600;
-        k.notice(pool ? "2am" : "4am", reset);
+        f.advance(canSwitch ? 1_000 : 10 * 60_000);
+        if (!canSwitch) reset = CHAIN_RESET["3am"] + 3600;
+        k.notice(canSwitch ? "2am" : "4am", reset);
       }
       k.write();
       await tick();
-      if (pool) for (let n = 0; n < 3 && f.h.spawnInputs.length < 3; n++) { f.advance(1_000); await tick(); }
-      if (!pool) {
+      if (canSwitch) for (let n = 0; n < 3 && f.h.spawnInputs.length < 3; n++) { f.advance(1_000); await tick(); }
+      if (!canSwitch) {
         f.advance(1_000);
         if (activity === "reply-after") { k.operator("Wait for my review"); f.advance(500); k.notice("3am", reset); k.write(); }
         if (activity === "control-after") {
@@ -79,6 +80,9 @@ for (const engine of ["claude", "codex"] as const) {
         expect(f.h.spawnInputs).toHaveLength(2);
         // Stop at the relaunch: the fixture gives the third attempt no transcript.
         while (f.now() < reset * 1000 + 5 * 60_000 && f.h.spawnInputs.length < 3) { f.advance(30_000); await tick(); }
+      }
+      if (engine === "claude" && pool) {
+        expect(f.h.spawnInputs.slice(1).map(input => input.requestedAccountId)).toEqual([LIMITED_ACCOUNT, LIMITED_ACCOUNT]);
       }
       const owed = !["reply-after", "control-after"].includes(activity);
       const lane = loadPipelines()[0]!;

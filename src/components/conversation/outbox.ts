@@ -129,6 +129,9 @@ export interface OutboxEntry {
   intent?: "context";
   /** The turn axis when it was submitted, for the row's wording before a receipt. */
   contextTurn?: "running" | "idle";
+  /** The start of the turn that ran when it was submitted, by the transcript's
+      clock; null when none ran. Absent when the browser could not tell. */
+  intoTurn?: number | null;
   /** The canonical text this bubble's transcript echo will carry (issue #615),
       when it differs from the displayed {@link text}. A role launch DISPLAYS the
       operator's raw draft but the transcript echoes the delivered scaffold-plus-

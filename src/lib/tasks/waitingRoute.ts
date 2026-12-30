@@ -1,8 +1,11 @@
+import { linkedContext, runsHere } from "@/lib/links/linked";
 import { laneRouteNow, laneWaitCleared } from "@/lib/attention/routeTypes";
 import type { PullRequestState } from "@/lib/forge/workLinks";
 import { indexMergeSuccessors, mergeSuccessor } from "@/lib/pipelines/mergeSuccessor";
 import { pausedByOperator, pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { HOLD_REF_KINDS, HOLD_UNTIL_KINDS } from "./hold";
+import { linkedWaiting } from "./boardStatus";
 import { deriveTaskSteps } from "./steps";
 import { currentPrototypeSummary, prototypeReviewSummary, prototypeRoundsSuperseded, prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
@@ -16,7 +19,7 @@ export type WaitingRoute =
     { carriedBy: "task" } | { carriedBy: "lane"; laneId: string })
   | { owner: "agents"; rule: "running" | "dated" | "dependency" | "lane"; action: string };
 
-type WaitingTask = Pick<BoardTask, "id" | "project" | "status" | "hold" | "steps" | "prototypeReview" | "prototypeReviews" | "prototypeReviewReplica" | "doneAt" | "updatedAt">;
+type WaitingTask = Pick<BoardTask, "machine" | "operatorWait" | "id" | "project" | "status" | "hold" | "steps" | "prototypeReview" | "prototypeReviews" | "prototypeReviewReplica" | "doneAt" | "updatedAt">;
 
 export type HoldPullRequestState = (taskId: string, ref: string) => PullRequestState | undefined;
 
@@ -96,7 +99,8 @@ export function waitingRouteIndex(
     for (const visited of path) cyclic.set(visited, result);
     return result;
   }
-  return { tasksById, lanesById, lanesByTask, liveAssignments, readyPauses, pullRequestState, publishedRound, hasCircularPrerequisite };
+  const linked = tasks.some(task => task.machine) ? linkedContext() : null;
+  return { linked, tasksById, lanesById, lanesByTask, liveAssignments, readyPauses, pullRequestState, publishedRound, hasCircularPrerequisite };
 }
 
 function laneOpen(lane: Pipeline): boolean {
@@ -125,6 +129,12 @@ function waitDigest(value: unknown): string {
 
 /** Who can take the next step on an open held or Waiting task. Clock in ms. */
 export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waitingRouteIndex>, now: number, liveMember = false): WaitingRoute | null {
+  // The owner's seat alone can resume or escalate its work, including
+  // tasks attached to a stopped lane or a pause reminder on this machine.
+  if (task.machine && !runsHere(task, input.linked ?? linkedContext())) {
+    return linkedWaiting({ status: task.status, operatorWait: task.operatorWait, runsHere: false }) === "operator"
+      ? { owner: "operator", rule: "operator-hold" } : null;
+  }
   const { hold } = task;
   if (task.status === "done" || (!hold && task.status !== "blocked")) return null;
 
@@ -163,9 +173,9 @@ export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waiting
         return derived?.effectiveState === "open" ? { owner: "operator", rule: "operator-hold" } : cleared();
       }
       return seat("unowned", "its operator hold no longer points to a published form or open step",
-        "Verify the wait now. Resume it or publish a new decision form or name an open step for the operator action.");
+        "Verify the wait now. Resume it or set hold.ref to a published decision form ID or an open step ID.");
     }
-    if (!hold.note.trim()) return seat("unowned", "its operator hold names no action", "Review the wait and either move it back to work or name the operator action or publish an outstanding decision form.");
+    if (!hold.note.trim()) return seat("unowned", "its operator hold names no action", "Resume the work, name the operator action or set hold.ref to a published decision form ID or an open step ID.");
     return { owner: "operator", rule: "operator-hold" };
   }
   if (open.some(laneActive) || liveMember) return { owner: "agents", rule: "running", action: "Let the current work continue." };
@@ -179,10 +189,9 @@ export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waiting
   const ref = hold?.kind === "task" || hold?.kind === "external" ? hold.ref : undefined;
   const dependency = ref && ref !== task.id ? input.tasksById.get(ref) : undefined;
   const dependencyLane = ref && !dependency ? input.lanesById.get(ref) : undefined;
-  // A stored entity id whose record vanished is different from free-form
-  // dependency text that never identified a record.
+  // Only a missing full task UUID counts as gone. A prefix may still name an open task.
   const gone = hold?.kind === "task" && ref && ref !== task.id && !dependency && !dependencyLane
-    && /^(?:[a-f0-9]{8}|[a-f0-9]{16}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(ref);
+    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(ref);
   const pr = hold?.kind === "pr" && hold.ref ? input.pullRequestState?.(task.id, hold.ref) : undefined;
   if (until <= now || dependency?.status === "done" || dependencyLane && !laneOpen(dependencyLane) || gone
     || pr === "merged" || pr === "closed") return cleared();
@@ -190,7 +199,7 @@ export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waiting
   if (paused.some(lane => lane.pause?.resumeCondition?.kind === "date" && Date.parse(lane.pause.resumeCondition.at) > now)) {
     return { owner: "agents", rule: "dated", action: "Wait for the lane’s resume date." };
   }
-  if (until > now) return { owner: "agents", rule: "dated", action: "Keep the recorded postponement or reset time." };
+  if (until > now) return { owner: "agents", rule: "dated", action: "Wait until the time recorded in hold.until." };
   const dependencyHasOwner = !!dependency && (dependency.assignments.some(a => a.state === "spawning" && !a.conversationId
     || input.liveAssignments.has(a.conversationId ?? "") || input.liveAssignments.has(a.path ?? ""))
     || [...(input.lanesByTask.get(dependency.id) ?? [])].some(laneActive))
@@ -204,13 +213,16 @@ export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waiting
   if (!open.length && lanes.some(laneWaitCleared)) {
     return seat("lane-dismissed", "its lane wait was dismissed", "Start the next step or close the task with a note.");
   }
-  if (hold?.kind === "postponed") return { owner: "agents", rule: "dated", action: "Keep the recorded postponement or reset time." };
+  if (hold?.kind === "postponed") return { owner: "agents", rule: "dated", action: "Keep the postponement. Set hold.until if you know when to resume." };
   if (lanes.length && !open.length && lanes.some(lane => lane.merge?.state === "merged")) {
     return seat("unowned", "its lanes settled and work merged", "Check acceptance on the running build with deployment_status. Close the task or name what remains.");
   }
   if (paused.length || routed.some(({ route }) => route?.owner === "system")) {
     return { owner: "agents", rule: "lane", action: "Keep the hold while the lane’s pause or retry is pending." };
   }
+  const advice = hold && HOLD_UNTIL_KINDS.includes(hold.kind) ? "set hold.until to the reset time"
+    : hold && HOLD_REF_KINDS.includes(hold.kind) ? "set hold.ref to identify the prerequisite"
+    : "switch to postponed for hold.until or task with the prerequisite task ID in hold.ref";
   return seat("unowned", "no live owner carries this wait",
-    "Verify the wait now. Resume it or give the hold a ref or until. If only the operator can act, publish a decision form on this task and set an operator hold.");
+    `Verify the wait now. Resume it or ${advice}. If only the operator can act, publish a decision form on this task and set an operator hold.`);
 }

@@ -102,6 +102,42 @@ test("a paused automatic release leaves its queued request unannounced", async (
   expect(readReleaseProject(PROJECT).request).toMatchObject({ why: "queued" });
 });
 
+test("legacy release receipts survive the first rotation and expire with the run history", async () => {
+  const { appendReleaseOutcome, mutateReleaseProject, readReleaseProject } = await import("@/lib/release/store");
+  const { readSeatTickState, seatTickStateForEpoch, writeSeatTickState } = await import("./seatTickState");
+  const previous = readReleaseProject(PROJECT);
+  const file = path.join(SANDBOX, "release-wakes.json");
+  try {
+    const run = { key: "release-run", cut: "cut", lastTag: "v1", trigger: "amount", startedAt: NOW - 60_000,
+      outcome: "completed" as const, taskId: "release-task", pipelineId: "release-lane", request: null };
+    const expired = NOW - DEFAULT_SEAT_TICK_POLICY.backlogAfterMs;
+    mutateReleaseProject(PROJECT, row => [expired - 2, expired - 1].reduce<typeof previous>(
+      (history, at) => appendReleaseOutcome(history, { ...run, at }), { ...row, blocked: null }));
+    const emptyFile = path.join(SANDBOX, "old-wakes.json");
+    fs.writeFileSync(emptyFile, JSON.stringify({ version: 1, projects: { [PROJECT]: { seatEpoch: 6 } } }));
+    const legacy = seatTickStateForEpoch(readSeatTickState(PROJECT, emptyFile), 7);
+    expect((await gather({ pipelines: [] }, legacy)).releaseAlerts).toEqual([]);
+
+    mutateReleaseProject(PROJECT, row => [NOW - 30_000, NOW - 20_000, NOW - 10_000].reduce<typeof previous>(
+      (history, at) => appendReleaseOutcome(history, { ...run, at }), { ...row, blocked: null }));
+    const alerts = (await gather({ pipelines: [] })).releaseAlerts!;
+    expect(alerts).toHaveLength(3);
+    const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    const itemsShown = alerts.map(alert => `${digest(["signal", alert.id])}@${digest([alert.label, null])}`);
+    fs.writeFileSync(file, JSON.stringify({ version: 2, projects: { [PROJECT]: { seatEpoch: 6, itemsShown } } }));
+    const old = seatTickStateForEpoch(readSeatTickState(PROJECT, file), 7);
+    const upgraded = await gather({ pipelines: [] }, old);
+    expect(reasonsOf(seatTickDecision(upgraded))).not.toContain("release-settled");
+    writeSeatTickState(PROJECT, upgraded.state, file);
+    mutateReleaseProject(PROJECT, row => appendReleaseOutcome({ ...row, history: row.history.slice(-2) }, { ...run, at: NOW }));
+    const next = await gather({ pipelines: [], seatEpoch: 8 }, seatTickStateForEpoch(readSeatTickState(PROJECT, file), 8));
+    expect(next.state.itemsShown).toEqual(alerts.slice(1).map(alert => alert.id));
+    const { verdict } = seatTickDecision(next);
+    if (verdict.kind !== "wake") throw new Error("Missing new settlement");
+    expect(verdict.items.map(item => item.id)).toEqual([`release-settled:${run.key}:${NOW}`]);
+  } finally { mutateReleaseProject(PROJECT, () => previous); }
+});
+
 test("drain notice names unfinished work and the operator choices", () => {
   const drain = { id: "drain", target: { sha: "a".repeat(40), short: "aaaaaaa", version: "1", date: "" }, since: "2026-01-01T04:00:00Z", overranAt: "2026-01-01T06:00:00Z",
     blockers: { turns: 1, stages: 1, busy: false, memoryMb: null, unreadable: null, operatorActiveAt: null,
@@ -529,6 +565,23 @@ test("accepted work is owned only by an open lane, including a hidden open lane"
   const fresh = refreshSeatTickInput(gathered, ports);
   expect(fresh.tasks[0]!.owned).toBe(true);
   expect(seatTickDecision(fresh).verdict.kind).toBe("quiet");
+});
+
+test("a pause account condition waits for a current reading once its window's reset has passed", async () => {
+  const condition = { kind: "account-usage", engine: "codex", accountId: "fixture", window: "weekly", belowPercent: 80 };
+  const pipelines = [lane({ id: "paused-reset", state: "paused", pausedAt: new Date(NOW - DAY_MS).toISOString(),
+    pause: { reason: "wait for quota recovery", resumeCondition: condition,
+      actor: { kind: "agent", role: "orchestrator", conversationId: CONVERSATION } } })];
+  const ports = sources({ pipelines });
+  const registry = ports.registry();
+  const observation = { engine: "codex", accountId: "fixture", authenticated: true,
+    observedAt: new Date(NOW).toISOString(), authCheckedAt: new Date(NOW).toISOString(),
+    provenance: { source: "live" }, limits: { weekly: { usedPercent: 10, resetsAt: Math.floor(NOW / 1000) + 3_600 } } };
+  ports.registry = () => ({ ...registry, quotaObservations: () => [observation] }) as never;
+  const current = await gatherSeatTickInput(PROJECT, emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, ports);
+  expect(current.pipelines[0]!.pauseConditionMet).toBe(true);
+  observation.limits.weekly.resetsAt = Math.floor(NOW / 1000);
+  expect(refreshSeatTickInput(current, ports).pipelines[0]!.pauseConditionMet).toBe(false);
 });
 
 test("pause account conditions use fresh cached quota once per engine and refresh after recovery", async () => {
@@ -1555,6 +1608,23 @@ test("a finished lane whose last fix was never re-reviewed says so on its open p
 
 /* #2187 §4.6: a pull request the merge runner is working on is the runner's;
    one whose merge stopped comes back to the seat with the reason. */
+test("a held PR leaves the seat agenda even when the hold follows the forge read or belongs to the previous owner", async () => {
+  const { refreshSeatTickEvidence } = await import("./seatTickSources");
+  const owner = (id: string, epoch: number) => finishedLane({ id, delivery: { disposition: "owner", ownerId: id, epoch,
+    target: { repository: PROJECT, branch: "refs/heads/topic-merge-queue", remote: "origin", pr: 1289 } } });
+  const current = owner("current", 2);
+  const options = { pipelines: [current], openPullRequests: [openPullRequest()] };
+  const state = withCursor(0, OVERDUE);
+  const observed = await gather(options, state);
+  expect(observed.pullRequests.map(pr => pr.number)).toEqual([1289]);
+  for (const held of [[{ ...current, mergeHeldBy: "creator" }], [current, { ...owner("previous", 1), mergeHeldBy: "operator" }]]) {
+    const changed = { ...options, pipelines: held };
+    expect((await gather(changed, state)).pullRequests).toEqual([]);
+    expect((await refreshSeatTickEvidence(observed, sources(changed))).pullRequests).toEqual([]);
+  }
+  expect((await gather(options, state)).pullRequests).toEqual(observed.pullRequests);
+});
+
 test("a pull request the merge runner holds is left out, and a stopped merge names its reason", async () => {
   const merge = (state: string, reason: string | null) => ({
     state, by: null, repository: "acme/widgets", prNumber: 1289, policyChangedAt: "2026-08-27T09:00:00.000Z", reviewedHead: "a".repeat(40),
@@ -2744,6 +2814,73 @@ test("a settled child with an unknown registry turn clears the gap and stays ack
   expect(rotated.children).toEqual([]);
   expect(new SeatTickAccounting(first.state.accounting!.filename, fixture.project).ready(10)).toEqual([]);
 });
+
+test("a previous seat's missing child ledger is shown once across receipt eviction and rotation and a new loss still appears", async () => {
+  const { seatTickStateForEpoch } = await import("./seatTickState");
+  const { seatTickWakePayload } = await import("./report");
+  const f = replayChildren("old-ledgers", ["first", "second"].map(title => ({ title, host: "dead", ledger: true })));
+  const first = await childGather(f);
+  const accounting = new SeatTickAccounting(first.state.accounting!.filename, f.project);
+  const removeLedger = (index: number) => fs.unlinkSync(statePath("structured-host-events", `${f.workers[index]!.generation}.jsonl`));
+  const successor = { seatConversationId: f.successorId, seatEpoch: 8 };
+  removeLedger(0);
+  const missing = await childGather(f, successor, seatTickStateForEpoch(first.state, 8));
+  const warning = missing.signals.find(row => row.label.includes("ledger-missing"))!;
+  expect(warning.label).toContain("first");
+  const decision = seatTickDecision(missing);
+  if (decision.verdict.kind !== "wake") throw new Error("expected a missing ledger warning");
+  const payload = seatTickWakePayload({ ...missing, ...decision.verdict, mandateCarriesContract: true });
+  expect(payload.text).toContain(warning.label);
+  const commit = seatTickWakeCommitPlan(decision.verdict, { fingerprint: missing.changeFingerprint, eventsThrough: 0,
+    terminalChildren: missing.children.flatMap(child => child.outcomeId ? [child.outcomeId] : []), frozenText: payload.text })!;
+  const wake = { clientMessageId: "old-ledger-warning", conversationId: f.successorId, seatEpoch: 8, operationId: null, commit, text: payload.text };
+  expect(accounting.prepare(decision.state, wake)).toBe(true);
+  expect(accounting.settle(wake.clientMessageId, decision.state, "unsent")).toBe(true);
+  const retry = await childGather(f, successor, accounting.readState());
+  expect(retry.signals).toContainEqual(warning);
+  // Hold a poll across a restart. Its old snapshot must not undo the
+  // receipt that landed in the new process.
+  const source = accounting.page("source", 2).find(row => row.kind === "source" && row.generation === f.workers[0]!.generation);
+  if (source?.kind !== "source") throw new Error("expected first ledger source");
+  const child = accounting.get(source.child);
+  if (child?.kind !== "child") throw new Error("expected first child");
+  expect(accounting.prepare(retry.state, wake)).toBe(true);
+  const settler = Bun.spawn([process.execPath, "-e", `
+    const { SeatTickAccounting } = await import(${JSON.stringify(path.join(import.meta.dir, "seatTickAccounting.ts"))});
+    const store = new SeatTickAccounting(process.argv[1], process.argv[2]);
+    const state = store.readState();
+    if (!store.settle(state.outstandingWake.clientMessageId, { ...state, lastWakeAt: process.argv[3] }, "landed")) process.exit(1);
+  `, first.state.accounting!.filename, f.project, new Date(f.now).toISOString()], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  const [code, error] = await Promise.all([settler.exited, new Response(settler.stderr).text()]);
+  expect(code, error).toBe(0);
+  accounting.ingest(child, source, []);
+  const receipt = commit.itemsShown!.find(version => version.startsWith("child-ledger:missing:"))!;
+  expect(accounting.readState().itemsShown).toContain(receipt);
+  const interval = 180 * MINUTE_MS;
+  for (let page = 1; page <= 20; page++) {
+    const input = { ...missing, now: f.now + page * interval, state: accounting.readState(), children: [],
+      workerAsks: [{ id: `ask-${page}`, key: "request", label: "Choose an output format" }],
+      signals: Array.from({ length: 100 }, (_, i) => ({ id: `disk-cleaner:${page}-${i}`, label: "healthy", actionable: false })) };
+    const next = seatTickDecision(input);
+    if (next.verdict.kind !== "wake") throw new Error("expected a worker request");
+    const { text } = seatTickWakePayload({ ...input, ...next.verdict, mandateCarriesContract: true });
+    const plan = seatTickWakeCommitPlan(next.verdict, { fingerprint: input.changeFingerprint, eventsThrough: 0, frozenText: text })!;
+    expect(plan.itemsShown).toHaveLength(101);
+    const clientMessageId = `page-${page}`;
+    expect(accounting.prepare(next.state, { ...wake, clientMessageId, text, commit: plan })).toBe(true);
+    expect(accounting.settle(clientMessageId, seatTickWakeCommit(next.state, plan, input.now), "landed")).toBe(true);
+  }
+  const reopened = new SeatTickAccounting(first.state.accounting!.filename, f.project).readState();
+  expect(reopened.itemsShown).toHaveLength(2000);
+  expect(reopened.itemsShown).not.toContain(receipt);
+  const now = f.now + 21 * interval;
+  const again = await childGather(f, { ...successor, now }, reopened);
+  expect(again.signals).not.toContainEqual(warning);
+  expect(seatTickDecision(again).verdict.kind).not.toBe("wake");
+  removeLedger(1);
+  const rotated = await childGather(f, { ...successor, now: now + interval, seatEpoch: 9 }, seatTickStateForEpoch(again.state, 9));
+  expect(rotated.signals.filter(row => row.label.includes("ledger-missing")).map(row => row.label)).toEqual([expect.stringContaining("second")]);
+}, 20_000);
 
 test("one unreadable child ledger is named once and healthy workers stay in the wake", async () => {
   const f = replayChildren("damaged-ledger", [
@@ -4379,4 +4516,52 @@ test("a native wake observer waits for durable original-key proof without mutati
     expect(await confirmedClaudeWakeDelivery(wake, held.command.operationId)).toBe(true);
     expect(JSON.stringify(registry.readOnlySnapshot())).toBe(before);
   } finally { setAgentRegistryForTests(null); }
+});
+
+test("archive facts preserve PR evidence and its ownership recheck", async () => {
+  const { archiveListRow } = await import("@/lib/pipelines/archiveList");
+  const { refreshSeatTickEvidence } = await import("./seatTickSources");
+  const lanes = [archivedLane({ task: "A   long title ".repeat(80), taskFinishWaits: [{ open: ["one", "two"] }],
+    runs: [{ stageId: "work", attempts: [{ state: "passed", report: { provenance: { pullRequest: { number: 1289 } } } }] }] }),
+    archivedLane({ id: "newer", createdAt: new Date(NOW - 5.8 * DAY_MS).toISOString() })];
+  const observe = async (rows: Record<string, unknown>[], race?: () => Promise<void>) => {
+    const ports = sources({ pipelines: [], archivedPipelines: rows,
+      openPullRequests: [openPullRequest({ createdAt: new Date(NOW - 5.5 * DAY_MS).toISOString() })] });
+    const input = await gatherSeatTickInput(PROJECT, withCursor(0, OVERDUE), DEFAULT_SEAT_TICK_POLICY, ports);
+    if (race) {
+      const read = ports.archivedPipelines;
+      ports.archivedPipelinesAsync = async () => { await race(); return read(); };
+    }
+    const fresh = await refreshSeatTickEvidence(input, ports);
+    return { before: input.pullRequests, after: fresh.pullRequests, local: fresh.signals };
+  };
+  const full = await observe(lanes);
+  expect(full.before[0]).toMatchObject({ pipelineId: "pipeline_z9", taskWaits: 2 });
+  const compact = lanes.map(row => archiveListRow(row as import("@/lib/pipelines/types").Pipeline));
+  expect(await observe(compact)).toEqual(full);
+  const { Database } = await import("bun:sqlite");
+  const { loadArchivedPipelinesForListAsync, savePipelines, buildPipeline, archiveSettledPipelines } = await import("@/lib/pipelines/store");
+  const prior = process.env.LLV_STATE_DIR!;
+  const root = fs.mkdtempSync(path.join(SANDBOX, "ownership-race-"));
+  process.env.LLV_STATE_DIR = root;
+  try {
+    const row = buildPipeline({ id: "peer", task: "Archived peer", project: "other", repoDir: "/repo",
+      stages: [{ id: "build", kind: "run", prompt: "Build", next: null,
+        effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-only", promptScaffold: null } }],
+      srcPath: null, srcConversationId: null, now: "2026-07-01T00:00:00.000Z" });
+    row.state = "closed"; row.cursor = null; row.closedAt = "2026-07-02T00:00:00.000Z";
+    savePipelines([row]);
+    expect(await archiveSettledPipelines(NOW)).toBe(1);
+    const db = new Database(path.join(root, "state.sqlite"));
+    try {
+      let reads = 0;
+      expect(await observe(compact, async () => {
+        reads++;
+        const pending = loadArchivedPipelinesForListAsync();
+        db.exec("UPDATE state_rows SET value_json=value_json WHERE collection='pipelines_archive'");
+        expect((await pending).map(lane => lane.id)).toEqual(["peer"]);
+      })).toEqual(full);
+      expect(reads).toBeGreaterThan(0);
+    } finally { db.close(); }
+  } finally { process.env.LLV_STATE_DIR = prior; }
 });

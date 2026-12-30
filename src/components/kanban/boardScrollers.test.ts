@@ -45,6 +45,19 @@ test("the board frame is not sized against a size container", () => {
   expect(css).not.toMatch(/container-type:\s*size\b/);
 });
 
+/* The page asked every card for its height whenever anything on it moved, once per piece of text the orchestrator streamed
+   (docs/design/board-main-thread.md). The frame's height is its own rule's, so the columns are size-contained; the timeline's is
+   its content's, and there the containment would fold it to its minimum. The browser half is the kanban driver's "main thread" case. */
+test("the columns' frame is size-contained, and the timeline's, which is as tall as its rows, is not", () => {
+  expect(declarationsFor(".kb .board-frame").get("contain")).toBe("size");
+  const timeline: Array<{ height: string | null; contain: string | null }> = [];
+  postcss.parse(readFileSync(join(import.meta.dir, "boardTimeline.css"), "utf8")).walkRules(/\.board-frame:has\(> \.board-timeline\)/, (rule) => {
+    const value = (prop: string) => (rule.nodes.find((node) => node.type === "decl" && node.prop === prop) as postcss.Declaration | undefined)?.value ?? null;
+    timeline.push({ height: value("height"), contain: value("contain") });
+  });
+  expect(timeline).toEqual([{ height: "auto", contain: "none" }]);
+});
+
 /* A card is a flex item of its column, and a card whose contents the browser
    skips has no content to keep it from shrinking, so it collapsed to its
    padding above the window and the cards under the pointer jumped by its

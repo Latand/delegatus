@@ -198,16 +198,9 @@ function parallel(host: HTMLElement) {
     nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} });
 }
 
-/** The send control's context menu, where "Ask in parallel" has its row. */
+/** «⋯» of the field's row of tools, where "Ask in parallel" has its row. */
 async function openParallelMenu(host: HTMLElement): Promise<void> {
-  for (const node of host.querySelectorAll("span")) {
-    const key = Object.keys(node).find((candidate) => candidate.startsWith("__reactProps$"));
-    const props = key ? (node as unknown as Record<string, { onContextMenu?: (event: unknown) => void }>)[key] : null;
-    if (typeof props?.onContextMenu !== "function") continue;
-    await settle(() => props.onContextMenu!({ preventDefault() {}, stopPropagation() {} }));
-    return;
-  }
-  throw new Error("the send control exposed no context menu");
+  await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-more-actions]")!.click());
 }
 
 test("a failed upload stops Ask in parallel: nothing is asked and the words stay", async () => {

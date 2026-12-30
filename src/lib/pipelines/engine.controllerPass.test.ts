@@ -2,7 +2,7 @@ import { expect, test, harness, create, createPipelineFromRequest, BUILD_ONLY, l
 import { FlowPipelineController, type FlowPipelineControllerHeartbeat } from "./controller";
 import { pipelinePublicationFence } from "./git";
 import { requestPipelineTick } from "./controllerSignal";
-import { tickPipelinesController } from "./controllerPass";
+import { PARKED_BACKSTOP_MS, tickPipelinesController } from "./controllerPass";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
 import { controllerCapacityAvailable, forgetControllerCapacityWait, handoffWaitDetail, pipelineControllerJobLanes, settlePipelineControllerJobs, startPipelineControllerJob, takePipelineControllerJobChanges, takeControllerCapacityGrants, waitForControllerCapacity, waitForPipelineControllerJob } from "./controllerJobs";
@@ -1282,6 +1282,44 @@ test("a paused lane rotates a bounded historical-attempt window and preserves it
   }
   expect(observed.size).toBe(33);
   expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.n).toBe(34);
+});
+
+test("a parked lane with more than sixteen attempts rests after its last window and keeps an earlier window's deadline", async () => {
+  const { h, lane } = await committing();
+  const now = h.ports.now(), at = Date.parse(now);
+  h.ports.now = () => now;
+  lane.state = "paused";
+  const current = lane.runs[0]!.attempts[0]!;
+  Object.assign(current, { state: "running", verdict: null, n: 34 });
+  current.accounting!.repeatReason = "unknown";
+  const history = Array.from({ length: 33 }, (_, index) => ({ ...structuredClone(current), n: index + 1, historical: true,
+    accounting: { ...current.accounting!, repeatReason: index ? "unknown" as const : null },
+    conversationId: `historical-${index}`, agentPath: `/codex/history-${index}.jsonl`, launchId: null, paneId: null }));
+  lane.runs[0]!.attempts = [...history, current];
+  const observed = new Set<string>();
+  h.ports.durableTurnEvidence = async (_engine, pathname) => { observed.add(pathname); return null; };
+  const selected = async (time: number) => (await selectPipelineControllerWork(time, [])).map(row => row.row_key);
+  const passesUntilRest = async () => {
+    observed.clear();
+    let passes = 0;
+    while ((await selected(at)).length) {
+      expect(++passes).toBeLessThanOrEqual(3);
+      await tickPipelinesController([], h.ports);
+    }
+    expect(observed.size).toBe(33);
+    return passes;
+  };
+  savePipelines([lane]);
+  expect(await passesUntilRest()).toBe(3);
+  expect(await selected(at + PARKED_BACKSTOP_MS - 1)).toEqual([]);
+  expect(await selected(at + PARKED_BACKSTOP_MS)).toEqual([lane.id]);
+  // A write starts the set again. Only the first window holds the deadline.
+  const changed = loadPipelines();
+  changed[0]!.runs[0]!.attempts[2]!.memoryWait = { startedAt: now, rounds: 1, retryAfter: new Date(at + 20_000).toISOString() };
+  savePipelines(changed);
+  expect(await passesUntilRest()).toBe(3);
+  expect(await selected(at + 19_999)).toEqual([]);
+  expect(await selected(at + 20_000)).toEqual([lane.id]);
 });
 
 test("a large completed lane reaps at most sixteen hosts per phase and reaches the old engine's result", async () => {

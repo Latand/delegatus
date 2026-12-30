@@ -23,7 +23,7 @@ beforeEach(() => {
   previousState = process.env.LLV_STATE_DIR;
   directory = fs.mkdtempSync(path.join(os.tmpdir(), "project-resolution-"));
   process.env.LLV_STATE_DIR = path.join(directory, "state");
-  registry = new AgentRegistry(path.join(directory, "registry.json"));
+  registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   setAgentRegistryForTests(registry);
 });
 afterEach(() => {

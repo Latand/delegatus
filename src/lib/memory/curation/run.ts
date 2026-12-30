@@ -7,6 +7,7 @@ import { repoDirForProject, type SeatTickSources } from "@/lib/monitor/seatTickS
 import type { SeatTickCheckInput } from "@/lib/monitor/types";
 import type { ReportSpawnResult } from "@/lib/telegram/reportSpawn";
 import { effectiveCurationSetting } from "@/lib/monitor/seatTickSettings";
+import { redactMonitorText } from "@/lib/monitor/redact";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { roleMemoryEnabled } from "../settings";
 import { curatableImportId } from "../importSync";
@@ -98,7 +99,7 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
     const readiness = ports.engineReadiness ?? engineReadiness;
     const connected = (["claude", "codex"] as const).filter(engine => readiness(engine, pass.project) === "connected");
     const engine: EngineName | undefined = connected.length === 1 ? connected[0] : undefined;
-    const runtime: Partial<RoleConfig> = engine && loadRoleDefinitions().find(role => role.id === "curator")?.config.engine !== engine
+    const runtime: Partial<RoleConfig> = engine && loadRoleDefinitions(pass.project).find(role => role.id === "curator")?.config.engine !== engine
       ? { engine, model: defaultModelFor(engine), effort: "high" } : {};
     // Freeze the fallback with the attempt so recovery keeps its launch identity.
     pass = patchPass(pass.id, { state: "launching", admittedHost: host.custody, launchBody: {
@@ -153,7 +154,10 @@ export async function reconcileCuration(project: string, ports: CurationPorts, s
   if (ineligibleAfterObserve) return settle(pass, ports, `abandoned: ${ineligibleAfterObserve}`);
   if (observed.conversationId) pass = patchPass(pass.id, { conversationId: observed.conversationId, launchId: observed.launchId ?? pass.launchId, transcriptPath: observed.path ?? pass.transcriptPath })!;
   if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
-  if (observed.state === "failed") return settle(pass, ports, observed.failure?.kind ?? "launch-failed");
+  if (observed.state === "failed") {
+    const { kind, detail } = observed.failure ?? { kind: "launch-failed", detail: "" };
+    return settle(pass, ports, detail ? `${kind}: ${redactMonitorText(detail).replace(/\s+/g, " ").slice(0, 300)}` : kind);
+  }
   if (observed.state === "ended") return settle(pass, ports, observed.turnError ? "turn-error" : null, observed.finalText);
   if (pass.state === "launching" && !pass.conversationId) return launch(pass, ports, sweepIsCurrent);
   return null;

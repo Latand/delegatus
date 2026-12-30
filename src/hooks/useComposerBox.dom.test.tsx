@@ -4,7 +4,7 @@ import { useLayoutEffect } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
-import { cardComposerBudget, KEYBOARD_TRANSCRIPT_FLOOR_SHARE, seatComposerBudget, TRANSCRIPT_FLOOR_SHARE } from "@/lib/composerScroll";
+import { cardComposerBudget, seatComposerBudget, TRANSCRIPT_FLOOR_SHARE } from "@/lib/composerScroll";
 
 import { useComposerBox } from "./useComposerBox";
 
@@ -50,11 +50,11 @@ function place(element: HTMLElement, geometry: Geometry): void {
   }) as DOMRect;
 }
 
-let latest: { height: number; budget: number | null } = { height: 0, budget: null };
+let latest: { height: number; budget: number | null; column: number; rows: number } = { height: 0, budget: null, column: 0, rows: 0 };
 function Probe() {
-  const { ref, height, budget } = useComposerBox(true);
+  const { ref, height, budget, column, rows } = useComposerBox(true);
   /* Read at commit: flushSync runs layout effects before it returns. */
-  useLayoutEffect(() => { latest = { height, budget }; });
+  useLayoutEffect(() => { latest = { height, budget, column, rows }; });
   return <form ref={ref} data-probe-form="" />;
 }
 
@@ -117,28 +117,23 @@ test("the budget is the floor's share of the conversation under the header, less
   expect(latest.budget).toBe(Math.floor(640 * (1 - TRANSCRIPT_FLOOR_SHARE)) - 36);
 });
 
-test("with the on-screen keyboard up the transcript keeps a smaller floor, and the budget follows the keyboard both ways", () => {
-  pane({ header: 60, transcript: 440, row: 36, form: 164, box: 700 });
-  const closed = latest.budget;
-  expect(closed).toBe(cardComposerBudget(640, 36));
+test("the phone's rule reads the same measure: the column under the header and the rows in it", () => {
+  pane({ header: 60, transcript: 440, row: 36, form: 164, box: 700, status: 20 });
+  expect(latest.column).toBe(640);
+  expect(latest.rows).toBe(36 + 20);
+});
+
+test("a visual viewport that shrinks for the keyboard has the column read again", () => {
   /* iOS shrinks only the visual viewport: it listens on `visualViewport` and the layout height stays. */
   const listeners: (() => void)[] = [];
-  const visual = { height: 900, scale: 1, addEventListener: (_: string, fn: () => void) => { listeners.push(fn); }, removeEventListener: () => {} };
   const windowWithViewport = window as unknown as { visualViewport?: unknown };
-  windowWithViewport.visualViewport = visual;
+  windowWithViewport.visualViewport = { height: 900, scale: 1, addEventListener: (_: string, fn: () => void) => { listeners.push(fn); }, removeEventListener: () => {} };
   try {
-    document.body.replaceChildren();
-    roots = [];
-    pane({ header: 60, transcript: 440, row: 36, form: 164, box: 700 });
-    expect(latest.budget).toBe(closed);
-    expect(listeners.length).toBeGreaterThan(0);
-    visual.height = 500;
+    const { surface } = pane({ header: 60, transcript: 440, row: 36, form: 164, box: 700 });
+    expect(latest.column).toBe(640);
+    place(surface.firstElementChild as HTMLElement, { top: 0, height: 400 });
     flushSync(() => { for (const fn of listeners) fn(); });
-    expect(latest.budget).toBe(cardComposerBudget(640, 36, KEYBOARD_TRANSCRIPT_FLOOR_SHARE));
-    expect(latest.budget!).toBeGreaterThan(closed!);
-    visual.height = 900;
-    flushSync(() => { for (const fn of listeners) fn(); });
-    expect(latest.budget).toBe(closed);
+    expect(latest.column).toBe(340);
   } finally {
     delete windowWithViewport.visualViewport;
   }

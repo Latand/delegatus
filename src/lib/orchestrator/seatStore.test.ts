@@ -21,13 +21,14 @@ import {
   failOrchestratorSeatIntent,
   orchestratorRevocations,
   orchestratorSeatFor,
+  orchestratorSeatWriteStanding,
   readOrchestratorSeatFile,
   revokedOrchestratorSeatConversationsOrUnknown,
 } from "./seats";
 import type { OrchestratorSeatFile } from "./seatRecords";
 import { importLegacyOrchestratorSeats, ORCHESTRATOR_SEAT_COLLECTION, resetOrchestratorSeatStoreForTests } from "./seatStore";
 import { productionShapedSeatRecord, syntheticSeatProject } from "./seatStore.fixture";
-import { damageStoredSeatRecord } from "./seatStoreFixture";
+import { addStoredSeatRows, damageStoredRevocation, damageStoredSeatRecord } from "./seatStoreFixture";
 
 const AT = "2026-10-02T00:00:00.000Z";
 const CHILD = path.join(import.meta.dir, "seatStore.child.ts");
@@ -188,6 +189,84 @@ test("a damaged stored record reads as unknown until the next designation rewrit
   expect(activeOrchestratorSeats()).toEqual([]);
   designate("proj-b", "second", "conversation_b");
   expect(activeOrchestratorSeatsOrUnknown()?.map((seat) => seat.conversationId)).toEqual(["conversation_b"]);
+});
+
+/* #5490: a seat or revocation row nobody can read used to be dropped by the
+   import and by the next write, and with it the proof that a seat was replaced. */
+test("an unreadable revocation of a legacy file is carried into the store and outlives later writes", () => {
+  designate("proj-a", "first", "conversation_a");
+  designate("proj-a", "second", "conversation_a2");
+  const record = readOrchestratorSeatFile();
+  fs.rmSync(seatsFile(), { recursive: true, force: true }); fs.rmSync(path.join(sandbox, "state.sqlite")); fs.rmSync(path.join(sandbox, "state.sqlite-wal"), { force: true }); fs.rmSync(path.join(sandbox, "state.sqlite-shm"), { force: true });
+  resetOrchestratorSeatStoreForTests(); sqliteState.resetStateReadonlyReaderForTests();
+  const torn: Record<string, unknown> = { ...record.revocations[0]! };
+  delete torn.revokedAt;
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    fs.writeFileSync(seatsFile(), JSON.stringify({ ...record, revocations: [torn] }));
+    // Read from the legacy file, from the imported rows, and after a write in another project.
+    expect(orchestratorSeatWriteStanding(["conversation_a"]).kind).toBe("unknown");
+    importLegacyOrchestratorSeats();
+    expect(orchestratorSeatWriteStanding(["conversation_a"])).toEqual({ kind: "unknown", unreadable: [expect.stringMatching(/^revocation:/)] });
+    expect(orchestratorSeatWriteStanding(["conversation_a2"]).kind).toBe("clear");
+    designate("proj-b", "third", "conversation_b");
+    resetOrchestratorSeatStoreForTests();
+    expect(orchestratorSeatWriteStanding(["conversation_a"]).kind).toBe("unknown");
+    expect(activeOrchestratorSeats().map((seat) => seat.conversationId).sort()).toEqual(["conversation_a2", "conversation_b"]);
+  } finally { quiet.mockRestore(); }
+  expect(storedRows().filter((row) => row.key.startsWith("revocation:")).map((row) => (JSON.parse(row.json) as { value: unknown }).value)).toEqual([torn]);
+});
+
+test.each([true, false])("a damaged first seat is fenced across a repair and restart (kept id %s)", keepId => {
+  designate("proj-a", "first", "conversation_a");
+  addStoredSeatRows([{ key: "seat:proj-a", value: keepId ? { conversationId: "conversation_a" } : null }]);
+  expect(orchestratorSeatWriteStanding(["conversation_a"]).kind).toBe("unknown");
+  designate("proj-a", "second", "conversation_b");
+  resetOrchestratorSeatStoreForTests();
+  expect(orchestratorSeatWriteStanding(["conversation_a"])).toEqual({ kind: "revoked", project: "proj-a", successorConversationId: "conversation_b" });
+  expect(orchestratorSeatWriteStanding(["conversation_b"]).kind).toBe("clear");
+  expect(orchestratorSeatFor("proj-a").active?.predecessorConversationId).toBe("conversation_a");
+  expect(orchestratorRevocations()).toMatchObject([{ conversationId: "conversation_a", seatEpoch: 1 }]);
+});
+
+test.each([true, false])("a completely lost older revocation never releases its holder (legacy lineage %s)", lineage => {
+  const project = "proj-a";
+  const ids = ["conversation_a", "conversation_b", "conversation_c"];
+  fs.writeFileSync(seatsFile(), JSON.stringify({
+    schemaVersion: 1, nextSeatEpoch: 4, pending: {}, history: [],
+    seats: { [project]: { ...legacySeat(project, 3, "active", ids[2]!), predecessorConversationId: ids[1] } },
+    revocations: ids.slice(0, 2).map((conversationId, i) => ({ project, conversationId, seatEpoch: i + 1, revokedAt: AT, successorConversationId: ids[i + 1] })),
+    seatLineage: lineage ? ids.map((conversationId, i) => ({ project, conversationId, seatEpoch: i + 1 })) : undefined,
+  }));
+  expect(importLegacyOrchestratorSeats().state).toBe("imported");
+  expect(orchestratorSeatWriteStanding(["conversation_a"]).kind).toBe("revoked");
+  damageStoredRevocation("conversation_a", () => null);
+  resetOrchestratorSeatStoreForTests();
+  expect(orchestratorSeatWriteStanding(["conversation_a"]).kind).toBe("unknown");
+  if (lineage) {
+    expect(orchestratorSeatWriteStanding(["conversation_c"]).kind).toBe("clear");
+    expect(orchestratorSeatWriteStanding(["conversation_worker"]).kind).toBe("clear");
+  }
+});
+
+test.each([1, 0, -1, null, 3, 4])("a damaged revocation at epoch %s yields only to a proven newer designation", epoch => {
+  designate("proj-a", "first", "conversation_a");
+  designate("proj-a", "second", "conversation_b");
+  designate("proj-a", "third", "conversation_a");
+  damageStoredRevocation("conversation_a", row => ({ ...row, seatEpoch: epoch, revokedAt: null }));
+  expect(orchestratorSeatWriteStanding(["conversation_a"]).kind).toBe(epoch === 1 ? "clear" : "unknown");
+  expect(orchestratorSeatWriteStanding(["conversation_worker"]).kind).toBe("clear");
+});
+
+test("the write standing follows the newest epoch over every id of a conversation", () => {
+  expect(orchestratorSeatWriteStanding(["conversation_a"])).toEqual({ kind: "clear" });
+  designate("proj-a", "first", "conversation_old-id");
+  designate("proj-a", "second", "conversation_a2");
+  expect(orchestratorSeatWriteStanding(["conversation_new-id"])).toEqual({ kind: "clear" });
+  expect(orchestratorSeatWriteStanding(["conversation_new-id", "conversation_old-id"])).toEqual({ kind: "revoked", project: "proj-a", successorConversationId: "conversation_a2" });
+  designate("proj-a", "third", "conversation_new-id");
+  expect(orchestratorSeatWriteStanding(["conversation_new-id", "conversation_old-id"])).toEqual({ kind: "clear" });
+  expect(orchestratorSeatWriteStanding(["conversation_a2"])).toEqual({ kind: "revoked", project: "proj-a", successorConversationId: "conversation_new-id" });
 });
 
 test("a store read that fails answers unknown to the guarded readers and empty to authority, and the next read recovers", () => {

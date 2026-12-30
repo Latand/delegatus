@@ -1,8 +1,11 @@
+import type { ListLane } from "@/lib/pipelines/archiveList";
+import { firstLine } from "./title";
+export { firstLine } from "./title";
 import type { BridgeReportV1 } from "@/lib/bridge/types";
 import type { ForgeCacheFile } from "@/lib/forge/cache";
 import { landedPullRequests } from "@/lib/forge/landedPullRequests";
 export { landedPullRequests } from "@/lib/forge/landedPullRequests";
-import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
+import type { PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { LimitSample } from "@/lib/types";
 
@@ -31,7 +34,7 @@ export interface DoneSources {
   floor: number;
   forge: ForgeCacheFile;
   /** Live and archived lanes alike. */
-  pipelines: readonly Pipeline[];
+  pipelines: readonly ListLane[];
   tasks: readonly BoardTask[];
   deployments: readonly DoneDeployment[];
   reports: readonly BridgeReportV1[];
@@ -40,12 +43,12 @@ export interface DoneSources {
   /** The limit episodes the store remembers from earlier projections. */
   limitEpisodes?: Readonly<DoneLimitEpisodes>;
   /** `<owner>/<repo>` a lane delivers to. */
-  pipelineRepository(pipeline: Pipeline): string | null;
+  pipelineRepository(pipeline: ListLane): string | null;
   /** The project whose records live in a repository no lane of the PR names. */
   repositoryProject(repository: string): string | null;
   accountLabel?(engine: string, accountId: string): string | null;
   /** A lane as stored now, by id. */
-  pipelineRecord?(pipelineId: string): Pipeline | null;
+  pipelineRecord?(pipelineId: string): ListLane | null;
 }
 
 export interface DoneCandidate {
@@ -59,17 +62,11 @@ export interface DoneCandidate {
   icon: string | null;
   refs: DoneItemRefs;
   /** What the thumbnail lookup reads (§4.2); null for items that never show one. */
-  subject: { pipeline: Pipeline | null; taskIds: string[] } | null;
+  subject: { pipeline: ListLane | null; taskIds: string[] } | null;
 }
 
-const TITLE_MAX = 200;
 const TERMINAL_ATTEMPTS: ReadonlySet<PipelineStageAttempt["state"]> = new Set(["passed", "failed", "skipped"]);
 const TERMINAL_DEPLOY_PHASES: ReadonlySet<string> = new Set(["succeeded", "failed", "rolled-back"]);
-
-export function firstLine(text: string | null | undefined): string {
-  const line = (text ?? "").split(/\r?\n/, 1)[0]?.replace(/\s+/g, " ").trim() ?? "";
-  return line.length <= TITLE_MAX ? line : `${line.slice(0, TITLE_MAX - 1).trimEnd()}…`;
-}
 
 const ms = (iso: string | null | undefined) => (iso ? Date.parse(iso) : Number.NaN);
 const inWindow = (iso: string | null | undefined, sources: DoneSources) => {
@@ -80,13 +77,16 @@ const inWindow = (iso: string | null | undefined, sources: DoneSources) => {
 /** A lane whose work is finished: completed, or closed after its last
     attempt passed with nothing left pending. A discarded or failed lane is
     no outcome. */
-export function pipelineFinished(pipeline: Pipeline): boolean {
+export function pipelineFinished(pipeline: ListLane): boolean {
   if (pipeline.state === "completed") return true;
   if (pipeline.state !== "closed") return false;
-  const attempts = pipeline.runs.flatMap((run) => run.attempts).filter((attempt) => !attempt.historical && !attempt.legacyReview);
-  if (!attempts.length || attempts.some((attempt) => !TERMINAL_ATTEMPTS.has(attempt.state))) return false;
-  const last = attempts.reduce((newest, attempt) => (ms(attempt.completedAt) > ms(newest.completedAt) ? attempt : newest));
-  return last.state === "passed";
+  let last: Pick<PipelineStageAttempt, "state" | "completedAt"> | undefined;
+  for (const run of pipeline.runs) for (const attempt of run.attempts) {
+    if (attempt.historical || attempt.legacyReview) continue;
+    if (!TERMINAL_ATTEMPTS.has(attempt.state)) return false;
+    if (!last || ms(attempt.completedAt) > ms(last.completedAt)) last = attempt;
+  }
+  return last?.state === "passed";
 }
 
 export interface DoneCandidates {
@@ -98,14 +98,14 @@ export interface DoneCandidates {
 export function doneCandidates(sources: DoneSources): DoneCandidates {
   const tasks = new Map(sources.tasks.map((task) => [task.id, task] as const));
   const repositoryOf = new Map<string, string | null>();
-  const repoOf = (pipeline: Pipeline) => {
+  const repoOf = (pipeline: ListLane) => {
     if (!repositoryOf.has(pipeline.id)) repositoryOf.set(pipeline.id, sources.pipelineRepository(pipeline)?.toLowerCase() ?? null);
     return repositoryOf.get(pipeline.id)!;
   };
   /* Newest lane first, so a branch reused by a later lane names the later one. */
   const lanes = [...sources.pipelines].sort((left, right) => ms(right.createdAt) - ms(left.createdAt));
-  const byBranch = new Map<string, Pipeline>();
-  const byNumber = new Map<string, Pipeline>();
+  const byBranch = new Map<string, ListLane>();
+  const byNumber = new Map<string, ListLane>();
   for (const lane of lanes) {
     const repository = repoOf(lane);
     if (!repository) continue;
@@ -135,9 +135,13 @@ export function doneCandidates(sources: DoneSources): DoneCandidates {
   const covered = new Set<string>();
   for (const lane of sources.pipelines) for (const id of lane.taskIds) covered.add(id);
 
-  const sentence = (taskIds: readonly string[], fallbacks: ReadonlyArray<string | null | undefined>) => {
+  const sentence = (taskIds: readonly string[], lane: ListLane | null, fallbacks: ReadonlyArray<string | null | undefined> = []) => {
     for (const id of taskIds) {
       const line = firstLine(tasks.get(id)?.text);
+      if (line) return line;
+    }
+    if (lane) {
+      const line = firstLine(laneTask(lane));
       if (line) return line;
     }
     for (const fallback of fallbacks) {
@@ -146,15 +150,14 @@ export function doneCandidates(sources: DoneSources): DoneCandidates {
     }
     return "";
   };
-  /* An archived lane's long task text is read from its row. A lane archived
-     again since the list was read has lost the listed version's text and the
-     read refuses; its title then comes from the lane as stored now. */
-  const laneTask = (lane: Pipeline | null) => {
+  // Archive rows already carry their title. Alternate sources with lazy
+  // task fields can recover a refused read by id.
+  const laneTask = (lane: ListLane | null) => {
     if (!lane) return null;
     try { return lane.task; }
     catch { return sources.pipelineRecord?.(lane.id)?.task ?? null; }
   };
-  const laneTasks = (lane: Pipeline | null) => (lane ? [...new Set([...(lane.finishesTaskIds ?? []), ...lane.taskIds])] : []);
+  const laneTasks = (lane: ListLane | null) => (lane ? [...new Set([...(lane.finishesTaskIds ?? []), ...lane.taskIds])] : []);
 
   for (const landed of landedPullRequests(sources.forge)) {
     if (!inWindow(landed.at, sources)) continue;
@@ -168,7 +171,7 @@ export function doneCandidates(sources: DoneSources): DoneCandidates {
       look: "technical",
       project: lane?.project ?? first?.project ?? sources.repositoryProject(landed.repository),
       at: landed.at,
-      title: sentence(taskIds, [laneTask(lane), landed.pr.title, `#${landed.number}`]),
+      title: sentence(taskIds, lane, [landed.pr.title, `#${landed.number}`]),
       icon: first?.icon ?? null,
       refs: {
         ...(lane ? { pipelineId: lane.id } : {}),
@@ -194,7 +197,7 @@ export function doneCandidates(sources: DoneSources): DoneCandidates {
       look: "closed",
       project: lane.project,
       at: lane.closedAt!,
-      title: sentence(taskIds, [laneTask(lane)]),
+      title: sentence(taskIds, lane),
       icon: first?.icon ?? null,
       refs: { pipelineId: lane.id, ...(taskIds.length ? { taskIds } : {}) },
       subject: { pipeline: lane, taskIds },
@@ -332,7 +335,7 @@ function limitCandidates(sources: DoneSources): { candidates: DoneCandidate[]; e
 }
 
 /** Lanes whose attempts recorded this account as limited inside the episode. */
-function lanesWaiting(pipelines: readonly Pipeline[], engine: string, accountId: string, fromMs: number, toMs: number): number {
+function lanesWaiting(pipelines: readonly ListLane[], engine: string, accountId: string, fromMs: number, toMs: number): number {
   let lanes = 0;
   for (const lane of pipelines) {
     const waited = lane.runs.some((run) => run.attempts.some((attempt) => (attempt.usageLimitedAccounts ?? []).some((entry) =>

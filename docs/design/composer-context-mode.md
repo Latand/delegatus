@@ -399,7 +399,7 @@ using the disclosure, as they do today.
 | Send glyph (new optional `sendIcon` prop, `ComposerBar.tsx:384`) | `Play` | `Layers` |
 | Send label (`sendLabelIdle`) | `composer.sendToAgent` | `composer.context.send` |
 | Placeholder (both desktop and phone) | `composer.placeholderSend` | `composer.context.placeholder` |
-| Input box (new optional `mode` prop, `ComposerBar.tsx:620-628`) | `border-border` | `border-dashed border-info/60`, `data-composer-mode="context"` |
+| Input box | the field's own frame | the same frame, `data-composer-mode="context"`; the dashed border went with the rewritten field ([conversation-rewrite](conversation-rewrite/README.md)) |
 | Row (`UserMessageRow` gains `tone?: "context"`) | solid bubble | dashed `border-info/45` bubble, a `Layers` + **Context** chip in the meta line, `data-message-intent="context"` |
 
 The mode switch changes colour and border only, never geometry, so a flip does
@@ -445,7 +445,7 @@ New keys go in the `inject.*` block of `src/lib/i18n/en.ts:3184` and
 | State | Desktop (options row, feed) | 390 px (tools row, feed) |
 |---|---|---|
 | Codex idle, auto | Chip off, `auto` caption. Accent Send. | Toggle off, 44 × 44. Pill truncates. |
-| Codex running, auto | Chip on (info), `auto` caption. Info Send with `Layers`. Dashed info input. | Toggle on. Info send visual. Dashed info box. |
+| Codex running, auto | Chip on (info), `auto` caption. Info Send with `Layers`. | The switch in the model's sheet is on. Info Send with `Layers`. |
 | Manual override | Chip in the pressed state with no `auto` caption until the boundary. | Same, icon only. |
 | No inject / no host | Chip disabled; the hint carries the reason. | Toggle disabled at 40 % opacity. The reason is the blocked-send line under the unit, because a phone has no hover. |
 | Capability lost while in context | Chip on and enabled. Send disabled; the `composer-send-blocked` line reads `composer.context.blocked`. | Same line, under the box. |
@@ -454,7 +454,8 @@ New keys go in the `inject.*` block of `src/lib/i18n/en.ts:3184` and
 | Row: in context (bound) | Same node, `confirmed`, chip kept. | Same. |
 | Row: unconfirmed | Chip, `outbox.context.unconfirmed`, **Check status**. | Same, with a 44 px action target. |
 | Row: failed | Chip, reason, **Edit**. | Same. |
-| Claude / tmux conversation | No toggle. Layout identical to today. | Same. |
+| Claude conversation (2026-12-22) | The same toggle, disabled; a press and ⋯ say Claude answers every message. | The sheet's switch, disabled with the same words. |
+| tmux conversation | No toggle. | Same. |
 
 ## 9. Tests and rendered evidence
 
@@ -489,7 +490,7 @@ Run every file below by path, with a fresh
 - **New `src/components/TmuxComposer.contextMode.dom.test.tsx`**, built on the
   `TmuxComposer.inject.dom.test.tsx` harness:
   - Toggle visibility: shown on Codex with inject, disabled with reason
-    without inject or without a host, hidden for Claude.
+    without inject or without a host, and disabled with its reason for Claude.
   - Enter, the Send click and dictation's stop-and-send in context mode post
     only to `/api/runtime/inject` and never to `/api/runtime/send`.
   - Alt+Enter still queues for Codex.
@@ -562,7 +563,8 @@ each of these:
 
 1. Idle, the toggle is off. `aria-pressed="false"`, and it is 44 × 44 at 390.
 2. Turn set running: the toggle is still off at +300 ms and on by +700 ms.
-   Send has `data-composer-mode="context"` and the input box is dashed.
+   The field has `data-composer-mode="context"` and Send its own colour,
+   glyph and name.
 3. Turn set idle for 1 s and then running again (a flicker): the toggle stays
    on.
 4. Turn set idle: the toggle is still on at +2 000 ms and off by +3 000 ms.

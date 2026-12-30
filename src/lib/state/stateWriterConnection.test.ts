@@ -58,6 +58,35 @@ test("writes, leases and releases share one kept connection, and every write com
   } finally { db.close(); }
 });
 
+test("collections written in turn compile each write statement once on the kept connection", () => {
+  const rows = collection("rows");
+  const beside = collection("beside", rows.filename);
+  const cursors = collection("cursors", rows.filename);
+  const round = (value: number) => {
+    rows.patchSync(() => ({ records: [{ key: "a", value }, { key: "b", value }], companion: { records: [{ key: "c", value }] } }), { companion: beside });
+    rows.patchSync(() => ({ records: [], deleteKeys: ["b"] }));
+    cursors.boundedPatch(4, (tx) => { tx.get("d"); tx.put({ key: "d", value }); tx.put({ key: "e", value }); tx.delete("e"); });
+  };
+  round(0);
+  // Bun hands back the same object for a statement it kept.
+  const held = new Map<string, unknown>();
+  const compiled: string[] = [];
+  const original = Database.prototype.query;
+  Database.prototype.query = function (this: Database, sql: string) {
+    const statement = Reflect.apply(original, this, [sql]);
+    if (/^\s*(INSERT|UPDATE|DELETE)\b/.test(sql)) {
+      if (held.has(sql) && held.get(sql) !== statement) compiled.push(sql);
+      held.set(sql, statement);
+    }
+    return statement;
+  } as typeof original;
+  try { for (let value = 1; value <= 5; value += 1) round(value); }
+  finally { Database.prototype.query = original; }
+  expect(held.size).toBeGreaterThan(4);
+  expect(compiled).toEqual([]);
+  expect([rows.get("a")?.value, beside.get("c")?.value, cursors.get("d")?.value]).toEqual([5, 5, 5]);
+});
+
 test("another process's write lock still refuses a write at once, and the kept connection carries on after it", () => {
   const store = collection();
   store.patchSync(() => ({ records: [{ key: "a", value: 1 }] }));

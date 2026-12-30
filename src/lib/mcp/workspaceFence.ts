@@ -26,6 +26,7 @@ import { selectedContextArg } from "./selectedContextTarget";
 import { McpToolRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
 import { captureBoardAliasProof, captureBoardCaller, openPinnedTranscript, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
 import type { NamedProjectDirectory } from "@/lib/projects/nameResolution";
+import { SHOW_VISUAL } from "@/lib/visual/tool";
 import { currentMcpHttpCaller, runWithMcpCallerResolution } from "./callerContext";
 
 export const assertWorkspaceMcpCall = assertWorkspaceExecution;
@@ -51,7 +52,8 @@ function projectedExcerpt(snippet: string, visible: string): string {
 const PROJECT_TOOLS = new Set([
   "grant_agent_browser_access",
   "set_form_deadline",
-  "spawn_agent", "send_message", "message_receipt", "create_task", "update_task", "create_pipeline", "pipeline_action", "pipeline_checks",
+  "record_operator_decision",
+  "list_unknown_launch_claims", "spawn_agent", "send_message", "message_receipt", "create_task", "update_task", "create_pipeline", "pipeline_action", "pipeline_checks",
   "stage_report", "leave_lesson", "link_task_to_pipeline", "list_conversations", "search_transcripts", "search_memory", "get_conversation", "conversation_deliverability",
   "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "list_tasks", "get_task",
   "conversation_action", "conversation_migration", "agent_fleet", "agent_activity", "lifecycle_events", "bridge_report", "bridge_directive",
@@ -72,7 +74,7 @@ const ROUTE_FENCED_TOOLS = new Set(["publish_prototype_review", "read_prototype_
 // conversation to pass it on, so a member held to workspaces cannot launch
 // through these. `create_pipeline` carries the member to the pipeline instead.
 const OAUTH_MEMBER_LAUNCH_TOOLS = new Set(["spawn_agent", "create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "conversation_migration"]);
-const COLLECTIONS = new Set(["list_conversations", "search_transcripts", "search_memory", "board_snapshot", "list_pipelines", "list_tasks", "agent_fleet", "agent_activity", "lifecycle_events"]);
+const COLLECTIONS = new Set(["list_unknown_launch_claims", "list_conversations", "search_transcripts", "search_memory", "board_snapshot", "list_pipelines", "list_tasks", "agent_fleet", "agent_activity", "lifecycle_events"]);
 const CONVERSATIONS = new Set(["conversationId", "expectedConversationId", "sourceConversationId", "srcConversationId", "seatConversationId", "parentConversationId", "launcherConversationId", "parent", "supersedes", "reviews", "src", "srcPath", "transcriptPath", "path", "paths", "voiceFor"]);
 const TASKS = new Set(["taskId", "taskIds", "parentTaskId", "sourceTaskId", "finishesTask"]);
 const PIPELINES = new Set(["pipelineId", "sourcePipelineId"]);
@@ -104,6 +106,8 @@ export function withWorkspaceMcpFence(
   prepareNativeCaller?: (signal?: AbortSignal) => Promise<void>,
 ): McpToolService {
   return { async callTool(tool, input, context) {
+    // Names no project and no record, reads and keeps nothing: there is no reach to check.
+    if (tool === SHOW_VISUAL) return service.callTool(tool, input, context);
     // The native proof must be in scope before resolving the caller, just as it
     // is in the core dispatcher. No caller-supplied identity hint is consulted.
     if (typeof input.nativeCallerProof === "string" && /^[A-Za-z0-9_-]{43}$/.test(input.nativeCallerProof)) {

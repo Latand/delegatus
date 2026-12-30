@@ -3,6 +3,8 @@ import { sharedLinkState } from "./runtimeState";
 import { createHash, randomBytes } from "node:crypto";
 
 import { agentRegistry, type RegistryFile } from "@/lib/agent/registry";
+import { forgeCacheView } from "@/lib/forge/cache";
+import { withBoardPublication } from "@/lib/forge/resolve";
 import { registryConversationsForPath, registryHasPathIndex } from "@/lib/agent/sqliteRegistryStore";
 import { projectAliasResolver } from "@/lib/projects/aliases";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
@@ -169,6 +171,9 @@ export class AgentFeed {
   private scanned: readonly FileEntry[] | null = null;
   private seenTasks: readonly unknown[] | null = null;
   private seenPipelines: readonly Pipeline[] | null = null;
+  // Only the bounded rows whose warning can change on a forge update alone.
+  private publicationChecks = new Map<string, Pipeline>();
+  private seenForge: ReturnType<typeof forgeCacheView> | null = null;
   // One index per feed, built on demand and released when its immutable source changes.
   private attemptLookup: ReturnType<typeof pipelineAttemptLookup> | null = null;
   private owned = false;
@@ -195,7 +200,11 @@ export class AgentFeed {
     const owns = this.ownership();
     if (tasks !== this.seenTasks || projectsKey !== this.projectsKey) this.owned = projects.size > 0 && tasks.some((task) => projects.has(task.project) && owns(task));
     const pipelines = this.owned || (projects.size > 0 && !!files?.length) ? this.pipelines() : null;
-    if (files === this.scanned && tasks === this.seenTasks && pipelines === this.seenPipelines && projectsKey === this.projectsKey && seatRevision === this.seatRevision && Date.now() < this.expiresAt) { this.pruneMarkers(); return; }
+    if (files === this.scanned && tasks === this.seenTasks && pipelines === this.seenPipelines && projectsKey === this.projectsKey && seatRevision === this.seatRevision && Date.now() < this.expiresAt) {
+      this.refreshPublication();
+      this.pruneMarkers();
+      return;
+    }
     if (projectsKey !== this.projectsKey) this.resetSnapshot = null;
     this.scanned = files;
     this.seenTasks = tasks;
@@ -270,7 +279,16 @@ export class AgentFeed {
       perProject.set(row.p, count + 1);
       wanted.set(row.k, row);
     }
-    if (this.owned && pipelines) for (const lane of laneRowsFor(() => pipelines, tasks, projects, owns)) wanted.set(lane.k, lane);
+    this.publicationChecks.clear();
+    this.seenForge = null;
+    if (this.owned && pipelines) for (const lane of laneRowsFor(() => pipelines, tasks, projects, owns)) {
+      const pipeline = lane.unpublished && pipelineById.get(lane.k.slice(2));
+      if (pipeline) {
+        this.publicationChecks.set(lane.k, pipeline);
+        if (withBoardPublication(pipeline, this.seenForge ??= forgeCacheView()).boardPublishedHead) delete lane.unpublished;
+      }
+      wanted.set(lane.k, lane);
+    }
     for (const [key] of this.rows) if (!wanted.has(key)) {
       this.rows.delete(key);
       this.markers.push({ k: key, version: ++this.version, at: Date.now() });
@@ -281,6 +299,22 @@ export class AgentFeed {
         || JSON.stringify(previous.row) !== JSON.stringify(row)) this.rows.set(key, { row, version: ++this.version });
     }
     this.pruneMarkers();
+  }
+
+  private refreshPublication(): void {
+    if (!this.publicationChecks.size) return;
+    const forge = forgeCacheView();
+    if (forge === this.seenForge) return;
+    for (const [key, pipeline] of this.publicationChecks) {
+      const row = this.rows.get(key)!.row as LaneRow;
+      const unpublished = !withBoardPublication(pipeline, forge).boardPublishedHead;
+      if (unpublished === Boolean(row.unpublished)) continue;
+      const next = { ...row };
+      if (unpublished) next.unpublished = 1;
+      else delete next.unpublished;
+      this.rows.set(key, { row: next, version: ++this.version });
+    }
+    this.seenForge = forge;
   }
 
   private pruneMarkers(): void {

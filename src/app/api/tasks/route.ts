@@ -9,12 +9,15 @@ import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { attachmentPath, attachmentWithinReach, sweepAttachments } from "@/lib/tasks/attachments";
+import { workLinksForBoard } from "@/lib/forge/resolve";
+import type { ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { projectTaskPipelineIds, type TaskPipelineReadModel } from "@/lib/pipelines/taskBinding";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
 import { createTask, type CreateTaskInput, type CreateTaskResult } from "@/lib/tasks/commands";
 import { loadTasksByIds, loadTasksForList, mutateTasksFile } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
+import { decodeTaskCursor, encodeTaskCursor, ISO_INSTANT, newerFirst, newerThan, TASK_ID_LIMIT, TASK_PAGE_DEFAULT, TASK_PAGE_MAX } from "@/lib/tasks/pageCursor";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
@@ -25,29 +28,53 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /** The query parameters GET reads. */
-const LIST_PARAMETERS = new Set(["project", "status", "id"]);
+const LIST_PARAMETERS = new Set(["project", "status", "id", "doneBefore", "limit", "cursor"]);
 const TASK_STATUSES = new Set<string>(["inbox", "assigned", "blocked", "done"]);
+type ListAnswer = { tasks: TaskPipelineReadModel[]; nextCursor?: string | null; workLinks?: Record<string, ResolvedWorkLinks> };
+
+const refuse = (error: string) => NextResponse.json({ error }, { status: 400 });
 
 /**
  * With no query, return every visible task. Repeated `id` parameters select
  * tasks in collection order. Project, status and workspace filters apply to
  * both the keyed and full reads.
+ * A time bound, limit or cursor selects a page in descending finish
+ * order. Older cards load their full records through the same id filter.
  */
-async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: TaskPipelineReadModel[] } | ApiError>> {
+async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer | ApiError>> {
   const params = req.nextUrl.searchParams;
   const unknown = [...new Set(params.keys())].filter((key) => !LIST_PARAMETERS.has(key));
   if (unknown.length > 0) {
-    return NextResponse.json({
-      error: `unsupported query parameter${unknown.length > 1 ? "s" : ""} ${unknown.join(", ")}; this route reads ${[...LIST_PARAMETERS].join(", ")}`,
-    }, { status: 400 });
+    return refuse(`unsupported query parameter${unknown.length > 1 ? "s" : ""} ${unknown.join(", ")}; this route reads ${[...LIST_PARAMETERS].join(", ")}`);
   }
-  const ids = new Set(params.getAll("id"));
   const projects = new Set(params.getAll("project"));
   const statuses = new Set(params.getAll("status").flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean));
   const badStatus = [...statuses].filter((status) => !TASK_STATUSES.has(status));
   if (badStatus.length > 0) {
-    return NextResponse.json({ error: `unknown task status ${badStatus.join(", ")}; a status is one of ${[...TASK_STATUSES].join(", ")}` }, { status: 400 });
+    return refuse(`unknown task status ${badStatus.join(", ")}; a status is one of ${[...TASK_STATUSES].join(", ")}`);
   }
+  /* Exactly as written: the store keeps ids older writers minted, surrounding
+     whitespace included, and a page hands them out, so a trimmed id would name
+     another task or none. Only the empty one names nothing. */
+  const ids = new Set(params.getAll("id"));
+  if (ids.has("")) return refuse("an id is a task id; an empty id names no task");
+  if (ids.size > TASK_ID_LIMIT) return refuse(`at most ${TASK_ID_LIMIT} ids in one read; this one named ${ids.size}`);
+  for (const key of ["doneBefore", "limit", "cursor"]) {
+    if (params.getAll(key).length > 1) return refuse(`${key} is named once`);
+  }
+  const doneBefore = params.get("doneBefore");
+  if (doneBefore !== null && (!ISO_INSTANT.test(doneBefore) || !Number.isFinite(Date.parse(doneBefore)))) {
+    return refuse("doneBefore is an ISO instant in UTC, such as 2026-12-01T00:00:00.000Z");
+  }
+  const limitText = params.get("limit");
+  if (limitText !== null && !/^\d{1,3}$/.test(limitText)) return refuse(`limit is a whole number from 1 to ${TASK_PAGE_MAX}`);
+  const limitValue = limitText === null ? null : Number(limitText);
+  if (limitValue !== null && (limitValue < 1 || limitValue > TASK_PAGE_MAX)) return refuse(`limit is a whole number from 1 to ${TASK_PAGE_MAX}`);
+  const cursorText = params.get("cursor");
+  const cursor = cursorText === null ? null : decodeTaskCursor(cursorText);
+  if (cursorText !== null && !cursor) return refuse("cursor is not one this route issued");
+  const paged = doneBefore !== null || limitValue !== null || cursor !== null;
+  const limit = limitValue ?? (paged ? TASK_PAGE_DEFAULT : null);
   try {
     /* Deliberately no migration here. This route serves the task LIST, which
        shows every task whatever its board flag, so it has nothing to migrate
@@ -57,12 +84,34 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Tas
        the projection below copies each task it returns and only reads the
        pipelines. */
     const rows = ids.size ? loadTasksByIds(ids) : loadTasksForList();
-    const tasks = filterWorkspaceRows(requestWorkspaceScope(req), rows).filter((task) => (projects.size === 0 || projects.has(task.project))
-      && (statuses.size === 0 || statuses.has(task.status)));
-    const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, loadPipelinesForList()));
+    const before = doneBefore === null ? null : Date.parse(doneBefore);
+    const scope = requestWorkspaceScope(req);
+    let tasks = filterWorkspaceRows(scope, rows).filter((task) => (projects.size === 0 || projects.has(task.project))
+      && (statuses.size === 0 || statuses.has(task.status))
+      && (before === null || (task.status === "done" && Date.parse(task.doneAt ?? task.updatedAt) < before)));
+    let nextCursor: string | null | undefined;
+    if (paged) {
+      tasks.sort(newerFirst);
+      if (cursor) {
+        tasks = tasks.filter((task) => newerThan(cursor, task));
+      }
+      const page = tasks.slice(0, limit!);
+      nextCursor = tasks.length > page.length ? encodeTaskCursor(page.at(-1)!) : null;
+      tasks = page;
+    }
+    /* A lane reaches a task by the task's id alone, and that binding outlives
+       the task's move to another project. Only the lanes this caller could
+       read themselves therefore answer here, once for both projections: the
+       lane ids a task names and the links a lane carries to it. */
+    const pipelines = filterWorkspaceRows(scope, loadPipelinesForList());
+    const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, pipelines));
+    /* A keyed or paged read opens tasks the board summary left out: their
+       resolved PR and issue links travel with them, for exactly the tasks this
+       caller's scope let through. */
+    const workLinks = ids.size || paged ? workLinksForBoard(pipelines, tasks).tasks : undefined;
     // Agents read prototype contents through the project-scoped review tool.
     if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of projected) delete task.prototypeReview;
-    return NextResponse.json({ tasks: projected });
+    return NextResponse.json({ tasks: projected, ...(nextCursor !== undefined ? { nextCursor } : {}), ...(workLinks && Object.keys(workLinks).length ? { workLinks } : {}) });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "task read model unavailable" }, { status: 500 });
   }

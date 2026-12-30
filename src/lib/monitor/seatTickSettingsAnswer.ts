@@ -104,6 +104,9 @@ export interface SeatTickSettingsAnswer {
   autonomy?: { active: boolean; until: string | null; startedAt: string | null; episode: AutonomySetting | null; proactive?: { enabled: boolean } };
   /** Added by the settings route (docs/design/turbo-mode.md §2.1). */
   turbo?: import("./turboRuntime").TurboAnswer;
+  /** Added by the settings route for the panel: the operator's orders in force
+      (docs/design/operator-decisions-table.md §3.9). Null items could not be read. */
+  orders?: { items: import("@/lib/decisions/orderTypes").OrderView[] | null };
   release?: Partial<ReleaseSetting> & typeof RELEASE_DEFAULTS & { available: boolean; status: ReleaseStatus };
   autoRotate?: { enabled: boolean; thresholdPercent: number; defaultPercent: number; minPercent: number; maxPercent: number;
     /** Hours after which the seat conversation rotates at an idle moment; 0 is off.

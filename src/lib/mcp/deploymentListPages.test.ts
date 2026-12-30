@@ -16,10 +16,14 @@ import { RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import { viewerDeploymentListCursor, type ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import { productionDeps, setSelfUpdateServiceForTests } from "@/lib/selfUpdate/instance";
 import { SelfUpdateService } from "@/lib/selfUpdate/service";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import { closeAgentRegistryForTests } from "@/lib/agent/registry";
+import { readInventory, PROTECTED_WORK_BUDGET_MS } from "@/lib/selfUpdate/protectedWorkInventory";
+import { saveObservation, compactFile } from "@/lib/selfUpdate/protectedWorkStore";
 import { saveCheckoutDeployment } from "@/lib/selfUpdate/deployments";
 import type { InstallMode } from "@/lib/selfUpdate/types";
 
-import { viewerMcpBindings, type ViewerControlDependencies } from "./bindings";
+import { viewerMcpBindings, type CallerAttribution, type ViewerMcpDomainDependencies, type ViewerControlDependencies } from "./bindings";
 import { createMcpToolService, MemoryMcpReceiptStore } from "./server";
 import { mcpHttpMethodNotAllowed, setMcpHttpDependenciesForTests } from "./http";
 
@@ -38,6 +42,8 @@ afterEach(async () => {
   for (const stop of stops.splice(0)) await stop();
   setMcpHttpDependenciesForTests(null);
   setSelfUpdateServiceForTests(null);
+  // Keyed MCP reads resolve the caller through the process-wide registry.
+  closeAgentRegistryForTests();
   for (const sandbox of sandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
   for (const key of ENV_KEYS) {
     if (originalEnv[key] === undefined) delete process.env[key];
@@ -202,12 +208,17 @@ test("a packaged install's full list is the same bounded page with full records"
   expect(page).toEqual({ count: 3, deployments: [rows[2], rows[1], rows[0]], nextCursor: null, hasMore: false });
 });
 
-test("a checkout install refuses a cursor it cannot read instead of repeating page one", async () => {
+test("the checkout rejects an invalid cursor and MCP marks a restarted page", async () => {
   const state = await installViewer("checkout");
   writeCheckoutLedger(state, [checkoutRow(1)]);
 
-  const answer = await service().callTool("deployment_status", { clientRequestId: "checkout-bad-cursor", cursor: "not-a-cursor" });
-  expect(answer).toMatchObject({ ok: false, error: "deployment list cursor is invalid", details: { status: 400 } });
+  const args = { clientRequestId: "checkout-bad-cursor", cursor: "not-a-cursor" };
+  await expect(viewerMcpBindings().deployment_status(args)).rejects.toMatchObject({
+    message: "deployment list cursor is invalid", details: { status: 400 },
+  });
+  expect(await service().callTool("deployment_status", args)).toMatchObject({
+    ok: true, cursorReset: true, deployments: [{ deploymentId: "checkout-1" }],
+  });
 });
 
 test("a checkout install's named lookup keeps answering from its ledger", async () => {
@@ -337,4 +348,87 @@ test("a continuation answered with an explicit terminal page still reads as the 
 
   expect(await viewerMcpBindings(undefined, control).deployment_status({ clientRequestId: "modern-terminal", limit: 2, cursor }))
     .toEqual({ count: 1, deployments: [row], nextCursor: null, hasMore: false });
+});
+
+test("only the serving project seat and operator can close deployment rows from a named receipt", async () => {
+  const dir = path.join(await installViewer("checkout"), "self-update");
+  const row = checkoutRow(1);
+  const { deploymentId } = row;
+  const deadlineAt = new Date(Date.parse(row.createdAt) + PROTECTED_WORK_BUDGET_MS).toISOString();
+  const dead = { ...captureProcessIdentity(process.pid), pid: 0x7fffffff, startIdentity: null };
+  const verdict = saveObservation(dir, deploymentId, {
+    deploymentId, cutAt: row.createdAt, deadlineAt, settledAt: deadlineAt, generation: "first",
+    rows: (["owed", "given_up"] as const).map((state, index) => ({
+      state, reason: "Continuation still owed", owner: "structured startup", obligationId: null, stage: null,
+      hostKey: `codex:worker-${index}`, conversationId: `conversation_worker_${index}`, process: dead,
+      turnRef: null, claimEpoch: 1, watching: false,
+    })),
+  });
+  // Receipts written before this action have no row ids.
+  for (const item of verdict.items) delete item.rowId;
+  fs.writeFileSync(compactFile(dir, deploymentId), JSON.stringify(verdict));
+  saveCheckoutDeployment(dir, { ...row, protectedWork: verdict });
+  const seat: CallerAttribution = { kind: "manager", conversationId: "conversation_seat", role: "orchestrator" };
+  let caller = seat;
+  let project = "repo-viewer";
+  const dependencies = {
+    callerAttribution: () => caller, authorizedSeats: () => [
+      { conversationId: seat.conversationId, path: null, project: "repo-viewer" },
+      { conversationId: "conversation_other", path: null, project: "repo-other" },
+    ],
+    viewerProjects: () => ["repo-viewer"], callerProject: () => project,
+  } as unknown as ViewerMcpDomainDependencies;
+  const bindings = viewerMcpBindings(undefined, undefined, dependencies);
+  const receipts = new MemoryMcpReceiptStore();
+  const claim = receipts.claim.bind(receipts);
+  let withdraw = false;
+  receipts.claim = (...args) => {
+    const receipt = claim(...args);
+    if (withdraw) caller = { ...caller, kind: "agent" };
+    return receipt;
+  };
+  const tools = createMcpToolService(bindings, receipts);
+  const status = await tools.callTool("deployment_status", { deploymentId, compact: true });
+  expect(status).toMatchObject({ ok: true, deployment: { protectedWork: { state: "needs_decision" } } });
+  const items = (status as unknown as { deployment: ViewerDeploymentStatus }).deployment.protectedWork!.items;
+  const request = { deploymentId, rowId: items[0].rowId, reason: "Retried by hand", clientRequestId: "decision-one" };
+  const close = (args: Record<string, unknown>) => tools.callTool("close_deployment_work", args);
+  for (const denied of [
+    { ...seat, kind: "agent" as const }, { ...seat, kind: "unidentified" as const },
+    { ...seat, via: { deputy: "conversation_deputy" } }, { ...seat, conversationId: "conversation_other" },
+  ]) {
+    caller = denied;
+    project = caller.conversationId === "conversation_other" ? "repo-other" : "repo-viewer";
+    expect(await close({ ...request, writer: { kind: "operator" } })).toMatchObject({ ok: false });
+  }
+  caller = seat;
+  expect(await close(request)).toMatchObject({ ok: false });
+  project = "repo-viewer";
+  expect(await close({ ...request, reason: "   ", clientRequestId: "missing" })).toMatchObject({ ok: false });
+  expect(readInventory(dir, deploymentId).rows.map(item => item.state)).toEqual(["owed", "given_up"]);
+  const operator: CallerAttribution = { kind: "gateway", conversationId: "conversation_root", role: null };
+  for (const authorized of [operator, seat]) {
+    caller = authorized;
+    withdraw = true;
+    const refusal = await close({ ...request, clientRequestId: `withdraw-${caller.kind}` });
+    expect(refusal).toMatchObject({ ok: false, code: "deployment_work_refused" });
+    expect(readInventory(dir, deploymentId).rows[0].state).toBe("owed");
+  }
+  withdraw = false;
+  caller = seat;
+  expect(await close(request)).toMatchObject({ ok: true, state: "closed", reason: request.reason });
+  expect(await close(request)).toMatchObject({ ok: true, replayed: true });
+  caller = { ...seat, kind: "agent" };
+  expect(await close(request)).toMatchObject({ ok: false });
+  caller = operator;
+  const second = { ...request, rowId: items[1].rowId, clientRequestId: "decision-two" };
+  expect(await close(second)).toMatchObject({ ok: true });
+  withdraw = true;
+  const replay = await close(second);
+  expect(replay).toMatchObject({ ok: false, code: "deployment_work_refused" });
+  expect(replay).not.toHaveProperty("closedAt");
+  expect(readInventory(dir, deploymentId).rows.map(item => item.closure?.writer.kind)).toEqual(["seat", "operator"]);
+  const expected = { phase: "succeeded", protectedWork: { state: "closed", closed: 2, recovered: 0, owed: 0, givenUp: 0 } };
+  expect(await bindings.deployment_status({ deploymentId })).toMatchObject({ deployment: expected });
+  expect(await bindings.deployment_status({ compact: true })).toMatchObject({ deployments: [expected] });
 });
