@@ -2284,6 +2284,71 @@ esac
   },
 );
 
+test("managed retention reserves the host deadline after delayed removal and standby stop", async () => {
+  const { releaseBuilderName, viewerCandidateContainerName } = await import("../src/runtime-host/deploymentArtifacts");
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "retention-window-"));
+  mirrorSandboxes.push(sandbox);
+  const state = path.join(sandbox, "state");
+  const clock = path.join(sandbox, "clock.ts");
+  const budget = path.join(sandbox, "budget");
+  const current = { ...release, container: viewerCandidateContainerName("current") };
+  const previous = { ...release, container: "viewer-previous", image: "viewer:previous", hotStateBackend: HOT_STATE_BACKEND };
+  const id = "d".repeat(64);
+  const observed = { id, image: previous.image, managed: "1", revision: previous.revision, startedAt: "2026-01-01T00:00:00Z" };
+  // This adapter owns its clock. Obsolete removal settles at 25s,
+  // a stop at 38s. Cache pruning would need 23s of the 60s host window.
+  fs.writeFileSync(clock, `
+    import fs from "node:fs";
+    let elapsed = 0, pruning = false;
+    const spawn = Bun.spawn.bind(Bun), schedule = globalThis.setTimeout;
+    Object.defineProperty(performance, "now", { value: () => elapsed });
+    Bun.spawn = (argv, options) => {
+      const child = spawn(argv, options);
+      if (Array.isArray(argv) && argv.includes("container")) {
+        if (argv.includes("rm")) child.exited.then(() => { elapsed = 25000; });
+        if (argv.includes("stop")) child.exited.then(() => { elapsed = 38000; });
+      }
+      if (Array.isArray(argv) && argv.includes("prune")) pruning = true;
+      return child;
+    };
+    globalThis.setTimeout = (expire, ms, ...args) => {
+      if (!pruning) return schedule(expire, ms, ...args);
+      pruning = false;
+      fs.writeFileSync(${JSON.stringify(budget)}, JSON.stringify({ elapsed, ms }));
+      return schedule(expire, 0, ...args);
+    };
+  `);
+  const result = await runAction({
+    sandbox, preserveSandbox: true, action: "retain-only", input: { releases: [current, previous] },
+    environment: { BUN_OPTIONS: `--preload=${clock}`, LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS: "60000" },
+    setupState: () => {
+      fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(current));
+      fs.mkdirSync(path.join(state, "deployments", "current"));
+      fs.writeFileSync(path.join(state, "deployments/current/docker-build.json"),
+        JSON.stringify({ image: current.image, builder: releaseBuilderName(state), startedAt: Date.now() - 120_000 }));
+    },
+    dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$1 $2" in
+  "container ls") echo "${"c".repeat(64)} viewer-obsolete"; echo "${id} viewer-previous" ;;
+  "container inspect")
+    if [ "$4" = "{{.Config.Image}}" ]; then echo viewer:obsolete
+    elif [ -e "$FAKE_DOCKER_LOG.stopped" ]; then echo '${JSON.stringify({ ...observed, status: "exited" })}'
+    else echo '${JSON.stringify({ ...observed, status: "running" })}'; fi ;;
+  "container stop") touch "$FAKE_DOCKER_LOG.stopped" ;;
+  "container rm"|"image rm") exit 0 ;;
+  "buildx prune") exec sleep 60 ;;
+  *) exit 1 ;;
+esac
+`,
+  });
+  expect(result.code).toBe(0);
+  expect(result.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop --time 10 ${id}`]);
+  expect(JSON.parse(fs.readFileSync(budget, "utf8"))).toEqual({ elapsed: 38_000, ms: 17_000 });
+  expect(JSON.parse(fs.readFileSync(path.join(state, "deployments/docker-retention.json"), "utf8")).state).toBe("incomplete");
+  expect(result.stderr).toContain("Docker retention incomplete");
+}, 15_000);
+
 test("managed retention prunes the install builder at the successful build cutoff and protects both release IDs", async () => {
   const { releaseBuilderName, viewerCandidateContainerName, viewerCandidateImageName } = await import("../src/runtime-host/deploymentArtifacts");
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-release-retention-"));

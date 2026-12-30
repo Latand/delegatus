@@ -1109,10 +1109,13 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
   }
   mcpRuntimeStore.retainOnly(releases.flatMap((item) => item.mcpRuntime ? [item.mcpRuntime] : []));
   const reportFile = path.join(deploymentDir, "docker-retention.json");
-  const deadline = Date.now() + 25_000;
+  // Docker removal and the standby stop already spent part of this action.
+  // Leave time to reap the last CLI and report incomplete optional pruning.
+  const deadline = Math.min(performance.now() + 25_000,
+    adapterActionStarted + hostActionDeadlineMs() - PROBE_TIMEOUT_MS);
   try {
     const report = await retainReleaseDockerData(stateDir, releases, args => {
-      const timeoutMs = deadline - Date.now();
+      const timeoutMs = Math.floor(deadline - performance.now());
       if (timeoutMs <= 0) throw new Error("Docker retention deadline");
       return command(["docker", ...args], { timeoutMs });
     });
