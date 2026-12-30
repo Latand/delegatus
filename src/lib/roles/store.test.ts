@@ -66,7 +66,9 @@ test("fresh installs and config:null resets restore every shipped role and varia
           const resolved = resolveRole(role.id, params, {}, roles);
           if (!resolved.ok) throw new Error(resolved.error);
           const config = resolved.value.config;
-          expect(config).toEqual(variant ? role.variants?.[variant] : role.config);
+          const shipped = variant ? role.variants?.[variant] : role.config;
+          if (!shipped) throw new Error(`Missing shipped row for ${role.id}:${variant}`);
+          expect(config).toEqual(shipped);
           if (config.engine !== "claude") continue;
           expect(config.model).toMatch(/^claude-(opus|sonnet)-5-6$/);
           expect(claudeCapacity(config.model)?.windowTokens).toBe(1_000_000);
