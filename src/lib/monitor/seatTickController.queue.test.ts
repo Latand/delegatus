@@ -1083,8 +1083,10 @@ test.each(["throw", "response"])("expiry before maintenance reservation keeps th
   sources.activeSeats = () => [project];
   sources.settings = () => defaultSeatTickSettings(project);
   sources.registry = () => Object.assign(registry(), { spawnReceiptForClientAttempt: () => null });
-  const { run } = claimMaintenanceRun({ project, now: NOW - 16 * 60_000, intervalHours: 3,
+  const claim = claimMaintenanceRun({ project, now: NOW - 16 * 60_000, intervalHours: 3,
     seat: { seatEpoch: 1, conversationId: CONVERSATION }, repoDir: "/fixtures/repository" });
+  if (!claim.claimed) throw new Error(claim.reason);
+  const { run } = claim;
   const launchBody = { clientAttemptId: run.runId };
   patchMaintenanceRun(run.runId, { state: "launching", launchBody });
   const attempts: unknown[] = [], launches: unknown[] = [];
