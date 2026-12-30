@@ -1806,7 +1806,7 @@ const PERSON_ID = String(PERSON_CHAT.id);
 const toPerson = (clientRequestId: string, chat = PERSON_ID) => ({ conversationId: "conversation_writer", clientRequestId, chat, text: "hello" });
 /** What the agent route does with every send: name the chat, then send. */
 const agentSend = async (clientRequestId: string, chat = PERSON_ID) =>
-  service.send({ ...toPerson(clientRequestId), chat: String((await service.agentDestination(chat, { lookUp: true })).chat) });
+  service.send({ ...toPerson(clientRequestId), ...service.agentDestination(chat, { lookUp: true }) });
 
 test("a person who opened the bot gets text, rich messages, photos, files and reactions with nothing switched on", async () => {
   await connectWithChats([said(PERSON_CHAT, 1, 1, "/start"), joined(TEAM, 2)]);
@@ -1934,14 +1934,72 @@ test("a person who never opened the bot is named as such with the one cure, whet
   expect(never.message).toContain("they open the bot in Telegram and press Start");
   expect(service.status().chats).toEqual([]);
 
-  transport.script("getChat", ok({ ...PERSON_CHAT }));
+  transport.script("getChat", ok({ ...PERSON_CHAT }), ok({ ...PERSON_CHAT }));
   transport.script("sendMessage", refused(403, "Forbidden: bot can't initiate conversation with a user"), refused(400, "Bad Request: chat not found"));
   for (const key of ["initiate", "not-found"]) {
     const error = await refusal(() => agentSend(key));
     expect(error.retryable).toBe(false);
     expect(error.message).toContain("never opened the bot");
     expect(error.message).toContain("press Start");
+    expect(service.status().chats).toEqual([]);
   }
+});
+
+test("a first contact the operator turns off, or whose bot is replaced, while Telegram answers posts nothing", async () => {
+  await connectWithChats([]);
+  transport.handlers.getChat = async () => {
+    transport.script("getUpdates", ok([said(PERSON_CHAT, 5, 5, "/start")]));
+    await service.pollOnce(new AbortController().signal);
+    service.setChat(PERSON_ID, "", false);
+    return ok({ ...PERSON_CHAT });
+  };
+  const off = await refusal(() => agentSend("turned-off"));
+  expect(off.code).toBe("chat_not_allowed");
+  expect(off.message).toContain("the operator turned posting off");
+
+  const other = { ...PERSON_CHAT, id: PERSON_CHAT.id + 1 };
+  transport.handlers.getChat = () => {
+    saveBotToken(fakeBotToken("4343434"), "4343434", NOW);
+    return ok({ ...other });
+  };
+  expect((await refusal(() => agentSend("bot-changed", String(other.id)))).code).toBe("bot_not_connected");
+  expect(service.knownChatId(String(other.id))).toBeNull();
+  expect(transport.callsOf("sendMessage")).toHaveLength(0);
+});
+
+test("a first contact refused before posting frees its clientRequestId, and one part Telegram accepted lists the person", async () => {
+  await connectWithChats([]);
+  transport.script("getChat", unreachable("timed_out"), ok({ ...PERSON_CHAT }));
+  expect((await refusal(() => agentSend("same-key"))).code).toBe("timed_out");
+  transport.script("sendMessage", ok({ message_id: 230, date: T0 }), refused(400, "Bad Request: message is too long"));
+  const partial = await refusal(() => service.send({ ...toPerson("same-key"), text: "x".repeat(5000), ...service.agentDestination(PERSON_ID, { lookUp: true }) }));
+  expect(partial).toMatchObject({ code: "send_partial", extra: { sentMessageIds: [230] } });
+  expect(service.listChats().chats).toMatchObject([{ chatId: PERSON_ID, title: "Person C" }]);
+});
+
+test("a file for a person whose name reads as a secret is refused without naming or recording them", async () => {
+  await connectWithChats([]);
+  fs.mkdirSync(HANDOFF, { recursive: true });
+  const file = path.join(HANDOFF, "note.md");
+  fs.writeFileSync(file, "# Note\n");
+  transport.script("getChat", ok({ id: PERSON_CHAT.id, type: "private", first_name: TOKEN }));
+  const error = await refusal(() => service.sendDocument({ ...toPerson("secret-name"), document: { path: file }, ...service.agentDestination(PERSON_ID, { lookUp: true }) }));
+  expect(error.code).toBe("document_secret");
+  expect(error.message).not.toContain(TOKEN_TAIL);
+  expect(service.status().chats).toEqual([]);
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+});
+
+test("an uncertain first contact survives a restart: the same clientRequestId asks and posts nothing", async () => {
+  await connectWithChats([]);
+  transport.script("getChat", ok({ ...PERSON_CHAT }));
+  transport.script("sendMessage", unreachable("timed_out"));
+  expect((await refusal(() => agentSend("uncertain"))).code).toBe("send_uncertain");
+  await service.stopPoller();
+  service = newService();
+  expect((await refusal(() => agentSend("uncertain"))).code).toBe("send_uncertain");
+  expect(service.status().chats).toEqual([]);
+  expect([transport.callsOf("getChat").length, transport.callsOf("sendMessage").length]).toEqual([1, 1]);
 });
 
 test("a person who blocked the bot is named as such: from Telegram's answer and from the bot's own updates", async () => {

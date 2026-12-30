@@ -39,7 +39,6 @@ import {
   type TelegramBotAttribution,
   type TelegramBotChatView,
   type TelegramBotChatsAnswer,
-  type TelegramBotErrorCode,
   type TelegramBotMemberStatus,
   type TelegramBotMediaInput,
   type TelegramBotMessagesAnswer,
@@ -208,6 +207,8 @@ export interface TelegramFileSendInput {
   operatorOrder?: TelegramSecretOrder;
   clientRequestId: unknown;
   chat: unknown;
+  /** Set by {@link TelegramBotService.agentDestination}: see {@link FirstContact}. */
+  lookUp?: boolean;
   document?: unknown;
   images?: unknown;
   format?: unknown;
@@ -437,6 +438,8 @@ type TelegramTextSendInput = {
   conversationId: string | null;
   clientRequestId: unknown;
   chat: unknown;
+  /** Set by {@link TelegramBotService.agentDestination}: see {@link FirstContact}. */
+  lookUp?: boolean;
   text: unknown;
   format?: unknown;
   replyToMessageId?: unknown;
@@ -444,6 +447,14 @@ type TelegramTextSendInput = {
   silent?: unknown;
   publicationKind?: "report";
 };
+
+/**
+ * A person Telegram just named for a numeric id Delegatus did not know. They
+ * are stored only once Telegram accepts a post or a reaction, so a refused
+ * call leaves no name or username an agent could read. `botId` is the bot that
+ * was asked; the contact is void once another one is connected.
+ */
+type FirstContact = { person: TgChat; botId: string };
 
 /** A pending agent send whose clone can be asked again under its recorded key. */
 function resumeAuthority(claim: { claimed: true; resume?: SendRow } | { claimed: false }): { senderId?: string; resumeClone?: boolean } {
@@ -498,12 +509,13 @@ export class TelegramBotService {
       origin, sendKey, conversationId, replyToMessageId };
   }
   private async publishConfirmed(botId: string | null, message: TgSent, chatId: string, topicId: number | null, text: string,
-    metadata: Pick<OutboundMessage, "target" | "origin" | "sendKey" | "conversationId" | "replyToMessageId">): Promise<void> {
+    metadata: Pick<OutboundMessage, "target" | "origin" | "sendKey" | "conversationId" | "replyToMessageId">, contact?: FirstContact): Promise<void> {
     if (!botId || !Number.isSafeInteger(message?.message_id) || message.message_id <= 0 || !Number.isSafeInteger(message.date))
       throw new TelegramBotError("send_uncertain", "Telegram returned an incomplete send receipt");
     const receipt = { botId, chatId: message.chat ? String(message.chat.id) : chatId,
       messageId: message.message_id, date: message.date, topicId: message.message_thread_id ?? topicId, text };
     try {
+      this.recordContact(contact);
       await recordOutbound(this.store().filename, { ...receipt, ...metadata,
         replyToMessageId: message.reply_to_message?.message_id ?? metadata.replyToMessageId });
     } catch {
@@ -573,7 +585,7 @@ export class TelegramBotService {
     return { ...(row.botIdentity ? { sentBy: row.botIdentity } : {}), ...(row.attempts.length ? { refusals: publicRefusals(row.attempts) } : {}) };
   }
   private selection(chat: ChatRow, caller: string, key: string, capability: PostingCapability,
-    authority?: PostingAuthority & { owner?: () => void }) {
+    authority?: PostingAuthority & { owner?: () => void; contact?: FirstContact }) {
     if (!authority?.publicationFallbacks) {
       const saved = this.store().sendRow(caller, key)?.cloneKeys.__publication_fallbacks;
       if (saved) {
@@ -588,10 +600,7 @@ export class TelegramBotService {
     return this.selector().selection(chat, caller, key, capability, id => this.deps.publicationTarget?.(id) ?? null, (bot, destinationChatId) => {
       if (authority?.owner) authority.owner();
       else {
-        const current = this.store().chat(destinationChatId ?? chat.chatId);
-        if (!current) throw new TelegramBotError("chat_not_allowed", "posting permission changed");
-        const refusal = postRefusal(current);
-        if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
+        this.assertAgentsMayPost(destinationChatId ?? chat.chatId, authority?.contact, "posting permission changed");
       }
     }, authority);
   }
@@ -1329,13 +1338,15 @@ export class TelegramBotService {
   /**
    * The chat an agent names, for the agent route alone: an alias, a chat id, a
    * t.me link, or the @username of a chat Delegatus already knows. With
-   * `lookUp`, a numeric id Delegatus has never seen is checked with Telegram
-   * and recorded when it is a person's private chat, because a bot whose
-   * updates go to another program never shows those here. A group's id is not
-   * looked up: only the operator adds a group. Reports, alerts, timers and
-   * forms go to a stored destination and never come through here.
+   * `lookUp`, a numeric id Delegatus has never seen comes back marked
+   * `lookUp`, because a bot whose updates go to another program never shows
+   * its private chats here. Nothing is asked yet: the send or reaction the mark
+   * is handed to asks Telegram, after its own checks ({@link firstContact}). A
+   * group's id is not looked up: only the operator adds a group. Reports,
+   * alerts, timers and forms go to a stored destination and never come through
+   * here.
    */
-  async agentDestination(reference: unknown, options: { lookUp: boolean }): Promise<{ chat: unknown; topicId?: number }> {
+  agentDestination(reference: unknown, options: { lookUp: boolean }): { chat: unknown; topicId?: number; lookUp?: true } {
     const store = this.store();
     const parsed = parseTelegramChatReference(reference);
     const username = parsed?.chat.startsWith("@") ? parsed.chat.slice(1).toLowerCase() : null;
@@ -1351,13 +1362,18 @@ export class TelegramBotService {
       throw new TelegramBotError("chat_unknown", "Delegatus knows no group or channel with that id, and only the operator adds one, in the Telegram panel; telegram_bot_chats lists the known chats");
     }
     if (!options.lookUp) {
-      throw new TelegramBotError("chat_unknown", "Delegatus has not seen that private chat yet. Sending to the numeric id checks it with Telegram and records it");
+      throw new TelegramBotError("chat_unknown", "Delegatus has not seen that private chat yet. Sending to the numeric id checks it with Telegram, and the chat is listed once a message is accepted");
     }
-    return { chat: (await this.recordPerson(parsed.chat)).chatId };
+    return { chat: parsed.chat, lookUp: true };
   }
 
-  /** Only the receiving bot is asked: it is the one a person's chat is with. */
-  private async recordPerson(chatId: string): Promise<ChatRow> {
+  /**
+   * Asks Telegram who an unknown numeric id is, and accepts only a person's
+   * private chat. Call it last, when nothing local can refuse any more: it
+   * stores nothing, and {@link recordContact} does so once Telegram accepts the
+   * post. Only the receiving bot is asked: a person's chat is with that one.
+   */
+  private async firstContact(chatId: string): Promise<{ chat: ChatRow; contact?: FirstContact }> {
     const store = this.connectedStore();
     const botId = this.storedBotId();
     const bot = this.postingBots().find((candidate) => candidate.receiving);
@@ -1370,24 +1386,67 @@ export class TelegramBotService {
     if (found.result.type !== "private") {
       throw new TelegramBotError("chat_not_allowed", "that id is not a person's private chat. A group or channel takes agent posts only after the operator adds it and allows posting in the Telegram panel");
     }
-    if (this.storedBotId() !== botId) throw new TelegramBotError("bot_not_connected", "the connected bot changed while Telegram was asked about the chat");
-    store.recordLookedUpChat(found.result, null, this.deps.now());
-    return this.resolveChat(store, chatId);
+    if (botId === null || this.storedBotId() !== botId) throw new TelegramBotError("bot_not_connected", "the connected bot changed while Telegram was asked about the chat");
+    // The bot's own updates may have stored the person while Telegram answered.
+    const known = store.chat(chatId);
+    if (known) return { chat: known };
+    return { contact: { person: found.result, botId }, chat: { chatId, type: "private", title: chatTitleOf(found.result), username: found.result.username ?? null,
+      isForum: null, botStatus: null, alias: null, postAllowed: true, firstSeenAt: this.deps.now().toISOString(),
+      lastMessageAt: null, lastPostAt: null, lastPostConversationId: null, lastPostUnidentified: false, storedMessages: 0 } };
+  }
+
+  /** {@link firstContact} under a send's claim. A refusal here posted nothing,
+      so the claim fails and the same key may be used again. Only a resumed
+      send keeps its claim: its earlier attempt may already be posted. */
+  private async firstContactUnder(claim: { callerKey: string; clientRequestId: string; resuming: boolean }, chatId: string,
+    check?: (chat: ChatRow) => void): Promise<{ chat: ChatRow; contact?: FirstContact }> {
+    try {
+      const found = await this.firstContact(chatId);
+      check?.(found.chat);
+      return found;
+    } catch (error) {
+      if (claim.resuming) {
+        const reason = error instanceof TelegramBotError ? error.message : "the chat could not be checked";
+        throw new TelegramBotError("send_uncertain", `This retry could not check the chat with Telegram (${reason}), so the earlier send under this clientRequestId was not re-checked and may already be posted. Retry with the same clientRequestId, or check the chat`);
+      }
+      this.store().failSend(claim.callerKey, claim.clientRequestId, error instanceof TelegramBotError ? error.code : "telegram_failed", []);
+      throw error;
+    }
+  }
+
+  /** Stores the person of a first contact Telegram accepted. A row the bot's
+      own updates wrote meanwhile stays as it is. */
+  private recordContact(contact: FirstContact | undefined): void {
+    if (!contact || this.storedBotId() !== contact.botId) return;
+    const store = this.store();
+    if (!store.chat(String(contact.person.id))) store.recordLookedUpChat(contact.person, null, this.deps.now());
+  }
+
+  /** The operator's switch as it stands now, before each dispatch. A person
+      reached for the first time has no row yet; one that appears decides. */
+  private assertAgentsMayPost(chatId: string, contact: FirstContact | undefined, missing: string): void {
+    const current = this.store().chat(chatId);
+    if (!current) {
+      if (contact && String(contact.person.id) === chatId && this.storedBotId() === contact.botId) return;
+      throw new TelegramBotError("chat_not_allowed", missing);
+    }
+    const refusal = postRefusal(current);
+    if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
   }
 
   private async withReactionCatalog<T>(reference: unknown, run: (input: {
     chat: ChatRow;
+    contact?: FirstContact;
     bot: PostingBot;
     catalog: TelegramReactionCatalog;
-  }) => Promise<T>): Promise<T> {
+  }) => Promise<T>, lookUp = false): Promise<T> {
     const store = this.connectedStore();
-    const chat = this.resolveChat(store, reference);
+    const { chat, contact }: { chat: ChatRow; contact?: FirstContact } = lookUp
+      ? await this.firstContact(String(reference)) : { chat: this.resolveChat(store, reference) };
     const authorize = () => {
       // The numeric chat ID is also the namespace for the target message.
-      const current = this.connectedStore().chat(chat.chatId);
-      if (!current) throw new TelegramBotError("chat_not_allowed", "the selected chat changed or was removed");
-      const refusal = postRefusal(current);
-      if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
+      this.connectedStore();
+      this.assertAgentsMayPost(chat.chatId, contact, "the selected chat changed or was removed");
     };
     authorize();
     return this.selector().withNativePostingBot(chat, authorize, async (bot, assertCurrent) => {
@@ -1396,10 +1455,10 @@ export class TelegramBotService {
       await this.selector().assertCurrentPostingEligibility(bot, chat);
       if (!found.ok) throw lookupFailure(found, chat.type === "private");
       if (found.result?.id !== Number(chat.chatId)) throw new TelegramBotError("telegram_failed", "Telegram did not confirm the selected chat");
-      if (!Object.hasOwn(found.result, "available_reactions")) return run({ chat, bot, catalog: { kind: "standard" } });
+      if (!Object.hasOwn(found.result, "available_reactions")) return run({ chat, contact, bot, catalog: { kind: "standard" } });
       const parsed = telegramReactionCatalogSchema.safeParse(found.result.available_reactions);
       if (!parsed.success) throw new TelegramBotError("telegram_failed", "Telegram returned an invalid reaction catalog");
-      return run({ chat, bot, catalog: { kind: "explicit", reactions: parsed.data } });
+      return run({ chat, contact, bot, catalog: { kind: "explicit", reactions: parsed.data } });
     });
   }
 
@@ -1409,7 +1468,7 @@ export class TelegramBotService {
     }));
   }
 
-  async setReaction(input: { chat: unknown; messageId: unknown; reaction: unknown }) {
+  async setReaction(input: { chat: unknown; lookUp?: boolean; messageId: unknown; reaction: unknown }) {
     const target = telegramReactionMessageIdSchema.safeParse(input.messageId);
     if (!target.success) {
       throw new TelegramBotError("bad_request", "messageId must be a positive Telegram message ID");
@@ -1419,7 +1478,7 @@ export class TelegramBotService {
     if (!parsed.success) throw new TelegramBotError("reaction_invalid", "provide one emoji or custom emoji reaction");
     const requested = parsed.data;
     if (requested.type === "paid") throw new TelegramBotError("reaction_paid_unsupported", "Telegram bots cannot set paid reactions");
-    return this.withReactionCatalog(input.chat, async ({ chat, bot, catalog }) => {
+    return this.withReactionCatalog(input.chat, async ({ chat, contact, bot, catalog }) => {
       const reaction = catalog.kind === "explicit" ? catalog.reactions.find(candidate =>
         candidate.type === "emoji" && requested.type === "emoji"
           ? candidate.emoji.replaceAll("\uFE0F", "") === requested.emoji.replaceAll("\uFE0F", "")
@@ -1444,8 +1503,10 @@ export class TelegramBotService {
         const person = chat.type === "private" ? personRefusal(result.status, result.description) : null;
         throw new TelegramBotError(error.code, person ?? "Telegram refused the reaction", error.extra);
       }
+      // The reaction stands whether or not the chat can be listed.
+      try { this.recordContact(contact); } catch { console.warn("Telegram chat could not be recorded after a reaction"); }
       return { chat: chat.alias ?? chat.chatId, chatId: chat.chatId, messageId, reaction, setBy: publicBot(bot) };
-    });
+    }, input.lookUp === true);
   }
 
   readMessages(input: { chat: unknown; limit?: unknown; cursor?: unknown; since?: unknown; maxChars?: unknown }): TelegramBotMessagesAnswer {
@@ -1533,8 +1594,9 @@ export class TelegramBotService {
     if (!connected && (typeof input.chat !== "string" || !store.resolveChat(input.chat))) {
       throw new TelegramBotError("bot_not_connected", "no Telegram bot is connected");
     }
-    const chat = this.resolveChat(store, input.chat);
-    const refusal = postRefusal(chat);
+    const known = input.lookUp ? null : this.resolveChat(store, input.chat);
+    const destination = known?.chatId ?? String(input.chat);
+    const refusal = known && postRefusal(known);
     if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
     if (typeof input.clientRequestId !== "string" || input.clientRequestId.trim() === "") {
       throw new TelegramBotError("bad_request", "clientRequestId is required");
@@ -1551,7 +1613,7 @@ export class TelegramBotService {
     const legacyKind = legacyRow ? store.sendKind(callerKey, clientRequestId) : null;
     const sendCallerKey = legacyRow && legacyKind !== "media" ? callerKey : `text:${callerKey}`;
 
-    const claim = store.claimSend(sendCallerKey, clientRequestId, chat.chatId, this.deps.now(), undefined, { resumeClonePending: true });
+    const claim = store.claimSend(sendCallerKey, clientRequestId, destination, this.deps.now(), undefined, { resumeClonePending: true });
     if (!claim.claimed) {
       if (claim.row.state === "sent") {
         const current = store.chat(claim.row.chatId);
@@ -1571,7 +1633,9 @@ export class TelegramBotService {
       throw new TelegramBotError("send_uncertain", unsettledPendingText("send"), { refusals: publicRefusals(claim.row.attempts) });
     }
 
-    const selection = this.selection(chat, sendCallerKey, clientRequestId, "canPost", { publicationKind: input.publicationKind, ...resumeAuthority(claim) });
+    const { chat, contact }: { chat: ChatRow; contact?: FirstContact } = known ? { chat: known } : await this.firstContactUnder(
+      { callerKey: sendCallerKey, clientRequestId, resuming: resumeAuthority(claim).resumeClone === true }, destination);
+    const selection = this.selection(chat, sendCallerKey, clientRequestId, "canPost", { publicationKind: input.publicationKind, contact, ...resumeAuthority(claim) });
     const transport = selection.transport;
     let chatId = chat.chatId;
     let migrated = false;
@@ -1620,7 +1684,7 @@ export class TelegramBotService {
         throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
       }
       const readable = result.result.text ?? (format === "html" ? telegramHtmlText(text) : text);
-      await this.publishConfirmed(selection.botId, result.result, chatId, topicId, readable, { ...publication, target: selection.target, replyToMessageId: partReply });
+      await this.publishConfirmed(selection.botId, result.result, chatId, topicId, readable, { ...publication, target: selection.target, replyToMessageId: partReply }, contact);
       sent.push({ messageId: result.result.message_id, date: result.result.date, text, replyToMessageId: partReply, topicId });
     }
     const now = this.deps.now();
@@ -2018,9 +2082,11 @@ export class TelegramBotService {
     ]);
     const clientRequestId = checkedFileSendRequestId(input.clientRequestId);
     const store = await this.fileSendStore(input);
-    const chat = this.resolveChat(store, input.chat);
-    assertSafeDocumentMetadataAt([{ location: "chat.title", value: chat.title }]);
-    const refusal = postRefusal(chat);
+    const known = input.lookUp ? null : this.resolveChat(store, input.chat);
+    const destination = known?.chatId ?? String(input.chat);
+    const safeTitle = (chat: ChatRow) => assertSafeDocumentMetadataAt([{ location: "chat.title", value: chat.title }]);
+    if (known) safeTitle(known);
+    const refusal = known && postRefusal(known);
     if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
     if (!clientRequestId) throw new TelegramBotError("bad_request", "clientRequestId is required");
     const callerKey = input.conversationId ?? "unidentified";
@@ -2029,7 +2095,7 @@ export class TelegramBotService {
     const legacyKind = legacyRow ? store.sendKind(callerKey, legacyClientRequestId) : null;
     const sendCallerKey = legacyRow && legacyKind !== "text" ? callerKey : `media:${callerKey}`;
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
-    const claim = store.claimSend(sendCallerKey, sendCallerKey === callerKey ? legacyClientRequestId : clientRequestId, chat.chatId, this.deps.now(),
+    const claim = store.claimSend(sendCallerKey, sendCallerKey === callerKey ? legacyClientRequestId : clientRequestId, destination, this.deps.now(),
       undefined, { resumeClonePending: true });
     const sendRequestId = sendCallerKey === callerKey ? legacyClientRequestId : clientRequestId;
     if (!claim.claimed) {
@@ -2066,7 +2132,9 @@ export class TelegramBotService {
       throw error;
     }
 
-    const selection = this.selection(chat, sendCallerKey, sendRequestId, "canSendPhotos", resumeAuthority(claim));
+    const { chat, contact }: { chat: ChatRow; contact?: FirstContact } = known ? { chat: known } : await this.firstContactUnder(
+      { callerKey: sendCallerKey, clientRequestId: sendRequestId, resuming: resumeAuthority(claim).resumeClone === true }, destination, safeTitle);
+    const selection = this.selection(chat, sendCallerKey, sendRequestId, "canSendPhotos", { contact, ...resumeAuthority(claim) });
     const transport = selection.transport;
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
@@ -2105,7 +2173,7 @@ export class TelegramBotService {
           const original = confirmedOriginals[index]!;
           const caption = captions[index]!.caption;
           const readable = (original.caption ?? (format === "html" ? telegramHtmlText(caption) : caption)) || "[Photo]";
-          await this.publishConfirmed(selection.botId, original, chatId, topicId, readable, { ...publication, target: selection.target });
+          await this.publishConfirmed(selection.botId, original, chatId, topicId, readable, { ...publication, target: selection.target }, contact);
         }
         store.recordConfirmedPrefix({ callerKey: sendCallerKey, clientRequestId: sendRequestId,
           chatId, conversationId: input.conversationId ?? null, sent: confirmed });
@@ -2125,7 +2193,7 @@ export class TelegramBotService {
     for (const [index, message] of (received as TgSent[]).entries()) {
       const caption = captions[index]!.caption;
       const readable = (message.caption ?? (format === "html" ? telegramHtmlText(caption) : caption)) || "[Photo]";
-      await this.publishConfirmed(selection.botId, message, chatId, topicId, readable, { ...publication, target: selection.target });
+      await this.publishConfirmed(selection.botId, message, chatId, topicId, readable, { ...publication, target: selection.target }, contact);
     }
     const now = this.deps.now();
     store.completeSend({ callerKey: sendCallerKey, clientRequestId: sendRequestId, chatId, conversationId: input.conversationId, sent, now });
@@ -2150,31 +2218,34 @@ export class TelegramBotService {
     const clientRequestId = checkedFileSendRequestId(input.clientRequestId);
     const order = input.operatorOrder === undefined ? null : checkedSecretOrder(input.operatorOrder);
     const store = await this.fileSendStore(input);
-    const chat = this.resolveChat(store, input.chat);
-    assertSafeDocumentMetadataAt([{ location: "chat.title", value: chat.title }]);
+    // An ordered secret never looks anyone up; its destination must be stored.
+    const known = input.lookUp && !order ? null : this.resolveChat(store, input.chat);
+    const destination = known?.chatId ?? String(input.chat);
+    const safeTitle = (chat: ChatRow) => assertSafeDocumentMetadataAt([{ location: "chat.title", value: chat.title }]);
+    if (known) safeTitle(known);
     /* An ordered secret goes to the paired owner's own private chat and
        nowhere else; that check, repeated before the file leaves, stands in
        for the operator's switch. Every other send keeps to the switch. */
     const ownerChat = () => {
       const owner = this.deps.ownerChatId?.() ?? null;
-      const current = this.store().chat(chat.chatId);
+      const current = this.store().chat(destination);
       if (!owner || !/^[1-9]\d{0,19}$/.test(owner) || current?.chatId !== owner || current.type !== "private")
         throw new TelegramBotError("secret_order_chat_refused",
           "an operator-ordered secret goes only to the paired owner's private chat with the bot; this chat is not it");
     };
     if (order) ownerChat();
     else {
-      const refusal = postRefusal(chat);
+      const refusal = known && postRefusal(known);
       if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
     }
     if (!clientRequestId) throw new TelegramBotError("bad_request", "clientRequestId is required");
     const callerKey = order ? `secret-document:${order.sentBy}` : `document:${input.conversationId ?? "unidentified"}`;
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
-    const retired = order ? null : store.retiredDocumentReceipt(input.conversationId, clientRequestId, chat.chatId);
+    const retired = order ? null : store.retiredDocumentReceipt(input.conversationId, clientRequestId, destination);
     if (retired === "uncertain") throw new TelegramBotError("send_uncertain",
       "An earlier approval under this clientRequestId may already have delivered the document. Check the original destination and keep the same clientRequestId to avoid a duplicate.");
     const claim = retired ? { claimed: false as const, row: retired }
-      : store.claimSend(callerKey, clientRequestId, chat.chatId, this.deps.now(), undefined, { resumeClonePending: true });
+      : store.claimSend(callerKey, clientRequestId, destination, this.deps.now(), undefined, { resumeClonePending: true });
     if (!claim.claimed) {
       if (claim.row.state === "sent") {
         const current = store.chat(claim.row.chatId);
@@ -2200,10 +2271,12 @@ export class TelegramBotService {
       throw refused;
     }
 
+    const { chat, contact }: { chat: ChatRow; contact?: FirstContact } = known ? { chat: known } : await this.firstContactUnder(
+      { callerKey, clientRequestId, resuming: resumeAuthority(claim).resumeClone === true }, destination, safeTitle);
     const video = document.file.type === "video/mp4";
     const method = video ? "sendVideo" : "sendDocument";
     const selection = this.selection(chat, callerKey, clientRequestId, video ? "canSendVideos" : "canSendDocuments",
-      order ? { ...resumeAuthority(claim), owner: ownerChat } : resumeAuthority(claim));
+      order ? { ...resumeAuthority(claim), owner: ownerChat } : { contact, ...resumeAuthority(claim) });
     if (order) {
       try {
         ownerChat();
@@ -2247,7 +2320,7 @@ export class TelegramBotService {
       throw new TelegramBotError("send_uncertain", "Telegram returned an incomplete document receipt, so the send may already be posted", { refusals: selection.fields().refusals });
     }
     const sent = [{ messageId: message.message_id, date: message.date, text: caption?.caption ?? null, replyToMessageId: replyTo, topicId, kind: sentMediaKind(message, video ? "video" : "document"), filename: document.filename }];
-    await this.publishConfirmed(selection.botId, message, chatId, topicId, (message.caption ?? caption?.caption ?? "") || `[Document: ${document.filename}]`, { ...publication, target: selection.target });
+    await this.publishConfirmed(selection.botId, message, chatId, topicId, (message.caption ?? caption?.caption ?? "") || `[Document: ${document.filename}]`, { ...publication, target: selection.target }, contact);
     const now = this.deps.now();
     if (!order) store.completeSend({ callerKey, clientRequestId, chatId, conversationId: input.conversationId, sent, now });
     else {

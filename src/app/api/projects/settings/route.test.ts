@@ -453,7 +453,8 @@ test("a private chat agents already write to becomes a report destination only b
   setTelegramBotServiceForTests(service);
   try {
     await service.connect(fakeBotToken());
-    await service.agentDestination("700000611", { lookUp: true });
+    transport.script("sendMessage", ok({ message_id: 5, date: 3 }));
+    await service.send({ conversationId: null, clientRequestId: "first-contact", text: "hello", ...service.agentDestination("700000611", { lookUp: true }) });
     expect(service.listChats().chats).toMatchObject([{ chat: "700000611", alias: null, postAllowed: true }]);
     expect(await (await get("repo-person")).json()).toMatchObject({ postableChats: 0, reportDestination: null });
     const chosen = await put({ project: "repo-person", reportTelegram: { chat: "700000611", name: "Person" } });

@@ -16,7 +16,7 @@ import { refreshRelayDescriptorFeatures } from "@/lib/externalRelay/poller";
 import { updateRelayStore } from "@/lib/externalRelay/store";
 import * as knownRelays from "@/lib/externalRelay/knownRelays";
 import { TelegramBotService, productionTelegramBotDependencies } from "./service";
-import { FakeBotTransport, fakeBotToken, ok } from "./fakeTransport";
+import { FakeBotTransport, fakeBotToken, ok, unreachable } from "./fakeTransport";
 import { outboundState } from "./outbound";
 import { telegramBotTokenPath } from "./transport";
 import type { ClonePostingPort } from "./clone";
@@ -194,6 +194,26 @@ test.each(["unused", "uncertain", "received"] as const)("the other private desti
   expect(sends.map(send => send.chat_id)).toEqual(mode === "uncertain" ? [Number(id), Number(id)] : [Number(id)]);
   expect(new Set(sends.map(send => send.client_key)).size).toBe(1);
   expect(bot.callsOf("sendMessage").map(call => call.params.chat_id)).toEqual(mode === "unused" ? [Number(id)] : []);
+});
+test("an uncertain first contact through a clone settles under its recorded key and lists the person only then", async () => {
+  const id = "700000105";
+  const contact = () => service.send({ conversationId: null, clientRequestId: "first-contact", text: "Fixture", ...service.agentDestination(id, { lookUp: true }) });
+  bot.handlers.getChat = () => ok({ id: Number(id), type: "private", first_name: "Fixture person" });
+  answer = () => ({ status: 409, body: { error: { code: "send_uncertain" } } });
+  await expect(contact()).rejects.toMatchObject({ code: "send_uncertain" });
+  expect(service.knownChatId(id)).toBeNull();
+  // A lookup that fails on the retry says nothing about the earlier attempt.
+  bot.script("getChat", unreachable("timed_out"));
+  await expect(contact()).rejects.toMatchObject({ code: "send_uncertain", message: expect.stringContaining("same clientRequestId") });
+  expect(store.sendRow("text:unidentified", "first-contact")?.state).toBe("pending");
+  expect(sends).toHaveLength(1);
+  answer = () => ({ body: cloneReceipt() });
+  expect(await contact()).toMatchObject({ messageIds: [101], sentBy: { name: "Report clone" } });
+  expect(sends).toHaveLength(2);
+  expect(sends[1]!.client_key).toBe(sends[0]!.client_key);
+  expect(store.chat(id)).toMatchObject({ title: "Fixture person", alias: null, postAllowed: true });
+  expect(await contact()).toMatchObject({ messageIds: [101], alreadySent: true });
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
 });
 test("a kicked receiving bot does not prevent an allowed private chat from using its valid clone route", async () => {
   const id = "700000103";

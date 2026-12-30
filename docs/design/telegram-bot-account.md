@@ -329,10 +329,16 @@ A post-only bot never shows its private chats here, so an agent may name a
 person by numeric chat id even when Delegatus has never seen the chat.
 `agentDestination` in `service.ts` does this for the agent route alone:
 
-- For an unknown positive id it calls `getChat` on the receiving bot. Only an
-  answer of type `private` with the same id is recorded (`recordLookedUpChat`,
-  no alias), and the send goes on. Any other type is `chat_not_allowed` and
-  stores nothing.
+- An unknown positive id is only marked for a lookup. The send or reaction asks
+  `getChat` on the receiving bot (`firstContact`) after everything local has
+  passed: the request id, the text and format, the message id and reaction, the
+  files and the secret scan. Only an answer of type `private` with the same id
+  goes on. Any other type is `chat_not_allowed`.
+- The person is stored (`recordLookedUpChat`, no alias) once Telegram accepts
+  the post or the reaction. A refused or unconfirmed call stores nobody, so an
+  agent cannot walk through ids and read names in `telegram_bot_chats`. The
+  send's claim is opened before the lookup: a lookup refusal frees its
+  `clientRequestId`, and an unconfirmed send still answers under it.
 - An unknown negative id is a group or channel. It is refused as `chat_unknown`
   without a call, and the refusal says that the operator adds it.
 - A `@username` resolves among the known chats. An unknown one is refused with

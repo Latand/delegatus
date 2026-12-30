@@ -19,8 +19,9 @@ export const dynamic = "force-dynamic";
  * `?op=reactions&chat=…` read. POST `{op:"set_reaction", …}` sets one reaction. POST
  * `{op:"send", …}`, `{op:"send_media", …}` or `{op:"send_document", …}`
  * posts. A person may be named by a numeric chat id Delegatus has never seen;
- * the service checks it with Telegram before anything is sent
- * (`agentDestination`). The sender is resolved here from the forwarded
+ * the service checks it with Telegram after every check of the call itself, and
+ * lists the person only once Telegram accepts the post or reaction
+ * (`firstContact`). The sender is resolved here from the forwarded
  * conversation capability, never from an argument, so the attribution a post
  * carries is the caller's own. A stored bridge report recovers its original
  * receipt after checking the current seat and destination. No answer carries
@@ -52,7 +53,7 @@ export async function GET(req: NextRequest) {
           maxChars: params.get("maxChars") ?? undefined,
         }));
       case "reactions":
-        return NextResponse.json(await service.readReactions((await service.agentDestination(params.get("chat"), { lookUp: false })).chat));
+        return NextResponse.json(await service.readReactions(service.agentDestination(params.get("chat"), { lookUp: false }).chat));
       default:
         return NextResponse.json({ error: "Unknown Telegram bot read", code: "invalid_action" }, { status: 400 });
     }
@@ -85,14 +86,14 @@ export async function POST(req: NextRequest) {
     }
     const service = telegramBotService();
     if (body.op === "set_reaction") {
-      const { chat } = await service.agentDestination(body.chat, { lookUp: true });
-      return NextResponse.json(await service.setReaction({ chat, messageId: body.messageId, reaction: body.reaction }));
+      const { chat, lookUp } = service.agentDestination(body.chat, { lookUp: true });
+      return NextResponse.json(await service.setReaction({ chat, lookUp, messageId: body.messageId, reaction: body.reaction }));
     }
     const operatorOrder = body.op === "send_document" && Object.hasOwn(body, "operatorOrder")
       ? readSecretOrder(req, body.operatorOrder) : undefined;
     /* An ordered secret goes to the paired owner's own chat and nowhere else,
        so its destination is never looked up. */
-    const destination = await service.agentDestination(body.chat, { lookUp: operatorOrder === undefined });
+    const destination = service.agentDestination(body.chat, { lookUp: operatorOrder === undefined });
     const send = body.op === "send_media" ? service.sendMedia.bind(service)
       : body.op === "send_document" ? service.sendDocument.bind(service)
         : service.send.bind(service);
@@ -100,6 +101,7 @@ export async function POST(req: NextRequest) {
       conversationId: callerConversationId(req),
       clientRequestId: body.clientRequestId,
       chat: destination.chat,
+      lookUp: destination.lookUp,
       text: body.text,
       images: body.images,
       document: body.document,
