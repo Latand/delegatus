@@ -62,20 +62,24 @@ function openViewerLedger(directory: string): Database | null {
 
 /** A send can be discarded while a managed socket reconnects. Recheck the
     recipient's receipts immediately before starting the retained queue. */
-export function hasOpenStartupOperation(directory: string, recipients: readonly string[], operationId?: string): DeploymentLedgerRead<boolean> {
+export function hasOpenStartupOperation(
+  directory: string, recipients: readonly string[], operationId?: string, nativeHead?: string,
+): DeploymentLedgerRead<boolean> {
   const db = openViewerLedger(directory);
   if (!db) return unreadable();
   try {
-    const row = db.query<{ present: number }, [string, string | null]>(`
+    const row = db.query<{ present: number }, [string, string | null, string | null]>(`
       SELECT 1 AS present FROM operations
       WHERE conversation_id IN (SELECT value FROM json_each(?))
-        AND (?2 IS NULL OR operation_id = ?2)
+        AND (?2 IS NULL OR operation_id = ?2 OR (
+          json_extract(receipt_json, '$.status') = 'queued'
+          AND json_extract(receipt_json, '$.nativeQueue.nativeSubmissionId') = ?3))
         AND ${activeStartupOperation()}
         AND json_extract(request_json, '$.kind') != 'kill'
         AND (json_extract(request_json, '$.kind') != 'reconfigure'
           OR json_extract(receipt_json, '$.status') = 'applying'
           OR json_extract(request_json, '$.accountId') IS NULL)
-      LIMIT 1`).get(JSON.stringify(recipients), operationId ?? null);
+      LIMIT 1`).get(JSON.stringify(recipients), operationId ?? null, nativeHead ?? null);
     return { state: "ok", value: !!row };
   } catch { return unreadable(); }
   finally { db.close(); }

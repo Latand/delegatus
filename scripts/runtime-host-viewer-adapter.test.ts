@@ -3787,12 +3787,12 @@ esac
   expect(JSON.parse(fs.readFileSync(file + ".retirement.json", "utf8"))).toMatchObject({ id, retired: true });
 }, 20_000);
 
-test.each(["interrupted", "replaced", "stopped", "renamed"] as const)("retention revisits only an unfinished retirement of the same container (%s)", async state => {
+test.each(["interrupted", "replaced", "stopped", "renamed", "renamed-live"] as const)("retention revisits only an unfinished retirement of the same container (%s)", async state => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "failed-retirement-"));
   mirrorSandboxes.push(sandbox);
   const id = "c".repeat(64);
   const candidate = { ...release, container: "viewer-retiring", image: "viewer:retiring", hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };
-  const observation = { id, image: candidate.image, revision: candidate.revision, managed: "1",
+  const observation = { id, name: "/" + candidate.container, image: candidate.image, revision: candidate.revision, managed: "1",
     startedAt: "2026-01-01T00:00:00Z", status: state === "stopped" || state === "renamed" ? "exited" : "running" };
   const failed = await runAction({
     action: "retire", sandbox, preserveSandbox: true, input: { release: candidate },
@@ -3811,6 +3811,23 @@ exit 1
   });
   expect(failed.code).toBe(1);
   expect(failed.stderr).toContain("cannot remove container");
+  const renamed = state === "renamed" || state === "renamed-live";
+  if (renamed) {
+    const replay = await runAction({
+      action: "retire", sandbox, preserveSandbox: true, input: { release: candidate },
+      dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then
+  for last do :; done
+  if [ "$last" = "${candidate.container}" ]; then echo 'No such container' >&2; exit 1; fi
+  echo '${JSON.stringify({ ...observation, name: "/renamed-retiring", status: "running" })}'
+fi
+exit 0
+`,
+    });
+    expect(replay.code).toBe(1);
+    expect(replay.dockerCalls.some(line => /^(container|image) rm /.test(line))).toBeFalse();
+  }
   const actual = state === "replaced" ? "b".repeat(64) : id;
   const sweep = () => runAction({
     action: "retain-only", sandbox, preserveSandbox: true,
@@ -3818,7 +3835,7 @@ exit 1
     dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
-  "container ls") echo '${actual} ${state === "renamed" ? "renamed-retiring" : candidate.container}' ;;
+  "container ls") echo '${actual} ${renamed ? "renamed-retiring" : candidate.container}' ;;
   "container inspect")
     for last do :; done
     if [ "$last" = "viewer-backup" ]; then echo "No such container" >&2; exit 1; fi
@@ -3834,12 +3851,12 @@ esac
   });
   const completed = await sweep();
   expectAdapterSuccess(completed);
-  const expected = state === "replaced" || state === "renamed" ? [] : [`container rm ${state === "stopped" ? "" : "-f "}${id}`];
+  const expected = state === "replaced" || renamed ? [] : [`container rm ${state === "stopped" ? "" : "-f "}${id}`];
   expect(completed.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(expected);
   const repeated = await sweep();
   expectAdapterSuccess(repeated);
   expect(repeated.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(expected);
-  if (state === "renamed") {
+  if (renamed) {
     const key = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(candidate.container));
     expect(JSON.parse(fs.readFileSync(key + ".retirement.json", "utf8"))).toMatchObject({ id, retired: false });
     expect(fs.existsSync(key + ".json")).toBeTrue();
@@ -3952,7 +3969,7 @@ exit 0
 test.each(["absent", "removing"] as const)("retirement cleanup resumes from the original ID after losing the artifact file (%s)", async state => {
   const id = "c".repeat(64);
   const candidate = { ...release, hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };
-  const removing = { id, status: "removing", managed: "1", image: candidate.image, revision: candidate.revision, startedAt: "2026-01-01T00:00:00Z" };
+  const removing = { id, name: "/" + candidate.container, status: "removing", managed: "1", image: candidate.image, revision: candidate.revision, startedAt: "2026-01-01T00:00:00Z" };
   const result = await runAction({
     action: "retire", input: { release: candidate },
     setupState: directory => {

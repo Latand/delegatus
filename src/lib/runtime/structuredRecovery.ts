@@ -756,14 +756,15 @@ async function recoverCandidate(
               authorize();
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
               // The send requesting this socket can be discarded during
-              // initialization. A current seat has its own reason to drain.
+              // initialization. A current seat or an earlier acknowledged
+              // submission at the observed native head can still resume.
               const operationId = request.operationId;
               const canRecoverIdleQueue = claim.pendingManagedListenerEpoch === claim.claimEpoch && operationId
-                ? () => {
+                ? (nativeHead?: string) => {
                     const ids = conversationIdsResolvingTo(registry.startupHostSnapshot(claim.key), current!.conversationId);
                     if (activeOrchestratorSeats().some(seat => seat.state === "active"
                       && ids.some(id => id === seat.conversationId))) return true;
-                    const open = hasOpenStartupOperation(dirname(registry.filename), ids, operationId);
+                    const open = hasOpenStartupOperation(dirname(registry.filename), ids, operationId, nativeHead);
                     if (open.state === "unreadable") throw new RuntimeHostUnavailableError(open.error);
                     return open.value;
                   } : undefined;

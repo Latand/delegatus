@@ -34,6 +34,7 @@ test.skipIf(process.platform === "win32").each([
   "paused-queued", "guarded-queued", "active-seat-retry", "intervening-reconnect", "passive-reconnect",
   "overlapping-claim", "overlapping-release", "custom-journal", "settled-at-claim",
   "active-interrupted-claim", "passive-interrupted-claim",
+  "incoming-earlier", "incoming-other-head",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -49,7 +50,8 @@ test.skipIf(process.platform === "win32").each([
       || scenario === "active-interrupted-claim";
     const queued = scenario === "paused-queued" || scenario === "guarded-queued";
     const interruptPublication = scenario === "interrupted-publication" || scenario === "active-seat-retry";
-    const incomingDiscard = scenario === "incoming-discard" || scenario === "incoming-seat";
+    const earlier = scenario === "incoming-earlier" || scenario === "incoming-other-head";
+    const incomingDiscard = earlier || scenario === "incoming-discard" || scenario === "incoming-seat";
     const incoming = scenario === "incoming" || scenario === "incoming-retry" || incomingDiscard;
     const overlap = scenario === "overlapping-claim" || scenario === "overlapping-release";
     const settleAtClaim = scenario === "settled-at-claim";
@@ -180,7 +182,7 @@ test.skipIf(process.platform === "win32").each([
       }
       const openNative = CodexAppServerHost.adopt.bind(CodexAppServerHost);
       const exerciseQueue = async (preserveIdleQueue?: boolean, canRecoverIdleQueue?: () => boolean) => {
-        const active = seat || scenario === "incoming-seat";
+        const active = seat || scenario === "incoming-seat" || scenario === "incoming-earlier";
         const native = new FakeAppServer(sessionId, sessionId, false, [], { type: "idle" });
         native.userAgent = "codex_desktop_app/0.159.0 (Linux)";
         native.paginatedHistory = true;
@@ -197,7 +199,7 @@ test.skipIf(process.platform === "win32").each([
       };
       const discardOperation = () => journal.transitionOperation("discard", "failed",
         { reason: RUNTIME_DELIVERY_DISCARDED_REASON }, { fromStatuses: ["queued"] });
-      if (queued) {
+      if (queued || earlier) {
         journal.append({ scope: `session:${conversation.id}`, kind: "session-status", payload: {
           conversationId: conversation.id, sessionKey: key, hostKind: "codex-app-server", host: "hosted",
           turn: "idle", accountId: null, capabilities: { steer: true, nativeQueue: true, structuredAttention: true },
@@ -205,7 +207,8 @@ test.skipIf(process.platform === "win32").each([
         journal.executeOperation({ kind: "send", operationId: "original", idempotencyKey: "original",
           conversationId: conversation.id, text: "queued", policy: "queue", turnId: null });
         journal.nativeQueueTransition("original", { phase: "prepared", input: [{ type: "text", text: "queued" }] });
-        journal.nativeQueueTransition("original", { phase: "acknowledged", nativeSubmissionId: "waiting" });
+        journal.nativeQueueTransition("original", { phase: "acknowledged",
+          nativeSubmissionId: scenario === "incoming-other-head" ? "different" : "waiting" });
         expect(journal.operationResult("original")?.receipt.status).toBe("queued");
       }
       if (discard || incomingDiscard) {
@@ -261,7 +264,10 @@ test.skipIf(process.platform === "win32").each([
           expect(read().pendingManagedListenerEpoch).toBeUndefined();
           expect(hasStructuredDeliveryHost(key)).toBeTrue();
           expect(releases).toBe(0);
-          if (incomingDiscard) await exerciseQueue(preserveQueue, recoverQueue);
+          if (incomingDiscard) {
+            await exerciseQueue(preserveQueue, recoverQueue);
+            expect(journal.operationResult("discard")?.receipt).toMatchObject({ status: "failed", reason: RUNTIME_DELIVERY_DISCARDED_REASON });
+          }
         } finally {
           publish.mockRestore();
           adopt.mockRestore();

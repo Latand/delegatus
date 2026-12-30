@@ -606,15 +606,17 @@ async function inspectRollbackIncumbent(
   previous: Pick<ViewerReleaseIdentity, "container" | "image" | "revision">,
   timeoutMs = PROBE_TIMEOUT_MS,
   removingId?: string,
+  expectedName?: string,
 ): Promise<RollbackIncumbent | null> {
   const result = await commandResult(["docker", "container", "inspect", "--format",
-    '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"status":{{json .State.Status}},"startedAt":{{json .State.StartedAt}}}',
+    '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"status":{{json .State.Status}},"startedAt":{{json .State.StartedAt}},"name":{{json .Name}}}',
     previous.container], { timeoutMs });
   if (result.code !== 0 && /No such (?:container|object)/.test(result.stderr)) return null;
   try {
     if (result.code !== 0) throw new Error("container inspection failed");
-    const value = JSON.parse(result.stdout) as Partial<Omit<RollbackIncumbent, "status"> & ManagedContainerIdentity> & { status?: string };
+    const value = JSON.parse(result.stdout) as Partial<Omit<RollbackIncumbent, "status"> & ManagedContainerIdentity> & { status?: string; name?: string };
     if (typeof value.id !== "string" || !/^[a-f0-9]{64}$/.test(value.id)
+      || (expectedName !== undefined && value.name !== "/" + expectedName)
       || value.image !== previous.image || value.revision !== previous.revision || value.managed !== "1"
       || typeof value.startedAt !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(value.startedAt)
       || !Number.isFinite(Date.parse(value.startedAt))) throw new Error("container identity did not match");
@@ -873,6 +875,7 @@ async function retireRelease(candidate: Omit<ViewerReleaseIdentity, "endpoint">,
   const container = prior?.id === null ? null : await inspectRollbackIncumbent(
     prior?.id ? { ...candidate, container: prior.id } : candidate,
     PROBE_TIMEOUT_MS, prior?.id ?? artifactId ?? stop?.id,
+    prior?.id ? candidate.container : undefined,
   );
   // A build can fail before creating any container. An absent ID permits
   // artifact cleanup only after Docker has confirmed the name is absent.

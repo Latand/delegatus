@@ -243,7 +243,7 @@ export interface CodexAppServerHostOptions {
   /** A deployment can need a writer for an idle socket with no work to dispatch. */
   preserveIdleQueue?: boolean;
   /** Work that selected the socket can settle during connection setup. */
-  canRecoverIdleQueue?: () => boolean;
+  canRecoverIdleQueue?: (nativeHead?: string) => boolean;
   /** Test seam; production uses the reviewed native socket on current Codex. */
   persistentCallbacks?: boolean;
   serviceTier?: string;
@@ -2156,7 +2156,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       its observed head through Codex's atomic idle start; never re-add input.
       Naming the observed submission also prevents a concurrent auto-dispatch
       from making this request consume the next entry instead. */
-  private async recoverIdleNativeQueue(canRecover?: () => boolean): Promise<void> {
+  private async recoverIdleNativeQueue(canRecover?: CodexAppServerHostOptions["canRecoverIdleQueue"]): Promise<void> {
     const queue = this.nativeQueue?.queue;
     const snapshot = queue?.read();
     const head = snapshot && !snapshot.stale ? snapshot.items?.[0] : null;
@@ -2166,7 +2166,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         /* NativeCodexQueue invokes this synchronously in its final microtask,
            immediately before calling the transport. Recheck facts that may
            have changed since the observed head and idle snapshot. */
-        if (!this.idleQueueRecoveryAllowed() || canRecover?.() === false) throw new NativeQueueNotSubmittedError("thread/queue/start", queue.threadId);
+        if (!this.idleQueueRecoveryAllowed() || canRecover?.(head.id) === false) throw new NativeQueueNotSubmittedError("thread/queue/start", queue.threadId);
       });
     } catch (error) {
       if (error instanceof NativeQueueNotSubmittedError) return;
