@@ -12,9 +12,11 @@ import { activeRules, canonicalScope, curatorScopeViews, roleMemoryCollection, R
 import { crossProjectRoleScope, holdsPrinciples, MACHINE_SCOPE, scopeBound, scopeRole, scopeProject } from "../roleScopes";
 import { isPrinciple } from "../roleConsolidate";
 import { type RuleView, type ScopeView } from "../roleTypes";
-import { prepareDecisionWordDates, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts } from "../roleViewSource";
+import { lessonObservations } from "../lessonObservations";
+import { reviewSignals } from "../ruleSignals";
+import { ruleWordingHash, recentRuleFeedback, prepareDecisionWordDates, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts } from "../roleViewSource";
 import { swarmRulesForRole } from "../swarmPack";
-import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "../settings";
+import { roleMemoryEnabled, roleMemoryRollout, roleMemorySelectorEnabled, swarmRulesEnabled } from "../settings";
 import { readDecisionEvidence } from "./decisionEvidence";
 import { readInventory } from "./inventory";
 import type { CurationEvidence } from "./outcome";
@@ -135,7 +137,14 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
     return { resolvedScope, project: canonicalProject(scopeProject(resolvedScope) ?? pass.project) };
   });
   pipelineSelectionSource();
-  const attempts = await readHistoryProjection(db => historyAttemptCounts(db, project, now), { collections: ["pipelines", "pipelines_archive"], signal });
+  // Show evidence on the first page of local scopes only. Cross-project
+  // curation must never disclose another project's work history.
+  const local = !cursor && scopeProject(resolvedScope) === project && project === canonicalProject(pass.project)
+    && roleMemoryEnabled() && !roleMemoryRollout().legacySelection;
+  const { attempts, observations } = await readHistoryProjection(db => ({
+    attempts: historyAttemptCounts(db, project, now),
+    observations: local ? lessonObservations(db, project, now) : null,
+  }), { collections: ["pipelines", "pipelines_archive"], signal });
   const views = await curatorScopeViews(project, resolvedScope, now, signal);
   signal?.throwIfAborted();
   if (JSON.stringify(projectAliasSnapshot().aliases) !== JSON.stringify(aliases.aliases)) throw new StateSnapshotChangedError();
@@ -153,7 +162,13 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
   const role = scopeRole(resolvedScope);
   const definition = role ? listRoles().find(r => r.id === role) : null;
   const scaffold = definition ? roleScaffoldBody(definition, Object.fromEntries(definition.parameters.map(parameter => [parameter.key, defaultRoleParameterValue(parameter)]))) + roleFenceBlock(definition) : null;
+  const candidates = observations?.matches.size ? rules.active.flatMap(rule => {
+    const examples = observations.matches.get(rule.id + ":" + ruleWordingHash(rule.rule));
+    return examples ? [{ id: rule.id, sources: [...examples.values()] }] : [];
+  }).sort((a, b) => b.sources.length - a.sources.length).slice(0, 3) : [];
   const meta = { pass: pass.id, scope: resolvedScope, revision, chars: rules.chars, bound: scopeBound(resolvedScope), attempts, scaffold,
+    ...(observations && observations.summary.measuredTasks ? { lessonStats: observations.summary } : {}),
+    ...(candidates.length ? { reviewCandidates: candidates } : {}),
     holdsPrinciples: holdsPrinciples(resolvedScope),
     ...(swarmRulesEnabled() ? { swarmReceiving: true, swarm: role ? swarmRulesForRole(role).map(({ id, rule }) => ({ id, rule, readOnly: true })) : [] } : {}) };
   const cursorFor = (offset: number) => Buffer.from(JSON.stringify({ pass: pass.id, scope: resolvedScope, revision, order, offset })).toString("base64url");
@@ -226,6 +241,11 @@ function scopePageEntries(pass: CuratorPass, scope: string, views: ScopeView[], 
     if (entry.mergedFrom && entry.mergedFrom.length > 16) {
       Object.assign(entry, { mergedFromCount: entry.mergedFrom.length, mergedFrom: entry.mergedFrom.slice(-16) });
     }
+  }
+  const review = reviewSignals(rules, recentRuleFeedback(scopeProject(scope) ?? pass.project));
+  for (const item of local) {
+    const evidence = review.get(item.id);
+    if (evidence) Object.assign(item, { learning: evidence });
   }
   const other = otherProjectRoleRules(scope).map(row => ({ kind: "other-project", id: row.id, scope: canonicalScope(row.scope), rule: row.rule, why: row.why, readOnly: true }));
   const entries = [...local, ...other];

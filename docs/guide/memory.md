@@ -55,6 +55,38 @@ A role can keep 20,000 characters of rules for this project and 30,000
 across projects. The project and machine each have a target of 15,000.
 The rules window shows the size near each target.
 
+### When a known error occurs again
+
+An agent can report which checks changed its behavior (`applied`), which
+guidance was misleading (`misled`) and which known mistake it repeated
+(`repeated`). Each id must belong to its delivery. A stage can explicitly
+leave no new lesson and still provide this feedback.
+
+Repeated mistakes bring the relevant check forward in later launches.
+Checks used together on at least two different tasks can appear together.
+Revisions keep their own feedback. The curator sees which earlier practice
+has returned and can inspect whether a generalization lost a condition.
+
+The [offline comparison](../../benchmarks/delegatus/memory-loss.md) measures
+repeat rates on new opportunities under the same test conditions.
+
+### Check for missing answers
+
+Ask the designated project seat to read `seat_tick_settings` with
+`lessonStats: true` by itself. This reads aggregate counts for its own
+project. No settings change. A task with at least one unanswered request
+on a passed or failed attempt counts once. The sample covers up to 512
+recent requests for attempts started within seven days. The reply flags
+a clipped sample. Unsettled, skipped and unassigned cases stay separate.
+A missing answer can mean the tool response was cut short. It cannot
+establish a violation of any individual rule.
+
+On a fix following an independent failed review, Delegatus compares the
+findings with checks whose exact wording both workers received. A close
+match can appear beside the request and in the local curator's
+`reviewCandidates`. Each reference points to a specific numbered finding.
+The reviewer receives no learned text. A reference alone changes no rank.
+
 ### Manage the rules
 
 - **Learned rules**, on the board's ⋯ menu, opens a memory profile of the

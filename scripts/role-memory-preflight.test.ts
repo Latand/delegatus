@@ -21,7 +21,7 @@ function fixture(check: (file: string, db: Database) => void) {
 test("read-only inventory distinguishes bytes, active overrides and unresolved instructions without printing rule text", () => {
   fixture((file, db) => {
     expect(LEGACY_BLOCK_BYTES).toBe(SHADOW_BLOCK_MAX_BYTES);
-    expect(inspectMemoryCopy(file)).toMatchObject({ active: 0, selections: 0, needsReview: false });
+    expect(inspectMemoryCopy(file)).toMatchObject({ active: 0, selections: 0, needsReview: false, feedbackIndex: false });
     const settings = file + ".settings";
     fs.writeFileSync(settings, "invalid");
     expect(inspectMemoryCopy(file, Date.now(), settings)).toMatchObject({ needsReview: true,

@@ -124,7 +124,7 @@ test("only the startup owner publishes missing indexes and a partial upgrade res
   finally { spy.mockRestore(); }
   expect(installed()).toEqual([{ name: "role_view_scope" }]);
   initializeStateCollections(file, []);
-  expect(installed()).toHaveLength(4);
+  expect(installed()).toHaveLength(5);
   const version = () => db.query("PRAGMA schema_version").get();
   const before = version();
   initializeStateCollections(file, []);

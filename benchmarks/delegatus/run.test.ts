@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import design from './pilot-manifest.json';
+import { pairedEndpoints, transferReport } from './memory-transfer';
 import {
   appendRun, campaignChronologyValid, checkBlock, digest, expandPlannerRequest, expandPlannerSealedRequest, expandRequest, expandSealedRequest, gateRefusals, gateRequirements, launchRefusal, sealedInputDigest,
   reportRun, sampleDelivery, sealRun, validateManifest, verifyManifestPin, type Binding, type Contract, type RequestInputs,
@@ -721,6 +722,16 @@ function appendScheduledPrefix(dir: string, stopBefore: string, frozenPack?: { i
   }
 }
 
+test('memory comparisons keep losses, ties and partial observations separate', () => {
+  expect(pairedEndpoints([
+    { reset: false, accumulated: true }, { reset: true, accumulated: false },
+    { reset: true, accumulated: true }, { reset: false, accumulated: false },
+  ])).toEqual({ intended: 4, helped: 1, hurt: 1, bothPassed: 1, bothFailed: 1, unknown: 0, differencePoints: 0, missingDataBoundsPoints: [0, 0] });
+  expect(pairedEndpoints([{ reset: false, accumulated: true }, { reset: true, accumulated: null }]))
+    .toMatchObject({ helped: 1, hurt: 0, unknown: 1, differencePoints: null, missingDataBoundsPoints: [0, 50] });
+  expect(pairedEndpoints([])).toMatchObject({ intended: 0, differencePoints: null, missingDataBoundsPoints: null });
+});
+
 test('both held-out requests require the same immutable curator output', () => {
   const dir = join(scratch(), 'run');
   const heldOut = design.cells.filter(c => c.memory === 'Q1-MA-after-L2');
@@ -742,6 +753,14 @@ test('both held-out requests require the same immutable curator output', () => {
   appendScheduledPrefix(dir, heldOut[1]!.id, memory);
   appendRun(dir, { ...event('heldout-two-preflight'), rowId: heldOut[1]!.id, kind: 'preflight', snapshot: preflights('O-export')[0]!.before });
   expect(expandSealedRequest(dir, heldOut[1]!.id, inputs).stages[1].prompt).toContain(bytes);
+  const heldReport = transferReport(reportRun(dir));
+  expect(heldReport.overall.independentSequences).toBe(2);
+  expect(heldReport.pairs.map(row => row.task)).toEqual(['Q1-H1', 'Q1-H2', 'Q2-H1', 'Q2-H2']);
+  expect(heldReport.near.tasks).toBe(2);
+  expect(heldReport.far.tasks).toBe(2);
+  expect(heldReport.overall.first.bothFailed).toBeGreaterThanOrEqual(1);
+  expect(heldReport.overall.accepted).toMatchObject({ unknown: 4, differencePoints: null });
+  expect(JSON.stringify(heldReport)).not.toContain(bytes);
   const replacement = { ...memory, bytes: 'fresh data', digest: digest('fresh data') };
   expect(() => expandSealedRequest(dir, heldOut[1].id, { ...inputs, memory: replacement })).toThrow('ledger seal');
 });
@@ -772,6 +791,12 @@ test('sealed run survives process restart, retains every failed row and allows d
   expect(report).toMatchObject({ classification: 'harness-only', performanceResults: null, intendedSolverRows: 34 });
   expect(report.rows).toHaveLength(118);
   expect(report.rows[0].status).toBe('timeout');
+  const memoryReport = transferReport(reportRun(dir));
+  expect(memoryReport.classification).toBe('harness-only');
+  expect(memoryReport.overall.first).toMatchObject({ intended: 4, unknown: 4, differencePoints: null, missingDataBoundsPoints: [-100, 100] });
+  expect(memoryReport.overall.humanEvents).toEqual({ measured: 0, missing: 4, totalChange: null });
+  expect(memoryReport.overall.violations.reset.unknown).toBe(4);
+  expect(memoryReport.performanceResults).toBeNull();
   expect(report.endpoints.O.S).toMatchObject({ intended: 2, accepted: 0, unitsPerAccepted: null });
   expect(report.endpoints['M-acquisition'].MR).toMatchObject({ intended: 4, accepted: 0 });
   expect(report.endpoints['M-acquisition'].MA).toMatchObject({ intended: 4, accepted: 0 });

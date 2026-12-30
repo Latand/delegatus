@@ -3463,7 +3463,7 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     const seat = caller.conversationId && (caller.kind === "manager" || caller.kind === "gateway" || caller.role === "legatus")
       ? (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources())).find(row => row.conversationId === caller.conversationId)
       : null;
-    const answer = { correction: args.correction, lesson: args.lesson, rewrite: args.rewrite, none: args.none, problem: args.problem, applied: args.applied, misled: args.misled, replace: args.replace, operatorQuote: args.operatorQuote };
+    const answer = { correction: args.correction, lesson: args.lesson, rewrite: args.rewrite, none: args.none, problem: args.problem, applied: args.applied, misled: args.misled, repeated: args.repeated, replace: args.replace, operatorQuote: args.operatorQuote };
     /* The operator's own root conversation, in Delegatus mode only: proven by
        the registry, never by an argument (memory-source-switch.md §3.3). */
     const operator = () => {
@@ -5865,6 +5865,13 @@ function projectRuntimeAuthority(args: McpToolArgs, dependencies: ViewerMcpDomai
   throw new McpToolRefusal("Project stage runtime requires the operator or this project's designated seat", { code: "project_runtime_refused", status: 403 });
 }
 
+function assertLessonReader(dependencies: ViewerMcpDomainDependencies, project: string) {
+  const { attribution, callerSeat } = seatTickCaller(dependencies);
+  if (!callerSeat?.project || attribution.via || canonicalOrchestratorProject(callerSeat.project) !== project) {
+    throw new McpToolRefusal("Only the designated seat can read its own project lesson statistics", { code: "project_scope_refused", retryable: false });
+  }
+}
+
 function seatTickSettingsBinding(dependencies: ViewerMcpDomainDependencies): McpToolBinding {
   const resolve = (args: McpToolArgs, own: string | null) => {
     const named = text(args.project);
@@ -5892,6 +5899,7 @@ function seatTickSettingsBinding(dependencies: ViewerMcpDomainDependencies): Mcp
           if (caller() !== own || !unchanged()) {
             throw new McpToolRefusal("receipt project selection changed", { code: "project_scope_refused", retryable: false });
           }
+          if (args.lessonStats === true) runWithMcpCallerResolution(() => assertLessonReader(dependencies, project));
           assertWorkspaceMcpCall(project);
           if (args.pipelineStageRuntime !== undefined) runWithMcpCallerResolution(() => projectRuntimeAuthority({ ...args, project }, dependencies));
         },
@@ -5959,6 +5967,23 @@ function seatTickCaller(dependencies: ViewerMcpDomainDependencies) {
 async function seatTickSettingsTool(args: McpToolArgs, project: string, dependencies: ViewerMcpDomainDependencies, context: McpToolCallContext = {}): Promise<McpToolPayload> {
   throwIfCallEnded(context);
   const { attribution, callerSeat, callerProject, legatus } = seatTickCaller(dependencies);
+  if (args.lessonStats === true) {
+    const extras = Object.keys(args).filter(key => !["project", "lessonStats", "clientRequestId", "nativeCallerProof"].includes(key));
+    if (extras.length) throw new McpToolRefusal("Read lessonStats separately from other settings", { code: "invalid_input", retryable: false });
+    assertLessonReader(dependencies, project);
+    const { lessonObservations } = await import("@/lib/memory/lessonObservations");
+    const { roleMemoryEnabled, roleMemoryRollout } = await import("@/lib/memory/settings");
+    const enabled = () => roleMemoryEnabled() && !roleMemoryRollout().legacySelection;
+    if (!enabled()) return { project, changed: false, lessonStats: { disabled: true } };
+    pipelineSelectionSource();
+    const now = Date.now();
+    const summary = await readHistoryProjection(db => lessonObservations(db, project, now).summary,
+      { collections: ["pipelines", "pipelines_archive"], signal: context.signal });
+    throwIfCallEnded(context);
+    context.assertCaller?.();
+    runWithMcpCallerResolution(() => assertLessonReader(dependencies, project));
+    return { project, changed: false, lessonStats: enabled() ? summary : { disabled: true } };
+  }
   if (args.pipelineStageRuntime !== undefined) {
     if (legatus && legatus.project !== project && args.pipelineStageRuntime !== null) throw new Error("Legatus can change another seat’s wake interval and on/off setting");
     const runtimeActor = projectRuntimeAuthority({ ...args, project }, dependencies);
