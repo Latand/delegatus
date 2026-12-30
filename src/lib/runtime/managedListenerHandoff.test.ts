@@ -17,6 +17,7 @@ import { RuntimeJournal } from "@/runtime-host/journal";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
 import { RUNTIME_DELIVERY_DISCARDED_REASON } from "./contracts";
 import { hasOpenStartupOperation } from "./deploymentLedger";
+import { NativeCodexQueue } from "./nativeCodexQueue";
 import { FakeAppServer, MemoryEventStore, fakeSpawn } from "./codexAppServerHost.fixture";
 import { managedListenerHandoff } from "./managedListenerHandoff";
 import { createFakeDeliveryLedger, FakeEngineHost } from "./fixtures/fakeEngineHost";
@@ -47,6 +48,7 @@ test.skipIf(process.platform === "win32").each([
   "direct-parked-answered", "direct-parked-failed-incoming", "direct-cutoff", "direct-cutoff-incoming",
   "accepted-delete-race", "accepted-update-race",
   "replaced-queued", "namespace-queued", "direct-switch-hold", "direct-switch-hold-incoming",
+  "direct-drain-active", "direct-drain-paused", "direct-drain-paused-path",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -70,7 +72,8 @@ test.skipIf(process.platform === "win32").each([
       || scenario === "active-interrupted-claim";
     const pipelineChanged = scenario === "settled-during-bind" || scenario === "link-during-bind";
     const accepted = scenario.startsWith("accepted-");
-    const weakReference = scenario === "direct-paused-session" || scenario === "direct-paused-path-incoming";
+    const drain = scenario.startsWith("direct-drain-");
+    const weakReference = drain || scenario === "direct-paused-session" || scenario === "direct-paused-path-incoming";
     const parked = scenario.startsWith("direct-parked-");
     const cutoff = scenario.startsWith("direct-cutoff");
     const accountId = cutoff ? "guarded-account" : null;
@@ -137,9 +140,9 @@ test.skipIf(process.platform === "win32").each([
         pipeline.cursor = { stageId: "build", state: runningStage ? "running" : "committing", input: null, activatedBy: null };
         const attempt = pipeline.runs[0]!.attempts[0]!;
         if (weakReference) {
-          pipeline.state = "paused";
+          pipeline.state = scenario === "direct-drain-active" ? "running" : "paused";
           attempt.conversationId = null;
-          if (scenario === "direct-paused-session") attempt.sessionId = sessionId;
+          if (!scenario.includes("path")) attempt.sessionId = sessionId;
           else attempt.agentPath = artifactPath;
         }
         if (parked) {
@@ -341,6 +344,23 @@ test.skipIf(process.platform === "win32").each([
           journal.nativeQueueTransition("later", { phase: "prepared", input: [{ type: "text", text: "followup" }] });
           journal.nativeQueueTransition("later", { phase: "acknowledged", nativeSubmissionId: "second" });
         }
+      }
+      const afterRegistration: string[] = [];
+      if (drain) {
+        const health = host.health.bind(host);
+        host.health = async () => ({ ...await health(), activeFlags: ["native-queue"] });
+        Object.assign(host, { nativeQueue: {
+          queue: new NativeCodexQueue({ rpc: async (method, params) => {
+            if (method === "thread/queue/list") return { data: [], nextCursor: null };
+            afterRegistration.push(String(params.queuedSubmissionId));
+            return { turn: { id: "resumed", status: "inProgress", items: [] } };
+          } }, sessionId),
+          prepare: async () => [], evidence: async () => null,
+        } });
+        const start = journal.executeOperation({ kind: "native-queue", action: "start", operationId: "resume-head",
+          idempotencyKey: "resume-head", conversationId: conversation.id, binding: { threadId: sessionId, accountId },
+          entryId: "original", expectedRevision: 1, turnId: null });
+        expect(start.receipt.status).not.toBe("rejected");
       }
       if (discard || incomingDiscard) {
         projectHostedRestart(journal, "codex", conversation.id, sessionId, directory, artifactPath);
@@ -574,6 +594,18 @@ test.skipIf(process.platform === "win32").each([
         }
       }
       const adopted = await start();
+      if (drain) {
+        expect(read().claimEpoch).toBe(4);
+        expect(hasStructuredDeliveryHost(key)).toBeTrue();
+        expect(read().pendingManagedListenerEpoch).toBeUndefined();
+        const active = scenario === "direct-drain-active";
+        expect(afterRegistration).toEqual(active ? ["waiting"] : []);
+        if (!active) {
+          expect(journal.nativeQueueRead(conversation.id)[0]).toMatchObject({ state: "queued", nativeSubmissionId: "waiting" });
+          expect(loadPipelines()[0]?.state).toBe("paused");
+        }
+        return;
+      }
       if (rejected) {
         expect(claims).toBe(0);
         expect(hasStructuredDeliveryHost(key)).toBeFalse();

@@ -2410,6 +2410,32 @@ function stopOutstanding(source: ViewerReleaseIdentity): boolean {
   return !!stop && !stop.refused && !stop.restartAdmitted;
 }
 
+/** A later update can inherit a stop that finished after rollback gave up.
+ * This only identifies the predecessor for promotion. It is never evidence
+ * of a serving release, and the promotion must still settle the same fence. */
+async function lateStoppedPredecessor(source: ViewerReleaseIdentity): Promise<boolean> {
+  if (source.hotStateBackend !== HOT_STATE_BACKEND || !source.artifactEvidence) return false;
+  const fence = readHotStateAuthority(stateDir);
+  const owner = fence?.activationOwner;
+  if (fence?.mode !== "fencing" || fence.releaseRevision !== source.revision
+    || !owner?.startIdentity || !owner.bootEpoch || handoffProcessStatus(owner, processIdentityStatus) !== "dead"
+    || (fence.retirementOwner && handoffProcessStatus(fence.retirementOwner, processIdentityStatus) !== "dead")) return false;
+  const { activeLedgerDeployment } = await import("../src/lib/runtime/deploymentLedger");
+  const active = activeLedgerDeployment(stateDir);
+  if (active.state !== "ok" || active.value?.phase !== "candidate-health" || !active.value.candidate
+    || active.value.candidate.revision !== active.value.revision || active.value.candidate.container === source.container) return false;
+  const file = stopFile(active.value.candidate.container, "promote");
+  const activation = stopActivation(source, owner);
+  const stop = outstandingActivationStop(file, activation);
+  if (!stop || artifactContainerId(source.container) !== stop.id) return false;
+  const incumbent = await inspectRollbackIncumbent(source, PROBE_TIMEOUT_MS, undefined, source.container);
+  const current = activeLedgerDeployment(stateDir);
+  return incumbent?.id === stop.id && incumbent.status === "exited" && current.state === "ok"
+    && current.value?.deploymentId === active.value.deploymentId && current.value.phase === "candidate-health"
+    && sameAuthority(fence, readHotStateAuthority(stateDir)) && targetMatches(source, readCurrentRelease())
+    && outstandingActivationStop(file, activation)?.id === stop.id;
+}
+
 /** Refusal is durable before the retiring adapter's finally runs. If it
  * exited in that gap, recover only its verified, still-serving activation. */
 async function restoreRefusedRetirement(source: ViewerReleaseIdentity): Promise<boolean> {
@@ -2981,7 +3007,9 @@ async function main(): Promise<unknown> {
     const current = readCurrentRelease();
     if (current === null) return null;
     const state = await containerState(current.container);
-    if (state !== "running") throw new Error(`current release container is ${state}`);
+    if (state !== "running" && !(state === "exited" && await lateStoppedPredecessor(current))) {
+      throw new Error(`current release container is ${state}`);
+    }
     return current;
   }
   if (action === "current-mcp-runtime") return currentMcpRuntime();

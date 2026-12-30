@@ -81,7 +81,7 @@ export function assertManagedListenerWriter(registry: AgentRegistry, entry: Agen
 /** Membership is optional for older attempts. Use the same indexed path,
  * session and alias references as startup admission. Its revision fence
  * remains in force until dispatch. */
-async function pipelineAllowsQueue(registry: AgentRegistry, entry: AgentRegistryEntry, id: ViewerConversationId): Promise<boolean> {
+export function pipelineAllowsQueue(registry: AgentRegistry, entry: AgentRegistryEntry, id: ViewerConversationId, parked?: string[]): boolean {
   const snapshot = registry.startupHostSnapshot(entry.key);
   const conversationIds = conversationIdsResolvingTo(snapshot, id);
   const memberships = conversationIds.flatMap(key => snapshot.memberships[key] ?? []).filter(item => item.kind === "pipeline");
@@ -98,8 +98,10 @@ async function pipelineAllowsQueue(registry: AgentRegistry, entry: AgentRegistry
         if (!pipelineStartupAttemptMatches(attempt, recipient)
           && !memberships.some(member => member.containerId === key && member.stageId === run.stageId && member.round === attempt.n)) continue;
         if (attempt.suspension) return false;
-        if (SETTLED_STAGE_ATTEMPT_STATES.has(attempt.state)
-          && (!attemptAwaitsAnswer(value, run.stageId, attempt) || !attempt.launchId || await stageGitGuardIsRetired(attempt.launchId))) return false;
+        if (SETTLED_STAGE_ATTEMPT_STATES.has(attempt.state)) {
+          if (!attemptAwaitsAnswer(value, run.stageId, attempt) || !attempt.launchId) return false;
+          parked?.push(attempt.launchId);
+        }
       }
     }
   }
@@ -113,7 +115,9 @@ export async function managedQueueRecovery(
   allowed: (head?: string) => boolean, assertDispatch: (registry: AgentRegistry, id: string) => void,
 ) {
   const recipients = () => conversationIdsResolvingTo(registry.startupHostSnapshot(entry.key), id);
-  const activeAttempt = await pipelineAllowsQueue(registry, entry, id);
+  const parked: string[] = [];
+  const activeAttempt = pipelineAllowsQueue(registry, entry, id, parked)
+    && !(await Promise.all(parked.map(stageGitGuardIsRetired))).some(Boolean);
   let observed: { id: string; entryId: string; revision: number | null } | undefined;
   const canRecoverIdleQueue = (head?: string) => {
     if (!activeAttempt) return false;

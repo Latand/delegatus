@@ -200,9 +200,7 @@ export function rollbackAtCreation(directory: string, created: number, witnessed
   } finally { db.close(); }
 }
 
-/** Only the active deployment can request listener adoption. The release
- * target, epoch and census also survive ordinary restarts after success. */
-export function activePromotion(directory: string): DeploymentLedgerRead<ViewerDeploymentStatus | null> {
+export function activeLedgerDeployment(directory: string): DeploymentLedgerRead<ViewerDeploymentStatus | null> {
   const db = openViewerLedger(directory);
   if (!db) return unreadable();
   try {
@@ -212,9 +210,18 @@ export function activePromotion(directory: string): DeploymentLedgerRead<ViewerD
     if (!row) return { state: "ok", value: null };
     const status = deploymentStatus(row.status_json, row.deployment_id, db);
     if (!status || status.terminal !== false) return unreadable();
-    return { state: "ok", value: status.phase === "promoting" || status.phase === "post-promotion-health" ? status : null };
+    return { state: "ok", value: status };
   } catch { return unreadable(); }
   finally { db.close(); }
+}
+
+/** Only the active deployment can request listener adoption. The release
+ * target, epoch and census also survive ordinary restarts after success. */
+export function activePromotion(directory: string): DeploymentLedgerRead<ViewerDeploymentStatus | null> {
+  const current = activeLedgerDeployment(directory);
+  if (current.state !== "ok") return current;
+  const status = current.value;
+  return { state: "ok", value: status?.phase === "promoting" || status?.phase === "post-promotion-health" ? status : null };
 }
 
 /**

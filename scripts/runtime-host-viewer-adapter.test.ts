@@ -932,7 +932,7 @@ test("bounded promoted verification retains the real 503 startup phase and categ
 });
 
 async function runAction(options: {
-  action: "start-candidate" | "promote" | "retain-only" | "retire" | "rollback" | "complete-host-handoff" | "reconcile-mcp-runtime" | "verify-candidate" | "candidate-log";
+  action: "start-candidate" | "promote" | "retain-only" | "retire" | "rollback" | "complete-host-handoff" | "reconcile-mcp-runtime" | "verify-candidate" | "candidate-log" | "current-release";
   input: unknown;
   dockerScript: string;
   snapshots?: string[];
@@ -4280,7 +4280,76 @@ exit 1
   expect(result.dockerCalls.some(line => /^(?:container stop|container rm|restart) /.test(line))).toBeFalse();
 });
 
-test.each(["exited", "late", "wait-lost", "wait-replaced", "replacement", "running", "refused-exited", "refused-running"] as const)(
+test.each(["late", "changed-id", "live-owner", "missing-stop", "not-fenced", "outside-health"] as const)(
+  "promotion recovery checks a stop that completed after rollback failed (%s)", async scenario => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-stop-late-"));
+    mirrorSandboxes.push(sandbox);
+    const from = { ...release, hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true } as const;
+    const candidate = sqliteCandidate("2".repeat(40), "deploy-later");
+    const id = "d".repeat(64);
+    const owner = scenario === "live-owner" ? captureProcessIdentity(process.pid)
+      : { ...captureProcessIdentity(process.pid), pid: 2_147_483_647, startIdentity: "2147483647:1" };
+    const activation = artifactKey(JSON.stringify([from.container, from.revision, owner.bootEpoch, owner.pid, owner.startIdentity]));
+    const observation = { id: scenario === "changed-id" ? "e".repeat(64) : id, name: "/" + from.container,
+      revision: from.revision, image: from.image, managed: "1", status: "exited", startedAt: "2026-01-01T00:00:00Z" };
+    const dockerScript = `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1" = "inspect" ]; then echo exited; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then echo '${JSON.stringify(observation)}'; exit 0; fi
+exit 1
+`;
+    const directory = path.join(sandbox, "state");
+    const evidence = path.join(directory, "deployments", "artifact-evidence");
+    const setupState = () => {
+      initializeHotStateFixture(directory, from);
+      publishHotStateAuthority(directory, scenario === "not-fenced" ? "sqlite" : "fencing", from.revision, { activationOwner: owner });
+      fs.mkdirSync(evidence, { recursive: true });
+      fs.writeFileSync(path.join(evidence, artifactKey(from.container) + ".json"), JSON.stringify({ containerId: id }));
+      if (scenario !== "missing-stop") fs.writeFileSync(path.join(evidence, artifactKey("earlier") + ".promote-stop.json"),
+        JSON.stringify({ id, activation, deadlineMs: Date.now() - 10_000, refused: false }));
+      const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true });
+      try {
+        const receipt = journal.admitViewerDeployment({ idempotencyKey: "later", requestedRevision: candidate.revision,
+          revision: candidate.revision }, captureProcessIdentity(process.pid));
+        if (receipt.state !== "accepted") throw new Error("fixture not admitted");
+        journal.updateViewerDeployment(receipt.deploymentId, {
+          phase: scenario === "outside-health" ? "rolling-back" : "candidate-health", candidate,
+        });
+      } finally { journal.close(); }
+    };
+    const current = await runAction({ sandbox, preserveSandbox: true, action: "current-release", input: {}, dockerScript, setupState });
+    expect(current.code, current.stderr).toBe(scenario === "late" ? 0 : 1);
+    expect(current.target).toEqual(from);
+    if (scenario !== "not-fenced") expect(current.authority?.mode).toBe("fencing");
+    if (scenario !== "late") return;
+    expect(JSON.parse(current.stdout)).toEqual(from);
+    const next = await runAction({
+      sandbox, preserveSandbox: true, action: "promote", input: { candidate }, dockerScript,
+      environment: { LLV_HOT_STATE_ACTIVATION_TIMEOUT_MS: "5000", LLV_HOT_STATE_ACTIVATION_POLL_MS: "10" },
+      observe: async (state, child) => {
+        let ended = false;
+        void child.exited.then(() => { ended = true; });
+        while (!ended) {
+          const authority = readHotStateAuthority(state);
+          if (authority?.mode === "sqlite" && authority.releaseRevision === candidate.revision) {
+            const file = path.join(evidence, artifactKey(candidate.container) + ".promote-stop.json");
+            expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ id, activation, exitConfirmed: true });
+            markHotStateActivationReady(state, authority);
+            break;
+          }
+          await Bun.sleep(10);
+        }
+      },
+    });
+    expectAdapterSuccess(next);
+    expect(next.target).toEqual(candidate);
+    expect(next.dockerCalls.some(call => /^container (stop|wait|rm) /.test(call))).toBeFalse();
+    expect(JSON.parse(fs.readFileSync(path.join(evidence, artifactKey(candidate.container) + ".promote-stop.json"), "utf8")))
+      .toMatchObject({ id, activation, exitConfirmed: true });
+  }, 20_000,
+);
+
+test.each(["exited", "late", "wait-lost", "wait-hung", "wait-replaced", "replacement", "running", "refused-exited", "refused-running"] as const)(
   "promotion recovery reconciles a prior stop even after activation owner death (%s)", async state => {
     const from = { ...release, hotStateBackend: HOT_STATE_BACKEND };
     const revision = "2".repeat(40);
@@ -4291,8 +4360,36 @@ test.each(["exited", "late", "wait-lost", "wait-replaced", "replacement", "runni
     const observation = { id: state === "replacement" ? "b".repeat(64) : id, revision: from.revision,
       managed: "1", image: from.image, startedAt: "2026-01-01T00:00:00Z", status: state.endsWith("running") || state === "late" || state.startsWith("wait-") ? "running" : "exited" };
     let exitConfirmed = false;
+    const hung = state === "wait-hung";
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "promotion-replay-"));
+    mirrorSandboxes.push(sandbox);
+    const preload = path.join(sandbox, "wait-clock.ts");
+    const budget = path.join(sandbox, "wait-budget");
+    if (hung) fs.writeFileSync(preload, `
+      import fs from "node:fs";
+      const spawn = Bun.spawn.bind(Bun), schedule = globalThis.setTimeout;
+      let elapsed = 0, waiting = false;
+      Date.now = () => ${confirmationClock().wall()} + elapsed;
+      Object.defineProperty(performance, "now", { value: () => elapsed });
+      Bun.spawn = (argv, options) => {
+        waiting = Array.isArray(argv) && argv.includes("container") && argv.includes("wait");
+        return spawn(argv, options);
+      };
+      globalThis.setTimeout = (expire, ms, ...args) => {
+        if (!waiting) return schedule(expire, ms, ...args);
+        waiting = false;
+        const done = () => {
+          if (!fs.existsSync(process.env.FAKE_DOCKER_LOG + ".done")) return schedule(done, 10);
+          elapsed += ms;
+          fs.writeFileSync(${JSON.stringify(budget)}, String(elapsed));
+          expire(...args);
+        };
+        return schedule(done, 0);
+      };
+    `);
     const result = await runAction({
       action: "promote", input: { candidate },
+      sandbox, preserveSandbox: true, environment: hung ? { BUN_OPTIONS: `--preload=${preload}` } : {},
       observe: async (directory, child) => {
         await child.exited;
         const file = path.join(directory, "deployments", "artifact-evidence", artifactKey(candidate.container) + ".promote-stop.json");
@@ -4314,7 +4411,8 @@ test.each(["exited", "late", "wait-lost", "wait-replaced", "replacement", "runni
           fs.appendFileSync(path.join(directory, "..", "docker.log"), argv.slice(1).join(" ") + "\n");
           if (state.startsWith("refused")) return { stdout: "", stderr: "stop refused", code: 1, timedOut: false };
           throw new Error("reply lost");
-        }, path.join(store, artifactKey(candidate.container) + ".promote-stop.json"))).rejects.toThrow(state.startsWith("refused") ? "stop refused" : "reply lost");
+        }, path.join(store, artifactKey(candidate.container) + ".promote-stop.json"), 5,
+        hung ? { clock: confirmationClock() } : {})).rejects.toThrow(state.startsWith("refused") ? "stop refused" : "reply lost");
       },
       dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
@@ -4325,13 +4423,20 @@ fi
 if [ "$1 $2" = "container inspect" ]; then echo '${JSON.stringify(observation)}'; exit 0; fi
 if [ "$1 $2" = "container wait" ]; then
   touch "$FAKE_DOCKER_LOG.done"
+  if [ "${hung}" = "true" ]; then exec sleep 60; fi
   if [ "${state.startsWith("wait-")}" = "true" ]; then echo "unexpected EOF" >&2; exit 1; fi
   echo 137; exit 0
 fi
 exit 1
 `,
     });
-    const completed = state === "exited" || state === "late" || state === "wait-lost";
+    const completed = state === "exited" || state === "late" || state === "wait-lost" || hung;
+    if (hung) {
+      expect(fs.readFileSync(budget, "utf8")).toBe("25000");
+      expect(result.dockerCalls.filter(line => line.includes("{{.Id}} {{.State.Status}}"))).toEqual([
+        `container inspect --format {{.Id}} {{.State.Status}} ${id}`,
+      ]);
+    }
     expect(exitConfirmed).toBe(completed);
     expect(result.code).toBe(completed ? 0 : 1);
     expect(result.target).toEqual(completed ? candidate : from);

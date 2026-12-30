@@ -14,6 +14,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { startupHostSnapshot, startupStructuredHostKeys } from "./startupSnapshot";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { runtimeJournalPath } from "./deploymentLedger";
+import { pipelineAllowsQueue } from "./managedListenerHandoff";
 import { verifiedBackgroundWork, type VerifiedBackgroundWorkCache, BACKGROUND_TASK_WAIT_CEILING_MS } from "@/lib/pipelines/backgroundTasks";
 import { AgentTranscriptCache } from "@/lib/agentState/transcript";
 import { registryRowsMatching, registryStartupSelectionUnchanged } from "@/lib/agent/sqliteRegistryStore";
@@ -1179,6 +1180,19 @@ export async function bindStructuredDeliveryQueue(
           throw new StructuredSendRefusedError(STARTUP_RECIPIENT_UNAVAILABLE);
         }
         throw new StructuredDispatchDeferredError("recipient startup authority changed before dispatch");
+      }
+    }
+    // Startup drains pending effects as soon as registration finishes.
+    // Recheck indexed ownership here too: an attempt can name this host by
+    // session or transcript before its membership row has been written.
+    const id = conversationId as ViewerConversationId;
+    const conversation = registry.conversation(id);
+    const generation = conversation?.generations.at(-1);
+    if (conversation?.engine === "codex" && generation) {
+      const entry = registry.hostEntry({ engine: "codex", sessionId: generation.id });
+      if (entry?.managedListenerClaim?.epoch !== undefined && entry.managedListenerClaim.epoch === entry.claimEpoch
+        && (entry.pendingManagedListenerEpoch === entry.claimEpoch || !pipelineAllowsQueue(registry, entry, conversation.id))) {
+        throw new StructuredDispatchDeferredError("managed listener is waiting for pipeline dispatch authority");
       }
     }
     assertConversationDispatchAllowed(registry, conversationId);
