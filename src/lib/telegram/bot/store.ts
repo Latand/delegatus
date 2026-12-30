@@ -3,6 +3,7 @@ import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import fs from "node:fs";
 import path from "node:path";
 import { outboundState } from "./outbound";
+import { agentsMayPost } from "./postingRule";
 
 import { openCurrentDatabase } from "@/lib/state/currentDatabase";
 
@@ -84,6 +85,7 @@ export type ChatRow = {
   isForum: boolean | null;
   botStatus: TelegramBotMemberStatus | null;
   alias: string | null;
+  /** Whether agents may post here, by the one rule in `postingRule.ts`. */
   postAllowed: boolean;
   firstSeenAt: string;
   lastMessageAt: string | null;
@@ -265,7 +267,7 @@ function chatFromSql(row: SqlChat): ChatRow {
     isForum: row.is_forum === 1 ? true : row.forum_known === 1 ? false : null,
     botStatus: row.bot_status && MEMBER_STATUSES.has(row.bot_status) ? row.bot_status as TelegramBotMemberStatus : null,
     alias: row.alias,
-    postAllowed: row.post_allowed === 1,
+    postAllowed: agentsMayPost(row),
     firstSeenAt: row.first_seen_at,
     lastMessageAt: row.last_message_at,
     lastPostAt: row.last_post_at,
@@ -838,14 +840,17 @@ export class TelegramBotStore {
 
   /** The operator's allowlist edit. An empty alias with posting on gets an
       automatic one (the title's slug, numbered while taken), so the switch
-      works on its own; an empty alias with posting off clears it. */
+      works on its own; an empty alias with posting off clears it. A private
+      chat turned off keeps or gets an alias, because the alias is what marks
+      the block (`postingRule.ts`). */
   setChatSettings(chatId: string, settings: { alias: string | null; postAllowed: boolean }): "ok" | "chat_unknown" | "alias_invalid" | "alias_taken" {
     let alias = settings.alias === null || settings.alias.trim() === "" ? null : settings.alias.trim().toLowerCase();
     if (alias !== null && !validChatAlias(alias)) return "alias_invalid";
     return this.transaction(() => {
       const current = this.chat(chatId);
       if (!current) return "chat_unknown";
-      if (alias === null && settings.postAllowed) alias = this.freeChatAlias(chatId, current.title);
+      if (alias === null && !settings.postAllowed && current.type === "private") alias = current.alias;
+      if (alias === null && (settings.postAllowed || current.type === "private")) alias = this.freeChatAlias(chatId, current.title);
       if (alias !== null) {
         const holder = this.db.query<{ chat_id: string }, [string]>("SELECT chat_id FROM chats WHERE alias = ?1").get(alias);
         if (holder && holder.chat_id !== chatId) return "alias_taken";

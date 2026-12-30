@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { KEYS_CHANGED_EVENT, openKeys } from "@/components/keys/openKeys";
 import { ProjectReportsOverview } from "@/components/ProjectReportsOverview";
-import { AddChatForm, ERROR_KEYS, formatTime as formatAt, receivingKey, telegramRefusalLabel, TokenForm, useChatPosting } from "@/components/TelegramBot";
+import { AddChatForm, chatFailureKey, ERROR_KEYS, formatTime as formatAt, receivingKey, telegramAbsentLabel, telegramRefusalLabel, TokenForm, useChatPosting } from "@/components/TelegramBot";
 import { statusKey } from "@/components/telegramPhase";
 import { TelegramAccount } from "@/components/TelegramAccount";
 import { useTelegramBot, type TelegramBotState } from "@/hooks/useTelegramBot";
@@ -67,14 +67,15 @@ export function chatDot(t: TFunction, chat: TelegramBotChatView, lastPost: strin
     ? chat.lastDelivery.refusals.find(refusal => refusal.clone) : undefined;
   if (cloneRefusal) return { tone: "warn", word: t(chat.lastDelivery?.state === "uncertain" ? "settings.telegram.chat.cloneFallbackUncertain" : "settings.telegram.chat.cloneFallback"),
     note: `${cloneRefusal.bot.name}: ${telegramRefusalLabel(t, chat, cloneRefusal)}` };
-  if (chat.postAllowed && chat.alias) {
+  const absent = t(chat.type === "private" ? "settings.telegram.chat.blockedBot" : "settings.telegram.chat.notMember");
+  if (chat.postAllowed) {
     return chat.member
       ? { tone: "ok", word: t("settings.telegram.chat.posting"), note: lastPost ? t("settings.telegram.note.lastPost", { time: lastPost }) : t("settings.telegram.note.noPost") }
-      : { tone: "warn", word: t("settings.telegram.chat.notMember"), note: t("telegram.bot.notInChat") };
+      : { tone: "warn", word: absent, note: telegramAbsentLabel(t, chat) };
   }
   return chat.member
     ? { tone: "off", word: t("settings.telegram.chat.off"), note: t("settings.telegram.chat.offNote") }
-    : { tone: "off", word: t("settings.telegram.chat.notMember"), note: t("telegram.bot.notInChat") };
+    : { tone: "off", word: absent, note: telegramAbsentLabel(t, chat) };
 }
 
 const typeWord = (t: TFunction, chat: TelegramBotChatView) => `${t(`telegram.bot.type.${chat.type}` as MessageKey)}${chat.isForum ? ` · ${t("telegram.bot.forum")}` : ""}`;
@@ -147,7 +148,7 @@ export function TelegramSectionView({ state, sub, go, back, close }: SectionProp
   const place = sub ? `${sub.id}:${sub.arg ?? ""}` : "";
   const here = (run: () => void | Promise<unknown>) => { setOrigin(place); void run(); };
   const failure = state.failure && (origin === place || (origin === null && !sub))
-    ? <RefusalLine attrs={{ "data-telegram-failure": state.failure.code }}>{t(ERROR_KEYS[state.failure.code] ?? "telegram.actionFailed")}</RefusalLine> : null;
+    ? <RefusalLine attrs={{ "data-telegram-failure": state.failure.code }}>{t(chatFailureKey(sub?.id === "chat" ? state.status?.chats.find((chat) => chat.chatId === sub.arg) : undefined, state.failure.code))}</RefusalLine> : null;
   const { refresh } = state;
   const refreshRef = useRef(refresh);
   useEffect(() => { refreshRef.current = refresh; });
@@ -320,9 +321,10 @@ function MainBotPage({ state, failure, here }: { state: TelegramBotState; failur
   const checked = formatTime(status?.lastCheckedAt ?? null);
   const updated = formatTime(status?.lastUpdateAt ?? null);
   const dot = receivingDot(t, status, checked);
-  /* The chats this bot itself posts to: it is their sender and may post there. A rejected token posts nowhere. */
+  /* The chats this bot itself posts to: it is their sender and may post there. A rejected token posts nowhere.
+     People agents may write to by default are not listed here; a private chat the operator named is. */
   const mine = (bot: TelegramChatBot | undefined) => Boolean(bot && !bot.clone && bot.canPost === true && bot.username === status?.bot?.username);
-  const posts = receiving === "token_rejected" ? [] : status?.chats.filter((chat) => chat.postable && mine(sender(chat))).map((chat) => chat.title) ?? [];
+  const posts = receiving === "token_rejected" ? [] : status?.chats.filter((chat) => chat.postable && (chat.type !== "private" || chat.alias) && mine(sender(chat))).map((chat) => chat.title) ?? [];
   return (
     <Rows data-telegram-bot-page="">
       <LinkRow
@@ -391,10 +393,11 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
   return (
     <Rows data-telegram-chat-page={chat.chatId}>
       {/* The back row names the page «Chat»: the chat's name reads whole here, however long. */}
-      <ValueRow attrs={{ "data-telegram-chat-name": "" }} value={chat.title} hint={chat.member || posting ? typeWord(t, chat) : `${typeWord(t, chat)} · ${t("telegram.bot.notInChat")}`} />
+      <ValueRow attrs={{ "data-telegram-chat-name": "" }} value={chat.title} hint={chat.member || posting ? typeWord(t, chat) : `${typeWord(t, chat)} · ${telegramAbsentLabel(t, chat)}`} />
       {chat.member || posting ? (
         <SwitchRow
           label={t("telegram.bot.mayPost")}
+          hint={chat.type === "private" ? t(posting ? "telegram.bot.privateOn" : "telegram.bot.privateOff") : undefined}
           enabled={posting}
           disabled={busy}
           onToggle={toggle}
@@ -443,7 +446,7 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
             maxLength={32}
             data-telegram-chat-alias=""
             aria-label={`${t("telegram.bot.aliasLabel")}: ${chat.title}`}
-            placeholder={suggestion || t("telegram.bot.aliasLabel")}
+            placeholder={suggestion}
             onChange={(event) => setAlias(event.target.value)}
             onFocus={fieldFocus}
             onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
@@ -465,9 +468,9 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
       ) : null}
       {(chat.bots?.length ?? 0) > 1 ? chat.bots!.map((bot) => <ChatBotRow key={bot.username ?? bot.name} bot={bot} />) : null}
       {failure}
-      {posting && chat.alias ? (
+      {posting ? (
         <ActionsRow>
-          <button type="button" data-telegram-chat-test="" disabled={state.busy} className={BUTTON} onClick={() => { setTested(false); here(() => state.testPost(chat.alias!).then((sent) => { if (sent) setTested(true); })); }}>{t("telegram.bot.test")}</button>
+          <button type="button" data-telegram-chat-test="" disabled={state.busy} className={BUTTON} onClick={() => { setTested(false); here(() => state.testPost(chat.alias ?? chat.chatId).then((sent) => { if (sent) setTested(true); })); }}>{t("telegram.bot.test")}</button>
           {tested ? <span role="status" className="text-ui font-semibold text-success">{t("telegram.bot.testSent", { title: chat.title })}</span> : null}
         </ActionsRow>
       ) : null}

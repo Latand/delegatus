@@ -219,9 +219,10 @@ test("a kicked private receiving bot is ineligible for fallback after a clone re
   const id = "700000104";
   store.recordLookedUpChat({ id: Number(id), type: "private" }, "kicked", new Date(now));
   service.setChat(id, "fixture-kicked-refusal", true);
+  store.setReceiving("polling"); // The bot's own updates recorded the block, so it is current.
   answer = () => ({ status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } });
   await expect(service.send({ conversationId: null, clientRequestId: "kicked-refusal", chat: "fixture-kicked-refusal", text: "Fixture" }))
-    .rejects.toMatchObject({ code: "chat_not_allowed" });
+    .rejects.toMatchObject({ code: "bot_not_in_chat", message: expect.stringContaining("press Start"), extra: { refusals: [{ code: "chat_not_allowed" }, { code: "bot_not_in_chat" }] } });
   expect(sends).toHaveLength(1);
   expect(bot.callsOf("sendMessage")).toHaveLength(0);
 });

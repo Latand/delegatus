@@ -19,6 +19,7 @@ import { stateDir } from "@/lib/configDir";
 import { homeDirectory } from "@/lib/platformHome";
 import { teamTelegramHook } from "@/lib/team";
 
+import { parseTelegramChatReference } from "../chatReference";
 import { ensureTelegramStateDir, UnsafeTelegramSessionError } from "../sessionStore";
 
 import {
@@ -53,6 +54,7 @@ import { sentMediaKind, TelegramBotStore, type BotRow, type ChatRow, type GroupI
 import { admitReportReplies, drainReportReplies, productionReportReplyPorts, type ReportReplyPorts } from "./reportReplies";
 import { outboundPostingAllowed, recordOutbound, outboundState, type OutboundMessage, type PublicationTarget } from "./outbound";
 import { OutboundPublication } from "./outboundPublication";
+import { PERSON_BLOCKED_BOT, personRefusal, postRefusal } from "./postingRule";
 import { telegramReactionCatalogSchema, telegramReactionMessageIdSchema, telegramReactionSchema, type TelegramReactionCatalog } from "./reactions";
 import {
   createBotApiTransport,
@@ -287,17 +289,6 @@ export function chatVisibility(chat: ChatRow, bot: BotRow | null): { seesAllMess
   return { seesAllMessages: false, readdToApply: false, note: "Sees only commands, replies to it and messages meant for it: privacy mode is on." };
 }
 
-/** Why an agent may not post here, or null when it may. Allowlist first. */
-function postRefusal(chat: ChatRow): { code: TelegramBotErrorCode; reason: string } | null {
-  if (!chat.alias || !chat.postAllowed) {
-    return {
-      code: "chat_not_allowed",
-      reason: `the operator has not allowed posting to ${chat.title}; ask them to switch "Agents may post" on for it in the Telegram panel`,
-    };
-  }
-  return null;
-}
-
 /** Drop complete tags before decoding entities. A missing closing bracket
  * ends the scan instead of restarting at every later opening bracket. */
 function telegramHtmlText(text: string): string {
@@ -423,14 +414,17 @@ function chatTitleOf(chat: TgChat): string {
   return chat.title ?? ([chat.first_name, chat.last_name].filter(Boolean).join(" ") || chat.username || "");
 }
 
-/** Telegram's refusal of a `getChat`, as one of our codes. */
-function lookupFailure(result: Extract<BotCallResult, { ok: false }>): TelegramBotError {
+/** Telegram's refusal of a `getChat`, as one of our codes. `person` is set when
+    the chat asked about can only be a person's. */
+function lookupFailure(result: Extract<BotCallResult, { ok: false }>, person = false): TelegramBotError {
   if (result.kind === "unreachable" || result.kind === "network_failed") return new TelegramBotError("network_failed", "Telegram could not be reached");
   if (result.kind === "timed_out") return new TelegramBotError("timed_out", "Telegram did not answer in time");
   if (result.status === 429) {
     return new TelegramBotError("rate_limited", `Telegram is rate-limiting this bot; retry after ${result.retryAfterSeconds ?? 1} s`, { retryAfterSeconds: result.retryAfterSeconds ?? 1 });
   }
   if (result.status === 401 || result.status === 404) return new TelegramBotError("token_rejected", "Telegram rejected the bot token; the operator must paste a new one in the Telegram panel");
+  const unreachable = person ? personRefusal(result.status, result.description) : null;
+  if (unreachable) return new TelegramBotError("bot_not_in_chat", unreachable);
   if (result.status === 403) return new TelegramBotError("bot_not_in_chat", "the bot is not a member of that chat; add it to the chat first");
   if (result.status !== null && result.status >= 500) return new TelegramBotError("telegram_failed", "Telegram failed to handle the request");
   return new TelegramBotError("chat_unknown", "Telegram knows no chat by that id or username that this bot can see; add the bot to the chat first");
@@ -595,7 +589,9 @@ export class TelegramBotService {
       if (authority?.owner) authority.owner();
       else {
         const current = this.store().chat(destinationChatId ?? chat.chatId);
-        if (!current || !current.postAllowed || !current.alias) throw new TelegramBotError("chat_not_allowed", "posting permission changed");
+        if (!current) throw new TelegramBotError("chat_not_allowed", "posting permission changed");
+        const refusal = postRefusal(current);
+        if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
       }
     }, authority);
   }
@@ -719,7 +715,7 @@ export class TelegramBotService {
           member: posting.bots.some(b => b.member !== false),
           alias: chat.alias,
           postAllowed: chat.postAllowed,
-          postable: Boolean(chat.alias && chat.postAllowed && posting.bots.some(b => b.canPost !== false)),
+          postable: chat.postAllowed && posting.bots.some(b => b.canPost !== false),
           seesAllMessages: visibility.seesAllMessages,
           readdToApply: visibility.readdToApply,
           lastMessageAt: chat.lastMessageAt,
@@ -1039,7 +1035,7 @@ export class TelegramBotService {
     }
     if (!result.ok) {
       if (result.kind === "network_failed" || result.kind === "timed_out") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the test post");
-      const error = sendFailure(result);
+      const error = sendFailure(result, chat.type);
       store.failSend(caller, key, error.code, []);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
     }
@@ -1246,7 +1242,8 @@ export class TelegramBotService {
       isForum: chat.isForum,
       member: posting.bots.some(b => b.member !== false),
       postAllowed: refusal === null && canPost,
-      postRefusal: refusal?.reason ?? (canPost ? null : "no connected bot can post here"),
+      postRefusal: refusal?.reason ?? (canPost ? null
+        : chat.type === "private" && (chat.botStatus === "kicked" || chat.botStatus === "left") ? PERSON_BLOCKED_BOT : "no connected bot can post here"),
       seesAllMessages: visibility.seesAllMessages,
       visibilityNote: visibility.note,
       lastMessageAt: chat.lastMessageAt,
@@ -1329,6 +1326,55 @@ export class TelegramBotService {
     return chat;
   }
 
+  /**
+   * The chat an agent names, for the agent route alone: an alias, a chat id, a
+   * t.me link, or the @username of a chat Delegatus already knows. With
+   * `lookUp`, a numeric id Delegatus has never seen is checked with Telegram
+   * and recorded when it is a person's private chat, because a bot whose
+   * updates go to another program never shows those here. A group's id is not
+   * looked up: only the operator adds a group. Reports, alerts, timers and
+   * forms go to a stored destination and never come through here.
+   */
+  async agentDestination(reference: unknown, options: { lookUp: boolean }): Promise<{ chat: unknown; topicId?: number }> {
+    const store = this.store();
+    const parsed = parseTelegramChatReference(reference);
+    const username = parsed?.chat.startsWith("@") ? parsed.chat.slice(1).toLowerCase() : null;
+    const named = username === null ? [] : store.chats().filter((chat) => chat.username?.toLowerCase() === username);
+    const known = username !== null ? named.find((chat) => chat.postAllowed) ?? named[0]
+      : (typeof reference === "string" ? store.resolveChat(reference) : null) ?? (parsed ? store.chat(parsed.chat) : null);
+    if (known) return { chat: known.alias ?? known.chatId, ...(known.isForum && parsed?.topicId ? { topicId: parsed.topicId } : {}) };
+    if (!parsed || !this.storedBotId()) return { chat: reference };
+    if (username !== null) {
+      throw new TelegramBotError("chat_unknown", "Delegatus knows no chat with that @username. Telegram finds a person only by numeric id, so name the person by their numeric chat id. The operator adds a group or channel in the Telegram panel; telegram_bot_chats lists the known chats");
+    }
+    if (parsed.chat.startsWith("-")) {
+      throw new TelegramBotError("chat_unknown", "Delegatus knows no group or channel with that id, and only the operator adds one, in the Telegram panel; telegram_bot_chats lists the known chats");
+    }
+    if (!options.lookUp) {
+      throw new TelegramBotError("chat_unknown", "Delegatus has not seen that private chat yet. Sending to the numeric id checks it with Telegram and records it");
+    }
+    return { chat: (await this.recordPerson(parsed.chat)).chatId };
+  }
+
+  /** Only the receiving bot is asked: it is the one a person's chat is with. */
+  private async recordPerson(chatId: string): Promise<ChatRow> {
+    const store = this.connectedStore();
+    const botId = this.storedBotId();
+    const bot = this.postingBots().find((candidate) => candidate.receiving);
+    if (!bot) throw new TelegramBotError("bot_not_connected", "no Telegram bot is connected");
+    const found = await bot.transport.call<TgChat>("getChat", { chat_id: Number(chatId) }, { timeoutMs: 5000 });
+    if (!found.ok) throw lookupFailure(found, true);
+    if (!found.result || String(found.result.id) !== chatId || typeof found.result.type !== "string") {
+      throw new TelegramBotError("telegram_failed", "Telegram answered without the chat");
+    }
+    if (found.result.type !== "private") {
+      throw new TelegramBotError("chat_not_allowed", "that id is not a person's private chat. A group or channel takes agent posts only after the operator adds it and allows posting in the Telegram panel");
+    }
+    if (this.storedBotId() !== botId) throw new TelegramBotError("bot_not_connected", "the connected bot changed while Telegram was asked about the chat");
+    store.recordLookedUpChat(found.result, null, this.deps.now());
+    return this.resolveChat(store, chatId);
+  }
+
   private async withReactionCatalog<T>(reference: unknown, run: (input: {
     chat: ChatRow;
     bot: PostingBot;
@@ -1348,7 +1394,7 @@ export class TelegramBotService {
       const found = await bot.transport.call<{ id: number; available_reactions?: unknown }>("getChat", { chat_id: Number(chat.chatId) }, { timeoutMs: 5000 });
       assertCurrent();
       await this.selector().assertCurrentPostingEligibility(bot, chat);
-      if (!found.ok) throw lookupFailure(found);
+      if (!found.ok) throw lookupFailure(found, chat.type === "private");
       if (found.result?.id !== Number(chat.chatId)) throw new TelegramBotError("telegram_failed", "Telegram did not confirm the selected chat");
       if (!Object.hasOwn(found.result, "available_reactions")) return run({ chat, bot, catalog: { kind: "standard" } });
       const parsed = telegramReactionCatalogSchema.safeParse(found.result.available_reactions);
@@ -1394,8 +1440,9 @@ export class TelegramBotService {
         if (result.status === 400 && /\bREACTION_(?:INVALID|NOT_ALLOWED)\b/i.test(result.description ?? "")) {
           throw new TelegramBotError("reaction_not_allowed", "Telegram refused that reaction for the message");
         }
-        const error = sendFailure(result);
-        throw new TelegramBotError(error.code, "Telegram refused the reaction", error.extra);
+        const error = sendFailure(result, chat.type);
+        const person = chat.type === "private" ? personRefusal(result.status, result.description) : null;
+        throw new TelegramBotError(error.code, person ?? "Telegram refused the reaction", error.extra);
       }
       return { chat: chat.alias ?? chat.chatId, chatId: chat.chatId, messageId, reaction, setBy: publicBot(bot) };
     });
@@ -1442,9 +1489,9 @@ export class TelegramBotService {
   }
 
   /**
-   * Posts to an allowlisted chat, attributed to the calling conversation that
-   * the ROUTE resolved from the forwarded capability — never an argument.
-   * Every allowlist refusal happens before the transport is touched.
+   * Posts to a chat agents may post in, attributed to the calling conversation
+   * that the ROUTE resolved from the forwarded capability — never an argument.
+   * Every refusal by the operator's switch happens before the transport is touched.
    */
   async send(input: TelegramTextSendInput): Promise<TelegramBotSendAnswer> {
     return this.#exclusiveSend("text", input.conversationId, input.clientRequestId, () => this.sendText(input));
@@ -1550,7 +1597,7 @@ export class TelegramBotService {
         result = await transport.call<TgSent>("sendMessage", { ...params, chat_id: Number(chatId) }, { partIndex: index });
       }
       if (!result.ok) {
-        const error = sendFailure(result);
+        const error = sendFailure(result, chat.type);
         if (result.kind === "timed_out" || result.kind === "network_failed") {
           if (sent.length) {
             store.completeSend({ callerKey: sendCallerKey, clientRequestId, chatId, conversationId: input.conversationId, sent, now: this.deps.now() });
@@ -1916,7 +1963,7 @@ export class TelegramBotService {
     }
     if (result && !result.ok) {
       if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the send", { refusals: selection.fields().refusals });
-      const error = sendFailure(result);
+      const error = sendFailure(result, chat.type);
       store.failSend(callerKey, key, error.code, []);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
     }
@@ -1928,7 +1975,7 @@ export class TelegramBotService {
         try { result = await call(richMessageParams(part, topicId), index); }
         catch { throw unfinished(); }
         if (!result.ok) {
-          const error = sendFailure(result);
+          const error = sendFailure(result, chat.type);
           if (result.kind === "network_failed" || result.kind === "timed_out")
             throw unfinished();
           const sentMessageIds = posted.map(message => message.messageId);
@@ -2066,7 +2113,7 @@ export class TelegramBotService {
     }
     if (!result.ok) {
       if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", cloneOutcomeText(result) ?? "Telegram did not confirm the media send, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
-      const error = sendFailure(result);
+      const error = sendFailure(result, chat.type);
       store.failSend(sendCallerKey, sendRequestId, error.code, []);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
     }
@@ -2107,7 +2154,7 @@ export class TelegramBotService {
     assertSafeDocumentMetadataAt([{ location: "chat.title", value: chat.title }]);
     /* An ordered secret goes to the paired owner's own private chat and
        nowhere else; that check, repeated before the file leaves, stands in
-       for the allowlist. Every other send keeps the allowlist. */
+       for the operator's switch. Every other send keeps to the switch. */
     const ownerChat = () => {
       const owner = this.deps.ownerChatId?.() ?? null;
       const current = this.store().chat(chat.chatId);
@@ -2190,7 +2237,7 @@ export class TelegramBotService {
     }
     if (!result.ok) {
       if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", cloneOutcomeText(result) ?? "Telegram did not confirm the document, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
-      const error = sendFailure(result);
+      const error = sendFailure(result, chat.type);
       store.failSend(callerKey, clientRequestId, error.code, []);
       if (order) store.refuseSecretDelivery(callerKey, clientRequestId, error.code);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });

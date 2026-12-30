@@ -636,3 +636,63 @@ test("Telegram's per-message reaction limit returns a named refusal after one wr
   expect(await response.json()).toMatchObject({ code: "reaction_limit_reached", retryable: false });
   expect(transport.callsOf("setMessageReaction").map(call => call.params.message_id)).toEqual([520]);
 });
+
+/* ---- a person named by an agent ------------------------------------------- */
+
+const PERSON = { id: 700000611, type: "private", first_name: "Person", last_name: "C", username: "person_c" };
+const post = (body: Record<string, unknown>) => agentRoute.POST(request("/api/telegram/bot/agent", { method: "POST", headers: AGENT, body }));
+
+test("an agent writes, sends a file and reacts to a person Delegatus never saw, by numeric id", async () => {
+  await connected();
+  transport.handlers.getChat = () => ok({ ...PERSON });
+  transport.script("sendMessage", ok({ message_id: 301, date: 3 }));
+  transport.script("sendDocument", ok({ message_id: 302, date: 3 }));
+  transport.script("setMessageReaction", ok(true));
+  const sent = await post({ op: "send", clientRequestId: "person-text", chat: String(PERSON.id), text: "hello" });
+  expect(sent.status).toBe(200);
+  expect(await sent.json()).toMatchObject({ chatId: String(PERSON.id), messageIds: [301], attributedTo: { conversationId: "conversation_writer" } });
+  expect(transport.callsOf("getChat")).toHaveLength(1);
+  const file = path.join(HOME, "handoff", "person.md");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "# Note\n");
+  expect((await post({ op: "send_document", clientRequestId: "person-file", chat: "@person_c", document: { path: file } })).status).toBe(200);
+  expect(transport.callsOf("sendDocument")[0]!.params.chat_id).toBe(PERSON.id);
+  expect((await setReaction(THUMBS_UP, 9, String(PERSON.id))).status).toBe(200);
+  expect(await (await agentRoute.GET(request("/api/telegram/bot/agent?op=chats"))).json())
+    .toMatchObject({ chats: expect.arrayContaining([expect.objectContaining({ chatId: String(PERSON.id), type: "private", postAllowed: true, postRefusal: null })]) });
+});
+
+test("a reaction to an unknown person looks them up; reading reactions does not record anyone", async () => {
+  await connected();
+  transport.handlers.getChat = () => ok({ ...PERSON });
+  const read = await reactionCatalog(String(PERSON.id));
+  expect(read.status).toBe(404);
+  expect(transport.callsOf("getChat")).toHaveLength(0);
+  transport.script("setMessageReaction", ok(true));
+  expect((await setReaction(THUMBS_UP, 9, String(PERSON.id))).status).toBe(200);
+  expect(service.status().chats.some(chat => chat.chatId === String(PERSON.id))).toBe(true);
+});
+
+test("an unknown group, a refused person and an unknown @username answer with their own reason and post nothing", async () => {
+  await connected();
+  const group = await post({ op: "send", clientRequestId: "unknown-group", chat: "-1000000000999", text: "x" });
+  expect(group.status).toBe(404);
+  expect(await group.json()).toMatchObject({ code: "chat_unknown", error: expect.stringContaining("only the operator adds one") });
+  transport.script("getChat", refused(400, "Bad Request: chat not found"));
+  const never = await post({ op: "send", clientRequestId: "never", chat: String(PERSON.id), text: "x" });
+  expect(await never.json()).toMatchObject({ code: "bot_not_in_chat", retryable: false, error: expect.stringContaining("press Start") });
+  const byName = await post({ op: "send", clientRequestId: "by-name", chat: "@person_c", text: "x" });
+  expect(await byName.json()).toMatchObject({ code: "chat_unknown", error: expect.stringContaining("only by numeric id") });
+  expect(transport.calls.filter(call => call.method.startsWith("send"))).toEqual([]);
+  expect(cloneSends).toBe(0);
+  expect(service.status().chats.map(chat => chat.chatId)).toEqual([String(TEAM.id)]);
+});
+
+test("with a paired clone that refuses the person, a blocked bot is still the reason the agent reads", async () => {
+  await connected();
+  transport.script("getChat", ok({ ...PERSON }));
+  transport.script("sendMessage", refused(403, "Forbidden: bot was blocked by the user"));
+  const response = await post({ op: "send", clientRequestId: "clone-and-blocked", chat: String(PERSON.id), text: "x" });
+  expect(cloneSends).toBe(1);
+  expect(await response.json()).toMatchObject({ code: "forbidden", error: expect.stringContaining("blocked the bot") });
+});

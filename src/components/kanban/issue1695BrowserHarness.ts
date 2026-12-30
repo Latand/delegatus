@@ -2994,6 +2994,26 @@ const openDot = async (page: Page, attr: string) => {
   await dot.click();
   await page.locator("[data-settings-dot-popover]").waitFor();
 };
+/* A private chat is open to agents from the start, and its switch turns one person off: the list's word, the page's
+   switch and whether a test post is offered must all say the same thing. */
+const PERSON_OPEN = 'data-telegram-chat-row="700000303"', PERSON_OFF = 'data-telegram-chat-row="700000404"';
+const personRow = async (page: Page, row: string, open: boolean) => {
+  const lang = await page.evaluate(() => localStorage.getItem("llv_lang") === "uk" ? "uk" : "en");
+  const word = translate(lang, open ? "settings.telegram.chat.posting" : "settings.telegram.chat.off");
+  const shown = (await page.locator(`[${row}] [data-settings-row-value]`).innerText()).trim();
+  if (shown !== word) throw new Error(`the list says «${shown}» for a person agents ${open ? "may" : "may not"} write to`);
+};
+const personPage = (row: string, open: boolean, press = false) => async (page: Page) => {
+  await personRow(page, row, press ? !open : open);
+  await pressRow(page, row);
+  const toggle = page.locator("[data-telegram-chat-switch]");
+  if (press) await toggle.click();
+  await page.locator(`[data-telegram-chat-switch][aria-checked=${open}]`).waitFor({ timeout: 10_000 });
+  /* The switch slides: the frame shows where it stopped. */
+  await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
+  const offered = await page.locator("[data-telegram-chat-test]").count();
+  if (Boolean(offered) !== open) throw new Error(`a test post is ${offered ? "" : "not "}offered while the switch is ${open ? "on" : "off"}`);
+};
 const NO_KEY_OR_SPEND = /\bkeys?\b|\bcap\b|spend|\$|ключ|витрат|межа/i;
 const OPEN_MENU = async (page: Page, phone: boolean) => {
   await page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
@@ -3195,6 +3215,14 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "telegram", name: "chat-intake-refused", scene: "telegram-intake-refused", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-intake-refused]", absent: /rate_limited/ },
   { surface: "telegram", name: "chat-intake-not-owner", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000202"'); await page.locator("[data-telegram-chat-intake]").click(); }, defining: "[data-telegram-failure='intake_not_owner_group']" },
   { surface: "telegram", name: "chat-no-suggestion", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000505"'), defining: "[data-telegram-chat-alias]" },
+  /* A person's chat: in the list, on its page open and turned off, the switch pressed both ways, and a post the person's side refuses. */
+  { surface: "telegram", name: "person-list", scene: "telegram-rest", section: "telegram", steps: async (page) => { await personRow(page, PERSON_OPEN, true); await personRow(page, PERSON_OFF, false); }, defining: `[${PERSON_OFF}]` },
+  { surface: "telegram", name: "person-popover", scene: "telegram-rest", section: "telegram", steps: async (page) => openDot(page, PERSON_OFF), defining: "[data-settings-dot-popover]" },
+  { surface: "telegram", name: "person-open", scene: "telegram-rest", section: "telegram", steps: personPage(PERSON_OPEN, true), defining: "[data-telegram-chat-switch][aria-checked=true]" },
+  { surface: "telegram", name: "person-off", scene: "telegram-rest", section: "telegram", steps: personPage(PERSON_OFF, false), defining: "[data-telegram-chat-switch][aria-checked=false]" },
+  { surface: "telegram", name: "person-turned-off", scene: "telegram-rest", section: "telegram", steps: personPage(PERSON_OPEN, false, true), defining: "[data-telegram-chat-switch][aria-checked=false]" },
+  { surface: "telegram", name: "person-turned-on", scene: "telegram-rest", section: "telegram", steps: personPage(PERSON_OFF, true, true), defining: "[data-telegram-chat-switch][aria-checked=true]" },
+  { surface: "telegram", name: "person-unreachable", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, PERSON_OPEN); await page.locator("[data-telegram-chat-test]").click(); }, defining: "[data-telegram-failure]" },
   { surface: "telegram", name: "chat-post-refused", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000101"'); await page.locator("[data-telegram-chat-test]").click(); }, defining: "[data-telegram-failure]" },
   { surface: "telegram", name: "chat-long-title", scene: "telegram-long", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-chat-name]" },
   { surface: "telegram", name: "add-chat", scene: "telegram-rest", section: "telegram", steps: async (page) => { await pressRow(page, "data-telegram-add-chat-row"); await page.locator("[data-telegram-add-chat-input]").fill("-1000000000808"); await page.locator("[data-telegram-add-chat-submit]").click(); await page.locator("[data-telegram-add-chat-added]").waitFor(); }, defining: "[data-telegram-add-chat-added]" },

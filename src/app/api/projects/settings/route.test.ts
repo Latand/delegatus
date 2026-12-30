@@ -442,6 +442,29 @@ test("a pasted topic link discovers a post-only bot's chat, refreshes forum stat
   }
 });
 
+test("a private chat agents already write to becomes a report destination only by the operator's own choice", async () => {
+  const { TelegramBotService, productionTelegramBotDependencies, setTelegramBotServiceForTests } = await import("@/lib/telegram/bot/service");
+  const { FakeBotTransport, fakeBotToken, ok } = await import("@/lib/telegram/bot/fakeTransport");
+  const transport = new FakeBotTransport();
+  transport.handlers.getMe = () => ok({ id: 4242424, is_bot: true, first_name: "Report bot" });
+  transport.handlers.getWebhookInfo = () => ok({ url: "https://example.invalid/hook" });
+  transport.handlers.getChat = () => ok({ id: 700000611, type: "private", first_name: "Person", last_name: "C" });
+  const service = new TelegramBotService({ ...productionTelegramBotDependencies(), clones: undefined, transportFor: () => transport });
+  setTelegramBotServiceForTests(service);
+  try {
+    await service.connect(fakeBotToken());
+    await service.agentDestination("700000611", { lookUp: true });
+    expect(service.listChats().chats).toMatchObject([{ chat: "700000611", alias: null, postAllowed: true }]);
+    expect(await (await get("repo-person")).json()).toMatchObject({ postableChats: 0, reportDestination: null });
+    const chosen = await put({ project: "repo-person", reportTelegram: { chat: "700000611", name: "Person" } });
+    expect(chosen.status).toBe(200);
+    expect(await chosen.json()).toMatchObject({ reportTelegram: { chat: "person-c" }, reportDestination: { chat: "person-c" }, postableChats: 1 });
+  } finally {
+    await service.remove();
+    setTelegramBotServiceForTests(null);
+  }
+});
+
 test("real Telegram lookup failures retain their reason and unexpected storage errors are logged", async () => {
   const { spyOn } = await import("bun:test");
   const { TelegramBotService, productionTelegramBotDependencies, setTelegramBotServiceForTests } = await import("@/lib/telegram/bot/service");

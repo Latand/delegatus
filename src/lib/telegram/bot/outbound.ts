@@ -7,6 +7,7 @@ import { openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import type { TelegramPublishReceipt } from "@/lib/externalRelay/publish";
+import { agentsMayPost } from "./postingRule";
 
 export interface PublicationTarget { relayId: string; apiBase: string; targetId: string; ownerId: string }
 export interface OutboundMessage extends TelegramPublishReceipt {
@@ -267,7 +268,7 @@ export function outboundPostingAllowed(filename: string, message: OutboundMessag
       "SELECT type, alias, post_allowed, bot_status FROM chats WHERE chat_id=?").get(message.chatId);
     if (!row) return false;
     if (row.type === "private" && message.chatId === message.target?.ownerId) return true;
-    return !!row.alias && row.post_allowed === 1 && (row.type === "private"
+    return agentsMayPost(row) && (row.type === "private"
       || (row.bot_status !== "left" && row.bot_status !== "kicked"));
   });
 }

@@ -1409,6 +1409,7 @@ test("Telegram's refusals map to codes: 403 forbidden, 429 rate_limited, entity 
   const forbidden = await refusal(() => service.send({ conversationId: null, clientRequestId: "r1", chat: "team-reports", text: "a" }));
   expect(forbidden).toMatchObject({ code: "forbidden", retryable: false });
   expect(forbidden.message).toContain("never wrote to it");
+  expect(forbidden.message).not.toContain("press Start");
 
   // A refusal now caches the bot as unable to post. An explicit refresh
   // confirms it was added back before testing the next refusal class.
@@ -1796,4 +1797,195 @@ test("the group intake switch turns on only for a group the paired owner belongs
   expect(intakeOf(await service.setGroupIntake(team, false), team)?.enabled).toBe(false);
   expect(asked).toHaveLength(3);
   expect(wakes).toBe(2);
+});
+
+/* ---- people: private chats are open unless the operator turned them off ---- */
+
+const PERSON_CHAT = { id: 700000611, type: "private", first_name: "Person", last_name: "C", username: "person_c" };
+const PERSON_ID = String(PERSON_CHAT.id);
+const toPerson = (clientRequestId: string, chat = PERSON_ID) => ({ conversationId: "conversation_writer", clientRequestId, chat, text: "hello" });
+/** What the agent route does with every send: name the chat, then send. */
+const agentSend = async (clientRequestId: string, chat = PERSON_ID) =>
+  service.send({ ...toPerson(clientRequestId), chat: String((await service.agentDestination(chat, { lookUp: true })).chat) });
+
+test("a person who opened the bot gets text, rich messages, photos, files and reactions with nothing switched on", async () => {
+  await connectWithChats([said(PERSON_CHAT, 1, 1, "/start"), joined(TEAM, 2)]);
+  expect(service.status().chats.find(chat => chat.chatId === PERSON_ID)).toMatchObject({ alias: null, postAllowed: true, postable: true });
+  expect(service.listChats().chats.find(chat => chat.chatId === PERSON_ID)).toMatchObject({ chat: PERSON_ID, postAllowed: true, postRefusal: null });
+  expect(service.listChats().chats.find(chat => chat.chatId === String(TEAM.id))).toMatchObject({ postAllowed: false });
+
+  fs.mkdirSync(HANDOFF, { recursive: true });
+  const image = path.join(HANDOFF, "person.png");
+  fs.writeFileSync(image, await sharp({ create: { width: 1, height: 1, channels: 3, background: { r: 12, g: 34, b: 56 } } }).png().toBuffer());
+  const file = path.join(HANDOFF, "person.md");
+  fs.writeFileSync(file, "# Note\n");
+  transport.script("sendMessage", ok({ message_id: 201, date: T0 }));
+  transport.script("sendRichMessage", ok({ message_id: 202, date: T0 }));
+  transport.script("sendPhoto", ok({ message_id: 203, date: T0 }));
+  transport.script("sendDocument", ok({ message_id: 204, date: T0 }));
+  transport.script("getChat", ok({ ...PERSON_CHAT }));
+  transport.script("setMessageReaction", ok(true));
+  expect(await service.send(toPerson("p-text"))).toMatchObject({ chatId: PERSON_ID, messageIds: [201], attributedTo: { conversationId: "conversation_writer" } });
+  expect(await service.sendRichMessage({ clientRequestId: "p-rich", chat: PERSON_ID, message: { markdown: "Note", images: [] } })).toMatchObject({ messageIds: [202] });
+  expect(await service.sendMedia({ ...toPerson("p-photo"), images: [{ path: image, caption: "" }] })).toMatchObject({ messageIds: [203] });
+  expect(await service.sendDocument({ ...toPerson("p-file"), document: { path: file } })).toMatchObject({ messageIds: [204] });
+  expect(await service.setReaction({ chat: PERSON_ID, messageId: 1, reaction: { type: "emoji", emoji: "👍" } })).toMatchObject({ messageId: 1 });
+  /* The same send again answers its receipt. */
+  expect(await service.send(toPerson("p-text"))).toMatchObject({ messageIds: [201], alreadySent: true });
+  expect(transport.callsOf("sendMessage")).toHaveLength(1);
+});
+
+test("a private chat the operator turned off refuses every kind of post, says who turned it off, and stays off after a restart", async () => {
+  await connectWithChats([said(PERSON_CHAT, 1, 1, "/start")]);
+  expect(service.setChat(PERSON_ID, "", false).chats[0]).toMatchObject({ postAllowed: false, postable: false });
+  const attempts = (tag: string): Array<() => Promise<unknown>> => [
+    () => service.send(toPerson(`${tag}-text`)),
+    () => service.sendRichMessage({ clientRequestId: `${tag}-rich`, chat: PERSON_ID, message: { markdown: "Note", images: [] } }),
+    () => service.sendMedia({ ...toPerson(`${tag}-photo`), images: [{ path: "/nowhere.png", caption: "" }] }),
+    () => service.sendDocument({ ...toPerson(`${tag}-file`), document: { path: "/nowhere.md" } }),
+    () => service.setReaction({ chat: PERSON_ID, messageId: 1, reaction: { type: "emoji", emoji: "👍" } }),
+    () => service.readReactions(PERSON_ID),
+    () => agentSend(`${tag}-agent`),
+    () => agentSend(`${tag}-username`, "@person_c"),
+  ];
+  const allRefused = async (tag: string) => {
+    for (const attempt of attempts(tag)) {
+      const error = await refusal(attempt);
+      expect(error).toMatchObject({ code: "chat_not_allowed", retryable: false });
+      expect(error.message).toContain("the operator turned posting off");
+    }
+  };
+  await allRefused("before");
+  /* A restart, then a new message from the same person. */
+  await service.stopPoller();
+  service = newService();
+  transport.script("getUpdates", ok([said(PERSON_CHAT, 2, 2, "still here")]));
+  await service.pollOnce(new AbortController().signal);
+  await allRefused("after");
+  expect(service.listChats().chats[0]).toMatchObject({ postAllowed: false, postRefusal: expect.stringContaining("the operator turned posting off") });
+  expect(transport.calls.filter(call => /^send|^set|^getChat/.test(call.method))).toEqual([]);
+
+  service.setChat(PERSON_ID, "", true);
+  transport.script("sendMessage", ok({ message_id: 210, date: T0 }));
+  expect(await service.send(toPerson("on-again"))).toMatchObject({ messageIds: [210] });
+});
+
+test("turning a private chat off while a send waits stops that send", async () => {
+  await connectWithChats([said(PERSON_CHAT, 1, 1, "/start")]);
+  const running = service.send(toPerson("racing"));
+  service.setChat(PERSON_ID, "", false);
+  expect((await refusal(() => running)).message).toContain("the operator turned posting off");
+  expect(transport.callsOf("sendMessage")).toHaveLength(0);
+});
+
+test("an unknown person's id is checked with Telegram, recorded and written to; the next send asks nothing", async () => {
+  await connectWithChats([]);
+  transport.script("getChat", ok({ ...PERSON_CHAT }));
+  transport.script("sendMessage", ok({ message_id: 220, date: T0 }), ok({ message_id: 221, date: T0 }), ok({ message_id: 222, date: T0 }));
+  expect(await agentSend("first")).toMatchObject({ chatId: PERSON_ID, messageIds: [220], attributedTo: { conversationId: "conversation_writer" } });
+  expect(transport.calls.map(call => call.method).filter(method => method === "getChat" || method === "sendMessage")).toEqual(["getChat", "sendMessage"]);
+  expect(transport.callsOf("getChat")[0]!.params).toEqual({ chat_id: PERSON_CHAT.id });
+  expect(service.listChats().chats).toEqual([expect.objectContaining({ chat: PERSON_ID, title: "Person C", type: "private", alias: null, postAllowed: true })]);
+  await agentSend("second");
+  /* Known now, so the @username works too. */
+  await agentSend("third", "@Person_C");
+  expect(transport.callsOf("getChat")).toHaveLength(1);
+  expect(transport.callsOf("sendMessage")).toHaveLength(3);
+});
+
+test("an id Telegram answers with anything but that person's private chat is refused and not recorded", async () => {
+  await connectWithChats([]);
+  transport.script("getChat", ok({ id: PERSON_CHAT.id, type: "supergroup", title: "Hidden title" }));
+  const group = await refusal(() => agentSend("group-answer"));
+  expect(group.code).toBe("chat_not_allowed");
+  expect(group.message).not.toContain("Hidden title");
+  transport.script("getChat", ok({ ...PERSON_CHAT, id: PERSON_CHAT.id + 1 }));
+  expect((await refusal(() => agentSend("other-answer"))).code).toBe("telegram_failed");
+  transport.script("getChat", unreachable("timed_out"));
+  expect((await refusal(() => agentSend("timeout"))).code).toBe("timed_out");
+  /* A group's own id is refused before Telegram is asked. */
+  const asked = transport.callsOf("getChat").length;
+  const unknownGroup = await refusal(() => agentSend("group-id", String(TEAM.id)));
+  expect(unknownGroup.code).toBe("chat_unknown");
+  expect(unknownGroup.message).toContain("only the operator adds one");
+  expect(transport.callsOf("getChat")).toHaveLength(asked);
+  expect(service.status().chats).toEqual([]);
+  expect(transport.callsOf("sendMessage")).toHaveLength(0);
+});
+
+test("an unknown @username is refused with the reason, and a read looks nobody up", async () => {
+  await connectWithChats([]);
+  const byName = await refusal(() => agentSend("by-name", "@person_c"));
+  expect(byName.code).toBe("chat_unknown");
+  expect(byName.message).toContain("only by numeric id");
+  expect((await refusal(() => service.agentDestination(PERSON_ID, { lookUp: false }))).code).toBe("chat_unknown");
+  /* A stored destination (reports, alerts, timers) never opens a chat. */
+  expect((await refusal(() => service.send(toPerson("stored")))).code).toBe("chat_unknown");
+  expect(transport.callsOf("getChat")).toHaveLength(0);
+  expect(service.status().chats).toEqual([]);
+});
+
+test("a person who never opened the bot is named as such with the one cure, whether the lookup or the send finds out", async () => {
+  await connectWithChats([]);
+  transport.script("getChat", refused(400, "Bad Request: chat not found"));
+  const never = await refusal(() => agentSend("never"));
+  expect(never).toMatchObject({ code: "bot_not_in_chat", retryable: false });
+  expect(never.message).toContain("never opened the bot");
+  expect(never.message).toContain("they open the bot in Telegram and press Start");
+  expect(service.status().chats).toEqual([]);
+
+  transport.script("getChat", ok({ ...PERSON_CHAT }));
+  transport.script("sendMessage", refused(403, "Forbidden: bot can't initiate conversation with a user"), refused(400, "Bad Request: chat not found"));
+  for (const key of ["initiate", "not-found"]) {
+    const error = await refusal(() => agentSend(key));
+    expect(error.retryable).toBe(false);
+    expect(error.message).toContain("never opened the bot");
+    expect(error.message).toContain("press Start");
+  }
+});
+
+test("a person who blocked the bot is named as such: from Telegram's answer and from the bot's own updates", async () => {
+  await connectWithChats([said(PERSON_CHAT, 1, 1, "/start")]);
+  transport.script("sendMessage", refused(403, "Forbidden: bot was blocked by the user"));
+  const answered = await refusal(() => agentSend("blocked"));
+  expect(answered.code).toBe("forbidden");
+  expect(answered.message).toContain("blocked the bot");
+  expect(answered.message).toContain("press Start");
+  transport.script("setMessageReaction", refused(403, "Forbidden: bot was blocked by the user"));
+  transport.script("getChat", ok({ ...PERSON_CHAT }));
+  expect((await refusal(() => service.setReaction({ chat: PERSON_ID, messageId: 1, reaction: { type: "emoji", emoji: "👍" } }))).message).toContain("blocked the bot");
+
+  transport.script("getUpdates", ok([joined(PERSON_CHAT, 2, "kicked")]));
+  await service.pollOnce(new AbortController().signal);
+  const calls = transport.callsOf("sendMessage").length;
+  const recorded = await refusal(() => agentSend("recorded"));
+  expect(recorded.code).toBe("bot_not_in_chat");
+  expect(recorded.message).toContain("blocked the bot");
+  expect(transport.callsOf("sendMessage")).toHaveLength(calls);
+  expect(service.listChats({ includeInactive: true }).chats[0]).toMatchObject({ member: false, postAllowed: false, postRefusal: expect.stringContaining("blocked the bot") });
+
+  /* Start pressed again: the bot's updates take the block back. */
+  transport.script("getUpdates", ok([joined(PERSON_CHAT, 3, "member")]));
+  await service.pollOnce(new AbortController().signal);
+  transport.script("sendMessage", ok({ message_id: 240, date: T0 }));
+  expect(await agentSend("unblocked")).toMatchObject({ messageIds: [240] });
+});
+
+test("a block recorded before another program took the bot's updates does not outlive the person pressing Start", async () => {
+  await connectWithChats([said(PERSON_CHAT, 1, 1, "/start"), joined(PERSON_CHAT, 2, "kicked")]);
+  transport.handlers.getWebhookInfo = () => ok({ url: "https://bot.example.invalid/hook" });
+  transport.script("getUpdates", refused(409, "Conflict: can't use getUpdates method while webhook is active"));
+  await service.pollOnce(new AbortController().signal);
+  expect(service.status().receiving).toBe("webhook_elsewhere");
+  expect(service.listChats().chats[0]).toMatchObject({ chatId: PERSON_ID, postAllowed: true });
+  transport.script("sendMessage", ok({ message_id: 250, date: T0 }));
+  expect(await agentSend("stale-block")).toMatchObject({ messageIds: [250] });
+});
+
+test("a deleted account keeps Telegram's general refusal, because pressing Start cures nothing there", async () => {
+  await connectWithChats([said(PERSON_CHAT, 1, 1, "/start")]);
+  transport.script("sendMessage", refused(403, "Forbidden: user is deactivated"));
+  const error = await refusal(() => agentSend("deactivated"));
+  expect(error.code).toBe("forbidden");
+  expect(error.message).not.toContain("press Start");
 });
