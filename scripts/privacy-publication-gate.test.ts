@@ -397,9 +397,7 @@ async function runGateArguments(arguments_: string[], environment: Record<string
   return runPrivacyTestProcess({
     cmd: [process.execPath, gate, ...arguments_],
     cwd,
-    // Concurrent commit checks run in separate fixture repositories. Give
-    // each its own admission lock so unrelated waits cannot write to stderr.
-    env: { ...process.env, LLV_GATE_LOCK_DIR: cwd, ...environment, NO_COLOR: "1" },
+    env: { ...process.env, ...environment, NO_COLOR: "1" },
     stderr: "pipe",
     stdout: "pipe",
   });
