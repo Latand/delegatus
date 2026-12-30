@@ -695,6 +695,66 @@ test.each(["conversation", "project", "pass", "role", "ended", "host", "policy",
 });
 
 
+test.each(["first edit", "after a commit"])("SDK refused edit keeps its scope open even when a peer owns the writer afterwards (%s)", async scenario => {
+  const f = await committedSdkFixture();
+  const { Database } = await import("bun:sqlite");
+  const { settle } = await import("@/lib/memory/curation/admission");
+  const { SqliteStateCollection } = await import("@/lib/state/sqliteStateStore");
+  const peer = new Database(path.join(root, "state.sqlite"));
+  const original = SqliteStateCollection.commitPatchesSync;
+  let locked = false, intervened = false;
+  const release = () => { if (locked) { peer.exec("ROLLBACK"); locked = false; } };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const commit = spyOn(SqliteStateCollection, "commitPatchesSync").mockImplementation((patches, options) => {
+    try { return original(patches, options); }
+    catch (error) {
+      if ((error as { code?: string }).code === "CURATE_STALE" && !intervened) {
+        peer.exec("BEGIN IMMEDIATE");
+        intervened = locked = true;
+        timer = setTimeout(release, 80);
+      }
+      throw error;
+    }
+  });
+  try {
+    expect(await f.call({ clientRequestId: "edits-list", action: "read" })).toMatchObject({ ok: true, reviewScopes: [f.scope] });
+    expect(await f.call({ clientRequestId: "edits-read", action: "read", scope: f.scope })).toMatchObject({ ok: true, reviewComplete: true });
+    if (scenario === "after a commit") expect(await f.call(f.args)).toMatchObject({ ok: true, disposition: "committed" });
+    const changed = await f.call({ ...f.args, clientRequestId: "edits-refused", scopes: [{ scope: f.scope, revision: 41, order: [f.id] }] });
+    release();
+    expect(changed).toMatchObject({ ok: false, details: { code: "CURATE_STALE" } });
+    expect(intervened).toBe(true);
+    settle(f.pass, { sources: f.f.sources, archive: () => {} }, null);
+    const settled = readPass(f.pass.id)!;
+    expect(settled.outcome).toBe("partial");
+    expect(settled.unfinished).toEqual([f.scope]);
+    expect(settled.checkpoint).toEqual({});
+  } finally { clearTimeout(timer); release(); commit.mockRestore(); peer.close(); await f.close(); }
+}, 30_000);
+
+test("SDK refuses unavailable actions before recording edit intent and accepts an ordinary apply", async () => {
+  const f = await committedSdkFixture();
+  try {
+    const before = roleMemoryCollection()!.snapshot(), pass = readPass(f.pass.id)!;
+    const other = "r_0000000000000002", ids = [f.id, other], note = "The two examples mention different situations.";
+    const cases = [
+      { temporary: [{ id: f.id, until: "2027-10-12T12:00:00Z", covers: [other], note }] },
+      { link: [{ ids, note }] },
+      { conflict: [{ ids, note }] },
+      { merge: [{ into: f.id, from: [other], rule: "Read the current rule before writing to either scope.", note,
+        situations: [{ id: f.id, text: "Read the current rule" }, { id: other, text: "either scope" }] }] },
+    ];
+    for (const [i, change] of cases.entries()) {
+      expect(await f.call({ action: "apply", clientRequestId: "closed-action-" + i, scopes: f.args.scopes, ...change }))
+        .toMatchObject({ ok: false, details: { code: i === 0 ? "TEMPORARY_RULES_PAUSED" : "RULE_ACTION_PAUSED" } });
+      expect(roleMemoryCollection()!.snapshot()).toEqual(before);
+      expect(readPass(f.pass.id)!.evidence).toEqual(pass.evidence);
+      expect(readPass(f.pass.id)!.counts).toEqual(pass.counts);
+    }
+    expect(await f.call(f.args)).toMatchObject({ ok: true, disposition: "committed", counts: { calls: 1 } });
+  } finally { await f.close(); }
+});
+
 test("SDK pre-admission deferral retries safely and commits one editorial call", async () => {
   const f = await committedSdkFixture();
   const { SqliteStateCollection } = await import("@/lib/state/sqliteStateStore");

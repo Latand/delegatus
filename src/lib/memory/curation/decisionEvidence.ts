@@ -2,8 +2,6 @@ import { createHash } from "node:crypto";
 import { agentRegistry, type DeliveryOperationOwner } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { statePath } from "@/lib/configDir";
-import { ChatDecisionRefusal, findQuotedMessage, type AgentText } from "@/lib/decisions/chatDecision";
-import { existingTeamStore } from "@/lib/team/store";
 import { isOperatorMessage } from "@/lib/decisions/operatorMessage";
 import { readSelf } from "@/lib/links/self";
 import { orchestratorSeatFor, previousOrchestratorSeats } from "@/lib/orchestrator/seats";
@@ -17,7 +15,7 @@ import { hardenedRedact } from "@/lib/view/compactText";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { crossProjectRoleScope, scopeProject } from "../roleScopes";
 import { projectScope, roleMemoryCollection } from "../roleStore";
-import { lessonText, type DecisionAuthor, type DecisionRuleSource, type OperatorQuote } from "../roleTypes";
+import type { DecisionAuthor, DecisionRuleSource } from "../roleTypes";
 
 export const DECISION_BATCH_LIMIT = 50;
 export const LEGATUS_SCOPE = crossProjectRoleScope("legatus");
@@ -146,31 +144,6 @@ function recentMessages(project: string, after: string, through: string, exclude
       seen.add(key);
       return [evidence];
     }));
-}
-
-/** Require one matching delivery to this project. Apply the same attribution
- * checks as a chat decision, including the owner role in a team installation.
- * The text stays with the private revision. Views expose only reference and time. */
-export function findOperatorQuote(project: string, conversationId: string, quote: string, agentTexts?: (id: string) => readonly AgentText[]): OperatorQuote | null {
-  const wanted = lessonText(quote);
-  if (!wanted) return null;
-  const recipients = new Set([conversationId, ...previousOrchestratorSeats(project).map(seat => seat.conversationId)]);
-  let found: OperatorQuote | null = null;
-  for (const recipient of recipients) {
-    const deliveries = agentRegistry().recentTerminalDeliveryOwners(recipient as ViewerConversationId);
-    try {
-      const message = findQuotedMessage(deliveries, wanted, undefined, () => agentTexts?.(recipient) ?? []);
-      const store = existingTeamStore();
-      const author = store?.messageAuthors([message.clientMessageId]).get(message.clientMessageId);
-      if (author && (store?.member(author.memberId)?.role !== "owner" || author.conversationId && author.conversationId !== recipient)) return null;
-      if (found) return null;
-      found = { text: wanted, messageRef: message.messageRef, conversationId: recipient, at: message.at };
-    } catch (error) {
-      if (!(error instanceof ChatDecisionRefusal)) throw error;
-      if (error.code === "quote_ambiguous") return null;
-    }
-  }
-  return found;
 }
 
 export function selectDecisionEvidence(after: string, through: string, reviewedIds: readonly string[] = []): { refs: DecisionEvidenceRef[]; hasMore: boolean } {

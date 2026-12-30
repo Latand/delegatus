@@ -143,7 +143,6 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
     ...(typeof raw.rotationRefusalShown === "string" ? { rotationRefusalShown: raw.rotationRefusalShown } : {}),
     ...(typeof raw.ordersShown === "string" ? { ordersShown: raw.ordersShown } : {}),
     ...(typeof raw.turboShown === "string" ? { turboShown: raw.turboShown } : {}),
-    ...(typeof raw.compactionShown === "string" && raw.compactionShown.length <= 64 ? { compactionShown: raw.compactionShown } : {}),
     ...(typeof raw.autonomySummaryFor === "string" ? { autonomySummaryFor: raw.autonomySummaryFor } : {}),
     ...(validFormPage(raw.formPage) ? { formPage: raw.formPage } : {}),
     ...(noteRevision(raw.noteShown) === undefined ? {} : { noteShown: noteRevision(raw.noteShown) }),
@@ -417,7 +416,6 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     ...(typeof raw.autonomyShown === "string" ? { autonomyShown: raw.autonomyShown } : {}),
     ...(typeof raw.ordersShown === "string" ? { ordersShown: raw.ordersShown } : {}),
     ...(typeof raw.turboShown === "string" ? { turboShown: raw.turboShown } : {}),
-    ...(typeof raw.compactionShown === "string" && raw.compactionShown.length <= 64 ? { compactionShown: raw.compactionShown } : {}),
     ...(typeof raw.autonomySummaryFor === "string" ? { autonomySummaryFor: raw.autonomySummaryFor } : {}),
     ...(noteRevision(raw.noteShown) === undefined ? {} : { noteShown: noteRevision(raw.noteShown) }),
     /* Absent reads as empty: a stall no wake is remembered naming keeps its

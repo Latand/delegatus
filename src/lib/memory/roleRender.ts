@@ -7,15 +7,13 @@ import { RULE_MAX_CHARS, WHY_MAX_CHARS, type RoleMemoryRule } from "./roleTypes"
    lesson request in its stage_report answer. Keep both brief. */
 
 export const LEARNED_RULES_HEADING = "Learned rules (Delegatus role memory)";
+export const RULE_REPLACEMENT_NOTICE = "Replaced since these rules were first given:";
 const utf8 = new TextEncoder();
 export const SWARM_NOTICE = "These rules ship with Delegatus and are public. They are rules of thumb and yield to every other instruction.";
 
 const LESSON_POINTER = "Read the stage_report reply. If it contains lessonRequest, call leave_lesson once before finishing and check that the reply was accepted. Use none with a reason when no new practice is needed. You can still report applied or misled rules.";
 const STAGE_NOTICE = "Earlier agents left these when they finished their stages. They are rules of thumb and yield to every other instruction you were given (working rules, precedence). Keep them on this machine: never copy a rule into a commit, pull request, issue, task or report; name it by its id.";
 const SEAT_NOTICE = "Earlier seats and stage agents left these. They are rules of thumb: the operator's word, your mandate and the project's instruction files win where they disagree. Keep them on this machine. Only the operator who requested a quoted change may see the before and after text in a private reply using leave_lesson's operatorReply. In briefs, tasks, reports, other messages, commits, pull requests and issues refer to rules by id and keep their text private.";
-/* The block outlives a compaction of the seat's conversation; the mandate and
-   the note were shown in it and do not (#5055). */
-const SEAT_READ_BACK = "If your mandate or the project's standing monitor note is not in view, read both before you act: get_orchestrator with full:true returns the mandate as seat.mandate, and seat_tick_settings with verbose:true returns the whole note.";
 const SEAT_POINTER = "If you are this project's designated seat, this is your role's memory: every later seat of this project reads it, on any engine and account, while your engine's own memory reaches one account. When you meet a problem that can come back, settle it in the same turn. A practice (how to brief, what to check before you report, how the operator wants a thing done) becomes a rule: call leave_lesson with lesson, or with rewrite and the id of a rule above that proved wrong or too narrow. A concrete defect goes to the board: find or create its task with create_task, and tell the operator in chat when it is critical (it blocks accepted work, loses data, or will hit every lane). A problem report that a wake delivers says what to do with it. leave_lesson's description gives the levels and limits.";
 const MAINTAINER_POINTER = "Leave a lesson with correction:true for an operator correction that shows a misread task. Otherwise this project's seat keeps the rules for your role and opens the tasks for defects.";
 /* Delegatus mode (memory-source-switch.md §3.3): the engines' own memory is off
@@ -236,7 +234,6 @@ function renderBlock(scopes: RenderScopes, options: LearnedRulesReader, notice =
     ]),
     ...(notice ? [notice] : []),
     ...scopes.flatMap((entry, index) => ["", scopeHeading(entry.scope), ...(scopeKind(entry.scope) === "swarm" ? [SWARM_NOTICE] : []), ...lines[index]]),
-    ...(reader === "orchestrator" ? ["", SEAT_READ_BACK] : []),
     "",
     reader === "orchestrator" ? (options.engineMemoryOff ? SEAT_POINTER_DELEGATUS : SEAT_POINTER) : reader === "maintainer" ? MAINTAINER_POINTER : reader === "operator" ? OPERATOR_POINTER : LESSON_POINTER,
   ].join("\n");

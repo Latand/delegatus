@@ -19,24 +19,27 @@ test("archive residency, byte caps and warning rate survive compiled readers and
       const size = name => cacheSizes().caches.find(row => row.owner === "state/collectionReadCache" && row.name === name);
       if (size("hot").count || size("archive").count) throw Error("telemetry survived restart");
       const key = (name, generation = 1) => JSON.stringify(["fixture.sqlite", generation, name, 1, "fixture"]);
-      const put = (name, bytes, archive = false) => {
+      const put = (name, mib, archive = false) => {
         const slot = a.collectionReadCache(key(name), archive);
-        a.rememberCollectionReadCache(slot, { name }, bytes * 1024 * 1024);
+        a.rememberCollectionReadCache(slot, { name }, mib * 1024 * 1024);
         return slot;
       };
       let now = 1000; Date.now = () => now;
       const archiveCapMiB = 1024;
       const archiveWorkingSetMiB = archiveCapMiB / 2 + 10;
-      const hot = put("pipelines", 64);
+      const tasks = put("tasks", 128);
+      const pipelines = put("pipelines", 144);
+      if (!tasks.value || !pipelines.value) throw Error("hot lists evicted each other at 272 MiB");
       const archive = put("pipelines_archive", archiveWorkingSetMiB, true);
-      if (size("hot").bytes !== 64 * 1024 * 1024 || size("archive").bytes !== archiveWorkingSetMiB * 1024 * 1024) throw Error("initial counters differ");
-      if (!hot.value || !archive.value) throw Error("measured working set evicted");
+      if (size("hot").bytes !== 272 * 1024 * 1024 || size("archive").bytes !== archiveWorkingSetMiB * 1024 * 1024) throw Error("initial counters differ");
+      if (!archive.value) throw Error("measured archive evicted");
       if (b.collectionReadCache(key("pipelines_archive"), true) !== archive) throw Error("duplicate owner");
-      put("tasks", 192); // exact shared cap
-      if (!hot.value || !archive.value) throw Error("archive competed with hot slots");
-      put("other", 1); // shared byte pressure
-      if (size("hot").bytes !== 193 * 1024 * 1024) throw Error("eviction counter differs");
-      if (hot.value !== null || !archive.value) throw Error("shared bound failed");
+      const other = put("other", 240); // exact 512 MiB hot cap
+      if (size("hot").bytes !== 512 * 1024 * 1024 || !archive.value) throw Error("exact hot cap refused");
+      b.collectionReadCache(key("tasks")); // Make the pipeline list least recently used.
+      const extra = put("extra", 1);
+      if (pipelines.value !== null || !tasks.value || !other.value || !extra.value || !archive.value) throw Error("wrong slot evicted");
+      if (size("hot").bytes !== 369 * 1024 * 1024) throw Error("eviction counter differs");
       put("pipelines_archive", archiveCapMiB, true); // exact archive cap
       if (!archive.value) throw Error("exact archive cap refused");
       if (size("archive").bytes !== archiveCapMiB * 1024 * 1024 || size("archive").count !== 1) throw Error("exact cap counter differs");

@@ -296,6 +296,86 @@ test("real Codex: a resumed thread's next model request carries the Telegram not
   }
 }, 60_000 + 2 * STARTUP_ALLOWANCE_MS);
 
+test("real Codex supersedes old guidance with an empty directive on stop and restores it on enable", async () => {
+  const previous = process.env.LLV_ROLE_MEMORY;
+  const rule = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Check the fixture display.";
+  const stopped = "No learned rules are in force for this run.";
+  const f = await fixture(rule);
+  let host = f.host;
+  try {
+    f.releaseFirst();
+    for (let n = 0; n < 4; n++) {
+      const off = n === 1 || n === 2;
+      if (n) {
+        await host.release();
+        if (off) process.env.LLV_ROLE_MEMORY = "off";
+        else delete process.env.LLV_ROLE_MEMORY;
+        host = await f.resume({ developerInstructions: off ? undefined : rule });
+      }
+      await host.send({ id: "memory-switch-" + n, text: "fixture turn " + n });
+      await until(() => f.requests.length === n + 1 && f.notes.filter(note => note.method === "turn/completed").length >= n + 1);
+      const body = JSON.stringify(f.requests[n]!.body);
+      const marker = JSON.stringify(rule).slice(1, -1);
+      expect(body.split(marker).length - 1).toBe(n === 3 ? 2 : 1);
+      expect(body.split(stopped).length - 1).toBe(n ? 1 : 0);
+      if (off) expect(body.lastIndexOf(stopped)).toBeGreaterThan(body.lastIndexOf(marker));
+      else expect(body.lastIndexOf(marker)).toBeGreaterThan(body.lastIndexOf(stopped));
+      expect(host.roleMemoryUnconfirmed).toBe(false);
+    }
+    expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(2);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+    await host.release().catch(() => {});
+    await f.stop();
+  }
+}, 75_000 + 4 * STARTUP_ALLOWANCE_MS);
+
+test("real Codex starts with no automatic rule or historical withdrawal when memory is off", async () => {
+  const previous = process.env.LLV_ROLE_MEMORY;
+  process.env.LLV_ROLE_MEMORY = "off";
+  try {
+    const f = await fixture();
+    try {
+      f.releaseFirst();
+      await f.host.send({ id: "memory-off", text: "fresh start" });
+      await until(() => f.requests.length === 1);
+      expect(JSON.stringify(f.requests[0]!.body)).not.toContain("Delegatus role memory");
+      expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(0);
+    } finally { await f.stop(); }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+  }
+}, 30_000 + STARTUP_ALLOWANCE_MS);
+
+test("real Codex replaces a superseded notice once when the original selection returns", async () => {
+  const base = "Learned rules (Delegatus role memory): 1 role\n- [r_0000000000000001] Use the usual display.";
+  const notice = "Replaced since these rules were first given: r_0000000000000001 by r_0000000000000002. Follow the successor, and read it with search_memory by its id.";
+  const held = base + "\n\n" + notice;
+  const f = await fixture(held);
+  let host = f.host;
+  try {
+    f.releaseFirst();
+    for (let n = 0; n < 3; n++) {
+      if (n) {
+        await host.release();
+        host = await f.resume({ developerInstructions: base });
+      }
+      await host.send({ id: "return-original-" + n, text: "fixture turn " + n });
+      await until(() => f.requests.length === n + 1 && f.notes.filter(note => note.method === "turn/completed").length >= n + 1);
+      const body = JSON.stringify(f.requests[n]!.body);
+      const marker = JSON.stringify(base).slice(1, -1);
+      expect(body.split(marker).length - 1).toBe(n ? 2 : 1);
+      expect(body.split(notice).length - 1).toBe(1);
+      if (n) expect(body.lastIndexOf(marker)).toBeGreaterThan(body.lastIndexOf(notice));
+      expect(host.roleMemoryUnconfirmed).toBe(false);
+    }
+    expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+  } finally {
+    await host.release().catch(() => {});
+    await f.stop();
+  }
+}, 60_000 + 3 * STARTUP_ALLOWANCE_MS);
+
 test.each(["absent", "shorter"] as const)("real Codex refreshes %s role memory on the first resumed turn and keeps it once on the next launch", async previous => {
   const heading = "Learned rules (Delegatus role memory)";
   const earlier = heading + ": 1 role\n- [r_0000000000000001] Earlier practice.";

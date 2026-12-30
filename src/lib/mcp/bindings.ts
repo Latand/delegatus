@@ -61,7 +61,6 @@ import { autonomyActive, proactiveActive, autonomyMandate, autonomyReportKey, pe
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { endedTurbo, turboActive, turboMandate, turboNeedsPlan, turboProgress } from "@/lib/monitor/turbo";
 import { turboChangeContext } from "@/lib/monitor/turboRuntime";
-import { seatTickNoteOrigins } from "@/lib/monitor/seatTickNote";
 import { autoRotateMaxAgeHours, changeSeatTickSettings, markAutonomyReported, markAutonomyDecisionReview } from "@/lib/monitor/seatTickSettings";
 import { publicationChallengeFor } from "@/lib/pipelines/publicationGrant";
 import { pipelinePublishesRemoteBranch } from "@/lib/pipelines/publication";
@@ -86,10 +85,9 @@ import { recordMaintenanceChange, recordMaintenanceLogGap } from "@/lib/boardMai
 import { maintenanceLaneIsOpen } from "@/lib/boardMaintenance/evidence";
 import { boardMaintenanceAnswer } from "@/lib/boardMaintenance/answer";
 import { curatorCallerOf } from "@/lib/memory/curation/guard";
-import { applyCuration, readCurationOperation, curationOperationResult, completeCurationMaintenance, type CurationOperationContext, type CurationApply } from "@/lib/memory/curation/apply";
+import { applyCuration, checkCurationActions, readCurationOperation, curationOperationResult, completeCurationMaintenance, type CurationOperationContext, type CurationApply } from "@/lib/memory/curation/apply";
 import { readCuration } from "@/lib/memory/curation/read";
-import { recordApplyRefusal } from "@/lib/memory/curation/store";
-import { findOperatorQuote } from "@/lib/memory/curation/decisionEvidence";
+import { recordApplyIntent } from "@/lib/memory/curation/store";
 import { isMutatingMcpTool } from "./server";
 import { ROLE_WRITE_BOUNDARIES, revokedSeatMayCall, type McpToolVerdict } from "./toolAllowlist";
 import { boardSelection } from "./boardSelection";
@@ -247,7 +245,7 @@ import { contextReading, readOrchestratorTranscriptFacts, rotationRecommendation
 import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
 import { splitRelayMessageText } from "@/lib/orchestrator/relayText";
 import { prepareDecisionWordDates } from "@/lib/memory/roleViewSource";
-import { leaveCorrectionForRole, leaveLessonForOperator, leaveLessonForSeat, leaveLessonForConversation, lessonRequestForReport, stageMemoryExcluded } from "@/lib/memory/roleStage";
+import { checkLessonAction, leaveCorrectionForRole, leaveLessonForOperator, leaveLessonForSeat, leaveLessonForConversation, lessonRequestForReport, stageMemoryExcluded } from "@/lib/memory/roleStage";
 import { operatorMemoryEnabled, storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import { readMemoryProblem } from "@/lib/memory/roleProblems";
 import { RoleMemoryRefusal, storedLessonRevision } from "@/lib/memory/roleStore";
@@ -3454,6 +3452,8 @@ function rethrowStoreWriteError(error: unknown): never {
 
 async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
   try {
+    const answer = { correction: args.correction, lesson: args.lesson, rewrite: args.rewrite, none: args.none, problem: args.problem, applied: args.applied, misled: args.misled, replace: args.replace, operatorQuote: args.operatorQuote };
+    checkLessonAction(answer);
     // Recover dates before reading the live caller and seat designation.
     await prepareDecisionWordDates();
     const caller = attributionOf(dependencies);
@@ -3463,7 +3463,6 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     const seat = caller.conversationId && (caller.kind === "manager" || caller.kind === "gateway" || caller.role === "legatus")
       ? (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources())).find(row => row.conversationId === caller.conversationId)
       : null;
-    const answer = { correction: args.correction, lesson: args.lesson, rewrite: args.rewrite, none: args.none, problem: args.problem, applied: args.applied, misled: args.misled, replace: args.replace, operatorQuote: args.operatorQuote };
     /* The operator's own root conversation, in Delegatus mode only: proven by
        the registry, never by an argument (memory-source-switch.md §3.3). */
     const operator = () => {
@@ -3491,8 +3490,7 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
       if (own) return { ...leaveLessonForOperator(own, answer) };
       throw new RoleMemoryRefusal("LESSON_NOT_A_SEAT", "this gateway conversation has no active project designation");
     }
-    if (seat) return { ...leaveLessonForSeat({ ...seat, ...(seat.project?.startsWith("legatus:") ? { roleId: "legatus" as const } : {}) }, answer, undefined,
-      (project, conversationId, quote) => findOperatorQuote(project, conversationId, quote, id => conversationAgentTexts(id, dependencies))) };
+    if (seat) return { ...leaveLessonForSeat({ ...seat, ...(seat.project?.startsWith("legatus:") ? { roleId: "legatus" as const } : {}) }, answer) };
     try {
       return { ...leaveLessonForConversation(dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? [], caller.conversationId, answer) };
     } catch (error) {
@@ -5990,8 +5988,6 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
   if (args.wakeIntervalMinutes !== undefined) change.wakeIntervalMinutes = args.wakeIntervalMinutes as number | null;
   if (args.reason !== undefined) change.reason = args.reason as string | null;
   if (args.monitorPrompt !== undefined) change.monitorPrompt = args.monitorPrompt as string | null;
-  if (args.noteOrigin !== undefined) change.noteOrigin = args.noteOrigin as SeatTickSettingsChange["noteOrigin"];
-  if (args.noteSource !== undefined) change.noteSource = args.noteSource as string;
   const lineEdits: SeatTickNoteLineEdits = {
     ...(args.replaceLine !== undefined ? { replaceLine: args.replaceLine as SeatTickNoteLineEdits["replaceLine"] } : {}),
     ...(args.removeLine !== undefined ? { removeLine: args.removeLine as SeatTickNoteLineEdits["removeLine"] } : {}),
@@ -6097,7 +6093,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
   const verbose = args.verbose === true || args.full === true;
   const curationRead = changed && !verbose ? null : await readSeatCuration(project, settings, readSettings, context);
   if (curationRead) settings = curationRead.settings;
-  const { monitorPrompt: storedPrompt, reason: storedReason, instructionLines: storedInstructions, monitorPromptLines: _noteLines, ...settingsWithoutPrompt } = settings;
+  const { monitorPrompt: storedPrompt, reason: storedReason, instructionLines: storedInstructions, ...settingsWithoutPrompt } = settings;
   if (!verbose) delete settingsWithoutPrompt.legatusScheduleHistory;
   delete settingsWithoutPrompt.maintenance;
   delete settingsWithoutPrompt.curation;
@@ -6130,7 +6126,6 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
      `monitorPrompt` (#2030); every other answer carries its length, which is
      how a caller sees it is there. */
   const echoPrompt = verbose;
-  const noteOrigins = verbose ? seatTickNoteOrigins(settings) : [];
   /* The same rule for the other repeats: the stored reason is carried once,
      under `effective`, unless an expiry has already set the two apart, and the
      defaults block and the fence sentence are a verbose read's. */
@@ -6147,7 +6142,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
     settings: verbose ? { ...settingsWithoutPrompt, reason: storedReason, instructionLines: storedInstructions } : compactSettings,
     /* The stored note is an explicit read; its length acknowledges a write. The wake shows
        only a marked preview of a long note; this is the whole of it. */
-    ...(echoPrompt ? { monitorPrompt: storedPrompt, ...(noteOrigins.length ? { monitorPromptOrigins: noteOrigins } : {}) } : {}),
+    ...(echoPrompt ? { monitorPrompt: storedPrompt } : {}),
     /* Every order in force now, whole; null says the list could not be read. */
     ...(verbose ? { operatorOrders: seatOrders(project) } : {}),
     monitorPromptLength: storedPrompt?.length ?? 0,
@@ -10831,13 +10826,11 @@ export function viewerMcpBindings(
           assertCurrent();
           const saved = readCurationOperation(operation);
           if (saved) return curationOperationResult(saved);
+          checkCurationActions(args as unknown as CurationApply);
           await withViewerOperation("memory.import.curation", () => waitForStateLock("memory.import.curate", () => {
             assertCurrent();
-            try { return applyCuration(authority.pass, args as unknown as CurationApply, undefined, { refreshKnownValues: false, operation }); }
-            catch (error) {
-              if (error instanceof RoleMemoryRefusal) recordApplyRefusal(authority.pass.id, args.scopes);
-              throw error;
-            }
+            recordApplyIntent(pass.id, args.scopes, operation.requestId);
+            return applyCuration(pass, args as unknown as CurationApply, undefined, { refreshKnownValues: false, operation });
           }, { signal: context?.signal }));
           assertCurrent();
           // Ancillary maintenance is attempted once, outside the apply retry.

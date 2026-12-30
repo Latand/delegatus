@@ -183,6 +183,27 @@ test("an ended pass with missing import accounting fails, releases its claim, an
   expect(claimPass({ project: IMPORT_PROJECT, repoDir: null, now: NOW + 2 * CURATION_INTERVAL_MS + 1 })).not.toBeNull();
 });
 
+test.each(["complete", "one occurrence missing"])("interruption after the final scope uses durable import accounting (%s)", async accounting => {
+  const complete = accounting === "complete";
+  const candidate = importCandidate(1);
+  candidate.occurrences.push({ ...candidate.occurrences[0], id: "o_0000000000000002", file: "projects/fixture/memory/other.md" });
+  await seedImport([candidate]);
+  const p = pass();
+  patchPass(p.id, { state: "running", launchedAt: IMPORT_AT, conversationId: "conversation_import-fixture" });
+  await readCuration(p, "imports");
+  applyCuration(p, scopeInput({ machine: [] }, { defer: [{ candidate: candidate.id, occurrences: ids(candidate) }] }), IMPORT_AT);
+  patchPass(p.id, { evidence: { assigned: ["machine"], readAt: IMPORT_AT } });
+  if (!complete) {
+    const saved = candidateById(IMPORT_ID, candidate.id)!;
+    importCollection()!.boundedPatch(1, tx => tx.put({ ...saved, deferred: [{ pass: p.id, occurrences: ids(candidate).slice(0, 1) }] }));
+  }
+  settle(p, { sources: { now: () => NOW + 1000 } as never, archive: () => {} }, "turn-error");
+  const settled = readPass(p.id)!;
+  expect(settled.state).toBe(complete ? "succeeded" : "partial");
+  expect(settled.unsettled).toBe(complete ? undefined : 1);
+  expect(settled.failure).toBe(complete ? null : "turn-error");
+});
+
 test("a read batch with explicit durable deferrals can settle successfully", async () => {
   const candidate = importCandidate(1); await seedImport([candidate]);
   const p = pass(); await readCuration(p, "imports");

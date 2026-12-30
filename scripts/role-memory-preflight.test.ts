@@ -58,6 +58,48 @@ test("read-only inventory distinguishes bytes, active overrides and unresolved i
   });
 });
 
+test("a lasting operator amendment alone needs review before an older writer can change its text", () => {
+  fixture((file, db) => {
+    const at = "2025-04-12T15:00:00.000Z";
+    const add = (id: string, state: string, operatorWord: unknown) => db.query("INSERT INTO state_rows VALUES('role_memory',?,?)")
+      .run("r:" + id, JSON.stringify({ kind: "rule", rule: "private wording", id, state, operatorWord, ...(state === "merged" ? { mergedInto: "closed" } : {}) }));
+    add("a", "archived", { at });
+    add("b", "merged", { at });
+    expect(inspectMemoryCopy(file)).toMatchObject({ operatorWords: [], needsReview: false });
+    add("c", "active", { at, quote: { at, text: "private quote", messageRef: "private reference", conversationId: "private conversation" } });
+    add("d", "active", { at });
+    const before = fs.readFileSync(file);
+    const report = inspectMemoryCopy(file);
+    expect(report).toMatchObject({ operatorWords: ["c", "d"], overrides: [], conflicts: [], oversized: [], needsReview: true });
+    expect(JSON.stringify(report)).not.toContain("private");
+    expect(fs.readFileSync(file).equals(before)).toBe(true);
+    add("e", "active", { at: "bad date" });
+    expect(() => inspectMemoryCopy(file)).toThrow();
+  });
+});
+
+test("downgrade inventory detects unedited message instructions, including a merged survivor", () => {
+  fixture((file, db) => {
+    const put = (id: string, extra: object = {}) => db.query("INSERT INTO state_rows VALUES('role_memory',?,?)")
+      .run("r:" + id, JSON.stringify({ kind: "rule", rule: "private wording", id, state: "active", ...extra }));
+    const source = { origin: "decision", messageRef: "private message", author: "typed" };
+    put("a", { source, revisedBy: { by: "agent" } });
+    put("b", { source, revisedBy: { by: "operator" }, wordingRevision: { by: "agent" } });
+    put("c", { source: { origin: "decision", reviewId: "private form" } });
+    expect(inspectMemoryCopy(file)).toMatchObject({ operatorWords: [], needsReview: false });
+    put("d", { source, wordAt: "2025-04-12T15:00:00.000Z" });
+    expect(inspectMemoryCopy(file)).toMatchObject({ operatorWords: ["d"], needsReview: true });
+    put("e", { source, state: "merged", mergedInto: "f" });
+    put("f", { state: "merged", mergedInto: "g", mergedFrom: ["e"] });
+    put("g", { mergedFrom: ["f"] });
+    put("h", { source, state: "merged", mergedInto: "i", revisedBy: { by: "agent" } });
+    put("i", { mergedFrom: ["h"] });
+    const report = inspectMemoryCopy(file);
+    expect(report.operatorWords).toEqual(["d", "g"]);
+    expect(JSON.stringify(report)).not.toContain("private");
+  });
+});
+
 test("incomplete or malformed data cannot produce an empty inventory", () => {
   fixture((file, db) => {
     const absent = file + ".absent";

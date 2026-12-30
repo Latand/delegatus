@@ -528,6 +528,18 @@ test("the Legatus log is operator-only, newest first, bounded, marks deadline de
   using db = new Database(path.join(STATE(), "state.sqlite"));
   amendRevisions(db, `cited_rule_id = '${ruleId}'`, second.id);
   expect((await (await log("?limit=1")).json()).decisions[0]).toMatchObject({ reviewId: second.id, rule: { id: ruleId, text: "Ship small changes on Fridays.", at: AT, state: "active" } });
+  const previousMemory = process.env.LLV_ROLE_MEMORY;
+  try {
+    process.env.LLV_ROLE_MEMORY = "off";
+    const before = JSON.stringify(roleMemoryCollection()!.snapshot());
+    const accepted = await (await mine(second.id)).json();
+    expect(accepted).toMatchObject({ id: second.id, mine: { at: expect.any(String) }, rule: { id: ruleId, kept: false } });
+    expect(await (await mine(second.id)).json()).toEqual(accepted);
+    expect(JSON.stringify(roleMemoryCollection()!.snapshot())).toBe(before);
+  } finally {
+    if (previousMemory === undefined) delete process.env.LLV_ROLE_MEMORY;
+    else process.env.LLV_ROLE_MEMORY = previousMemory;
+  }
   expect(await (await mine(second.id)).json()).toMatchObject({ rule: { id: ruleId, kept: true } });
   expect(roleMemoryCollection()!.get(`r:${ruleId}`)).toMatchObject({ keptByOperatorAt: new Date(NOW + 7 * MINUTE).toISOString() });
 

@@ -29,6 +29,21 @@ export function mergeSurvivor(id: string, lookup: RuleLookup): RoleMemoryRule | 
   }
 }
 
+/** Follow the effective replacement through intervening merges. Read and
+ * restore use the same chain. A cycle has no safe endpoint. */
+export function replacementChain(id: string, lookup: RuleLookup) {
+  const visited = new Set<string>();
+  const replaced: RoleMemoryRule[] = [];
+  let current = mergeSurvivor(id, lookup);
+  while (current?.state === "archived" && current.reason === "contradicted" && current.against) {
+    if (visited.has(current.id)) return { replaced, current: undefined };
+    visited.add(current.id);
+    replaced.push(current);
+    current = mergeSurvivor(current.against, lookup);
+  }
+  return { replaced, current };
+}
+
 /** Old curators recorded both endpoints of a merge before they recorded decision ids. */
 export function withDecisionAncestry(rule: RoleMemoryRule, lookup: RuleLookup): RoleMemoryRule {
   if (!rule.mergedFrom?.length) return rule;
@@ -170,8 +185,9 @@ export function coversReach(from: RoleMemoryRule, id: string, lookup: RuleLookup
     if (next === id) return true;
     if (seen.has(next)) continue;
     seen.add(next);
-    const row = lookup(next);
-    if (row?.kind === "rule") pending.push(...held(row));
+    const row = mergeSurvivor(next, lookup);
+    if (row?.id === id) return true;
+    if (row) pending.push(...held(row));
   }
   return false;
 }

@@ -9,7 +9,7 @@ import type { RoleMemoryRule } from "../roleTypes";
 import { scopeInventory } from "../roleViewSource";
 import { roleMemoryEnabled } from "../settings";
 import { isLegatusScope } from "./decisionEvidence";
-import type { CuratorPass } from "./store";
+import { completedScopeReads, type CuratorPass } from "./store";
 
 /** How long one slice holds the serving loop before other work runs. */
 const SLICE_MS = 12;
@@ -46,6 +46,7 @@ export async function readInventory(pass: CuratorPass, now: number, signal?: Abo
   await waitForStateLock("memory.curation-scope-succession", joinMovedScopes, { signal });
   const aliases = JSON.stringify(projectAliasSnapshot().aliases);
   const project = canonicalProject(pass.project);
+  const reviewed = completedScopeReads(project);
   const rows: (InventoryRow & { reviewable: boolean; last: string })[] = [];
   let started = performance.now();
   for (const scope of new Set(pass.scopes.map(canonicalScope))) {
@@ -58,10 +59,13 @@ export async function readInventory(pass: CuratorPass, now: number, signal?: Abo
     // evidence. Its own project's pass answers for its corrections.
     const own = owner === null || owner === project || isLegatusScope(scope);
     const corrections = held && own ? waitingCorrections(held, now) : 0;
-    const committed = held !== null && (mark?.pass === pass.id && mark.revision === revision || pass.checkpoint?.[scope] === revision);
+    const committed = held !== null && (mark?.pass === pass.id && mark.revision === revision
+      && mark.revision > (pass.evidence?.editing?.[scope] ?? -1) || pass.checkpoint?.[scope] === revision && pass.evidence?.editing?.[scope] === undefined);
+    const read = reviewed[scope];
+    const last = read?.revision === revision && read.at > (mark?.at ?? "") ? read.at : mark?.at ?? "";
     rows.push({ scope, corrections, revision, chars: scopeChars(held?.active ?? []), bound: scopeBound(scope), unlayered: held?.active.filter(rule => !rule.layer).length ?? 0,
       active: held?.active.length ?? 0, left: held?.left ?? 0, ...(committed ? { committed: true as const } : {}),
-      reviewable: !committed && !!(held?.active.length || corrections || own && held?.budget), last: mark?.at ?? "" });
+      reviewable: !committed && !!(held?.active.length || corrections || own && held?.budget), last });
   }
   if (JSON.stringify(projectAliasSnapshot().aliases) !== aliases) throw new StateSnapshotChangedError();
   const reviewScopes = rows.filter(row => row.reviewable)

@@ -43,9 +43,11 @@ instruction. A star marks an operator instruction. A temporary exception
 can suspend a standing rule until the exception expires. On resuming an
 earlier attempt, check any replacement notice for updated instructions.
 
-The installation owner can pause new temporary exceptions or switch new
-launches to local BM25 without restarting. New exceptions are paused by
-default. See [rollout settings and rollback](../verification/role-memory-rollout.md).
+You can still save lessons and rewrite eligible rules. This release keeps
+existing links, operator questions and expiry dates. New time limits, links,
+replacements, quoted amendments and conflict reports are unavailable.
+The installation owner can switch new launches to local BM25 without restarting.
+See [rollout settings and rollback](../verification/role-memory-rollout.md).
 
 The search tool remains available. Reviewers, verifiers, issue reporters and
 curators stay independent of automatic memory. Your own root conversations

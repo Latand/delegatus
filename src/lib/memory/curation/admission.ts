@@ -212,13 +212,13 @@ function archive(pass: CuratorPass, sources: SeatTickAdmissionSources) {
 export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure: string | null, finalText?: string | null, detail: string | null = null) {
   const current = readPassAuthority(pass.id);
   if (!current || !passIsLive(current)) return current?.failure?.startsWith("abandoned:") ? `curation: failed, ${current.failure}` : null;
-  const accountingGap = !failure ? importBatchAccountingGap(current) : null;
+  const accountingGap = !failure || current.evidence ? importBatchAccountingGap(current) : null;
   const settledFailure = failure ?? (accountingGap ? `${IMPORT_GAP}: ${accountingGap}` : null);
   // A pass claimed by an earlier release left no record of its reads. It keeps
   // the reading that release gave it.
   const verdict = current.evidence
     ? judgePass(current, settledFailure, readPass(current.id)?.counts ?? current.counts, committedScopes(current),
-      settledFailure ? openDecisions(current, []) : 0)
+      settledFailure ? openDecisions(current, []) : 0, !!accountingGap)
     : settledFailure === "timed-out" ? { state: "partial" as const, failure: null, partialReason: "timed-out" as const }
       : { state: settledFailure ? "failed" as const : "succeeded" as const, failure: settledFailure };
   // Final state releases the machine claim even if archive placement is unavailable.

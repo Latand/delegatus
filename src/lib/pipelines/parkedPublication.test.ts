@@ -39,6 +39,13 @@ afterAll(() => {
 // This function is also installed in the fresh-process retry controllers.
 async function publicationFixtureExec(...args: Parameters<typeof realExec>) {
   const [command, argv, cwd, env, options] = args;
+  // The fixture stands in for the forge with a checkout-local insteadOf.
+  // Settlement refuses a delivery read rewritten to another repository, so the
+  // fetch URL it probes for stays the forge's; the transport stays local.
+  if (command === "git" && argv[1] === "remote.delegatus-literal-probe.url=https://github.com/example/widgets.git") {
+    const listed = await realExec(...args);
+    return { ...listed, stdout: listed.stdout.replace(/^(delegatus-literal-probe\t).*( \(fetch\))$/m, "$1https://github.com/example/widgets.git$2") };
+  }
   if (command !== "gh") return realExec(...args);
   const unavailable = { code: 1, stdout: "", stderr: "fixture pull request service unavailable" };
   if (argv[0] !== "pr" || !["list", "view"].includes(argv[1]!)

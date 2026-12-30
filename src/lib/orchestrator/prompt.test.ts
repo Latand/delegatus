@@ -48,7 +48,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(84);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(83);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -150,8 +150,7 @@ test("the default mandate advances and marks the previous seat stale", () => {
   expect(orchestratorMandateStale(80)).toBe(true);
   expect(orchestratorMandateStale(81)).toBe(true);
   expect(orchestratorMandateStale(82)).toBe(true);
-  expect(orchestratorMandateStale(83)).toBe(true);
-  expect(orchestratorMandateStale(84)).toBe(false);
+  expect(orchestratorMandateStale(83)).toBe(false);
 });
 
 test("Legatus mandates distinguish a passed final fix from a failed fixer", () => {
@@ -277,8 +276,6 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   // v82 adds its line to main's mandate.
   82: "c7b63f0f002649b1cf7fdc2194b0a25e0ad480fcc326ac592c2422d53a6dfe1b",
   83: "fd09075a4411fca34d209ea1bd94e7859790931889d381a22f2ae7eea5da10f1",
-  // v84 keeps answers scoped to their original questions.
-  84: "f7a8ca2caf48ecd3021677f72ef37724a026abab85f7e89c1ecac41f82f8eea4",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what

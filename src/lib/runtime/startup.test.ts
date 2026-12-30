@@ -220,8 +220,8 @@ test.each(["codex", "claude"] as const)("legacy %s seat profiles receive the cur
 });
 
 test.each(["codex", "claude", "unconfirmed Codex"] as const)("a replacement %s boot host only credits confirmed rule delivery", async kind => {
-  const unconfirmed = kind === "unconfirmed Codex";
-  const engine = unconfirmed ? "codex" : kind;
+  const unconfirmed = kind !== "codex";
+  const engine = kind === "unconfirmed Codex" ? "codex" : kind;
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-legatus-"));
   const savedState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(directory, "state");
@@ -252,7 +252,7 @@ test.each(["codex", "claude", "unconfirmed Codex"] as const)("a replacement %s b
   const opened: string[] = [];
   const open = async (text: string | undefined) => {
     expect(text).toContain(instruction);
-    if (unconfirmed) Object.assign(host, { roleMemoryUnconfirmed: true });
+    if (kind === "unconfirmed Codex") Object.assign(host, { roleMemoryUnconfirmed: true });
     expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ conversationId: conversation.id, confirmed: false });
     expect(() => legatusDecisionRule(project, conversation.id, left.id)).toThrow("received or opened");
     opened.push(left.id);

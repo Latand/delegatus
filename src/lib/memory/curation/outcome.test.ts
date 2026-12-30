@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { waitForStateLock } from "@/lib/state/lockWait";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,7 +16,7 @@ import { applyCuration, type CurationApply } from "./apply";
 import { launchState, passReason } from "./launchState";
 import { acknowledgeTrouble, foldTroubles, judgePass } from "./outcome";
 import { readCuration } from "./read";
-import { acknowledgeCurationTrouble, claimPass, curationStatus, curationTroubleNotices, patchPass, readPass, recordApplyRefusal, type CuratorPass } from "./store";
+import { acknowledgeCurationTrouble, claimPass, curationStatus, curationTroubleNotices, patchPass, readPass, recordApplyIntent, type CuratorPass } from "./store";
 
 const PROJECT = "outcome-fixture", MINUTE = 60_000;
 const NOW = Date.parse("2026-10-20T12:00:00Z");
@@ -102,6 +104,61 @@ test("a partial pass keeps the cause of its failed read, for the reader and for 
     expect(passReason(held, at)).toContain("fixture scope deadline");
   }
   expect(curationTroubleNotices([PROJECT])).toMatchObject([{ scopes: [OWN], cause: "incomplete: fixture scope deadline" }]);
+});
+
+test("completed reads rotate five equal scopes without writing to the rule store", async () => {
+  const all = [BUILDER, OWN, "machine", crossProjectRoleScope("builder"), roleScope(PROJECT, "architect")];
+  all.forEach((scope, index) => rule(scope, "r_rotation_" + index));
+  const before = roleMemoryCollection()!.revision(), p = started();
+  const { reviewScopes } = await readCuration(p);
+  expect(reviewScopes).toHaveLength(4);
+  for (const scope of reviewScopes) {
+    expect(await readCuration(p, scope)).toMatchObject({ reviewComplete: true });
+  }
+  expect(end(p, NOW + MINUTE)).toMatchObject({ state: "succeeded", outcome: "reviewed" });
+  const next = started(NOW + CURATION_INTERVAL_MS + 2 * MINUTE);
+  const list = await readCuration(next);
+  expect(list.reviewScopes[0]).toBe(all.find(scope => !reviewScopes.includes(scope))!);
+  expect(list.reviewScopes).toHaveLength(4);
+  expect(roleMemoryCollection()!.revision()).toBe(before);
+  const stale = reviewScopes.find(value => !list.reviewScopes.includes(value))!;
+  rule(stale, "r_added_after_review");
+  expect((await readCuration(next)).reviewScopes).toContain(stale);
+});
+
+test.each(["read", "committed"])("a scope changed after its last %s stays open at settlement", async kind => {
+  rule(BUILDER, "r_first");
+  const pass = started();
+  await readCuration(pass);
+  expect(await readCuration(pass, BUILDER)).toMatchObject({ reviewComplete: true, revision: 1 });
+  if (kind === "committed") commit(pass, BUILDER);
+  rule(BUILDER, "r_after");
+  const settled = end(pass, NOW + MINUTE);
+  expect(settled.state).toBe("partial");
+  expect(settled.unfinished).toEqual([BUILDER]);
+  expect(settled.checkpoint?.[BUILDER]).toBeUndefined();
+  expect((await readCuration(started(NOW + 17 * MINUTE))).reviewScopes).toContain(BUILDER);
+});
+
+test.each(["read", "previous commit", "repaired"])("a writer busy before edit intent cannot erase the obligation after a completed %s", async kind => {
+  rule(BUILDER, "r_first");
+  const pass = started();
+  await readCuration(pass);
+  expect(await readCuration(pass, BUILDER)).toMatchObject({ reviewComplete: true });
+  if (kind === "previous commit") commit(pass, BUILDER);
+  const db = new Database(path.join(dir, "state.sqlite"));
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    await expect(waitForStateLock("test.pre-intent", () =>
+      recordApplyIntent(pass.id, [{ scope: BUILDER }], "refused-before-start"), { waitMs: 35 })).rejects.toThrow();
+  } finally { db.exec("ROLLBACK"); db.close(); }
+  if (kind === "repaired") commit(pass, BUILDER);
+  const done = end(pass, NOW + MINUTE);
+  expect(done.state).toBe(kind === "repaired" ? "succeeded" : "partial");
+  if (kind !== "repaired") {
+    expect(done.unfinished).toEqual([BUILDER]);
+    expect(done.checkpoint?.[BUILDER]).toBeUndefined();
+  }
 });
 
 test("a small tidy scope read to the end is a finished pass and earns no retry", async () => {
@@ -197,6 +254,60 @@ test("a turn cut short keeps no scope it read for comparison only", async () => 
   expect(held.checkpoint).toEqual({ [reviewScopes[0]!]: 2 });
 });
 
+test.each(["reviewed", "open"])("a timed-out pass settles its committed archive scope by each disposition (%s)", async status => {
+  const reviewed = status === "reviewed";
+  const archived = rule(OWN, "r_pending_review", { state: "archived", reason: "budget" });
+  roleMemoryCollection()!.boundedPatch(2, tx => {
+    const row = tx.get(`s:${OWN}`);
+    if (row?.kind !== "scope") throw Error("missing scope");
+    tx.put({ ...row, active: [] });
+  });
+  const p = started();
+  expect(p.budgetSweepCandidates).toEqual({ [OWN]: [archived] });
+  expect((await readCuration(p)).reviewScopes).toEqual([OWN]);
+  await readCuration(p, OWN);
+  commit(p, OWN, reviewed ? { reviewArchive: [{ id: archived, reason: "stale", note: "The active instructions now cover this topic." }] } : {});
+  const held = end(p, NOW + MINUTE, "timed-out");
+  expect(held.state).toBe(reviewed ? "succeeded" : "partial");
+  expect(held.unsettled).toBe(reviewed ? undefined : 1);
+  if (!reviewed) expect(held.checkpoint?.[OWN]).toBeUndefined();
+});
+
+test("a mixed interrupted pass keeps an unfinished archive out of the next checkpoint", async () => {
+  const archived = rule(OWN, "r_waiting_archive", { state: "archived", reason: "budget" });
+  roleMemoryCollection()!.boundedPatch(2, tx => {
+    const held = tx.get(`s:${OWN}`);
+    if (held?.kind !== "scope") throw Error("missing fixture scope");
+    tx.put({ ...held, active: [] });
+  });
+  rule(BUILDER, "r_unfinished");
+  const p = started();
+  expect(p.budgetSweepCandidates?.[OWN]).toEqual([archived]);
+  expect((await readCuration(p)).reviewScopes.toSorted()).toEqual([OWN, BUILDER].toSorted());
+  await readCuration(p, OWN);
+  commit(p, OWN);
+  const finished = end(p, NOW + MINUTE, "timed-out");
+  expect(finished.state).toBe("partial");
+  expect(finished.checkpoint?.[OWN]).toBeUndefined();
+  expect(finished.unfinished?.toSorted()).toEqual([OWN, BUILDER].toSorted());
+  const next = started(NOW + 17 * MINUTE);
+  expect((await readCuration(next)).reviewScopes.toSorted()).toEqual([OWN, BUILDER].toSorted());
+});
+
+test.each(["unrepaired", "repaired"])("an edit outside the initial list uses the same total as the retry (%s)", async outcome => {
+  rule(BUILDER, "r_extra");
+  const p = started();
+  patchPass(p.id, { evidence: { assigned: [], readAt: iso(NOW) } });
+  recordApplyIntent(p.id, [{ scope: BUILDER }]);
+  if (outcome === "repaired") commit(p, BUILDER);
+  const held = end(p, NOW + MINUTE);
+  if (outcome === "repaired") expect(held.state).toBe("succeeded");
+  else {
+    expect(held.unfinished).toEqual([BUILDER]);
+    expect(passReason(held, NOW + MINUTE)).toContain("1 of 1 scopes left");
+  }
+});
+
 test("a pass that leaves archive work open keeps the scopes it reviewed", async () => {
   rule(BUILDER, "r_one");
   rule(OWN, "r_archived", { state: "archived", reason: "budget" });
@@ -213,15 +324,30 @@ test("a pass that leaves archive work open keeps the scopes it reviewed", async 
   expect((await readCuration(next)).reviewScopes).toEqual([OWN]);
 });
 
+test("the emergency switch leaves an already claimed pass unchanged before edit admission", async () => {
+  rule(BUILDER, "r_one");
+  const pass = started();
+  await readCuration(pass);
+  const before = readPass(pass.id), enabled = process.env.LLV_ROLE_MEMORY;
+  try {
+    process.env.LLV_ROLE_MEMORY = "off";
+    expect(() => recordApplyIntent(pass.id, [{ scope: BUILDER }])).toThrow(/switched off/);
+    expect(readPass(pass.id)).toEqual(before);
+  } finally {
+    if (enabled === undefined) delete process.env.LLV_ROLE_MEMORY;
+    else process.env.LLV_ROLE_MEMORY = enabled;
+  }
+});
+
 test("a refused edit that nothing replaced leaves its scope open; a later commit closes it", async () => {
   rule(BUILDER, "r_one");
   const refused = started();
   await readCuration(refused); await readCuration(refused, BUILDER);
-  recordApplyRefusal(refused.id, [{ scope: BUILDER }]);
+  recordApplyIntent(refused.id, [{ scope: BUILDER }]);
   expect(end(refused, NOW + MINUTE)).toMatchObject({ outcome: "partial", unfinished: [BUILDER] });
   const repaired = started(NOW + 17 * MINUTE);
   await readCuration(repaired); await readCuration(repaired, BUILDER);
-  recordApplyRefusal(repaired.id, [{ scope: BUILDER }]);
+  recordApplyIntent(repaired.id, [{ scope: BUILDER }]);
   commit(repaired, BUILDER, {}, NOW + 18 * MINUTE);
   expect(end(repaired, NOW + 19 * MINUTE)).toMatchObject({ state: "succeeded", outcome: "reviewed" });
 });
@@ -295,6 +421,28 @@ test("a launch that fails during a retry spends that retry", () => {
   expect(due(NOW + 80 * MINUTE)).toBe(false);
 });
 
+test("the emergency switch pauses curator notices and their acknowledgment without losing the episode", async () => {
+  rule(BUILDER, "r_hold_notice");
+  for (const t of [NOW, NOW + 17 * MINUTE]) {
+    const current = started(t);
+    await readCuration(current);
+    end(current, t + MINUTE);
+  }
+  const pending = curationTroubleNotices([PROJECT]);
+  expect(pending).toHaveLength(1);
+  const previous = process.env.LLV_ROLE_MEMORY;
+  try {
+    process.env.LLV_ROLE_MEMORY = "off";
+    expect(curationTroubleNotices([PROJECT])).toEqual([]);
+    acknowledgeCurationTrouble([PROJECT], pending[0]);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+  }
+  expect(curationTroubleNotices([PROJECT])).toEqual(pending);
+  acknowledgeCurationTrouble([PROJECT], pending[0]);
+  expect(curationTroubleNotices([PROJECT])).toEqual([]);
+});
+
 test("the seat hears once after two failures of one scope and once when it works again", async () => {
   rule(BUILDER, "r_one"); rule(OWN, "r_two");
   const fail = async (now: number) => {
@@ -359,8 +507,15 @@ test("one seat's acknowledgement leaves the other project's notice of the same p
     const pass = started(now);
     const list = await readCuration(pass);
     expect(list.reviewScopes.toSorted()).toEqual([OWN, theirs].toSorted());
-    if (works) for (const scope of list.reviewScopes) await readCuration(pass, scope);
-    return end(pass, now + MINUTE);
+    if (works) {
+      for (const scope of list.reviewScopes) await readCuration(pass, scope);
+      // The second project also has a mandatory archive review. Its seat
+      // must hear recovery only after that disposition is durable.
+      commit(pass, theirs, { reviewArchive: [{ id: "r_archived", reason: "stale", note: "The current project rule covers the earlier guidance." }] }, now + 1);
+    }
+    const settled = end(pass, now + MINUTE);
+    if (works) expect(settled.state).toBe("succeeded");
+    return settled;
   };
   const failingBoth = async (at: number) => { await run(at); return (await run(at + 17 * MINUTE)).id; };
   const episode = await failingBoth(NOW);

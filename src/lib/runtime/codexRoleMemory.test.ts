@@ -44,6 +44,16 @@ test("a compaction supersedes earlier evidence, including blocks quoted by a too
   expect(await codexMemoryEvidence(file, block, true)).toBe("refresh");
 });
 
+test("a replacement notice is part of the current developer block until expiry or restoration", async () => {
+  const revised = block + "\n\nReplaced since these rules were first given: r_a by r_b. Follow the successor, and read it with search_memory by its id.";
+  append(message("Seat orders.\n\n" + revised + "\n\nRuntime details."));
+  expect(await codexMemoryEvidence(file, revised, true)).toBe("current");
+  expect(await codexMemoryEvidence(file, block, true)).toBe("refresh");
+  append(message(block + "\n\nRuntime details."));
+  expect(await codexMemoryEvidence(file, block, true)).toBe("current");
+  expect(await codexMemoryEvidence(file, revised, true)).toBe("refresh");
+});
+
 test("a large prior tool result does not hide the latest developer block", async () => {
   append({ type: "function_call_output", output: "x".repeat(3 * 1024 * 1024) + block });
   expect(await codexMemoryEvidence(file, block, true)).toBe("refresh");

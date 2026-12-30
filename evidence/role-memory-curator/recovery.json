@@ -1,0 +1,983 @@
+{
+  "driver": "src/components/kanban/kanbanBoard.browser.test.tsx",
+  "viewports": [
+    390,
+    768,
+    1440
+  ],
+  "themes": [
+    "light",
+    "dark"
+  ],
+  "languages": [
+    "uk",
+    "en"
+  ],
+  "source": "synthetic",
+  "cases": {
+    "rules-window-failures": [
+      {
+        "label": "1440-en-dark-host-died",
+        "width": 1086,
+        "height": 45,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-dark-launch-preparation",
+        "width": 1086,
+        "height": 45,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-light-host-died",
+        "width": 1086,
+        "height": 45,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-light-launch-preparation",
+        "width": 1086,
+        "height": 45,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-dark-host-died",
+        "width": 1086,
+        "height": 45,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-dark-launch-preparation",
+        "width": 1086,
+        "height": 45,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-light-host-died",
+        "width": 1086,
+        "height": 45,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-light-launch-preparation",
+        "width": 1086,
+        "height": 45,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-dark-host-died",
+        "width": 358,
+        "height": 77,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-dark-launch-preparation",
+        "width": 358,
+        "height": 93,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-light-host-died",
+        "width": 358,
+        "height": 77,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-light-launch-preparation",
+        "width": 358,
+        "height": 93,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-dark-host-died",
+        "width": 358,
+        "height": 93,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-dark-launch-preparation",
+        "width": 358,
+        "height": 93,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-light-host-died",
+        "width": 358,
+        "height": 93,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-light-launch-preparation",
+        "width": 358,
+        "height": 93,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-dark-host-died",
+        "width": 686,
+        "height": 61,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-dark-launch-preparation",
+        "width": 686,
+        "height": 77,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-light-host-died",
+        "width": 686,
+        "height": 61,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-light-launch-preparation",
+        "width": 686,
+        "height": 77,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-dark-host-died",
+        "width": 686,
+        "height": 77,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-dark-launch-preparation",
+        "width": 686,
+        "height": 77,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-light-host-died",
+        "width": 686,
+        "height": 77,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-light-launch-preparation",
+        "width": 686,
+        "height": 77,
+        "overflow": 0,
+        "pageOverflow": 0,
+        "visible": true
+      }
+    ],
+    "curator-launch": [
+      {
+        "label": "1440-en-dark-changed",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-dark-failed",
+        "width": 294,
+        "height": 57,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-dark-not-started",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-dark-partial",
+        "width": 294,
+        "height": 104,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-dark-reviewed",
+        "width": 294,
+        "height": 70,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-dark-starting",
+        "width": 294,
+        "height": 96,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-dark-unknown",
+        "width": 294,
+        "height": 111,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-dark-unread",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-light-changed",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-light-failed",
+        "width": 294,
+        "height": 57,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-light-not-started",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-light-partial",
+        "width": 294,
+        "height": 104,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-light-reviewed",
+        "width": 294,
+        "height": 70,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-light-starting",
+        "width": 294,
+        "height": 96,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-light-unknown",
+        "width": 294,
+        "height": 111,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-en-light-unread",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-dark-changed",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-dark-failed",
+        "width": 294,
+        "height": 57,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-dark-not-started",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-dark-partial",
+        "width": 294,
+        "height": 104,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-dark-reviewed",
+        "width": 294,
+        "height": 70,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-dark-starting",
+        "width": 294,
+        "height": 96,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-dark-unknown",
+        "width": 294,
+        "height": 129,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-dark-unread",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-light-changed",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-light-failed",
+        "width": 294,
+        "height": 57,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-light-not-started",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-light-partial",
+        "width": 294,
+        "height": 104,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-light-reviewed",
+        "width": 294,
+        "height": 70,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-light-starting",
+        "width": 294,
+        "height": 96,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-light-unknown",
+        "width": 294,
+        "height": 129,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "1440-uk-light-unread",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-dark-changed",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-dark-failed",
+        "width": 358,
+        "height": 69,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-dark-not-started",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-dark-partial",
+        "width": 358,
+        "height": 132,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-dark-reviewed",
+        "width": 358,
+        "height": 98,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-dark-starting",
+        "width": 358,
+        "height": 114,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-dark-unknown",
+        "width": 358,
+        "height": 129,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-dark-unread",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-light-changed",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-light-failed",
+        "width": 358,
+        "height": 69,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-light-not-started",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-light-partial",
+        "width": 358,
+        "height": 132,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-light-reviewed",
+        "width": 358,
+        "height": 98,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-light-starting",
+        "width": 358,
+        "height": 114,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-light-unknown",
+        "width": 358,
+        "height": 129,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-en-light-unread",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-dark-changed",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-dark-failed",
+        "width": 358,
+        "height": 69,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-dark-not-started",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-dark-partial",
+        "width": 358,
+        "height": 132,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-dark-reviewed",
+        "width": 358,
+        "height": 98,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-dark-starting",
+        "width": 358,
+        "height": 114,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-dark-unknown",
+        "width": 358,
+        "height": 129,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-dark-unread",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-light-changed",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-light-failed",
+        "width": 358,
+        "height": 69,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-light-not-started",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-light-partial",
+        "width": 358,
+        "height": 132,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-light-reviewed",
+        "width": 358,
+        "height": 98,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-light-starting",
+        "width": 358,
+        "height": 114,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-light-unknown",
+        "width": 358,
+        "height": 129,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "390-uk-light-unread",
+        "width": 358,
+        "height": 115,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-dark-changed",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-dark-failed",
+        "width": 294,
+        "height": 57,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-dark-not-started",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-dark-partial",
+        "width": 294,
+        "height": 104,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-dark-reviewed",
+        "width": 294,
+        "height": 70,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-dark-starting",
+        "width": 294,
+        "height": 96,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-dark-unknown",
+        "width": 294,
+        "height": 111,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-dark-unread",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-light-changed",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-light-failed",
+        "width": 294,
+        "height": 57,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-light-not-started",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-light-partial",
+        "width": 294,
+        "height": 104,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-light-reviewed",
+        "width": 294,
+        "height": 70,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-light-starting",
+        "width": 294,
+        "height": 96,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-light-unknown",
+        "width": 294,
+        "height": 111,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-en-light-unread",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-dark-changed",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-dark-failed",
+        "width": 294,
+        "height": 57,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-dark-not-started",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-dark-partial",
+        "width": 294,
+        "height": 104,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-dark-reviewed",
+        "width": 294,
+        "height": 70,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-dark-starting",
+        "width": 294,
+        "height": 96,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-dark-unknown",
+        "width": 294,
+        "height": 129,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-dark-unread",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-light-changed",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-light-failed",
+        "width": 294,
+        "height": 57,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-light-not-started",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-light-partial",
+        "width": 294,
+        "height": 104,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-light-reviewed",
+        "width": 294,
+        "height": 70,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-light-starting",
+        "width": 294,
+        "height": 96,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-light-unknown",
+        "width": 294,
+        "height": 129,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      },
+      {
+        "label": "768-uk-light-unread",
+        "width": 294,
+        "height": 87,
+        "pageOverflow": 0,
+        "overflow": 0,
+        "visible": true
+      }
+    ]
+  }
+}

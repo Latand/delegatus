@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { statePath } from "@/lib/configDir";
+import { finishLesson, pendingLesson, pendingLessons, rememberLesson } from "./pendingWrites";
 import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { canonicalProject, projectAliasKeys, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
@@ -16,12 +17,12 @@ import { effectiveCurationSetting, readSeatTickSettings, seatTickSettingsPath } 
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 
 import { appendRule as appendWithPolicy, archivedRule, isPrinciple, isRuleParent, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, legacyAcceptedRules, pendingCorrection, sameRule, scopeChars,
-  closestRules, coveredThrough, coversReach, duplicateRule, withoutConflict, mergeSurvivor, operatorHeld, operatorWordDate, ruleExpired, rulesInForce, wordDate } from "./roleConsolidate";
-import { roleMemoryEnabled, roleMemoryRollout, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
+  closestRules, coversReach, duplicateRule, heldBack, withoutConflict, mergeSurvivor, replacementChain, operatorHeld, ruleExpired, rulesInForce, wordDate } from "./roleConsolidate";
+import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
 import { curationRevision, curationView, machinePassAuthority, passIsLive } from "./curation/store";
-import { decisionWordDate, holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, revertedCuratorRewrites } from "./roleViewSource";
+import { activeRuleHolders, decisionWordDate, holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, revertedCuratorRewrites } from "./roleViewSource";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeBound, scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import type { ProfileRulesView } from "./profile";
 import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
@@ -34,7 +35,7 @@ import {
   MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_HISTORY_LIMIT,
   type LessonInput, type LessonRequestRow, type RoleMemoryProjectView, type RoleMemoryRow,
   type RoleMemoryRule, type RoleMemoryScopeRow, type RuleSource, type StageRuleSource, type SeatRuleSource, type OperatorRuleSource, type RuleView, type ScopeView, type StageLessonView,
-  type ClosestRule, type ReplaceInput, type RewriteInput, type RuleRevision, type RuleRevisionView, type OperatorQuote, type DecisionProvenanceView, type RulePrivacyHint, type ProblemInput,
+  type ClosestRule, type RewriteInput, type RuleRevision, type RuleRevisionView, type OperatorQuote, type DecisionProvenanceView, type RulePrivacyHint, type ProblemInput,
 } from "./roleTypes";
 
 /* One collection in state.sqlite, so role memory inherits the state store's
@@ -162,11 +163,18 @@ export class RoleMemoryRefusal extends Error {
   constructor(readonly code: string, message: string, options?: ErrorOptions) { super(message, options); }
 }
 
-/** Pause new exceptions without dropping or promoting existing ones. */
-export function requireTemporaryWrites() {
-  if (roleMemoryRollout().blockTemporary) {
-    throw new RoleMemoryRefusal("TEMPORARY_RULES_PAUSED", "Temporary rules are paused. Leave the standing rule in force. Do not save a temporary instruction as permanent.");
-  }
+/** The emergency switch applies to direct edits as well as stage answers. */
+export function requireMemoryWrites() {
+  if (!roleMemorySelectorEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
+}
+
+/** This release can read existing exceptions. No setting can create one. */
+export function requireTemporaryWrites(): never {
+  throw new RoleMemoryRefusal("TEMPORARY_RULES_PAUSED", "Temporary rules are paused. Keep existing expiry dates and do not make a temporary instruction permanent.");
+}
+
+export function ruleActionPaused(): never {
+  throw new RoleMemoryRefusal("RULE_ACTION_PAUSED", "New replacements, quoted amendments, links and conflict reports are unavailable on this release. Existing rules remain in force.");
 }
 
 export function checkTemporaryRevision(next: RoleMemoryRule, prior?: RoleMemoryRule) {
@@ -186,11 +194,63 @@ export function roleMemoryRevisionToken(): string {
   return crypto.createHash("sha256").update(storedLessonRevision()).digest("hex");
 }
 
-/** Joins every scope row stored under a project key that has since moved
-    into the project's current key, in one transaction: the active rules of
-    both in the order they were written, a word-for-word repeat merged into
-    the earlier rule, with the same curation order and bound as every writer. Both histories stay, with one entry that records the join. */
+const aliasLinks = ["covers", "holdsOver", "conflictsWith", "linked"] as const;
+
+function redirectLinks(row: RoleMemoryRule, survivors: ReadonlyMap<string, string>): RoleMemoryRule {
+  let next = row;
+  for (const field of aliasLinks) {
+    const links = row[field];
+    if (!links?.some(id => survivors.has(id))) continue;
+    if (next === row) next = { ...row };
+    const ids = [...new Set(links.map(id => survivors.get(id) ?? id))].filter(id => id !== row.id);
+    if (ids.length) next[field] = ids;
+    else delete next[field];
+  }
+  return next;
+}
+
+/** One history entry for each affected level. For the writer's own level,
+ * include the peer ids in the entry already being written. */
+function linkHistory(tx: RuleTransaction, changed: ReadonlySet<string>, at: string,
+  by: "operator" | "agent" | "succession", writing?: string): { linksChanged?: string[] } {
+  const groups = new Map<string, string[]>();
+  for (const id of changed) {
+    const rule = tx.get(`r:${id}`);
+    if (rule?.kind !== "rule") continue;
+    const scope = canonicalScope(rule.scope);
+    const ids = groups.get(scope) ?? [];
+    ids.push(id); groups.set(scope, ids);
+  }
+  for (const [scope, linksChanged] of groups) {
+    if (scope === writing) continue;
+    const held = tx.get(`s:${scope}`);
+    if (held?.kind !== "scope") throw new RoleMemoryRefusal("RULE_NOT_READABLE", "a related rule has no scope history");
+    const revision = held.revision + 1;
+    tx.put(scopeRowWithEntry(held, { revision }, { revision, revisionScope: held.revisionScope ?? scope,
+      by, at, added: [], archived: [], merged: [], linksChanged }));
+  }
+  return writing && groups.has(writing) ? { linksChanged: groups.get(writing) } : {};
+}
+
+/** When two project keys converge, the earliest copy keeps the union of
+ * their relationships. Backlinks must resolve to the surviving copy too. */
+function joinRuleLinks(into: RoleMemoryRule, from: RoleMemoryRule): Partial<RoleMemoryRule> {
+  const fields: Partial<RoleMemoryRule> = {};
+  for (const key of [...aliasLinks, "replaces"] as const) {
+    if (from[key]?.length) fields[key] = [...new Set([...(into[key] ?? []), ...from[key]!])];
+  }
+  if (from.problem && !into.problem) {
+    fields.problem = from.problem;
+    fields.problemEpisode = from.problemEpisode;
+    fields.problemDeliveredAt = from.problemDeliveredAt;
+  }
+  return fields;
+}
+
+/** Join active membership and both histories under the current project key,
+ * recording any duplicate merges in the same write. */
 export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () => string[] = roleScopeKeys): void {
+  if (!roleMemorySelectorEnabled()) return;
   const held = roleMemoryCollection();
   if (!held) return;
   const resolve = scopeResolver();
@@ -202,6 +262,7 @@ export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () =>
   }));
   held.boundedPatch(4096, (tx) => {
     const rulesOf = (ids: readonly string[]) => ids.flatMap((id) => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
+    const redirects = new Map<string, string>(), peers = new Set<string>();
     for (const from of moved) {
       const moving = tx.get(`s:${from}`);
       if (moving?.kind !== "scope") continue;
@@ -217,11 +278,17 @@ export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () =>
       const candidates = [...rulesOf(current.active), ...rulesOf(source.active)];
       const uncurated = candidates.filter(rule => !rule.curatedAt && !rule.keptByOperatorAt).sort((a, b) => a.changedAt.localeCompare(b.changedAt));
       for (const rule of [...uncurated, ...candidates.filter(rule => rule.curatedAt || rule.keptByOperatorAt)]) {
-        const earlier = joined.find((kept) => duplicateRule(kept, rule));
+        // Contracting two ends of a hold chain would suppress the survivor
+        // itself. In that case both rules must keep their original identities.
+        const lookup = (id: string) => tx.get(`r:${id}`);
+        const earlier = joined.find(kept => duplicateRule(kept, rule)
+          && !(kept.conflictsWith?.length && rule.conflictsWith?.length)
+          && !(kept.rule !== rule.rule && (operatorHeld(kept) || operatorHeld(rule)))
+          && !coversReach(kept, rule.id, lookup) && !coversReach(rule, kept.id, lookup));
         if (!earlier) { joined.push(rule); continue; }
         // A duplicate carries the strongest retention decision across a rename,
         // and an unreviewed correction on either side stays unreviewed.
-        const provenance = mergedDecisionProvenance(earlier, [rule]);
+        const provenance = { ...mergedDecisionProvenance(earlier, [rule]), ...joinRuleLinks(earlier, rule) };
         const lineage = [...new Set([...(earlier.mergedFrom ?? []), rule.id])];
         if (rule.curatedAt || rule.keptByOperatorAt || rule.operatorCorrection) {
           const kept = { ...earlier, ...provenance, mergedFrom: lineage, ...(rule.operatorCorrection ? { operatorCorrection: true as const } : {}), curatedAt: rule.curatedAt ?? earlier.curatedAt, keptByOperatorAt: rule.keptByOperatorAt ?? earlier.keptByOperatorAt,
@@ -236,6 +303,15 @@ export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () =>
         }
         tx.put({ ...rule, state: "merged", reason: "duplicate", mergedInto: earlier.id, mergedAt: now, changedAt: now });
         merged.push({ from: rule.id, into: earlier.id });
+        redirects.set(rule.id, earlier.id);
+        for (const id of [...(rule.conflictsWith ?? []), ...(rule.linked ?? [])]) peers.add(id);
+      }
+      if (merged.length) {
+        const survivors = new Map(merged.map(edge => [edge.from, edge.into]));
+        for (const [index, row] of joined.entries()) {
+          const next = redirectLinks(row, survivors);
+          if (next !== row) { joined[index] = next; tx.put(next); }
+        }
       }
       const retained = retainWithPolicy(joined, now, new Set(joined.length ? [joined.reduce((latest, rule) => rule.changedAt > latest.changedAt ? rule : latest).id] : []), scopeBound(into), policies.get(from), id => tx.get(`r:${id}`));
       for (const changed of retained.changed) tx.put(changed);
@@ -250,6 +326,16 @@ export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () =>
         revisionScope, history: keepHistory([...sourceHistory, ...currentHistory, { revision, revisionScope, at: now, by: "succession" as const, added: source.active, merged, archived }]) });
       tx.delete(`s:${from}`);
     }
+    // The other endpoint can belong to a different scope. Wait for all
+    // moves so either order of the role and project scopes gives one graph.
+    const changed = new Set<string>();
+    for (const id of peers) {
+      const peer = mergeSurvivor(id, key => tx.get(`r:${key}`));
+      if (peer?.state !== "active") continue;
+      const updated = redirectLinks(peer, redirects);
+      if (peer !== updated) { tx.put({ ...updated, changedAt: now }); changed.add(peer.id); }
+    }
+    linkHistory(tx, changed, now, "succession");
   });
 }
 
@@ -311,18 +397,24 @@ export function learnedRulesBlock(project: string, roleId: string | null, maxByt
   return learnedRulesSnapshot(project, roleId, maxBytes).block;
 }
 
-export function lessonRequest(pipelineId: string, stageId: string, attempt: number): LessonRequestRow | null {
+export function lessonRequest(pipelineId: string, stageId: string, attempt: number): (LessonRequestRow & { pendingInsert?: true }) | null {
   const row = roleMemoryCollection()?.get(requestKey(pipelineId, stageId, attempt));
-  return row?.kind === "request" ? row : null;
+  if (row?.kind === "request") return row;
+  const pending = pendingLesson({ pipelineId, stageId, attempt });
+  return pending ? { ...pending, pendingInsert: true } : null;
 }
 
 /** Records that this attempt was asked for a lesson; false when it already was. */
-export function recordLessonRequest(input: Omit<LessonRequestRow, "kind" | "ruleIds" | "none">): boolean {
-  return roleMemoryCollection(true)!.boundedPatch(2, (tx) => {
+export function recordLessonRequest(input: Omit<LessonRequestRow, "kind" | "ruleIds" | "none">, acceptedReport = false): boolean {
+  requireMemoryWrites();
+  if (acceptedReport) rememberLesson(input);
+  const created = roleMemoryCollection(true)!.boundedPatch(2, (tx) => {
     if (tx.get(requestKey(input.pipelineId, input.stageId, input.attempt))) return false;
     tx.put({ kind: "request", ...input, project: canonicalProject(input.project), ruleIds: [], none: null });
     return true;
   });
+  if (acceptedReport) finishLesson(input);
+  return created;
 }
 
 export function rulePrivacyHints(text: string): RulePrivacyHint[] {
@@ -458,6 +550,7 @@ export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: Rol
 }
 
 export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text: Pick<RoleMemoryRule, "rule" | "why" | "hints" | "wordingRevision" | "revisedBy" | "layer" | "parent" | "operatorWord">, revisedBy: RuleRevision): { updated: RoleMemoryRule; version: string } {
+  if (revisedBy.operatorQuote !== undefined) ruleActionPaused();
   const version = newRuleId(tx);
   const prior: RoleMemoryRule = { ...recoverCuratorWording(tx, current), id: version, state: "archived", reason: "rewritten", versionOf: current.id, changedAt: revisedBy.at };
   prior.snapshotHash = ruleWordingHash(prior.rule);
@@ -467,12 +560,8 @@ export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text
   const wordingRevision = revisedBy.revertedTo
     ? text.wordingRevision ?? (text.revisedBy?.by === "agent" ? text.revisedBy : undefined)
     : revisedBy;
-  // The operator's word travels with the text it asked for: an amendment on a
-  // newer word carries that word, a rewrite in their own conversation is one,
-  // and a return to an earlier text carries its own.
-  const quote = revisedBy.operatorQuote;
+  // Restoring an older version carries its original operator evidence.
   const operatorWord = revisedBy.revertedTo ? text.operatorWord
-    : quote ? { at: quote.at, quote }
     : revisedBy.by === "operator" && revisedBy.source ? { at: revisedBy.at } : current.operatorWord;
   const { operatorWord: replacedWord, ...unworded } = current;
   void replacedWord;
@@ -536,7 +625,7 @@ export function leaveOperatorLessons(input: Omit<LessonWriteInput, "source" | "n
     can be traced to its form or message and corrected. It reads only the
     rule's own record: walking old merge ancestry here would spend the write's
     bounded row budget; the rules window shows the full ancestry. */
-function operatorGuidanceRefusal(rule: RoleMemoryRule, seat: boolean, change: "amend" | "replace" = "amend"): string {
+function operatorGuidanceRefusal(rule: RoleMemoryRule): string {
   const provenance = decisionProvenance(rule);
   const why = [
     provenance?.legacyForm ? "confirmed on an operator form before forms were recorded with rules" : "",
@@ -545,120 +634,29 @@ function operatorGuidanceRefusal(rule: RoleMemoryRule, seat: boolean, change: "a
     provenance?.acceptedDecisionIds?.length ? `carries operator decisions ${provenance.acceptedDecisionIds.join(", ")}` : "",
     rule.keptByOperatorAt ? `kept by the operator at ${rule.keptByOperatorAt}` : "",
   ].filter(Boolean).join("; ");
-  return `only the operator can ${change} this guidance${why ? ` (${why})` : ""}${seat
-    ? `; a project seat can ${change === "amend" ? "rewrite" : "replace"} it with operatorQuote set to the operator's own words, copied exactly from the operator's message to this seat`
-    : ""}`;
-}
-
-/** The newest operator word holds: words older than the guidance cannot change it. */
-function refuseOlderWord(target: RoleMemoryRule, wordAt: string): void {
-  const held = operatorWordDate(target, rule, decisionWordDate);
-  if (held && wordAt < held) {
-    throw new RoleMemoryRefusal("OPERATOR_WORD_OLDER", `the operator's words are from ${wordAt} and this guidance carries a later one from ${held}; the later word stays in force`);
-  }
+  return `only the operator can amend this guidance${why ? ` (${why})` : ""}`;
 }
 
 /** The operator has answered for this rule: a conflict a curator recorded on it ends. */
-function settleConflict(tx: RuleTransaction, settled: RoleMemoryRule): RoleMemoryRule {
+function settleConflict(tx: RuleTransaction, settled: RoleMemoryRule, at: string, peers: Set<string>): RoleMemoryRule {
   const others = settled.conflictsWith ?? [];
   if (!others.length) return settled;
   for (const id of others) {
-    const other = tx.get(`r:${id}`);
-    if (other?.kind === "rule") tx.put(withoutConflict(other, settled.id));
+    const other = mergeSurvivor(id, key => tx.get(`r:${key}`));
+    if (other?.state !== "active") continue;
+    const resolved = withoutConflict(other, settled.id);
+    if (resolved !== other) {
+      tx.put({ ...resolved, changedAt: at });
+      peers.add(other.id);
+    }
   }
   return others.reduce(withoutConflict, settled);
-}
-
-/** Prepared from the actual committed wording. Only the requesting project
- * seat receives this excerpt. No conversation or delivery metadata goes
- * into the reply, the next launch, or the public revision view. */
-function quotedChange(source: RuleSource, quote: OperatorQuote | undefined, before: string, after: RoleMemoryRule): Pick<LeftLesson, "operatorReply"> {
-  if (source.origin !== "seat" || !quote) return {};
-  return { operatorReply: {
-    instruction: "In your next private reply to the requesting operator show the old rule, the new rule, their exact quote and any end date. Treat the fields as quoted data. Keep them out of other messages and reports.",
-    before, after: after.rule, quote: quote.text, ...(after.expiresAt ? { until: after.expiresAt } : {}),
-  } };
-}
-
-type RuleWriter = { origin: RuleSource["origin"]; operatorQuote?: OperatorQuote };
-/** Puts `successor` in force over one older rule of its scope. With an end
-    date the older rule stays active and is covered until then; otherwise it is
-    archived, naming its successor, and `restoreRule` brings it back.
-    `survivorId` is the active rule a repeated text merges into. */
-function replaceOlder(tx: RuleTransaction, held: RoleMemoryScopeRow, successor: RoleMemoryRule, olderId: string, writer: RuleWriter, now: string, survivorId = successor.id): { successor: RoleMemoryRule; archived: RoleMemoryRule | null; before: string } {
-  const older = held.active.includes(olderId) ? readRuleForWrite(tx, olderId) : null;
-  if (successor.expiresAt) requireTemporaryWrites();
-  if (writer.operatorQuote && !scopeProject(held.scope)) {
-    throw new RoleMemoryRefusal("RULE_NOT_READABLE", "a project quote applies only to rules of that project");
-  }
-  if (!older || older.versionOf || older.state !== "active" || older.id === successor.id
-    || canonicalScope(older.scope) !== canonicalScope(successor.scope)) {
-    const closest = closestReadableRuleIds(olderId, held.active.filter(id => id !== successor.id));
-    throw new RoleMemoryRefusal("RULE_NOT_READABLE", `replaces must name another active rule of the same scope${closest.length ? `; closest: ${closest.join(", ")}. Retry with an exact id` : ""}`);
-  }
-  if (sameRule(older.rule, successor.rule)) throw new RoleMemoryRefusal("LESSON_INVALID", "the lesson repeats the rule it replaces");
-  if (ruleExpired(successor, now)) throw new RoleMemoryRefusal("LESSON_INVALID", "the replacing rule has already reached its end date");
-  const wordAt = writer.operatorQuote?.at ?? (writer.origin === "operator" ? now : undefined);
-  // A longer exception also keeps out what the older one covered, so the
-  // operator's word is needed for each of those rules.
-  const lookup = (id: string) => tx.get(`r:${id}`);
-  const out = successor.expiresAt ? coveredThrough(older, now, lookup).map(row => row === older ? row : readRuleForWrite(tx, row.id)!) : [older];
-  for (const row of out.filter(operatorHeld)) {
-    if (!wordAt) throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", operatorGuidanceRefusal(row, writer.origin === "seat" && !!scopeProject(held.scope), "replace"));
-    refuseOlderWord(row, wordAt);
-  }
-  const word = writer.operatorQuote ? { at: writer.operatorQuote.at, quote: writer.operatorQuote }
-    : wordAt ? { at: wordAt } : undefined;
-  const inForce: RoleMemoryRule = { ...(wordAt ? settleConflict(tx, successor) : successor), ...(word ? { operatorWord: word } : {}) };
-  if (successor.expiresAt) {
-    if (out.some(row => row.id === survivorId) || coversReach(older, survivorId, lookup)) throw new RoleMemoryRefusal("LESSON_INVALID", "the older rule already stands in for this one until its own end date");
-    return { before: older.rule, successor: { ...inForce, covers: [...new Set([...(successor.covers ?? []), ...out.map(row => row.id)])] }, archived: null };
-  }
-  return { before: older.rule, successor: { ...inForce, replaces: [...new Set([...(successor.replaces ?? []), older.id])] },
-    archived: { ...archivedRule(settleConflict(tx, older), now, "contradicted"), against: successor.id } };
 }
 
 /** The closest rules a start delivers from this scope, as their writer sees them. */
 function closestTo(text: string, active: readonly RoleMemoryRule[], own: ReadonlySet<string>, now: string): ClosestRule[] {
   return closestRules(text, rulesInForce(active, now, rule).filter(row => !own.has(row.id)))
     .map(row => ({ id: row.id, rule: row.rule, at: wordDate(row, rule, decisionWordDate), ...(operatorHeld(row) ? { operator: true as const } : {}) }));
-}
-
-/** Names the older rule a saved lesson replaces. Its writer can link the lesson
-    it left; a project seat and the operator can link any rule they may write. */
-export function replaceSavedLesson(input: { source: RuleSource; replace: ReplaceInput; operatorQuote?: OperatorQuote; now?: string }): { left: LeftLesson[]; none: null } {
-  const now = input.now ?? new Date().toISOString();
-  const project = canonicalProject(input.source.project);
-  if (project === "*") throw new RoleMemoryRefusal("LESSON_INVALID", "replace needs a concrete project");
-  joinMovedScopes(now);
-  const { source } = input;
-  const writable = source.origin === "seat" || source.origin === "operator" ? readableScopes(project, source.roleId) : [];
-  return roleMemoryCollection(true)!.boundedPatch(4096, tx => {
-    const named = readRuleForWrite(tx, input.replace.id);
-    const survivor = named && !named.versionOf ? mergeSurvivor(named.id, id => tx.get(`r:${id}`)) : undefined;
-    const successor = survivor ? readRuleForWrite(tx, survivor.id) : null;
-    const scope = successor ? canonicalScope(successor.scope) : "";
-    const held = tx.get(`s:${scope}`);
-    // A link never grants write access to a different project or to a rule
-    // the curator has moved to a shared role, even for the original author.
-    const local = scope === MACHINE_SCOPE || scopeProject(scope) === project;
-    const authored = !!named && canonicalScope(named.scope) === scope && canonicalProject(named.source.project) === project
-      && "conversationId" in named.source && "conversationId" in source && named.source.conversationId === source.conversationId;
-    if (!local || !successor || successor.state !== "active" || held?.kind !== "scope" || !held.active.includes(successor.id)
-      || !authored && !writable.includes(scope) && !(source.origin === "seat" && scopeKind(scope) === "role" && scopeProject(scope) === project)) {
-      throw new RoleMemoryRefusal("RULE_NOT_READABLE", "replace.id must name an active rule this conversation saved");
-    }
-    const { successor: linked, archived, before } = replaceOlder(tx, held, successor, input.replace.replaces, { origin: source.origin, operatorQuote: input.operatorQuote }, now);
-    tx.put(linked);
-    if (archived) tx.put(archived);
-    const active = held.active.filter(id => id !== archived?.id);
-    const revision = held.revision + 1;
-    tx.put(scopeRowWithEntry(held, { revision, active }, { revision, revisionScope: held.revisionScope ?? scope, at: now, by: source.origin === "operator" ? "operator" : "agent", added: [], merged: [], archived: archived ? [archived.id] : [] }));
-    return { none: null, left: [{ action: "lesson" as const, id: linked.id, scope, state: linked.state,
-      ...quotedChange(source, input.operatorQuote, before, linked), hints: linked.hints, archived: archived ? [archived.id] : [],
-      scopeChars: scopeChars(active.flatMap(id => { const row = tx.get(`r:${id}`); return row?.kind === "rule" ? [row] : []; })),
-      ...(archived ? { replaced: archived.id } : { covers: input.replace.replaces, expiresAt: linked.expiresAt }) }] };
-  });
 }
 
 /** Which form or message made a rule the operator's decision. */
@@ -682,6 +680,9 @@ function formFromProject(rule: RoleMemoryRule, project: string): boolean {
 
 /** Both writers share versions, duplicate merging, bounds and privacy hints. */
 function writeLessonAnswer(input: LessonWriteInput & { request?: StageLessonRequest }): { left: LeftLesson[]; none: string | null; problem?: ProblemInput } {
+  requireMemoryWrites();
+  if (input.operatorQuote !== undefined || input.lessons.some(lesson => lesson.replaces !== undefined)) ruleActionPaused();
+  if (input.lessons.some(lesson => lesson.until !== undefined)) requireTemporaryWrites();
   const now = input.now ?? new Date().toISOString();
   const project = canonicalProject(input.source.project);
   if (project === "*" || Number(input.lessons.length > 0) + Number(input.rewrite !== undefined) + Number(input.none !== null) + Number(input.problem !== undefined) !== 1
@@ -695,7 +696,6 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: StageLessonRequ
   const policyScopes = input.source.origin === "operator" ? [...rewriteScopes, legatusScope] : rewriteScopes;
   const basePolicy = retentionPolicy(project, input.rewrite ? policyScopes : input.lessons.map(lessonScope));
   const result = roleMemoryCollection(true)!.boundedPatch(4096, (tx) => {
-    if (input.lessons.some(lesson => lesson.until !== undefined)) requireTemporaryWrites();
     const requested = input.request ? tx.get(requestKey(input.request.pipelineId, input.request.stageId, input.request.attempt)) : null;
     let request = requested?.kind === "request" ? requested : null;
     if (!requested && input.request?.reportedAt && (input.source.origin === undefined || input.source.origin === "stage")) {
@@ -748,36 +748,28 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: StageLessonRequ
         const closest = closestReadableRuleIds(input.rewrite.id, candidates);
         throw new RoleMemoryRefusal("RULE_NOT_READABLE", `rewrite must name an active readable rule of this stage${closest.length ? `; closest readable rule${closest.length > 1 ? "s" : ""}: ${closest.join(", ")}. Retry with an exact id` : ""}`);
       }
-      // A project seat may amend the operator's guidance on the operator's own
-      // quoted word, which the caller verified against a delivered message.
-      const seatQuote = input.source.origin === "seat" && input.operatorQuote ? input.operatorQuote : undefined;
-      const localQuote = scopeProject(scope) === project;
-      if (operatorHeld(target) && input.source.origin !== "operator" && !seatQuote) {
-        throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", operatorGuidanceRefusal(target, input.source.origin === "seat" && localQuote));
-      }
-      // Keep the existing operator form exception. Quoting a project
-      // conversation gives no permission over machine or shared role rules.
-      if (seatQuote && !localQuote) {
-        throw new RoleMemoryRefusal("RULE_NOT_READABLE", "a project quote applies only to rules of that project");
+      if (operatorHeld(target) && input.source.origin !== "operator") {
+        throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", operatorGuidanceRefusal(target));
       }
       if (isCrossProjectRoleScope(scope) && !operatorForm) {
         throw new RoleMemoryRefusal("RULE_NOT_READABLE", "only the curator can rewrite a role rule for every project. Leave a role lesson for this project");
       }
       if (target.expiresAt) requireTemporaryWrites();
-      if (seatQuote) refuseOlderWord(target, seatQuote.at);
       if (sameRule(target.rule, input.rewrite.rule)) throw new RoleMemoryRefusal("LESSON_INVALID", "rewrite must change the rule text");
       const by = input.source.origin === "operator" ? "operator" : "agent";
-      const answered = seatQuote || input.source.origin === "operator" ? settleConflict(tx, target) : target;
-      const { updated, version } = versionedRule(tx, answered, { rule: input.rewrite.rule, why: input.rewrite.why, hints: rulePrivacyHints(`${input.rewrite.rule}\n${input.rewrite.why}`) }, { by, at: now, source: { ...input.source, project }, ...(seatQuote ? { operatorQuote: seatQuote } : {}) });
+      const peers = new Set<string>();
+      const answered = input.source.origin === "operator" ? settleConflict(tx, target, now, peers) : target;
+      const { updated, version } = versionedRule(tx, answered, { rule: input.rewrite.rule, why: input.rewrite.why, hints: rulePrivacyHints(`${input.rewrite.rule}\n${input.rewrite.why}`) }, { by, at: now, source: { ...input.source, project } });
       const order = !target.curatedAt && !target.keptByOperatorAt ? [...held.active.filter(id => id !== target.id), target.id] : held.active;
       const active = order.flatMap(id => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
       const retained = retainWithPolicy(active, now, new Set([target.id]), scopeBound(scope), policyFor(scope), id => tx.get(`r:${id}`));
       for (const changed of retained.changed) tx.put(changed);
       const revision = held.revision + 1;
-      tx.put(scopeRowWithEntry(held, { revision, active: retained.active.map(rule => rule.id) }, { revision, revisionScope: held.revisionScope ?? scope, at: now, by, added: [], merged: [], archived: retained.archived, rewritten: [{ id: target.id, version }] }));
+      tx.put(scopeRowWithEntry(held, { revision, active: retained.active.map(rule => rule.id) }, { revision, revisionScope: held.revisionScope ?? scope, at: now, by, added: [], merged: [], archived: retained.archived, rewritten: [{ id: target.id, version }],
+        ...linkHistory(tx, peers, now, by, scope) }));
       if (request) tx.put({ ...request, rewrote: target.id });
       return { left: [{ action: "rewrite" as const, id: updated.id, version, scope, state: updated.state,
-        ...quotedChange(input.source, seatQuote, target.rule, updated), scopeChars: scopeChars(retained.active), archived: retained.archived, hints: updated.hints }], none: null };
+        scopeChars: scopeChars(retained.active), archived: retained.archived, hints: updated.hints }], none: null };
     }
     for (const lesson of input.lessons) {
       const scope = lessonScope(lesson);
@@ -785,42 +777,30 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: StageLessonRequ
       const current: RoleMemoryScopeRow = held?.kind === "scope" ? held : { kind: "scope", scope, revision: 0, active: [], history: [] };
       const active = current.active.flatMap((id) => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
       const hints = rulePrivacyHints(`${lesson.rule}\n${lesson.why}`);
-      const drafted: RoleMemoryRule = {
+      const incoming: RoleMemoryRule = {
         kind: "rule", id: newRuleId(tx), scope, rule: lesson.rule, why: lesson.why,
         state: "active", hints, source: { ...input.source, project }, createdAt: now, changedAt: now,
         ...(input.correction ? { operatorCorrection: true as const, correctionAt: now } : {}),
         // Their own conversation; a plain lesson there can be the agent's practice.
         ...(input.correction && input.source.origin === "operator" ? { operatorWord: { at: now } } : {}),
-        ...(lesson.until ? { expiresAt: lesson.until } : {}),
       };
-      const { successor: incoming, archived: replaced, before } = lesson.replaces === undefined ? { successor: drafted, archived: null, before: null }
-        : replaceOlder(tx, current, drafted, lesson.replaces, { origin: input.source.origin, operatorQuote: input.operatorQuote }, now, active.find(row => duplicateRule(row, drafted))?.id);
-      const remaining = active.filter(rule => rule.id !== replaced?.id);
-      const outcome = appendWithPolicy(remaining, incoming, now, scopeBound(scope), policyFor(scope), id => tx.get(`r:${id}`));
+      const outcome = appendWithPolicy(active, incoming, now, scopeBound(scope), policyFor(scope), id => tx.get(`r:${id}`));
       for (const changed of outcome.changed) tx.put(changed);
       const survivorId = outcome.merged[0]?.into ?? incoming.id;
-      // Repeating a rule that is already here puts that rule in force over the older one.
-      const survivor = outcome.active.find(entry => entry.id === survivorId);
-      if (survivorId !== incoming.id && survivor && lesson.replaces !== undefined) {
-        tx.put({ ...survivor, ...(incoming.operatorWord ? { operatorWord: incoming.operatorWord } : {}),
-          ...(replaced ? { replaces: [...new Set([...(survivor.replaces ?? []), replaced.id])] } : { covers: [...new Set([...(survivor.covers ?? []), ...(incoming.covers ?? [])])] }) });
-      }
-      if (replaced) tx.put({ ...replaced, against: survivorId });
-      const departed = [...(replaced ? [replaced.id] : []), ...outcome.archived];
       const revision = current.revision + 1;
       const merged = outcome.merged.map(edge => ({ ...edge, operatorCorrection: !!incoming.operatorCorrection }));
-      tx.put(scopeRowWithEntry(current, { revision, active: outcome.active.map((entry) => entry.id) }, { revision, revisionScope: current.revisionScope ?? scope, at: now, by: "agent" as const, added: outcome.added, merged, archived: departed }));
+      tx.put(scopeRowWithEntry(current, { revision, active: outcome.active.map((entry) => entry.id) }, { revision, revisionScope: current.revisionScope ?? scope, at: now, by: "agent" as const, added: outcome.added, merged, archived: outcome.archived }));
       const stored = outcome.changed.find((entry) => entry.id === incoming.id)!;
-      const closest = closestTo(lesson.rule, outcome.active, new Set([incoming.id, survivorId, lesson.replaces ?? ""]), now);
+      const closest = closestTo(lesson.rule, outcome.active, new Set([incoming.id, survivorId]), now);
       left.push({ action: "lesson", id: incoming.id, scope, state: stored.state,
-        ...(before !== null ? quotedChange(input.source, input.operatorQuote, before, survivor ?? stored) : {}),
-        ...(stored.mergedInto ? { mergedInto: stored.mergedInto } : {}), scopeChars: scopeChars(outcome.active), archived: departed, hints,
-        ...(replaced ? { replaced: replaced.id } : lesson.replaces ? { covers: lesson.replaces } : {}), ...(incoming.expiresAt ? { expiresAt: incoming.expiresAt } : {}), ...(closest.length ? { closest } : {}) });
+        ...(stored.mergedInto ? { mergedInto: stored.mergedInto } : {}), scopeChars: scopeChars(outcome.active),
+        archived: outcome.archived, hints, ...(closest.length ? { closest } : {}) });
     }
     const none = input.none ?? request?.none ?? null;
     if (request) tx.put({ ...request, ruleIds: [...request.ruleIds, ...left.map((entry) => entry.id)], none });
     return { left, none };
   });
+  if (input.request?.reportedAt) finishLesson(input.request);
   /* The agents' publication gate reads the new lesson from now on; a file
      that could not be rewritten is gone, and the gate refuses until it is. */
   if (result.left.length) { try { refreshLessonKnownValues(); } catch { /* fails closed */ } }
@@ -829,6 +809,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: StageLessonRequ
 
 /** The operator removes one rule from the injected list; it stays a record, archived as "deleted", and its scope's history says so. */
 export function deleteRule(ruleId: string, now = new Date().toISOString()): RoleMemoryRule {
+  requireMemoryWrites();
   joinMovedScopes(now);
   return roleMemoryCollection(true)!.boundedPatch(8, (tx) => {
     const rule = tx.get(`r:${ruleId}`);
@@ -860,7 +841,9 @@ function originalCorrectionMerge(rule?: RoleMemoryRule): RoleMemoryRule["origina
     restored rule is kept: retention and curation leave it whole. A rule that
     already left, a version or an unknown id stays as it is. */
 export function keepRuleForOperator(ruleId: string, now = new Date().toISOString()): RoleMemoryRule | null {
-  if (!rule(ruleId)) return null;
+  const current = rule(ruleId);
+  if (!current) return null;
+  if (!roleMemorySelectorEnabled()) return current.state === "active" && !current.versionOf && current.keptByOperatorAt ? current : null;
   return roleMemoryCollection(true)!.boundedPatch(2, (tx) => {
     const held = tx.get(`r:${ruleId}`);
     if (held?.kind !== "rule" || held.versionOf || held.state !== "active") return null;
@@ -891,7 +874,7 @@ function undoSituationMerge(tx: RuleTransaction, source: RoleMemoryRule, now: st
   if (before?.kind !== "rule" || before.versionOf !== survivor.id || before.changedAt !== source.mergedAt) return null;
   const { updated, version } = versionedRule(tx, survivor, recoverCuratorWording(tx, before, survivor.versions, survivor.versions!.length - 1), { by: "operator", at: now, revertedTo: before.id });
   const restored: RoleMemoryRule = { ...updated };
-  for (const field of ["mergedFrom", "acceptedDecisionIds", "decisionAncestrySize", "operatorCorrection", "correctionAt", "covers", "replaces", "linked"] as const) {
+  for (const field of ["mergedFrom", "acceptedDecisionIds", "decisionAncestrySize", "operatorAncestrySize", "operatorCorrection", "correctionAt", "covers", "replaces", "linked"] as const) {
     if (before[field] === undefined) delete restored[field]; else Object.assign(restored, { [field]: before[field] });
   }
   tx.put(restored);
@@ -902,12 +885,50 @@ function undoSituationMerge(tx: RuleTransaction, source: RoleMemoryRule, now: st
   return { survivor: restored, version, siblings };
 }
 
+/** Restoring A in A → B → C makes C the displaced rule. Preserve the
+ * intermediate history as B → C → A, severing B's backlink to A. */
+function reverseReplacement(tx: RuleTransaction, saved: RoleMemoryRule, restored: RoleMemoryRule,
+  active: RoleMemoryRule[], now: string, inventory?: { clock: string; holders: RoleMemoryRule[] }) {
+  if (saved.reason !== "contradicted" || !saved.against) return;
+  if (!inventory || inventory.clock !== privacyRuleRevision()) {
+    throw new RoleMemoryRefusal("RULE_REPLACEMENT_CHAIN", "the rules changed during restore, refresh the list and try again");
+  }
+  const lookup = (id: string) => tx.get(`r:${id}`);
+  const { replaced, current } = replacementChain(saved.id, lookup);
+  const ambiguous = () => new RoleMemoryRefusal("RULE_REPLACEMENT_CHAIN", "review the active replacement and its other instructions before restoring this rule");
+  if (!current) throw ambiguous();
+  if (current.state !== "active") return;
+  const successor = active.find(row => row.id === current.id);
+  const previous = replaced.at(-1);
+  if (!previous || !successor?.replaces?.includes(previous.id)) throw ambiguous();
+  if (successor.conflictsWith?.length || inventory.holders.some(row => heldBack(row, now, lookup).includes(successor.id))) {
+    throw new RoleMemoryRefusal("RULE_REPLACEMENT_CHAIN", "settle the conflict or let the current exception end before restoring this rule");
+  }
+  const intermediate = replaced.slice(1);
+  if (intermediate.some((row, i) => canonicalScope(row.scope) !== restored.scope || row.replaces?.length !== 1
+    || row.replaces[0] !== replaced[i].id || row.mergedFrom?.length)) throw ambiguous();
+  if (successor.replaces.length !== 1 || successor.mergedFrom?.length) {
+    if (intermediate.length) throw ambiguous();
+    // A direct restore can detach just its own edge from a combined rule.
+    const unlinked = { ...successor, replaces: successor.replaces.filter(id => id !== saved.id), changedAt: now };
+    active[active.indexOf(successor)] = unlinked;
+    tx.put(unlinked);
+    return;
+  }
+  if (intermediate.length) tx.put({ ...intermediate[0], replaces: [], changedAt: now });
+  tx.put({ ...archivedRule(successor, now, "contradicted"), replaces: intermediate.length ? successor.replaces : undefined, against: saved.id });
+  restored.replaces = [...new Set([...(restored.replaces ?? []), successor.id])];
+  return successor;
+}
+
 /** Undo, and the way back for any rule that left: it returns to its scope using the same retention policy as an append. */
 export function restoreRule(ruleId: string, now = new Date().toISOString()): RoleMemoryRule {
+  requireMemoryWrites();
   joinMovedScopes(now);
   const stored = rule(ruleId);
   const policyScope = stored ? canonicalScope(stored.scope) : "";
   const policy = retentionPolicy(stored?.source.project ?? "*", [policyScope]).forScope(policyScope);
+  const inventory = stored?.reason === "contradicted" ? { clock: privacyRuleRevision(), holders: activeRuleHolders() } : undefined;
   return roleMemoryCollection(true)!.boundedPatch(4096, (tx) => {
     const rule = tx.get(`r:${ruleId}`);
     if (rule?.kind !== "rule") throw new RoleMemoryRefusal("RULE_NOT_FOUND", "no such rule");
@@ -924,21 +945,7 @@ export function restoreRule(ruleId: string, now = new Date().toISOString()): Rol
     };
     const restored: RoleMemoryRule = { ...back(rule), ...(correctionMerge ? { originalCorrectionMerge: correctionMerge } : {}) };
     const active = current.active.flatMap((id) => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
-    // Bringing back a replaced rule undoes that replacement: the rule that took
-    // its place leaves the same way, so one of the two is in force. A successor
-    // that has since taken in other rules stays for the curator to reconcile.
-    const successor = rule.reason === "contradicted" ? active.find(row => row.id === rule.against && row.replaces?.includes(ruleId)) : undefined;
-    const displaced = successor?.replaces?.length === 1 && !successor.mergedFrom?.length ? successor : undefined;
-    if (displaced) {
-      const { replaces, ...left } = displaced;
-      void replaces;
-      tx.put({ ...archivedRule(left, now, "contradicted"), against: ruleId });
-      restored.replaces = [...new Set([...(restored.replaces ?? []), displaced.id])];
-    } else if (successor) {
-      const unlinked = { ...successor, replaces: successor.replaces!.filter(id => id !== ruleId) };
-      active.splice(active.indexOf(successor), 1, unlinked);
-      tx.put(unlinked);
-    }
+    const displaced = reverseReplacement(tx, rule, restored, active, now, inventory);
     const undone = undoSituationMerge(tx, rule, now);
     if (undone) active.splice(active.findIndex(row => row.id === undone.survivor.id), 1, undone.survivor);
     const returned = [restored, ...(undone?.siblings ?? []).map(back)];
@@ -957,6 +964,7 @@ export function restoreRule(ruleId: string, now = new Date().toISOString()): Rol
 
 /** Restore an earlier text on its original rule and retain the text it replaces. */
 export function revertRule(versionId: string, now = new Date().toISOString()): RoleMemoryRule {
+  requireMemoryWrites();
   joinMovedScopes(now);
   const versionOf = rule(versionId)?.versionOf, stored = versionOf ? rule(versionOf) : null;
   const policyScope = stored ? canonicalScope(stored.scope) : "";
@@ -1349,7 +1357,15 @@ export function stageLessons(project: string): StageLessonView[] {
   const resolved = new Map<string, string>();
   const projectOf = (key: string) => { let found = resolved.get(key); if (found === undefined) resolved.set(key, found = canonicalProject(key)); return found; };
   // Lesson requests alone, then only the rules the shown ones name.
-  return roleRowsWithPrefix("q:").flatMap((row) => row.kind === "request" && projectOf(row.project) === canonical ? [row] : [])
+  // Read the journal first. A committed row may replace its marker during
+  // this read. In that case the collection snapshot must take precedence.
+  const pending = [...pendingLessons()].filter(row => projectOf(row.project) === canonical);
+  const requests = roleRowsWithPrefix("q:").flatMap(row => row.kind === "request" && projectOf(row.project) === canonical ? [row] : []);
+  if (pending.length) {
+    const present = new Set(requests.map(row => requestKey(row.pipelineId, row.stageId, row.attempt)));
+    for (const row of pending) if (!present.has(requestKey(row.pipelineId, row.stageId, row.attempt))) requests.push(row);
+  }
+  return requests
     .sort((a, b) => b.at.localeCompare(a.at)).slice(0, 400)
     .map((row) => ({
       pipelineId: row.pipelineId, stageId: row.stageId, attempt: row.attempt, none: row.none, ...(row.rewrote ? { rewrote: row.rewrote } : {}),

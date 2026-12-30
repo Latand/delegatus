@@ -37,48 +37,46 @@ first, then decides integrate, rewrite or drop through the existing operations,
 notes and reversible scope history. Scheduling and operator deletions retain
 their existing rules. See [the observation and verification](../verification/operator-correction-lessons.md).
 
-## One rule in force (2026-12-24 amendment)
+## Effective instructions and delivery
 
-Two active rules could give opposite instructions, and nothing said which one
-holds. A lesson can now name the rule it replaces.
+Every fresh, memory-enabled role reads all eligible active rules across its
+four scopes by default. Consent, workspace, project, role and clean-start
+checks still apply. The previous selection limit is available through the
+[rollout settings](../verification/role-memory-rollout.md). A saved stage
+selection stays fixed across resumes. Membership changes, removal and
+expiry can withdraw instructions from that selection.
 
-**Replacement.** Every saved lesson answers with `closest`: up to three rules in
-force at the same scope that share the most telling words, each with the date of
-its original word and `operator:true` for the operator's own. The writer names
-the older rule with `lesson.replaces`, or afterwards with
-`replace {id, replaces}`, which needs no open lesson request. The older rule is
-archived with reason `contradicted` and `against` naming its successor; the
-successor lists it in `replaces`. The next start reads the active list, so the
-older rule is gone from it. Restoring the older rule archives the successor in
-the same way. Both rules must belong to one scope: a rule of another project,
-machine or role is refused. A newer rule that names no older one cancels nothing.
+**A conversation retains its history.** On a resumed Codex launch the host
+checks the latest developer directive before releasing queued input. If
+the current set is empty, including when `LLV_ROLE_MEMORY=off`, a new
+directive explicitly supersedes any earlier role guidance and says that
+no learned rules apply. Earlier turns can still contain old text. A fresh
+start with memory off receives no learned rules. A subsequent start with
+memory on can supply the eligible rules again. If the host cannot verify an
+insertion, delivery remains unconfirmed. No launch is repeated to gain
+credit. This does not change the instructions of an already running turn.
 
-An operator can change their own instructions in their conversation. A seat
-can amend a project rule with an `operatorQuote` from one verified message by
-the installation owner to that project's current or former seat. This excludes
-machine rules and shared roles. The rules view carries the reference and date,
-keeping the quote private. After a verified change the seat receives a private
-`operatorReply` with the previous wording, the wording now in force, the exact
-excerpt it submitted and any end date. The seat must show those fields in its
-next direct reply to the requesting operator only. This also applies when
-linking two existing rules and when a duplicate merges into an active rule.
-The receipt instructs the seat to reply. It cannot prove the operator saw it.
-An earlier message is refused (`OPERATOR_WORD_OLDER`). An agent's lesson is refused. In the operator's own
-conversation a replacement, a rewrite and a lesson with `correction:true` are
-always their word, whatever rule stood there before. A plain lesson there stays
-a lesson, because the agent also leaves its own practices.
+A prepared Claude instruction file provides evidence of preparation only.
+For a nonempty selection the ledger records `confirmed: false` and
+`pendingObservation: "claude-input"`. Process startup and MCP readiness
+cannot confirm model input. These starts can run, but they give no new
+delivery credit for citations, lesson measurements or curator evidence.
 
-**End dates.** Enable [temporary writes](../verification/role-memory-rollout.md) before using `lesson.until` to give a rule an end. With `replaces`, the older
-rule stays active and is listed in `covers`; a start leaves it out until the end
-and delivers it again afterwards. Nothing is written when the time comes. An
-exception that replaces another also covers what that one covered, so the standing
-rule waits for the later end; an operator's rule among them still needs the
-operator's newer word. A lesson's exception covers a rule only while that rule
-is a lesson too: once the operator rewrites, corrects or names it as their own
-word, starts, search and the notice of a resumed attempt treat it as in force
-beside the exception. `heldBack` decides this for all of them. The emergency
-size limit never archives a rule that an unexpired one covers, from any scope,
-and archives rules past their end first.
+**Recovery.** An accepted stage report can precede a busy memory write.
+The system first saves the attempt identity and report time under
+`role-memory/pending-lessons` in the state directory. The original agent
+can answer after the attempt settles. Replaying the report cannot create a
+second answer. Curator edit intent survives the same contention under
+`role-memory/pending-edits`. These files contain identifiers and revision
+metadata only. Preserve both directories with the state backup.
+
+**Existing instructions.** Stored replacement links, temporary coverage,
+operator evidence and questions remain readable. New replacements, quoted
+amendments, temporary instructions, links, conflict reports and conditional
+merge edits are unavailable for every role in this release. The service
+refuses these actions before changing rules or consuming an open request.
+Agents can still leave lessons and rewrite eligible rules. The operator
+retains the existing controls for protected guidance.
 
 **Dates.** A delivered line reads `- [id] YYYYMMDD text`, with `*` after the
 date for the operator's own word and the end in brackets for a temporary rule.
@@ -88,7 +86,9 @@ message, an amended rule the day of the quoted word. An edit never moves it. Dat
 
 **A resumed attempt** keeps its first text. When a rule in it has since been
 replaced or covered, or an exception in it has ended, one added line names that
-rule and the one that holds now, when that one stands at a level the attempt reads. The frozen selection and its receipt do not change.
+rule and the one that holds now, when that one stands at a level the attempt reads.
+Live membership follows the project's current key and its predecessors.
+The frozen selection and its receipt do not change.
 When a rule was deleted, or the block has to be cut or loses its swarm rules, the
 remaining lines and notices stay exactly as first given, without a date where
 they had none.

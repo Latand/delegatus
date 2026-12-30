@@ -1,5 +1,6 @@
 import { textLengthError } from "@/lib/textLimits";
 import { memoryImportDrainSignal } from "./importStatus";
+import { roleMemorySelectorEnabled } from "./settings";
 import { createHash } from "node:crypto";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
@@ -133,6 +134,7 @@ export async function prepareMemoryProblemRead(): Promise<void> {
 /** The existing seat agenda supplies delivery proofs, never attempts. Credit
     the original row before its generic agenda version can age out. */
 export function memoryProblemSignals(project: string, shown: readonly string[], recipient: { conversationId: string; seatEpoch: number } | null = null): SeatTickSignalInput[] {
+  if (!roleMemorySelectorEnabled()) return [];
   const collection = roleMemoryCollection();
   if (!collection) return memoryImportDrainSignal(project);
   const canonical = canonicalProject(project);

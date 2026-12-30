@@ -27,7 +27,8 @@ const failureText = (failure: string) => FAILURE_TEXT[failure] ?? failure;
 function endedReason(pass: CuratorPass): string | null {
   if (pass.state === "partial" && pass.outcome) {
     const cause = pass.failure ? failureText(pass.failure) : pass.partialReason ? LEFT_TEXT[pass.partialReason] : "work is left";
-    return pass.unfinished?.length ? `${cause}; ${pass.unfinished.length} of ${pass.evidence?.assigned?.length ?? pass.unfinished.length} scopes left` : cause;
+    const total = new Set([...(pass.evidence?.assigned ?? []), ...Object.keys(pass.evidence?.editing ?? {}), ...(pass.unfinished ?? [])]);
+    return pass.unfinished?.length ? `${cause}; ${pass.unfinished.length} of ${total.size} scopes left` : cause;
   }
   return pass.state === "failed" && pass.failure ? failureText(pass.failure) : null;
 }

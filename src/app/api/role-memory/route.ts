@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { curationNextAt } from "@/lib/memory/curation/store";
 import { readRoleMemoryPanel, ROLE_MEMORY_RULE_ID, ROLE_PANEL_RULE_IDS, RolePanelInputError } from "@/lib/memory/rolePanel";
-import { deleteRule, restoreRule, revertRule, RoleMemoryRefusal } from "@/lib/memory/roleStore";
+import { deleteRule, requireMemoryWrites, restoreRule, revertRule, RoleMemoryRefusal } from "@/lib/memory/roleStore";
 import type { RoleMemoryRule } from "@/lib/memory/roleTypes";
 import { runPrivacyWork } from "@/lib/links/taskPageWorker";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
@@ -55,6 +55,7 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     if (typeof body.project !== "string" || !body.project.trim() || body.project.length > 256
       || typeof body.ruleId !== "string" || (body.action === "revert-pass" ? !/^curate_[0-9a-f]{24}$/.test(body.ruleId) : !ROLE_MEMORY_RULE_ID.test(body.ruleId)) || !["delete", "restore", "revert", "revert-pass"].includes(body.action)) return Response.json({}, { status: 400 });
+    requireMemoryWrites();
     if (body.action === "delete") return changed(deleteRule(body.ruleId));
     if (body.action === "restore") return changed(restoreRule(body.ruleId));
     if (body.action === "revert") return changed(revertRule(body.ruleId));

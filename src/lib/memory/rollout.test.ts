@@ -66,13 +66,21 @@ test("holding temporary writes preserves ordinary lessons and lets existing exce
   expect(() => leaveLessonForSeat(seat, { lesson: temporary }, at)).toThrow("Temporary rules are paused");
   const id = leaveLessonForSeat(seat, { lesson: standing }, at).left[0].id;
   set(policy(false, false));
-  const exception = leaveLessonForSeat(seat, { lesson: { ...temporary, replaces: id } }, at).left[0].id;
+  expect(() => leaveLessonForSeat(seat, { lesson: { ...temporary, replaces: id } }, at)).toThrow("Temporary rules are paused");
+  const exception = "r_0000000000000003";
+  const store = roleMemoryCollection()!;
+  const saved = store.get("r:" + id);
+  if (saved?.kind !== "rule") throw Error("Missing standing rule");
+  store.boundedPatch(4, tx => {
+    tx.put({ ...saved, id: exception, rule: temporary.rule, expiresAt: temporary.until, covers: [id] });
+    tx.put({ kind: "scope", scope: saved.scope, active: [id, exception], revision: 2, history: [] });
+  });
   set(policy(true, true));
   const { learnedRulesSnapshot } = await import("./roleStore");
   const listed = (when: string) => learnedRulesSnapshot(project, roleId, Infinity, undefined, false, when).rules.map(r => r.id);
   expect(listed(at)).toEqual([exception]);
   expect(listed("2027-10-02T10:00:01Z")).toEqual([id]);
-  expect(() => leaveLessonForSeat(seat, { replace: { id: exception, replaces: id } }, at)).toThrow("Temporary rules are paused");
+  expect(() => leaveLessonForSeat(seat, { replace: { id: exception, replaces: id } }, at)).toThrow("unavailable on this release");
   deleteRule(exception, at);
   expect(() => restoreRule(exception, at)).toThrow("Temporary rules are paused");
   expect(listed(at)).toEqual([id]);

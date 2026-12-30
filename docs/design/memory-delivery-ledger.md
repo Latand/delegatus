@@ -5,6 +5,16 @@ The delivery ledger implements items 1 and 2 of
 It records prepared engine starts, including starts whose native engine later
 refuses to open. It makes no claim that an engine used the instructions.
 
+## Confirmation
+
+For a nonempty Claude selection, `pendingObservation: "claude-input"` and
+`confirmed: false` distinguish the prepared file from observed model input.
+The process may start and serve requests. The confirmation path leaves the
+entry pending even when a later caller reconstructs the receipt from storage.
+No retry of the launch is required. On Codex, a resumed thread with outdated
+instructions needs a verified current directive, including when the current
+selection is empty. The conversation still contains its earlier turns.
+
 ## Contract and ownership
 
 `learnedRulesForLaunchProfile(profile, start)` selects the text and commits a
@@ -74,8 +84,10 @@ the captured launch input.
 
 Keep at most 10,000 starts and 64 MiB of referenced native file content,
 evicting oldest starts until both limits hold. Collect a file version only
-when no retained row references it. A native input over 1 MiB or ledger row
-over 256 KiB refuses preparation, preventing an unbounded allocation. SQLite
+when no retained row references it. A native input or a complete ledger row
+over 1 MiB refuses preparation. The metadata outside the rule, removal and
+shadow id lists still has a 256 KiB limit. This leaves room for both sets
+of rule hashes while a project move is awaiting consolidation. SQLite
 reuses freed pages; physical file size includes its reusable high-water pages.
 Sequence gaps before the oldest retained row represent expired evidence.
 Reconstruction covers every retained start after activation; analysis must

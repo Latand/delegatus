@@ -1,5 +1,5 @@
 import { constants, promises as fs } from "node:fs";
-import { LEARNED_RULES_HEADING } from "@/lib/memory/roleRender";
+import { LEARNED_RULES_HEADING, RULE_REPLACEMENT_NOTICE } from "@/lib/memory/roleRender";
 
 /** Only the block prepared by Delegatus belongs in a refresh. Never copy
  * account instructions, runtime flags or an arbitrary transcript excerpt. */
@@ -8,6 +8,7 @@ export function carriesRoleMemory(text: string | undefined): text is string {
 }
 
 const WINDOW = 2 * 1024 * 1024;
+export const CLEARED_ROLE_MEMORY = LEARNED_RULES_HEADING + ": No learned rules are in force for this run.";
 const heading = Buffer.from(LEARNED_RULES_HEADING);
 type Evidence = "current" | "refresh" | "empty" | "unavailable";
 
@@ -19,9 +20,12 @@ function developerBlock(message: unknown, expected: string): Evidence | undefine
     if (part?.type !== "input_text" || typeof part.text !== "string" || !part.text.includes(LEARNED_RULES_HEADING)) continue;
     // Codex can surround the launch block with other instruction sections.
     // A prefix of the previous wording cannot stand for a shorter rule.
-    const at = part.text.indexOf(expected);
+    const at = part.text.lastIndexOf(expected);
     if (at < 0) return "refresh";
     const rest = part.text.slice(at + expected.length);
+    // A frozen block can regain its exact text when an exception ends. Its
+    // old replacement notice belongs to that block, even across a blank line.
+    if (rest.startsWith("\n\n" + RULE_REPLACEMENT_NOTICE) || rest.includes(LEARNED_RULES_HEADING)) return "refresh";
     return !rest || rest.startsWith("\n\n") ? "current" : "refresh";
   }
 }
@@ -67,9 +71,12 @@ export async function codexMemoryEvidence(path: string | null | undefined, expec
               if (evidence) return evidence;
             }
           }
-          return "refresh";
+          return expected === CLEARED_ROLE_MEMORY ? "empty" : "refresh";
         }
       }
+      // An empty start needs no historical message unless a previous block
+      // was found or an older part of this history is outside the window.
+      if (expected === CLEARED_ROLE_MEMORY && !start) return "empty";
       return materialized ? "refresh" : "empty";
     } finally { await file.close(); }
   } catch {

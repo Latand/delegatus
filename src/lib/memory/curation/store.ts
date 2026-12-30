@@ -7,6 +7,7 @@ import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasKeys, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { ROLE_IDS } from "@/lib/roles/types";
+import { finishEdits, pendingEdits, rememberEdit } from "../pendingWrites";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { canonicalScope, projectScope, roleMemoryCollection, RoleMemoryRefusal, roleScope } from "../roleStore";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeBound, scopeProject } from "../roleScopes";
@@ -58,7 +59,9 @@ export interface CuratorPass extends CuratorPassView {
   budgetSweepCandidates?: Record<string, string[]>;
   budgetSweep?: { scope: string; candidates: number; restored: number; integrated: number; remaining: number }[];
 }
-type ProjectRow = { kind: "project"; project: string; current: string | null; lastClaimAt: string; claimRevisions?: Record<string, number>; lastAt: string | null; passes: string[] };
+type ReviewPositions = Record<string, { revision: number; at: string }>;
+type ProjectRow = { kind: "project"; project: string; current: string | null; lastClaimAt: string; claimRevisions?: Record<string, number>;
+  reviewed?: ReviewPositions; lastAt: string | null; passes: string[] };
 type NoAccountWarning = { kind: "no-account-warning"; project: string; episode: string; passId: string };
 export interface CurationOperation {
   kind: "operation";
@@ -159,6 +162,7 @@ export function readPassAuthority(id: string): CuratorPass | null {
 }
 /** Tick-safe keyed lookups over keys resolved by the caller's project snapshot. */
 export function curationNoAccountWarning(projects: string | readonly string[]) {
+  if (!roleMemorySelectorEnabled()) return null;
   const collection = curationCollection();
   const keys = typeof projects === "string" ? [projects] : projects;
   for (const project of keys) {
@@ -169,6 +173,7 @@ export function curationNoAccountWarning(projects: string | readonly string[]) {
 }
 /** A delivered seat wake acknowledges the exact retained warning episode. */
 export function acknowledgeCurationNoAccountWarning(project: string, episode: string): boolean {
+  if (!roleMemorySelectorEnabled()) return false;
   return curationCollection()?.boundedPatch(4, tx => {
     const row = tx.get(`w:${project}`);
     if (row?.kind !== "no-account-warning" || row.episode !== episode) return false;
@@ -266,6 +271,19 @@ function observedPass(id: string, fence?: CurationReadFence): CuratorPass | null
   fence?.value("pass:" + id, () => readPassAuthority(id), row);
   return row;
 }
+/** Read-only reviews have no rule checkpoint. Retain their last position at
+ * the project, where the pass is settled, without rewriting any rule. */
+function reviewPositions(rows: readonly ProjectRow[]): ReviewPositions {
+  const out: ReviewPositions = {};
+  for (const row of rows) for (const [scope, review] of Object.entries(row.reviewed ?? {})) {
+    if (!out[scope] || review.at > out[scope].at) out[scope] = review;
+  }
+  return out;
+}
+export function completedScopeReads(project: string): ReviewPositions {
+  return reviewPositions(projectRows(project));
+}
+
 function combineProjectRows(project: string, rows: readonly ProjectRow[]): ProjectRow | null {
   if (!rows.length) return null;
   if (rows.every(row => row === rows[0] || row.project === rows[0]!.project && row.lastClaimAt === rows[0]!.lastClaimAt
@@ -286,6 +304,7 @@ function combineProjectRows(project: string, rows: readonly ProjectRow[]): Proje
     kind: "project", project: canonicalProject(project), current,
     lastClaimAt: rows.map(row => row.lastClaimAt).sort().at(-1)!,
     claimRevisions,
+    reviewed: reviewPositions(rows),
     lastAt: rows.map(row => row.lastAt).filter((at): at is string => !!at).sort().at(-1) ?? null,
     passes,
   };
@@ -823,7 +842,8 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
       ...(decisionSelection && decisionsThrough === undefined ? { decisionsThrough: firstWindow } : {}),
       ...(decisionEvidence ? { decisionsScannedAt: claimedAt } : {}),
       ...(sweepCandidates ? { budgetSweepAttemptedAt: claimedAt } : {}) });
-    tx.put({ kind: "project", project, current: id, lastClaimAt: claimedAt, claimRevisions, lastAt: held?.kind === "project" ? held.lastAt : null, passes: [...(held?.kind === "project" ? held.passes : []), id] });
+    tx.put({ kind: "project", project, current: id, lastClaimAt: claimedAt, claimRevisions, reviewed: held?.reviewed,
+      lastAt: held?.lastAt ?? null, passes: [...(held?.passes ?? []), id] });
     return pass;
   });
 }
@@ -852,20 +872,45 @@ export function recordCurationEvidence(id: string, add: (held: CurationEvidence)
     if (evidence) tx.put({ ...pass, evidence });
   });
 }
-/** An edit the memory refused. The scope stays open until a later call of the
- * same pass commits it. Best effort: the curator already has the refusal. */
-export function recordApplyRefusal(id: string, scopes: unknown): void {
+/** Store an edit's starting revision before it can fail. A competing writer
+ * can then hold the store for the whole refusal without losing the obligation.
+ * Only a later checkpoint of this pass can finish it. */
+export function recordApplyIntent(id: string, scopes: unknown, requestId?: string): void {
+  if (!roleMemorySelectorEnabled()) throw new RoleMemoryRefusal("CURATE_DISABLED", "role memory is switched off");
   const named = Array.isArray(scopes) ? scopes.flatMap(item => typeof item?.scope === "string" ? [canonicalScope(item.scope)] : []) : [];
-  try {
-    recordCurationEvidence(id, held => {
-      const fresh = named.filter(scope => held.assigned?.includes(scope) && !held.refused?.includes(scope));
-      return fresh.length ? { ...held, refused: [...held.refused ?? [], ...fresh] } : null;
-    });
-  } catch { /* A busy store leaves the pass judged by its reads alone. */ }
+  if (!named.length) return;
+  const current = readPassAuthority(id);
+  if (!current?.evidence || !passIsLive(current)) return;
+  const owned = new Set(current.scopes.map(canonicalScope));
+  const selected = [...new Set(named.filter(scope => owned.has(scope)))];
+  if (!selected.length) return;
+  const operation = requestId ? `o:${curationOperationId(id, requestId)}` : undefined;
+  if (operation && curationCollection()?.get(operation)) return;
+  const revisions = new Map(scopeMembershipRows(selected).map(row => [row.scope, row.revision]));
+  const clear = rememberEdit(id, requestId ?? JSON.stringify(selected),
+    Object.fromEntries(selected.map(scope => [scope, revisions.get(scope) ?? 0])));
+  curationCollection(true)!.boundedPatch(3, tx => {
+    if (operation && tx.get(operation)) return;
+    const pass = tx.get(`r:${id}`);
+    if (pass?.kind !== "pass" || !passIsLive(pass) || !pass.evidence) return;
+    const underLease = new Map(scopeMembershipRows(selected).map(row => [row.scope, row.revision]));
+    const editing = { ...pass.evidence.editing };
+    let changed = false;
+    for (const scope of selected) {
+      const revision = underLease.get(scope) ?? 0;
+      if (editing[scope] === revision) continue;
+      editing[scope] = revision;
+      changed = true;
+    }
+    if (changed) tx.put({ ...pass, evidence: { ...pass.evidence, editing } });
+  });
+  clear();
 }
-/** Scopes whose current checkpoint this pass wrote. */
-export function committedScopes(pass: Pick<CuratorPass, "id" | "scopes">): Set<string> {
-  return new Set(scopeMembershipRows(pass.scopes.map(canonicalScope)).flatMap(row => row.curationCheckpoint?.pass === pass.id ? [row.scope] : []));
+/** An earlier commit cannot close a later refused edit. */
+export function committedScopes(pass: Pick<CuratorPass, "id" | "scopes" | "evidence">): Set<string> {
+  return new Set(scopeMembershipRows(pass.scopes.map(canonicalScope)).flatMap(row => row.curationCheckpoint?.pass === pass.id
+    && row.curationCheckpoint.revision === row.revision
+    && row.curationCheckpoint.revision > (pass.evidence?.editing?.[row.scope] ?? -1) ? [row.scope] : []));
 }
 /** How many offered decisions are neither in `read` nor behind a rule. */
 export function openDecisions(pass: Pick<CuratorPass, "decisionEvidence">, read: readonly string[]): number {
@@ -903,6 +948,7 @@ export interface CurationTroubleNotice {
 /** What the seats of these projects still have to hear: one entry per episode,
  * and one per pass that ended a part of it. */
 export function curationTroubleNotices(projects: readonly string[]): CurationTroubleNotice[] {
+  if (!roleMemorySelectorEnabled()) return [];
   const machine = curationCollection()?.get("machine");
   const notices = new Map<string, CurationTroubleNotice>();
   if (machine?.kind === "machine") for (const [key, trouble] of Object.entries(machine.troubles ?? {})) {
@@ -915,6 +961,7 @@ export function curationTroubleNotices(projects: readonly string[]): CurationTro
   return [...notices.values()];
 }
 export function acknowledgeCurationTrouble(projects: readonly string[], { episode, recovered }: Pick<CurationTroubleNotice, "episode" | "recovered">): void {
+  if (!roleMemorySelectorEnabled()) return;
   curationCollection()?.boundedPatch(2, tx => {
     const machine = tx.get("machine");
     if (machine?.kind === "machine" && machine.troubles) tx.put({ ...machine, troubles: acknowledgeTrouble(machine.troubles, projects, episode, recovered) });
@@ -930,7 +977,7 @@ function leftWork(next: CuratorPass, failure: string) {
 export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass | null {
   const original = readPassAuthority(id);
   const projectRowsBefore = original ? projectRows(original.project) : [];
-  return curationCollection(true)!.boundedPatch(16, tx => {
+  const result = curationCollection(true)!.boundedPatch(16, tx => {
     const held = tx.get(`r:${id}`); if (held?.kind !== "pass") return null;
     if (!passIsLive(held) && patch.state) return held;
     const next = { ...held, ...patch, id, kind: "pass" as const, project: held.project, scopes: held.scopes, admittedHost: held.admittedHost ?? patch.admittedHost, launchBody: held.launchBody ?? patch.launchBody };
@@ -941,10 +988,36 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
     }
     // What a turn cut short had only read, it may not have judged.
     const cutShort = next.partialReason === "timed-out" || next.partialReason === "interrupted";
-    const committed = !passIsLive(next) && next.outcome ? [...committedScopes(held)] : [];
+    // A read can be complete and already stale, or the SQLite writer may
+    // have refused an edit before even its intent row could be written.
+    // Reconcile both facts under the same lease that ends the pass.
+    if (passIsLive(held) && next.evidence && next.outcome && (next.state === "succeeded" || next.state === "partial")) {
+      const editing = { ...next.evidence.editing };
+      for (const [scope, revision] of Object.entries(pendingEdits(id))) {
+        const key = canonicalScope(scope);
+        editing[key] = Math.max(editing[key] ?? 0, revision);
+      }
+      if (Object.keys(editing).length) next.evidence = { ...next.evidence, editing };
+      const scopes = new Set([...(next.evidence.assigned ?? []), ...Object.keys(editing)]);
+      const current = new Map(scopeMembershipRows([...scopes].map(canonicalScope)).map(row => [row.scope, row]));
+      const unfinished = new Set(next.unfinished);
+      for (const scope of scopes) {
+        const row = current.get(canonicalScope(scope)), mark = row?.curationCheckpoint;
+        if (mark?.pass === id && mark.revision === row?.revision && mark.revision > (editing[scope] ?? -1)) continue;
+        if (editing[scope] !== undefined || next.evidence.reviewed?.[scope] !== (row?.revision ?? 0)) unfinished.add(scope);
+      }
+      if (unfinished.size) {
+        next.unfinished = [...unfinished];
+        if (next.state === "succeeded" || next.partialReason === "sweep-batch") {
+          next.state = next.outcome = "partial";
+          next.partialReason = "incomplete";
+        }
+      }
+    }
+    const committed = !passIsLive(next) && next.outcome ? [...committedScopes(next)] : [];
     let pendingDecisionCopies: string[] | undefined;
     const sweepOpen = new Set<string>();
-    if (patch.state === "succeeded" && held.budgetSweepCandidates) {
+    if ((patch.state === "succeeded" || patch.state === "partial") && held.budgetSweepCandidates) {
       const missing = Object.entries(held.budgetSweepCandidates).filter(([scope, ids]) => {
         let row: ReturnType<typeof roleRowWithHistory> | undefined;
         return ids.some(candidate => {
@@ -957,7 +1030,10 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
         });
       });
       for (const [scope] of missing) sweepOpen.add(canonicalScope(scope));
-      if (missing.length) { delete next.partialReason; leftWork(next, `budget-sweep-incomplete: ${missing.length} scopes`); }
+      if (missing.length) {
+        if (next.outcome) next.unfinished = [...new Set([...(next.unfinished ?? []), ...sweepOpen])];
+        if (patch.state === "succeeded") { delete next.partialReason; leftWork(next, `budget-sweep-incomplete: ${missing.length} scopes`); }
+      }
     }
     if (passIsLive(held) && !passIsLive(next) && held.budgetSweepCandidates) {
       const remainingCopies = legacyDecisionPairs.filter(({ copy, original }) => {
@@ -975,8 +1051,9 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
       const checkpoint: Record<string, number> = {};
       for (const row of scopeMembershipRows(held.scopes.map(canonicalScope))) {
         const mark = row.curationCheckpoint;
+        if (next.unfinished?.includes(row.scope) || sweepOpen.has(row.scope)) continue;
         if (mark?.revision === row.revision && mark.pass === id || held.checkpoint?.[row.scope] === row.revision
-          || !cutShort && held.evidence?.reviewed?.[row.scope] === row.revision && !next.unfinished?.includes(row.scope) && !sweepOpen.has(row.scope)) {
+          || !cutShort && held.evidence?.reviewed?.[row.scope] === row.revision) {
           checkpoint[row.scope] = row.revision;
         }
       }
@@ -1018,8 +1095,17 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
         ...(next.state === "succeeded" && held.budgetSweepCandidates ? { budgetSweepCompletedAt: next.endedAt ?? held.claimedAt } : {}) });
       const projectKey = canonicalProject(held.project), stored = tx.get(`p:${projectKey}`);
       const project = combineProjectRows(projectKey, [...projectRowsBefore, ...(stored?.kind === "project" ? [stored] : [])]);
-      if (project) tx.put({ ...project, current: project.current === id ? null : project.current,
-        lastAt: [project.lastAt, next.endedAt ?? held.claimedAt].filter((at): at is string => !!at).sort().at(-1) ?? null });
+      if (project) {
+        const positions = { ...project.reviewed };
+        if (passIsLive(held) && next.state === "succeeded") {
+          for (const scope of held.evidence?.assigned ?? []) {
+            const revision = held.evidence?.reviewed?.[scope];
+            if (revision !== undefined && !committed.includes(scope)) positions[scope] = { revision, at: next.endedAt ?? held.claimedAt };
+          }
+        }
+        tx.put({ ...project, reviewed: positions, current: project.current === id ? null : project.current,
+          lastAt: [project.lastAt, next.endedAt ?? held.claimedAt].filter((at): at is string => !!at).sort().at(-1) ?? null });
+      }
       // The service project hosts no curator. A pass that worked on its scopes
       // is its last pass too, so its panel names the run that read its rules.
       const guests = new Set(!passIsLive(held) ? [] : [...held.evidence?.assigned ?? [], ...committed].filter(isLegatusScope).map(scope => canonicalProject(scopeProject(scope)!)));
@@ -1032,6 +1118,8 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
     }
     return next;
   });
+  if (result && !passIsLive(result)) finishEdits(id);
+  return result;
 }
 export function curationView(project: string, now = Date.now(), scopeRows = curationScopes(project), cacheSummary = true) {
   scopeRows = selectCurationScopeRows(project, scopeRows);

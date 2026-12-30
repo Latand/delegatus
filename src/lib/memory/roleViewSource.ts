@@ -6,7 +6,7 @@ import { inRowOrder } from "@/lib/state/sqliteStateStore";
 import { observeSqlite } from "@/lib/sqliteReadAttribution";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { pendingRoleViewQuery, roleViewQueries } from "./roleViewQueries";
-import { canonicalScope, roleMemoryCollection } from "./roleStore";
+import { canonicalScope, roleMemoryCollection, RoleMemoryRefusal } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
 import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
 import { yieldToRuntime } from "@/lib/cooperative";
@@ -425,7 +425,7 @@ const operatorSourceSql = `(${acceptedSourceSql} OR (json_extract(src.value_json
  * merge graph. Current writes carry their own inherited IDs on the survivor. */
 export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
   const edges = rule.mergedFrom?.length;
-  if (!edges || rule.decisionAncestrySize === edges) return rule;
+  if (!edges || rule.operatorAncestrySize === edges) return rule;
   const decisions = reader("__llvCurationVersionReader").query<{ id: string }, [string, string, string]>(`
     ${decisionAncestrySql("?")}
     , sources AS (
@@ -438,7 +438,7 @@ export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
   `).all(`r:${rule.id}`, `r:${rule.id}`, JSON.stringify(legacyAcceptedRules));
   const ids = new Set(rule.acceptedDecisionIds);
   for (const { id } of decisions) ids.add(id);
-  return { ...rule, decisionAncestrySize: edges, ...(ids.size ? { acceptedDecisionIds: [...ids] } : {}) };
+  return { ...rule, operatorAncestrySize: edges, ...(ids.size ? { acceptedDecisionIds: [...ids] } : {}) };
 }
 
 /* When the operator gave each decision a curator adopted before rules stored
@@ -1112,7 +1112,7 @@ export function otherProjectRoleRules(scope: string): RoleMemoryRule[] {
 
 /** Forward merge records are authoritative even when their target has no backlink. */
 export function mergedRulePredecessors(target: string, limit: number): string[] {
-  const children = reader().query<{ row_key: string }, [string, number]>(`SELECT row_key FROM state_rows INDEXED BY role_memory_merge_target
+  const children = reader("__llvCurationVersionReader").query<{ row_key: string }, [string, number]>(`SELECT row_key FROM state_rows INDEXED BY role_memory_merge_target
     WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
       AND json_extract(value_json,'$.state')='merged' AND json_extract(value_json,'$.versionOf') IS NULL
       AND json_extract(value_json,'$.mergedInto')=? ORDER BY row_key LIMIT ?`);
@@ -1124,21 +1124,45 @@ export function mergedRulePredecessors(target: string, limit: number): string[] 
   return [...lineage];
 }
 
+/** A curator may change a standing rule without submitting the scope its
+ * exception moved to. Read only current members and only decode holders.
+ * This read precedes writer admission and is guarded by the rule revision. */
+export function activeRuleHolders(): RoleMemoryRule[] {
+  const rows = reader("__llvCurationVersionReader").query<{ value_json: string }, []>(`
+    SELECT r.value_json FROM state_rows s CROSS JOIN json_each(s.value_json,'$.active') a CROSS JOIN state_rows r
+    WHERE s.collection='role_memory' AND s.row_key >= 's:' AND s.row_key < 's;'
+      AND r.collection='role_memory' AND r.row_key='r:' || a.value
+      AND (instr(r.value_json,'"covers":') > 0 OR instr(r.value_json,'"holdsOver":') > 0)`).all();
+  return rows.map(row => JSON.parse(row.value_json) as RoleMemoryRule)
+    .filter(rule => rule.kind === "rule" && rule.state === "active" && !rule.versionOf);
+}
+
 /** For each target, the rules that left the list for it and still name it:
  * replaced by it or its duplicate, or merged into it, also through a rule
  * merged into it. A repeated text was saved as merged and was never a rule of
  * its own. Archives are read once for all targets; no index holds `against`. */
 export function rulesLeftFor(targets: readonly string[], limit: number): Map<string, RoleMemoryRule[]> {
-  const lineages = new Map(targets.map(id => [id, mergedRulePredecessors(id, limit)]));
-  const against = reader().query<{ id: string; against: string }, [string]>(`SELECT substr(row_key, 3) AS id, json_extract(value_json,'$.against') AS against
+  // A suspended history iterator can pin the ordinary view reader to an
+  // earlier generation. Keep all three lookups on the cursor-free reader.
+  const incomplete = () => new RoleMemoryRefusal("CURATE_BOUND", "the complete replacement history exceeds this call's limit; keep the standing rule and add a separate exception");
+  let room = limit;
+  const lineages = new Map(targets.map(id => {
+    const predecessors = mergedRulePredecessors(id, room + 1);
+    room -= predecessors.length;
+    if (room < 0) throw incomplete();
+    return [id, predecessors] as const;
+  }));
+  const against = reader("__llvCurationVersionReader").query<{ id: string; against: string }, [string, number]>(`SELECT substr(row_key, 3) AS id, json_extract(value_json,'$.against') AS against
     FROM state_rows WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND instr(value_json, '"against":') > 0
       AND json_extract(value_json,'$.versionOf') IS NULL AND json_extract(value_json,'$.state')='archived'
       AND json_extract(value_json,'$.reason') IN ('contradicted','duplicate')
-      AND json_extract(value_json,'$.against') IN (SELECT value FROM json_each(?)) ORDER BY row_key`).all(JSON.stringify([...lineages.values()].flat()));
-  const store = roleMemoryCollection();
+      AND json_extract(value_json,'$.against') IN (SELECT value FROM json_each(?)) ORDER BY row_key LIMIT ?`).all(JSON.stringify([...lineages.values()].flat()), room + 1);
+  if (against.length > room) throw incomplete();
+  const stored = launchRuleRows([...lineages.values()].flat().concat(against.map(row => row.id)));
   return new Map([...lineages].map(([target, lineage]) => [target, [...lineage.slice(1), ...against.filter(row => lineage.includes(row.against)).map(row => row.id)].flatMap(id => {
-    const row = store?.get(`r:${id}`);
-    return row?.kind === "rule" && !(row.state === "merged" && row.mergedAt === row.createdAt) ? [row] : [];
+    const row = stored.get(id);
+    if (!row) throw incomplete();
+    return row.state === "merged" && row.mergedAt === row.createdAt ? [] : [row];
   })]));
 }
 

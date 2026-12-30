@@ -1,5 +1,5 @@
 import { roleMemoryCollection } from "@/lib/memory/roleStore";
-import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -525,7 +525,7 @@ test("a stage cannot amend an operator rule on the copy, and turning memory off 
   try {
     expect(await learnedRulesForLaunchProfile(profile)).toContain(ours);
     expect(() => answer({ rewrite: { id: local, ...edit } })).toThrow("only the operator");
-    expect(() => answer({ lesson: { scope: "project", replaces: local, ...edit } })).toThrow("only the operator");
+    expect(() => answer({ lesson: { scope: "project", replaces: local, ...edit } })).toThrow("unavailable on this release");
     expect(() => answer({ rewrite: { id: foreign, ...edit } })).toThrow("readable");
     process.env.LLV_ROLE_MEMORY = "off";
     expect(await learnedRulesForLaunchProfile(profile)).toBeUndefined();
@@ -641,70 +641,32 @@ test("on the copy a worker in one project cannot rewrite another project of the 
   expect(leaveLessonForConversation([pipeline], worker.conversationId, { none: "Other project." })).toMatchObject({ none: "Other project." });
 });
 
-test("on the copy leave_lesson asks for a private reply with old rule, new rule and verified excerpt after a seat edit", async () => {
+test("on the copy a seat with an operator message cannot enable quoted amendments", async () => {
   const { agentRegistry } = await import("@/lib/agent/registry");
   const { local, copy, ours, theirs } = await copyMemoryFixture();
   const registry = agentRegistry();
   const file = path.join(root, "private-ack.jsonl");
   const chat = registry.ensureConversation("codex", file, "fixture");
   const quote = "Include a short reason for each decision in the summary.";
-  const revised = "Show a short reason next to every decision in the summary.";
-  try {
-    setSystemTime(Date.parse(AT) + 120_000);
-    const message = registry.holdDelivery(chat.id, "About the summary. " + quote + " That is all.", "owner-ack", "text", [], null,
-      { operationId: "accepted-excerpt", origin: { kind: "operator" } });
-    registry.recordDeliveryOutcome(message.id, "delivered");
-    const bindings = viewerMcpBindings(undefined, undefined, {
-      ...dependencies, callerAttribution: () => ({ kind: "manager", conversationId: chat.id, role: "orchestrator" }),
-      authorizedSeats: () => [{ project: own, conversationId: chat.id, path: file }],
-      pinnedTranscript: () => undefined,
-    } as ViewerMcpDomainDependencies);
-    const api = createMcpToolService(bindings, new MemoryMcpReceiptStore());
-    const args = { clientRequestId: "seat-edit", operatorQuote: quote,
-      rewrite: { id: local, rule: revised, why: "The operator clarified the contents of each summary." } };
+  const message = registry.holdDelivery(chat.id, "About the summary. " + quote, "owner-ack", "text", [], null,
+    { operationId: "accepted-excerpt", origin: { kind: "operator" } });
+  registry.recordDeliveryOutcome(message.id, "delivered");
+  const bindings = viewerMcpBindings(undefined, undefined, {
+    ...dependencies, callerAttribution: () => ({ kind: "manager", conversationId: chat.id, role: "orchestrator" }),
+    authorizedSeats: () => [{ project: own, conversationId: chat.id, path: file }],
+    pinnedTranscript: () => undefined,
+  } as ViewerMcpDomainDependencies);
+  const api = createMcpToolService(bindings, new MemoryMcpReceiptStore());
+  const args = { clientRequestId: "seat-edit", operatorQuote: quote,
+    rewrite: { id: local, rule: quote, why: "The operator clarified the contents of each summary." } };
+  const saved = copy.revision();
+  for (let i = 0; i < 2; i++) {
     const answer = await api.callTool("leave_lesson", args);
-    expect(answer).toMatchObject({ ok: true, left: [{ id: local, operatorReply: {
-      before: ours, after: revised, quote, instruction: expect.stringContaining("next private reply"),
-    } }] });
-    const saved = copy.revision();
-    expect(await api.callTool("leave_lesson", args)).toEqual({ ...answer, replayed: true });
+    expect(answer).toMatchObject({ ok: false, details: { code: "RULE_ACTION_PAUSED" } });
     expect(copy.revision()).toBe(saved);
-    for (const hidden of [theirs, "That is all.", "accepted-excerpt", chat.id]) expect(JSON.stringify(answer)).not.toContain(hidden);
-  } finally { setSystemTime(); }
-});
-
-test("on the copy a verified older quote cannot rewrite the latest operator wording", async () => {
-  const { agentRegistry } = await import("@/lib/agent/registry");
-  const { findOperatorQuote } = await import("@/lib/memory/curation/decisionEvidence");
-  const { leaveLessonForSeat } = await import("@/lib/memory/roleStage");
-  const { local, copy, ours } = await copyMemoryFixture();
-  const registry = agentRegistry();
-  const conversation = registry.ensureConversation("codex", path.join(root, "quote-order.jsonl"), "fixture");
-  const seat = { project: own, conversationId: conversation.id };
-  const clock = (minutes: number) => Date.parse(AT) + minutes * 60_000;
-  const older = "Use a plain text summary for decisions on this project.";
-  const newer = "Show decisions separately and include the date of the most recent change.";
-  try {
-    for (const [minutes, text] of [[1, older], [2, newer]] as const) {
-      setSystemTime(clock(minutes));
-      const key = "word-" + minutes;
-      const receipt = registry.holdDelivery(conversation.id, text, key, "text", [], null,
-        { operationId: "send-" + key, origin: { kind: "operator" } });
-      registry.recordDeliveryOutcome(receipt.id, "delivered");
-    }
-    const amend = (word: string) => leaveLessonForSeat(seat, {
-      operatorQuote: word, rewrite: { id: local, rule: word, why: "The operator changed the format for future decisions." },
-    }, new Date(clock(3)).toISOString(), findOperatorQuote);
-    expect(findOperatorQuote(own, conversation.id, older)?.at).toBe(new Date(clock(1)).toISOString());
-    expect(amend(newer).left[0]).toMatchObject({ id: local, action: "rewrite",
-      operatorReply: { before: ours, after: newer, quote: newer } });
-    const revision = copy.revision();
-    let refused: unknown;
-    try { amend(older); } catch (error) { refused = error; }
-    expect(refused).toMatchObject({ code: "OPERATOR_WORD_OLDER" });
-    expect(copy.revision()).toBe(revision);
-    expect(copy.get("r:" + local)).toMatchObject({ rule: newer, operatorWord: { at: new Date(clock(2)).toISOString() } });
-  } finally { setSystemTime(); }
+    expect(copy.get("r:" + local)).toMatchObject({ rule: ours });
+    for (const hidden of [ours, theirs, quote, "accepted-excerpt", chat.id]) expect(JSON.stringify(answer)).not.toContain(hidden);
+  }
 });
 
 const HISTORY_PROJECT = "legatus:fixture";

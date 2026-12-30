@@ -198,8 +198,10 @@ export interface RoleMemoryRule {
   situationMerge?: true;
   /** Original operator decisions incorporated through one or more merges. */
   acceptedDecisionIds?: string[];
-  /** Number of mergedFrom entries whose inherited decision IDs were recovered. */
+  /** Earlier builds counted form decisions only. Keep their cache separate. */
   decisionAncestrySize?: number;
+  /** Recovered ancestry including unchanged operator messages and quotes. */
+  operatorAncestrySize?: number;
   /** This rule includes a lesson prompted by an operator correction. */
   operatorCorrection?: true;
   /** Latest correction requiring review. Older rows used changedAt. */
@@ -281,6 +283,10 @@ export interface ScopeHistoryEntry {
   merged: { from: string; into: string; operatorCorrection?: boolean }[];
   archived: string[];
   restored?: string[];
+  /** A later link changes the surviving rule without rewriting its text. */
+  replacement?: { id: string; replaces: string };
+  /** The operator answered, or a project move redirected a related rule. */
+  linksChanged?: string[];
   rewritten?: { id: string; version: string }[];
   moved?: { id: string; from: string; to: string }[];
   split?: { id: string; parts: string[] }[];

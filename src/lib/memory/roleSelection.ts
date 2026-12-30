@@ -1,16 +1,17 @@
 import { createHash } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { initializeStateCollectionsAsync, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
-import { blockLayout, frozenBlock, renderLearnedRulesSelection } from "./roleRender";
+import { blockLayout, frozenBlock, renderLearnedRulesSelection, RULE_REPLACEMENT_NOTICE } from "./roleRender";
 import { canonicalScope, roleMemoryCollection, type learnedRulesSnapshot } from "./roleStore";
-import { heldBack, mergeSurvivor, ruleExpired } from "./roleConsolidate";
+import { heldBack, mergeSurvivor, replacementChain, ruleExpired } from "./roleConsolidate";
 import { launchRuleRows, scopeMembershipRows } from "./roleViewSource";
 import { localLeftOutLine, storedLeftOutLine } from "./leftOutRules";
 import type { MemoryEngineStart } from "./deliveryLedger";
 import type { RoleMemoryRule } from "./roleTypes";
 import metadata from "../../../package.json";
 import { frozenSwarmRule } from "./swarmPack";
-import { scopeKind } from "./roleScopes";
+import { scopeKind, scopeProject, scopeRole } from "./roleScopes";
+import { projectAliasKeys } from "@/lib/projects/aliases";
 import { swarmRulesEnabled } from "./settings";
 import { engineMemoryOff } from "./source";
 import { isSelectionEvidence, type SelectionEvidence } from "./roleSelectionProvider";
@@ -146,13 +147,9 @@ function successorOf(id: string, now: string, exceptions: ReadonlyMap<string, st
     const standing = ruleExpired(delivered, now) ? (delivered.covers ?? []).map(key => mergeSurvivor(key, lookup)).find(row => row?.state === "active" && !ruleExpired(row, now)) : undefined;
     return standing ? holding(standing.id) : null;
   }
-  const seen = new Set<string>();
-  let current = mergeSurvivor(id, lookup);
-  while (current && current.state === "archived" && current.reason === "contradicted" && current.against && !seen.has(current.id)) {
-    seen.add(current.id);
-    current = mergeSurvivor(current.against, lookup);
-  }
-  return seen.size && current?.state === "active" && current.id !== id && !ruleExpired(current, now) ? current.id : null;
+  const { replaced, current } = replacementChain(id, lookup);
+  if (current?.state !== "active" || current.id === id || ruleExpired(current, now)) return null;
+  return replaced.length || exceptions.has(current.id) ? holding(current.id) : null;
 }
 /** A resumed attempt keeps its first text; this one line tells it which of
  * those rules no longer hold. It is added to this start and never stored. */
@@ -161,8 +158,16 @@ function replacedNotice(scopes: readonly string[], entries: RoleMemorySelection[
   if (!entries.length) return "";
   // Reuse the exact rows read for withdrawal. Look up additional rules in a
   // single query, even when every standing rule needs an exception check.
-  const active = scopeMembershipRows(scopes.filter(scope => scopeKind(scope) !== "swarm")).flatMap(row => row.active);
-  for (const [id, row] of launchRuleRows(active.filter(id => !currentRows.has(id)))) currentRows.set(id, row);
+  // The receipt retains the original scope names. Only the live lookup
+  // follows a project across aliases, both before and after the stored join.
+  const members = scopes.flatMap(scope => {
+    const project = scopeProject(scope);
+    if (!project) return scopeKind(scope) === "swarm" ? [] : [scope];
+    const role = scopeRole(scope);
+    return projectAliasKeys(project).map(key => role ? `role:${key}:${role}` : `project:${key}`);
+  });
+  const active = new Set(scopeMembershipRows(members).flatMap(row => row.active));
+  for (const [id, row] of launchRuleRows([...active].filter(id => !currentRows.has(id)))) currentRows.set(id, row);
   const lookup = (id: string) => currentRows.get(id) ?? roleMemoryCollection()?.get(`r:${id}`);
   const exceptions = new Map<string, string>();
   for (const id of active) {
@@ -173,9 +178,9 @@ function replacedNotice(scopes: readonly string[], entries: RoleMemorySelection[
   const own = new Set(scopes.map(canonicalScope));
   const pairs = [...new Set(entries.map(([, id]) => id))].flatMap(id => {
     const successor = successorOf(id, now, exceptions, lookup), row = successor ? currentRows.get(successor) : undefined;
-    return row?.kind === "rule" && own.has(canonicalScope(row.scope)) ? [`${id} by ${successor}`] : [];
+    return row?.state === "active" && active.has(row.id) && own.has(canonicalScope(row.scope)) ? [`${id} by ${successor}`] : [];
   });
-  return pairs.length ? `\n\nReplaced since these rules were first given: ${pairs.join("; ")}. Follow the successor, and read it with search_memory by its id.` : "";
+  return pairs.length ? `\n\n${RULE_REPLACEMENT_NOTICE} ${pairs.join("; ")}. Follow the successor, and read it with search_memory by its id.` : "";
 }
 
 /** Prepare the full set only when there is no saved selection. Paired

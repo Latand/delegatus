@@ -33,13 +33,28 @@ export function inspectMemoryCopy(filename: string, now = Date.now(), settings =
     requireField(collections.length === 2 && collections.every(c => c.schema_version === 1));
     const overrides: { id: string; until: string; expired: boolean; covers: string[] }[] = [];
     const conflicts: { id: string; holdsOver: string[]; conflictsWith: string[] }[] = [];
+    const live = new Set<string>(), newerEvidence = new Set<string>(), merged = new Map<string, string>();
     let active = 0;
     const rules = db.query<Row, []>("SELECT row_key,value_json FROM state_rows WHERE collection='role_memory' AND row_key>'r:' AND row_key<'r;' ORDER BY row_key");
     for (const row of rules.iterate()) {
       const r = JSON.parse(row.value_json) as RoleMemoryRule;
       requireField(r.kind === "rule" && identifier(r.id) && row.row_key === "r:" + r.id && ["active", "archived", "merged"].includes(r.state));
+      // The older build understands accepted forms. It can change an
+      // unedited message decision or the active rule it was folded into.
+      if (r.versionOf) continue;
+      if (r.state === "merged") {
+        requireField(identifier(r.mergedInto));
+        merged.set(r.id, r.mergedInto!);
+      }
+      if (r.operatorWord !== undefined) {
+        requireField(typeof r.operatorWord?.at === "string" && Number.isFinite(Date.parse(r.operatorWord.at)));
+        newerEvidence.add(r.id);
+      }
+      if (r.source?.origin === "decision" && r.source.reviewId === undefined
+        && (r.wordingRevision ?? r.revisedBy)?.by !== "agent") newerEvidence.add(r.id);
       if (r.state !== "active") continue;
       active++;
+      live.add(r.id);
       const covers = ids(r.covers), conflictsWith = ids(r.conflictsWith), holdsOver = ids(r.holdsOver);
       if (r.expiresAt !== undefined || covers.length) {
         requireField(typeof r.expiresAt === "string" && Number.isFinite(Date.parse(r.expiresAt)));
@@ -48,6 +63,12 @@ export function inspectMemoryCopy(filename: string, now = Date.now(), settings =
       if (holdsOver.length || conflictsWith.length) conflicts.push({ id: r.id, holdsOver, conflictsWith });
     }
 
+    // Each merge edge is followed at most once, including malformed cycles.
+    for (const id of newerEvidence) {
+      const successor = merged.get(id);
+      if (successor) newerEvidence.add(successor);
+    }
+    const operatorWords = [...live].filter(id => newerEvidence.has(id));
     // Inventory all oversized selections. A terminal flag alone cannot prove
     // that nobody will resume a conversation. Include orphaned rows, too.
     const oversized: Array<Key & { bytes: number; pipeline: string; stage: string }> = [];
@@ -71,7 +92,8 @@ export function inspectMemoryCopy(filename: string, now = Date.now(), settings =
     }
     const rollout = readMemoryRollout(settings);
     return { rollout, inspectedAt: new Date(now).toISOString(), legacyBytes: LEGACY_BLOCK_BYTES, active, selections,
-      overrides, conflicts, oversized, needsReview: !!(overrides.length || conflicts.length || oversized.length || ["unreadable", "invalid"].includes(rollout.source)) };
+      overrides, conflicts, operatorWords, oversized,
+      needsReview: !!(overrides.length || conflicts.length || operatorWords.length || oversized.length || ["unreadable", "invalid"].includes(rollout.source)) };
   } finally { db.close(); }
 }
 

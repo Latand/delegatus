@@ -61,7 +61,7 @@ export function roleMemoryRollout() {
     // A fresh process using normal defaults has no change to report.
     // Removal of an observed settings file is a change and stays visible.
     if (current.source === "missing" && previous?.file !== file) return current;
-    console.warn(`[role-memory] rollout ${current.source} settings: temporary writes ${current.blockTemporary ? "paused" : "enabled"}, selection ${current.legacySelection ? "local BM25" : "all active"}`);
+    console.warn(`[role-memory] rollout ${current.source} settings: temporary writes paused for this release, selection ${current.legacySelection ? "local BM25" : "all active"}`);
   }
   return current;
 }

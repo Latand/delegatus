@@ -44,6 +44,33 @@ test("a rule the store drew is removed and put back through the route", async ()
   for (const ruleId of ["r_xyz", `${left!.id}0`, "rule"]) expect((await post({ project: PROJECT, ruleId, action: "delete" })).status).toBe(400);
 });
 
+test("the emergency switch blocks four operator mutations before any memory write", async () => {
+  const { roleMemoryCollection, deleteRule, restoreRule, revertRule } = await import("@/lib/memory/roleStore");
+  const { revertCuratorPass } = await import("@/lib/memory/curation/apply");
+  const project = "switch-trial", source = { project, pipelineId: "switch-test", stageId: "run", attempt: 1, roleId: "builder", fixRound: false, conversationId: "switch-test" };
+  recordLessonRequest({ ...source, at: "2026-10-07T12:00:00.000Z" });
+  const { id } = leaveLessons({ request: source, source, none: null, lessons: [{ scope: "role",
+    rule: "Check that the saved receipt is still available.", why: "The retained result was unavailable during recovery." }] }).left[0]!;
+  const previous = process.env.LLV_ROLE_MEMORY;
+  const before = JSON.stringify(roleMemoryCollection()!.snapshot());
+  const pass = "curate_" + "a".repeat(24);
+  try {
+    process.env.LLV_ROLE_MEMORY = "off";
+    for (const action of ["delete", "restore", "revert", "revert-pass"]) {
+      const reply = await post({ project, ruleId: action === "revert-pass" ? pass : id, action });
+      expect(reply.status).toBe(409);
+      expect(await reply.json()).toEqual({ error: "LESSON_SWITCHED_OFF" });
+    }
+    for (const write of [deleteRule, restoreRule, revertRule]) expect(() => write(id)).toThrow(/switched off/);
+    expect(() => revertCuratorPass(pass)).toThrow(/switched off/);
+    expect(JSON.stringify(roleMemoryCollection()!.snapshot())).toBe(before);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY;
+    else process.env.LLV_ROLE_MEMORY = previous;
+  }
+  expect(projectView(project).scopes.flatMap(scope => scope.active.map(rule => rule.id))).toContain(id);
+});
+
 test("the operator reverts a version through the existing route and versions stay out of Left", async () => {
   const source = { project: "route-versions", pipelineId: "route-versions", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_route_versions" };
   const why = "An earlier write used a receipt belonging to another owner.";

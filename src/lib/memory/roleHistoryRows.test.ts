@@ -595,6 +595,8 @@ const HISTORY_TOUCHES: Record<string, number> = {
   "src/lib/pipelines/engine.ts": 1,
   "src/lib/pipelines/git.ts": 1,
   "src/lib/pipelines/types.ts": 1,
+  // Native Codex thread events have their own history, separate from scope rows.
+  "src/lib/runtime/codexAppServerHost.ts": 6,
   "src/lib/runtime/contracts.ts": 1,
   "src/lib/transfer/exporter.ts": 1,
   "src/lib/transfer/importer.ts": 6,

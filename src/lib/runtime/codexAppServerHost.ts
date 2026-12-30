@@ -9,7 +9,7 @@ import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity"
 import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, type HostStopDiagnostic } from "./hostExit";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { engineMemoryOff } from "@/lib/memory/source";
-import { carriesRoleMemory, codexMemoryEvidence } from "./codexRoleMemory";
+import { carriesRoleMemory, CLEARED_ROLE_MEMORY, codexMemoryEvidence } from "./codexRoleMemory";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
 import type { LaunchedWorker } from "@/lib/agent/launchedWorker";
 import { codexNativeToolPolicy } from "@/lib/agent/operatorQuestionPolicy";
@@ -1940,8 +1940,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       options.assertCurrent?.();
       /* Before the queue's head can start a turn, so the first turn of this
          run already reads it. */
-      if (threadId && !clean && !options.socketOwner && carriesRoleMemory(learnedInstructions)) {
-        provisional.unconfirmedRoleMemory = !await provisional.refreshRoleMemory(learnedInstructions, resumedTurns(result).length > 0);
+      if (threadId && !clean && !options.socketOwner) {
+        // A switch or the withdrawal of the last rule can leave us with no
+        // block at all. Earlier model turns remain part of the thread.
+        const active = carriesRoleMemory(learnedInstructions) ? learnedInstructions : CLEARED_ROLE_MEMORY;
+        provisional.unconfirmedRoleMemory = !await provisional.refreshRoleMemory(active, resumedTurns(result).length > 0);
         if (provisional.unconfirmedRoleMemory) console.warn("[role-memory] Codex resume could not confirm the role memory block");
         options.assertCurrent?.();
       }
