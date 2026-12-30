@@ -228,11 +228,8 @@ interface DeferredStructuredStartup {
   conversationIds: ReadonlySet<string>;
   fencedReceipts: number;
   /** Rows held for their restart cut evidence, by the stamp last seen. */
-  held: Map<string, RestartCutStamp>;
+  held: Map<string, RestartCutStamp & { cap?: "pending" | "admitted" }>;
   retryHostKeys: ReadonlySet<string>;
-  /** The delay reached its cap with nothing moving, and pending work was
-      admitted to the held rows once. */
-  capAdmitted: boolean;
   message: string;
   delayMs: number;
   /** A row retry may add evidence while this re-probe is already scheduled. */
@@ -3533,7 +3530,7 @@ function startStructuredHostPass(
   resumeDeferred: ReadonlySet<string> | null = null,
   /** The re-probe of rows held for their restart cut evidence reached its
       cap: pending work may adopt them. */
-  admitHeldPendingWork = false,
+  admitHeldPendingWork: ReadonlyMap<string, RestartCutStamp> | null = null,
   rowRetry = false,
 ): Promise<AdoptedStructuredHost[]> {
   dependencies.assertActive?.();
@@ -3546,7 +3543,7 @@ function startStructuredHostPass(
     // then resume only if it left this deferral in place.
     const probe = resumeDeferred && !rowRetry ? deferredStartup : null;
     return state.pending.catch(() => {}).then(() => {
-      if (probe && deferredStartup !== probe) return [];
+      if (probe && (dependencies.signal?.aborted || deferredStartup !== probe)) return [];
       return startStructuredHostPass(dependencies, probe ? new Set(probe.hostKeys) : resumeDeferred, admitHeldPendingWork, rowRetry);
     });
   }
@@ -3556,6 +3553,7 @@ function startStructuredHostPass(
   current.recipientDependencies = dependencies;
   // Install before the generation read, which can itself await a host on Windows.
   current.pending = Promise.resolve().then(async () => {
+    dependencies.signal?.throwIfAborted();
     const budget = { signal: dependencies.signal, assertActive: dependencies.assertActive, deadline: performance.now() + STRUCTURED_STARTUP_PASS_DEADLINE_MS };
     const client = dependencies.client === undefined ? runtimeHostClient() : dependencies.client;
     const generation = await client?.startupGeneration?.() ?? null;
@@ -3657,7 +3655,7 @@ class StartupRowRetryJob {
         await rowRetries.clear(this.key, retryActive);
         return;
       }
-      await startStructuredHostPass(this.retryDependencies, new Set([this.key]), false, true);
+      await startStructuredHostPass(this.retryDependencies, new Set([this.key]), null, true);
     } catch (error) {
       try {
         releaseActive();
@@ -3684,7 +3682,7 @@ class StartupRowRetryJob {
 async function adoptStructuredHostsPass(
   dependencies: StructuredStartupDependencies,
   resumeDeferred: ReadonlySet<string> | null = null,
-  admitHeldPendingWork = false,
+  admitHeldPendingWork: ReadonlyMap<string, RestartCutStamp> | null = null,
   rowRetry = false,
   retryDependencies = dependencies,
   checkpoint: StartupPassCheckpoint | undefined,
@@ -3899,8 +3897,12 @@ async function adoptStructuredHostsPass(
   }
   /* A queued message's on-demand recovery waits for these rows as well, until
      the re-probe decides them or reaches its cap. */
-  for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
   const stamps = recognition.stamps;
+  const admitsPendingWork = (key: string) => {
+    const capped = admitHeldPendingWork?.get(key);
+    return capped !== undefined && capped.value === stamps.get(key)?.value;
+  };
+  for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitsPendingWork(key) });
   const nameUnresolvedRow = (key: string) => {
     const entry = recoveryBoundarySnapshot.entries[key];
     const conversation = registryConversationsForEntryKey(recoveryBoundarySnapshot, key).find(row =>
@@ -3954,7 +3956,7 @@ async function adoptStructuredHostsPass(
     console.error("[structured hosts] restart cut evidence moved after it was decided; holding the row", { key });
     withdrawMovedProposals(key, stamp);
     heldHostKeys.add(key);
-    holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
+    holdRestartCutRow(key, { admitPendingWork: admitsPendingWork(key) });
     nameUnresolvedRow(key);
     return true;
   };
@@ -4176,7 +4178,7 @@ async function adoptStructuredHostsPass(
         /* The stamp is compared before the claim and again on the claimed
            row, where nothing can write the evidence any more. Once the
            re-probe has reached its cap, pending work takes a held row. */
-        && (!evidenceMoved(entry) || (admitHeldPendingWork && eligible.pendingWork(entry)))
+        && (!evidenceMoved(entry) || (admitsPendingWork(sessionKeyId(entry.key)) && eligible.pendingWork(entry)))
         && eligible(entry);
     };
     const rows = await startupStructuredHostEntries(adoptionSnapshot, assertActive);
@@ -4962,13 +4964,20 @@ function rememberDeferredStructuredStartup(
   conversationIds: ReadonlySet<string>,
   fencedReceipts: number,
   held: Map<string, RestartCutStamp>,
-  capAdmitted: boolean,
+  admitted: ReadonlyMap<string, RestartCutStamp> | null,
   retryHostKeys: ReadonlySet<string>,
   preserveExisting = false,
 ): void {
   const previous = deferredStartup;
   const mergePrevious = preserveExisting && previous !== null;
-  const mergedHeld = mergePrevious ? new Map([...previous.held, ...held]) : held;
+  const mergedHeld: DeferredStructuredStartup["held"] = mergePrevious ? new Map([...previous.held, ...held]) : held;
+  // A full pass can replace a waiting cap probe. Only unchanged rows keep
+  // their admission, even when other rows restart the shared backoff.
+  for (const [key, stamp] of mergedHeld) {
+    const prior = previous?.held.get(key);
+    if (admitted?.get(key)?.value === stamp.value) stamp.cap = "admitted";
+    else if (prior?.value === stamp.value) stamp.cap = prior.cap;
+  }
   const mergedConversationIds = mergePrevious
     ? new Set([...previous.conversationIds, ...conversationIds]) : new Set(conversationIds);
   const mergedRetryHostKeys = mergePrevious
@@ -5004,7 +5013,7 @@ function rememberDeferredStructuredStartup(
   const state: DeferredStructuredStartup = mergePrevious ? previous : {
     hostKeys, pipelineHostKeys: mergedPipelineHostKeys, conversationIds: mergedConversationIds, fencedReceipts: mergedFencedReceipts,
     held: mergedHeld, retryHostKeys: mergedRetryHostKeys,
-    capAdmitted: capAdmitted || (sameEvidence && previous?.capAdmitted === true), message, delayMs,
+    message, delayMs,
   };
   if (mergePrevious) {
     state.hostKeys = hostKeys;
@@ -5013,14 +5022,16 @@ function rememberDeferredStructuredStartup(
     state.fencedReceipts = mergedFencedReceipts;
     state.held = mergedHeld;
     state.retryHostKeys = mergedRetryHostKeys;
-    state.capAdmitted = capAdmitted || previous.capAdmitted;
     state.message = message;
   }
   deferredStartup = state;
   /* Past the cap, pending work takes a row that still cannot be decided, on
      demand as well as in a pass. Automatic stage recovery still waits for
      the evidence to be resolved. */
-  if (!mergePrevious) setRestartCutHeldRows(mergedHeld.keys(), { admitPendingWork: state.capAdmitted });
+  if (!mergePrevious) {
+    setRestartCutHeldRows(mergedHeld.keys(), { admitPendingWork: true });
+    for (const [key, stamp] of mergedHeld) if (stamp.cap !== "admitted") holdRestartCutRow(key);
+  }
   if (!sameEvidence) console.error(`[structured hosts] ${message}; re-probing the evidence`, { hosts: hostKeys, nextProbeMs: state.delayMs });
   // A merged deferral already has a timer or a re-probe in flight.
   if (!mergePrevious) scheduleDeferredStartupReprobe(dependencies, registry, state);
@@ -5085,12 +5096,12 @@ function scheduleDeferredStartupReprobe(
   registry: AgentRegistry,
   state: DeferredStructuredStartup,
 ): void {
-  if (state.probeScheduled) return;
+  if (dependencies.signal?.aborted || state.probeScheduled) return;
   state.probeScheduled = true;
   const schedule = scheduleOutsidePass(dependencies);
   schedule(() => {
     /* A later pass replaced this deferral; its own timer carries it. */
-    if (deferredStartup !== state) return;
+    if (dependencies.signal?.aborted || deferredStartup !== state) return;
     state.probeScheduled = false;
     try { dependencies.assertActive?.(); } catch { return; }
     return reprobeDeferredStructuredStartup(dependencies, registry, state);
@@ -5140,7 +5151,7 @@ async function probeHeldRestartCutRows(
     const value = entry ? currentRestartCutStamp(stamp, entry) : "gone";
     if (value === stamp.value) continue;
     moved = true;
-    state.held.set(key, { ...stamp, value });
+    state.held.set(key, { ...stamp, value, cap: undefined });
   }
   const heldPaths = new Set([...state.held.values()].map((stamp) => stamp.path));
   const heldConversationIds = new Set<string>();
@@ -5197,9 +5208,15 @@ async function reprobeDeferredStructuredStartup(
       });
     }
   }
-  if (deferredStartup !== state) return;
+  if (dependencies.signal?.aborted || deferredStartup !== state) return;
   const atCap = state.held.size > 0 && !held.moved && state.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS;
-  const admitPendingWork = atCap && (!state.capAdmitted || held.queuedDelivery);
+  // Mark the stamps before waiting so a replacement can take over the probe.
+  if (atCap) {
+    for (const stamp of state.held.values()) {
+      if (!stamp.cap || held.queuedDelivery) stamp.cap = "pending";
+    }
+  }
+  const admitPendingWork = [...state.held.values()].some(stamp => stamp.cap === "pending");
   if (unchanged && !held.decidable && !admitPendingWork && state.retryHostKeys.size === 0) {
     state.delayMs = held.moved
       ? DEFERRED_STARTUP_REPROBE_INITIAL_MS
@@ -5208,8 +5225,10 @@ async function reprobeDeferredStructuredStartup(
     return;
   }
   try {
-    await startStructuredHostPass(dependencies, new Set(state.hostKeys), atCap);
+    const capped = new Map([...state.held].filter(([, stamp]) => stamp.cap));
+    await startStructuredHostPass(dependencies, new Set(state.hostKeys), capped);
   } catch (error) {
+    if (dependencies.signal?.aborted) return;
     console.error("[structured hosts] deferred adoption pass failed; re-probing", {
       error: error instanceof Error ? error.message : String(error),
     });

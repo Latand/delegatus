@@ -2645,7 +2645,9 @@ test("an undecided predecessor row is held out of adoption, listed by the deferr
   }
 });
 
-test.each(["succeeds", "fails", "replaces the deferral"] as const)("restart cut cap while a pending pass %s", async outcome => {
+test.each([
+  "succeeds", "fails", "replaces the deferral", "adds a held row", "sees a changed stamp", "is aborted", "resumes then aborts",
+] as const)("restart cut cap while a pending pass %s", async outcome => {
   const start = Date.parse("2026-11-17T12:00:00Z");
   setSystemTime(start);
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-cut-cap-"));
@@ -2658,7 +2660,9 @@ test.each(["succeeds", "fails", "replaces the deferral"] as const)("restart cut 
     engine: "claude", sessionId, status: "live", turn: "busy", activeTurnRef: "held-turn",
     transcriptRecords: recentClaudeRecords("tool-call"), transcriptSuffix: "\n{\"type\":\"assist",
   });
-  const replace = outcome === "replaces the deferral";
+  const replace = outcome === "replaces the deferral" || outcome === "adds a held row" || outcome === "sees a changed stamp";
+  const peer = ["f6000000", "0000", "4000", "8000", "000000000002"].join("-");
+  const lifetime = new AbortController();
   const ledger = createFakeDeliveryLedger();
   const host = Object.assign(new FakeEngineHost(ledger), {
     onStateChange: () => () => {}, setWriterFence: () => {}, onEvent: () => () => {},
@@ -2672,10 +2676,11 @@ test.each(["succeeds", "fails", "replaces the deferral"] as const)("restart cut 
       await release.promise;
       if (outcome === "fails") throw new Error("row retry failed");
     }
+    if (passes === 3 && outcome === "resumes then aborts") lifetime.abort();
     return replace && passes > 1 ? "successor" : "initial";
   };
   const boot = () => adoptStructuredHostsAtStartup({
-    registry, client, orchestratorSeats: () => [], resolveClaudeOwner: () => null,
+    registry, client, signal: lifetime.signal, orchestratorSeats: () => [], resolveClaudeOwner: () => null,
     pipelineEvidence: () => ({ settled: new Set(), deferred: new Set() }),
     schedule: (run, delay) => { timers.push({ run, delay }); return {}; },
     readHostTurnRecord: () => {
@@ -2692,7 +2697,6 @@ test.each(["succeeds", "fails", "replaces the deferral"] as const)("restart cut 
   let pending: Promise<unknown> | undefined, probe: void | Promise<void> = undefined;
   try {
     if (!replace) {
-      const peer = ["f6000000", "0000", "4000", "8000", "000000000002"].join("-");
       addStructuredRestartConversation(registry, directory, { sessionId: peer, status: "idle", turn: "terminal" });
       await startupRowRetries(registry).failed(`codex:${peer}`, "adoption-failed", start + 50_000);
     }
@@ -2722,20 +2726,45 @@ test.each(["succeeds", "fails", "replaces the deferral"] as const)("restart cut 
     expect(passes).toBe(2);
     expect(restartCutEvidenceHolds(hostKey)).toBe(true);
     expect(send).not.toHaveBeenCalled();
+    if (outcome === "is aborted") lifetime.abort();
+    if (outcome === "adds a held row" || outcome === "sees a changed stamp") {
+      const other = addStructuredRestartConversation(registry, directory, {
+        engine: "claude", sessionId: peer, status: "live", turn: "busy", activeTurnRef: "new-turn",
+        transcriptRecords: recentClaudeRecords("tool-call"), transcriptSuffix: "\n{\"type\":\"assist",
+      });
+      registry.holdDelivery(other.conversation.id, "still held", "peer-send", "text", [], null,
+        { operationId: "peer-send", kind: "send", policy: "queue" });
+    }
     release.resolve();
     await pending;
     await probe;
+    if (outcome === "is aborted" || outcome === "resumes then aborts") {
+      expect(passes).toBe(outcome === "is aborted" ? 2 : 3);
+      expect(adoptions).toBe(0);
+      expect(timers).toHaveLength(0);
+      expect(send).not.toHaveBeenCalled();
+      return;
+    }
     if (replace) {
       expect(passes).toBe(2);
       expect(adoptions).toBe(0);
-      expect(timers.map(timer => timer.delay)).toEqual([30_000]);
-      setSystemTime(Date.now() + 30_000);
+      const delay = outcome === "replaces the deferral" ? 30_000 : 1_000;
+      expect(timers.map(timer => timer.delay)).toEqual([delay]);
+      if (outcome === "sees a changed stamp") fs.appendFileSync(artifactPath, "a");
+      setSystemTime(Date.now() + delay);
       await timers.shift()!.run();
+      if (outcome === "sees a changed stamp") {
+        expect(restartCutEvidenceHolds(hostKey)).toBe(true);
+        expect(adoptions).toBe(0);
+        expect(timers.map(timer => timer.delay)).toEqual([1_000]);
+        return;
+      }
+      if (outcome === "adds a held row") expect(restartCutEvidenceHolds(`claude:${peer}`)).toBe(true);
     }
     expect(restartCutEvidenceHolds(hostKey)).toBe(false);
     expect(adoptions).toBe(1);
     expect(passes).toBe(3);
-    expect(timers.map(timer => timer.delay)).toEqual(outcome === "fails" ? [2_000] : []);
+    expect(timers.map(timer => timer.delay)).toEqual(outcome === "fails" ? [2_000] : outcome === "adds a held row" ? [1_000] : []);
     projectHostedRestart(journal, "claude", conversation.id, sessionId, directory, artifactPath);
     await drainHeldDeliveries(conversation.id, {
       deliver: async ({ delivery, path, clientMessageId }) => await deliverHeldStructuredMessage({
