@@ -246,6 +246,38 @@ test("while the first profile answer is pending the summary reads, offers no Sum
   }
 });
 
+for (const code of ["size", "account"] as const) {
+  test(`failed summary (${code}) only offers retry for a recoverable error`, async () => {
+    setLocale("en");
+    const originalFetch = globalThis.fetch;
+    const rules = sampleMemory();
+    const view = profileView(rules, "en", "sample", null);
+    view.run = { state: "failed", startedAt: "2026-01-01", errors: [{ scope: "overall", code }] };
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    globalThis.fetch = Object.assign(async () => Response.json(view), { preconnect: originalFetch.preconnect });
+    try {
+      flushSync(() => root.render(<Column rules={rules} />));
+      await tick(); await tick(); await tick();
+      const button = container.querySelector("[data-profile-summarize]");
+      const alert = container.querySelector('[role="alert"]');
+      if (code === "size") {
+        const notice = container.querySelector('[role="status"]');
+        expect(notice?.textContent).toBe("Summary updates are being rebuilt. You can still read the rules below.");
+        expect(notice?.classList.contains("text-muted")).toBe(true);
+        expect(alert).toBeNull();
+        expect(button).toBeNull();
+      } else {
+        expect(alert?.classList.contains("text-danger")).toBe(true);
+        expect(button?.textContent).toBe(translate("en", "memoryProfile.retry"));
+      }
+    } finally {
+      flushSync(() => root.unmount());
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
 test("a refused first profile read ends the reading state, shows the error with a way to try again, and sends no summarization", async () => {
   setLocale("en");
   const originalFetch = globalThis.fetch;
