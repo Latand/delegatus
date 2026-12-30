@@ -36,6 +36,10 @@ export const hasHistoryMedia = (request: Pick<MediaRequest, "features" | "delive
 export const hasVideoMedia = (request: Pick<MediaRequest, "features">) => hasInboundMedia(request) && request.features?.includes(RELAY_MEDIA_VIDEO) === true;
 export const hasLargeMedia = (request: Pick<MediaRequest, "features">) => hasVideoMedia(request) && request.features?.includes(RELAY_MEDIA_LARGE) === true;
 export const isVideoMedia = (media: Pick<InputMedia, "kind" | "mime_type">) => media.kind === "video" || media.kind === "document" && isInboundVideo(media.mime_type);
+/** Use the same response type for download and seed eligibility after descriptor validation. */
+export const inboundMediaMime = (media: InputMedia, features?: string[]) =>
+  media.kind === "document" && features?.includes(RELAY_MEDIA_ANY_DOCUMENT) || isVideoMedia(media)
+    ? baseMime(media.mime_type) : media.mime_type;
 /** Per-file ceiling: large media lifts it for video originals only. Every other
  * item, and every video without large media, keeps the Bot API's 20 MiB. */
 export const maxInputMediaFileBytes = (media: Pick<InputMedia, "kind" | "mime_type">, features?: string[]) =>
@@ -128,5 +132,5 @@ export function admittedSeedMedia(request: MediaRequest, args: Record<string, un
   const refs = args.seed_media_refs;
   if (!hasInboundMedia(request) || !request.features?.includes("requester_context") || !Array.isArray(refs) || refs.length < 1 || refs.length > 10 || new Set(refs).size !== refs.length) return false;
   const media = validateMediaInput(request);
-  return refs.every(ref => typeof ref === "string" && validId(ref) && (returnedImageRefs ? returnedImageRefs.has(ref) : media.some(item => item.ref === ref && item.availability === "ready" && isInboundImage(item.mime_type) && Date.parse(item.expires_at ?? "") > now)));
+  return refs.every(ref => typeof ref === "string" && validId(ref) && (returnedImageRefs ? returnedImageRefs.has(ref) : media.some(item => item.ref === ref && item.availability === "ready" && isInboundImage(inboundMediaMime(item, request.features)) && Date.parse(item.expires_at ?? "") > now)));
 }

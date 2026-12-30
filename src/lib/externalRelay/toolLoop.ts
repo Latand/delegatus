@@ -160,8 +160,11 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
       if (seeds) throw new ExternalRelayError("lease_lost", 409);
     }
     lease.signal.throwIfAborted();
+    let seedDispatched = false;
     const seedDenied = (output: string): LoopResolution => {
       if (output === "lease_lost") throw new ExternalRelayError("lease_lost", 409);
+      // Release the action's reservation only before its first POST.
+      if (!seedDispatched) sent--;
       return { result: null, code: "invalid_arguments", output, refusedBeforeExecution: true };
     };
     // Without a collector, admittedSeedMedia checks the original expiry directly.
@@ -308,7 +311,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
             if (reconciling && now() >= receiptDeadline) throw new ExternalRelayError("verification_deadline", 409);
           }, prepareBody: () => {
             checkSeeds();
-            if (action && seeds) markSent();
+            if (action && seeds) { seedDispatched = true; markSent(); }
             return body;
           } });
         if (reconciling && now() >= receiptDeadline) return unknown(lastUnknown);

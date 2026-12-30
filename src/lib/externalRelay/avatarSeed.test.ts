@@ -169,24 +169,30 @@ for (const [name, example] of Object.entries(fixture.examples)) test(`service av
 });
 
 async function continued(options: {
-  availability?: "too_large" | "unsupported_type"; expired?: boolean; corrupt?: boolean;
+  availability?: "too_large" | "unsupported_type"; expired?: boolean; corrupt?: boolean; document?: boolean;
   deny?: boolean; expireOnDownload?: boolean; expireBeforeSend?: "photo" | "request";
   stop?: "ack" | "lease" | "before download" | "adapter revocation" | "during download";
 } = {}) {
-  const input = request();
+  let input = request();
   input.features!.push("relay_history_media");
   input.input.tools = [{ name: "generate_image", summary: "Edit an image", mode: "direct", effect: "action",
     parameters: fixture.examples.edit_image.parameters }];
   const png = await (await import("sharp")).default({ create: { width: 3, height: 2, channels: 3, background: "blue" } }).png().toBuffer();
   let time = Date.parse("2026-10-19T12:00:00Z");
   const now = () => time;
-  const image = (index: number) => ({ ...photo(index), mime_type: "image/png", byte_size: png.length,
+  const image = (index: number) => ({ ref: ref(index), kind: "photo" as const, availability: "ready" as const, mime_type: "image/png", byte_size: png.length,
     expires_at: new Date(time + 60_000).toISOString() });
   const first = { ...input.input.conversation[0]!, id: "first", media: [
     { ...image(1), availability: options.availability ?? "ready" as const }, image(2),
   ] };
   const last = input.input.conversation[0]!;
   input.input.conversation = [first, { ...last, id: "middle" }, last];
+  if (options.document) {
+    input.features!.push("relay_media_any_document");
+    last.reply_to = first.id;
+    input.input.conversation[0]!.media = [{ ...image(1), kind: "document", mime_type: "Image/PNG" }];
+    input = requestSchema.parse(input);
+  }
   let allowed = true, mediaAllowed = true, adapterAllowed = true;
   const downloads: string[] = [], actions: unknown[] = [];
   const server = await startTestRelay((req, body) => {
@@ -227,7 +233,7 @@ async function continued(options: {
   }, { now }, async () => allowed && adapterAllowed, media);
   await adapter.op({ op: "describe", names: ["generate_image"] }, 1000);
   if (options.expired) time += 60_000;
-  return { downloads, actions, media, inbound,
+  return { downloads, actions, media, inbound, input, now,
     avatar: () => media.collect([{ tool: "get_profile_photo", round: 1, status: "ok", truncated: false, output: JSON.stringify({ media: [image(3)] }) }]),
     call: (seed_media_refs: string[]) => adapter.op({ op: "call", calls: [{ tool: "generate_image", arguments: { seed_media_refs } }] }, 5000),
     close: async () => { await adapter.dispose(); await server.close(); await fs.rm(directory, { recursive: true, force: true }); } };
@@ -248,6 +254,22 @@ test("turn three downloads only the named turn-one photo and sends it with the c
   } finally { await f.close(); }
 });
 
+for (const use of ["seed", "attachment"]) test(`a seen reply-to Image/PNG document supports ${use} use`, async () => {
+  const f = await continued({ document: true });
+  try {
+    expect(f.downloads).toEqual([]);
+    if (use === "seed") {
+      expect(await f.call([ref(1)])).toMatchObject({ actionSent: true, results: [{ status: "ok" }] });
+      expect(f.actions).toHaveLength(1);
+    } else {
+      await f.media.prepareAttachments([ref(1)], () => {}, () => true);
+    }
+    expect(f.media.attachment(ref(1))).toMatchObject({ mime_type: "image/png", kind: "document" });
+    expect(f.downloads).toEqual([ref(1)]);
+    expect(admittedSeedMedia(f.input, { seed_media_refs: [ref(1)] }, undefined, f.now())).toBe(true);
+  } finally { await f.close(); }
+});
+
 test("a continued turn with no image tool leaves seen photos on the service", async () => {
   const f = await continued();
   try { expect(f.downloads).toEqual([]); expect(f.actions).toEqual([]); } finally { await f.close(); }
@@ -263,7 +285,7 @@ for (const [reason, options, downloads] of [
   const f = await continued(options);
   try {
     const reply = await f.call([ref(1)]);
-    expect(reply).toMatchObject({ actionSent: false, results: [{ status: "denied", output: reason, refused_before_execution: true }] });
+    expect(reply).toMatchObject({ actionSent: false, callsLeft: 16, results: [{ status: "denied", output: reason, refused_before_execution: true }] });
     expect(JSON.stringify(reply)).not.toContain("may hide");
     expect(f.actions).toEqual([]); expect(f.downloads).toHaveLength(downloads);
     expect(f.media.seedRefs.has(ref(1))).toBe(false);
@@ -292,7 +314,7 @@ for (const expiry of ["request", "photo"] as const)
       expect(JSON.stringify(reply)).not.toContain("may hide");
       expect(reply).toMatchObject(expiry === "request"
         ? { status: "relay_tools_unavailable", actionSent: false, results: [] }
-        : { actionSent: false, results: [{ status: "denied", output: "media_ref_expired", refused_before_execution: true }] });
+        : { actionSent: false, callsLeft: 16, results: [{ status: "denied", output: "media_ref_expired", refused_before_execution: true }] });
     } finally { await f.close(); }
   });
 

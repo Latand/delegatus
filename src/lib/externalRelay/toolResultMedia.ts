@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ExternalRelayError } from "./client";
 import { prepareInboundMedia, previewImageContent, type InboundFile } from "./mediaInput";
-import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, maxInputMediaTotalBytes, normalizeInputMediaDescriptor, validateMediaInput, type InputMedia, type MediaRequest } from "./mediaInputValidation";
+import { hasInboundMedia, hasVideoMedia, inboundMediaMime, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, maxInputMediaTotalBytes, normalizeInputMediaDescriptor, validateMediaInput, type InputMedia, type MediaRequest } from "./mediaInputValidation";
 import type { PairedRelay } from "./store";
 import { canonical, type ToolProjection } from "./toolLoop";
 
@@ -63,16 +63,18 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
   // above. Fetching one uses no additional tool-result slot.
   const originals = new Map(initial.map(item => [item.ref, item]));
   const pending = new Map<string, Promise<void>>();
+  const lateRefusals = new Map<string, string>();
   function refusal(ref: string) {
     const item = originals.get(ref);
     if ((expiry.get(ref) ?? Infinity) <= now()) return "media_ref_expired";
     const skipped = inbound?.skipped?.find(row => row.ref === ref);
     if (skipped) return skipped.reason;
+    if (lateRefusals.has(ref)) return lateRefusals.get(ref);
     if (item && item.availability !== "ready") return item.availability === "unsupported_type" ? "unsupported_media_type" : item.availability;
   }
   function deferred(ref: string) {
     const item = originals.get(ref);
-    return item?.availability === "ready" && isInboundImage(item.mime_type) && !availableFiles.has(ref) && !refusal(ref);
+    return item?.availability === "ready" && isInboundImage(inboundMediaMime(item, request.features)) && !availableFiles.has(ref) && !refusal(ref);
   }
   async function download(ref: string, authorize: () => void, authorizeDownload?: () => Promise<void>) {
     const source = inbound;
@@ -88,6 +90,8 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
       ...options, seenMessageIds: undefined, skipRejected: false, authorize: guard, authorizeDownload,
     }).catch(error => {
       guard();
+      if (error instanceof ExternalRelayError && (error.code === "too_large" || error.code === "unsupported_media_type"))
+        lateRefusals.set(ref, error.code);
       if (error instanceof ExternalRelayError && error.code !== "lease_lost" && !safeCauses.has(error.code))
         throw new ExternalRelayError("media_ref_unavailable", 422);
       throw error;
@@ -144,6 +148,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
       }
       inboundRefs.clear();
       for (const file of next.files) {
+        lateRefusals.delete(file.ref);
         inboundRefs.add(file.ref); availableFiles.set(file.ref, file);
         if (isInboundImage(file.mime_type)) seedRefs.add(file.ref);
       }
@@ -320,6 +325,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
       return disposing ??= (async () => {
       disposed = true; lifetime.abort();
       await Promise.allSettled(pending.values());
+      lateRefusals.clear();
       previews.clear(); seedRefs.clear(); frameRefs.clear(); videoRefs.clear(); availableFiles.clear(); seen.clear(); outcomes.clear(); expiry.clear(); files.length = 0;
       for (const prepared of owned.splice(0)) await prepared.dispose();
       })();

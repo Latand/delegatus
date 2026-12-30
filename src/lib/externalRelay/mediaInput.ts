@@ -12,7 +12,7 @@ import { reserveDiskSpace } from "./diskBudget";
 import type { FileHandle } from "node:fs/promises";
 import type { PairedRelay } from "./store";
 
-import { hasLargeMedia, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, maxInputMediaTotalBytes, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type MediaRequest } from "./mediaInputValidation";
+import { hasLargeMedia, inboundMediaMime, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, maxInputMediaTotalBytes, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type MediaRequest } from "./mediaInputValidation";
 export { hasInboundMedia, validateMediaInput } from "./mediaInputValidation";
 const MiB = 1024 * 1024;
 // A 1 MiB claim can expand sevenfold through prompt '<' escaping and JSONL
@@ -251,8 +251,7 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
     const video = isVideoMedia;
     const large = hasLargeMedia(request);
     const totalLimit = maxInputMediaTotalBytes(request.features);
-    const mimeOf = (media: (typeof refs)[number]) => anyDocument && media.kind === "document" || video(media)
-      ? media.mime_type!.split(";")[0]!.trim().toLowerCase() : media.mime_type!;
+    const mimeOf = (media: (typeof refs)[number]) => inboundMediaMime(media, request.features)!;
     const basenames = new Map(refs.filter(media => media.availability === "ready").map((media, index) => [media.ref,
       anyDocument && media.kind === "document" && media.filename ? boundedBasename(documentBasename(media.filename))
         : `${index}${Object.hasOwn(extensions, media.mime_type!) ? extensions[media.mime_type!] : video(media) ? videoExtensions[mimeOf(media)] ?? ".video" : ".bin"}`]));

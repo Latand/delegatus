@@ -126,6 +126,22 @@ test.each(["not_found", "protected", "too_large", "unsupported_media_type"])("do
   } finally { await f.close(); }
 });
 
+for (const reason of ["too_large", "unsupported_media_type", "media_unavailable"])
+  test(`repeated attachment resolution after a late ${reason} refusal`, async () => {
+    const input = request(), item = photo();
+    input.input.conversation[0]!.media = [item];
+    const f = await harness(input, () => reason === "media_unavailable"
+      ? { status: 422, body: { error: { code: reason } } }
+      : { raw: Buffer.alloc(item.byte_size), headers: { "content-type": "image/png",
+        "content-length": String(reason === "too_large" ? MAX_INPUT_MEDIA_FILE_BYTES + 1 : item.byte_size) } });
+    try {
+      for (let revision = 0; revision < 2; revision++)
+        await expect(f.media.prepareAttachments([item.ref], () => {}, () => true)).rejects.toMatchObject({ code: reason });
+      expect(f.downloads).toHaveLength(reason === "media_unavailable" ? 2 : 1);
+      if (reason !== "media_unavailable") expect(f.media.seedRefusal(item.ref)).toBe(reason);
+    } finally { await f.close(); }
+  });
+
 test("inbound and attempted tool downloads share the byte limit", async () => {
   const input = request();
   input.input.conversation[0]!.media = Array.from({ length: 10 }, (_, i) =>
