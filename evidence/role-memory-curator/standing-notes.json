@@ -1,0 +1,724 @@
+{
+  "driver": "src/components/kanban/kanbanBoard.browser.test.tsx",
+  "viewports": [
+    390,
+    600,
+    768,
+    1024,
+    1440
+  ],
+  "themes": [
+    "light",
+    "dark"
+  ],
+  "languages": [
+    "uk",
+    "en"
+  ],
+  "source": "synthetic",
+  "cases": {
+    "seat-tick-note-origins": [
+      {
+        "label": "1024-en-dark-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-en-dark-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-en-dark-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-en-dark-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "1024-en-light-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-en-light-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-en-light-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-en-light-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "1024-uk-dark-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-uk-dark-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-uk-dark-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-uk-dark-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "1024-uk-light-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-uk-light-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-uk-light-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1024-uk-light-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "1440-en-dark-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-en-dark-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-en-dark-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-en-dark-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "1440-en-light-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-en-light-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-en-light-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-en-light-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "1440-uk-dark-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-uk-dark-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-uk-dark-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-uk-dark-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "1440-uk-light-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-uk-light-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-uk-light-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "1440-uk-light-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "390-en-dark-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-en-dark-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-en-dark-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-en-dark-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 4,
+        "faults": []
+      },
+      {
+        "label": "390-en-light-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-en-light-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-en-light-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-en-light-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 4,
+        "faults": []
+      },
+      {
+        "label": "390-uk-dark-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-uk-dark-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-uk-dark-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-uk-dark-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 4,
+        "faults": []
+      },
+      {
+        "label": "390-uk-light-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-uk-light-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-uk-light-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "390-uk-light-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 4,
+        "faults": []
+      },
+      {
+        "label": "600-en-dark-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-en-dark-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-en-dark-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-en-dark-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 3,
+        "faults": []
+      },
+      {
+        "label": "600-en-light-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-en-light-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-en-light-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-en-light-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 3,
+        "faults": []
+      },
+      {
+        "label": "600-uk-dark-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-uk-dark-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-uk-dark-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-uk-dark-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 3,
+        "faults": []
+      },
+      {
+        "label": "600-uk-light-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-uk-light-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-uk-light-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 44
+      },
+      {
+        "label": "600-uk-light-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 3,
+        "faults": []
+      },
+      {
+        "label": "768-en-dark-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-en-dark-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-en-dark-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-en-dark-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "768-en-light-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-en-light-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-en-light-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 51.703125,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-en-light-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "768-uk-dark-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-uk-dark-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-uk-dark-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-uk-dark-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      },
+      {
+        "label": "768-uk-light-all",
+        "rows": 4,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-uk-light-conclusions",
+        "rows": 3,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-uk-light-details",
+        "rows": 5,
+        "faults": [],
+        "pageOverflow": 0,
+        "minButtonWidth": 64.140625,
+        "minButtonHeight": 28
+      },
+      {
+        "label": "768-uk-light-origins",
+        "visible": [
+          true,
+          true
+        ],
+        "overflow": 0,
+        "scrollOverflow": 0,
+        "lines": 5,
+        "faults": []
+      }
+    ]
+  },
+  "sourceLength": 200
+}

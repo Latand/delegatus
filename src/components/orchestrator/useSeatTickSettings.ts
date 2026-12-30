@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
 import type { SeatNoteRemoval } from "@/lib/monitor/seatTickInstructions";
+import type { SeatTickNoteLineRemoval } from "@/lib/monitor/seatTickNote";
 
 /**
  * One project's seat tick settings, read and written through the one route
@@ -45,6 +46,8 @@ export interface SeatTickChange {
   clearUnknownInstructions?: boolean;
   replaceOtherInstructions?: boolean;
   removeSeatNotes?: SeatNoteRemoval[];
+  /** Lines of the standing monitor note, removed at once (#5047). */
+  removeNoteLines?: SeatTickNoteLineRemoval[];
   /** Orders to end, by id (docs/design/operator-decisions-table.md §3.9). */
   strikeOrders?: string[];
   untilMinutes?: number | null;
