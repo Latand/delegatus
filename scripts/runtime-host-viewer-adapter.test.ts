@@ -2171,6 +2171,29 @@ exit 1
   expect(result.dockerCalls).toContain("container rm -f viewer-obsolete");
 });
 
+test.each(["exited", "running", "replaced"] as const)("retention checks the managed rollback container before stopping it (%s)", async state => {
+  const id = "d".repeat(64);
+  const previous = { ...release, hotStateBackend: HOT_STATE_BACKEND, container: "viewer-rollback", image: "viewer:rollback" };
+  const inspection = { id, revision: previous.revision, managed: "1", startedAt: "2026-01-01T00:00:00Z",
+    image: state === "replaced" ? "viewer:other" : previous.image, status: state === "replaced" ? "running" : state };
+  const result = await runAction({
+    action: "retain-only", input: { releases: [release, previous] },
+    dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$1 $2" in
+  "container ls") echo viewer-rollback ;;
+  "container inspect") echo '${JSON.stringify(inspection)}' ;;
+  "container stop") exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+  });
+  expect(result.code).toBe(state === "replaced" ? 1 : 0);
+  expect(result.dockerCalls.filter(call => call.startsWith("container stop"))).toEqual(
+    state === "running" ? [`container stop --time 10 ${id}`] : [],
+  );
+});
+
 test("managed retention prunes the install builder at the successful build cutoff and protects both release IDs", async () => {
   const { releaseBuilderName, viewerCandidateContainerName, viewerCandidateImageName } = await import("../src/runtime-host/deploymentArtifacts");
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-release-retention-"));
@@ -3245,44 +3268,58 @@ exit 1
   }
 });
 
-test.each(["acknowledged", "late", "refused", "wait-timeout", "wait-refused", "fence-expired"] as const)(
-  "managed Viewer stop handles %s without issuing another stop", async scenario => {
-    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-stop-"));
+test.each([
+  { stop: "ok", wait: null, failure: null },
+  { stop: "refused", wait: null, failure: "stop refused" },
+  { stop: "timeout", wait: "ok", failure: null },
+  { stop: "timeout", wait: "timeout", failure: "timed out waiting for Docker" },
+  { stop: "timeout", wait: "refused", failure: "wait refused" },
+  { stop: "timeout", wait: null, failure: "fence expired" },
+])("managed Viewer stop $stop and confirmation $wait ($failure)", async ({ stop, wait, failure }) => {
+  const id = "a".repeat(64);
+  const calls: string[][] = [];
+  const stopped = stopManagedViewer(id, ceiling => {
+    if (calls.length && !wait) throw new Error("fence expired");
+    return Math.min(ceiling, 25_000 - calls.length * 20_000);
+  }, async (argv, options) => {
+    calls.push(argv);
+    expect(options?.timeoutMs).toBe(calls.length === 1 ? 20_000 : 5_000);
+    const outcome = calls.length === 1 ? stop : wait;
+    return { code: outcome === "ok" ? 0 : 1, timedOut: outcome === "timeout",
+      stdout: argv[2] === "wait" ? "137" : id, stderr: outcome === "refused" ? argv[2] + " refused" : "" };
+  });
+  if (failure) await expect(stopped).rejects.toThrow(failure);
+  else await stopped;
+  const commands = [["docker", "container", "stop", "--time", "5", id]];
+  if (wait) commands.push(["docker", "container", "wait", id]);
+  expect(calls).toEqual(commands);
+});
+
+test.each(["refused", "uncertain", "lost-response"] as const)(
+  "a rollback retry observes the original managed stop (%s)", async fault => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-stop-recovery-"));
     mirrorSandboxes.push(sandbox);
-    const log = path.join(sandbox, "calls");
-    const id = "a".repeat(64);
-    // Model a Docker daemon which has accepted the request but whose CLI
-    // connection outlives the adapter's first deadline.
-    fs.writeFileSync(path.join(sandbox, "docker"), `#!/bin/sh
-echo "$*" >> "\${0%/*}/calls"
-case "${scenario}:$2" in
-  acknowledged:stop) exit 0 ;;
-  refused:stop) echo 'stop refused' >&2; exit 1 ;;
-  *:stop|wait-timeout:wait) exec sleep 60 ;;
-  wait-refused:wait) echo 'wait refused' >&2; exit 1 ;;
-  late:wait) echo 137 ;;
-  *) exit 2 ;;
-esac
-`, { mode: 0o755 });
-    const previous = process.env.PATH;
-    process.env.PATH = `${sandbox}:${previous}`;
-    try {
-      let calls = 0;
-      const stopped = stopManagedViewer(id, ceiling => {
-        if (++calls === 2 && scenario === "fence-expired") throw new Error("fence expired");
-        return Math.min(ceiling, 500);
-      });
-      if (scenario === "refused") await expect(stopped).rejects.toThrow("stop refused");
-      else if (scenario === "wait-timeout") await expect(stopped).rejects.toThrow("timed out waiting for Docker");
-      else if (scenario === "wait-refused") await expect(stopped).rejects.toThrow("wait refused");
-      else if (scenario === "fence-expired") await expect(stopped).rejects.toThrow("fence expired");
-      else await stopped;
-      const commands = [`container stop --time 5 ${id}`];
-      if (scenario === "late" || scenario.startsWith("wait-")) commands.push(`container wait ${id}`);
-      expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual(commands);
-    } finally {
-      process.env.PATH = previous;
-    }
+    const receipt = path.join(sandbox, "stop.json");
+    const id = "d".repeat(64);
+    const calls: string[][] = [];
+    let retry = false;
+    const attempt = () => stopManagedViewer(id, ceiling => ceiling, async argv => {
+      calls.push(argv);
+      if (argv[2] === "wait" && retry) return { code: 0, timedOut: false, stderr: "", stdout: "137" };
+      if (fault === "lost-response") throw new Error("connection lost");
+      return { code: 1, timedOut: fault === "uncertain", stderr: "stop refused", stdout: "" };
+    }, receipt);
+    await expect(attempt()).rejects.toThrow(fault === "refused" ? "stop refused"
+      : fault === "uncertain" ? "timed out waiting" : "connection lost");
+    retry = true;
+    if (fault === "refused") await expect(attempt()).rejects.toThrow("refused");
+    else await attempt();
+    expect(calls.filter(args => args[2] === "stop")).toHaveLength(1);
+    expect(calls.filter(args => args[2] === "wait")).toHaveLength(fault === "uncertain" ? 2 : fault === "refused" ? 0 : 1);
+    expect(calls.every(args => args.at(-1) === id)).toBe(true);
+    await expect(stopManagedViewer("e".repeat(64), ceiling => ceiling, async () => {
+      throw new Error("a replacement must never reach Docker");
+    }, receipt)).rejects.toThrow("rollback stop identity changed");
   },
 );
 
