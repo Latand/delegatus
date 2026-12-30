@@ -192,6 +192,32 @@ const TERMINAL_RECONCILIATION_PAGE_SIZE = 16;
 const TERMINAL_ACKNOWLEDGEMENT_BATCH_SIZE = 128;
 const TERMINAL_RECONCILIATION_SETTLEMENT_BATCH_SIZE = 256;
 
+/** A retained native queue can reach its first dispatch during reconnect,
+ * before this controller registers the host. Use the same live account and
+ * task checks there as for a delivery through the registered adapter. */
+export function assertConversationDispatchAllowed(registry: AgentRegistry, conversationId: string): void {
+  assertPipelineTurnAllowed(conversationId, registry);
+  const conversation = registry.conversation(conversationId as ViewerConversationId);
+  try {
+    assertProactiveTaskExecution(proactiveConversationTaskIds([conversationId], registry), undefined,
+      () => proactiveConversationContext(conversationId, registry, {
+        id: conversation?.generations.at(-1)?.accountId ?? null,
+        engine: conversation?.engine as "claude" | "codex",
+        model: conversation?.generations.at(-1)?.launchProfile.model,
+      }));
+  } catch (error) {
+    if (error instanceof ProactiveExecutionFenced) throw new StructuredSendRefusedError(error.message);
+    throw error;
+  }
+  if (conversation?.engine !== "codex") return;
+  const accountId = conversation.generations.at(-1)?.accountId;
+  const observation = registry.quotaObservations("codex").find(item => item.accountId === accountId);
+  if (accountCreditGuardBlock("codex", accountId, observation?.limits)
+    && !turboCreditExemptFor(conversationProjectKey(conversation.projectOwnership, conversation.generations.at(-1)?.launchProfile), accountId)) {
+    throw new StructuredSendRefusedError("Codex paid-credit guard reached; continue on an allowed account with capacity");
+  }
+}
+
 /* Next standalone can evaluate instrumentation and route handlers in separate
    bundle realms inside one Node process. Realm-local globals cannot carry the
    controller registration between those bundles. The injected `process`
@@ -1155,26 +1181,7 @@ export async function bindStructuredDeliveryQueue(
         throw new StructuredDispatchDeferredError("recipient startup authority changed before dispatch");
       }
     }
-    assertPipelineTurnAllowed(conversationId, registry);
-    const conversation = registry.conversation(conversationId as ViewerConversationId);
-    try {
-      assertProactiveTaskExecution(proactiveConversationTaskIds([conversationId], registry), undefined,
-        () => proactiveConversationContext(conversationId, registry, {
-          id: conversation?.generations.at(-1)?.accountId ?? null,
-          engine: conversation?.engine as "claude" | "codex",
-          model: conversation?.generations.at(-1)?.launchProfile.model,
-        }));
-    } catch (error) {
-      if (error instanceof ProactiveExecutionFenced) throw new StructuredSendRefusedError(error.message);
-      throw error;
-    }
-    if (conversation?.engine !== "codex") return;
-    const accountId = conversation.generations.at(-1)?.accountId;
-    const observation = registry.quotaObservations("codex").find(item => item.accountId === accountId);
-    if (accountCreditGuardBlock("codex", accountId, observation?.limits)
-      && !turboCreditExemptFor(conversationProjectKey(conversation.projectOwnership, conversation.generations.at(-1)?.launchProfile), accountId)) {
-      throw new StructuredSendRefusedError("Codex paid-credit guard reached; continue on an allowed account with capacity");
-    }
+    assertConversationDispatchAllowed(registry, conversationId);
   };
   const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
   /* A teammate's turn, or their agent's, never runs on an engine that holds the

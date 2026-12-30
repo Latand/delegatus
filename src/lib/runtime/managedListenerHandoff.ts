@@ -5,6 +5,11 @@ import type { AgentRegistry, AgentRegistryEntry, RegistryFile } from "@/lib/agen
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { conversationIdsResolvingTo } from "@/lib/agent/registry";
 import { orchestratorSeatWriteStanding } from "@/lib/orchestrator/seats";
+import { stageGitGuardIsRetired } from "@/lib/git/stageAttemptGuard";
+import { attemptAwaitsAnswer } from "@/lib/pipelines/parkedAttempt";
+import { isStoredPipeline, pipelineStartupAttemptMatches } from "@/lib/pipelines/store";
+import { readRecipientPipelineEvidence } from "@/lib/state/sqliteStateStore";
+import { statePath } from "@/lib/configDir";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
 import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
@@ -16,6 +21,7 @@ import { activePromotion, startupQueueEntry } from "./deploymentLedger";
 import type { NativeQueuedSubmission } from "./nativeCodexQueue";
 import { nativeQueueInputMatches } from "./nativeQueueContent";
 import { sameNativeQueueBinding } from "./nativeQueueContracts";
+import { StructuredSendRefusedError } from "./engineHost";
 
 type Listener = {
   endpoint: string;
@@ -72,17 +78,53 @@ export function assertManagedListenerWriter(registry: AgentRegistry, entry: Agen
   }
 }
 
+/** Membership is optional for older attempts. Use the same indexed path,
+ * session and alias references as startup admission. Its revision fence
+ * remains in force until dispatch. */
+async function pipelineAllowsQueue(registry: AgentRegistry, entry: AgentRegistryEntry, id: ViewerConversationId): Promise<boolean> {
+  const snapshot = registry.startupHostSnapshot(entry.key);
+  const conversationIds = conversationIdsResolvingTo(snapshot, id);
+  const memberships = conversationIds.flatMap(key => snapshot.memberships[key] ?? []).filter(item => item.kind === "pipeline");
+  const generation = registry.conversation(id)?.generations.at(-1);
+  const recipient = {
+    ids: [...new Set(memberships.map(item => item.containerId))], conversationIds, sessionIds: [entry.key.sessionId],
+    agentPaths: [entry.artifactPath, generation?.path].filter((value): value is string => !!value),
+  };
+  for (const { key, value } of readRecipientPipelineEvidence(statePath("state.sqlite"), recipient)) {
+    if (!isStoredPipeline(value) || value.id !== key) throw new RuntimeHostUnavailableError("recipient pipeline cannot be verified");
+    if (value.state === "paused" || value.state === "closed" || value.state === "completed" || value.closedAt) return false;
+    for (const run of value.runs) {
+      for (const attempt of run.attempts) {
+        if (!pipelineStartupAttemptMatches(attempt, recipient)
+          && !memberships.some(member => member.containerId === key && member.stageId === run.stageId && member.round === attempt.n)) continue;
+        if (attempt.suspension) return false;
+        if (SETTLED_STAGE_ATTEMPT_STATES.has(attempt.state)
+          && (!attemptAwaitsAnswer(value, run.stageId, attempt) || !attempt.launchId || await stageGitGuardIsRetired(attempt.launchId))) return false;
+      }
+    }
+  }
+  return true;
+}
+
 /** A seat can be revoked while its previously accepted input is awaiting
  * withdrawal. Check its current standing even if the journal still owes work. */
-export function managedQueueRecovery(
+export async function managedQueueRecovery(
   registry: AgentRegistry, entry: AgentRegistryEntry, id: ViewerConversationId, client: RuntimeHostClient | null,
-  allowed: (head?: string) => boolean,
+  allowed: (head?: string) => boolean, assertDispatch: (registry: AgentRegistry, id: string) => void,
 ) {
   const recipients = () => conversationIdsResolvingTo(registry.startupHostSnapshot(entry.key), id);
+  const activeAttempt = await pipelineAllowsQueue(registry, entry, id);
   const canRecoverIdleQueue = (head?: string) => {
+    if (!activeAttempt) return false;
     const standing = orchestratorSeatWriteStanding(recipients());
     if (standing.kind === "unknown") throw new RuntimeHostUnavailableError("managed recipient authority is unavailable");
-    return standing.kind === "clear" && allowed(head);
+    if (standing.kind !== "clear" || !allowed(head)) return false;
+    try { assertDispatch(registry, id); }
+    catch (error) {
+      if (error instanceof StructuredSendRefusedError) return false;
+      throw error;
+    }
+    return true;
   };
   const observeIdleQueue = async (items: readonly NativeQueuedSubmission[]) => {
     const head = items[0];

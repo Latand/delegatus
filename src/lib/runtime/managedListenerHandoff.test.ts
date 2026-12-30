@@ -43,6 +43,8 @@ test.skipIf(process.platform === "win32").each([
   "direct-only", "direct-followup", "direct-paused", "direct-other-head", "direct-incoming",
   "accepted-no-ack", "accepted-uncertain", "accepted-mismatch", "accepted-paused", "accepted-incoming",
   "queued-revocation", "incoming-revocation",
+  "direct-paused-session", "direct-paused-path-incoming", "direct-parked-failed", "direct-parked-decision",
+  "direct-parked-answered", "direct-parked-failed-incoming", "direct-cutoff", "direct-cutoff-incoming",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -63,13 +65,18 @@ test.skipIf(process.platform === "win32").each([
       || scenario === "active-interrupted-claim";
     const pipelineChanged = scenario === "settled-during-bind" || scenario === "link-during-bind";
     const accepted = scenario.startsWith("accepted-");
+    const weakReference = scenario === "direct-paused-session" || scenario === "direct-paused-path-incoming";
+    const parked = scenario.startsWith("direct-parked-");
+    const cutoff = scenario.startsWith("direct-cutoff");
+    const accountId = cutoff ? "guarded-account" : null;
+    const passiveAttempt = weakReference || scenario === "direct-parked-answered";
     const direct = scenario.startsWith("direct-") || accepted;
     const runningStage = pipelineChanged || scenario === "running-during-bind" || scenario === "native-exited"
       || (direct && scenario !== "direct-paused" && scenario !== "accepted-paused");
     const socketRetry = scenario === "socket-returns-on-retry";
     const queued = direct || exited || scenario === "paused-queued" || scenario === "guarded-queued" || scenario === "socket-returns" || socketRetry || runningStage;
     const interruptPublication = scenario === "interrupted-publication" || scenario === "active-seat-retry";
-    const earlier = scenario === "incoming-earlier" || scenario === "incoming-other-head" || scenario === "direct-incoming"
+    const earlier = scenario === "incoming-earlier" || scenario === "incoming-other-head" || (direct && scenario.endsWith("-incoming"))
       || scenario === "accepted-incoming" || scenario === "incoming-revocation";
     const incomingDiscard = earlier || scenario === "incoming-discard" || scenario === "incoming-seat";
     const incomingSettled = scenario === "incoming-settled";
@@ -103,6 +110,7 @@ test.skipIf(process.platform === "win32").each([
       activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null,
     }), { setWriterFence: () => {}, onStateChange: () => () => {}, release: async () => { releases++; }, detachForViewerRestart: () => true });
     try {
+      if (accountId) registry.ensureConversation("codex", path.join(directory, sessionId + ".jsonl"), accountId);
       const { conversation, artifactPath } = addStructuredRestartConversation(registry, directory, {
         sessionId, endpoint, ...(scenario === "native-exited"
           ? { status: "live" as const, turn: "busy" as const, activeTurnRef: "unfinished" }
@@ -110,7 +118,7 @@ test.skipIf(process.platform === "win32").each([
               { type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_complete", turn_id: "turn" } },
             ] }),
       });
-      if (!seat && (!incoming || incomingSettled)) registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
+      if (!weakReference && !seat && (!incoming || incomingSettled)) registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
         slot: "build:1", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
       const guarded = settleAtClaim || scenario === "guarded-pause" || scenario === "settled-send" || scenario === "missing-launch"
         || scenario === "interrupted-publication" || scenario === "guarded-queued";
@@ -122,6 +130,20 @@ test.skipIf(process.platform === "win32").each([
         pipeline.state = runningStage || incomingSettled ? "running" : "paused";
         pipeline.runs[0]!.attempts[0]!.state = settleAtClaim || runningStage ? "running" : "passed";
         pipeline.cursor = { stageId: "build", state: runningStage ? "running" : "committing", input: null, activatedBy: null };
+        const attempt = pipeline.runs[0]!.attempts[0]!;
+        if (weakReference) {
+          pipeline.state = "paused";
+          attempt.conversationId = null;
+          if (scenario === "direct-paused-session") attempt.sessionId = sessionId;
+          else attempt.agentPath = artifactPath;
+        }
+        if (parked) {
+          pipeline.state = "needs_decision";
+          attempt.state = scenario === "direct-parked-decision" ? "needs_decision" : "failed";
+          attempt.launchId = randomUUID();
+          attempt.agentPath = artifactPath;
+          if (scenario === "direct-parked-answered") attempt.verdict = { status: "fail", findings: ["settled"] };
+        }
         if (guarded) {
           expect(Bun.spawnSync(["git", "init", "--quiet", worktree], { cwd: directory }).exitCode).toBe(0);
           fs.writeFileSync(path.join(worktree, ".git", "delegatus-stage-owner"), "settled");
@@ -131,6 +153,7 @@ test.skipIf(process.platform === "win32").each([
         }
         savePipelines([pipeline]);
       }
+      loadPipelines();
       const read = () => registry.readOnlySnapshot().entries[id]!;
       const entry = read();
       const owner = scenario === "dead-owner" || incomingMissing ? { ...identity, pid: 2_147_483_647, startIdentity: "2147483647:1" }
@@ -227,11 +250,20 @@ test.skipIf(process.platform === "win32").each([
       const exerciseQueue = async (preserveIdleQueue?: boolean, canRecoverIdleQueue?: () => boolean) => {
         const active = (seat && !revoked && !rotation) || incomingMissing || scenario === "incoming-seat" || scenario === "incoming-earlier"
           || scenario === "running-during-bind" || scenario === "link-during-bind"
-          || (direct && runningStage && scenario !== "direct-other-head" && scenario !== "accepted-mismatch");
+          || (direct && runningStage && !passiveAttempt && !cutoff && scenario !== "direct-other-head" && scenario !== "accepted-mismatch");
         const native = new FakeAppServer(sessionId, sessionId, false, [], { type: "idle" });
         native.userAgent = "codex_desktop_app/0.159.0 (Linux)";
         native.paginatedHistory = true;
         native.nativeQueueItems = [{ id: "waiting", clientUserMessageId: "original", input: [{ type: "text", text: "queued" }] }];
+        if (accountId) {
+          expect(registry.conversation(conversation.id)?.generations.at(-1)?.accountId).toBe(accountId);
+          expect(canRecoverIdleQueue?.()).toBeTrue();
+          registry.recordQuotaObservation({ engine: "codex", accountId, authenticated: true,
+            authCheckedAt: new Date().toISOString(), observedAt: new Date().toISOString(), bootId: "fixture",
+            provenance: { source: "live", reason: null, staleSince: null }, limits: { session: null,
+              weekly: { usedPercent: 99, resetsAt: Math.floor(Date.now() / 1000) + 86400 }, plan: "pro",
+              capturedAt: Date.now() / 1000, credits: { hasCredits: true, balance: "10", unlimited: false } } });
+        }
         const standing = rotation ? spyOn(seats, "orchestratorSeatWriteStanding").mockReturnValue({
           kind: "revoked", project: "current", successorConversationId: "conversation_successor",
         }) : null;
@@ -253,10 +285,10 @@ test.skipIf(process.platform === "win32").each([
       if (queued || earlier || incomingMissing || rotation) {
         journal.append({ scope: `session:${conversation.id}`, kind: "session-status", payload: {
           conversationId: conversation.id, sessionKey: key, hostKind: "codex-app-server", host: "hosted",
-          turn: "idle", accountId: null, capabilities: { steer: true, nativeQueue: true, structuredAttention: true },
+          turn: "idle", accountId, capabilities: { steer: true, nativeQueue: true, structuredAttention: true },
         } });
         if (direct) journal.executeOperation({ kind: "native-queue", action: "add", operationId: "original", idempotencyKey: "original",
-          conversationId: conversation.id, text: "queued", binding: { threadId: sessionId, accountId: null } });
+          conversationId: conversation.id, text: "queued", binding: { threadId: sessionId, accountId } });
         else journal.executeOperation({ kind: "send", operationId: "original", idempotencyKey: "original",
           conversationId: conversation.id, text: "queued", policy: "queue", turnId: null });
         journal.nativeQueueTransition("original", { phase: "prepared", input: [
@@ -316,7 +348,7 @@ test.skipIf(process.platform === "win32").each([
           if (incomingDiscard) {
             recoverQueue = options.canRecoverIdleQueue;
             preserveQueue = options.preserveIdleQueue;
-            expect(recoverQueue?.()).toBeTrue();
+            expect(recoverQueue?.()).toBe(!passiveAttempt);
             discardOperation();
           }
           return host as never;
@@ -609,7 +641,7 @@ test.skipIf(process.platform === "win32").each([
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });
       expect(observed).toEqual(Array.from({ length: retry || pipelineChanged ? 2 : Number(expected) },
         (_, index) => ({ completed: 0, preserveQueue: (index === 1 && scenario === "settled-during-bind")
-          || (!seat && !runningStage && scenario !== "discard-during-bind"), samePid: true })));
+          || passiveAttempt || (!seat && !runningStage && scenario !== "discard-during-bind"), samePid: true })));
       if (queued && !accepted) {
         expect(journal.operationResult("original")?.receipt.status).toBe(direct ? "applied" : "queued");
         expect(journal.nativeQueueRead(conversation.id).find(item => item.entryId === "original")).toMatchObject({

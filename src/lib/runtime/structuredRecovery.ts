@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { dirname } from "node:path";
-import { assertManagedListenerWriter, managedListenerHandoff, managedQueueRecovery, matchesManagedListener, SETTLED_STAGE_ATTEMPT_STATES } from "./managedListenerHandoff";
+import { assertManagedListenerWriter, managedListenerHandoff, managedQueueRecovery, matchesManagedListener } from "./managedListenerHandoff";
 import { withHostStopOrigin } from "./hostExit";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
@@ -687,7 +687,8 @@ async function recoverCandidate(
       const socketOwner = native?.process ? { endpoint: native.endpoint, process: native.process,
         signalDomain: native.signalDomain, signalBoundary: native.signalBoundary } : null;
       if (entry?.pendingAction === null && socketOwner && verifiedCodexSocketOwner(socketOwner)) {
-        const { publishStructuredDeliveryHost, structuredDeliveryHostForConversation, structuredDeliveryRegistration } = await import("./structuredDeliveryController");
+        const { publishStructuredDeliveryHost, structuredDeliveryHostForConversation, structuredDeliveryRegistration,
+          assertConversationDispatchAllowed } = await import("./structuredDeliveryController");
         if (!structuredDeliveryHostForConversation(current.conversationId)) {
           const account = (dependencies.resolveAccount ?? resolveContinuityAccount)(current.engine, current.accountId, current.project);
           const recipientSelection = (snapshot = registry.startupHostSnapshot(current!.key)) => {
@@ -717,12 +718,9 @@ async function recoverCandidate(
             assertPipelineTurnAllowed(current!.conversationId, registry);
           };
           authorize();
-          let settledAttempt = false;
           const claim = await withPipelineStartupAdmission(async available => {
             if (!available) throw new StructuredRecoveryHeldForUpdateError("pipeline authority is unavailable for native reconnect");
             const owners = await loadPipelineOwnershipForStartupAsync(recipient.ids,new Set(recipient.conversationIds),recipient);
-            settledAttempt = owners.some(row => row.attempts.some(attempt =>
-              pipelineStartupAttemptMatches(attempt, recipient) && SETTLED_STAGE_ATTEMPT_STATES.has(attempt.state)));
             if (owners.some(row => row.survivors.some(identity => processIdentityStatus(identity) !== "dead")
               || row.attempts.some(attempt => pipelineStartupAttemptMatches(attempt,recipient) && attempt.suspended))) {
               throw new StructuredRecoveryHeldForUpdateError("recipient pipeline custody is unresolved for native reconnect");
@@ -774,7 +772,6 @@ async function recoverCandidate(
                 ? (nativeHead?: string) => {
                     // The final native dispatch occurs after initialization.
                     // Keep the recipient's lease evidence current here too.
-                    if (settledAttempt) return false;
                     assertCurrent();
                     const generation = registry.conversation(current!.conversationId)?.generations.at(-1);
                     if (!generation || generation.id !== current!.key.sessionId) return false;
@@ -787,7 +784,8 @@ async function recoverCandidate(
                     return open.value;
                   } : undefined;
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
-                ...(canRecoverIdleQueue && managedQueueRecovery(registry, claim, current.conversationId, client, canRecoverIdleQueue)),
+                ...(canRecoverIdleQueue && await managedQueueRecovery(registry, claim, current.conversationId, client, canRecoverIdleQueue,
+                  assertConversationDispatchAllowed)),
                 startContext: current.spec.launchProfile?.startContext,
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",

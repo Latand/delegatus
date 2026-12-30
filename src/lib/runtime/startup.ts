@@ -75,6 +75,7 @@ import type { RuntimeSession } from "./contracts";
 import { STARTUP_SESSION_VERSION_BATCH, terminalRetryOperationId, type RuntimeOperationResult, type RuntimeStartupOperationCursor, type StartupRuntimeSession } from "./contracts";
 import {
   bindStructuredDeliveryQueue,
+  assertConversationDispatchAllowed,
   completeStructuredDeliveryQueueStartup,
   publishStructuredDeliveryHost,
   updateStructuredStartupDeferral,
@@ -2753,19 +2754,11 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
     const conversation = conversationsByCurrentEntry.get(sessionKeyId(entry.key));
     if (!conversation) return () => false;
     const id = registry.canonicalConversationId(conversation.id);
-    // An acknowledged native submission still has a queued receipt. It
-    // cannot reopen a settled stage or resume a suspended pipeline.
-    if (settledStageConversationIds.has(id)) return () => false;
     const independent = eligible(entry, "independent");
     return (nativeHead?: string) => {
       const current = registry.conversation(id);
       const generation = current?.generations.at(-1);
       if (current?.supersededBy || !generation || generation.id !== entry.key.sessionId) return false;
-      try { assertPipelineTurnAllowed(id, registry); }
-      catch (error) {
-        if (error instanceof StructuredSendRefusedError) return false;
-        throw error;
-      }
       if (independent && eligible(entry, "independent")) return true;
       // An assigned delivery can outlive its discard in the journal.
       // Recheck the observed native head even on a registry-only wakeup.
@@ -4511,7 +4504,8 @@ async function adoptStructuredHostsPass(
           assertCurrent?.();
           return true;
         });
-        const recovery = queueGuard && managedQueueRecovery(registry, entry, conversation.id, client, queueGuard);
+        const recovery = queueGuard && await managedQueueRecovery(registry, entry, conversation.id, client, queueGuard,
+          assertConversationDispatchAllowed);
         const passive = recovery ? !recovery.canRecoverIdleQueue() : false;
         if (queueGuard) passiveListeners.add(sessionKeyId(entry.key));
         const guard = await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd)
