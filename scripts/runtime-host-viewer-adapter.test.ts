@@ -2240,7 +2240,7 @@ esac
   expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ id, refused: false, exitConfirmed: true });
 });
 
-test.each(["confirmed", "uncertain", "renamed", "wrong-image", "no-snapshot"] as const)(
+test.each(["confirmed", "uncertain", "renamed", "renamed-inventory", "wrong-image", "no-snapshot"] as const)(
   "retention checks that an absent managed standby can be recreated (%s)", async scenario => {
     const id = "d".repeat(64);
     const image = "sha256:" + "a".repeat(64);
@@ -2259,11 +2259,12 @@ test.each(["confirmed", "uncertain", "renamed", "wrong-image", "no-snapshot"] as
       dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
-  "container ls") exit 0 ;;
+  "container ls") if [ "${scenario}" = "renamed-inventory" ]; then echo "${id} renamed-standby"; fi; exit 0 ;;
   "container inspect")
     for last do :; done
-    if [ "${scenario}" = "renamed" ] && [ "$last" = "${id}" ]; then exit 0; fi
+    if [ "$last" = "${id}" ] && [ "${scenario.startsWith("renamed")}" = "true" ]; then echo 'viewer:test'; exit 0; fi
     echo "No such container: $last" >&2; exit 1 ;;
+  "container rm"|"image rm") exit 0 ;;
   "image inspect") echo "${scenario === "wrong-image" ? "sha256:" + "b".repeat(64) : image}" ;;
   *) exit 1 ;;
 esac
@@ -3476,6 +3477,15 @@ test.each([
   const commands = [["docker", "container", "stop", "--time", "5", id]];
   if (wait) commands.push(["docker", "container", "wait", id]);
   expect(calls).toEqual(commands);
+});
+
+test("managed Viewer stop reports a lost response and the failed observation together", async () => {
+  const calls: string[] = [];
+  await expect(stopManagedViewer("f".repeat(64), limit => limit, async argv => {
+    calls.push(argv[2]!);
+    return { code: 1, stdout: "", stderr: argv[2] === "stop" ? "unexpected EOF" : "", timedOut: argv[2] === "wait" };
+  })).rejects.toThrow(/unexpected EOF.*timed out waiting/);
+  expect(calls).toEqual(["stop", "wait"]);
 });
 
 test.each(["unexpected EOF", "net/http: timeout awaiting response headers", "failed to read the server response",

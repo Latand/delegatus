@@ -908,6 +908,29 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
   }
   const keep = releases.map(item => item.container);
   const retainedImages = new Set(releases.map((item) => item.image));
+  // Docker preserves the managed label across a rename. Check retained
+  // identities before an obsolete-name sweep can touch either release.
+  const protectedIds = new Map<string, string>();
+  for (const [index, retained] of releases.entries()) {
+    const bound = artifactContainerId(retained.container);
+    const listed = containers.get(retained.container);
+    if ((retained.artifactEvidence && !bound) || (listed && bound !== undefined && bound !== listed)) {
+      throw new Error("retained Viewer identity differs from its launch");
+    }
+    const stop = index === 0 ? null : readManagedStop(index === 1
+      ? stopFile(releases[0]!.container, "promote") : stopFile(retained.container, "rollback"));
+    for (const id of [bound, listed, readLaunchId(launchIdFile(retained.container, true)), stop?.id, stop?.recreatedId]) {
+      if (!id) continue;
+      if (protectedIds.has(id) && protectedIds.get(id) !== retained.container) {
+        throw new Error("retained Viewer identities overlap");
+      }
+      protectedIds.set(id, retained.container);
+    }
+  }
+  for (const [name, id] of containers) {
+    const expected = protectedIds.get(id);
+    if (expected && expected !== name) throw new Error("a retained Viewer survived under another name");
+  }
   // A lost removal reply or an interrupted adapter may leave only the
   // receipt. Finish the artifacts after confirming the original ID is gone.
   const evidence = path.dirname(retirementFile(releases[0]!.container));
@@ -919,7 +942,7 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
       if (pending?.retired !== false || typeof name !== "string" || !/^[\w.-]+$/.test(name)
         || path.basename(retirementFile(name)) !== file || keep.includes(name) || containers.has(name)) continue;
       const prior = readRetirement(name);
-      if (!prior || prior.retired || (prior.id && await containerExists(prior.id))) continue;
+      if (!prior || prior.retired || (prior.id && (protectedIds.has(prior.id) || await containerExists(prior.id)))) continue;
       await retireRelease({ container: name, image: prior.image, revision: prior.revision }, retainedImages);
     }
   }
@@ -2154,6 +2177,7 @@ export async function stopManagedViewer(
     if (preparing && receipt) removeDurableFile(receipt);
     throw error;
   }
+  let stopDiagnostic: string | undefined;
   if (timeoutMs !== null) {
     // A held Viewer spends its full TERM grace before Docker reaps the shim.
     const stop = await run(["docker", "container", "stop", "--time", String(graceSeconds), id], {
@@ -2178,9 +2202,15 @@ export async function stopManagedViewer(
       if (receipt) writeJsonDurably(receipt, { id, deadlineMs, refused: true });
       throw new Error((stop.stderr || "docker container stop failed").slice(0, 1000));
     }
+    stopDiagnostic = redactMonitorText(stop.stderr.trim() || `docker stop exited ${stop.code}`).slice(0, 220);
   }
   // An early disconnect leaves most of the stop budget for observation.
-  await waitForManagedStop(id, deadlineMs, withinFence, run, started);
+  try { await waitForManagedStop(id, deadlineMs, withinFence, run, started); }
+  catch (error) {
+    if (!stopDiagnostic) throw error;
+    const observation = error instanceof Error ? redactMonitorText(error.message) : "stop confirmation failed";
+    throw new Error(`${stopDiagnostic}. ${observation.slice(0, 240)}`, { cause: error });
+  }
 }
 
 // A CLI timeout or interrupted attempt leaves the Docker request uncertain.
