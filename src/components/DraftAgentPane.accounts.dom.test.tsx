@@ -196,7 +196,7 @@ test("the ukrainian locale words the pill's default tier and its account line", 
   const host = mount("uk-account-draft");
   await settle();
 
-  expect(pill(host).title).toContain("Claude · Opus 5.5 · Типово");
+  expect(pill(host).title).toContain("Claude · Opus 5.6 · Типово");
   click(pill(host));
   expect(popover("[data-runtime-popover-account]")!.textContent).toBe("стартує на anna");
 });

@@ -215,7 +215,7 @@ test("the form is the composer alone: no role, directory, select or radio, and t
   expect(host.querySelector('input[type="file"]')!.getAttribute("accept")).toBe("image/*");
   expect(document.activeElement).toBe(host.querySelector("textarea"));
   /* With no tier chosen the face says the engine's default; none is sent. */
-  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Claude · Opus 5.5 · Default");
+  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Claude · Opus 5.6 · Default");
 });
 
 test("Send launches at once in the directory the draft was opened with, with what the pill shows and no role", async () => {
@@ -231,7 +231,7 @@ test("Send launches at once in the directory the draft was opened with, with wha
 
   click(host.querySelector("[data-runtime-pill]")!);
   click(document.querySelector('[data-runtime-popover] [data-runtime-value="tier-high"]')!);
-  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Claude · Opus 5.5 · High");
+  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Claude · Opus 5.6 · High");
   type(host, "Compare the two export screens");
   submit(host);
   await settle();
@@ -566,7 +566,7 @@ test("Codex's speed is said and sent for Codex alone", async () => {
   expect(pillOf(host).title).toContain("Fast");
 
   pickModel(host, "claude/opus");
-  expect(pillOf(host).title).toContain("Claude · Opus 5.5 · Default");
+  expect(pillOf(host).title).toContain("Claude · Opus 5.6 · Default");
   expect(pillOf(host).title).not.toContain("Fast");
   expect(pillOf(host).getAttribute("aria-label")).not.toContain("Fast");
   click(pillOf(host));

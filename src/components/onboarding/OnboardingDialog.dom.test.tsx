@@ -172,11 +172,11 @@ test("the visual critic sits in the design and critique group on Opus high, and 
     expect(row.closest("[data-mapping-group]")?.getAttribute("data-mapping-group")).toBe("design");
     expect(row.textContent).toContain("Visual critic");
     const [model, effort] = row.querySelectorAll("select") as unknown as HTMLSelectElement[];
-    expect([model!.value, effort!.value]).toEqual(["opus", "high"]);
+    expect([model!.value, effort!.value]).toEqual(["claude-opus-5-6", "high"]);
     flushSync(() => { effort!.value = "xhigh"; effort!.dispatchEvent(new Event("change", { bubbles: true })); });
     await until(() => requests.some((request) => request.method === "PUT" && JSON.stringify(request.body).includes("visual-critic")));
     expect(requests.filter((request) => request.method === "PUT" && request.url.includes("/api/roles")).at(-1)?.body)
-      .toEqual({ overrides: { "visual-critic": { config: { engine: "claude", model: "opus", effort: "xhigh" } } } });
+      .toEqual({ overrides: { "visual-critic": { config: { engine: "claude", model: "claude-opus-5-6", effort: "xhigh" } } } });
   } finally {
     flushSync(() => root.unmount());
     host.remove();
@@ -1469,15 +1469,15 @@ test("the mapping shows the small-change and docs rows, a reset row with Restore
     expect(host.querySelector("[data-mapping-row='reviewer:trivial']")?.textContent).toContain("Reviewer, small changes");
 
     const retired = host.querySelector("[data-mapping-retired='builder:frontend']");
-    expect(retired?.textContent).toContain("Set to the default when Delegatus updated (was Opus 5.5 · xhigh).");
+    expect(retired?.textContent).toContain("Set to the default when Delegatus updated (was Opus 5.6 · xhigh).");
     expect(host.querySelectorAll("[data-mapping-retired]")).toHaveLength(1);
 
     const modelsOf = (row: string) => [...host.querySelectorAll(`[data-mapping-row='${row}'] select`)][0]!.querySelectorAll("option");
     const ids = (row: string) => [...modelsOf(row)].map((option) => option.getAttribute("value"));
-    expect(ids("architect")).not.toContain("sonnet");
+    expect(ids("architect")).not.toContain("claude-sonnet-5-6");
     expect(ids("architect")).not.toContain("haiku");
-    expect(ids("architect")).toContain("opus");
-    expect(ids("builder:trivial")).toContain("sonnet");
+    expect(ids("architect")).toContain("claude-opus-5-6");
+    expect(ids("builder:trivial")).toContain("claude-sonnet-5-6");
 
     flushSync(() => (host.querySelector("[data-mapping-restore='builder:frontend']") as HTMLElement).click());
     await until(() => requests.some((request) => request.method === "PUT" && request.url.includes("/api/roles")));
@@ -2171,7 +2171,7 @@ test("the orchestrator step moves no role: with one engine it names no roles, Cr
     const create = host.querySelector("[data-onboarding-orchestrator-create]") as HTMLButtonElement;
     expect(create.closest("footer")).not.toBeNull();
     flushSync(() => create.click());
-    expect(drafts).toEqual([{ project: "repo-todo", launch: { engine: "claude", model: "opus", effort: "high", account: "default" }, confirm: true }]);
+    expect(drafts).toEqual([{ project: "repo-todo", launch: { engine: "claude", model: "claude-opus-5-6", effort: "high", account: "default" }, confirm: true }]);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(rolesWrites()).toEqual([]);
     takePendingSeatConfirm("repo-todo");

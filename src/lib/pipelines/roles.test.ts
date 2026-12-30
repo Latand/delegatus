@@ -175,7 +175,7 @@ test("a referenced role with an empty scaffold fails the create instead of persi
 test("a visual-critic stage resolves read-only on the role's Claude Opus runtime", () => {
   const resolved = resolvePipelineRole({ role: { roleId: "visual-critic" } }, "run", pipelineRoleLookup);
   expect(resolved.error).toBeUndefined();
-  expect(resolved.role).toMatchObject({ roleId: "visual-critic", engine: "claude", model: "opus", effort: "high", access: "read-only" });
+  expect(resolved.role).toMatchObject({ roleId: "visual-critic", engine: "claude", model: "claude-opus-5-6", effort: "high", access: "read-only" });
   expect(resolved.role?.promptScaffold).toContain("Safety fences:");
   expect(resolvePipelineRole({ role: { roleId: "visual-critic" }, effort: "xhigh" }, "run", pipelineRoleLookup).role).toMatchObject({ effort: "xhigh", access: "read-only" });
 });
@@ -207,9 +207,9 @@ test("the deployer role is refused in pipelines (no interactive confirm gate)", 
     .toContain("not allowed in a pipeline");
 });
 
-test("Builder domain=frontend resolves to the Claude Sonnet 5.5 config", () => {
+test("Builder domain=frontend resolves to the Claude Sonnet 5.6 config", () => {
   const resolved = resolvePipelineRole({ role: { roleId: "builder", params: { domain: "frontend" } } }, "run", pipelineRoleLookup).role;
-  expect(resolved).toMatchObject({ roleId: "builder", engine: "claude", model: "claude-sonnet-5-5", effort: "high" });
+  expect(resolved).toMatchObject({ roleId: "builder", engine: "claude", model: "claude-sonnet-5-6", effort: "high" });
 });
 
 /* docs/design/agent-prompt-contract.md §3 (a): a fix round's runtime follows
@@ -217,9 +217,9 @@ test("Builder domain=frontend resolves to the Claude Sonnet 5.5 config", () => {
 test("a Builder fix round resolves to the fix row its domain and size select", () => {
   const fix = (params: Record<string, string>) => resolvePipelineRole({ role: { roleId: "builder", params: { mode: "apply-fixes", ...params } } }, "run", pipelineRoleLookup).role;
   expect(fix({})).toMatchObject({ roleId: "builder", engine: "codex", model: "gpt-6-luna", effort: "high" });
-  expect(fix({ domain: "frontend" })).toMatchObject({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" });
-  expect(fix({ domain: "docs" })).toMatchObject({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" });
-  expect(fix({ domain: "frontend", size: "trivial" })).toMatchObject({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" });
+  expect(fix({ domain: "frontend" })).toMatchObject({ engine: "claude", model: "claude-sonnet-5-6", effort: "high" });
+  expect(fix({ domain: "docs" })).toMatchObject({ engine: "claude", model: "claude-sonnet-5-6", effort: "high" });
+  expect(fix({ domain: "frontend", size: "trivial" })).toMatchObject({ engine: "claude", model: "claude-sonnet-5-6", effort: "high" });
   expect(fix({})?.promptScaffold).toContain("You are a Builder in apply-fixes mode.");
 });
 

@@ -123,11 +123,26 @@ test("a card names a Claude model by its CLI display name and leaves other ids a
 test("a live conversation's launch alias reads like the resolved id its transcript records later", () => {
   expect(modelDisplayName("claude", "haiku")).toBe(modelDisplayName("claude", "haiku-5-5"));
   expect(modelDisplayName("claude", "haiku")).toBe("Haiku 5.5");
-  expect(modelDisplayName("claude", "opus")).toBe("Opus 5.5");
+  expect(modelDisplayName("claude", "opus")).toBe("Opus 5.6");
+  expect(modelDisplayName("claude", "sonnet")).toBe("Sonnet 5.6");
   /* `fable` names no release: it runs whatever the installed CLI resolves it to,
      so it reads as the family and a transcript's id names the release. */
   expect(modelDisplayName("claude", "fable")).toBe("Fable");
   expect(modelDisplayName("codex", "haiku")).toBe("haiku");
+});
+
+test("saved aliases keep their ids and show each 5.6 release only once", () => {
+  const saved = listedModels("claude", ["opus", "sonnet"]);
+  for (const alias of ["opus", "sonnet"] as const) {
+    const release = `claude-${alias}-5-6`;
+    const label = modelDisplayName("claude", release);
+    expect(CLAUDE_ALIAS_RELEASES[alias]).toBe(release);
+    expect(saved.filter(row => row.label === label).map(row => row.id)).toEqual([alias]);
+    expect(listedModels("claude").filter(row => row.label === label).map(row => row.id)).toEqual([release]);
+    const old = `claude-${alias}-5-5`;
+    expect(claudePinnedModelId(old)).toBe(old);
+    expect(validateLaunchModel("claude", old)).toEqual({ model: old });
+  }
 });
 
 test("the fable alias names the release the installed CLI runs, and Fable 5.2 launches by its own id", () => {

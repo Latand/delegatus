@@ -70,15 +70,11 @@ const ANTIGRAVITY_MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
 export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity", readonly AgentModelOption[]> = {
   claude: [
-    // Opus 5.6 and Sonnet 5.6 ship in Claude Code 2.1.354, whose `opus` and
-    // `sonnet` aliases still launch the 5.5 releases. Fresh menus offer the
-    // pinned 5.6 rows; the alias and 5.5 rows are retired, so saved selections
-    // and pins keep reading and launching what they named.
+    // Fresh menus offer pinned 5.6 releases. Saved aliases follow Claude Code's
+    // first-party defaults, while saved 5.5 ids still launch those releases.
     { id: "claude-opus-5-6", label: "Opus 5.6", shortLabel: "Opus 5.6", use: "review" },
     { id: "claude-sonnet-5-6", label: "Sonnet 5.6", shortLabel: "Sonnet 5.6", use: "implement" },
-    // Claude Code 2.1.280 resolves the `opus` alias to claude-opus-5-5 on
-    // first-party auth, so the alias row names what it launches.
-    { id: "opus", label: "Opus 5.5", shortLabel: "Opus 5.5", use: "review", retired: true },
+    { id: "opus", label: "Opus 5.6", shortLabel: "Opus 5.6", use: "review", retired: true, duplicateOf: "claude-opus-5-6" },
     { id: "claude-opus-5-5", label: "Claude Opus 5.5", shortLabel: "Opus 5.5", use: "review", retired: true },
     // What `fable` runs depends on the installed Claude Code: 2.1.318 resolves
     // it to claude-fable-5-1, 2.1.321 to claude-fable-5-2. Its label names no
@@ -88,9 +84,7 @@ export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity
     { id: "fable", label: "Fable", shortLabel: "Fable", use: "general", retired: true },
     { id: "claude-fable-5-2", label: "Fable 5.2", shortLabel: "Fable 5.2", use: "general" },
     { id: "claude-fable-5-1", label: "Fable 5.1", shortLabel: "Fable 5.1", use: "general", retired: true },
-    { id: "sonnet", label: "Sonnet", shortLabel: "Sonnet", use: "implement", retired: true },
-    // Pinned id of the Sonnet the `sonnet` alias resolves to in Claude Code
-    // 2.1.284. The alias moves when the next Sonnet ships; this row does not.
+    { id: "sonnet", label: "Sonnet 5.6", shortLabel: "Sonnet 5.6", use: "implement", retired: true, duplicateOf: "claude-sonnet-5-6" },
     { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", shortLabel: "Sonnet 5.5", use: "implement", retired: true },
     // Claude Code 2.1.296 resolves `haiku` to claude-haiku-5-5 on
     // first-party auth. Haiku 4.5 is retired: saved selections still read and launch.
@@ -157,8 +151,8 @@ export function listedModels(
     if (!row.duplicateOf || !kept.has(row.id) || !kept.has(row.duplicateOf)) continue;
     kept.delete(order.indexOf(row.id) < order.indexOf(row.duplicateOf) ? row.duplicateOf : row.id);
   }
-  const alias = rows.find((option) => option.duplicateOf && kept.has(option.id));
-  return rows.filter((option) => kept.has(option.id) || (!option.duplicateOf && !option.retired && option.id !== alias?.duplicateOf));
+  const replaced = new Set(rows.filter((option) => option.duplicateOf && kept.has(option.id)).map((option) => option.duplicateOf));
+  return rows.filter((option) => kept.has(option.id) || (!option.duplicateOf && !option.retired && !replaced.has(option.id)));
 }
 
 export type LaunchModelValidation = { model: string } | { error: string };
@@ -192,17 +186,15 @@ export function defaultModelFor(engine: "claude" | "codex" | "copilot" | "antigr
 const CLAUDE_MODEL_FAMILIES = ["fable", "opus", "sonnet", "haiku"] as const;
 export type ClaudeLaunchModel = (typeof CLAUDE_MODEL_FAMILIES)[number];
 
-/** The release each launch alias runs on the installed Claude Code (2.1.321),
-    as its bundled catalogue's `aliases.<family>.default` names it for
-    first-party auth. The context-window registry and the onboarding cost
-    estimate read an alias through this table, so they price and size what the
-    alias launches. Claude Code 2.1.318 and earlier resolve `fable` to
+/** Claude Code 2.1.358's cached model catalogue names the first-party releases
+    in `catalog.config.provider_alias_targets.<family>.default`. Other providers
+    can override them. Claude Code 2.1.318 and earlier resolve `fable` to
     claude-fable-5-1 instead; the picker therefore launches Fable 5.2 by its
     pinned id, which does not depend on the installed alias table. */
 export const CLAUDE_ALIAS_RELEASES: Readonly<Record<ClaudeLaunchModel, string>> = {
   fable: "claude-fable-5-2",
-  opus: "claude-opus-5-5",
-  sonnet: "claude-sonnet-5-5",
+  opus: "claude-opus-5-6",
+  sonnet: "claude-sonnet-5-6",
   haiku: "claude-haiku-5-5",
 };
 

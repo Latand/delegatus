@@ -515,7 +515,7 @@ test("with no orchestrator the panel is a draft prefilled with the default manda
     project: "atlas",
     mandate: "You run Atlas. Talk to me here.",
     engine: "claude",
-    model: "opus",
+    model: "claude-opus-5-6",
     cwd: "/repos/atlas",
     accountId: "primary",
   });
@@ -640,7 +640,7 @@ test("the draft opens on the plain intro with the built-in rules COLLAPSED — a
   expect(host.querySelector("[data-orchestrator-intro]")?.textContent).toBe("The orchestrator takes your requests, opens the tasks, runs the agents and reviews, and reports back. You watch and give it work.");
   expect(host.querySelector("[data-orchestrator-example]")?.textContent).toContain("add a delete command to todo.py");
   /* One Runs on row, the pickers behind its Change, the directory at its end. */
-  expect(host.querySelector("[data-orchestrator-runs-on-value]")?.textContent).toBe("Claude · Opus 5.5 · high effort · account primary");
+  expect(host.querySelector("[data-orchestrator-runs-on-value]")?.textContent).toBe("Claude · Opus 5.6 · high effort · account primary");
   expect(host.querySelector('[role="radio"]')).toBeNull();
   expect(host.querySelector("[data-orchestrator-cwd]")?.textContent).toBe("Works in /repos/atlas");
   openRunsOn(host);
@@ -1198,7 +1198,7 @@ test("a cached incumbent retains its context when the transcript lookup misses (
   /* The reading IS on hand — with no file in the catalog the board contributes
      no context of its own, so the header's model and wear can only be coming
      from the retained reading. */
-  expect(incumbentRow(host)?.textContent).toContain("Opus 5.5");
+  expect(incumbentRow(host)?.textContent).toContain("Opus 5.6");
   expect(host.querySelector("[data-orchestrator-context]")?.getAttribute("data-orchestrator-context")).toBe("24");
   expect(bindReason(host)).toBe("catalog");
   expect(host.textContent).toContain("Transcript not found");
@@ -1465,7 +1465,7 @@ test("the header names the incumbent — engine, model, account and context perc
   const row = incumbentRow(host)!;
   expect(row).not.toBeNull();
   expect(row.textContent).toContain("Claude");
-  expect(row.textContent).toContain("Opus 5.5");
+  expect(row.textContent).toContain("Opus 5.6");
   expect(row.textContent).toContain(translate("en", "reasoningTier.high"));
   /* The account catalog's own label, resolved from the id the server reports. */
   expect(row.textContent).toContain("spare");
@@ -2185,7 +2185,7 @@ test("coming back to a project paints its conversation in the first commit, tran
   expect(dock.host.textContent).toContain("Atlas mandate accepted.");
   /* The incumbent header is whole too — the model is read, not degraded to the
      dash a fresh 60s-cadence status read would leave for a minute. */
-  expect(dock.host.textContent).toContain("Opus 5.5");
+  expect(dock.host.textContent).toContain("Opus 5.6");
 
   /* The poll behind that paint still runs, and lands in place. */
   seatStatus = { seat: activeSeat({ conversationId: "conversation_successor", path: "/transcripts/successor.jsonl" }), pending: null, exists: true };

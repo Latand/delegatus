@@ -41,7 +41,7 @@ test("creation uses the shipped prompt, removes default connectors, binds once a
   expect(f.posts()).toHaveLength(1);
   const body = f.posts()[0]!.body!;
   expect(body).toMatchObject({ enabled: true, clear_mcp_connections: true, run_once_at: "2027-11-01T12:00:00.000Z", job_config: { ccr: {
-    environment_id: "env-fixture", session_context: { allowed_tools: ["Bash", "Read", "Write", "Edit", "Glob", "Grep"] },
+    environment_id: "env-fixture", session_context: { model: "claude-opus-5-6", allowed_tools: ["Bash", "Read", "Write", "Edit", "Glob", "Grep"] },
     events: [{ data: { type: "user", message: { content: CLAUDE_CLOUD_TASK_PROMPT.replace(/\s+/g, " ") } } }] } } });
   expect(f.fake.calls.filter(c => c.method === "POST").map(c => c.path)).toEqual(["/v1/code/triggers", "/v1/code/triggers/task-created-1"]);
   expect(await f.restart()).toMatchObject({ state: "ready", environmentId: "task-created-1" });

@@ -21,7 +21,7 @@ describe("normalizeModelKey", () => {
 
 describe("registryWindow", () => {
   test("contains the frozen documented registry seed", () => {
-    expect(MODEL_REGISTRY_VERSION).toBe("2026-11-09");
+    expect(MODEL_REGISTRY_VERSION).toBe("2026-12-30");
     expect(registryWindow("fable-5", "standard")).toBe(1_000_000);
     expect(registryWindow("opus-4-8", "standard")).toBe(1_000_000);
     expect(registryWindow("sonnet-4-5", "standard")).toBe(200_000);
@@ -59,7 +59,7 @@ describe("registryWindow", () => {
     expect(registryWindow("fable-5-3", "standard")).toBeNull();
   });
 
-  test("Opus 5.5 is known, the opus alias resolves to it, and Opus 5 stays registered", () => {
+  test("opus resolves to 5.6 and Opus 5.5 and 5 stay registered", () => {
     /* Claude Code 2.1.280 lists claude-opus-5-5 with a native 1M window and
        resolves `opus` to it on first-party auth; claude-opus-5 stays
        selectable as the previous Opus with the same window. */
@@ -69,13 +69,13 @@ describe("registryWindow", () => {
     expect(registryWindow("opus-5-5", "standard")).toBe(1_000_000);
     expect(registryWindow("opus-5-5", "1m")).toBe(1_000_000);
     expect(registryWindow("opus-5", "standard")).toBe(1_000_000);
-    expect(resolveRegistryKey("opus")).toBe("opus-5-5");
+    expect(resolveRegistryKey("opus")).toBe("opus-5-6");
   });
 
-  test("Sonnet 5.5 is known at 1M, and the sonnet alias resolves to it", () => {
+  test("sonnet resolves to 5.6 and Sonnet 5.5 keeps its 1M window", () => {
     expect(normalizeModelKey("claude-sonnet-5-5")).toEqual({ key: "sonnet-5-5", mode: "standard" });
     expect(registryWindow("sonnet-5-5", "standard")).toBe(1_000_000);
-    expect(resolveRegistryKey("sonnet")).toBe("sonnet-5-5");
+    expect(resolveRegistryKey("sonnet")).toBe("sonnet-5-6");
     expect(registryWindow("sonnet-5", "standard")).toBe(1_000_000);
   });
 

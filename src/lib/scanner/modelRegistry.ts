@@ -1,4 +1,4 @@
-export const MODEL_REGISTRY_VERSION = "2026-11-09";
+export const MODEL_REGISTRY_VERSION = "2026-12-30";
 
 interface RegistryEntry {
   standard: number;
@@ -40,8 +40,8 @@ const MODEL_REGISTRY_ALIASES: Readonly<Record<string, string>> = {
      exact id it ran, so only an unresolved launch alias reads through this
      row, and both releases have the same window. */
   fable: "fable-5-2",
-  opus: "opus-5-5",
-  sonnet: "sonnet-5-5",
+  opus: "opus-5-6",
+  sonnet: "sonnet-5-6",
   haiku: "haiku-5-5",
 };
 

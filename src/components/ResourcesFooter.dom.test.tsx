@@ -131,7 +131,7 @@ test("structured hosts get a row each, with role, stage, model and ownership", (
   expect(lane).toContain("Structured lane");
   expect(lane).toContain("builder");
   expect(lane).toContain("implement");
-  expect(lane).toContain("Opus 5.5");
+  expect(lane).toContain("Opus 5.6");
   expect(lane).toContain("owned");
   expect(rows[1]!.textContent).toContain("released");
   expect(rows[2]!.textContent).toContain("orphaned");

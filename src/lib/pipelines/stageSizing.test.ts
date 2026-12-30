@@ -147,13 +147,13 @@ test("an Opus-run agent's trivial lane is admitted with size=trivial on its fix,
   if (!created.pipeline) throw new Error(`create refused: ${created.error}`);
   const stages = created.pipeline.stages;
   expect(stages.map((stage) => [stage.id, stage.role?.roleId, stage.role?.params?.size, stage.effectiveRole.engine, stage.effectiveRole.model, stage.effectiveRole.effort])).toEqual([
-    ["build", "builder", "trivial", "claude", "claude-sonnet-5-5", "high"],
+    ["build", "builder", "trivial", "claude", "claude-sonnet-5-6", "high"],
     ["review", "reviewer", "trivial", "codex", "gpt-6-luna", "high"],
-    ["review-fix", "builder", "trivial", "claude", "claude-sonnet-5-5", "high"],
+    ["review-fix", "builder", "trivial", "claude", "claude-sonnet-5-6", "high"],
   ]);
   const answer = pipelineAcknowledgement(created.pipeline);
   expect(answer.stages.map((stage) => [stage.id, stage.role, stage.variant])).toEqual([["build", "builder", "trivial"], ["review", "reviewer", "trivial"], ["review-fix", "builder", "trivial"]]);
-  expect(answer.runtimeLine).toBe("build: builder·trivial claude/claude-sonnet-5-5/high · review: reviewer·trivial codex/gpt-6-luna/high · review-fix: builder·trivial claude/claude-sonnet-5-5/high");
+  expect(answer.runtimeLine).toBe("build: builder·trivial claude/claude-sonnet-5-6/high · review: reviewer·trivial codex/gpt-6-luna/high · review-fix: builder·trivial claude/claude-sonnet-5-6/high");
 });
 
 test("the operator's own draft is admitted whatever it names", async () => {
@@ -242,7 +242,7 @@ test("a review gate that names a full-size Sonnet builder is reviewer work: refu
     review: { role: { roleId: "builder", params: { size: "trivial" } } },
   }), ports(), opusBriefer);
   expect(trivialGate.error).toBeUndefined();
-  expect(trivialGate.pipeline?.stages.find((stage) => stage.id === "review")?.effectiveRole).toMatchObject({ engine: "claude", model: "claude-sonnet-5-5" });
+  expect(trivialGate.pipeline?.stages.find((stage) => stage.id === "review")?.effectiveRole).toMatchObject({ engine: "claude", model: "claude-sonnet-5-6" });
 
   const created = await createPipelineFromRequest(trivialLane(OPUS_SEAT.src), ports(), opusBriefer);
   const id = created.pipeline?.id;
@@ -260,7 +260,7 @@ test("a review gate that names a full-size Sonnet builder is reviewer work: refu
   expect(fixByAgent.error).toBeUndefined();
   const byOperator = await patchPipeline(id, { action: "override-stage", stageId: "review", role: { roleId: "builder", params: { domain: "frontend" } } }, ports());
   expect(byOperator.error).toBeUndefined();
-  expect(byOperator.pipeline?.stages.find((stage) => stage.id === "review")?.effectiveRole).toMatchObject({ engine: "claude", model: "claude-sonnet-5-5" });
+  expect(byOperator.pipeline?.stages.find((stage) => stage.id === "review")?.effectiveRole).toMatchObject({ engine: "claude", model: "claude-sonnet-5-6" });
 });
 
 test("a fail edge set by an agent cannot turn a full-size Sonnet stage into a review gate, and turns a size=trivial one into one", async () => {

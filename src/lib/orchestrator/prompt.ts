@@ -96,7 +96,7 @@ import { renderTaskColorRule } from "@/lib/tasks/colorRule";
     effort the shared launch controls support before creating the project seat. */
 export const ORCHESTRATOR_SPAWN_CONFIG = {
   engine: "claude",
-  model: "opus",
+  model: "claude-opus-5-6",
   /* The orchestrator role's own default (`ROLE_DEFAULTS`): the draft opens on
      what the role runs when nobody chooses (#2166). */
   effort: "high",
@@ -736,9 +736,11 @@ const ROLE_TABLE_COLUMNS = "| role | engine | model | effort | access | for |";
 const ROLE_TABLE_DIVIDER = "| --- | --- | --- | --- | --- | --- |";
 
 const ROLE_TABLE_ORDER = "- Write an operator's order about engine, model or effort into this table in the same turn: role_presets with overrides, project for an order about this project, until for one that ends.";
+const ROLE_TABLE_SIZING = "- Sonnet 5.6: scoped build, fix, docs, verification, repeated work. Opus 5.6: design, orchestration, hard or high-risk work (runtime, deploys, accounts, migrations, security, cross-cutting refactors). Backend review: Codex; frontend: Opus.";
+const PREVIOUS_ROLE_TABLE_SIZING = ROLE_TABLE_SIZING.replaceAll("5.6", "5.5");
 const ROLE_TABLE_FOOTER = [
   "- override-stage sets the runtime on the stage from the NEXT attempt, or now with applyNow:true.",
-  "- Sonnet 5.5: scoped build, fix, docs, verification, repeated work. Opus 5.5: design, orchestration, hard or high-risk work (runtime, deploys, accounts, migrations, security, cross-cutting refactors). Backend review: Codex; frontend: Opus.",
+  ROLE_TABLE_SIZING,
   "- create_pipeline returns runtimeLine (spawn_agent: runtime): check before attempt 1; quote runtime, size and reason.",
 ];
 
@@ -824,7 +826,7 @@ function roleTableEnd(lines: string[], start: number): number {
   if (lines[end] === ROLE_TABLE_ORDER) end++;
   if (lines[end]?.startsWith("- Registry revision: ") || lines[end] === "- Registry health: unknown (no snapshot).") end++;
   for (const rule of ROLE_TABLE_FOOTER) {
-    if (lines[end] === rule) end++;
+    if (lines[end] === rule || (rule === ROLE_TABLE_SIZING && lines[end] === PREVIOUS_ROLE_TABLE_SIZING)) end++;
   }
   if (lines[end]?.startsWith("- Prompt text overridden by this install: ") && lines[end]?.endsWith("in the agent mapping.")) end++;
   return end;

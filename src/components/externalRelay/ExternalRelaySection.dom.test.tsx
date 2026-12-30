@@ -201,9 +201,9 @@ test("a paired relay: poller state, last outcome and progress, per-target settin
 
   /* Each target is one folded row: its model, running count and limit, and the switch. */
   const first = card.querySelector("[data-external-relay-target=bot-1]")!;
-  expect(first.querySelector("[data-external-relay-running]")?.textContent).toBe("Opus 5.5 · 1 of 2 running · 10/h");
+  expect(first.querySelector("[data-external-relay-running]")?.textContent).toBe("Opus 5.6 · 1 of 2 running · 10/h");
   /* The effort ladder belongs to the model, so it sits right after the model's name. */
-  expect(first.querySelector("[data-external-relay-running] [data-effort-pills]")?.previousElementSibling?.textContent).toBe("Opus 5.5");
+  expect(first.querySelector("[data-external-relay-running] [data-effort-pills]")?.previousElementSibling?.textContent).toBe("Opus 5.6");
   expect(first.querySelector("[data-external-relay-target-fold]")?.getAttribute("aria-expanded")).toBe("false");
   expect(first.querySelectorAll("select")).toHaveLength(0);
   expect(switchOf(first).getAttribute("role")).toBe("switch");

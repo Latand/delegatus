@@ -74,12 +74,12 @@ test("roles route returns all merged role definitions with scaffold previews and
   expect(body.roles.find((role) => role.id === "deployer")?.shipped.promptScaffold).toBe(body.roles.find((role) => role.id === "deployer")?.promptScaffold);
   const builder = body.roles.find((role) => role.id === "builder")!;
   expect(builder.variants).toEqual({
-    trivial: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" },
-    frontend: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" },
-    docs: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" },
+    trivial: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" },
+    frontend: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" },
+    docs: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" },
     "apply-fixes": { engine: "codex", model: "gpt-6-luna", effort: "high" },
-    "frontend-fixes": { engine: "claude", model: "claude-sonnet-5-5", effort: "high" },
-    "docs-fixes": { engine: "claude", model: "claude-sonnet-5-5", effort: "high" },
+    "frontend-fixes": { engine: "claude", model: "claude-sonnet-5-6", effort: "high" },
+    "docs-fixes": { engine: "claude", model: "claude-sonnet-5-6", effort: "high" },
   });
   expect(builder.shipped.variants).toEqual(builder.variants);
   const reviewer = body.roles.find((role) => role.id === "reviewer")!;
@@ -134,7 +134,7 @@ test("GET marks a malformed registry degraded while showing the shipped catalog"
   const body = await (await getRoles()).json() as Catalog & { revision: string; health: { state: string; reason?: string } };
   expect(body.health).toEqual({ state: "degraded", reason: "preset unavailable" });
   expect(body.revision).toMatch(/^roles-1-/);
-  expect(body.roles.find((role) => role.id === "builder")?.variants?.frontend).toEqual({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" });
+  expect(body.roles.find((role) => role.id === "builder")?.variants?.frontend).toEqual({ engine: "claude", model: "claude-sonnet-5-6", effort: "high" });
 });
 
 test("PUT maps a role and a builder variant, keeps a scaffold override, and answers the merged catalog", async () => {
