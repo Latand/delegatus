@@ -64,8 +64,13 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
     const retained = previous?.get(key);
     if (retained?.activation === activation && retained.fenceClaim === epoch) {
       // A retry scoped to a different row has no snapshot of this key.
-      if (!entry || matchesManagedListener(entry, retained)) listeners.set(key, retained);
-      continue;
+      if (!entry || matchesManagedListener(entry, retained)) {
+        listeners.set(key, retained);
+        continue;
+      }
+      // Only a later claim of the original socket may replace this proof.
+      if (entry.claimEpoch <= retained.epoch || entry.structuredHost?.endpoint !== retained.endpoint
+        || !entry.structuredHost.process || !sameRecordedProcessIdentity(entry.structuredHost.process, retained.process)) continue;
     }
     const host = entry?.structuredHost;
     if (!entry || sessionKeyId(entry.key) !== key || !host?.process?.bootEpoch) continue;

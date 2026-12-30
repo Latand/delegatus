@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { dirname } from "node:path";
+import { managedListenerHandoff } from "./managedListenerHandoff";
 import { withHostStopOrigin } from "./hostExit";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
@@ -683,11 +685,10 @@ async function recoverCandidate(
       const socketOwner = native?.process ? { endpoint: native.endpoint, process: native.process,
         signalDomain: native.signalDomain, signalBoundary: native.signalBoundary } : null;
       if (entry?.pendingAction === null && socketOwner && verifiedCodexSocketOwner(socketOwner)) {
-        const { publishStructuredDeliveryHost, structuredDeliveryHostForConversation } = await import("./structuredDeliveryController");
+        const { publishStructuredDeliveryHost, structuredDeliveryHostForConversation, structuredDeliveryRegistration } = await import("./structuredDeliveryController");
         if (!structuredDeliveryHostForConversation(current.conversationId)) {
           const account = (dependencies.resolveAccount ?? resolveContinuityAccount)(current.engine, current.accountId, current.project);
-          const recipientSelection = () => {
-            const snapshot = registry.startupHostSnapshot(current!.key);
+          const recipientSelection = (snapshot = registry.startupHostSnapshot(current!.key)) => {
             const conversationIds = conversationIdsResolvingTo(snapshot,current!.conversationId);
             const entry = snapshot.entries[sessionKeyId(current!.key)];
             const generation = registry.conversation(current!.conversationId)?.generations.at(-1);
@@ -723,11 +724,18 @@ async function recoverCandidate(
             }
             return registry.deliveryWriteOrBusy({ label: "registry.reconnect-startup-host" }, () => {
               authorize();
-              if (JSON.stringify(recipientSelection()) !== recipientIdentity
+              const snapshot = registry.startupHostSnapshot(current!.key);
+              if (JSON.stringify(recipientSelection(snapshot)) !== recipientIdentity
                 || registry.conversation(current!.conversationId)?.generations.at(-1)?.id !== current!.key.sessionId) {
                 throw new StructuredRecoverySupersededError();
               }
-              return registry.claimStructuredHost(current!.key, owner, { allowUnhosted: true, reconnectCodex: socketOwner });
+              // An addressed send can reach a fenced socket ahead of the
+              // startup sweep. Its writer must pass the same publication check.
+              const listener = managedListenerHandoff(dirname(registry.filename), snapshot)
+                .get(sessionKeyId(current!.key));
+              return registry.claimStructuredHost(current!.key, owner, {
+                allowUnhosted: true, reconnectCodex: socketOwner, managedListener: listener,
+              });
             });
           }, "reconnecting requested startup host", undefined, true, { recipient });
           if (claim?.structuredHost && claim.claimOwner) {
@@ -769,10 +777,26 @@ async function recoverCandidate(
                 return registry.ownsStructuredHostClaim(current!.key, claim.claimOwner!, claim.claimEpoch)
                   && registry.conversation(current!.conversationId)?.generations.at(-1)?.id === current!.key.sessionId;
               };
-              await publishStructuredDeliveryHost({ key: current.key, host, writerEpoch: claim.claimEpoch }, owns);
+              const unregister = await publishStructuredDeliveryHost({ key: current.key, host, writerEpoch: claim.claimEpoch }, owns);
               const reconnected = structuredDeliveryHostForConversation(current.conversationId) === host;
               if (!reconnected) await releaseConnection();
               else {
+                if (claim.pendingManagedListenerEpoch === claim.claimEpoch) {
+                  try {
+                    await registry.deliveryWriteOrBusy({ label: "registry.publishManagedListener" }, () => {
+                      authorize();
+                      const registered = structuredDeliveryRegistration(registry, claim.key);
+                      if (!registered || registered.host !== host || registered.writerEpoch !== claim.claimEpoch
+                        || !matchesStructuredHostCustody(registered.custody, registry.hostEntry(claim.key))
+                        || !registry.publishManagedListener(claim.key, claim.claimOwner!, claim.claimEpoch)) {
+                        throw new StructuredRecoverySupersededError();
+                      }
+                    });
+                  } catch (error) {
+                    await unregister();
+                    throw error;
+                  }
+                }
                 /* The host is claimed again: an orphan alarm raised before the
                    reconnect no longer holds. */
                 try {

@@ -12391,7 +12391,7 @@ export class AgentRegistry {
       /** Reattach this exact native Codex listener after its writer died. */
       reconnectCodex?: { endpoint: string; process: ProcessIdentity };
       /** Require publication to the delivery controller for a managed update. */
-      managedListener?: { activation: string; fenceClaim: number };
+      managedListener?: { activation: string; fenceClaim: number; epoch: number; endpoint: string; process: ProcessIdentity };
       reclaimUnverifiedOwner?: boolean;
       setupHost?: StructuredHostColumns;
       setupEntry?: Pick<AgentRegistryEntry, "artifactPath" | "cwd" | "accountId" | "launchProfile">;
@@ -12452,6 +12452,13 @@ export class AgentRegistry {
          engine beside it (#2790). Callers that may stop the orphan do so by
          its recorded identity and claim again once it is proven gone. */
       const liveHost = structuredHost.process;
+      const listener = options.managedListener;
+      if (listener && (!options.reconnectCodex || entry.claimEpoch !== listener.epoch
+        || !liveHost || !sameRecordedProcessIdentity(liveHost, listener.process)
+        || !sameRecordedProcessIdentity(options.reconnectCodex.process, listener.process)
+        || structuredHost.endpoint !== listener.endpoint || options.reconnectCodex.endpoint !== listener.endpoint)) {
+        return refuse("live-native");
+      }
       if (liveHost && this.ownerAlive(liveHost)) {
         const reconnect = options.reconnectCodex;
         if (!reconnect || structuredHost.kind !== "codex-app-server"
@@ -12540,6 +12547,8 @@ export class AgentRegistry {
       const entry = file.entries[sessionKeyId(key)];
       if (!entry?.structuredHost?.process || entry.claimOwner !== owner || entry.claimEpoch !== epoch
         || entry.structuredHost.writerClaimEpoch !== epoch || entry.pendingManagedListenerEpoch !== epoch
+        || entry.managedListenerClaim?.epoch !== epoch || entry.managedListenerClaim.endpoint !== entry.structuredHost.endpoint
+        || !sameRecordedProcessIdentity(entry.structuredHost.process, entry.managedListenerClaim.process)
         || entry.structuredWriterRetired || entry.pendingAction === "handoff") return false;
       delete entry.pendingManagedListenerEpoch;
       entry.updatedAt = now();

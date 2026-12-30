@@ -7,6 +7,7 @@ import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { loadPipelines, savePipelines } from "@/lib/pipelines/store";
 import { captureProcessIdentity } from "@/lib/processIdentity";
+import { procBackend } from "@/lib/proc";
 import { HOT_STATE_BACKEND, HOT_STATE_RELEASE_REVISION_ENV, markHotStateActivationReady, markViewerReleaseReady, publishHotStateAuthority, readHotStateAuthority } from "@/lib/state/hotStateAuthority";
 import { classifyStructuredHostStartupError } from "@/lib/viewerInstrumentation";
 import { candidateHandoffAdopted, candidateHandoffAtFence } from "@/runtime-host/candidateLiveHandoff";
@@ -26,6 +27,7 @@ test.skipIf(process.platform === "win32").each([
   "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass", "retry-failed",
   "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "settled-send", "missing-launch",
   "interrupted-claim", "interrupted-publication", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass", "active-seat",
+  "incoming", "incoming-retry",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -36,7 +38,9 @@ test.skipIf(process.platform === "win32").each([
     const retry = scenario === "retry" || scenario === "retry-failed";
     const interrupted = ["interrupted-claim", "replaced-socket", "completed-promotion"].includes(scenario);
     const interruptPublication = scenario === "interrupted-publication";
-    const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: retry || interrupted || interruptPublication ? "sqlite" : "off" });
+    const incoming = scenario === "incoming" || scenario === "incoming-retry";
+    const useSqlite = retry || interrupted || interruptPublication || incoming;
+    const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: useSqlite ? "sqlite" : "off" });
     const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true });
     const sessionId = randomUUID();
     const key = { engine: "codex" as const, sessionId };
@@ -52,13 +56,13 @@ test.skipIf(process.platform === "win32").each([
       status: "idle", sessionKey: sessionId, endpoint, pid: process.pid,
       processStartIdentity: identity.startIdentity, eventCursor: 0, protocolVersion: "fake-v1",
       activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null,
-    }), { setWriterFence: () => {}, onStateChange: () => () => {}, release: async () => { releases++; } });
+    }), { setWriterFence: () => {}, onStateChange: () => () => {}, release: async () => { releases++; }, detachForViewerRestart: () => true });
     try {
       const { conversation, artifactPath } = addStructuredRestartConversation(registry, directory, {
         sessionId, status: "idle", turn: "terminal", endpoint,
         transcriptRecords: [{ type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_complete", turn_id: "turn" } }],
       });
-      if (scenario !== "active-seat") registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
+      if (scenario !== "active-seat" && !incoming) registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
         slot: "build:1", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
       const guarded = scenario === "guarded-pause" || scenario === "settled-send" || scenario === "missing-launch" || interruptPublication;
       const paused = scenario === "paused" || guarded || interrupted;
@@ -147,6 +151,50 @@ test.skipIf(process.platform === "win32").each([
           const current = read();
           registry.upsert({ ...current, structuredHost: { ...current.structuredHost!, endpoint: "codex-unix:" + next } });
         }
+      }
+      if (incoming) {
+        const client = runtimeJournalClient(journal);
+        loadPipelines();
+        await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true,
+          watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+        const { recoverDeadStructuredConversation } = await import("./structuredRecovery");
+        const memory = spyOn(procBackend, "systemMemory").mockReturnValue({
+          ramTotal: 8 * 1024 ** 3, ramAvailable: 4 * 1024 ** 3, swapTotal: 0, swapUsed: 0,
+        });
+        const completed = () => candidateHandoffAdopted(census.hosts, readRows(), () => true).completed;
+        const beforePublication: number[] = [];
+        const adopt = spyOn(CodexAppServerHost, "adopt").mockImplementation(async () => {
+          beforePublication.push(completed());
+          return host as never;
+        });
+        const publish = spyOn(registry, "publishManagedListener");
+        if (scenario === "incoming-retry") publish.mockReturnValueOnce(false);
+        const recover = () => recoverDeadStructuredConversation({
+          path: artifactPath, conversationId: conversation.id, reconnectLiveHost: true,
+        }, {
+          registry, client, transportAvailable: () => true, park: () => null,
+          resolveAccount: () => ({ engine: "codex", accountId: "default", kind: "legacy", home: directory, transcriptRoot: directory, env: { NODE_ENV: "test" } }),
+          spawn: async () => { throw new Error("unexpected new process"); },
+        });
+        try {
+          if (scenario === "incoming-retry") {
+            await expect(recover()).rejects.toThrow("superseded");
+            expect(completed()).toBe(0);
+            expect(hasStructuredDeliveryHost(key)).toBeFalse();
+            expect(read().claimOwner).toBeNull();
+          }
+          expect((await recover())?.reconnected).toBeTrue();
+          expect(beforePublication).toEqual(scenario === "incoming-retry" ? [0, 0] : [0]);
+          expect(completed()).toBe(1);
+          expect(read().pendingManagedListenerEpoch).toBeUndefined();
+          expect(hasStructuredDeliveryHost(key)).toBeTrue();
+          expect(releases).toBe(0);
+        } finally {
+          publish.mockRestore();
+          adopt.mockRestore();
+          memory.mockRestore();
+        }
+        return;
       }
       const timers: { run: () => void | Promise<void>; delay: number }[] = [];
       let claims = 0;
