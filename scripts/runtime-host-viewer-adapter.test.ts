@@ -2559,7 +2559,7 @@ exit 1
 
 test.each([
   "fresh", "failed-next", "failed-prepare", "failed-preload", "failed-bare", "outgoing-fenced",
-  "healthy-with-fence-log", "fence-log-with-503", "unrelated-500", "changed-fence-during-http",
+  "healthy-with-fence-log", "fence-log-with-503", "unrelated-500", "changed-fence-during-http", "pending-promotion-stop",
   "changed-fence", "changed-target", "changed-container", "changed-generation",
   "changed-fence-during-inspect", "changed-target-during-reinspect", "changed-fence-during-restart", "logs-unavailable", "unverifiable",
 ] as const)(
@@ -2621,6 +2621,10 @@ test.each([
             && authority.releaseRevision === previous.revision && target.revision === previous.revision);
           fs.writeFileSync(file, JSON.stringify({ ready, number: (boot?.number ?? 0) + 1 }));
           if (scenario === "changed-fence-during-restart" && action === "restart") changeFence();
+        } else if (action === "container" && subcommand === "wait" && scenario === "pending-promotion-stop") {
+          if (args[0] !== id) process.exit(1);
+          fs.unlinkSync(file);
+          console.log("137");
         } else if (action === "container" && subcommand === "inspect") {
           if (args[0] !== "--format") process.exit(0);
           if (scenario === "unverifiable") { console.log("{}"); process.exit(0); }
@@ -2676,6 +2680,11 @@ test.each([
           checkpoint: { acknowledgedAt: "2026-01-01T00:00:01Z", revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
         });
         if (alreadyFailed) {
+          if (scenario === "pending-promotion-stop") {
+            const store = path.join(directory, "deployments", "artifact-evidence");
+            fs.mkdirSync(store, { recursive: true });
+            fs.writeFileSync(path.join(store, artifactKey(candidate.container) + ".promote-stop.json"), JSON.stringify({ id, refused: false }));
+          }
           const seeded = Bun.spawnSync([process.execPath, fixture, "seed"], {
             env: { LLV_STATE_DIR: directory }, stdout: "pipe", stderr: "pipe",
           });
@@ -2684,7 +2693,14 @@ test.each([
         }
       } });
       const dockerStartFile = path.join(state, "docker-start.jsonl");
-      if (scenario === "healthy-with-fence-log") {
+      if (scenario === "pending-promotion-stop") {
+        expectAdapterSuccess(result);
+        const actions = (calls: string[]) => calls.filter(call => /^(container (wait|stop)|start|restart) /.test(call));
+        expect(actions(result.dockerCalls)).toEqual([`container wait ${id}`, `start ${id}`]);
+        const replay = await runAction(options);
+        expectAdapterSuccess(replay);
+        expect(actions(replay.dockerCalls)).toEqual(actions(result.dockerCalls));
+      } else if (scenario === "healthy-with-fence-log") {
         expectAdapterSuccess(result);
         expect(fs.existsSync(dockerStartFile)).toBe(false);
         const replay = await runAction(options);
@@ -3369,7 +3385,7 @@ exit 0
   },
 );
 
-test.each(["exited", "late", "replacement", "running"] as const)(
+test.each(["exited", "late", "replacement", "running", "refused-exited", "refused-running"] as const)(
   "promotion recovery reconciles a prior stop even after activation owner death (%s)", async state => {
     const from = { ...release, hotStateBackend: HOT_STATE_BACKEND };
     const revision = "2".repeat(40);
@@ -3378,7 +3394,7 @@ test.each(["exited", "late", "replacement", "running"] as const)(
         stagedAt: "2026-01-01T00:00:00Z" } };
     const id = "a".repeat(64);
     const observation = { id: state === "replacement" ? "b".repeat(64) : id, revision: from.revision,
-      managed: "1", image: from.image, startedAt: "2026-01-01T00:00:00Z", status: state === "running" || state === "late" ? "running" : "exited" };
+      managed: "1", image: from.image, startedAt: "2026-01-01T00:00:00Z", status: state.endsWith("running") || state === "late" ? "running" : "exited" };
     const result = await runAction({
       action: "promote", input: { candidate },
       setupState: async directory => {
@@ -3392,8 +3408,9 @@ test.each(["exited", "late", "replacement", "running"] as const)(
         // fresh process, with only the on-disk request to identify the stop.
         await expect(stopManagedViewer(id, ceiling => ceiling, async argv => {
           fs.appendFileSync(path.join(directory, "..", "docker.log"), argv.slice(1).join(" ") + "\n");
+          if (state.startsWith("refused")) return { stdout: "", stderr: "stop refused", code: 1, timedOut: false };
           throw new Error("reply lost");
-        }, path.join(store, artifactKey(candidate.container) + ".promote-stop.json"))).rejects.toThrow("reply lost");
+        }, path.join(store, artifactKey(candidate.container) + ".promote-stop.json"))).rejects.toThrow(state.startsWith("refused") ? "stop refused" : "reply lost");
       },
       dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
@@ -3408,7 +3425,8 @@ exit 1
     const completed = state === "exited" || state === "late";
     expect(result.code).toBe(completed ? 0 : 1);
     expect(result.target).toEqual(completed ? candidate : from);
-    expect(result.dockerCalls.some(line => line.startsWith("container inspect"))).toBe(true);
+    if (state.startsWith("refused")) expect(result.stderr).toContain("already refused");
+    else expect(result.dockerCalls.some(line => line.startsWith("container inspect"))).toBe(true);
     expect(result.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop --time 5 ${id}`]);
     expect(result.dockerCalls.filter(line => line.startsWith("container wait"))).toEqual(
       state === "running" || state === "late" ? [`container wait ${id}`] : [],

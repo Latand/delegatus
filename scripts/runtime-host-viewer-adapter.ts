@@ -601,8 +601,31 @@ async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRes
     await startCandidate(previous, assertRestored);
     return;
   }
-  const incumbent = await inspectRollbackIncumbent(previous);
+  let incumbent = await inspectRollbackIncumbent(previous);
   assertRestored();
+  // A promotion stop can outlive its adapter even if publication never
+  // moved the target. Do not accept a health reply ahead of that stop.
+  const file = managedStopPath(previous);
+  const stop = file && readManagedStop(file);
+  if (file && stop) {
+    if (incumbent?.id !== stop.id) throw new Error("rollback incumbent identity differs from the promotion stop");
+    if (!stop.refused && !stop.restartAdmitted) {
+      if (incumbent.status !== "exited") {
+        await waitForManagedStop(stop.id, ceiling => {
+          const remaining = Math.floor(hostActionDeadlineMs() - (performance.now() - adapterActionStarted) - PROBE_TIMEOUT_MS);
+          if (remaining <= 0) throw new Error("rollback deadline exhausted before stop confirmation");
+          return Math.min(ceiling, remaining);
+        });
+        assertRestored();
+        incumbent = await inspectRollbackIncumbent(previous);
+        assertRestored();
+      }
+      assertStoppedContainer(incumbent, stop.id);
+      // Recovery after a successful start must not wait for a second exit.
+      writeJsonDurably(file, { ...stop, restartAdmitted: true });
+      assertRestored();
+    }
+  }
   if (!incumbent) {
     await createCandidateContainer(previous, assertRestored);
     return;
@@ -1773,7 +1796,7 @@ async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
 
 // Each deployment has a unique candidate name. Promotion and rollback can
 // recover in fresh adapter processes, each with its own outgoing container.
-function readManagedStop(file: string): { id: string; refused: boolean } | null {
+function readManagedStop(file: string): { id: string; refused: boolean; restartAdmitted?: boolean } | null {
   let saved: string;
   try { saved = fs.readFileSync(file, "utf8"); }
   catch (error) {
@@ -1781,7 +1804,8 @@ function readManagedStop(file: string): { id: string; refused: boolean } | null 
     return null;
   }
   const prior = JSON.parse(saved);
-  if (typeof prior?.id !== "string" || !/^[a-f0-9]{64}$/.test(prior.id) || typeof prior.refused !== "boolean") {
+  if (typeof prior?.id !== "string" || !/^[a-f0-9]{64}$/.test(prior.id) || typeof prior.refused !== "boolean"
+    || (prior.restartAdmitted !== undefined && (prior.restartAdmitted !== true || prior.refused))) {
     throw new Error("managed Viewer stop receipt is invalid");
   }
   return prior;
@@ -1864,13 +1888,13 @@ async function retireProvisioningSource(
   };
   const prior = priorManagedStop(source);
   if (prior) {
+    if (prior.refused) throw new Error("the managed Viewer stop was already refused");
     // A dead owner alone cannot settle an interrupted Docker request. The
     // name must still resolve to the original container after Docker settles.
     const inspect = () => inspectRollbackIncumbent(source, stopWithinFence(PROBE_TIMEOUT_MS, "managed Viewer recovery"));
     let container = await inspect();
     if (container?.id !== prior.id) throw new Error("managed Viewer stop identity changed");
     if (container.status !== "exited") {
-      if (prior.refused) throw new Error("the managed Viewer stop was already refused");
       await waitForManagedStop(prior.id, stopWithinFence);
       container = await inspect();
     }
