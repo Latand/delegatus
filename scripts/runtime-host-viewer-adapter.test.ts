@@ -736,6 +736,15 @@ function composeSnapshot(): string {
   });
 }
 
+test("managed Viewer startup receives the host journal through the predecessor's Compose snapshot", () => {
+  const config = Bun.YAML.parse(fs.readFileSync(path.join(root, "docker-compose.yml"), "utf8")) as {
+    services: Record<string, { environment: Record<string, string> }>;
+  };
+  const journal = config.services["runtime-host"]!.environment.LLV_RUNTIME_JOURNAL;
+  expect(journal).toContain("DELEGATUS_RUNTIME_JOURNAL");
+  expect(config.services.viewer!.environment.LLV_RUNTIME_JOURNAL).toBe(journal);
+});
+
 test("issue 2220: a recovered DNS warning does not retry a permanent final Docker build verdict", async () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-build-final-verdict-"));
   const state = path.join(sandbox, "state");
@@ -3963,7 +3972,7 @@ exit 1
   expect(result.dockerCalls.some(line => /^(?:container stop|container rm|restart) /.test(line))).toBeFalse();
 });
 
-test.each(["exited", "late", "replacement", "running", "refused-exited", "refused-running"] as const)(
+test.each(["exited", "late", "wait-lost", "wait-replaced", "replacement", "running", "refused-exited", "refused-running"] as const)(
   "promotion recovery reconciles a prior stop even after activation owner death (%s)", async state => {
     const from = { ...release, hotStateBackend: HOT_STATE_BACKEND };
     const revision = "2".repeat(40);
@@ -3972,7 +3981,7 @@ test.each(["exited", "late", "replacement", "running", "refused-exited", "refuse
         stagedAt: "2026-01-01T00:00:00Z" } };
     const id = "a".repeat(64);
     const observation = { id: state === "replacement" ? "b".repeat(64) : id, revision: from.revision,
-      managed: "1", image: from.image, startedAt: "2026-01-01T00:00:00Z", status: state.endsWith("running") || state === "late" ? "running" : "exited" };
+      managed: "1", image: from.image, startedAt: "2026-01-01T00:00:00Z", status: state.endsWith("running") || state === "late" || state.startsWith("wait-") ? "running" : "exited" };
     let exitConfirmed = false;
     const result = await runAction({
       action: "promote", input: { candidate },
@@ -4002,14 +4011,19 @@ test.each(["exited", "late", "replacement", "running", "refused-exited", "refuse
       dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 if [ "$1 $2" = "container inspect" ] && [ -f "$FAKE_DOCKER_LOG.done" ]; then
-  echo '${JSON.stringify({ ...observation, status: state === "late" ? "exited" : observation.status })}'; exit 0
+  if [ "$4" = "{{.Id}} {{.State.Status}}" ]; then echo "${state === "wait-replaced" ? "b".repeat(64) : id} exited"; exit 0; fi
+  echo '${JSON.stringify({ ...observation, status: state === "late" || state.startsWith("wait-") ? "exited" : observation.status })}'; exit 0
 fi
 if [ "$1 $2" = "container inspect" ]; then echo '${JSON.stringify(observation)}'; exit 0; fi
-if [ "$1 $2" = "container wait" ]; then touch "$FAKE_DOCKER_LOG.done"; echo 137; exit 0; fi
+if [ "$1 $2" = "container wait" ]; then
+  touch "$FAKE_DOCKER_LOG.done"
+  if [ "${state.startsWith("wait-")}" = "true" ]; then echo "unexpected EOF" >&2; exit 1; fi
+  echo 137; exit 0
+fi
 exit 1
 `,
     });
-    const completed = state === "exited" || state === "late";
+    const completed = state === "exited" || state === "late" || state === "wait-lost";
     expect(exitConfirmed).toBe(completed);
     expect(result.code).toBe(completed ? 0 : 1);
     expect(result.target).toEqual(completed ? candidate : from);
@@ -4018,7 +4032,7 @@ exit 1
     else expect(result.dockerCalls.some(line => line.startsWith("container inspect"))).toBe(true);
     expect(result.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop --time 5 ${id}`]);
     expect(result.dockerCalls.filter(line => line.startsWith("container wait"))).toEqual(
-      state === "running" || state === "late" ? [`container wait ${id}`] : [],
+      state === "running" || state === "late" || state.startsWith("wait-") ? [`container wait ${id}`] : [],
     );
   },
 );
@@ -4034,7 +4048,7 @@ test("managed Viewer stop confirmation inherits the first adapter's deadline", a
     calls.push(argv[2]!);
     throw new Error("reply lost");
   }, receipt)).rejects.toThrow("reply lost");
-  expect(calls).toEqual(["stop", "wait"]);
+  expect(calls).toEqual(["stop", "wait", "inspect"]);
   const { deadlineMs } = JSON.parse(fs.readFileSync(receipt, "utf8"));
   expect(deadlineMs).toBeGreaterThanOrEqual(before + 30_000);
   expect(deadlineMs).toBeLessThanOrEqual(Date.now() + 30_000);

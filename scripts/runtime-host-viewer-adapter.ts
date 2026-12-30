@@ -2240,10 +2240,23 @@ async function waitForManagedStop(
 ): Promise<void> {
   reportAdapterPhase(adapterAction, "waiting for Docker to confirm the managed Viewer stop");
   const remaining = remainingStopBudget(deadlineMs, started);
-  const wait = await run(["docker", "container", "wait", id],
-    { timeoutMs: withinFence(remaining, "managed Viewer stop confirmation") });
+  const timeoutMs = withinFence(remaining, "managed Viewer stop confirmation");
+  let wait;
+  try { wait = await run(["docker", "container", "wait", id], { timeoutMs }); }
+  catch (error) {
+    wait = { code: -1, timedOut: false, stderr: error instanceof Error ? error.message : "lost Docker wait reply" };
+  }
   if (wait.timedOut) throw new Error("timed out waiting for Docker to confirm the managed Viewer stop");
-  if (wait.code !== 0) throw new Error((wait.stderr || "docker container wait failed").slice(0, 1000));
+  if (wait.code === 0) return;
+  // The wait connection can close after teardown. One independent read of
+  // the same ID can still prove exit. The caller then checks name and owner.
+  if (wait.code === -1 || /\bEOF\b|connection (?:lost|reset|closed)|broken pipe|reply lost|timeout/i.test(wait.stderr)) {
+    const budget = withinFence(Math.min(PROBE_TIMEOUT_MS, remainingStopBudget(deadlineMs, started)), "managed Viewer exit inspection");
+    const observed = await run(["docker", "container", "inspect", "--format", "{{.Id}} {{.State.Status}}", id],
+      { timeoutMs: budget }).catch(() => null);
+    if (observed?.code === 0 && !observed.timedOut && observed.stdout.trim() === `${id} exited`) return;
+  }
+  throw new Error((wait.stderr || "docker container wait failed").slice(0, 1000));
 }
 
 function managedStopPath(source: ViewerReleaseIdentity): string | undefined {

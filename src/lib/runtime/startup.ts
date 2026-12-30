@@ -4329,6 +4329,9 @@ async function adoptStructuredHostsPass(
           const key = sessionKeyId(entry.key);
           skippedHostKeys.add(key);
           if (evidence.deferred.has(id)) deferredHostKeys.add(key);
+          // The stage settled after selection. Re-evaluate just this socket
+          // against its new, passive queue policy on the scoped retry.
+          else if (managedListeners.has(key)) movingHosts.add(key);
           return null;
         }
         const current = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];

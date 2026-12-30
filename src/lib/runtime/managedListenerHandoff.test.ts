@@ -32,7 +32,7 @@ test.skipIf(process.platform === "win32").each([
   "interrupted-claim", "interrupted-publication", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass", "active-seat",
   "incoming", "incoming-retry", "incoming-discard", "incoming-seat", "discarded-operation", "discard-during-bind",
   "paused-queued", "guarded-queued", "active-seat-retry", "intervening-reconnect", "passive-reconnect",
-  "overlapping-claim", "overlapping-release", "custom-journal",
+  "overlapping-claim", "overlapping-release", "custom-journal", "settled-at-claim",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -49,7 +49,8 @@ test.skipIf(process.platform === "win32").each([
     const incomingDiscard = scenario === "incoming-discard" || scenario === "incoming-seat";
     const incoming = scenario === "incoming" || scenario === "incoming-retry" || incomingDiscard;
     const overlap = scenario === "overlapping-claim" || scenario === "overlapping-release";
-    const useSqlite = retry || interrupted || interruptPublication || incoming || intervening || overlap;
+    const settleAtClaim = scenario === "settled-at-claim";
+    const useSqlite = retry || interrupted || interruptPublication || incoming || intervening || overlap || settleAtClaim;
     const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: useSqlite ? "sqlite" : "off" });
     const customJournal = scenario === "custom-journal";
     const defaultPath = path.join(directory, "runtime-events.sqlite");
@@ -81,7 +82,7 @@ test.skipIf(process.platform === "win32").each([
       });
       if (!seat && !incoming) registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
         slot: "build:1", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
-      const guarded = scenario === "guarded-pause" || scenario === "settled-send" || scenario === "missing-launch"
+      const guarded = settleAtClaim || scenario === "guarded-pause" || scenario === "settled-send" || scenario === "missing-launch"
         || scenario === "interrupted-publication" || scenario === "guarded-queued";
       const discard = scenario === "discarded-operation" || scenario === "discard-during-bind";
       const paused = scenario === "paused" || customJournal || queued || scenario === "discarded-operation" || guarded || interrupted;
@@ -89,7 +90,7 @@ test.skipIf(process.platform === "win32").each([
       if (paused) {
         const pipeline = recipientDispatchPipeline(conversation.id, "paused");
         pipeline.state = "paused";
-        pipeline.runs[0]!.attempts[0]!.state = "passed";
+        pipeline.runs[0]!.attempts[0]!.state = settleAtClaim ? "running" : "passed";
         pipeline.cursor = { stageId: "build", state: "committing", input: null, activatedBy: null };
         if (guarded) {
           expect(Bun.spawnSync(["git", "init", "--quiet", worktree], { cwd: directory }).exitCode).toBe(0);
@@ -279,6 +280,7 @@ test.skipIf(process.platform === "win32").each([
         { sessionId: randomUUID(), status: "idle", turn: "terminal" }).conversation.id : undefined;
       let defer = true;
       let interrupt = interruptPublication;
+      let settle = settleAtClaim;
       const send = scenario === "settled-send" ? registry.holdDelivery(conversation.id, "in flight", "settled-at-claim") : null;
       let canRecoverIdleQueue: (() => boolean) | undefined;
       const start = () => adoptStructuredHostsAtStartup({
@@ -291,6 +293,12 @@ test.skipIf(process.platform === "win32").each([
         adopt: async (received, optionsFor, env, shouldAdopt = () => true, progress, hooks) => {
           if (release && scenario === "overlapping-claim") { release(); release = undefined; }
           if (!shouldAdopt(read())) return [];
+          if (settle) {
+            settle = false;
+            const pipeline = loadPipelines()[0]!;
+            pipeline.runs[0]!.attempts[0]!.state = "passed";
+            savePipelines([pipeline]);
+          }
           // An addressed reconnect takes and releases the writer after selection.
           if (intervening) {
             const releaseInterveningClaim = claimListener();
@@ -355,6 +363,15 @@ test.skipIf(process.platform === "win32").each([
         }
       }
       const adopted = await start();
+      if (settleAtClaim) {
+        expect(claims).toBe(0);
+        expect(read().claimEpoch).toBe(3);
+        const timer = timers.shift()!;
+        expect(timer).toBeDefined();
+        await timer.run();
+        expect(claims).toBe(1);
+        expect(read().claimEpoch).toBe(4);
+      }
       if (scenario === "overlapping-release") {
         expect(claims).toBe(0);
         expect(read().pendingManagedListenerEpoch).toBe(4);
@@ -388,7 +405,7 @@ test.skipIf(process.platform === "win32").each([
           expect(read().claimEpoch).toBe(4);
         }
       }
-      const expected = customJournal || overlap || intervening || interruptPublication || discard || queued || ["current", "already-ready", "paused", "guarded-pause",
+      const expected = settleAtClaim || customJournal || overlap || intervening || interruptPublication || discard || queued || ["current", "already-ready", "paused", "guarded-pause",
         "settled-send", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass", "active-seat"].includes(scenario);
       if (scenario === "interrupted-claim" || intervening || overlap) expect(read().claimEpoch).toBe(5);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
@@ -399,10 +416,10 @@ test.skipIf(process.platform === "win32").each([
         expect(journal.operationResult("original")?.receipt.status).toBe("queued");
         expect(journal.nativeQueueRead(conversation.id).map(item => item.nativeSubmissionId)).toEqual(["waiting"]);
       }
-      if (seat || scenario === "guarded-pause" || discard || queued || intervening || overlap) {
+      if (seat || settleAtClaim || scenario === "guarded-pause" || discard || queued || intervening || overlap) {
         await exerciseQueue(observed[0]!.preserveQueue, canRecoverIdleQueue);
       }
-      if (!retry) expect(adopted.filter(item => item.key.sessionId === sessionId)).toHaveLength(Number(expected && scenario !== "overlapping-release"));
+      if (!retry) expect(adopted.filter(item => item.key.sessionId === sessionId)).toHaveLength(Number(expected && !settleAtClaim && scenario !== "overlapping-release"));
       expect(hasStructuredDeliveryHost(key)).toBe(expected);
       expect(registry.conversation(conversation.id)?.turn.state).toBe("terminal");
       expect(ledger.writes).toEqual([]);
