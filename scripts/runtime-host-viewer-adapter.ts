@@ -14,7 +14,7 @@ import { appDirIn } from "../bin/appDir.mjs";
 import { probeHeadersFrom } from "../bin/internalService.mjs";
 import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "../src/lib/processIdentity";
 import { retireFencedManagedViewer, type ManagedContainerIdentity } from "../src/runtime-host/managedRetirement";
-import { managedNativePreservationArgs } from "../src/runtime-host/managedNativePreservation";
+import { managedNativePreservationArgs, resumeRetirementOwner } from "../src/runtime-host/managedNativePreservation";
 import { writeJsonDurably } from "../src/lib/state/durableJson";
 import { redactMonitorText } from "../src/lib/monitor/redact";
 import { CORE_ROLLBACK_MIRRORS, legacyRollbackMirrorBudget } from "../src/lib/state/checkpointRollbackMirrors";
@@ -2177,9 +2177,12 @@ function assertStoppedContainer(container: RollbackIncumbent | null, id: string)
 }
 
 const MANAGED_STOP_BUDGET_MS = 30_000;
+const stopClock = {
+  wall: () => Date.now(), now: () => performance.now(), sleep: async (ms: number) => { await Bun.sleep(ms); },
+};
 
-function remainingStopBudget(deadlineMs: number, started: number): number {
-  const remaining = Math.floor(Math.min(deadlineMs - Date.now(), MANAGED_STOP_BUDGET_MS - (performance.now() - started)));
+function remainingStopBudget(deadlineMs: number, started: number, clock: typeof stopClock): number {
+  const remaining = Math.floor(Math.min(deadlineMs - clock.wall(), MANAGED_STOP_BUDGET_MS - (clock.now() - started)));
   if (remaining <= 0) throw new Error("timed out waiting for Docker to confirm the managed Viewer stop");
   return remaining;
 }
@@ -2190,11 +2193,11 @@ export async function stopManagedViewer(
   run = commandResult,
   receipt?: string,
   graceSeconds = 5,
-  activation?: string,
+  { activation, clock = stopClock }: { activation?: string; clock?: typeof stopClock } = {},
 ): Promise<void> {
-  const started = performance.now();
-  let deadlineMs = Date.now() + MANAGED_STOP_BUDGET_MS;
-  const budget = () => withinFence(Math.min(20_000, remainingStopBudget(deadlineMs, started)), "managed Viewer stop");
+  const started = clock.now();
+  let deadlineMs = clock.wall() + MANAGED_STOP_BUDGET_MS;
+  const budget = () => withinFence(Math.min(20_000, remainingStopBudget(deadlineMs, started, clock)), "managed Viewer stop");
   let preparing = false;
   let timeoutMs: number | null;
   try {
@@ -2252,13 +2255,13 @@ export async function stopManagedViewer(
       && diagnostics.every(line => /^(?:warning:|time="[^"]+" level=warning )/i.test(line))
       && /^(?:stop refused|permission denied|error response from daemon: (?:cannot stop container: [^:\n]+: )?(?:permission denied|operation not permitted|access denied|authorization denied|forbidden|stop refused))\b/i.test(refusal);
     if (refused) {
-      if (receipt) writeJsonDurably(receipt, { id, deadlineMs, refused: true });
+      if (receipt) writeJsonDurably(receipt, { id, deadlineMs, refused: true, activation });
       throw new Error((stop.stderr || "docker container stop failed").slice(0, 1000));
     }
     stopDiagnostic = redactMonitorText(stop.stderr.trim() || `docker stop exited ${stop.code}`).slice(0, 220);
   }
   // An early disconnect leaves most of the stop budget for observation.
-  try { await waitForManagedStop(id, deadlineMs, withinFence, run, started); }
+  try { await waitForManagedStop(id, deadlineMs, withinFence, run, started, clock); }
   catch (error) {
     if (!stopDiagnostic) throw error;
     const observation = error instanceof Error ? redactMonitorText(error.message) : "stop confirmation failed";
@@ -2270,11 +2273,12 @@ export async function stopManagedViewer(
 // The caller still checks the fence, container and owner after this read.
 async function waitForManagedStop(
   id: string, deadlineMs: number, withinFence: (ceilingMs: number, step: string) => number, run = commandResult, started = performance.now(),
+  clock = stopClock,
 ): Promise<void> {
   reportAdapterPhase(adapterAction, "waiting for Docker to confirm the managed Viewer stop");
-  const remaining = remainingStopBudget(deadlineMs, started);
+  const remaining = remainingStopBudget(deadlineMs, started, clock);
   const timeoutMs = withinFence(remaining, "managed Viewer stop confirmation");
-  const until = performance.now() + timeoutMs;
+  const until = clock.now() + timeoutMs;
   let wait;
   try { wait = await run(["docker", "container", "wait", id], { timeoutMs }); }
   catch (error) {
@@ -2288,7 +2292,7 @@ async function waitForManagedStop(
   const refused = (message: string) => /wait refused|permission denied|operation not permitted|access denied|authorization denied|forbidden|no such (container|object)/i.test(message);
   const failure = (wait.stderr || "docker container wait failed").slice(0, 220);
   if (refused(failure)) throw new Error(failure);
-  const left = () => Math.floor(Math.min(deadlineMs - Date.now(), until - performance.now(), MANAGED_STOP_BUDGET_MS - (performance.now() - started)));
+  const left = () => Math.floor(Math.min(deadlineMs - clock.wall(), until - clock.now(), MANAGED_STOP_BUDGET_MS - (clock.now() - started)));
   for (let ms = left(); ms > 0; ms = left()) {
     const budget = withinFence(Math.min(PROBE_TIMEOUT_MS, ms), "managed Viewer exit inspection");
     const observed = await run(["docker", "container", "inspect", "--format", "{{.Id}} {{.State.Status}}", id],
@@ -2300,7 +2304,7 @@ async function waitForManagedStop(
     } else if (observed && refused(observed.stderr)) {
       throw new Error(`${failure}. ${redactMonitorText(observed.stderr).slice(0, 200)}`);
     }
-    await Bun.sleep(Math.min(250, Math.max(0, left())));
+    await clock.sleep(Math.min(250, Math.max(0, left())));
   }
   throw new Error(`${failure}. Timed out observing the original container`);
 }
@@ -2322,6 +2326,35 @@ function priorManagedStop(source: ViewerReleaseIdentity) {
 function stopOutstanding(source: ViewerReleaseIdentity): boolean {
   const stop = priorManagedStop(source);
   return !!stop && !stop.refused && !stop.restartAdmitted;
+}
+
+/** Refusal is durable before the retiring adapter's finally runs. If it
+ * exited in that gap, recover only its verified, still-serving activation. */
+async function restoreRefusedRetirement(source: ViewerReleaseIdentity): Promise<boolean> {
+  const fence = readHotStateAuthority(stateDir);
+  if (fence?.mode !== "fencing" || fence.releaseRevision !== source.revision) return false;
+  const file = managedStopPath(source);
+  const stop = file && readManagedStop(file);
+  if (!file || !stop || !stop.refused) return false;
+  const owner = fence.activationOwner;
+  if (!owner?.startIdentity || stop.activation !== stopActivation(source, owner)
+    || (fence.retirementOwner && processIdentityStatus(fence.retirementOwner) !== "dead")) {
+    throw new Error("refused stop does not identify an abandoned retirement");
+  }
+  const incumbent = await inspectRollbackIncumbent(source);
+  if (!incumbent || incumbent.id !== stop.id || incumbent.status !== "running"
+    || (source.artifactEvidence && artifactContainerId(source.container) !== incumbent.id)
+    || await command(["docker", "container", "inspect", "--format", "{{.State.Pid}}", stop.id],
+      { timeoutMs: PROBE_TIMEOUT_MS }) !== String(owner.pid)) {
+    throw new Error("refused stop does not identify the serving Viewer");
+  }
+  const restored = restoreHotStateAuthority(stateDir, { ...fence, mode: "sqlite", checkpoint: undefined }, fence, () => {
+    if (!targetMatches(readCurrentRelease(), source) || processIdentityStatus(owner) !== "alive"
+      || JSON.stringify(readManagedStop(file)) !== JSON.stringify(stop)) throw new Error("refused retirement changed before recovery");
+    resumeRetirementOwner(owner);
+  });
+  if (!restored) throw new Error("refused retirement fence changed before recovery");
+  return true;
 }
 
 async function retireProvisioningSource(
@@ -2373,7 +2406,7 @@ async function retireProvisioningSource(
       return JSON.parse(result) as ManagedContainerIdentity;
     },
     stop: async id => {
-      await stopManagedViewer(id, stopWithinFence, commandResult, file, 5, activation);
+      await stopManagedViewer(id, stopWithinFence, commandResult, file, 5, { activation });
       stoppedId = id;
     },
     stopOutstanding: () => stopOutstanding(source),
@@ -2611,6 +2644,7 @@ async function promoteTarget(
   await bindCandidateContainer(candidate);
   const current = readCurrentRelease();
   const published = !!current && releasesEqual(current, candidate);
+  if (!published && current && await restoreRefusedRetirement(current)) throw new Error("the managed Viewer stop was already refused");
   if (!published && current?.artifactEvidence) {
     await checkRollbackBinding(current, await inspectRollbackIncumbent(current));
     if (!targetMatches(readCurrentRelease(), current)) throw new Error("the serving release changed during rollback preflight");
@@ -2970,6 +3004,9 @@ async function main(): Promise<unknown> {
       throw new Error("rollback target belongs to a different release");
     }
     const alreadyServing = targetMatches(currentTarget, previous);
+    if (await restoreRefusedRetirement(currentTarget) && !alreadyServing) {
+      throw new Error("the managed Viewer rollback stop was already refused");
+    }
     const verifyRollback = async (assertBoundary: () => void) => {
       reportAdapterPhase(action, "verifying the rollback Viewer release");
       const remaining = Math.max(1, hostActionDeadlineMs() - (performance.now() - adapterActionStarted) - PROBE_TIMEOUT_MS);

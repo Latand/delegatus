@@ -3525,17 +3525,24 @@ test.each(["unexpected EOF", "net/http: timeout awaiting response headers", "fai
   },
 );
 
+function confirmationClock() {
+  let elapsed = 0;
+  return { now: () => elapsed, wall: () => 1_800_000_000_000 + elapsed, sleep: async (ms: number) => { elapsed += ms; } };
+}
+
 test.each(["unexpected EOF", "failed to read the server response", "connection reset by peer"])(
   "managed Viewer stop observes delayed exit after both replies disconnect (%s)", async detail => {
     const id = "b".repeat(64);
     const calls: string[] = [];
+    const clock = confirmationClock();
     await stopManagedViewer(id, limit => Math.min(2500, limit), async (argv, options) => {
       expect(argv.at(-1)).toBe(id);
       expect(options?.timeoutMs).toBeLessThanOrEqual(2500);
       calls.push(argv[2]!);
       if (argv[2] !== "inspect") return { code: 1, stdout: "", stderr: detail, timedOut: false };
       return { code: 0, stdout: id + (calls.length === 3 ? " running" : " exited"), stderr: "", timedOut: false };
-    });
+    }, undefined, 5, { clock });
+    expect(clock.now()).toBe(250);
     expect(calls).toEqual(["stop", "wait", "inspect", "inspect"]);
   },
 );
@@ -3543,14 +3550,15 @@ test.each(["unexpected EOF", "failed to read the server response", "connection r
 test("managed Viewer stop cannot renew an expired confirmation window while the original ID is running", async () => {
   const id = "c".repeat(64);
   const calls: string[] = [];
+  const clock = confirmationClock();
   await expect(stopManagedViewer(id, limit => Math.min(limit, 150), async (argv, options) => {
     calls.push(argv[2]!);
     if (argv[2] !== "inspect") throw new Error("connection lost");
     expect(options?.timeoutMs).toBeLessThanOrEqual(150);
     return { code: 0, timedOut: false, stderr: "", stdout: `${id} running` };
-  })).rejects.toThrow("Timed out observing the original container");
-  expect(calls.slice(0, 2)).toEqual(["stop", "wait"]);
-  expect(calls.slice(2).every(action => action === "inspect")).toBeTrue();
+  }, undefined, 5, { clock })).rejects.toThrow("Timed out observing the original container");
+  expect(clock.now()).toBe(150);
+  expect(calls).toEqual(["stop", "wait", "inspect"]);
 });
 
 test.each(["", "WARNING: unable to load optional client settings\n", 'time="2026-01-01T00:00:00Z" level=warning msg="client warning"\n'])(
@@ -4119,14 +4127,62 @@ test("managed Viewer stop carries an outstanding request across deployment IDs f
     calls.push(args[2]!);
     return { code: 1, stdout: "", stderr: "unexpected EOF", timedOut: args[2] === "wait" };
   };
-  await expect(stopManagedViewer(id, ms => ms, run, first, 5, activation)).rejects.toThrow("timed out waiting");
+  await expect(stopManagedViewer(id, ms => ms, run, first, 5, { activation })).rejects.toThrow("timed out waiting");
   const original = JSON.parse(fs.readFileSync(first, "utf8"));
   const deadlineMs = Date.now() - 100;
   fs.writeFileSync(first, JSON.stringify({ ...original, deadlineMs }));
-  await expect(stopManagedViewer(id, ms => ms, run, second, 5, activation)).rejects.toThrow("timed out waiting");
+  await expect(stopManagedViewer(id, ms => ms, run, second, 5, { activation })).rejects.toThrow("timed out waiting");
   expect(calls).toEqual(["stop", "wait"]);
   expect(JSON.parse(fs.readFileSync(second, "utf8"))).toMatchObject({ id, deadlineMs });
 });
+
+test.skipIf(process.platform !== "linux").each(["match", "changed-container", "changed-owner"] as const)(
+  "managed retirement resumes the verified incumbent after an interrupted refusal (%s)", async scenario => {
+    const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
+    const owner = captureProcessIdentity(child.pid);
+    const held = () => fs.readFileSync(`/proc/${owner.pid}/status`, "utf8").includes("T (stopped)");
+    const id = "b".repeat(64);
+    const from = { ...release, hotStateBackend: HOT_STATE_BACKEND };
+    const candidate = sqliteCandidate("3".repeat(40), "deploy-refused");
+    const activation = artifactKey(JSON.stringify([from.container, from.revision, owner.bootEpoch, owner.pid, owner.startIdentity]));
+    const observed = { id: scenario === "changed-container" ? "c".repeat(64) : id, image: from.image, revision: from.revision,
+      managed: "1", status: "running", startedAt: "2026-01-01T00:00:00Z" };
+    try {
+      expect(signalFixtureIdentity(owner, "SIGSTOP")).toBeTrue();
+      for (let n = 0; !held() && n < 100; n++) await Bun.sleep(5);
+      expect(held()).toBeTrue();
+      const result = await runAction({
+        action: "promote", input: { candidate },
+        setupState: async directory => {
+          initializeHotStateFixture(directory, from);
+          publishHotStateAuthority(directory, "fencing", from.revision, {
+            activationOwner: owner, activationReadyAt: "2026-01-01T00:00:00Z", releaseReadyAt: "2026-01-01T00:00:01Z",
+          });
+          const file = path.join(directory, "deployments", "artifact-evidence", artifactKey(candidate.container) + ".promote-stop.json");
+          await expect(stopManagedViewer(id, limit => limit, async () =>
+            ({ code: 1, timedOut: false, stderr: "stop refused", stdout: "" }), file, 5,
+            { activation: scenario === "changed-owner" ? artifactKey("foreign") : activation })).rejects.toThrow("stop refused");
+        },
+        dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then
+  if [ "$4" = "{{.State.Pid}}" ]; then echo ${owner.pid}; else echo '${JSON.stringify(observed)}'; fi
+  exit 0
+fi
+exit 1
+`,
+      });
+      expect(result.code).toBe(1);
+      expect(result.target).toEqual(from);
+      expect(result.dockerCalls.some(call => /^container (stop|wait|rm) /.test(call))).toBeFalse();
+      expect(held()).toBe(scenario !== "match");
+      expect(result.authority).toMatchObject({ mode: scenario === "match" ? "sqlite" : "fencing", activationOwner: owner });
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  },
+);
 
 test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed", "sync-failed", "missing-client", "inner-exec"] as const)(
   "managed retirement resumes a held writer only after a definitive refusal (%s)", async fault => {
