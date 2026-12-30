@@ -142,13 +142,17 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
   const candidates = deferred ? {
     has: (ref: string) => runtime.seedMediaRefs?.has(ref) || deferred.has(ref),
   } : runtime.seedMediaRefs;
+  const seedRefusal = (refs: unknown, available: typeof candidates) => {
+    const refused = Array.isArray(refs) && refs.find(ref => typeof ref === "string" && !available?.has(ref));
+    return typeof refused === "string" ? runtime.seedRefusal?.(refused) ?? "media_ref_unavailable_or_expired" : "seed_refs_invalid";
+  };
   async function send(body: ReturnType<typeof callBody>, tool: string): Promise<LoopResolution> {
     const seeds = body.arguments?.seed_media_refs;
-    // Keep local expiry distinguishable from a service response with the same code.
-    const expired = seeds ? new ExternalRelayError("media_ref_expired", 400) : undefined;
+    // Keep a local refusal distinguishable from a service response with the same code.
+    const invalidSeed = seeds ? new ExternalRelayError("invalid_arguments", 400) : undefined;
     const seedsValid = () => !body.arguments || admittedSeedMedia(request, body.arguments, runtime.seedMediaRefs, now());
     const checkSeeds = () => {
-      if (expired && !seedsValid()) throw expired;
+      if (invalidSeed && !seedsValid()) throw invalidSeed;
     };
     const beforeSend = async () => { checkSeeds(); await lease.beforeSend?.(); checkSeeds(); };
     if (!await lease.ack()) {
@@ -156,7 +160,12 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
       if (seeds) throw new ExternalRelayError("lease_lost", 409);
     }
     lease.signal.throwIfAborted();
-    const seedDenied = (output: string): LoopResolution => ({ result: null, code: "invalid_arguments", output, refusedBeforeExecution: true });
+    const seedDenied = (output: string): LoopResolution => {
+      if (output === "lease_lost") throw new ExternalRelayError("lease_lost", 409);
+      return { result: null, code: "invalid_arguments", output, refusedBeforeExecution: true };
+    };
+    // Without a collector, admittedSeedMedia checks the original expiry directly.
+    const seedFailure = () => seedDenied(runtime.seedMediaRefs ? seedRefusal(seeds, runtime.seedMediaRefs) : "media_ref_expired");
     if (deferred && Array.isArray(seeds)) {
       for (const ref of seeds) {
         if (runtime.seedMediaRefs?.has(ref)) continue;
@@ -172,7 +181,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         }
       }
     }
-    if (expired && !seedsValid()) return seedDenied(expired.code);
+    if (invalidSeed && !seedsValid()) return seedFailure();
     const action = effectOf(tool) === "action";
     const verifyingRead = action && Object.hasOwn(actionOutcomeReads, tool) ? actionOutcomeReads[tool] : undefined;
     const owner = ownerToolsEnabled && isOwnerTool(tools.find((item) => item.name === tool)!);
@@ -351,7 +360,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         return { result };
       } catch (error) {
         if (lease.signal.aborted) throw error;
-        if (expired && error === expired && !ambiguous) return seedDenied(expired.code);
+        if (invalidSeed && error === invalidSeed && !ambiguous) return seedFailure();
         if (isUnknownFeatureRefusal(error)) await runtime.onUnknownFeature?.();
         if (rejectionCode) return refused(rejectionCode);
         if (error instanceof ExternalRelayError) {
@@ -420,8 +429,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
             return local("invalid_arguments", "seed_refs_not_advertised");
           if (!admittedSeedMedia(request, args as Record<string, unknown>, candidates, now())) {
             const refs = (args as Record<string, unknown>).seed_media_refs;
-            const refused = Array.isArray(refs) && refs.find(ref => typeof ref === "string" && !candidates?.has(ref));
-            return local("invalid_arguments", typeof refused === "string" ? runtime.seedRefusal?.(refused) ?? "media_ref_unavailable_or_expired" : "seed_refs_invalid");
+            return local("invalid_arguments", seedRefusal(refs, candidates));
           }
         }
         logical = { tool: call.tool, arguments: args as Record<string, unknown> };

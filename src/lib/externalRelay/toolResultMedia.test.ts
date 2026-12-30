@@ -510,7 +510,7 @@ test("refreshed inbound files retain returned media and the request-wide budget"
   }
 });
 
-test("owner attachments resolve a seen photo once, reject foreign refs and expire the cached file", async () => {
+for (const revoke of [false, true]) test(`overlapping owner answers share a seen photo with access ${revoke ? "revoked" : "retained"}`, async () => {
   const { richRequest } = await import("./rich.fixture");
   const { openOwnerAnswer, relayAnswerOp } = await import("./ownerAnswer");
   const { destinationRelay, destinationTarget } = await import("./ownerDestination.fixture");
@@ -520,27 +520,49 @@ test("owner attachments resolve a seen photo once, reject foreign refs and expir
   input.features!.push("requester_context", "relay_media_in", "relay_history_media");
   const png = await (await import("sharp")).default({ create: { width: 3, height: 2, channels: 3, background: "blue" } }).png().toBuffer();
   const item = { ...photo(undefined, png.length), expires_at: new Date(now + 1000).toISOString() };
-  input.input.conversation.unshift({ ...input.input.conversation[0]!, id: "earlier", media: [item] });
+  const extra = { ...item, ref: item.ref.replace(/1$/, "3") };
+  input.input.conversation.unshift({ ...input.input.conversation[0]!, id: "earlier", media: [item, extra] });
   const relay = destinationRelay([destinationTarget(input.target_id, true)]);
-  const f = await harness(input, () => ({ raw: png, headers: { "content-type": "image/png", "content-length": String(png.length) } }));
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const f = await harness(input, async () => {
+    started.resolve();
+    await release.promise;
+    return { raw: png, headers: { "content-type": "image/png", "content-length": String(png.length) } };
+  });
   const conversationId = "conversation_attachment";
   updateRelayStore(store => ({ ...store, relays: [relay] }));
   reserveRun({ requestId: input.request_id, leaseId: input.lease_id, relayId: relay.id, targetId: input.target_id,
     childPid: null, childIdentity: null, ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid)!,
     runDir: f.directory, startedAt: input.claimed_at, conversationId,
     ownerTurn: { clientAttemptId: "attachment-test", request: { text: "Photo", requestText: null } } }, 1);
-  const entry = openOwnerAnswer(relay.id, input, f.directory, [], () => true, f.abort.signal, f.media);
-  const attach = (...refs: string[]) => relayAnswerOp(conversationId, { attachments: refs.map(media_ref => ({ media_ref, kind: "photo" })) });
+  let allowed = true;
+  const entry = openOwnerAnswer(relay.id, input, f.directory, [], () => allowed, f.abort.signal, f.media);
+  const attach = (text: string, ...refs: string[]) => relayAnswerOp(conversationId, { text, attachments: refs.map(media_ref => ({ media_ref, kind: "photo" })) });
   try {
-    await expect(attach(item.ref, item.ref.replace(/1$/, "2"))).rejects.toMatchObject({ code: "media_ref_unavailable" });
+    await expect(attach("Foreign", item.ref, item.ref.replace(/1$/, "2"))).rejects.toMatchObject({ code: "media_ref_unavailable" });
     expect(f.downloads).toEqual([]);
-    expect(await attach(item.ref)).toMatchObject({ attachments: [{ kind: "photo" }] });
-    expect(await attach(item.ref)).toMatchObject({ attachments: [{ kind: "photo" }] });
+    const first = attach("First", item.ref, extra.ref);
+    await Promise.race([started.promise, first.then(() => { throw new Error("Missing photo GET"); })]);
+    const latest = attach("Latest", item.ref);
+    allowed = !revoke;
+    release.resolve();
+    const [older, newer] = await Promise.allSettled([first, latest]);
+    expect(f.downloads).toHaveLength(1);
+    if (revoke) {
+      for (const result of [older, newer]) expect(result).toMatchObject({ status: "rejected", reason: { code: "relay_answer_unavailable" } });
+      expect(entry.parts().attachments).toEqual([]);
+      expect(f.media.seedRefs.has(item.ref)).toBe(false);
+      return;
+    }
+    expect(newer).toMatchObject({ status: "fulfilled", value: { attachments: [{ kind: "photo" }] } });
+    expect(older).toEqual({ status: "fulfilled", value: null });
+    expect(entry.parts()).toMatchObject({ text: "Latest", attachments: [{ kind: "photo" }] });
+    expect(await attach("Reuse", item.ref)).toMatchObject({ attachments: [{ kind: "photo" }] });
     expect(f.downloads).toHaveLength(1);
     expect(await fs.readFile(f.media.attachment(item.ref).path)).toEqual(png);
     expect(f.media.seedRefs.has(item.ref)).toBe(true);
     f.advance(1000);
-    await expect(attach(item.ref)).rejects.toMatchObject({ code: "media_ref_expired" });
+    await expect(attach("Expired", item.ref)).rejects.toMatchObject({ code: "media_ref_expired" });
     expect(f.downloads).toHaveLength(1);
-  } finally { await entry.dispose(); dropRun(input.request_id); await f.close(); }
+  } finally { release.resolve(); await entry.dispose(); dropRun(input.request_id); await f.close(); }
 });

@@ -66,9 +66,11 @@ export async function relayAnswerOp(conversationId:string,args:unknown) {
   if (mediaRefs.length) {
     if (!caps.media) throw new ExternalRelayError("media_not_negotiated");
     if (!entry.media) throw new ExternalRelayError("media_ref_unavailable");
+    // A newer revision can still need the same in-flight photo.
     await entry.media.prepareAttachments(mediaRefs, () => {
-      if (!available() || sequence !== entry.sequence) throw new ExternalRelayError("relay_answer_unavailable");
-    });
+      if (!available()) throw new ExternalRelayError("relay_answer_unavailable");
+    }, () => sequence === entry.sequence);
+    if (!available() || sequence !== entry.sequence) return null;
   }
   const mediaSources: OwnerMediaSource[] = [];
   const refs: LocalAttachment[] = attachments.map(ref=>{

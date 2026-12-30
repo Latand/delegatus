@@ -170,7 +170,7 @@ for (const [name, example] of Object.entries(fixture.examples)) test(`service av
 
 async function continued(options: {
   availability?: "too_large" | "unsupported_type"; expired?: boolean; corrupt?: boolean;
-  deny?: boolean; expireOnDownload?: boolean; expireBeforeSend?: boolean;
+  deny?: boolean; expireOnDownload?: boolean; expireBeforeSend?: "photo" | "request";
   stop?: "ack" | "lease" | "before download" | "adapter revocation" | "during download";
 } = {}) {
   const input = request();
@@ -204,7 +204,8 @@ async function continued(options: {
   const relay = { ...destinationRelay([target]), api_base: `${server.origin}/v1` };
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "relay-continued-"));
   const signal = new AbortController().signal;
-  const settings = { signal, now, deadlineAt: time + 600_000, authorize: () => { if (!allowed) throw new Error("revoked"); },
+  const settings = { signal, now, deadlineAt: time + (options.expireBeforeSend === "request" ? 30_000 : 600_000),
+    authorize: () => { if (!allowed) throw new Error("revoked"); },
     authorizeInbound: () => { if (!mediaAllowed) throw new Error("revoked"); },
     timer: (ms: number) => {
       // The download timer starts after opening scratch and before resolving the destination.
@@ -220,7 +221,7 @@ async function continued(options: {
       return options.stop !== "lease";
     },
     verificationBudget: async (_, deadlineAt) => {
-      if (options.expireBeforeSend) time += 60_000;
+      if (options.expireBeforeSend) time += options.expireBeforeSend === "request" ? 30_000 : 60_000;
       return { deadlineAt, allowed: true, reads: 0 };
     },
   }, { now }, async () => allowed && adapterAllowed, media);
@@ -282,14 +283,18 @@ test("a foreign seed blocks the entire call locally and only a service denial ca
   } finally { await f.close(); }
 });
 
-test("expiry after downloading and before the service POST is a local refusal", async () => {
-  const f = await continued({ expireBeforeSend: true });
-  try {
-    expect(await f.call([ref(1)])).toMatchObject({ actionSent: false,
-      results: [{ status: "denied", output: "media_ref_expired", refused_before_execution: true }] });
-    expect(f.downloads).toEqual([ref(1)]); expect(f.actions).toEqual([]);
-  } finally { await f.close(); }
-});
+for (const expiry of ["request", "photo"] as const)
+  test(`${expiry} expiry after downloading stops the action before the service POST`, async () => {
+    const f = await continued({ expireBeforeSend: expiry });
+    try {
+      const reply = await f.call([ref(1)]);
+      expect(f.downloads).toEqual([ref(1)]); expect(f.actions).toEqual([]);
+      expect(JSON.stringify(reply)).not.toContain("may hide");
+      expect(reply).toMatchObject(expiry === "request"
+        ? { status: "relay_tools_unavailable", actionSent: false, results: [] }
+        : { actionSent: false, results: [{ status: "denied", output: "media_ref_expired", refused_before_execution: true }] });
+    } finally { await f.close(); }
+  });
 
 for (const stop of ["ack", "lease", "before download", "adapter revocation", "during download"] as const)
   test(`continued photo stops on authorization or lease loss at ${stop}`, async () => {

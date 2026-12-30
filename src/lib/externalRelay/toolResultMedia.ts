@@ -48,7 +48,8 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
   }
   const seedRefs = new Set(initialFiles.filter(file => isInboundImage(file.mime_type)).map(file => file.ref));
   const hasSeed = seedRefs.has.bind(seedRefs);
-  seedRefs.has = ref => !disposed && !options.signal.aborted && hasSeed(ref) && now() < options.deadlineAt && (expiry.get(ref) ?? 0) > now();
+  const requestClosed = () => disposed || options.signal.aborted || now() >= options.deadlineAt;
+  seedRefs.has = ref => !requestClosed() && hasSeed(ref) && (expiry.get(ref) ?? 0) > now();
   const availableFiles = new Map(initialFiles.map(file => [file.ref, file]));
   const inboundRefs = new Set(initialFiles.map(file => file.ref));
   const resultRefs = new WeakMap<ToolProjection, PreviewRef[]>();
@@ -128,9 +129,12 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
         resolve(ref, () => signal.throwIfAborted(), authorizeDownload),
     },
     attachment,
-    async prepareAttachments(refs: string[], authorize: () => void) {
+    async prepareAttachments(refs: string[], authorize: () => void, current: () => boolean) {
       for (const ref of refs) if (!deferred(ref)) attachment(ref);
-      for (const ref of refs) await resolve(ref, authorize);
+      for (const ref of refs) {
+        if (!current()) return;
+        await resolve(ref, authorize);
+      }
     },
     replaceInbound(next: NonNullable<typeof inbound>) {
       check();
@@ -145,7 +149,10 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
       }
       owned.push(next);
     },
-    seedRefusal(ref: string) { return frameRefs.has(ref) ? "video_frame_seed_unsupported" : refusal(ref) ?? "media_ref_unavailable_or_expired"; },
+    seedRefusal(ref: string) {
+      if (frameRefs.has(ref)) return "video_frame_seed_unsupported";
+      return refusal(ref) ?? (requestClosed() ? "lease_lost" : "media_ref_unavailable_or_expired");
+    },
     async collect(results: readonly ToolProjection[]) {
       for (const result of results) {
         if (processed.has(result)) continue;
