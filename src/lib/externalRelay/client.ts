@@ -240,10 +240,14 @@ export async function relayCall<T = unknown>(
  * as a stream; redirects and arbitrary ref paths never reach a second host. */
 export async function relayDownloadMedia<T>(apiBase: string, requestId: string, leaseId: string, mediaRef: string,
   credential: string, consume: (response: http.IncomingMessage) => Promise<T>,
-  options: { signal: AbortSignal; beforeSend: () => void; preparing?: boolean }) {
+  options: { signal: AbortSignal; beforeSend: () => void; authorizeDownload?: () => Promise<void>; preparing?: boolean }) {
   if (![requestId, mediaRef].every(id => /^[A-Za-z0-9_-]{1,64}$/.test(id)) || !credential || !/^[A-Za-z0-9_-]{22,64}$/.test(leaseId))
     throw new ExternalRelayError("malformed", 400);
   const { url, address } = await targetWithSignal(apiBase, options.signal);
+  if (options.authorizeDownload) {
+    options.signal.throwIfAborted();
+    await options.authorizeDownload();
+  }
   options.signal.throwIfAborted(); options.beforeSend();
   if (!url.pathname.endsWith("/v1")) throw new ExternalRelayError("invalid_address");
   return new Promise<T>((resolve, reject) => {

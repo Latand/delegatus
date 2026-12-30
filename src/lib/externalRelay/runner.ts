@@ -1408,6 +1408,10 @@ export async function runClaimedRequest(
       executionTimer = setTimeout(() => { run?.cancel(); resolve("expired"); }, Math.max(0, executionDeadline - now));
       executionTimer.unref();
     }) : null;
+    const authorizeMedia = () => {
+      if (leaseUnavailable || releaseRequested || !requesterLeaseAllowsAdmission()
+        || owner && !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new ExternalRelayError("lease_lost", 409);
+    };
     for (rounds = 1; rounds <= (loop ? RELAY_TOOL_ROUNDS : 1); rounds++) {
       if (executionExpired && Date.now() >= executionDeadline) return await finishOwnerTimeout(started);
       if (!ownerExecution && Date.now() >= deadline.at) return await finish(declined(leaseId, "busy"));
@@ -1431,7 +1435,7 @@ export async function runClaimedRequest(
           // An owner Codex session reads a video by its path (Video Understanding or its own digest).
           ...(owner && target.engine === "codex" ? {} : { videoDigest: {} }),
           ...(conversation && request.delivery !== "guest" ? { seenMessageIds: new Set(conversation.seen) } : {}),
-          authorize: () => { if (leaseUnavailable || releaseRequested || owner && !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new ExternalRelayError("lease_lost", 409); } });
+          authorize: authorizeMedia });
         callAbort.signal.throwIfAborted();
         if (toolMedia) toolMedia.replaceInbound(inbound);
         // Rejected originals must not remain seed candidates or contribute a
@@ -1459,6 +1463,7 @@ export async function runClaimedRequest(
       }
       if (rounds === 1 && !toolMedia) {
         toolMedia = createToolResultMedia(relay, request, runDir, { signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at),
+          authorizeInbound: authorizeMedia,
           authorize: () => { if (leaseUnavailable || releaseRequested) throw new ExternalRelayError("lease_lost", 409); } }, inbound ?? undefined);
         if (owner && !prototype && callableTools(request).length) ownerTools = openOwnerServiceTools(relay, target, request, hydrated.guidance, lease, runtime ?? {},
           async () => {
@@ -1476,7 +1481,9 @@ export async function runClaimedRequest(
             return true;
           }, toolMedia);
         if (ownerTools && usingCloud) loop = ownerTools.loop;
-        else if (!owner && request.delivery !== "guest" && (callableTools(request).length || profile.pageRead)) loop = createToolLoop(relay, request, lease, { ...runtime, pageRead: profile.pageRead, seedMediaRefs: toolMedia?.seedRefs, seedRefusal: toolMedia?.seedRefusal }, (tool, done, failed) => {
+        else if (!owner && request.delivery !== "guest" && (callableTools(request).length || profile.pageRead)) loop = createToolLoop(relay, request, lease, {
+          ...runtime, pageRead: profile.pageRead, seedMediaRefs: toolMedia.seedRefs, seedRefusal: toolMedia.seedRefusal, deferredSeeds: toolMedia.deferredSeeds,
+        }, (tool, done, failed) => {
           if (!steps && request.answer.progress === "notes") {
             newestProgress = { kind: done ? "tool_done" : "tool_start", label: tool, tool,
               status: done ? (failed ? "failed" : "completed") : "running", at: new Date().toISOString() };

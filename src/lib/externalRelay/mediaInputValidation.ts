@@ -123,7 +123,7 @@ export function validateMediaInput(request: MediaRequest): InputMedia[] {
 
 /** Seed adaptation grants ready inbound images and successfully downloaded read images in this request.
  * The service still enforces roles and resolves private source identities. */
-export function admittedSeedMedia(request: MediaRequest, args: Record<string, unknown>, returnedImageRefs?: ReadonlySet<string>, now = Date.now()): boolean {
+export function admittedSeedMedia(request: MediaRequest, args: Record<string, unknown>, returnedImageRefs?: Pick<ReadonlySet<string>, "has">, now = Date.now()): boolean {
   if (!Object.hasOwn(args, "seed_media_refs")) return true;
   const refs = args.seed_media_refs;
   if (!hasInboundMedia(request) || !request.features?.includes("requester_context") || !Array.isArray(refs) || refs.length < 1 || refs.length > 10 || new Set(refs).size !== refs.length) return false;

@@ -509,3 +509,38 @@ test("refreshed inbound files retain returned media and the request-wide budget"
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+test("owner attachments resolve a seen photo once, reject foreign refs and expire the cached file", async () => {
+  const { richRequest } = await import("./rich.fixture");
+  const { openOwnerAnswer, relayAnswerOp } = await import("./ownerAnswer");
+  const { destinationRelay, destinationTarget } = await import("./ownerDestination.fixture");
+  const { dropRun, reserveRun, updateRelayStore } = await import("./store");
+  const { procBackend } = await import("@/lib/proc");
+  const input = richRequest(true);
+  input.features!.push("requester_context", "relay_media_in", "relay_history_media");
+  const png = await (await import("sharp")).default({ create: { width: 3, height: 2, channels: 3, background: "blue" } }).png().toBuffer();
+  const item = { ...photo(undefined, png.length), expires_at: new Date(now + 1000).toISOString() };
+  input.input.conversation.unshift({ ...input.input.conversation[0]!, id: "earlier", media: [item] });
+  const relay = destinationRelay([destinationTarget(input.target_id, true)]);
+  const f = await harness(input, () => ({ raw: png, headers: { "content-type": "image/png", "content-length": String(png.length) } }));
+  const conversationId = "conversation_attachment";
+  updateRelayStore(store => ({ ...store, relays: [relay] }));
+  reserveRun({ requestId: input.request_id, leaseId: input.lease_id, relayId: relay.id, targetId: input.target_id,
+    childPid: null, childIdentity: null, ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid)!,
+    runDir: f.directory, startedAt: input.claimed_at, conversationId,
+    ownerTurn: { clientAttemptId: "attachment-test", request: { text: "Photo", requestText: null } } }, 1);
+  const entry = openOwnerAnswer(relay.id, input, f.directory, [], () => true, f.abort.signal, f.media);
+  const attach = (...refs: string[]) => relayAnswerOp(conversationId, { attachments: refs.map(media_ref => ({ media_ref, kind: "photo" })) });
+  try {
+    await expect(attach(item.ref, item.ref.replace(/1$/, "2"))).rejects.toMatchObject({ code: "media_ref_unavailable" });
+    expect(f.downloads).toEqual([]);
+    expect(await attach(item.ref)).toMatchObject({ attachments: [{ kind: "photo" }] });
+    expect(await attach(item.ref)).toMatchObject({ attachments: [{ kind: "photo" }] });
+    expect(f.downloads).toHaveLength(1);
+    expect(await fs.readFile(f.media.attachment(item.ref).path)).toEqual(png);
+    expect(f.media.seedRefs.has(item.ref)).toBe(true);
+    f.advance(1000);
+    await expect(attach(item.ref)).rejects.toMatchObject({ code: "media_ref_expired" });
+    expect(f.downloads).toHaveLength(1);
+  } finally { await entry.dispose(); dropRun(input.request_id); await f.close(); }
+});

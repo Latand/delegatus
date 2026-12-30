@@ -229,6 +229,8 @@ export async function writeInboundAgentInput(files: readonly InboundFile[], prom
 }
 export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | "credential">, request: MediaRequest, runDir: string,
   options: { signal: AbortSignal; deadlineAt: number; authorize: () => void; seenMessageIds?: ReadonlySet<string>; now?: () => number; pdfValidation?: { workerEntry?: string; memoryLimitMb?: number }; skipRejected?: boolean;
+    /** Recheck a tool's live binding after resolving the media destination. */
+    authorizeDownload?: () => Promise<void>;
     /** Test seam for the large-media free-space check. */ freeBytes?: (directory: string) => Promise<number>;
     /** Test seam for a download's timer, given its budget in milliseconds. */ timer?: (ms: number) => AbortSignal;
     /** Test seam for the writer of a downloaded original. */ writeStream?: (handle: FileHandle, destination: string) => NodeJS.WritableStream;
@@ -343,7 +345,7 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
                     catch (error) { if (downloadSignal.aborted) throw error; if (error instanceof ExternalRelayError) throw error; fail("unsupported_media_type", 415); }
                   }
                 } finally { await handle.close().catch(() => {}); }
-              }, { signal: downloadSignal, beforeSend: check, preparing: largeTransfer });
+              }, { signal: downloadSignal, beforeSend: check, authorizeDownload: options.authorizeDownload, preparing: largeTransfer });
               break;
             } catch (error) {
               // The file is not ready yet: wait as told, within this file's budget.
