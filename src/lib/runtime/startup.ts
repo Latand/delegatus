@@ -3541,10 +3541,14 @@ function startStructuredHostPass(
   const state = startupPassState(registry);
   const fullStartup = resumeDeferred === null;
   if (state.pending) {
-    if (rowRetry || (fullStartup && state.pendingScope === "rows")) {
-      return state.pending.catch(() => {}).then(() => startStructuredHostPass(dependencies, resumeDeferred, admitHeldPendingWork, rowRetry));
-    }
-    return state.pending;
+    if (fullStartup && state.pendingScope === "full") return state.pending;
+    // A re-probe owns the deferral's only timer. Wait for the other pass,
+    // then resume only if it left this deferral in place.
+    const probe = resumeDeferred && !rowRetry ? deferredStartup : null;
+    return state.pending.catch(() => {}).then(() => {
+      if (probe && deferredStartup !== probe) return [];
+      return startStructuredHostPass(dependencies, probe ? new Set(probe.hostKeys) : resumeDeferred, admitHeldPendingWork, rowRetry);
+    });
   }
   const current = state;
   current.pendingScope = fullStartup ? "full" : "rows";
@@ -5018,7 +5022,8 @@ function rememberDeferredStructuredStartup(
      the evidence to be resolved. */
   if (!mergePrevious) setRestartCutHeldRows(mergedHeld.keys(), { admitPendingWork: state.capAdmitted });
   if (!sameEvidence) console.error(`[structured hosts] ${message}; re-probing the evidence`, { hosts: hostKeys, nextProbeMs: state.delayMs });
-  if (!mergePrevious || !state.probeScheduled) scheduleDeferredStartupReprobe(dependencies, registry, state);
+  // A merged deferral already has a timer or a re-probe in flight.
+  if (!mergePrevious) scheduleDeferredStartupReprobe(dependencies, registry, state);
 }
 
 const orphanFollowUps = new WeakMap<AgentRegistry, Set<string>>();
@@ -5191,8 +5196,8 @@ async function reprobeDeferredStructuredStartup(
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    if (deferredStartup !== state) return;
   }
+  if (deferredStartup !== state) return;
   const atCap = state.held.size > 0 && !held.moved && state.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS;
   const admitPendingWork = atCap && (!state.capAdmitted || held.queuedDelivery);
   if (unchanged && !held.decidable && !admitPendingWork && state.retryHostKeys.size === 0) {
