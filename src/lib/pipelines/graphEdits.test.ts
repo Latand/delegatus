@@ -286,7 +286,7 @@ test("after an engine override the board's projection, as the client patches it 
   const patched = applyBoardDelta(seen, JSON.parse(after.delta!.body));
   /* The delta carries the whole answer: no reload sees anything else. */
   expect(patched).toEqual(JSON.parse(after.body));
-  expect(identity(patched, "verify")).toEqual({ engine: "claude", model: "opus", modelLabel: "Opus 5.6", effort: "high", source: "configured", modelIsDefault: true, next: null });
+  expect(identity(patched, "verify")).toEqual({ engine: "claude", model: "opus", modelLabel: "Opus 5.6", effort: "high", source: "configured", modelIsDefault: false, next: null });
   expect(identity(patched, "build")).toMatchObject({
     engine: "codex", model: "gpt-5.6-sol", source: "launched",
     next: { engine: "claude", model: "opus", modelLabel: "Opus 5.6", effort: "high" },
