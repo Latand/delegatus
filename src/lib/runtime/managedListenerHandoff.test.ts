@@ -33,6 +33,7 @@ test.skipIf(process.platform === "win32").each([
   "incoming", "incoming-retry", "incoming-discard", "incoming-seat", "discarded-operation", "discard-during-bind",
   "paused-queued", "guarded-queued", "active-seat-retry", "intervening-reconnect", "passive-reconnect",
   "overlapping-claim", "overlapping-release", "custom-journal", "settled-at-claim",
+  "active-interrupted-claim", "passive-interrupted-claim",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -41,9 +42,11 @@ test.skipIf(process.platform === "win32").each([
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socket, resolve); });
     fs.chmodSync(socket, 0o600);
     const retry = scenario === "retry" || scenario === "retry-failed";
-    const interrupted = ["interrupted-claim", "replaced-socket", "completed-promotion"].includes(scenario);
+    const becameLive = scenario === "active-interrupted-claim" || scenario === "passive-interrupted-claim";
+    const interrupted = becameLive || ["interrupted-claim", "replaced-socket", "completed-promotion"].includes(scenario);
     const intervening = scenario === "intervening-reconnect" || scenario === "passive-reconnect";
-    const seat = scenario === "active-seat" || scenario === "active-seat-retry" || scenario === "intervening-reconnect";
+    const seat = scenario === "active-seat" || scenario === "active-seat-retry" || scenario === "intervening-reconnect"
+      || scenario === "active-interrupted-claim";
     const queued = scenario === "paused-queued" || scenario === "guarded-queued";
     const interruptPublication = scenario === "interrupted-publication" || scenario === "active-seat-retry";
     const incomingDiscard = scenario === "incoming-discard" || scenario === "incoming-seat";
@@ -85,7 +88,7 @@ test.skipIf(process.platform === "win32").each([
       const guarded = settleAtClaim || scenario === "guarded-pause" || scenario === "settled-send" || scenario === "missing-launch"
         || scenario === "interrupted-publication" || scenario === "guarded-queued";
       const discard = scenario === "discarded-operation" || scenario === "discard-during-bind";
-      const paused = scenario === "paused" || customJournal || queued || scenario === "discarded-operation" || guarded || interrupted;
+      const paused = scenario === "paused" || customJournal || queued || scenario === "discarded-operation" || guarded || (interrupted && !seat);
       const worktree = path.join(directory, "repo-pipeline-paused");
       if (paused) {
         const pipeline = recipientDispatchPipeline(conversation.id, "paused");
@@ -151,6 +154,8 @@ test.skipIf(process.platform === "win32").each([
             allowUnhosted: true, reconnectCodex: proof, managedListener: proof,
           });
           if (!claim) throw new Error("fixture could not acquire the listener");
+          if (${becameLive}) registry.upsert({ ...claim, status: "live",
+            structuredHost: { ...claim.structuredHost, activeTurnRef: "native-work" } });
           if (${scenario === "completed-promotion"} && !registry.publishManagedListener(key, claim.claimOwner, claim.claimEpoch)) {
             throw new Error("fixture could not publish the listener");
           }
@@ -162,6 +167,7 @@ test.skipIf(process.platform === "win32").each([
           expect(read().managedListenerClaim?.epoch).toBe(4);
           journal.updateViewerDeployment(deployment.deploymentId, { phase: "succeeded", terminal: true });
         } else expect(read().pendingManagedListenerEpoch).toBe(4);
+        if (becameLive) expect(read().structuredHost?.activeTurnRef).toBe("native-work");
         markHotStateActivationReady(directory, readHotStateAuthority(directory)!);
         if (scenario === "replaced-socket") {
           const other = path.join(directory, "other");
@@ -405,9 +411,9 @@ test.skipIf(process.platform === "win32").each([
           expect(read().claimEpoch).toBe(4);
         }
       }
-      const expected = settleAtClaim || customJournal || overlap || intervening || interruptPublication || discard || queued || ["current", "already-ready", "paused", "guarded-pause",
+      const expected = becameLive || settleAtClaim || customJournal || overlap || intervening || interruptPublication || discard || queued || ["current", "already-ready", "paused", "guarded-pause",
         "settled-send", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass", "active-seat"].includes(scenario);
-      if (scenario === "interrupted-claim" || intervening || overlap) expect(read().claimEpoch).toBe(5);
+      if (scenario === "interrupted-claim" || becameLive || intervening || overlap) expect(read().claimEpoch).toBe(5);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });
       expect(observed).toEqual(Array.from({ length: retry ? 2 : Number(expected) },

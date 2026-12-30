@@ -3525,6 +3525,34 @@ test.each(["unexpected EOF", "net/http: timeout awaiting response headers", "fai
   },
 );
 
+test.each(["unexpected EOF", "failed to read the server response", "connection reset by peer"])(
+  "managed Viewer stop observes delayed exit after both replies disconnect (%s)", async detail => {
+    const id = "b".repeat(64);
+    const calls: string[] = [];
+    await stopManagedViewer(id, limit => Math.min(2500, limit), async (argv, options) => {
+      expect(argv.at(-1)).toBe(id);
+      expect(options?.timeoutMs).toBeLessThanOrEqual(2500);
+      calls.push(argv[2]!);
+      if (argv[2] !== "inspect") return { code: 1, stdout: "", stderr: detail, timedOut: false };
+      return { code: 0, stdout: id + (calls.length === 3 ? " running" : " exited"), stderr: "", timedOut: false };
+    });
+    expect(calls).toEqual(["stop", "wait", "inspect", "inspect"]);
+  },
+);
+
+test("managed Viewer stop cannot renew an expired confirmation window while the original ID is running", async () => {
+  const id = "c".repeat(64);
+  const calls: string[] = [];
+  await expect(stopManagedViewer(id, limit => Math.min(limit, 150), async (argv, options) => {
+    calls.push(argv[2]!);
+    if (argv[2] !== "inspect") throw new Error("connection lost");
+    expect(options?.timeoutMs).toBeLessThanOrEqual(150);
+    return { code: 0, timedOut: false, stderr: "", stdout: `${id} running` };
+  })).rejects.toThrow("Timed out observing the original container");
+  expect(calls.slice(0, 2)).toEqual(["stop", "wait"]);
+  expect(calls.slice(2).every(action => action === "inspect")).toBeTrue();
+});
+
 test.each(["", "WARNING: unable to load optional client settings\n", 'time="2026-01-01T00:00:00Z" level=warning msg="client warning"\n'])(
   "an explicit daemon refusal leaves the writer eligible to resume (%#)", async warning => {
     const id = "a".repeat(64);
@@ -3548,6 +3576,7 @@ test.each(["refused", "uncertain", "lost-response"] as const)(
     const attempt = () => stopManagedViewer(id, ceiling => ceiling, async argv => {
       calls.push(argv);
       if (argv[2] === "wait" && retry) return { code: 0, timedOut: false, stderr: "", stdout: "137" };
+      if (argv[2] === "inspect") return { code: 1, timedOut: false, stderr: "No such container", stdout: "" };
       if (fault === "lost-response") throw new Error("connection lost");
       return { code: 1, timedOut: fault === "uncertain", stderr: "stop refused", stdout: "" };
     }, receipt);
@@ -4046,6 +4075,7 @@ test("managed Viewer stop confirmation inherits the first adapter's deadline", a
   const calls: string[] = [];
   await expect(stopManagedViewer(id, ms => ms, async argv => {
     calls.push(argv[2]!);
+    if (argv[2] === "inspect") return { code: 1, timedOut: false, stderr: "No such container", stdout: "" };
     throw new Error("reply lost");
   }, receipt)).rejects.toThrow("reply lost");
   expect(calls).toEqual(["stop", "wait", "inspect"]);

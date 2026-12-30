@@ -125,8 +125,8 @@ export function pendingListenerPublication(entry: AgentRegistryEntry, listener: 
  * socket. A replacement or a lost socket must never trigger a fresh launch. */
 export function matchesManagedListener(entry: AgentRegistryEntry, listener: Listener | undefined): boolean {
   const host = entry.structuredHost;
-  if (!listener || entry.key.engine !== "codex" || entry.status !== "idle" || entry.pendingAction !== null
-    || host?.kind !== "codex-app-server" || host.activeTurnRef !== null || host.pendingAttention?.length !== 0
+  if (!listener || entry.key.engine !== "codex" || (entry.status !== "idle" && entry.status !== "live") || entry.pendingAction !== null
+    || host?.kind !== "codex-app-server"
     || host.writerClaimEpoch !== entry.claimEpoch || !host.process || host.endpoint !== listener.endpoint
     || !sameRecordedProcessIdentity(host.process, listener.process) || !verifiedCodexSocketOwner(listener)) return false;
   if (entry.claimEpoch !== listener.epoch) return false;
@@ -140,6 +140,12 @@ export function matchesManagedListener(entry: AgentRegistryEntry, listener: List
  * The claim re-reads the deployment evidence before accepting that epoch. */
 export function managedListenerEligible(entry: AgentRegistryEntry, listener: Listener | undefined): boolean {
   if (!listener) return false;
+  // An active socket normally needs its own reason for adoption. A Viewer
+  // crash after a verified claim is also a reason, even if work began during
+  // the reconnect. In either case its next writer still owes publication.
+  const idle = entry.status === "idle" && entry.structuredHost?.activeTurnRef === null
+    && entry.structuredHost.pendingAttention?.length === 0;
+  if (!idle && !recordedListenerClaim(entry, listener.activation, listener.fenceClaim)) return false;
   if (entry.claimEpoch === listener.epoch) return matchesManagedListener(entry, listener);
   return entry.claimEpoch > listener.epoch && entry.claimOwner === null
     && recordedListenerClaim(entry, listener.activation, listener.fenceClaim)

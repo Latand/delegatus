@@ -2241,6 +2241,7 @@ async function waitForManagedStop(
   reportAdapterPhase(adapterAction, "waiting for Docker to confirm the managed Viewer stop");
   const remaining = remainingStopBudget(deadlineMs, started);
   const timeoutMs = withinFence(remaining, "managed Viewer stop confirmation");
+  const until = performance.now() + timeoutMs;
   let wait;
   try { wait = await run(["docker", "container", "wait", id], { timeoutMs }); }
   catch (error) {
@@ -2248,15 +2249,27 @@ async function waitForManagedStop(
   }
   if (wait.timedOut) throw new Error("timed out waiting for Docker to confirm the managed Viewer stop");
   if (wait.code === 0) return;
-  // The wait connection can close after teardown. One independent read of
-  // the same ID can still prove exit. The caller then checks name and owner.
-  if (wait.code === -1 || /\bEOF\b|connection (?:lost|reset|closed)|broken pipe|reply lost|timeout/i.test(wait.stderr)) {
-    const budget = withinFence(Math.min(PROBE_TIMEOUT_MS, remainingStopBudget(deadlineMs, started)), "managed Viewer exit inspection");
+  // A broken wait connection says nothing about whether teardown is still
+  // in progress. Observe the same ID within the original wait window. The
+  // caller still checks name, writer death and the release fence.
+  const refused = (message: string) => /wait refused|permission denied|operation not permitted|access denied|authorization denied|forbidden|no such (container|object)/i.test(message);
+  const failure = (wait.stderr || "docker container wait failed").slice(0, 220);
+  if (refused(failure)) throw new Error(failure);
+  const left = () => Math.floor(Math.min(deadlineMs - Date.now(), until - performance.now(), MANAGED_STOP_BUDGET_MS - (performance.now() - started)));
+  for (let ms = left(); ms > 0; ms = left()) {
+    const budget = withinFence(Math.min(PROBE_TIMEOUT_MS, ms), "managed Viewer exit inspection");
     const observed = await run(["docker", "container", "inspect", "--format", "{{.Id}} {{.State.Status}}", id],
       { timeoutMs: budget }).catch(() => null);
-    if (observed?.code === 0 && !observed.timedOut && observed.stdout.trim() === `${id} exited`) return;
+    if (observed?.code === 0 && !observed.timedOut) {
+      const state = observed.stdout.trim();
+      if (state === `${id} exited`) return;
+      if (state !== `${id} running` && state !== `${id} restarting`) throw new Error(`${failure}. Managed Viewer exit identity is unverifiable`);
+    } else if (observed && refused(observed.stderr)) {
+      throw new Error(`${failure}. ${redactMonitorText(observed.stderr).slice(0, 200)}`);
+    }
+    await Bun.sleep(Math.min(250, Math.max(0, left())));
   }
-  throw new Error((wait.stderr || "docker container wait failed").slice(0, 1000));
+  throw new Error(`${failure}. Timed out observing the original container`);
 }
 
 function managedStopPath(source: ViewerReleaseIdentity): string | undefined {
