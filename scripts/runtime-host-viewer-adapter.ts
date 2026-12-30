@@ -333,8 +333,8 @@ function artifactFile(container: string): string {
   return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.json`);
 }
 
-function launchIdFile(container: string): string {
-  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.cid`);
+function launchIdFile(container: string, rollback = false): string {
+  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}${rollback ? ".rollback" : ""}.cid`);
 }
 
 function handoffFile(container: string): string {
@@ -582,7 +582,7 @@ async function createCandidateContainer(candidate: ViewerReleaseIdentity, before
   const args = viewerCandidateDockerArgs(candidate, composeService, { runtimeSocket });
   // Docker writes this ID at creation, before starting the entrypoint.
   // A failed start can leave a container even if run returns no stdout.
-  if (candidate.artifactEvidence && !beforeStart) args.splice(2, 0, "--cidfile", launchIdFile(candidate.container));
+  if (candidate.artifactEvidence) args.splice(2, 0, "--cidfile", launchIdFile(candidate.container, !!beforeStart));
   beforeStart?.();
   await command(args);
 }
@@ -621,6 +621,49 @@ async function inspectRollbackIncumbent(
   }
 }
 
+/** The host that verified the candidate need not be the one promoting it.
+    Check the immutable predecessor binding again before fencing the writer. */
+async function checkRollbackBinding(previous: ViewerReleaseIdentity, incumbent: RollbackIncumbent | null): Promise<void> {
+  if (!previous.artifactEvidence) return;
+  const expected = artifactContainerId(previous.container);
+  if (!expected || (incumbent ? expected !== incumbent.id : await containerExists(expected))) {
+    throw new Error("rollback incumbent identity differs from the launched artifact");
+  }
+  if (!incumbent) {
+    const saved = JSON.parse(fs.readFileSync(artifactFile(previous.container), "utf8"));
+    const image = await command(["docker", "image", "inspect", "--format", "{{.Id}}", previous.image], { timeoutMs: PROBE_TIMEOUT_MS });
+    if (!/^sha256:[a-f0-9]{64}$/.test(image) || image !== saved.candidateImage) {
+      throw new Error("rollback incumbent identity cannot be recreated from the saved image");
+    }
+    viewerComposeServiceFromConfig(fs.readFileSync(composeConfigFile(previous.container), "utf8"));
+  }
+}
+
+/** A rollback can recreate a missing standby from its snapshot. Only the ID
+    recorded by that Docker invocation may replace the missing container. */
+async function bindRecreatedStandby(previous: ViewerReleaseIdentity, incumbent: RollbackIncumbent, assertRestored: () => void) {
+  if (!previous.artifactEvidence) return;
+  const receipt = launchIdFile(previous.container, true);
+  const created = readLaunchId(receipt);
+  if (created === undefined) return checkRollbackBinding(previous, incumbent);
+  if (created !== incumbent.id) throw new Error("rollback incumbent identity differs from its recreation receipt");
+  const file = artifactFile(previous.container);
+  const original = fs.readFileSync(file, "utf8");
+  const saved = JSON.parse(original);
+  const prior = artifactContainerId(previous.container);
+  if (!prior || prior !== saved.containerId || (prior !== created && await containerExists(prior))) {
+    throw new Error("rollback incumbent identity cannot replace a surviving container");
+  }
+  const image = await command(["docker", "container", "inspect", "--format", "{{.Image}}", created], { timeoutMs: PROBE_TIMEOUT_MS });
+  assertRestored();
+  if (!/^sha256:[a-f0-9]{64}$/.test(image) || image !== saved.candidateImage
+    || readLaunchId(receipt) !== created || fs.readFileSync(file, "utf8") !== original) {
+    throw new Error("rollback incumbent identity changed during recreation");
+  }
+  writeJsonDurably(file, { ...saved, containerId: created });
+  removeDurableFile(receipt);
+}
+
 async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRestored: () => void): Promise<void> {
   if (previous.hotStateBackend !== HOT_STATE_BACKEND) {
     await startCandidate(previous, assertRestored);
@@ -628,9 +671,9 @@ async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRes
   }
   let incumbent = await inspectRollbackIncumbent(previous);
   assertRestored();
-  if (incumbent && previous.artifactEvidence && artifactContainerId(previous.container) !== incumbent.id) {
-    throw new Error("rollback incumbent identity differs from the launched artifact");
-  }
+  if (incumbent) await bindRecreatedStandby(previous, incumbent, assertRestored);
+  else await checkRollbackBinding(previous, null);
+  assertRestored();
   // A promotion stop can outlive its adapter even if publication never
   // moved the target. Do not accept a health reply ahead of that stop.
   const file = managedStopPath(previous);
@@ -655,7 +698,19 @@ async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRes
     }
   }
   if (!incumbent) {
-    await createCandidateContainer(previous, assertRestored);
+    if (!previous.artifactEvidence) return createCandidateContainer(previous, assertRestored);
+    const receipt = launchIdFile(previous.container, true);
+    const pending = readLaunchId(receipt);
+    if (pending && await containerExists(pending)) throw new Error("rollback standby survived under another name");
+    assertRestored();
+    if (pending !== undefined) removeDurableFile(receipt);
+    try { await createCandidateContainer(previous, assertRestored); }
+    catch (error) { if (!readLaunchId(receipt)) throw error; }
+    const replacement = await inspectRollbackIncumbent(previous);
+    assertRestored();
+    if (!replacement || !readLaunchId(receipt)) throw new Error("rollback standby creation has no verified container ID");
+    await bindRecreatedStandby(previous, replacement, assertRestored);
+    if (replacement.status !== "running" && replacement.status !== "restarting") throw new Error("recreated rollback standby failed to start");
     return;
   }
   if (incumbent.status === "restarting") return;
@@ -739,12 +794,20 @@ async function removeViewerContainer(id: string, force: boolean): Promise<void> 
   }
 }
 
-function artifactContainerId(container: string): string | null | undefined {
-  let created: string | undefined;
-  try { created = fs.readFileSync(launchIdFile(container), "utf8").trim(); }
+function readLaunchId(file: string): string | null | undefined {
+  let value: string;
+  try { value = fs.readFileSync(file, "utf8").trim(); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
   }
+  if (!value) return null;
+  if (!/^[a-f0-9]{64}$/.test(value)) throw new Error("Docker launch ID is invalid");
+  return value;
+}
+
+function artifactContainerId(container: string): string | null | undefined {
+  const created = readLaunchId(launchIdFile(container));
   let saved: unknown;
   try { saved = JSON.parse(fs.readFileSync(artifactFile(container), "utf8"))?.containerId ?? null; }
   catch (error) {
@@ -791,6 +854,7 @@ async function retireRelease(candidate: Omit<ViewerReleaseIdentity, "endpoint">,
   }
   fs.rmSync(artifactFile(candidate.container), { force: true });
   fs.rmSync(launchIdFile(candidate.container), { force: true });
+  fs.rmSync(launchIdFile(candidate.container, true), { force: true });
   fs.rmSync(handoffFile(candidate.container), { force: true });
   fs.rmSync(stopFile(candidate.container, "promote"), { force: true });
   fs.rmSync(candidateRehearsalDirectory(candidate.container), { recursive: true, force: true });
@@ -1951,6 +2015,7 @@ async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
     .catch(() => "");
   if (!/^sha256:[a-f0-9]{64}$/.test(image)) throw new Error("the serving image is unavailable");
   const incumbent = await inspectRollbackIncumbent(previous);
+  await checkRollbackBinding(previous, incumbent);
   if (!incumbent || previous.artifactEvidence === true) {
     const snapshot = fs.readFileSync(composeConfigFile(previous.container), "utf8");
     viewerComposeServiceFromConfig(snapshot);
@@ -2356,8 +2421,12 @@ async function promoteTarget(
   // a journal already at "promoting".
   await bindCandidateContainer(candidate);
   const current = readCurrentRelease();
-  const initialAuthority = readHotStateAuthority(stateDir);
   const published = !!current && releasesEqual(current, candidate);
+  if (!published && current?.artifactEvidence) {
+    await checkRollbackBinding(current, await inspectRollbackIncumbent(current));
+    if (!targetMatches(readCurrentRelease(), current)) throw new Error("the serving release changed during rollback preflight");
+  }
+  const initialAuthority = readHotStateAuthority(stateDir);
   let handoff = candidate.artifactEvidence === true ? readHandoff(candidate) : null;
   if (candidate.artifactEvidence === true && current?.hotStateBackend === HOT_STATE_BACKEND
     && current.revision === candidate.revision && !published) {
