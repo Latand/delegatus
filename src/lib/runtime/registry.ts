@@ -1,6 +1,7 @@
 import { recordedAgentScope, sameAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { agentScopeBlockers, describeAgentScope, describeProcesses, recordReleasedAgentScope } from "./agentScopeLeftovers";
 import fs from "node:fs";
+import { dirname } from "node:path";
 import { orchestratorSeatStoreSignature } from "@/lib/orchestrator/seatStore";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
 import { agentScopeProcesses, backgroundCommandSpareFor, type BackgroundCommandSpare } from "./backgroundCommandSpare";
@@ -12,6 +13,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { withoutOperationLease } from "@/lib/operationLease";
 import { CODEX_MISSING_ROLLOUT_REASON, isMissingCodexRolloutError } from "./hostEndCause";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
+import { managedListenerHandoff } from "./managedListenerHandoff";
 import { InterruptionJournalBusyError } from "./interruptionObligations";
 import { recordOrphanedSeatCut } from "./orphanedSeatCut";
 import { forgetOrphanedHostGrace, ORPHANED_SEAT_BACKGROUND_GRACE_MS, orphanedHostFirstObservedAt, protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
@@ -1388,6 +1390,13 @@ export async function stopOrphanedStructuredHost(
   const rowKey = sessionKeyId(key);
   const admitted = Date.parse(options.admittedAt ?? "");
   const seat = orphanSeatEvidence(snapshot);
+  // A send or the pipeline controller can enter orphan recovery while the
+  // successor is still reconnecting the old writer's socket. A transient
+  // socket failure cannot authorize terminating a fenced native process.
+  if (key.engine === "codex" && managedListenerHandoff(dirname(registry.filename), snapshot).has(rowKey)) {
+    return { state: "grace", protectedSeat: seat.protectedSeat, until: null,
+      detail: "the managed update is reconnecting this Codex host" };
+  }
   const refused = async (detail: string): Promise<OrphanedStructuredHostStop> => {
     const now = options.now();
     const observed = await orphanedHostFirstObservedAt(registry.filename, rowKey, engine, now, "stop-refused");

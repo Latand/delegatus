@@ -4479,7 +4479,14 @@ async function adoptStructuredHostsPass(
         if (listener && !reconnect) throw new Error("managed listener unavailable during startup");
         const workPending = reconnect ? eligible.managedQueueGuard(entry) : undefined;
         const currentAuthority = managedQueueAuthorities.get(sessionKeyId(entry.key));
-        const queueGuard = workPending && (() => (currentAuthority?.() ?? true) && workPending());
+        const queueGuard = workPending && (() => {
+          if (!workPending()) return false;
+          // A revision can change for a work link as well as a verdict.
+          // Release this provisional claim and retry just this row with
+          // current evidence. Silently skipping would strand a live queue.
+          if (currentAuthority && !currentAuthority()) throw new Error("pipeline authority changed during managed reconnect");
+          return true;
+        });
         const passive = queueGuard ? !queueGuard() : false;
         if (queueGuard) passiveListeners.add(sessionKeyId(entry.key));
         const guard = await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd)

@@ -3585,12 +3585,15 @@ test.each(["unexpected EOF", "net/http: timeout awaiting response headers", "fai
   "unexpected EOF\nError response from daemon: permission denied"])(
   "an early disconnect leaves time to observe a thirteen second managed stop (%#)", async detail => {
     const calls: string[] = [];
+    const clock = confirmationClock();
     await stopManagedViewer("b".repeat(64), limit => limit, async (argv, options) => {
       calls.push(argv[2]!);
       if (argv[2] === "stop") return { code: 1, stderr: detail, stdout: "", timedOut: false };
-      expect(options?.timeoutMs).toBeLessThanOrEqual(30_000);
+      expect(options?.timeoutMs).toBe(25_000);
+      await clock.sleep(13_000);
       return { code: 0, stderr: "", stdout: "137", timedOut: options!.timeoutMs! < 13_000 };
-    });
+    }, undefined, 5, { clock });
+    expect(clock.now()).toBe(13_000);
     expect(calls).toEqual(["stop", "wait"]);
   },
 );
@@ -4306,35 +4309,35 @@ test("managed Viewer stop confirmation inherits the first adapter's deadline", a
   mirrorSandboxes.push(directory);
   const receipt = path.join(directory, "stop.json");
   const id = "d".repeat(64);
-  const before = Date.now();
+  const clock = confirmationClock();
+  const before = clock.wall();
   const calls: string[] = [];
   await expect(stopManagedViewer(id, ms => ms, async argv => {
     calls.push(argv[2]!);
     if (argv[2] === "inspect") return { code: 1, timedOut: false, stderr: "No such container", stdout: "" };
     throw new Error("reply lost");
-  }, receipt)).rejects.toThrow("reply lost");
+  }, receipt, 5, { clock })).rejects.toThrow("reply lost");
   expect(calls).toEqual(["stop", "wait", "inspect"]);
   const { deadlineMs } = JSON.parse(fs.readFileSync(receipt, "utf8"));
-  expect(deadlineMs).toBeGreaterThanOrEqual(before + 30_000);
-  expect(deadlineMs).toBeLessThanOrEqual(Date.now() + 30_000);
+  expect(deadlineMs).toBe(before + 30_000);
   const child = Bun.spawnSync([process.execPath, "-e", `
     import { stopManagedViewer } from "./scripts/runtime-host-viewer-adapter";
     const run = async (argv, options) => {
       console.log(argv[2], options.timeoutMs);
       return { code: 0, timedOut: false, stdout: "137", stderr: "" };
     };
-    for (const remaining of [1000, 0]) {
-      Date.now = () => ${deadlineMs} - remaining;
+    for (const remaining of [1000, 1, 0, -1]) {
+      const clock = { wall: () => ${deadlineMs} - remaining, now: () => 0, sleep: async () => {} };
       try {
-        await stopManagedViewer(${JSON.stringify(id)}, ms => ms, run, ${JSON.stringify(receipt)});
+        await stopManagedViewer(${JSON.stringify(id)}, ms => ms, run, ${JSON.stringify(receipt)}, 5, { clock });
       } catch (error) {
-        if (remaining || !error.message.includes("timed out waiting")) throw error;
+        if (remaining > 0 || !error.message.includes("timed out waiting")) throw error;
         console.log("expired");
       }
     }
   `], { stdout: "pipe", stderr: "pipe" });
   expect(child.exitCode, child.stderr.toString()).toBe(0);
-  expect(child.stdout.toString().trim().split("\n")).toEqual(["wait 500", "expired"]);
+  expect(child.stdout.toString().trim().split("\n")).toEqual(["wait 500", "wait 1", "expired", "expired"]);
 });
 
 test("managed Viewer stop carries an outstanding request across deployment IDs for the same activation", async () => {
@@ -4344,17 +4347,18 @@ test("managed Viewer stop carries an outstanding request across deployment IDs f
   const second = path.join(dir, artifactKey("second") + ".promote-stop.json");
   const id = "e".repeat(64);
   const activation = artifactKey("held-writer");
+  const clock = confirmationClock();
   const calls: string[] = [];
   const run = async (args: string[]) => {
     calls.push(args[2]!);
     if (args[2] === "inspect") return { code: 1, stdout: "", stderr: "No such container", timedOut: false };
     return { code: 1, stdout: "", stderr: "unexpected EOF", timedOut: args[2] === "wait" };
   };
-  await expect(stopManagedViewer(id, ms => ms, run, first, 5, { activation })).rejects.toThrow("timed out waiting");
+  await expect(stopManagedViewer(id, ms => ms, run, first, 5, { activation, clock })).rejects.toThrow("timed out waiting");
   const original = JSON.parse(fs.readFileSync(first, "utf8"));
-  const deadlineMs = Date.now() - 100;
-  fs.writeFileSync(first, JSON.stringify({ ...original, deadlineMs }));
-  await expect(stopManagedViewer(id, ms => ms, run, second, 5, { activation })).rejects.toThrow("timed out waiting");
+  const deadlineMs = original.deadlineMs;
+  await clock.sleep(30_100);
+  await expect(stopManagedViewer(id, ms => ms, run, second, 5, { activation, clock })).rejects.toThrow("timed out waiting");
   expect(calls).toEqual(["stop", "wait", "inspect"]);
   expect(JSON.parse(fs.readFileSync(second, "utf8"))).toMatchObject({ id, deadlineMs });
 });
