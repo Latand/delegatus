@@ -95,9 +95,9 @@ compatibility raises the major version.
   records are written to disk in the background, hourly copies go in small steps,
   and conversation search no longer rewrites its cache on every pass. The task
   and pipeline lists of a large board stay in memory together, so orchestrator
-  checks are cut off far less often ([#5566],
-  [#5578], [#5582], [#5600], [#5606], [#5612], [#5613], [#5619], [#5621],
-  [#5626], [#5631], [#5643], [#5644], [#5652], [#5688], [#5694], [#5740]).
+  checks are cut off far less often ([#5566], [#5578], [#5582], [#5600],
+  [#5606], [#5612], [#5613], [#5619], [#5621], [#5626], [#5631], [#5643],
+  [#5644], [#5652], [#5688], [#5694], [#5740]).
 - **Routine disk cleanup no longer wakes the orchestrator.** Delegatus groups the
   reports for a later wake. Low disk space and cleanup errors can still wake
   the orchestrator ([#5611]).
@@ -224,6 +224,9 @@ compatibility raises the major version.
   messages. The refused message says so and is not lost. If the conversation
   does not come back within a few minutes, start a new agent for the task or
   restart Delegatus once more. The fix is planned for the next version ([#5741]).
+- **On Linux with bubblewrap installed, agents cannot use `sudo` on the same
+  machine.** Delegatus runs each agent in a sandbox that keeps it from gaining
+  administrator rights. Run such commands yourself.
 
 ### Security
 - **Delegatus rechecks team sessions before orchestrator changes.** If a team
