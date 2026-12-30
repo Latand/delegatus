@@ -93,9 +93,11 @@ compatibility raises the major version.
 - **The server pauses less and uses less memory.** Finished deliveries, archived
   pipelines and repeated reports of live agents no longer stay in memory. Agent
   records are written to disk in the background, hourly copies go in small steps,
-  and conversation search no longer rewrites its cache on every pass ([#5566],
+  and conversation search no longer rewrites its cache on every pass. The task
+  and pipeline lists of a large board stay in memory together, so orchestrator
+  checks are cut off far less often ([#5566],
   [#5578], [#5582], [#5600], [#5606], [#5612], [#5613], [#5619], [#5621],
-  [#5626], [#5631], [#5643], [#5644], [#5652], [#5688], [#5694]).
+  [#5626], [#5631], [#5643], [#5644], [#5652], [#5688], [#5694], [#5740]).
 - **Routine disk cleanup no longer wakes the orchestrator.** Delegatus groups the
   reports for a later wake. Low disk space and cleanup errors can still wake
   the orchestrator ([#5611]).
@@ -158,8 +160,9 @@ compatibility raises the major version.
   [#5280], [#5366], [#5367], [#5368], [#5474], [#5575], [#5597], [#5662]).
 - **Finished work gets published.** A repair made after a refused check stays on
   the pipeline's branch and is published, also when its turn ended or the branch
-  was rebased. The pull request's description is refreshed after a fix
-  ([#5337], [#5341], [#5349], [#5397], [#5465], [#5510]).
+  was rebased. The pull request's description is refreshed after a fix.
+  A stage may also publish commits it brought in by merging another branch
+  ([#5337], [#5341], [#5349], [#5374], [#5397], [#5465], [#5510]).
 - **A rejected pull request description can be replaced.** If the code is
   already published and the privacy check stops the description, you, the
   pipeline's creator or the project's orchestrator can supply a new summary
@@ -215,6 +218,12 @@ compatibility raises the major version.
   database indexes that went missing are restored at the start, resources are
   shown on Linux hosts that refuse user namespaces, and expired working files
   are removed on macOS too ([#4792], [#5633], [#5635], [#5670]).
+
+### Known issues
+- **After a restart, a conversation occasionally stays stopped** and refuses new
+  messages. The refused message says so and is not lost. If the conversation
+  does not come back within a few minutes, start a new agent for the task or
+  restart Delegatus once more. The fix is planned for the next version ([#5741]).
 
 ### Security
 - **Delegatus rechecks team sessions before orchestrator changes.** If a team
@@ -9331,5 +9340,8 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#5681]: https://github.com/Latand/delegatus/pull/5681
 [#5684]: https://github.com/Latand/delegatus/pull/5684
 [#5690]: https://github.com/Latand/delegatus/pull/5690
+[#5374]: https://github.com/Latand/delegatus/pull/5374
 [#5716]: https://github.com/Latand/delegatus/pull/5716
+[#5740]: https://github.com/Latand/delegatus/pull/5740
+[#5741]: https://github.com/Latand/delegatus/pull/5741
 [#5732]: https://github.com/Latand/delegatus/pull/5732
