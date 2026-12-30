@@ -9,6 +9,7 @@ import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity"
 import { bindMergerContract } from "./mergerContract.fixture";
 import { git as batchGit } from "../../../scripts/merge-batch";
 import { START, NOW, nextFixture, fixture } from "./stageAttemptPush.fixture";
+import { settleStageAttemptPush } from "./stageAttemptPush";
 
 test.each(["hand-made batch", "earlier producer", "pull ref only", "tracking ref"] as const)("merger contract native boundary: %s", async mode => {
   const f = await fixture(true);
@@ -374,6 +375,83 @@ fi
     if (hook === "pre-push") {
       expect(await fs.readFile(env.PROOF_ARGS, "utf8")).toBe(`origin\n${f.remote}\n`);
       expect(await fs.readFile(env.PROOF_INPUT, "utf8")).toBe(`HEAD ${before} refs/heads/pipeline/proof ${remoteBefore}\n`);
+    }
+  } finally { await f.close(); }
+});
+
+test.each(["second branch", "rewritten URL", "other branch only"] as const)("delivery receipt with %s", async mode => {
+  const f = await fixture();
+  try {
+    const head = await f.commit("delivery candidate");
+    const ref = f.pipeline.delivery!.target.branch;
+    const other = "refs/heads/side";
+    if (mode === "rewritten URL") {
+      await f.own("-c", `url.file://${f.remote}.pushInsteadOf=${f.remote}`, "push", "origin", `HEAD:${ref}`);
+      expect(await fs.readFile(path.join(f.receipt, "pushes", head), "utf8")).toBe(`${ref}\nfile://${f.remote}\n`);
+    } else {
+      if (mode === "second branch") await f.push();
+      await f.own("push", "origin", `HEAD:${other}`);
+      expect(await f.git(f.remote, "rev-parse", other)).toBe(head);
+    }
+    if (mode === "other branch only") {
+      expect(await f.settle()).toMatchObject({ ok: false, error: expect.stringContaining(`recorded local ${other}, expected local ${ref}`) });
+    } else {
+      expect(await f.git(f.remote, "rev-parse", ref)).toBe(head);
+      expect(await f.settle()).toEqual({ ok: true, sha: head });
+      if (mode === "second branch") {
+        const dir = path.join(f.receipt, "pushes");
+        const records = await Promise.all((await fs.readdir(dir)).map(name => fs.readFile(path.join(dir, name), "utf8")));
+        expect(records.sort()).toEqual([`${ref}\n${f.remote}\n`, `${other}\n${f.remote}\n`]);
+        // Replay an older hook's overwritten receipt after an upgrade.
+        await fs.writeFile(path.join(dir, head), `${other}\n${f.remote}\n`);
+        expect(await f.settle()).toEqual({ ok: true, sha: head });
+      }
+    }
+  } finally { await f.close(); }
+});
+
+test.each(["same", "other"] as const)("an unconfirmed push to the %s ref reports only hosts and refs", async mode => {
+  const f = await fixture();
+  try {
+    const head = await f.commit("unconfirmed delivery");
+    const ref = f.pipeline.delivery!.target.branch;
+    const recorded = mode === "same" ? ref : "refs/heads/side";
+    await f.own("push", "origin", `HEAD:${recorded}`);
+    if (mode === "same") await f.git(f.remote, "update-ref", ref, f.pipeline.baseRef);
+    const url = new URL("https://mirror.invalid/private?hidden");
+    url.username = "private";
+    url.password = "hidden";
+    await fs.writeFile(path.join(f.receipt, "pushes", head), `${recorded}\n${url.href}\n`);
+    expect(await f.settle()).toEqual({ ok: false,
+      error: `settling the stage push: the recorded push candidate was not confirmed on the delivery remote (recorded mirror.invalid ${recorded}, expected local ${ref}); both tips are preserved` });
+  } finally { await f.close(); }
+});
+
+test.each(["remote moves", "history rewritten"] as const)("a second receipt preserves delivery proof when %s", async mode => {
+  const f = await fixture();
+  try {
+    const head = await f.commit("first delivery");
+    const ref = f.pipeline.delivery!.target.branch;
+    await f.own("push", "origin", "HEAD:refs/heads/side");
+    await f.push();
+    if (mode === "history rewritten") {
+      await f.own("commit", "--amend", "--allow-empty", "-m", "replacement");
+      await f.own("push", "--force", "origin", `HEAD:${ref}`);
+      expect(await f.settle()).toMatchObject({ ok: false, error: expect.stringContaining("recorded push candidate was not confirmed") });
+    } else {
+      let moved = false;
+      const exec: typeof realExec = async (command, args, cwd, env, options) => {
+        const result = await realExec(command, args, cwd, env, options);
+        if (!moved && command === "git" && args[0] === "fetch" && args.includes(ref)) {
+          await f.git(f.remote, "update-ref", ref, f.pipeline.baseRef, head);
+          moved = true;
+        }
+        return result;
+      };
+      expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW))
+        .toMatchObject({ ok: false, error: expect.stringContaining("remote tip raced") });
+      expect(moved).toBe(true);
+      expect(await f.own("rev-parse", "HEAD")).toBe(head);
     }
   } finally { await f.close(); }
 });

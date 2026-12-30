@@ -599,7 +599,15 @@ $expected_committer_email" ] || stage_refuse 'unpublished commit identity must m
     mkdir -p "$receipt/pushes"
     pending=$(mktemp "$receipt/pushes/.pending-XXXXXX") || stage_refuse
     printf '%s\\n%s\\n' "$remote_ref" "$2" > "$pending"
-    mv "$pending" "$receipt/pushes/$new"
+    # Keep the first receipt at the legacy path. Concurrent pushes of
+    # the same commit must never replace evidence for a different ref.
+    if ln "$pending" "$receipt/pushes/$new" 2>/dev/null; then
+      rm "$pending"
+    else
+      [ -f "$receipt/pushes/$new" ] || stage_refuse
+      target=$(git hash-object --stdin < "$pending") || stage_refuse
+      mv "$pending" "$receipt/pushes/$new.$target" || stage_refuse
+    fi
   done || exit 1
   fi
 fi
