@@ -17,7 +17,7 @@ process.env.LLV_STATE_DIR = SANDBOX;
 fs.writeFileSync(path.join(SANDBOX, "project-remotes.json"), JSON.stringify({ schemaVersion: 1, remotes: { "repo-with-github": "github.com/acme/widgets" } }));
 
 const { effectiveReportTelegram, reportHeaderName, reportTelegram, reportTelegramChoice, resetProjectSettingsForTests, setReportTelegram } = await import("./settings");
-const { withReportDestinations } = await import("./reportDestination");
+const { projectReportOverview, withReportDestinations } = await import("./reportDestination");
 
 import type { TelegramBotChatView, TelegramBotStatusPayload } from "@/lib/telegram/bot/contracts";
 
@@ -81,6 +81,12 @@ test("a report header names the project readably and never by its internal key",
   expect(reportHeaderName(opaque[0]!)).toBe("Atlas");
   fs.writeFileSync(path.join(SANDBOX, "project-aliases.json"), JSON.stringify({ schemaVersion: 1, aliases: {}, displayNames: { [opaque[1]!]: "Orbit" } }));
   expect(reportHeaderName(opaque[1]!)).toBe("Orbit");
+});
+
+test("the report overview labels every project and never by its key", () => {
+  const nameless = [`repo-${"8".repeat(32)}`, `repo-${"9".repeat(32)}`];
+  expect(projectReportOverview([PROJECT, ...nameless]).map((line) => [line.project, line.label]))
+    .toEqual([[nameless[0]!, "Unnamed project"], [nameless[1]!, "Unnamed project (2)"], [PROJECT, "widgets"]]);
 });
 
 const chat = (over: Partial<TelegramBotChatView>): TelegramBotChatView => ({

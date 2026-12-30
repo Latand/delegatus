@@ -834,6 +834,17 @@ test("a clear quota tick only closes a previously opened alarm and retries a ref
   expect(closeAttempts).toBe(2);
 });
 
+test("a tick card on the board names its project, and says so when nothing does", async () => {
+  const { recordProjectRemote } = await import("@/lib/projects/aliases");
+  const [named, nameless] = [`repo-${"1".repeat(32)}`, `repo-${"2".repeat(32)}`] as const;
+  recordProjectRemote({ project: named, canonicalRemote: "github.com/example/lantern-shop" });
+  const line = (project: string) => {
+    ensureSeatTickCard(project, { ref: "seat-mcp-unavailable", kind: "mcp-unavailable", detail: "Fixture outage" }, new Date(NOW).toISOString());
+    return loadTasks(statePath("tasks.json")).find(task => task.project === project)?.text.split("\n").find(row => row.startsWith("Project "));
+  };
+  expect([line(named), line(nameless)]).toEqual(["Project lantern-shop.", "Project Unnamed project."]);
+});
+
 test("the first clear quota tick closes a standing alarm written before alarm tracking", async () => {
   const rig = harness({});
   const file = statePath("tasks.json");

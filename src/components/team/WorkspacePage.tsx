@@ -4,6 +4,7 @@ import { ArrowLeft, Folder, Plus } from "lucide-react";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 
 import { launchEngineLabel } from "@/components/draft/AgentLaunchControls";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import type { ProjectAccountsView, Workspace } from "@/lib/team/contract";
 
@@ -205,7 +206,7 @@ function WorkspaceBody({ view, workspace }: { view: TeamWorkspaces; workspace: W
                 <li key={project} data-workspace-project={project} className="border-b border-border last:border-b-0">
                   <div className="flex min-h-11 items-center gap-3 px-4 py-2 max-sm:flex-wrap max-sm:gap-y-1 max-sm:px-3">
                     <Folder className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-                    <span className="min-w-0 flex-1 truncate text-ui font-semibold text-primary">{row?.displayName ?? project}</span>
+                    <span className="min-w-0 flex-1 truncate text-ui font-semibold text-primary">{projectLabel(t, project, row?.displayName)}</span>
                     {age ? <span className="shrink-0 text-label text-muted">{age}</span> : null}
                     {/* A bordered button like the page's other actions; on the phone it takes
                         its own line, starting where the name starts. */}
@@ -222,7 +223,7 @@ function WorkspaceBody({ view, workspace }: { view: TeamWorkspaces; workspace: W
             })}
           </ul>
         )}
-        {manages ? <NoAccountListNotes projects={workspace.projects} names={(project) => rows.get(project)?.displayName ?? project} /> : null}
+        {manages ? <NoAccountListNotes projects={workspace.projects} names={(project) => projectLabel(t, project, rows.get(project)?.displayName)} /> : null}
         {!ready ? <p className="px-1 text-label text-muted">{t("workspaces.catalogLoading")}</p> : null}
       </section>
 

@@ -8200,7 +8200,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "activity.rounding.halfHour": "округлено до пів години",
   "activity.rounding.clockHour": "за вагами годин",
   "activity.unattributed": "Без проєкту",
-  "activity.unnamedProject": "Проєкт без назви",
   "activity.role.unregistered": "немає в реєстрі",
   "activity.role.none": "без ролі",
   "activity.failed": "Не вдалося завантажити звіт про активність.",

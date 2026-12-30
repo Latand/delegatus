@@ -10,6 +10,7 @@ import { MobileSheet, MobileSheetRow } from "@/components/mobile/MobileSheet";
 import { useMobileNav, useMobileNavStore, type MobileSheetName } from "@/components/mobile/mobileNav";
 import { listedModels } from "@/lib/agent/models";
 import { MEMORY_ROLES, type StartContext } from "@/lib/agent/startContext";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 
 import type { useDraftLaunch } from "../DraftAgentPane";
@@ -196,7 +197,7 @@ export function FacesForm({ launch: { attempt, attentionRef, blockedReason, comp
     ];
   }, [summaries, archivedProjects, crownedProjects, fleet, home, places, project, t]);
   const projectName = project
-    ? summaries.find((summary) => summary.project === project)?.displayName ?? project
+    ? projectLabel(t, project, summaries.find((summary) => summary.project === project)?.displayName)
     : home === null ? t("nav.start.choose") : t("nav.start.home");
 
   const agents = useMemo<(DropChoice & { engine: LaunchEngine; model: string })[]>(() => AGENT_LAUNCH_ENGINES

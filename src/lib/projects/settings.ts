@@ -6,10 +6,12 @@ import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { statePath } from "@/lib/configDir";
 import { FileTransactionBusyError, withFileTransaction, withFileTransactionSync } from "@/lib/state/fileTransaction";
-import { isOpaqueProjectKey, projectDisplayName } from "@/lib/displayNames";
-import { translate, type Locale } from "@/lib/i18n/core";
+import { projectDisplayName, readableProjectName } from "@/lib/displayNames";
+import type { Locale } from "@/lib/i18n/core";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { canonicalProject, projectAliasKeys, projectAliasSnapshot, recordedProjectRemote } from "@/lib/projects/aliases";
+import { projectNamer, type ProjectNamer } from "@/lib/projects/projectName";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { assertAgentMemoryMax, validAgentMemoryMax } from "@/lib/runtime/agentMemoryConfig";
 
 /*
@@ -456,29 +458,37 @@ export function repositoryReportName(project: string): string | null {
   return name ? name.charAt(0).toUpperCase() + name.slice(1) : null;
 }
 
+/** The name the operator set with the Telegram destination, when it is one. */
+function chosenReportName(key: string): string | null {
+  return readableProjectName(effectiveReportTelegram(key)?.name);
+}
+
 /**
  * The name a report header carries (docs/design/orchestrator-reports.md §5.6):
- * the name the operator set with the Telegram destination; else the GitHub
- * repository's name capitalised; else the project's display name. The last can
- * be a local folder name, which only the bridge log carries: the setup step
- * asks for a name whenever a chat is chosen, and only a chosen chat is posted
- * to. An internal key (`dir-<hash>`, `repo-<hash>`) is never a name: a project
- * with nothing readable is called "Unnamed project" in the operator's language.
+ * the name the operator set with the Telegram destination; else the project's
+ * name by the one server rule (`projectName.ts`), capitalised when it is the
+ * GitHub repository's. The last can be a local folder name, which only the
+ * bridge log carries: the setup step asks for a name whenever a chat is
+ * chosen, and only a chosen chat is posted to. An internal key (`dir-<hash>`,
+ * `repo-<hash>`) is never a name: a project with nothing readable is called
+ * "Unnamed project" in the operator's language.
  */
-export function reportHeaderName(project: string, locale: Locale = "en"): string {
+export function reportHeaderName(project: string, locale: Locale = "en", namer: ProjectNamer = projectNamer()): string {
   const key = canonicalProject(project.trim());
-  const set = effectiveReportTelegram(key)?.name?.trim();
-  if (set && !isOpaqueProjectKey(set)) return set;
+  const set = chosenReportName(key);
+  if (set) return set;
+  const name = namer.label(key, locale);
   const repository = repositoryReportName(key);
-  if (repository) return repository;
-  let displayName: string | undefined;
-  try {
-    displayName = projectAliasSnapshot().displayNames[key];
-  } catch {
-    displayName = undefined;
-  }
-  const name = projectDisplayName(key, displayName);
-  return isOpaqueProjectKey(name) ? translate(locale, "dash.projectUnnamed") : name;
+  return repository && repository.toLowerCase() === name.toLowerCase() ? repository : name;
+}
+
+/** The spelling the name resolver accepts for a report destination: its own
+ * name, else the repository's, else the stored one. Kept apart from the shown
+ * name, so a new name source never changes which project a message selects. */
+export function reportNameSpelling(project: string): string {
+  const key = canonicalProject(project.trim());
+  return chosenReportName(key) ?? repositoryReportName(key)
+    ?? (isLegatusProject(key) ? key : projectDisplayName(key, projectAliasSnapshot().displayNames[key]));
 }
 
 export function resetProjectSettingsForTests(): void {

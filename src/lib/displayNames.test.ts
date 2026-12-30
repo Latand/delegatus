@@ -1,11 +1,33 @@
 import { describe, expect, test } from "bun:test";
 
-import { overlayPromptDisplayTitles, projectDisplayName, projectMatchesQuery, projectNamesakePlaces, rolePromptDisplayTitle } from "./displayNames";
+import { distinctLabels, overlayPromptDisplayTitles, projectDisplayName, projectLabel, projectMatchesQuery, projectNamesakePlaces, rolePromptDisplayTitle } from "./displayNames";
 import type { FileEntry } from "./types";
 
 /* Presentation names (issue #345): every case here mirrors an identity the
    scanner actually produces. The canonical key is never changed — only the
    text a person reads. */
+
+describe("projectLabel", () => {
+  const key = `repo-${"1".repeat(32)}`, other = `dir-${"2".repeat(32)}`;
+  const uk = () => "Проєкт без назви";
+
+  test("the first readable name wins; a key or the English placeholder is no name", () => {
+    expect(projectLabel(uk, key, key, undefined, "Unnamed project", "Harbor", "Pier")).toBe("Harbor");
+    expect(projectLabel(uk, key, other, " ", null)).toBe("Проєкт без назви");
+    expect(projectLabel(uk, "readable-project")).toBe("readable-project");
+  });
+
+  test("the service project is Legatus whatever a source calls it", () => {
+    expect(projectLabel(uk, "legatus:fixture-install", "legatus:fixture-install")).toBe("Legatus");
+    expect(projectDisplayName("legatus:fixture-install")).toBe("Legatus");
+  });
+
+  test("a taken label is never given twice, even when a project is called what a number would make", () => {
+    const rows = ["a", "b", "c"].map((project, index) => ({ project, displayName: index === 1 ? "Pier (2)" : "Pier" }));
+    const labels = [...distinctLabels(rows, () => null).values()];
+    expect(new Set(labels).size).toBe(3);
+  });
+});
 
 describe("projectDisplayName", () => {
   test("the leading-dash viewer slug drops its container prefix", () => {

@@ -39,7 +39,8 @@ import { conversationCatalogSnapshot } from "@/lib/scanner/conversationCatalog";
 import { pidAlive, readPpid } from "@/lib/scanner/process";
 import { repositoryForProjectRoot } from "@/lib/projects/git";
 import { reviewOutcomeFor } from "@/lib/review/reviewOutcome";
-import { overlayPromptDisplayTitles, projectDisplayName } from "@/lib/displayNames";
+import { overlayPromptDisplayTitles, projectDisplayName, projectTitle, readableProjectName } from "@/lib/displayNames";
+import { projectNamer, type ProjectNamer } from "@/lib/projects/projectName";
 import { presentationName, projectPresentationSnapshot } from "@/lib/projects/presentation";
 import { projectAliasSnapshot } from "@/lib/projects/aliases";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
@@ -1051,6 +1052,20 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   for (const file of projected.files) {
     if (presentation[file.project]?.name) file.projectName = projectDisplayNames[file.project] ?? file.projectName;
   }
+  /* What the board's own sources left unnamed takes the one server rule: the
+     recorded remote, then the folder. A project nothing names keeps no entry,
+     so the client says "Unnamed project" in its reader's language. */
+  let namer: ProjectNamer | null = null;
+  const named = new Map<string, string>();
+  for (const project of new Set([...visibleProjects, ...Object.keys(projectDisplayNames)])) {
+    if (!project || projectTitle(project, projectDisplayNames[project])) continue;
+    const folder = projectCwds[project];
+    const name = (namer ??= projectNamer()).name(project) ?? readableProjectName(folder && path.basename(folder));
+    if (name) named.set(project, projectDisplayNames[project] = name);
+    else delete projectDisplayNames[project];
+  }
+  for (const entry of effectiveProjectCatalog) entry.displayName = named.get(entry.project) ?? entry.displayName;
+  for (const file of projected.files) if (named.has(file.project)) file.projectName = named.get(file.project);
   const archivedProjects = Object.keys(presentation).filter(project => presentation[project]?.archived?.value);
   const crownedProjects = [...new Set(
     curation.crowned.map((project) => remapProject(resolveCatalogAlias(project, projectAliases.aliases))),

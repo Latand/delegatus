@@ -5,6 +5,7 @@ import { bridgeDirectiveBody, bridgeDirectiveId } from "@/lib/bridge/directive";
 import { statePath } from "@/lib/configDir";
 import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
 import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
+import { readableProjectName } from "@/lib/displayNames";
 import { namedProjectDirectory, projectHint, ProjectNameRefusal, resolveNamedProject, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { AnswerCapabilities } from "./answerV2";
@@ -258,6 +259,7 @@ const COPY = {
     } as Record<string, string>,
     replaced: (request: string) => `Попередній запит «${request}» не передано, і він більше не чекає на назву проєкту.`,
     projects: "Проєкти",
+    unnamed: "Проєкт без назви",
   },
   ru: {
     handed: (project: string | null, request: string) => `${project ? `Передано оркестратору проекта ${project}` : "Передано оркестратору названного проекта"}${request ? `: «${request}»` : ""}.`,
@@ -272,6 +274,7 @@ const COPY = {
     } as Record<string, string>,
     replaced: (request: string) => `Предыдущий запрос «${request}» не передан и больше не ждёт названия проекта.`,
     projects: "Проекты",
+    unnamed: "Проект без названия",
   },
   en: {
     handed: (project: string | null, request: string) => `Handed over to the ${project ? `${project} project's` : "named project's"} orchestrator${request ? `: "${request}"` : ""}.`,
@@ -286,28 +289,33 @@ const COPY = {
     } as Record<string, string>,
     replaced: (request: string) => `The earlier request "${request}" was not handed over and no longer waits for a project.`,
     projects: "Projects",
+    unnamed: "Unnamed project",
   },
 } as const;
 
 /** Only the owner's private chat with the relay may list project names it has not seen. */
 const privateOwnerChat = (request: ExternalRelayRequest) => request.delivery !== "guest" && request.chat?.type === "private";
 
+/** A project's name as this chat reads it, never its key. */
+const shownLabel = (directory: Pick<NamedProjectDirectory, "nameOf">, project: string, language: RelayLanguage) =>
+  directory.nameOf(project) ?? COPY[language].unnamed;
+
 /** Names this chat may show: every candidate in the owner's private chat, else
  * only those whose whole label the chat's own messages already contain. */
-function visibleNames(request: ExternalRelayRequest, directory: Pick<NamedProjectDirectory, "labels">, projects: readonly string[]): string[] {
-  const labels = projects.map(project => directory.labels.get(project) ?? project).sort((a, b) => a.localeCompare(b));
+function visibleNames(request: ExternalRelayRequest, directory: Pick<NamedProjectDirectory, "nameOf">, projects: readonly string[], language: RelayLanguage): string[] {
+  const labels = projects.map(project => shownLabel(directory, project, language)).sort((a, b) => a.localeCompare(b));
   if (privateOwnerChat(request)) return labels;
   const words = messageWords(request.input.conversation.map(message => message.text).join("\n"));
   return labels.filter(label => labelInWords(words, label));
 }
 
 /** The visible labels, each repeated label followed by what tells its projects apart. */
-function distinguishedNames(request: ExternalRelayRequest, directory: Pick<NamedProjectDirectory, "labels" | "detail">, projects: readonly string[]): string[] {
-  const shown = visibleNames(request, directory, projects);
+function distinguishedNames(request: ExternalRelayRequest, directory: Pick<NamedProjectDirectory, "nameOf" | "detail">, projects: readonly string[], language: RelayLanguage): string[] {
+  const shown = visibleNames(request, directory, projects, language);
   const repeated = new Set(shown.filter((label, index) => shown.indexOf(label) !== index));
   if (!repeated.size) return shown;
   const folders = privateOwnerChat(request);
-  return projects.map(project => ({ project, label: directory.labels.get(project) ?? project })).filter(row => repeated.has(row.label))
+  return projects.map(project => ({ project, label: shownLabel(directory, project, language) })).filter(row => repeated.has(row.label))
     .map(row => `${row.label} [${projectHint(directory.detail(row.project), folders)}]`)
     .concat(shown.filter(label => !repeated.has(label)));
 }
@@ -328,12 +336,12 @@ function relayReply(request: ExternalRelayRequest, caps: Pick<AnswerCapabilities
 /** The candidates this chat may be told about: all of them, with their folders,
  * in the owner's private chat; elsewhere only those whose whole label the chat's
  * own messages already contain, without folders. */
-export function visibleQuestionCandidates(request: ExternalRelayRequest, question: Pick<OwnerProjectQuestion, "candidates">): string[] {
+export function visibleQuestionCandidates(request: ExternalRelayRequest, question: Pick<OwnerProjectQuestion, "candidates">, language: RelayLanguage): string[] {
   const candidates = question.candidates ?? [];
   const privateChat = privateOwnerChat(request);
   const words = privateChat ? null : messageWords(request.input.conversation.map(message => message.text).join("\n"));
   return candidates.filter(candidate => !words || labelInWords(words, candidate.name))
-    .map(candidate => `${candidate.name} [${projectHint(candidate, privateChat)}]`);
+    .map(candidate => `${readableProjectName(candidate.name) ?? COPY[language].unnamed} [${projectHint(candidate, privateChat)}]`);
 }
 
 /** The first question, for a guest handoff whose own reply is fixed text.
@@ -408,7 +416,7 @@ export async function answerProjectFollowUp(relay: PairedRelay, request: Externa
     const reply = (text: string) => relayReply(request, caps, trigger.id, text);
     const directory = namedProjectDirectory({ includeActiveSeats: false, authorizedSeats: seats });
     const shownName = (project: string, label: string, followUp: string) => privateOwnerChat(request)
-      || visibleNames(request, directory, [project]).length ? label : ownerSpelling(followUp, label);
+      || visibleNames(request, directory, [project], language).length ? label : ownerSpelling(followUp, label);
 
     if (!handover) {
       const matches = projectSelectionMatches(selection!, directory);
@@ -419,10 +427,10 @@ export async function answerProjectFollowUp(relay: PairedRelay, request: Externa
           return null;
         }
         writeRecord(file, { ...record, open: { ...question, askedAgain: { requestId: request.request_id, text: trigger.text.slice(0, 4_000) } } });
-        return reply(withNames(copy.several, language, distinguishedNames(request, directory, matches)));
+        return reply(withNames(copy.several, language, distinguishedNames(request, directory, matches, language)));
       }
       const project = matches[0]!;
-      const label = directory.labels.get(project) ?? project;
+      const label = shownLabel(directory, project, language);
       const key = bridgeDirectiveId(`relay_owner_project_${createHash("sha256").update(JSON.stringify([file, question.requestId, project])).digest("hex").slice(0, 40)}`, 0);
       handover = { question, project, label: label.slice(0, 256), key, followUpRequestId: request.request_id,
         followUp: trigger.text.slice(0, 20_000), state: "sending", keepUntil: new Date(at + HANDOVER_KEEP_MS).toISOString() };

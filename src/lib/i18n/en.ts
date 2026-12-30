@@ -8281,7 +8281,6 @@ export const en = {
   "activity.rounding.halfHour": "rounded to the half hour",
   "activity.rounding.clockHour": "clock-hour weights",
   "activity.unattributed": "No project",
-  "activity.unnamedProject": "Unnamed project",
   "activity.role.unregistered": "not in the registry",
   "activity.role.none": "no role",
   "activity.failed": "The activity report could not be loaded.",

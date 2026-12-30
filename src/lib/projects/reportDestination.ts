@@ -1,6 +1,6 @@
-import { projectDisplayName } from "@/lib/displayNames";
 import { activeOrchestratorSeats, canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
-import { projectAliasSnapshot } from "@/lib/projects/aliases";
+import { operatorLocale } from "@/lib/operator/settings";
+import { distinctProjectLabels } from "@/lib/projects/projectName";
 import {
   effectiveReportTelegram,
   reportTelegramChoice,
@@ -107,18 +107,13 @@ export interface ProjectReportLine {
  * two projects read and switch independently.
  */
 export function projectReportOverview(projects: readonly string[] = seatProjects()): ProjectReportLine[] {
-  let displayNames: Record<string, string> = {};
-  try {
-    displayNames = projectAliasSnapshot().displayNames;
-  } catch {
-    displayNames = {};
-  }
+  const labels = distinctProjectLabels(projects, operatorLocale() ?? "en");
   return projects.map((project) => {
     const choice = reportTelegramChoice(project);
     const stored = choice && choice.chat !== null ? choice.name : null;
     return {
       project,
-      label: projectDisplayName(project, displayNames[project]),
+      label: labels.get(project)!,
       reportTelegram: choice,
       reportName: stored || repositoryReportName(project),
     };

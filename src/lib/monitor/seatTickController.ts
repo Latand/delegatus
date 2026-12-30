@@ -78,6 +78,7 @@ import type { ProposalIssue } from "./githubEvidence";
 import { forgeCacheView } from "@/lib/forge/cache";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { recordedProjectRemote, projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
+import { projectLabelOf } from "@/lib/projects/projectName";
 import { appendSeatTickRecord, readSeatTickAlarmRecords, readSeatTickRecords, SEAT_TICK_RUN_HISTORY } from "./journalStore";
 import { SeatTickPendingJournal } from "./seatTickPendingJournal";
 import { redactBounded, redactMonitorText } from "./redact";
@@ -258,7 +259,7 @@ function seatTickChildrenGapCardText(project: string, detail: string, ref: strin
         + " a finished worker whose outcome is owed, or a stalled one, is what cannot be named while this stands.",
       "The tick keeps asking on every check and reports nothing further until every child is accounted for"
         + " — this card is raised once per outage.",
-      `Project ${project}. Observed ${at.slice(0, 16).replace("T", " ")} UTC.`,
+      `Project ${projectLabelOf(project, "en")}. Observed ${at.slice(0, 16).replace("T", " ")} UTC.`,
       "",
       `${MONITOR_REF_PREFIX} ${ref}`,
     ].join("\n"),
@@ -284,7 +285,7 @@ function seatTickWakeUnresolvedCardText(project: string, detail: string, ref: st
       /* Above the detail, so the bound on the body can never cut the line the
          next write reads its count back from. */
       `${ATTEMPTS_LINE} ${attempts}; newest key: ${key}`,
-      `Project ${project}.`,
+      `Project ${projectLabelOf(project, "en")}.`,
       "",
       `${detail}.`,
       "Nothing the wake carried is acknowledged: every outcome and lane event it named stays owed until a wake that lands names it.",
@@ -325,7 +326,7 @@ function cardText(project: string, card: SeatTickCard, at: string, existing?: Bo
     "Orchestrator seat cannot use its Viewer MCP",
     "",
     `${card.detail}. A proven dead host is recovered through ordinary delivery. Wakes to a live host with broken MCP remain withheld.`,
-    `Project ${project}.`,
+    `Project ${projectLabelOf(project, "en")}.`,
     "",
     `${MONITOR_REF_PREFIX} ${card.ref}`,
   ].join("\n"), CARD_TEXT_LIMIT);

@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 
 import { projectNamesakePlaces } from "@/lib/displayNames";
+import { useLocale } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
@@ -37,10 +38,11 @@ export function projectRoots(projectCatalog: readonly ProjectCatalogEntry[], pro
 
 /** Every project a person can go to, with the folder of each and the place that tells namesakes apart: the sidebar's list and the New agent window's picker. */
 export function useSidebarProjects({ files, now, projectCatalog, projectDisplayNames = NO_NAMES, pipelines, workflows, projectCwds, fleet }: SidebarProjectsInput) {
+  const { t } = useLocale();
   const summaries = useMemo(
-    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, fleet.formsByProject, fleet.workingByProject)
+    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, fleet.formsByProject, fleet.workingByProject, t)
       .filter(({ project }) => !isLegatusProject(project)),
-    [files, now, workflows, projectCatalog, pipelines, projectDisplayNames, fleet],
+    [files, now, workflows, projectCatalog, pipelines, projectDisplayNames, fleet, t],
   );
   const roots = useMemo(() => projectRoots(projectCatalog, projectCwds), [projectCatalog, projectCwds]);
   const places = useMemo(() => projectNamesakePlaces(summaries, roots), [summaries, roots]);

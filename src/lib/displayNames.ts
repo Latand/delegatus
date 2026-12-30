@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { FileEntry } from "@/lib/types";
 
 /*
@@ -24,6 +25,9 @@ import type { FileEntry } from "@/lib/types";
     audit. Mirrors the repo roots `scanner/describe.ts` recognizes. */
 const CONTAINER_SLUG_PREFIXES = ["-agents-tools-"];
 
+/** The service seat's project has one name in every language. */
+const LEGATUS_NAME = "Legatus";
+
 /**
  * Human name of a canonical project key. A known container prefix is dropped
  * to leave the repo name; any other leading-dash slug at least loses the
@@ -31,7 +35,9 @@ const CONTAINER_SLUG_PREFIXES = ["-agents-tools-"];
  * "other") passes through untouched. Never returns an empty string.
  */
 export function projectDisplayName(project: string, displayName?: string): string {
-  if (displayName?.trim()) return displayName.trim();
+  if (isLegatusProject(project)) return LEGATUS_NAME;
+  const name = readableProjectName(displayName);
+  if (name) return name;
   if (project === "project_unresolved") return "Unresolved project";
   for (const prefix of CONTAINER_SLUG_PREFIXES) {
     if (project.startsWith(prefix) && project.length > prefix.length) {
@@ -51,20 +57,35 @@ export function isOpaqueProjectKey(project: string): boolean {
   return OPAQUE_PROJECT_KEY.test(project);
 }
 
+/** A stored name a person can read, or null. The scanner names a project it
+    could not name after its key, and an older record may hold the English
+    placeholder: neither is a name. */
+export function readableProjectName(name: string | null | undefined): string | null {
+  const text = name?.trim();
+  return text && !isOpaqueProjectKey(text) && !isLegatusProject(text) && text !== "Unnamed project" ? text : null;
+}
+
 /**
- * The title a header shows for a project (#2071): the live display name,
- * then the name this browser remembered from an earlier answer, then the
- * readable form of the key. An opaque key has no readable form, so the answer
- * is null and the caller draws a placeholder (while loading) or its
- * "Unnamed project" copy (once the catalog is certified) instead of the key.
+ * The title a header shows for a project (#2071): the first readable name of
+ * those given, best first (the live display name, then the name this browser
+ * remembered from an earlier answer), then the readable form of the key. An
+ * opaque key has no readable form, so the answer is null and the caller draws
+ * a placeholder (while loading) or `projectLabel`'s copy (once the catalog is
+ * certified) instead of the key.
  */
-export function projectTitle(project: string, liveName?: string, cachedName?: string): string | null {
-  const live = liveName?.trim();
-  if (live) return live;
-  const cached = cachedName?.trim();
-  if (cached) return cached;
-  if (isOpaqueProjectKey(project)) return null;
-  return projectDisplayName(project);
+export function projectTitle(project: string, ...names: (string | null | undefined)[]): string | null {
+  if (isLegatusProject(project)) return LEGATUS_NAME;
+  for (const name of names) {
+    const readable = readableProjectName(name);
+    if (readable) return readable;
+  }
+  return isOpaqueProjectKey(project) ? null : projectDisplayName(project);
+}
+
+/** What every surface draws for a project: its title, else "Unnamed project"
+    in the reader's language. Never a key. */
+export function projectLabel(t: (key: "dash.projectUnnamed") => string, project: string, ...names: (string | null | undefined)[]): string {
+  return projectTitle(project, ...names) ?? t("dash.projectUnnamed");
 }
 
 /**
@@ -98,6 +119,37 @@ export function projectNamesakePlaces(
     }
   }
   return places;
+}
+
+const HINT_MAX = 40;
+
+/**
+ * Labels for a list with no second line: a name two projects share takes the
+ * place that tells their folders apart (`projectNamesakePlaces`), or a number
+ * when no folder does. `max` cuts a long name before the hint. Numbers follow
+ * the keys' order, so the list's own order never moves them.
+ */
+export function distinctLabels(
+  rows: readonly { project: string; displayName: string }[],
+  rootOf: (project: string) => string | null,
+  max = Infinity,
+): Map<string, string> {
+  const roots = new Map(rows.flatMap(({ project }) => { const root = rootOf(project); return root ? [[project, root] as const] : []; }));
+  const places = projectNamesakePlaces(rows, roots);
+  const taken = new Set<string>();
+  const labels = new Map<string, string>();
+  for (const { project, displayName } of [...rows].sort((a, b) => a.project < b.project ? -1 : 1)) {
+    const place = [...(places.get(project) ?? "")].slice(-HINT_MAX).join("");
+    for (let number = 1; !labels.has(project); number += 1) {
+      const hint = `${place ? ` · ${place}` : ""}${number > 1 ? ` (${number})` : ""}`;
+      const label = [...displayName].slice(0, Math.max(1, max - [...hint].length)).join("") + hint;
+      const folded = label.normalize("NFC").toLowerCase();
+      if (taken.has(folded)) continue;
+      taken.add(folded);
+      labels.set(project, label);
+    }
+  }
+  return labels;
 }
 
 /**
