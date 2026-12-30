@@ -116,6 +116,26 @@ function deploymentStatus(raw: string, expectedId: string, db: Database): Viewer
   }
 }
 
+/** Only the active deployment can request listener adoption. The release
+ * target, epoch and census also survive ordinary restarts after success. */
+export function activePromotion(directory: string): DeploymentLedgerRead<ViewerDeploymentStatus | null> {
+  const db = openLedger({
+    NODE_ENV: process.env.NODE_ENV,
+    LLV_RUNTIME_JOURNAL: process.env.LLV_RUNTIME_JOURNAL?.trim() || join(directory, "runtime-events.sqlite"),
+  });
+  if (!db) return unreadable();
+  try {
+    const row = db.query<{ deployment_id: string; status_json: string }, []>(
+      "SELECT deployment_id, status_json FROM viewer_deployments WHERE active = 1",
+    ).get();
+    if (!row) return { state: "ok", value: null };
+    const status = deploymentStatus(row.status_json, row.deployment_id, db);
+    if (!status || status.terminal !== false) return unreadable();
+    return { state: "ok", value: status.phase === "promoting" || status.phase === "post-promotion-health" ? status : null };
+  } catch { return unreadable(); }
+  finally { db.close(); }
+}
+
 /**
  * The newest `limit` deployments, newest first (#1845 defect C) — the order the
  * deployments route answers in. This used to mirror the runtime snapshot's id

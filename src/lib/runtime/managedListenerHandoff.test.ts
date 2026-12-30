@@ -22,7 +22,7 @@ test.skipIf(process.platform === "win32").each([
   "current", "already-ready", "paused", "other-epoch", "other-writer", "other-release", "unfenced",
   "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass", "retry-failed",
   "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "missing-launch",
-  "interrupted-claim", "replaced-socket",
+  "interrupted-claim", "replaced-socket", "completed-promotion", "different-candidate",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -31,9 +31,9 @@ test.skipIf(process.platform === "win32").each([
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socket, resolve); });
     fs.chmodSync(socket, 0o600);
     const retry = scenario === "retry" || scenario === "retry-failed";
-    const interrupted = scenario === "interrupted-claim" || scenario === "replaced-socket";
+    const interrupted = ["interrupted-claim", "replaced-socket", "completed-promotion"].includes(scenario);
     const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: retry || interrupted ? "sqlite" : "off" });
-    const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+    const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true });
     const sessionId = randomUUID();
     const key = { engine: "codex" as const, sessionId };
     const id = `codex:${sessionId}`;
@@ -84,8 +84,16 @@ test.skipIf(process.platform === "win32").each([
       const readRows = () => new Map([[id, read()]]);
       const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, readRows(), () => "alive");
       expect(census.hosts[id]).toBe(3);
-      const target = { container: "viewer-successor", endpoint: "http://127.0.0.1:1", revision: "c".repeat(40),
-        artifactEvidence: true, hotStateBackend: HOT_STATE_BACKEND };
+      const target = { container: "viewer-successor", image: "viewer:incoming", endpoint: "http://127.0.0.1:1", revision: "c".repeat(40),
+        artifactEvidence: true, hotStateBackend: HOT_STATE_BACKEND } as const;
+      const deployment = journal.admitViewerDeployment({
+        idempotencyKey: "fixture", requestedRevision: target.revision, revision: target.revision,
+      }, identity);
+      if (deployment.state !== "accepted") throw new Error("fixture deployment refused");
+      journal.updateViewerDeployment(deployment.deploymentId, {
+        phase: scenario === "current" ? "promoting" : "post-promotion-health",
+        candidate: scenario === "different-candidate" ? { ...target, container: "different" } : target,
+      });
       process.env[HOT_STATE_RELEASE_REVISION_ENV] = target.revision;
       fs.writeFileSync(path.join(directory, "viewer-release.json"), JSON.stringify(target));
       const authority = markHotStateActivationReady(directory, publishHotStateAuthority(directory, "sqlite", target.revision, { epoch: 12 }));
@@ -109,13 +117,22 @@ test.skipIf(process.platform === "win32").each([
           markHotStateActivationReady(directory, readHotStateAuthority(directory));
           const registry = new AgentRegistry(${JSON.stringify(registry.filename)}, undefined, undefined, { sqliteMode: "sqlite" });
           const proof = managedListenerHandoff(directory, registry.readOnlySnapshot()).get(${JSON.stringify(id)});
-          if (!proof || !registry.claimStructuredHost(${JSON.stringify(key)}, captureProcessIdentity(process.pid), {
+          const key = ${JSON.stringify(key)};
+          const claim = proof && registry.claimStructuredHost(key, captureProcessIdentity(process.pid), {
             allowUnhosted: true, reconnectCodex: proof, managedListener: proof,
-          })) throw new Error("fixture could not acquire the listener");
+          });
+          if (!claim) throw new Error("fixture could not acquire the listener");
+          if (${scenario === "completed-promotion"} && !registry.publishManagedListener(key, claim.claimOwner, claim.claimEpoch)) {
+            throw new Error("fixture could not publish the listener");
+          }
           registry.close();
         `], { stdout: "ignore", stderr: "pipe" });
         expect(await prior.exited, await new Response(prior.stderr).text()).toBe(0);
-        expect(read().pendingManagedListenerEpoch).toBe(4);
+        if (scenario === "completed-promotion") {
+          expect(read().pendingManagedListenerEpoch).toBeUndefined();
+          expect(read().managedListenerClaim?.epoch).toBe(4);
+          journal.updateViewerDeployment(deployment.deploymentId, { phase: "succeeded", terminal: true });
+        } else expect(read().pendingManagedListenerEpoch).toBe(4);
         markHotStateActivationReady(directory, readHotStateAuthority(directory)!);
         if (scenario === "replaced-socket") {
           const other = path.join(directory, "other");

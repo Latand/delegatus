@@ -8,6 +8,7 @@ import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdent
 import { HOT_STATE_BACKEND, hotStateWriterRevision, readHotStateAuthority, readHotStateReleaseTarget } from "@/lib/state/hotStateAuthority";
 import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
+import { activePromotion } from "./deploymentLedger";
 
 type Listener = {
   endpoint: string;
@@ -41,6 +42,11 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
   if (authority?.mode !== "sqlite" || authority.releaseRevision !== target.revision
     || !authority.activationOwner?.bootEpoch || !authority.activationOwner.startIdentity
     || !sameRecordedProcessIdentity(captureProcessIdentity(process.pid), authority.activationOwner)) return listeners;
+  const active = activePromotion(directory);
+  if (active.state !== "ok" || active.value?.revision !== target.revision) return listeners;
+  const candidate = active.value.candidate;
+  if (candidate?.revision !== target.revision || candidate.container !== target.container
+    || candidate.endpoint !== target.endpoint || !("image" in target) || candidate.image !== target.image) return listeners;
   const file = path.join(directory, "deployments", "artifact-evidence", artifactKey(target.container) + ".handoff.json");
   let record;
   try { record = JSON.parse(fs.readFileSync(file, "utf8")); }
