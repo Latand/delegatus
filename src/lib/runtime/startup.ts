@@ -2,7 +2,7 @@ import { registryOpenSpawnReceipts } from "@/lib/agent/registry";
 import path from "node:path";
 import { restoreStageGitGuard } from "@/lib/git/stageAttemptGuard";
 import { realExec } from "@/lib/workflows/provision";
-import { stageGitEnvironment } from "./stageGitEnvironment";
+import { StageAttemptSettledError, stageGitEnvironment } from "./stageGitEnvironment";
 import { withHostStopOrigin } from "./hostExit";
 import { checkoutMergerCustody, checkoutMergerHostKey, checkoutMergerOperationId, checkoutMergerTurn, checkoutMergerWithinWindow, currentCheckoutMerger,
   readCheckoutMergerCuts, CHECKOUT_MERGER_BOUNDARY, CHECKOUT_MERGER_WINDOW_MS, type CheckoutMergerCut } from "./checkoutMergerRecovery";
@@ -4409,15 +4409,26 @@ async function adoptStructuredHostsPass(
         )) ?? undefined;
         const owner = resolveCodexOwner(entry);
         const omitSkillsInstructions = launchProfile?.omitSkillsInstructions === true || sessionOriginFor(conversation) === "delegated";
-        const stageEnvironment = { ...startupEnvironment, ...await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd) };
+        const listener = managedListeners.get(sessionKeyId(entry.key));
+        const reconnect = matchesManagedListener(entry, listener);
+        if (listener && !reconnect) throw new Error("managed listener unavailable during startup");
+        const guard = await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd)
+          .catch((error: unknown) => {
+            // A settled attempt has no new Git grant. Its live socket can
+            // still change writers without launching a replacement process.
+            if (error instanceof StageAttemptSettledError && reconnect && !eligible.pendingWork(entry)) return {};
+            throw error;
+          });
+        const stageEnvironment = { ...startupEnvironment, ...guard };
         // The surviving process retains its original MCP capability and launch
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
-            preserveIdleQueue: matchesManagedListener(entry, managedListeners.get(sessionKeyId(entry.key))),
+            preserveIdleQueue: reconnect,
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }
+        if (listener) throw new Error("managed listener lost its socket before reconnect");
         const capability = (await registry.deliveryWriteOrBusy({ label: "registry.rotateSpawnCapabilityForPath" }, registry.rotateSpawnCapabilityForPath.bind(registry, entry.artifactPath)));
         const access = await materializeOwnedStructuredHostAccess(
           structuredHostAccessPolicy(launchProfile),

@@ -3346,6 +3346,17 @@ test.each([
   expect(calls).toEqual(commands);
 });
 
+test("an early EOF leaves time to observe a thirteen second managed stop", async () => {
+  const calls: string[] = [];
+  await stopManagedViewer("b".repeat(64), limit => limit, async (argv, options) => {
+    calls.push(argv[2]!);
+    if (argv[2] === "stop") return { code: 1, stderr: "unexpected EOF", stdout: "", timedOut: false };
+    expect(options?.timeoutMs).toBeLessThanOrEqual(30_000);
+    return { code: 0, stderr: "", stdout: "137", timedOut: options!.timeoutMs! < 13_000 };
+  });
+  expect(calls).toEqual(["stop", "wait"]);
+});
+
 test.each(["refused", "uncertain", "lost-response"] as const)(
   "a rollback retry observes the original managed stop (%s)", async fault => {
     const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-stop-recovery-"));

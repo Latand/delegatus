@@ -1719,7 +1719,7 @@ export async function adoptCodexRegistryHosts(
         // Lost stdio is observed until native completion and the ordinary
         // retirement rule. A resume cannot reconnect those pipes.
         if (!claimed?.structuredHost) return;
-        if (!candidate(claimed)) {
+        if (!candidate(claimed) || (!socketOwner && claimed.pendingManagedListenerEpoch === claimed.claimEpoch)) {
           (await registry.deliveryWriteOrBusy({ label: "registry.releaseStructuredHostClaim" }, registry.releaseStructuredHostClaim.bind(registry, entry.key, claimed.claimOwner!, claimed.claimEpoch)));
           return;
         }

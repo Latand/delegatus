@@ -21,6 +21,7 @@ import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost } from "./struct
 test.skipIf(process.platform === "win32").each([
   "current", "already-ready", "paused", "other-epoch", "other-writer", "other-release", "unfenced",
   "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass", "retry-failed",
+  "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "missing-launch",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -52,16 +53,32 @@ test.skipIf(process.platform === "win32").each([
       });
       registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
         slot: "build:1", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
-      if (scenario === "paused") {
+      const guarded = scenario === "guarded-pause" || scenario === "missing-launch";
+      const paused = scenario === "paused" || guarded;
+      const worktree = path.join(directory, "repo-pipeline-paused");
+      if (paused) {
         const pipeline = recipientDispatchPipeline(conversation.id, "paused");
         pipeline.state = "paused";
         pipeline.runs[0]!.attempts[0]!.state = "passed";
         pipeline.cursor = { stageId: "build", state: "committing", input: null, activatedBy: null };
+        if (guarded) {
+          expect(Bun.spawnSync(["git", "init", "--quiet", worktree], { cwd: directory }).exitCode).toBe(0);
+          fs.writeFileSync(path.join(worktree, ".git", "delegatus-stage-owner"), "settled");
+          pipeline.repoDir = path.join(directory, "repo");
+          pipeline.worktreeDir = worktree;
+          if (scenario !== "missing-launch") pipeline.runs[0]!.attempts[0]!.launchId = randomUUID();
+        }
         savePipelines([pipeline]);
       }
       const read = () => registry.readOnlySnapshot().entries[id]!;
       const entry = read();
-      registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: identity } });
+      const owner = scenario === "dead-owner" ? { ...identity, pid: 2_147_483_647, startIdentity: "2147483647:1" }
+        : scenario === "unknown-owner" ? { ...identity, startIdentity: null }
+          : scenario === "other-namespace" ? { ...identity, pid: 2_147_483_647, startIdentity: "2147483647:1", bootEpoch: "different-namespace" }
+          : scenario === "live-owner" ? identity : null;
+      registry.upsert({ ...entry, cwd: guarded ? worktree : entry.cwd,
+        claimOwner: owner ? "structured-host:" + JSON.stringify(owner) : null,
+        structuredHost: { ...entry.structuredHost!, process: identity } });
       const readRows = () => new Map([[id, read()]]);
       const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, readRows(), () => "alive");
       expect(census.hosts[id]).toBe(3);
@@ -86,7 +103,7 @@ test.skipIf(process.platform === "win32").each([
       let defer = true;
       const adopted = await adoptStructuredHostsAtStartup({
         registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [], resolveCodexOwner: () => null,
-        pipelineEvidence: scenario === "paused" ? undefined : () => ({
+        pipelineEvidence: paused ? undefined : () => ({
           settled: new Set<string>(), deferred: new Set<string>(scenario === "deferred" ? [conversation.id] : deferred && defer ? [deferred] : []),
         }),
         schedule: (run, delay) => { timers.push({ run, delay }); return { unref() {} }; },
@@ -126,7 +143,7 @@ test.skipIf(process.platform === "win32").each([
           expect(read().claimEpoch).toBe(4);
         }
       }
-      const expected = ["current", "already-ready", "paused", "retry", "second-pass"].includes(scenario);
+      const expected = ["current", "already-ready", "paused", "guarded-pause", "dead-owner", "retry", "second-pass"].includes(scenario);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });
       expect(observed).toEqual(Array.from({ length: retry ? 2 : Number(expected) },
@@ -136,7 +153,8 @@ test.skipIf(process.platform === "win32").each([
       expect(registry.conversation(conversation.id)?.turn.state).toBe("terminal");
       expect(ledger.writes).toEqual([]);
       expect(registry.pendingDeliveries(conversation.id)).toEqual([]);
-      if (scenario === "paused") expect(loadPipelines()[0]).toMatchObject({
+      if (guarded) expect(fs.readFileSync(path.join(worktree, ".git", "delegatus-stage-owner"), "utf8")).toBe("settled");
+      if (paused) expect(loadPipelines()[0]).toMatchObject({
         state: "paused", cursor: { stageId: "build", state: "committing" }, runs: [{ attempts: [{ state: "passed" }] }],
       });
     } finally {

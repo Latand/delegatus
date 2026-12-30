@@ -1827,6 +1827,8 @@ function assertStoppedContainer(container: RollbackIncumbent | null, id: string)
   if (container?.id !== id || container.status !== "exited") throw new Error("managed Viewer stop has no matching exited container");
 }
 
+const MANAGED_STOP_BUDGET_MS = 30_000;
+
 export async function stopManagedViewer(
   id: string,
   withinFence: (ceilingMs: number, step: string) => number,
@@ -1834,6 +1836,7 @@ export async function stopManagedViewer(
   receipt?: string,
   graceSeconds = 5,
 ): Promise<void> {
+  const started = performance.now();
   const budget = () => withinFence(20_000, "managed Viewer stop");
   const timeoutMs = !receipt ? budget() : withFileTransactionAttempt(path.join(path.dirname(receipt), "managed-stop"), "managed Viewer stop admission is busy", () => {
     const prior = readManagedStop(receipt);
@@ -1861,17 +1864,20 @@ export async function stopManagedViewer(
       throw new Error((stop.stderr || "docker container stop failed").slice(0, 1000));
     }
   }
-  await waitForManagedStop(id, withinFence, run);
+  // An early disconnect leaves most of the stop budget for observation.
+  await waitForManagedStop(id, withinFence, run, started);
 }
 
 // A CLI timeout or interrupted attempt leaves the Docker request uncertain.
 // The caller still checks the fence, container and owner after this read.
 async function waitForManagedStop(
-  id: string, withinFence: (ceilingMs: number, step: string) => number, run = commandResult,
+  id: string, withinFence: (ceilingMs: number, step: string) => number, run = commandResult, started = performance.now(),
 ): Promise<void> {
   reportAdapterPhase(adapterAction, "waiting for Docker to confirm the managed Viewer stop");
+  const remaining = Math.floor(MANAGED_STOP_BUDGET_MS - (performance.now() - started));
+  if (remaining <= 0) throw new Error("timed out waiting for Docker to confirm the managed Viewer stop");
   const wait = await run(["docker", "container", "wait", id],
-    { timeoutMs: withinFence(10_000, "managed Viewer stop confirmation") });
+    { timeoutMs: withinFence(remaining, "managed Viewer stop confirmation") });
   if (wait.timedOut) throw new Error("timed out waiting for Docker to confirm the managed Viewer stop");
   if (wait.code !== 0) throw new Error((wait.stderr || "docker container wait failed").slice(0, 1000));
 }

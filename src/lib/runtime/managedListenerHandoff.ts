@@ -4,7 +4,7 @@ import path from "node:path";
 import type { AgentRegistryEntry, RegistryFile } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
-import { captureProcessIdentity, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { HOT_STATE_BACKEND, hotStateWriterRevision, readHotStateAuthority, readHotStateReleaseTarget } from "@/lib/state/hotStateAuthority";
 import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
@@ -13,11 +13,19 @@ type Listener = {
   endpoint: string;
   process: ProcessIdentity;
   activation: string;
+  predecessor: string | null;
   fenceClaim: number;
   /** Only advances when this Viewer commits a claim on this socket. */
   epoch: number;
 };
 export type ManagedListeners = ReadonlyMap<string, Listener>;
+
+function deadWriter(claim: string): boolean {
+  const writer = structuredClaimIdentity(claim);
+  if (!writer?.startIdentity || !Number.isSafeInteger(writer.pid) || !writer.bootEpoch || writer.bootEpoch !== systemBootEpoch()) return false;
+  if (process.platform === "linux" && (!writer.startIdentity.startsWith(`${writer.pid}:`) || !/^\d+:\d+$/.test(writer.startIdentity))) return false;
+  return processIdentityStatus(writer) === "dead";
+}
 
 /** A deployment requests a writer for each live process it fenced. An idle
  * listener may have no pending turn to select it during normal startup.
@@ -52,8 +60,10 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
       continue;
     }
     const host = entry?.structuredHost;
-    if (entry?.claimOwner !== null || entry.claimEpoch !== epoch || sessionKeyId(entry.key) !== key || !host?.process?.bootEpoch) continue;
-    const listener = { endpoint: host.endpoint, process: host.process, epoch, activation, fenceClaim: epoch };
+    if (!entry || entry.claimEpoch !== epoch || sessionKeyId(entry.key) !== key || !host?.process?.bootEpoch) continue;
+    // Forced retirement can leave the exact former writer in the row.
+    if (entry.claimOwner !== null && !deadWriter(entry.claimOwner)) continue;
+    const listener = { endpoint: host.endpoint, process: host.process, epoch, activation, fenceClaim: epoch, predecessor: entry.claimOwner };
     if (matchesManagedListener(entry, listener)) listeners.set(key, listener);
   }
   return listeners;
@@ -69,6 +79,7 @@ export function matchesManagedListener(entry: AgentRegistryEntry, listener: List
     || !sameRecordedProcessIdentity(host.process, listener.process) || !verifiedCodexSocketOwner(listener)) return false;
   if (entry.claimEpoch !== listener.epoch) return false;
   if (entry.claimOwner === null) return true;
+  if (entry.claimOwner === listener.predecessor && entry.claimEpoch === listener.fenceClaim) return deadWriter(entry.claimOwner);
   const owner = structuredClaimIdentity(entry.claimOwner);
   return !!owner && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner);
 }

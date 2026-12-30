@@ -969,11 +969,13 @@ test("startup socket recovery retains a partially adopted host and drains its he
     ...client,
     producerCursor: async (producerKind: string, eventKeyPrefix: string) =>
       journal.producerCursor(producerKind, eventKeyPrefix),
-    effectBatch: async (kinds?: readonly string[], afterEventSeq?: number) => {
+    effectBatch: async (kinds?: readonly string[], afterEventSeq?: number, readOptions?: Parameters<RuntimeHostClient["effectBatch"]>[2]) => {
       effectCalls += 1;
-      if (effectCalls === 2) {
+      // The census supplies read options. Its reads and the delivery queue
+      // can arrive in either order. Fail the queue's first listing only.
+      if (readOptions === undefined && socketFailures === 0) {
         socketFailures += 1;
-        throw new RuntimeHostUnavailableError("runtime socket failed after host adoption");
+        throw new RuntimeHostUnavailableError("runtime socket failed while listing queued deliveries");
       }
       return journal.effectBatch(100, kinds, afterEventSeq);
     },
@@ -3552,8 +3554,9 @@ test("viewer boot re-hosts the orchestrator seats whose own turn was severed and
         path: conversation.generations.at(-1)!.path,
         conversationId: session.conversationId,
         clientMessageId: receipt!.idempotencyKey,
-        /* The receipt keeps a preview; the replay carries the text delivered. */
-        text: writes.find((entry) => entry.text?.startsWith(receipt!.text ?? ""))?.text ?? "",
+        // Both seats can have the same preview. Replay this generation's
+        // exact write so the idempotency key still identifies its request.
+        text: ledgers.get(`${conversation.engine}:${conversation.generations.at(-1)!.id}`)!.writes[0]!.text!,
         images: [],
       }, {
         enabled: () => true,
