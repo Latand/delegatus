@@ -830,6 +830,11 @@ test("Claude resume normalizes transcript families and omits unknown model overr
     .toContain("'--model' 'claude-fable-5-2'");
   expect(resumeSpecFor("claude-projects", transcript, { model: "claude-fable-5-1-20260901" })?.command)
     .toContain("'--model' 'claude-fable-5-1'");
+  for (const pin of ["claude-opus-5-5", "claude-sonnet-5-5"]) {
+    for (const model of [pin, `${pin}[1m]`, `${pin}-20260928[1m]`]) {
+      expect(resumeSpecFor("claude-projects", transcript, { model })?.command).toContain(`'--model' '${pin}'`);
+    }
+  }
   expect(resumeSpecFor("claude-projects", transcript, { model: "mythos-1" })?.command)
     .not.toContain("'--model'");
 });

@@ -16,6 +16,7 @@ const MODEL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
   "fable-5": { standard: ONE_MILLION },
   "mythos-5": { standard: ONE_MILLION },
   "mythos-preview": { standard: ONE_MILLION },
+  // Anthropic, Models overview (context window): https://platform.claude.com/docs/en/models/overview
   "opus-5-6": { standard: ONE_MILLION },
   "sonnet-5-6": { standard: ONE_MILLION },
   "opus-5-5": { standard: ONE_MILLION },

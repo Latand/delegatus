@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { replaceRoleCatalog, type RoleCatalogItem } from "@/components/DraftAgentPane";
+import { pickerModelOption } from "@/lib/agent/models";
 import { equivalentConfig } from "@/lib/roles/equivalents";
 import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
@@ -25,12 +26,12 @@ export interface LaunchChoice {
 }
 
 /** The models the picker offers for `engine`, as the shared catalogue lists
-    them: no retired row unless it is the current one, and one row per release
-    (a current alias stands in for its pinned row). */
+    them. Only aliases marked duplicateOf stand in for their pinned row. */
 export function offeredModels(choices: readonly LaunchChoice[], engine: RoleEngine, current: string | null): LaunchChoice["models"] {
   const models = choices.find((choice) => choice.engine === engine)?.models ?? [];
   const alias = models.find((model) => model.duplicateOf && model.id === current);
-  return models.filter((model) => model.id === current || (!model.duplicateOf && !model.retired && model.id !== alias?.duplicateOf));
+  return models.filter((model) => model.id === current || (!model.duplicateOf && !model.retired && model.id !== alias?.duplicateOf))
+    .map(pickerModelOption);
 }
 
 export type MaintainerSave = { ok: true } | { ok: false; error: string; stale: boolean; code?: string };

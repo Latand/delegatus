@@ -131,13 +131,15 @@ test("a live conversation's launch alias reads like the resolved id its transcri
   expect(modelDisplayName("codex", "haiku")).toBe("haiku");
 });
 
-test("saved aliases keep their ids and show each 5.6 release only once", () => {
-  const saved = listedModels("claude", ["opus", "sonnet"]);
+test("saved aliases stay selectable alongside their distinct 5.6 pins", () => {
   for (const alias of ["opus", "sonnet"] as const) {
     const release = `claude-${alias}-5-6`;
     const label = modelDisplayName("claude", release);
     expect(CLAUDE_ALIAS_RELEASES[alias]).toBe(release);
-    expect(saved.filter(row => row.label === label).map(row => row.id)).toEqual([alias]);
+    const saved = listedModels("claude", alias);
+    expect(saved.find(row => row.id === alias)?.label).toBe(`${label} (${alias})`);
+    expect(saved.find(row => row.id === release)?.label).toBe(label);
+    expect(listedModels("claude").some(row => row.id === alias)).toBeFalse();
     expect(listedModels("claude").filter(row => row.label === label).map(row => row.id)).toEqual([release]);
     const old = `claude-${alias}-5-5`;
     expect(claudePinnedModelId(old)).toBe(old);

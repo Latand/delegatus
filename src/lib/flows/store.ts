@@ -53,7 +53,7 @@ export function seededPresetsFromRoles(): FlowPreset[] {
     { name: "Fix round → Reviewer", implementer: fixer, reviewer },
     { name: "Builder → Architect", implementer: builder, reviewer: architect },
     { name: "Architect → Reviewer", implementer: architect, reviewer },
-    { name: "Sonnet → Reviewer", implementer: { engine: "claude", model: "sonnet", effort: "high" }, reviewer },
+    { name: "Sonnet → Reviewer", implementer: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" }, reviewer },
   ];
   return presets.map((preset) => ({ ...preset, managed: "role-registry" }));
 }

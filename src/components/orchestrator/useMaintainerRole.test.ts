@@ -33,6 +33,10 @@ test("the maintainer picker offers what the shared catalogue lists from the serv
   }
   expect(offeredModels(choices, "codex", null).map((model) => model.id)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
   expect(offeredModels(choices, "claude", null).filter((model) => model.label === "Haiku 5.5").map((model) => model.id)).toEqual(["claude-haiku-5-5"]);
+  for (const alias of ["opus", "sonnet"]) {
+    const offered = offeredModels(choices, "claude", alias);
+    expect(offered.map(({ id, label }) => ({ id, label }))).toEqual(listedModels("claude", alias).map(({ id, label }) => ({ id, label })));
+  }
 });
 
 test("a saved retired maintainer model stays offered under its label and is never rewritten by a read", async () => {
