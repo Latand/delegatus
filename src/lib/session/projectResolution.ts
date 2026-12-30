@@ -1,6 +1,6 @@
 import type { ConversationProjectOwnership } from "@/lib/accounts/migration/contracts";
 import { canonicalProject } from "@/lib/projects/aliases";
-import { UNRESOLVED_PROJECT } from "@/lib/projects/identity";
+import { localRepositoryProjectId, UNRESOLVED_PROJECT } from "@/lib/projects/identity";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
 
 /*
@@ -51,10 +51,15 @@ export function resolveProjectAttribution(input: ProjectAttributionInput): Proje
       return { project, ...(cwdInfo?.worktree ? { worktree: cwdInfo.worktree } : {}), source: "ownership" };
     }
   }
+  const profileProject = input.launchProfileProject?.trim();
+  // A deleted checkout falls back to a directory key. Its launch can
+  // still prove the local repository by the exact root the scanner found.
+  if (cwdInfo?.missingRoot && profileProject && profileProject === localRepositoryProjectId(cwdInfo.missingRoot, true)) {
+    return { project: canonicalProject(profileProject), ...(cwdInfo.worktree ? { worktree: cwdInfo.worktree } : {}), source: "launch-profile" };
+  }
   if (cwdInfo?.project) {
     return { project: cwdInfo.project, ...(cwdInfo.worktree ? { worktree: cwdInfo.worktree } : {}), source: "cwd" };
   }
-  const profileProject = input.launchProfileProject?.trim();
   if (profileProject) return { project: canonicalProject(profileProject), source: "launch-profile" };
   const fallback = input.fallbackProject?.trim();
   return fallback ? { project: canonicalProject(fallback), source: "fallback" } : { project: null, source: null };

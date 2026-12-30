@@ -63,6 +63,7 @@ import { linkedContext, runsHere } from "@/lib/links/linked";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import {
+  CARD_FACT_PREFIX,
   MONITOR_REF_PREFIX,
   monitorClientRequestId,
   monitorRefIn,
@@ -364,7 +365,6 @@ function cardDetails(card: SeatTickCard): string {
   return [fact, card.record ? redactBounded(card.record, CARD_TEXT_LIMIT) : "", marker].filter(Boolean).join("\n\n");
 }
 
-const CARD_FACT_PREFIX = "monitor-fact:";
 const CLEAN_REPORT = "monitor-cleaner-success";
 const DISK_CLEANER_CARD_MARKER = "monitor-cleaner-report";
 

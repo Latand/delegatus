@@ -1122,6 +1122,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "rail.crown": "Коронувати — закріпити зверху",
   "rail.uncrown": "Зняти корону",
   "rail.pinned": "Закріплені",
+  "rail.folderMissing": "Папку не знайдено",
   "rail.row.actions": "Дії з проєктом {name}",
   "rail.row.rename": "Перейменувати",
   "rail.row.renameHint": "Папка на диску не змінюється",

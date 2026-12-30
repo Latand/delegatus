@@ -1,3 +1,4 @@
+import { projectAliasSnapshot } from "../projects/aliases";
 import { closeAgentRegistryForTests } from "../agent/registry";
 import { injectStateWriteFaultForTests } from "../state/sqliteStateStore";
 import { appendFile, mkdtemp, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
@@ -167,7 +168,7 @@ test("a poisoned durable alias source defers only itself in the persist scan", a
 
     await discoverFilesWithProjectCatalog(roots, undefined, {});
 
-    const aliases = JSON.parse(await readFile(path.join(process.env.LLV_STATE_DIR, "project-aliases.json"), "utf8"));
+    const aliases = projectAliasSnapshot({ strict: true });
     expect(aliases.aliases).toEqual({ "legacy-clean": cleanProject });
     expect((storedCatalog() !== null)).toBe(true);
   } finally {
@@ -1026,6 +1027,7 @@ test("project catalog carries the canonical root for projects outside the capped
     expect(scan.projectCatalog).toEqual([{
       project,
       displayName: "catalog-project",
+      listOmission: "service",
       projectRoot: repo,
       smt: 1_700_000_000 + DEFAULT_SCHEME_CARDS_PER_PROJECT,
       conversations: DEFAULT_SCHEME_CARDS_PER_PROJECT + 1,
@@ -1595,6 +1597,7 @@ test("discoverFiles counts a dual-root Codex rollout once and prefers the accoun
     expect(scan.projectCatalog).toContainEqual({
       project: accountProject,
       displayName: "account-project",
+      listOmission: "service",
       projectRoot: accountRepository,
       conversations: 1,
       smt: 10,
@@ -1683,6 +1686,7 @@ test("discoverFilesWithProjectCatalog keeps quiet projects in the recent cap", a
     expect(scan.projectCatalog.find((entry) => entry.project === oldProject)).toEqual({
       project: oldProject,
       displayName: "quiet-project",
+      listOmission: "service",
       projectRoot: oldRepository,
       conversations: 1,
       smt: startedAt - 10,
@@ -1790,6 +1794,7 @@ test("discoverFilesWithProjectCatalog keeps a selected project inside the scheme
     expect(selectedScan.projectCatalog.find((entry) => entry.project === selectedProject)).toEqual({
       project: selectedProject,
       displayName: "selected-project",
+      listOmission: "service",
       projectRoot: selectedRepository,
       conversations: DEFAULT_SCHEME_CARDS_PER_PROJECT + 2,
       smt: startedAt - 20 + DEFAULT_SCHEME_CARDS_PER_PROJECT + 1,

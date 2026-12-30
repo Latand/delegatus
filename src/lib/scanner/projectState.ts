@@ -16,7 +16,8 @@ import { readStateCollectionRevisions, readStateCollectionsRows } from "@/lib/st
    9: deleted worktrees retain a trusted parent alias after the parent
    checkout is also gone. */
 /* 10: catalog passes observe linked checkout ancestors before cache reuse. */
-export const PROJECT_RESOLUTION_VERSION = 10;
+/* 11: replay recorded parent chains on complete cached summaries. */
+export const PROJECT_RESOLUTION_VERSION = 11;
 
 /* Project summaries depend on the attribution facts consumed by
    persistedProjects(). Hashing these stable projections keeps controller

@@ -15,6 +15,8 @@ import { agentRegistry, AgentRegistry, closeAgentRegistryForTests, setAgentRegis
 import { seatIdentityResolver } from "@/lib/bridge/seatIdentity";
 import { recordBridgeDirectiveAnswer, recordManagerReport } from "@/lib/bridge/service";
 import { createManualProject, setProjectCrown } from "@/lib/projects/curation";
+import { directoryProjectId, localRepositoryProjectId } from "@/lib/projects/identity";
+import { discoverFilesWithProjectCatalog } from "@/lib/scanner/discover";
 import { replaceConversationCatalog } from "@/lib/scanner/conversationCatalog";
 import { archivedTranscriptPaths } from "@/lib/scanner";
 import { globalCache } from "@/lib/scanner/caches";
@@ -3627,6 +3629,51 @@ test("a custom session title (issue #33) overrides the derived title and keeps i
   expect(entry?.renamable).toBe(true);
 });
 
+test("a missing launch folder keeps its repository key and omission through both catalog projections", async () => {
+  const cwd = path.join(stateDir, "orchard");
+  const project = localRepositoryProjectId(cwd)!;
+  const sessions = path.join(stateDir, "sessions");
+  const transcript = path.join(sessions, "orchard.jsonl");
+  fs.mkdirSync(sessions);
+  fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd } }) + "\n");
+  agentRegistry().reconcileConversations([{
+    engine: "codex", path: transcript, accountId: null,
+    launchProfile: emptyLaunchProfile({ cwd, project }),
+    turn: { state: "idle", source: "empty", terminalAt: null },
+    observedAt: "2026-07-13T00:00:00.000Z",
+  }]);
+  const scan = await discoverFilesWithProjectCatalog([["codex-sessions", sessions]], undefined, { persist: false, persistIndex: true });
+  expect(scan.projectCatalog).toEqual([expect.objectContaining({ project, listOmission: "missing" })]);
+  const read = async (catalog: ProjectCatalogEntry[]) => {
+    const response = await buildFilesResponse(new Request("http://localhost/api/files"), {
+      listFilesWithProjectCatalog: async () => ({ ...scan, projectCatalog: catalog }),
+    });
+    const body = await response.json();
+    expect(body.files[0]).toMatchObject({ project, path: transcript });
+    return body.projectCatalog;
+  };
+  expect(await read(scan.projectCatalog)).toEqual([expect.objectContaining({ project, listOmission: "missing" })]);
+  // A scan taken before the registry refresh still carries the directory key.
+  const original = [{ ...scan.projectCatalog[0]!, project: directoryProjectId(cwd) }];
+  expect(await read(original)).toEqual([expect.objectContaining({ project, listOmission: "missing" })]);
+  pipelinesStore = () => [{ project, id: "orchard", state: "running", stages: [], edges: [], runs: [] }];
+  expect(await read(original)).toEqual([expect.objectContaining({ project, folderMissing: true })]);
+});
+
+test("alias grouping keeps a live checkout visible and preserves missing status among internal runs", () => {
+  const target = directoryProjectId("orchard");
+  const missing = { project: target, listOmission: "missing" as const, smt: 1, conversations: 1 };
+  const live = { project: "previous", smt: 2, conversations: 1 };
+  const internal = { ...live, listOmission: "internal" as const };
+  for (const other of [live, internal]) {
+    for (const entries of [[missing, other], [other, missing]]) {
+      const { projectCatalog } = consolidateProjectCatalogByRepository(entries, { previous: target });
+      expect(projectCatalog).toHaveLength(1);
+      expect(projectCatalog[0]?.listOmission).toBe(other === live ? undefined : "missing");
+    }
+  }
+});
+
 test("the files rail reaggregates uncapped conversations under canonical cwd projects", async () => {
   const registry = agentRegistry();
   const transcript = path.join(stateDir, "capped-out-launch-project.jsonl");
@@ -3981,6 +4028,18 @@ test("crowned and manually created projects flow through the files payload", asy
     expect(body.crownedProjects).toEqual([created.entry.project]);
     expect(body.projectDisplayNames[created.entry.project]).toBe("Fresh Board");
     expect(body.projectCwds?.[created.entry.project]).toBe(created.entry.root);
+
+    const manualRow = async () => {
+      // The folder change becomes visible on the next scan.
+      resetFilesRouteCacheForTests();
+      resetFilesProjectionCacheForTests();
+      const current = await (await GET(new Request("http://127.0.0.1/api/files"))).json();
+      return current.projectCatalog.find((entry: { project: string }) => entry.project === created.entry.project);
+    };
+    fs.rmdirSync(manualRoot);
+    expect(await manualRow()).toMatchObject({ folderMissing: true, conversations: 0 });
+    fs.mkdirSync(manualRoot);
+    expect(await manualRow()).toMatchObject({ folderMissing: false, conversations: 0 });
   } finally {
     fs.rmSync(manualRoot, { recursive: true, force: true });
   }

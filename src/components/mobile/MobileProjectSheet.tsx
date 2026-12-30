@@ -264,7 +264,8 @@ export function MobileProjectSheet({
   const row = (summary: ProjectSummary, quiet = false) => {
     const current = summary.project === selected;
     const place = places.get(summary.project);
-    const spokenName = place ? `${summary.displayName}, ${place}` : summary.displayName;
+    const missing = summary.folderMissing ? t("rail.folderMissing") : null;
+    const spokenName = [summary.displayName, place, missing].filter(Boolean).join(", ");
     const isCrowned = crownedProjects.has(summary.project);
     /* The open project's ⋯ stands on its row, in its check's place: a phone has no hover to show it later. */
     const door = canMenu && current;
@@ -272,11 +273,12 @@ export function MobileProjectSheet({
       <MobileSheetRow
         key={summary.project}
         icon={isCrowned ? <Crown className="h-[18px] w-[18px] fill-crown text-crown" aria-hidden /> : <Folder className="h-[18px] w-[18px]" aria-hidden />}
-        label={place ? (
+        label={place || missing ? (
           /* Another project has this name (#37): the second line is the part of the path that tells them apart, whole. */
           <span className="flex min-w-0 flex-col py-1.5">
             <span className="truncate">{summary.displayName}</span>
-            <span data-mobile2-project-place="" className="whitespace-normal break-words text-label font-medium text-muted">{place}</span>
+            {missing ? <span className="whitespace-normal text-label font-medium text-warning">{missing}</span> : null}
+            {place ? <span data-mobile2-project-place="" className="whitespace-normal break-words text-label font-medium text-muted">{place}</span> : null}
           </span>
         ) : summary.displayName}
         selected={current}

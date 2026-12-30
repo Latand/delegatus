@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
 
+import { outerWorktreeRoot } from "@/lib/projects/worktreeChain";
 import { readWorktreeRecoveries } from "@/lib/projects/worktreeRecoveryStore";
 
 import { stateDir } from "@/lib/configDir";
@@ -17,6 +18,7 @@ import {
   projectIdentityFromDirectory,
   projectIdentityFromRepositoryRoot,
   repositoryRootForPath,
+  resolveProjectRoot,
   UNRESOLVED_PROJECT,
   UNRESOLVED_PROJECT_NAME,
   gitMetadataText,
@@ -475,6 +477,7 @@ function liveWorktreeGitdir(cwd: string, gitFileText: string, accessibleCwd = cw
 type ProjectInfo = {
   project: string;
   displayName: string;
+  missingRoot?: string;
   unresolved?: true;
   worktree?: string;
   repo?: string;
@@ -608,7 +611,7 @@ function worktreeFromMemory(cwd: string, liveRepositoryRoot: string | null): Wor
       if (parent === current) return null;
     }
   };
-  return lookup(worktreeMap()) ?? lookup(refreshWorktreeMap());
+  return lookup(refreshWorktreeMap());
 }
 
 /** Writes what this process learned into the map on disk. The file is read
@@ -696,6 +699,16 @@ export function observeWorktreeResolution(cwd: string): WorktreeInfo | null {
     }
     if (path.dirname(current) === current) return null;
   }
+}
+
+/** Keep the leaf checkout label, including when a pure path recognizer
+    names a parent that was itself checked out beside the repository. */
+function outerWorktree(info: WorktreeInfo | null): WorktreeInfo | null {
+  if (!info?.repo) return info;
+  const map = worktreeMap();
+  const repo = outerWorktreeRoot(info.repo, root =>
+    (worktreeFromPath(root) ?? worktreeFromNested(root) ?? worktreeFromSharedCheckout(root) ?? map.get(root))?.repo);
+  return repo ? { ...info, repo } : null;
 }
 
 function worktreeFromGitFile(cwd: string): WorktreeInfo | null {
@@ -928,13 +941,14 @@ export function projectInfoFromCwd(cwd: string, requestedState?: string, verifyL
   /* No repository claims the cwd: the directory itself is the project
      (operator decision, 2026-08-04). "Unresolved project" remains only for
      cwds that name nothing at all. */
-  const directoryProjectInfo = (): ProjectInfo => {
+  const directoryProjectInfo = (missingRoot?: string): ProjectInfo => {
     const identity = projectIdentityFromDirectory(cwd);
     return identity
-      ? { project: identity.project, displayName: identity.displayName, ...(worktree?.worktree ? { worktree: worktree.worktree } : {}) }
+      ? { ...identity, ...(worktree?.worktree ? { worktree: worktree.worktree, missingRoot } : {}) }
       : unresolvedProjectInfo(worktree?.worktree);
   };
-  const root = worktree?.repo || liveRepositoryRoot;
+  worktree = outerWorktree(worktree);
+  const root = worktree?.repo || (liveWorktree ? null : liveRepositoryRoot);
   if (!root) {
     const resolvedInfo = codexWorktree?.projectHint
       ? aliasedProjectInfo(codexWorktree.projectHint, worktree?.worktree)
@@ -944,8 +958,7 @@ export function projectInfoFromCwd(cwd: string, requestedState?: string, verifyL
   }
   // Resolve the target before reading its metadata, so a linked root's verified
   // physical identity is available to optional recall without another git read.
-  let physicalRoot = root;
-  try { physicalRoot = fs.realpathSync.native(root); } catch { /* Deleted: retain the recorded root. */ }
+  const { resolved: physicalRoot, missingRoot } = resolveProjectRoot(root);
   const identity = projectIdentityFromRepositoryRoot(physicalRoot);
   if (identity && physicalRoot !== root) projectInfoCwdCache.set(physicalRoot, [Date.now() + PROJECT_INFO_CWD_TTL_MS, resolutionState, {
     project: identity.project, displayName: identity.displayName, repo: physicalRoot,
@@ -958,7 +971,7 @@ export function projectInfoFromCwd(cwd: string, requestedState?: string, verifyL
     ? { project: identity.project, displayName: identity.displayName, worktree: worktree?.worktree, repo: root }
     : trustedRoot !== rootDirectory
       ? aliasedProjectInfo(trustedRoot, worktree?.worktree, root)
-      : directoryProjectInfo();
+      : directoryProjectInfo(missingRoot);
   projectInfoCwdCache.set(cwd, [Date.now() + PROJECT_INFO_CWD_TTL_MS, resolutionState, resolved]);
   return resolved;
 }
@@ -1054,7 +1067,7 @@ export function projectRootForCwd(cwd: string): string | undefined {
     worktreeFromGitFile(cwd) ??
     worktreeFromMemory(cwd, liveRepositoryRoot) ??
     worktreeFromCodexPath(cwd);
-  return worktree?.repo || liveRepositoryRoot || undefined;
+  return outerWorktree(worktree)?.repo || liveRepositoryRoot || undefined;
 }
 
 function worktreeFromSlug(slug: string): { project: string; worktree: string; repo?: string; parentSlug?: string } | null {

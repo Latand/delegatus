@@ -166,6 +166,7 @@ export function projectDraftWorkingDirectory(
 }
 
 export interface ProjectSummary {
+  folderMissing?: boolean;
   project: string;
   displayName: string;
   /** Agents working in the project now, by the one rule the board header,
@@ -223,6 +224,7 @@ export function buildProjectSummaries(
     const summary = summaryFor(entry.project, projectDisplayName(entry.project, entry.displayName));
     summary.conversations = Math.max(summary.conversations, entry.conversations);
     summary.smt = Math.max(summary.smt, entry.smt);
+    if (entry.folderMissing) summary.folderMissing = true;
     if (entry.recent) summary.catalogOnly = false;
   }
   /* Workflows keep their stamped project reachable even before any transcript
@@ -245,6 +247,9 @@ export function buildProjectSummaries(
   if (needsYou) {
     for (const summary of map.values()) summary.attentionCount = needsYou.get(summary.project) ?? 0;
   }
+  // Recent files, pinned search hits and completed lanes can all seed a row.
+  // Apply the server's decision after joining every source.
+  for (const entry of projectCatalog) if (entry.listOmission) map.delete(entry.project);
   for (const summary of map.values()) summary.liveCount = working.get(summary.project) ?? 0;
   return [...map.values()].sort((a, b) => {
     const al = a.attentionCount > 0;

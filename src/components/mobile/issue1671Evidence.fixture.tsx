@@ -1895,7 +1895,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (LAUNCH_SCENE && url.pathname === "/api/roles") return json({}, 404);
   if (url.pathname === "/api/files" && OVERVIEW_SCENE) {
     return json({
-      files: kanbanFiles, projectCatalog: [...Object.values(OVERVIEW_KEYS), ...Object.keys(SHEET_NAMES)].map((project) => ({ project, ...(SHEET_SCENE ? { displayName: OVERVIEW_NAMES[project] ?? SHEET_NAMES[project] } : {}), conversations: kanbanFiles.filter((entry) => entry.project === project).length, smt: now - 20 })),
+      files: kanbanFiles, projectCatalog: [...Object.values(OVERVIEW_KEYS), ...Object.keys(SHEET_NAMES)].map((project) => ({ project, ...(SHEET_SCENE ? { displayName: OVERVIEW_NAMES[project] ?? SHEET_NAMES[project], folderMissing: WORKSPACE_PARAMS.has("missing") && project === OVERVIEW_KEYS.forge } : {}), conversations: kanbanFiles.filter((entry) => entry.project === project).length, smt: now - 20 })),
       projectDisplayNames: { ...OVERVIEW_NAMES, ...SHEET_NAMES }, flows: [], pipelines: kanbanPipelines,
       workflows: [], tasks: kanbanTasks, workLinks: kanbanLinks, systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) },
     });

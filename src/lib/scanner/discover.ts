@@ -7,6 +7,7 @@ import path from "node:path";
 import type { FileEntry, ProjectCatalogEntry, RootKey } from "../types";
 import { forEachCooperatively, mapCooperatively } from "../cooperative";
 import { sessionProjectProjection } from "../session/titleProjection";
+import { mergeListOmission } from "../projects/listVisibility";
 import { scheduleTranscriptIndex, type TranscriptIndexFeed } from "../search/transcriptFeed";
 import { conversationSearchProjection } from "./conversationSearchProjection";
 import { isClaudeWorkflowBookkeeping } from "./claudeNative";
@@ -426,25 +427,22 @@ async function canonicalProjectCatalog(
     if (canonicalByPath.has(canonical) && !openCodeSessionId(canonical)) canonicalByPath.set(canonical, project);
   });
   const groups = new Map<string, ProjectCatalogEntry>();
-  const sourceMetadata = new Map<string, Pick<ProjectCatalogEntry, "projectRoot" | "displayName">>();
-  await forEachCooperatively(sourceCatalog, (entry) => {
-    sourceMetadata.set(entry.project, {
-      projectRoot: entry.projectRoot,
-      displayName: entry.displayName,
-    });
-  });
+  const sourceMetadata = new Map(sourceCatalog.map(entry => [entry.project, entry]));
   await forEachCooperatively(conversationCatalog, (entry) => {
     if (excludedSummaryPaths?.has(entry.path)) return;
     const project = canonicalByPath.get(entry.path) ?? entry.project;
     const sourceProject = projectByPath.get(entry.path) ?? entry.project;
     const source = sourceMetadata.get(sourceProject);
     const projectedMetadata = registryProjection.projectMetadataByPath.get(entry.path);
+    const omission = (sourceMetadata.get(project) ?? source)?.listOmission;
     const group = groups.get(project) ?? {
       project,
       displayName: projectedMetadata?.displayName ?? source?.displayName ?? entry.projectName,
+      listOmission: omission,
       smt: 0,
       conversations: 0,
     };
+    if (group.conversations) group.listOmission = mergeListOmission(group.listOmission, omission);
     group.smt = Math.max(group.smt, entry.mtime);
     group.conversations += 1;
     const projectRoot = projectedMetadata?.projectRoot ?? source?.projectRoot;

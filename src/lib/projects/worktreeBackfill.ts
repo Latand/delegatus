@@ -1,9 +1,13 @@
+import { outerWorktreeRoot } from "./worktreeChain";
 import { worktreeMapStore, readProjectDocument } from "./persistence";
 import fs from "node:fs";
 import path from "node:path";
 
 import { readProjectCatalogRecords } from "@/lib/scanner/projectCatalogStore";
 
+import { normalizeRegistry } from "@/lib/agent/registry";
+import { defaultRegistrySqliteFilename, resolveRegistryBackend } from "@/lib/agent/registryBackendIdentity";
+import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { migrateBoardProjects } from "@/lib/board/store";
 import { lifecycleEventId, lifecycleJournalPath, readLifecycleJournal } from "@/lib/lifecycle/journal";
 import { operatorSafeSummary } from "@/lib/lifecycle/vocabulary";
@@ -11,7 +15,7 @@ import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
 import { readWorktreeRecoveries, worktreeRecoveryCollection, type WorktreeRecoveryRow } from "./worktreeRecoveryStore";
 import { stateDir, statePath } from "@/lib/configDir";
-import { canonicalProject, projectAliasSnapshot, projectAliasesCanAccept } from "@/lib/projects/aliases";
+import { canonicalProject, projectAliasResolver, projectAliasSnapshot, projectAliasesCanAccept } from "@/lib/projects/aliases";
 import { projectCurationSnapshot, type ManualProject } from "@/lib/projects/curation";
 import { directoryProjectId, projectIdentityFromRemote, projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
 
@@ -33,6 +37,7 @@ export interface WorktreeBackfillItem {
   source: string;
   target?: string;
   repo?: string;
+  recordedParent?: string;
   worktree?: string;
   sessions: number;
   reason: string;
@@ -44,11 +49,11 @@ export interface WorktreeBackfillReport {
   rescanned: boolean;
 }
 
-const TRANSCRIPT_HINT_MAX_BYTES = 16 * 1024 * 1024;
-const NATIVE_RECORD_MAX_BYTES = 1024 * 1024;
+const TRANSCRIPT_HINT_MAX_BYTES = 32 * 1024 * 1024;
+const NATIVE_RECORD_MAX_BYTES = 4 * 1024 * 1024;
 
 /** Check complete native records, including those after a large prompt. A
-    transcript over 16 MiB, a record over 1 MiB, or incomplete JSON vetoes the
+    transcript over 32 MiB, a record over 4 MiB, or incomplete JSON vetoes the
     checkout: unchecked bytes may hold conflicting evidence. Never infer a
     repository from prose. */
 function transcriptHints(filename: string): { branches: string[]; remotes: string[]; unreadable: boolean } {
@@ -134,7 +139,7 @@ function siblingSuffix(cwd: string, repo: string): string | null {
   const name = relative.split(path.sep)[0]!;
   if (!name.startsWith(base + "-")) return null;
   const suffix = name.slice(base.length + 1);
-  return /^(?:lane-\d+|pipeline-[a-zA-Z0-9]+|review|v\d+(?:\.\d+)*-[a-zA-Z0-9][a-zA-Z0-9._-]*)$/.test(suffix) ? suffix : null;
+  return /^(?:lane-[a-zA-Z0-9][a-zA-Z0-9._-]*|pipeline-[a-zA-Z0-9]+|review|v\d+(?:\.\d+)*-[a-zA-Z0-9][a-zA-Z0-9._-]*)$/.test(suffix) ? suffix : null;
 }
 
 /** Planning reads only the supplied catalog, map, checkout metadata and heads.
@@ -142,40 +147,61 @@ function siblingSuffix(cwd: string, repo: string): string | null {
 export function planWorktreeBackfill(
   files: CatalogFiles, map: Record<string, WorktreeMapping>, project?: string,
   manualProjects: readonly ManualProject[] = [],
+  launchProject?: (filename: string, cwd: string) => string | undefined,
 ): WorktreeBackfillReport {
   const report: WorktreeBackfillReport = { dryRun: true, folded: [], leftAlone: [], rescanned: false };
+  const resolveProject = projectAliasResolver();
   const repositories = new Map<string, { project: string; displayName: string }>();
+  // Verify a shared repository only once in each independent evidence read.
+  const identities = new Map<string, ReturnType<typeof projectIdentityFromRepositoryRoot>>();
+  const identityAt = (root: string) => {
+    if (!identities.has(root)) identities.set(root, projectIdentityFromRepositoryRoot(root));
+    return identities.get(root);
+  };
   const catalogEntries = entriesOfCatalog(files);
   for (const [, file] of catalogEntries) {
     if (!file.projectRoot || !file.project.startsWith("repo-")) continue;
-    const identity = projectIdentityFromRepositoryRoot(file.projectRoot);
-    if (identity && identity.project === canonicalProject(file.project)) repositories.set(path.resolve(file.projectRoot), identity);
+    const identity = identityAt(file.projectRoot);
+    if (identity && identity.project === resolveProject(file.project)) repositories.set(path.resolve(file.projectRoot), identity);
   }
   for (const entry of manualProjects) {
-    const identity = projectIdentityFromRepositoryRoot(entry.root);
-    if (identity?.project === canonicalProject(entry.project)) repositories.set(path.resolve(entry.root), identity);
+    const identity = identityAt(entry.root);
+    if (identity?.project === resolveProject(entry.project)) repositories.set(path.resolve(entry.root), identity);
   }
   for (const entry of Object.values(map)) {
-    const identity = projectIdentityFromRepositoryRoot(entry.repo);
+    const identity = identityAt(entry.repo);
     if (identity) repositories.set(path.resolve(entry.repo), identity);
   }
+  const byFolder = new Map<string, Array<[string, CatalogFile]>>();
   const candidates = new Map<string, Array<[string, CatalogFile]>>();
   const hintsByFile = new Map<string, ReturnType<typeof transcriptHints>>();
   for (const [filename, file] of catalogEntries) {
-    if (!file.cwd || !file.project.startsWith("dir-")) continue;
+    if (!file.cwd) continue;
+    const folder = file.cwd;
+    const siblings = byFolder.get(folder) ?? [];
+    siblings.push([filename, file]);
+    byFolder.set(folder, siblings);
+    if (!file.project.startsWith("dir-")) continue;
     const entries = candidates.get(file.cwd) ?? [];
     entries.push([filename, file]);
     candidates.set(file.cwd, entries);
   }
-  for (const [cwd, entries] of candidates) {
+  const folders = [...byFolder].map(([folder, rows]) => ({ folder: path.resolve(folder), rows }));
+  // Prove missing links first. A child can precede its parent in the
+  // catalog. Only a successful plan may supply the last link in its chain.
+  const proven = new Map<string, string>();
+  const rootFor = (repo: string) => outerWorktreeRoot(repo, cwd => map[cwd]?.repo ?? proven.get(cwd));
+  const ordered = [...candidates].map(([cwd, entries]) => ({ cwd, entries, held: recordedMapping(cwd, map) }));
+  ordered.sort((a, b) => Number(!!a.held) - Number(!!b.held));
+  for (const { cwd, entries, held } of ordered) {
     const source = entries[0]![1].project;
     const item: WorktreeBackfillItem = { cwd, source, sessions: entries.length, reason: "" };
     const leave = (reason: string) => { report.leftAlone.push({ ...item, reason }); };
     if (!path.isAbsolute(cwd) || entries.some(([, file]) => file.project !== directoryProjectId(path.resolve(cwd)))) { leave("directory-identity-mismatch"); continue; }
     if (!removed(cwd)) { leave("checkout-present-or-unreadable"); continue; }
-    const held = recordedMapping(cwd, map);
+    const recordedRoot = held && rootFor(held.repo);
     const matches = [...repositories].filter(([repo]) => (
-      held ? held.repo === repo : siblingSuffix(cwd, repo) !== null
+      held ? recordedRoot === repo : siblingSuffix(cwd, repo) !== null
     ));
     if (matches.length !== 1) { leave(matches.length ? "ambiguous-repository" : held ? "recorded-repository-not-known" : "no-known-sibling-repository"); continue; }
     const [repo, identity] = matches[0]!;
@@ -183,9 +209,8 @@ export function planWorktreeBackfill(
     if (!held && !removed(checkout)) { leave("checkout-present-or-unreadable"); continue; }
     // A root mapping applies to every descendant on the next scan. Validate
     // its entire catalog footprint, including records outside dir- projects.
-    const affected = catalogEntries.filter(([, file]) => file.cwd && (
-      path.resolve(file.cwd) === checkout || path.resolve(file.cwd).startsWith(checkout + path.sep)
-    ));
+    const affected = folders.flatMap(({ folder, rows }) =>
+      folder === checkout || folder.startsWith(checkout + path.sep) ? rows : []);
     const hints = affected.map(([filename]) => {
       let hint = hintsByFile.get(filename);
       if (!hint) { hint = transcriptHints(filename); hintsByFile.set(filename, hint); }
@@ -196,31 +221,43 @@ export function planWorktreeBackfill(
     if (remotes.some(remote => projectIdentityFromRemote(remote, repo)?.project !== identity.project)) { leave("conflicting-repository-hint"); continue; }
     if (affected.some(([, file]) => file.project.startsWith("dir-")
       ? file.project !== directoryProjectId(path.resolve(file.cwd!))
-      : canonicalProject(file.project) !== identity.project)) { leave("conflicting-project-identity"); continue; }
+      : resolveProject(file.project) !== identity.project)) { leave("conflicting-project-identity"); continue; }
     if (Object.entries(map).some(([mappedCwd, mapping]) => (
       mappedCwd === checkout || mappedCwd.startsWith(checkout + path.sep)
-    ) && mapping.repo !== repo)) { leave("conflicting-recorded-worktree"); continue; }
+    ) && rootFor(mapping.repo) !== repo)) { leave("conflicting-recorded-worktree"); continue; }
     const branches = hints.flatMap(hint => hint.branches);
     /* Branches corroborate against repository refs, including branches whose
        checkout was removed. A branch alone never chooses a repository. */
     const refsDirectory = branchRefsDirectory(repo);
     const branchProof = branches.some(branch => {
-      if (!refsDirectory || branch.includes("..") || path.isAbsolute(branch)) return false;
+      if (!refsDirectory || branch === "HEAD" || branch.includes("..") || path.isAbsolute(branch)
+        || /[\\\s:]/.test(branch)) return false;
       try {
-        const ref = path.join(refsDirectory, "refs", "heads", branch);
-        return (fs.existsSync(ref) && fs.statSync(ref).isFile())
-          || fs.readFileSync(path.join(refsDirectory, "packed-refs"), "utf8").split("\n").some(line => line.endsWith(` refs/heads/${branch}`));
+        const refs = [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`];
+        if (refs.some(ref => fs.statSync(path.join(refsDirectory, ref), { throwIfNoEntry: false })?.isFile())) return true;
+        return fs.readFileSync(path.join(refsDirectory, "packed-refs"), "utf8").split("\n")
+          .some(line => refs.some(ref => line.endsWith(` ${ref}`)));
       } catch { return false; }
     });
     if (!held && !remotes.length && !branchProof) {
-      leave(branches.length ? "unproven-branch-hint" : "missing-native-evidence"); continue;
+      // Detached HEAD identifies no repository. Only accept this fallback
+      // for a unique deleted sibling when every native transcript records
+      // detached Git activity and its exact launch agrees on the repository.
+      const corroborated = hints.every(hint => hint.branches.length === 1 && hint.branches[0] === "HEAD")
+        && affected.every(([filename, file]) => launchProject?.(filename, file.cwd!) === identity.project);
+      if (!corroborated) {
+        leave(branches.length ? "unproven-branch-hint" : "missing-native-evidence"); continue;
+      }
     }
     const registrations = affected.filter(([, file]) => file.project.startsWith("dir-"))
       .map(([, file]) => ({ source: file.project, target: identity.project, displayName: identity.displayName }));
     if (!projectAliasesCanAccept(registrations)) { leave("project-alias-conflict"); continue; }
     if (project && identity.project !== project) { leave("target-outside-project"); continue; }
+    if (!held) proven.set(checkout, repo);
     report.folded.push({ ...item, checkout, target: identity.project, repo, worktree: held?.worktree ?? path.basename(checkout),
-      reason: held ? "recorded-worktree" : remotes.length ? "sibling-name-and-repository-hint" : "sibling-name-and-branch-hint" });
+      ...(held && held.repo !== repo ? { recordedParent: held.repo } : {}),
+      reason: held ? "recorded-worktree" : remotes.length ? "sibling-name-and-repository-hint"
+        : branchProof ? "sibling-name-and-branch-hint" : "detached-sibling-and-launch-repository" });
   }
   return report;
 }
@@ -245,9 +282,38 @@ function readRecoveryPlan(project?: string, files?: CatalogFiles): WorktreeBackf
     if (map[row.cwd] && map[row.cwd]!.repo !== row.repo) throw new Error("Worktree recovery conflicts with a recorded mapping");
     map[row.cwd] = { repo: row.repo, worktree: row.worktree };
   }
-  const report = planWorktreeBackfill(files, map, project, projectCurationSnapshot().manualProjects);
-  report.folded = report.folded.filter(item => canonicalProject(item.source) !== item.target);
-  return report;
+  // Opening the writer during a preview can import a registry. Use only
+  // its existing path index and close this reader before a recovery write.
+  const registryRead: { reader?: SqliteAgentRegistryStore } = {};
+  const launchProject = (filename: string, cwd: string) => {
+    try {
+      if (!registryRead.reader) {
+        const registry = statePath("agent-registry.json");
+        const backend = resolveRegistryBackend(registry);
+        if (backend.pendingJsonImport || (backend.mode !== "sqlite" && backend.mode !== "read")) return;
+        const database = backend.sqliteFilename ?? defaultRegistrySqliteFilename(registry);
+        if (!fs.existsSync(database)) return;
+        registryRead.reader = new SqliteAgentRegistryStore(database, {
+          readOnly: true, normalize: value => normalizeRegistry(value),
+          initialSnapshot: () => { throw new Error("Worktree recovery cannot import the registry"); },
+        });
+      }
+      const reader = registryRead.reader;
+      const owner = reader.inventoryPathOwner(filename);
+      if (!owner || reader.inventoryPathIsAmbiguous(filename)) return;
+      const conversation = reader.reaperRow("conversations", owner);
+      const latest = conversation?.generations.at(-1);
+      if (!latest || latest.path !== filename || latest.launchProfile.cwd !== cwd) return;
+      const key = latest.launchProfile.project;
+      if (conversation?.projectOwnership && conversation.projectOwnership.project !== key) return;
+      return key ?? undefined;
+    } catch { return undefined; }
+  };
+  try {
+    const report = planWorktreeBackfill(files, map, project, projectCurationSnapshot().manualProjects, launchProject);
+    report.folded = report.folded.filter(item => canonicalProject(item.source) !== item.target);
+    return report;
+  } finally { registryRead.reader?.close(); }
 }
 
 /** Automatic writes are admitted only under the startup fence. No evidence
@@ -275,7 +341,7 @@ export function recoverWorktreeProjects(trigger: "startup" | "rescan", files?: C
           const displayName = projectIdentityFromRepositoryRoot(item.repo!)!.displayName;
           return {
             source: item.source, target: item.target!, displayName,
-            cwd: item.checkout ?? item.cwd, repo: item.repo!, worktree: item.worktree!,
+            cwd: item.checkout ?? item.cwd, repo: item.recordedParent ?? item.repo!, worktree: item.worktree!,
             event: {
               id: lifecycleEventId(`worktree-recovery:${item.source}:${item.target}`), seq: ++seq,
               at: new Date().toISOString(), type: "project_moved", state: "completed", project: item.target!,

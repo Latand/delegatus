@@ -149,7 +149,9 @@ export function OverviewSearch({ query, onQuery, found, places, archived, fleet,
         {heading(t("nav.projects"))}
         {projects.map((summary) => row(`project:${summary.project}`, { run: () => onOpenProject(summary.project) }, <>
           <span className="mt-1"><StateDot tone={fleetTone(fleetOf(fleet, summary.project))} /></span>
-          <span className="min-w-0 flex-1 font-medium">{summary.displayName}{places.get(summary.project) ? <span className="block text-label font-normal text-muted">{places.get(summary.project)}</span> : null}</span>
+          <span className="min-w-0 flex-1 font-medium">{summary.displayName}
+            {summary.folderMissing ? <span className="block text-label font-medium text-warning">{t("rail.folderMissing")}</span> : null}
+            {places.get(summary.project) ? <span className="block text-label font-normal text-muted">{places.get(summary.project)}</span> : null}</span>
           {archived.has(summary.project) ? <span className="shrink-0 text-label text-muted">{t("nav.archive")}</span> : null}
         </>))}
         {moreRow("projects", found.projects.length - projects.length)}

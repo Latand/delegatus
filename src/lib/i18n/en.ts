@@ -1127,6 +1127,7 @@ export const en = {
   "rail.crown": "Crown — pin to top",
   "rail.uncrown": "Remove crown",
   "rail.pinned": "Pinned",
+  "rail.folderMissing": "Folder not found",
   "rail.row.actions": "Actions for {name}",
   "rail.row.rename": "Rename",
   "rail.row.renameHint": "The folder on disk stays",

@@ -225,10 +225,10 @@ test.each(["over-bound", "transcript-bound", "malformed", "invalid-hint", "inval
   const filename = f.transcript(child, { repository_url: "https://example.invalid/team/widgets.git" });
   if (kind === "over-bound") {
     fs.appendFileSync(filename, JSON.stringify({ type: "session_meta", payload: { cwd: child,
-      base_instructions: { text: "x".repeat(1024 * 1024) }, git: { repository_url: "https://example.invalid/team/foreign.git" },
+      base_instructions: { text: "x".repeat(4 * 1024 * 1024) }, git: { repository_url: "https://example.invalid/team/foreign.git" },
     } }) + "\n");
   } else if (kind === "transcript-bound") {
-    fs.truncateSync(filename, 16 * 1024 * 1024 + 1);
+    fs.truncateSync(filename, 32 * 1024 * 1024 + 1);
   } else if (kind === "invalid-hint") {
     fs.appendFileSync(filename, JSON.stringify({ type: "session_meta", payload: { git: { repository_url: 42 } } }) + "\n");
   } else if (kind === "invalid-utf8") {
@@ -372,4 +372,95 @@ test("SQLite mapping writers refuse to contradict atomic recovery ownership", as
   expect(() => recordRecoveredWorktrees([{ cwd: checkout, repo: f.repo + "-foreign", worktree: "review" }])).toThrow("conflicts");
   expect(readWorktreeRecoveries()).toEqual(held);
   expect(projectInfoFromCwd(checkout)?.project).toBe(f.identity.project);
+});
+
+test("a confirmed deleted lane recovers an earlier child and keeps the original map edge", async () => {
+  const f = fixture();
+  const parent = f.repo + "-lane-verify-icons";
+  const child = path.join(f.disk, "other-checkout");
+  const filename = f.transcript(child);
+  f.transcript(parent, { branch: "topic/icons" });
+  const refs = path.join(f.repo, ".git", "refs", "remotes", "origin", "topic");
+  fs.mkdirSync(refs, { recursive: true });
+  fs.writeFileSync(path.join(refs, "icons"), "d".repeat(40));
+  recordRecoveredWorktrees([{ cwd: child, repo: parent, worktree: "leaf" }]);
+  const raw = Object.keys(f.files).map(file => ({
+    rootName: "codex-sessions" as const, root: f.disk, path: file, st: fs.statSync(file),
+  }));
+  const before = await projectCatalogSnapshotFromRaw(raw, { recoverWorktrees: false });
+  expect(before.projectByPath.get(filename)).toBe(directoryProjectId(child));
+  const after = await projectCatalogSnapshotFromRaw(raw);
+  expect(after.projectByPath.get(filename)).toBe(f.identity.project);
+  expect(after.projectCatalog).toMatchObject([{ project: f.identity.project, conversations: 3 }]);
+  for (const cwd of [parent, child]) expect(canonicalProject(directoryProjectId(cwd))).toBe(f.identity.project);
+  expect(projectInfoFromCwd(child)).toMatchObject({ repo: f.repo, worktree: "leaf" });
+  expect(readWorktreeRecoveries().find(row => row.cwd === child)?.repo).toBe(parent);
+  expect((await backfillWorktreeProjects()).folded).toEqual([]);
+});
+
+test("a named lane, detached HEAD and cyclic mappings cannot establish ownership", () => {
+  const f = fixture();
+  const a = f.repo + "-lane-a";
+  const b = f.repo + "-lane-b";
+  f.transcript(a);
+  f.transcript(b, { branch: "HEAD" });
+  const refs = path.join(f.repo, ".git", "refs", "remotes", "origin");
+  fs.mkdirSync(refs, { recursive: true });
+  fs.writeFileSync(path.join(refs, "HEAD"), "ref: refs/remotes/origin/main");
+  expect(planWorktreeBackfill(f.files, {}).folded).toEqual([]);
+  expect(planWorktreeBackfill(f.files, { [a]: { repo: b, worktree: "a" }, [b]: { repo: a, worktree: "b" } }).folded).toEqual([]);
+});
+
+test("an index-only rescan aliases a cached directory before replacing its key", async () => {
+  const f = fixture();
+  const child = path.join(f.disk, "leaf");
+  const parent = path.join(f.disk, "middle");
+  const filename = f.transcript(child);
+  const raw = Object.keys(f.files).map(file => ({
+    rootName: "codex-sessions" as const, root: f.disk, path: file, st: fs.statSync(file),
+  }));
+  const options = { persist: false, persistIndex: true };
+  const old = directoryProjectId(child);
+  expect((await projectCatalogSnapshotFromRaw(raw, options)).projectByPath.get(filename)).toBe(old);
+  recordRecoveredWorktrees([
+    { cwd: child, repo: parent, worktree: "leaf" },
+    { cwd: parent, repo: f.repo, worktree: "middle" },
+  ]);
+  expect((await projectCatalogSnapshotFromRaw(raw, options)).projectByPath.get(filename)).toBe(f.identity.project);
+  expect(canonicalProject(old)).toBe(f.identity.project);
+  expect(projectCatalogDocumentForTests(path.join(f.state, "project-catalog.json"))?.files[filename]?.project).toBe(f.identity.project);
+});
+
+test("detached lanes require every launch to agree on the exact transcript, cwd and repository", async () => {
+  const { AgentRegistry } = await import("@/lib/agent/registry");
+  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+  const f = fixture();
+  const lane = f.repo + "-lane-tiles";
+  const foreign = f.repo + "-lane-foreign";
+  const wrongCwd = f.repo + "-lane-elsewhere";
+  const noGit = f.repo + "-lane-plain";
+  const absent = f.repo + "-lane-unknown";
+  const registry = new AgentRegistry(path.join(f.state, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    f.transcript(absent, { branch: "HEAD" });
+    registry.reconcileConversations([lane, lane, foreign, foreign, wrongCwd, noGit].map((cwd, index) => ({
+      engine: "claude" as const,
+      path: f.transcript(cwd, cwd === noGit ? {} : { branch: "HEAD" }),
+      accountId: null,
+      launchProfile: emptyLaunchProfile({
+        cwd: cwd === wrongCwd ? lane : cwd,
+        project: index === 3 ? "repo-" + "c".repeat(32) : f.identity.project,
+      }),
+      turn: { state: "idle" as const, source: "empty" as const, terminalAt: null },
+      observedAt: new Date(1_700_000_000_000 + index).toISOString(),
+    })));
+  } finally { registry.close(); }
+  f.write();
+  const preview = await backfillWorktreeProjects();
+  expect(preview.folded).toMatchObject([{ cwd: lane, target: f.identity.project, sessions: 2 }]);
+  expect(preview.leftAlone.map(item => item.cwd).sort()).toEqual([absent, foreign, noGit, wrongCwd].sort());
+  expect(canonicalProject(directoryProjectId(lane))).toBe(directoryProjectId(lane));
+  await backfillWorktreeProjects({ dryRun: false }, async () => {});
+  expect(projectInfoFromCwd(lane)?.project).toBe(f.identity.project);
+  expect(canonicalProject(directoryProjectId(lane))).toBe(f.identity.project);
 });

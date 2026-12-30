@@ -148,7 +148,8 @@ test.each(["widgets", longRepositoryName])("a full rescan recovers %s with new e
   expect(readWorktreeRecoveries().map(row => row.event.summary).join("\n")).toContain("sibling-name-and-branch-hint");
   expect(readLifecycleJournal().events).toHaveLength(2);
   expect(readLifecycleJournal().events.every(event => event.summary.includes("rescan"))).toBe(true);
-  expect(readLifecycleJournal().events[0]?.summary).toContain("sibling-name-and-repository-hint");
+  expect(readLifecycleJournal().events.find(event => event.summary.includes(directoryProjectId(hinted)))?.summary)
+    .toContain("sibling-name-and-repository-hint");
   for (const cwd of [hinted, branch]) {
     const summary = readLifecycleJournal().events.find(event => event.summary.includes(directoryProjectId(cwd)))!.summary;
     expect(summary).toContain(f.identity.project);

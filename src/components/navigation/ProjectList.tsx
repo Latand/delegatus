@@ -87,6 +87,7 @@ export function ProjectList({ summaries, places, roots, fleet, busy, archived, c
   const facts = (summary: ProjectSummary): RowFacts => ({
     project: summary.project,
     name: summary.displayName,
+    missing: summary.folderMissing ? t("rail.folderMissing") : null,
     place: places.get(summary.project) ?? null,
     crowned: crowned.has(summary.project),
     fleet: fleetOf(fleet, summary.project),

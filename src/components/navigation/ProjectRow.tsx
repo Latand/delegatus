@@ -16,6 +16,7 @@ const BESIDE = besideRow("[data-rail-line]");
 export interface RowFacts {
   project: string;
   name: string;
+  missing: string | null;
   /** Where the project lives, when another one has the same name (#37). */
   place: string | null;
   crowned: boolean;
@@ -32,6 +33,7 @@ function RowName({ row, active }: { row: RowFacts; active: boolean }) {
     <span data-rail-name="" className={`min-w-0 text-body leading-[18px] [overflow-wrap:anywhere] ${active ? "font-semibold" : tone === "quiet" || tone === "stopped" ? "text-secondary" : ""}`}>
       {row.name}
       {row.crowned ? <><Crown data-rail-pinned-mark="" className="ml-1.5 inline h-3 w-3 -translate-y-px fill-crown text-crown" aria-hidden /><span className="sr-only">, {t("rail.pinned")}</span></> : null}
+      {row.missing ? <span className="block text-label font-medium leading-[15px] text-warning">{row.missing}</span> : null}
       {row.place ? <span data-rail-place="" className="block text-label font-normal leading-[15px] text-muted">{row.place}</span> : null}
     </span>
   );
@@ -80,7 +82,7 @@ export function ProjectRow({ row, active, now, stop, menuOpen, error, rowRef, tr
           data-rail-project={row.project}
           tabIndex={tabIndex}
           aria-current={active ? "page" : undefined}
-          aria-label={[name, place, row.crowned ? t("rail.pinned") : null, words].filter(Boolean).join(", ")}
+          aria-label={[name, place, row.missing, row.crowned ? t("rail.pinned") : null, words].filter(Boolean).join(", ")}
           onClick={onSelect}
           onKeyDown={(event) => {
             /* The keyboard's context-menu keys open the same menu beside the row. */
@@ -133,7 +135,7 @@ export function ProjectOption({ id, row, marked, now, optionRef, onPick, onMark 
       id={id}
       role="option"
       aria-selected={marked}
-      aria-label={[row.name, row.place, projectStateLine(t, row.fleet, row.latest, now)].filter(Boolean).join(", ")}
+      aria-label={[row.name, row.place, row.missing, projectStateLine(t, row.fleet, row.latest, now)].filter(Boolean).join(", ")}
       data-snap=""
       data-counted=""
       data-rail-found={row.project}

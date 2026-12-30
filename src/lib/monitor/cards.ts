@@ -11,6 +11,7 @@ import type { ClassifiedRequest, OperatorRequest, RequestState } from "./types";
  * correlates the request to its own card instead of minting a second one.
  */
 
+export const CARD_FACT_PREFIX = "monitor-fact:";
 export const MONITOR_REF_PREFIX = "monitor-ref:";
 /** Fixed ref of the "no orchestrator could be resolved" card, so the condition
     surfaces once and re-surfaces only after the operator clears it. */

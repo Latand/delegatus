@@ -10,7 +10,8 @@ import { afterAll, expect, spyOn, test } from "bun:test";
 import { z } from "zod";
 
 import { canonicalProject, persistProjectAliases, resetProjectAliasesForTests } from "@/lib/projects/aliases";
-import { directoryProjectId, projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
+import { directoryProjectId, localRepositoryProjectId, projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
+import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { resetStateReadonlyReaderForTests } from "@/lib/state/sqliteStateStore";
@@ -928,6 +929,20 @@ test("a wrong-HOME durable mapping is corrected by repository evidence after wor
   expect(projectForCwd(worktree)).toBe(live);
 });
 
+test("a deleted worktree launch can prove only its missing local parent", () => {
+  const state = useStateDirectory("missing-local-parent");
+  const repo = path.join(SANDBOX, "orchard");
+  const cwd = path.join(SANDBOX, "sibling-checkout");
+  fs.writeFileSync(path.join(state, "worktree-map.json"), JSON.stringify({ [cwd]: { repo, worktree: "branch" } }));
+  const project = localRepositoryProjectId(repo)!;
+  const resolve = (launchProfileProject: string) => resolveProjectAttribution({ cwd, launchProfileProject });
+  expect(resolve(project)).toMatchObject({ project, worktree: "branch" });
+  expect(resolve(localRepositoryProjectId(cwd)!).project).toBe(directoryProjectId(cwd));
+  fs.mkdirSync(repo);
+  globalCache("project-info-cwd-v2").clear();
+  expect(resolve(project).project).toBe(directoryProjectId(cwd));
+});
+
 test("deleted worktrees retain a trusted parent project after the parent checkout is gone", () => {
   const base = path.join(SANDBOX, "absent-aliased-parent");
   const state = path.join(base, "state"); process.env.LLV_STATE_DIR = state; fs.mkdirSync(state, { recursive: true }); resetProjectAliasesForTests();
@@ -1709,4 +1724,34 @@ test("relay media refs are excluded from catalog titles and search prompts", asy
     const text = conversationSearchText(JSON.stringify(row), engine);
     expect(text.firstPrompt).toContain("Inspect"); expect(JSON.stringify(text)).not.toContain(ref);
   }
+});
+
+test("a deleted worktree still groups under its parent repo through a deleted checkout", () => {
+  useStateDirectory("chain");
+  const repo = path.join(SANDBOX, "outer");
+  const parent = path.join(SANDBOX, "middle");
+  const child = path.join(SANDBOX, "inner");
+  const identity = createRepository(repo);
+  for (const [cwd, target] of [[parent, repo], [child, parent]] as const) {
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, ".git"), `gitdir: ${path.join(target, ".git", "worktrees", path.basename(cwd))}\n`);
+    expect(recordWorktreeResolution(cwd)?.repo).toBe(target);
+  }
+  expect(projectInfoFromCwd(child)).toMatchObject({ repo, project: identity.project, worktree: "inner" });
+  for (const cwd of [child, parent]) fs.rmSync(cwd, { recursive: true });
+  for (const cwd of [path.join(child, "src"), path.join(parent, ".worktrees", "inner")]) {
+    expect(projectInfoFromCwd(cwd)).toMatchObject({ repo, project: identity.project, worktree: "inner" });
+    expect(projectRootForCwd(cwd)).toBe(repo);
+  }
+});
+
+test("replayed cycles stop and a new independent repository owns a reused parent", () => {
+  useStateDirectory("chain-cycle");
+  const a = path.join(SANDBOX, "cycle-a");
+  const b = path.join(SANDBOX, "cycle-b");
+  recordRecoveredWorktrees([{ cwd: a, repo: b, worktree: "a" }, { cwd: b, repo: a, worktree: "b" }]);
+  expect(projectRootForCwd(a)).toBeUndefined();
+  expect(projectInfoFromCwd(a)?.project).toBe(directoryProjectId(a));
+  const identity = createRepository(b);
+  expect(projectInfoFromCwd(path.join(a, "src"))).toMatchObject({ repo: b, project: identity.project });
 });
