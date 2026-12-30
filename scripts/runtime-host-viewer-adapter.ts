@@ -209,16 +209,24 @@ function reportNetworkRetry(detail: string): void {
   reportAdapterPhase(adapterAction, `network unavailable - retrying - ${safeDetail}`.slice(0, 160));
 }
 
-async function commandResult(argv: string[], options: { cwd?: string; timeoutMs?: number } = {}): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
+async function commandResult(argv: string[], options: { cwd?: string; timeoutMs?: number; onSpawnFailure?: () => void } = {}): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
   const command = options.timeoutMs === undefined
     ? ["/usr/bin/setpriv", "--pdeathsig", "KILL", "--", ...argv]
     : ["/usr/bin/setsid", "--wait", "/usr/bin/setpriv", "--pdeathsig", "KILL", "--", ...argv];
-  const child = Bun.spawn(command, {
+  const launch = () => Bun.spawn(command, {
     cwd: options.cwd,
     stdout: "pipe",
     stderr: "pipe",
     env: withoutUnsupportedApiCredentials(process.env),
   });
+  let child: ReturnType<typeof launch>;
+  try { child = launch(); }
+  catch (error) {
+    // Only failure to create the child proves that no request was sent.
+    // Pipe and exit failures after this point leave dispatch uncertain.
+    options.onSpawnFailure?.();
+    throw error;
+  }
   const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited] as const);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = options.timeoutMs === undefined ? null : new Promise<"timeout">((resolve) => {
@@ -1853,7 +1861,9 @@ export async function stopManagedViewer(
   });
   if (timeoutMs !== null) {
     // A held Viewer spends its full TERM grace before Docker reaps the shim.
-    const stop = await run(["docker", "container", "stop", "--time", String(graceSeconds), id], { timeoutMs });
+    const stop = await run(["docker", "container", "stop", "--time", String(graceSeconds), id], {
+      timeoutMs, onSpawnFailure: receipt ? () => removeDurableFile(receipt) : undefined,
+    });
     if (!stop.timedOut && stop.code === 0) return;
     // A nonzero CLI exit can follow acceptance by dockerd. Unknown replies
     // remain outstanding. Only explicit denials let the writer resume.

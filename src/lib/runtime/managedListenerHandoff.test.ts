@@ -14,11 +14,12 @@ import { candidateHandoffAdopted, candidateHandoffAtFence } from "@/runtime-host
 import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { CodexAppServerHost } from "./codexAppServerHost";
+import { RUNTIME_DELIVERY_DISCARDED_REASON } from "./contracts";
 import { FakeAppServer, MemoryEventStore, fakeSpawn } from "./codexAppServerHost.fixture";
 import { createFakeDeliveryLedger, FakeEngineHost } from "./fixtures/fakeEngineHost";
 import { adoptCodexRegistryHosts } from "./registry";
 import { adoptStructuredHostsAtStartup } from "./startup";
-import { activeSeat, addStructuredRestartConversation, recipientDispatchPipeline, runtimeJournalClient } from "./startupRecipient.fixture";
+import { activeSeat, addStructuredRestartConversation, projectHostedRestart, recipientDispatchPipeline, runtimeJournalClient } from "./startupRecipient.fixture";
 import { startupRowRetries } from "./startupRowRetries";
 import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost } from "./structuredDeliveryController";
 
@@ -27,7 +28,7 @@ test.skipIf(process.platform === "win32").each([
   "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass", "retry-failed",
   "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "settled-send", "missing-launch",
   "interrupted-claim", "interrupted-publication", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass", "active-seat",
-  "incoming", "incoming-retry",
+  "incoming", "incoming-retry", "discarded-operation", "discard-during-bind",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -65,7 +66,8 @@ test.skipIf(process.platform === "win32").each([
       if (scenario !== "active-seat" && !incoming) registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
         slot: "build:1", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
       const guarded = scenario === "guarded-pause" || scenario === "settled-send" || scenario === "missing-launch" || interruptPublication;
-      const paused = scenario === "paused" || guarded || interrupted;
+      const discard = scenario === "discarded-operation" || scenario === "discard-during-bind";
+      const paused = scenario === "paused" || discard || guarded || interrupted;
       const worktree = path.join(directory, "repo-pipeline-paused");
       if (paused) {
         const pipeline = recipientDispatchPipeline(conversation.id, "paused");
@@ -204,6 +206,14 @@ test.skipIf(process.platform === "win32").each([
       let defer = true;
       let interrupt = interruptPublication;
       const send = scenario === "settled-send" ? registry.holdDelivery(conversation.id, "in flight", "settled-at-claim") : null;
+      let canRecoverIdleQueue: (() => boolean) | undefined;
+      const discardOperation = () => journal.transitionOperation("discard", "failed",
+        { reason: RUNTIME_DELIVERY_DISCARDED_REASON }, { fromStatuses: ["queued"] });
+      if (discard) {
+        projectHostedRestart(journal, "codex", conversation.id, sessionId, directory, artifactPath);
+        expect(journal.executeOperation({ kind: "send", operationId: "discard", idempotencyKey: "discard",
+          conversationId: conversation.id, text: "cancelled", policy: "queue", turnId: null }).receipt.status).toBe("queued");
+      }
       const start = () => adoptStructuredHostsAtStartup({
         registry, client: runtimeJournalClient(journal), resolveCodexOwner: () => null,
         orchestratorSeats: () => scenario === "active-seat" ? [activeSeat("current", 1, conversation.id, artifactPath)] : [],
@@ -214,6 +224,7 @@ test.skipIf(process.platform === "win32").each([
         adopt: async (received, optionsFor, env, shouldAdopt = () => true, progress, hooks) => {
           if (!shouldAdopt(read())) return [];
           if (send) registry.recordDeliveryOutcome(send.id, "delivered");
+          if (scenario === "discarded-operation") discardOperation();
           if (scenario === "lost-socket") {
             fs.unlinkSync(socket);
             expect(await hooks!.claimHost!(read(), identity)).toBeNull();
@@ -225,6 +236,12 @@ test.skipIf(process.platform === "win32").each([
               claims++;
               const { completed } = candidateHandoffAdopted(census.hosts, readRows(), () => true);
               observed.push({ completed, preserveQueue: options.preserveIdleQueue, samePid: options.socketOwner?.process.pid === identity.pid });
+              canRecoverIdleQueue = options.canRecoverIdleQueue;
+              if (scenario === "discard-during-bind") {
+                expect(canRecoverIdleQueue?.()).toBeTrue();
+                discardOperation();
+                expect(canRecoverIdleQueue?.()).toBeFalse();
+              }
               if (retry && (claims === 1 || scenario === "retry-failed")) throw new Error("initial connection closed");
               return host as never;
             },
@@ -283,13 +300,14 @@ test.skipIf(process.platform === "win32").each([
           expect(read().claimEpoch).toBe(4);
         }
       }
-      const expected = interruptPublication || ["current", "already-ready", "paused", "guarded-pause", "settled-send", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass", "active-seat"].includes(scenario);
+      const expected = interruptPublication || discard || ["current", "already-ready", "paused", "guarded-pause",
+        "settled-send", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass", "active-seat"].includes(scenario);
       if (scenario === "interrupted-claim") expect(read().claimEpoch).toBe(5);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
         owner === "structured-host:" + JSON.stringify(identity) && native.pid === identity.pid)).toEqual({ completed: Number(expected), total: 1 });
       expect(observed).toEqual(Array.from({ length: retry ? 2 : Number(expected) },
-        () => ({ completed: 0, preserveQueue: scenario !== "active-seat", samePid: true })));
-      if (scenario === "active-seat" || scenario === "guarded-pause") {
+        () => ({ completed: 0, preserveQueue: scenario !== "active-seat" && scenario !== "discard-during-bind", samePid: true })));
+      if (scenario === "active-seat" || scenario === "guarded-pause" || discard) {
         // Exercise the selected policy against the same retained head.
         const native = new FakeAppServer(sessionId, sessionId, false, [], { type: "idle" });
         native.userAgent = "codex_desktop_app/0.159.0 (Linux)";
@@ -297,7 +315,7 @@ test.skipIf(process.platform === "win32").each([
         native.nativeQueueItems = [{ id: "waiting", clientUserMessageId: "original", input: [{ type: "text", text: "queued" }] }];
         const connection = await CodexAppServerHost.adopt(sessionId, {
           cwd: directory, eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(native),
-          readProtocolVersion: () => "0.162.1", preserveIdleQueue: observed[0]!.preserveQueue,
+          readProtocolVersion: () => "0.162.1", preserveIdleQueue: observed[0]!.preserveQueue, canRecoverIdleQueue,
         });
         try {
           const starts = native.requests.filter(request => request.method === "thread/queue/start");

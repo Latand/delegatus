@@ -6,7 +6,7 @@ import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 
 import type { RuntimeOperationReceipt, RuntimeStartupOperationCursor, ViewerDeploymentStatus } from "./contracts";
-import { startupPendingOperationPage } from "./startupOperationLedger";
+import { activeStartupOperation, startupPendingOperationPage } from "./startupOperationLedger";
 
 export type DeploymentLedgerRead<T> =
   | { state: "ok"; value: T }
@@ -51,6 +51,33 @@ function openLedger(env: NodeJS.ProcessEnv = process.env): Database | null {
        reports that as unreadable rather than as an empty ledger. */
     return null;
   }
+}
+
+function openViewerLedger(directory: string): Database | null {
+  return openLedger({
+    NODE_ENV: process.env.NODE_ENV,
+    LLV_RUNTIME_JOURNAL: process.env.LLV_RUNTIME_JOURNAL?.trim() || join(directory, "runtime-events.sqlite"),
+  });
+}
+
+/** A send can be discarded while a managed socket reconnects. Recheck the
+    recipient's receipts immediately before starting the retained queue. */
+export function hasOpenStartupOperation(directory: string, recipients: readonly string[]): DeploymentLedgerRead<boolean> {
+  const db = openViewerLedger(directory);
+  if (!db) return unreadable();
+  try {
+    const row = db.query<{ present: number }, [string]>(`
+      SELECT 1 AS present FROM operations
+      WHERE conversation_id IN (SELECT value FROM json_each(?))
+        AND ${activeStartupOperation()}
+        AND json_extract(request_json, '$.kind') != 'kill'
+        AND (json_extract(request_json, '$.kind') != 'reconfigure'
+          OR json_extract(receipt_json, '$.status') = 'applying'
+          OR json_extract(request_json, '$.accountId') IS NULL)
+      LIMIT 1`).get(JSON.stringify(recipients));
+    return { state: "ok", value: !!row };
+  } catch { return unreadable(); }
+  finally { db.close(); }
 }
 
 /** A successor Viewer can read active operations while the preceding host
@@ -119,10 +146,7 @@ function deploymentStatus(raw: string, expectedId: string, db: Database): Viewer
 /** Only the active deployment can request listener adoption. The release
  * target, epoch and census also survive ordinary restarts after success. */
 export function activePromotion(directory: string): DeploymentLedgerRead<ViewerDeploymentStatus | null> {
-  const db = openLedger({
-    NODE_ENV: process.env.NODE_ENV,
-    LLV_RUNTIME_JOURNAL: process.env.LLV_RUNTIME_JOURNAL?.trim() || join(directory, "runtime-events.sqlite"),
-  });
+  const db = openViewerLedger(directory);
   if (!db) return unreadable();
   try {
     const row = db.query<{ deployment_id: string; status_json: string }, []>(

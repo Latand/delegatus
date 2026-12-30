@@ -1,5 +1,5 @@
 import { signalFixtureIdentity } from "../src/lib/testing/fixtureProcess";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -3494,9 +3494,13 @@ exit 1
   },
 );
 
-test.skipIf(process.platform !== "linux").each([true, false])(
-  "managed retirement resumes a held writer only after a definitive refusal (outstanding=%s)", async outstanding => {
+test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed"] as const)(
+  "managed retirement resumes a held writer only after a definitive refusal (%s)", async fault => {
     const { retireFencedManagedViewer } = await import("../src/runtime-host/managedRetirement");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "retirement-stop-"));
+    mirrorSandboxes.push(directory);
+    const receipt = path.join(directory, "stop.json");
+    const outstanding = fault === "lost";
     const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
     const identity = captureProcessIdentity(child.pid);
     const held = () => fs.readFileSync(`/proc/${identity.pid}/status`, "utf8").includes("T (stopped)");
@@ -3511,11 +3515,17 @@ test.skipIf(process.platform !== "linux").each([true, false])(
           expect(held()).toBe(true);
         },
         recordBoundary: async () => {},
-        stop: async () => { throw new Error("stop did not complete"); },
-        stopOutstanding: () => outstanding,
-      })).rejects.toThrow("stop did not complete");
+        stop: async selected => {
+          if (fault !== "spawn-failed") throw new Error("stop did not complete");
+          const spawn = spyOn(Bun, "spawn").mockImplementation(() => { throw new Error("cannot spawn Docker"); });
+          try { await stopManagedViewer(selected, limit => limit, undefined, receipt); }
+          finally { spawn.mockRestore(); }
+        },
+        stopOutstanding: () => outstanding || fs.existsSync(receipt),
+      })).rejects.toThrow(fault === "spawn-failed" ? "cannot spawn Docker" : "stop did not complete");
       for (let n = 0; !outstanding && held() && n < 100; n++) await Bun.sleep(5);
       expect(held()).toBe(outstanding);
+      expect(fs.existsSync(receipt)).toBe(false);
     } finally {
       child.kill("SIGKILL");
       await child.exited;
