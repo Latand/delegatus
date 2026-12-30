@@ -68,6 +68,31 @@ function designate(project: string, clientRequestId: string, conversationId: str
   expect(completeOrchestratorSeatIntent({ project, clientRequestId, conversationId, path: null, now: AT }).kind).toBe("activated");
 }
 
+test("a committed seat rotation is visible even when the database and WAL keep their stat signatures", () => {
+  const project = "rotation-readback";
+  designate(project, "first", "conversation_first");
+  const database = path.join(sandbox, "state.sqlite");
+  // A recycled WAL can stay the same size across commits within one
+  // filesystem clock tick. Hold only the probe's stat observations steady.
+  const original = fs.statSync.bind(fs);
+  const paths = [database, database + "-wal"];
+  const before = paths.map(file => original(file, { bigint: true, throwIfNoEntry: false }));
+  const stat = spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, options?: { bigint?: boolean; throwIfNoEntry?: boolean }) => {
+    const index = typeof file === "string" ? paths.indexOf(file) : -1;
+    if (index >= 0 && options?.bigint && options.throwIfNoEntry === false) return before[index];
+    return original(file, options as never);
+  }) as typeof fs.statSync);
+  try {
+    const request = { project, clientRequestId: "next", conversationId: "conversation_next", now: AT };
+    expect(orchestratorSeatFor(project).active?.conversationId).toBe("conversation_first");
+    const start = beginOrchestratorSeatIntent({ ...request, mandate: "Review the next task.", mode: "existing" });
+    expect(start.kind).toBe("begun");
+    expect(orchestratorSeatFor(project).pending?.seatEpoch).toBe(start.seat.seatEpoch);
+    expect(completeOrchestratorSeatIntent({ ...request, path: null }).kind).toBe("activated");
+    expect(orchestratorSeatFor(project)).toMatchObject({ active: { conversationId: request.conversationId }, pending: null });
+  } finally { stat.mockRestore(); }
+});
+
 test("a production-shaped record imports once, verified, and reads back as the legacy reader read it", () => {
   const text = JSON.stringify(productionShapedSeatRecord(), null, 2);
   expect(Buffer.byteLength(text)).toBeGreaterThan(2 * 1024 * 1024);

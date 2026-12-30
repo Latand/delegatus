@@ -970,6 +970,10 @@ export function mutateOrchestratorSeatStore<R>(
   });
   const done = pending as Omit<SeatStoreCommit, "signature" | "previousSignature"> | null;
   if (done && committedRevision !== null && identity !== null) {
+    // The writer probed the previous revision inside the lease. WAL reuse
+    // can leave both sizes and mtimes unchanged. Invalidate before observers
+    // run so an immediate read sees the pending or newly activated seat.
+    revisionProbes.delete(database);
     afterCommit?.({
       ...done,
       signature: `sqlite:${database}:${identity}:${committedRevision}`,
