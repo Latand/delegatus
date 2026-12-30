@@ -17,7 +17,7 @@ import { CodexAppServerClient, CodexAppServerError } from "@/lib/accounts/codexA
 import { realClaudeLoginPorts } from "@/lib/accounts/claudeLogin";
 import { resumeCwd } from "@/lib/agent/cli";
 import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
-import { normalizeClaudeLaunchModel } from "@/lib/agent/models";
+import { claudeCatalogModelId } from "@/lib/agent/models";
 import { agentRegistry, type AgentRegistry, type TmuxHostEvidence } from "@/lib/agent/registry";
 import { sessionKey, sessionKeyId } from "@/lib/agent/sessionKey";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
@@ -734,10 +734,8 @@ async function publishClaudeSuccessorHost(
          successor starts without the tool for this run, as any launch does. */
       validateTelegramGrant: successorTelegramGrantCheck(input),
       env: access.env,
-      /* Transcripts keep dated provider ids the CLI may refuse as a launch
-         argument; the launcher that used to project them is gone, so the
-         projection happens here. Unknown ids omit --model. */
-      model: normalizeClaudeLaunchModel(input.profile.model) ?? undefined,
+      // Keep known release pins on resume, even when the transcript adds a date or [1m].
+      model: claudeCatalogModelId(input.profile.model) ?? undefined,
       effort: input.profile.effort ?? undefined,
       readOnly: launchProfileEngineReadOnly(input.profile),
       restricted: input.profile.sandbox === "restricted",

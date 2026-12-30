@@ -8881,7 +8881,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "memoryProfile.reading": "Читаю профіль…",
   "roleMemory.reading": "Читаю вивчені правила…",
   "memoryProfile.errorAccount": "Акаунт Claude для цього проєкту недоступний. Перевірте акаунти та спробуйте ще раз.",
-  "memoryProfile.errorSize": "Оновлення підсумку переробляємо. Правила можна прочитати нижче.",
+  "memoryProfile.errorSize": "Пам’ять перевищує ліміт підсумку. Правила можна прочитати нижче.",
   "memoryProfile.error": "Не вдалося підсумувати. Спробуйте ще раз.",
   "memoryProfile.stale": "Підсумок застарів: +{added} правил, {rewritten} переписано, {removed} вибуло.",
   "memoryProfile.uk": "українською",

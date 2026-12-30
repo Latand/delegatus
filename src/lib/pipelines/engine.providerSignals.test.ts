@@ -546,17 +546,17 @@ test.each([
   expect(secondRead.attempt!.providerRecoveries!.map(item => [item.action, item.condition])).toEqual([
     ["wait", "Codex cybersecurity refusal"], ["switch", "Codex cybersecurity refusal"], ["relaunch", "Codex cybersecurity refusal"],
   ]);
-  expect(secondRead.attempt!.providerRecoveries![1]!.summary).toBe("moving the stage to Claude opus after a second Codex cybersecurity refusal");
-  expect(secondRead.stage).toMatchObject({ engine: "claude", model: "opus", effort: "high" });
+  expect(secondRead.attempt!.providerRecoveries![1]!.summary).toBe("moving the stage to claude-opus-5-6 after a second Codex cybersecurity refusal");
+  expect(secondRead.stage).toMatchObject({ engine: "claude", model: "claude-opus-5-6", effort: "high" });
   expect(moved.graphEdits?.at(-1)).toMatchObject({
     action: "override-stage", stageId, effect: "pending-next-attempt", appliesFromAttempt: second.n + 1,
     actor: { kind: "agent", role: "pipeline-controller", conversationId: null }, cause: "codex-cybersecurity-refusal",
-    summary: `moved stage ${stageId} to Claude opus high after Codex refused it twice as a cybersecurity risk; applies from attempt ${second.n + 1}`,
+    summary: `moved stage ${stageId} to claude-opus-5-6 high after Codex refused it twice as a cybersecurity risk; applies from attempt ${second.n + 1}`,
   });
   const opus = latest();
-  expect(opus).toMatchObject({ n: second.n + 1, state: "running", effectiveRole: { engine: "claude", model: "opus", effort: "high" } });
+  expect(opus).toMatchObject({ n: second.n + 1, state: "running", effectiveRole: { engine: "claude", model: "claude-opus-5-6", effort: "high" } });
   expect(f.h.spawnInputs).toHaveLength(launches + 2);
-  expect(f.h.spawnInputs.at(-1)!.role).toMatchObject({ engine: "claude", model: "opus" });
+  expect(f.h.spawnInputs.at(-1)!.role).toMatchObject({ engine: "claude", model: "claude-opus-5-6" });
   expect({ wait: opus.providerWait, budget: opus.providerRecoveryBudget }).toEqual({ wait: undefined, budget: undefined });
   expect(f.sends).toEqual([]);
   expect(moved.state).toBe("running");
@@ -875,8 +875,8 @@ test.each([2, 3])("a slow refusal host confirmed on check %i reaches Opus withou
   }
   expect(operations.size).toBe(2);
   expect(hosts.stops).toEqual([1, 2]);
-  expect(latest()).toMatchObject({ n: 3, state: "running", effectiveRole: { engine: "claude", model: "opus" } });
-  expect(f.h.spawnInputs.at(-1)!.role).toMatchObject({ engine: "claude", model: "opus" });
+  expect(latest()).toMatchObject({ n: 3, state: "running", effectiveRole: { engine: "claude", model: "claude-opus-5-6" } });
+  expect(f.h.spawnInputs.at(-1)!.role).toMatchObject({ engine: "claude", model: "claude-opus-5-6" });
   expect(f.sends).toEqual([]);
 });
 
@@ -914,7 +914,7 @@ test.each(["launch", "provider"] as const)("an Opus attempt that cannot run afte
   hosts.refuse(latest(), "other", REFUSAL_NOTICE);
   await hosts.settle(id);
   const opus = latest();
-  expect(opus).toMatchObject({ n: 3, effectiveRole: { engine: "claude", model: "opus" } });
+  expect(opus).toMatchObject({ n: 3, effectiveRole: { engine: "claude", model: "claude-opus-5-6" } });
   if (failure === "provider") {
     // Claude ends the Opus turn on its own refusal; nothing moves it further.
     expect(opus.state).toBe("running");
@@ -931,7 +931,7 @@ test.each(["launch", "provider"] as const)("an Opus attempt that cannot run afte
   expect(parked.stateDetail).toBe(failure === "launch"
     ? "no allowed claude account is available for project project-fixture (project project-fixture allows no claude account)"
     : "stage cut by provider error after 0 tries; last: API Error: refused");
-  expect(parked.stages[0]!.effectiveRole).toMatchObject({ engine: "claude", model: "opus" });
+  expect(parked.stages[0]!.effectiveRole).toMatchObject({ engine: "claude", model: "claude-opus-5-6" });
   expect(pipelineStageRead(parked, stageId, opus.n).attempt).toMatchObject({ state: "needs_decision" });
   expect(latest().n).toBe(3);
   // Later attempts of the stage in this lane stay on Opus.
@@ -947,7 +947,7 @@ test.each(["launch", "provider"] as const)("an Opus attempt that cannot run afte
   const retry = await patchPipeline(id, { action: "retry-stage", expectedStageId: stageId, expectedAttempt: opus.n }, f.h.ports);
   expect(retry.error).toBeUndefined();
   await tickPipelines([], f.h.ports);
-  expect(latest()).toMatchObject({ n: 4, effectiveRole: { engine: "claude", model: "opus" } });
+  expect(latest()).toMatchObject({ n: 4, effectiveRole: { engine: "claude", model: "claude-opus-5-6" } });
 });
 
 test("the move to Claude Opus clears a Codex account pin so the project's Claude selection applies", async () => {
@@ -967,9 +967,9 @@ test("the move to Claude Opus clears a Codex account pin so the project's Claude
   expect(moved.stages[0]!.account).toBeUndefined();
   expect(moved.graphEdits?.at(-1)).toMatchObject({
     action: "override-stage", stageId, accountOverride: null, cause: "codex-cybersecurity-refusal",
-    summary: `moved stage ${stageId} to Claude opus high after Codex refused it twice as a cybersecurity risk; the Codex account pin was cleared; applies from attempt 3`,
+    summary: `moved stage ${stageId} to claude-opus-5-6 high after Codex refused it twice as a cybersecurity risk; the Codex account pin was cleared; applies from attempt 3`,
   });
-  expect(latest()).toMatchObject({ n: 3, state: "running", effectiveRole: { engine: "claude", model: "opus" }, definition: { account: null } });
+  expect(latest()).toMatchObject({ n: 3, state: "running", effectiveRole: { engine: "claude", model: "claude-opus-5-6" }, definition: { account: null } });
 });
 
 test("a second refusal whose move to Claude cannot be made parks the Codex attempt and releases its idle host", async () => {
@@ -1043,13 +1043,13 @@ test("operator work after a Codex refusal keeps the attempt and its host; a seco
   await hosts.settle(id);
   expect(hosts.stops).toEqual([source.n]);
   const moved = loadPipelines()[0]!;
-  expect(moved.stages[0]!.effectiveRole).toMatchObject({ engine: "claude", model: "opus" });
+  expect(moved.stages[0]!).toMatchObject({ model: "claude-opus-5-6", effectiveRole: { engine: "claude", model: "claude-opus-5-6" } });
   const refused = moved.runs[0]!.attempts.find(item => item.n === source.n)!;
   expect(refused.providerRecoveries!.map(item => item.action)).toEqual(["wait", "wait", "switch", "relaunch"]);
   expect(moved.graphEdits?.at(-1)).toMatchObject({ action: "override-stage", cause: "codex-cybersecurity-refusal", appliesFromAttempt: source.n + 1 });
-  expect(latest()).toMatchObject({ n: source.n + 1, state: "running", effectiveRole: { engine: "claude", model: "opus" } });
+  expect(latest()).toMatchObject({ n: source.n + 1, state: "running", effectiveRole: { engine: "claude", model: "claude-opus-5-6" } });
   expect(f.h.spawnInputs).toHaveLength(2);
-  expect(f.h.spawnInputs.at(-1)!.role).toMatchObject({ engine: "claude", model: "opus" });
+  expect(f.h.spawnInputs.at(-1)!.role).toMatchObject({ engine: "claude", model: "claude-opus-5-6" });
 });
 
 // A parked retry's confirmation wait goes with its chain when the next chain,

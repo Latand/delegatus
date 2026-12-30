@@ -5853,33 +5853,6 @@ describe("memory profile", () => {
       fs.writeFileSync(path.join(out, "timings.json"), JSON.stringify(timings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   });
-  browserTest("oversized memory shows a notice without a retry action", async () => {
-    const out = memoryOut("memory-profile"); fs.mkdirSync(out, { recursive: true });
-    const rules = sampleMemory();
-    const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": (request: Request) => rolePanelAnswer(rules, request),
-      "/api/role-memory/profile": (request: Request) => {
-        const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
-        const view = profileView(rules, locale, "haiku", null);
-        view.run = { state: "failed", startedAt: "2026-01-01", errors: [{ scope: "overall", code: "size" }] };
-        return Response.json(view);
-      },
-    });
-    const browser = await chromium.launch(LAUNCH);
-    try {
-      for (const [width, height, lang] of [[1440, 900, "en"], [390, 844, "uk"]] as const) {
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1`, { width, height }, "light", lang, "reduce", width === 390);
-        try {
-          await page.getByText(translate(lang, "memoryProfile.errorSize"), { exact: true }).waitFor();
-          await page.locator("[data-profile-level]").first().waitFor();
-          expect(await page.locator("[data-profile-summarize]").count()).toBe(0);
-          await page.screenshot({ path: path.join(out, `size-${width}-light-${lang}.png`) });
-          expect(pageErrors).toEqual([]);
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); server.stop(); }
-  });
-
   browserTest("summary, slices and states render at desktop and phone widths in both locales and schemes", async () => {
     const out = memoryOut("memory-profile"); fs.mkdirSync(out, { recursive: true });
     const rules = sampleMemory();

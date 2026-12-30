@@ -117,15 +117,14 @@ export function MemoryProfile({ rules, profile, levels, selected, mobile, onSele
     <section data-profile-ready={overall ? "" : undefined} className="min-w-0">
       <div className="flex items-start gap-3">
         <h3 role={reading ? "status" : undefined} className="m-0 min-w-0 flex-1 text-[15px] font-semibold [overflow-wrap:anywhere]">{overall?.answer.headline ?? t(reading ? "memoryProfile.reading" : !countKnown ? "memoryProfile.profile" : !count ? "memoryProfile.emptyTitle" : pending ? "memoryProfile.runningTitle" : "memoryProfile.noneTitle")}</h3>
-        {count > 0 && rules?.enabled && !reading && code !== "size" ? <button data-profile-summarize="" type="button" disabled={running} onClick={() => void summarize()} className={`${BUTTON} shrink-0 ${quiet ? OUTLINE : SOLID}`}>
+        {count > 0 && rules?.enabled && !reading ? <button data-profile-summarize="" type="button" disabled={running} onClick={() => void summarize()} className={`${BUTTON} shrink-0 ${quiet ? OUTLINE : SOLID}`}>
           {t(running ? "memoryProfile.summarizing" : code ? "memoryProfile.retry" : hasParts ? "memoryProfile.refresh" : "memoryProfile.summarize")}
         </button> : null}
       </div>
       {reading ? <Placeholder lines={3} /> : pending ? <><p className="mb-0 mt-1.5 text-[13px] leading-5 text-secondary [overflow-wrap:anywhere]">{t("memoryProfile.runningText")}</p><Placeholder lines={3} /></> : countKnown ? <p className="mb-0 mt-1.5 text-[13px] leading-5 text-secondary [overflow-wrap:anywhere]">{overall?.answer.text ?? t(count ? "memoryProfile.noneText" : "memoryProfile.emptyText")}</p> : null}
       {overall && view ? <p className="mb-0 mt-1.5 text-[11px] text-muted [overflow-wrap:anywhere]">{modelDisplayName("claude", overall.model)} · {stamp(overall.createdAt, locale, t("memoryProfile.today"))} · {t(locale === "uk" ? "memoryProfile.uk" : "memoryProfile.en")}</p> : null}
       {running ? <p role="status" className="mb-0 mt-3 text-[12px] text-muted">{t("memoryProfile.loading")}</p> : null}
-      {code === "size" ? <p role="status" className="mb-0 mt-3 text-[12px] text-muted">{t("memoryProfile.errorSize")}</p> :
-        code ? <p role="alert" className="mb-0 mt-3 text-[12px] text-danger">{t(code === "account" ? "memoryProfile.errorAccount" : "memoryProfile.error")}</p> : null}
+      {code ? <p role="alert" className="mb-0 mt-3 text-[12px] text-danger">{t(code === "account" ? "memoryProfile.errorAccount" : code === "size" ? "memoryProfile.errorSize" : "memoryProfile.error")}</p> : null}
       {count > 0 && view?.stale ? <p data-profile-stale="" className="mb-0 mt-3 rounded-lg bg-warning-soft px-3 py-2 text-[12px] text-warning">{t("memoryProfile.stale", view.changes)}</p> : null}
     </section>
     {levels.length ? <section>

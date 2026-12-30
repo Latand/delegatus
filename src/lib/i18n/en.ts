@@ -8962,7 +8962,7 @@ export const en = {
   "memoryProfile.reading": "Reading the profile…",
   "roleMemory.reading": "Reading the learned rules…",
   "memoryProfile.errorAccount": "No Claude account is available for this project. Check Accounts and try again.",
-  "memoryProfile.errorSize": "Summary updates are being rebuilt. You can still read the rules below.",
+  "memoryProfile.errorSize": "Memory exceeds the summary size limit. You can still read the rules.",
   "memoryProfile.error": "Could not summarize. Try again.",
   "memoryProfile.stale": "Summary is stale: +{added} rules, {rewritten} rewritten, {removed} removed.",
   "memoryProfile.uk": "in Ukrainian",

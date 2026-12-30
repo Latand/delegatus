@@ -5115,9 +5115,10 @@ function moveRefusedStageToClaudeOpus(pipeline: Pipeline, stage: PipelineStage, 
   const row = stage.role ? { roleId: stage.role.roleId } : undefined;
   // A role that leaves model or effort to its default maps by the role row alone.
   const equivalent = equivalentConfig({ engine: from.engine, model: from.model ?? "", effort: from.effort ?? "high" }, "claude", row);
-  const effort = (equivalent.engine === "claude" ? clampEffortToScale("claude", "opus", equivalent.effort) : null)
-    ?? clampEffortToScale("claude", "opus", from.effort ?? "high") ?? "high";
-  const resolved = resolvePipelineRole({ role: stage.role, engine: "claude", model: "opus", effort,
+  const model = "claude-opus-5-6";
+  const effort = (equivalent.engine === "claude" ? clampEffortToScale("claude", model, equivalent.effort) : null)
+    ?? clampEffortToScale("claude", model, from.effort ?? "high") ?? "high";
+  const resolved = resolvePipelineRole({ role: stage.role, engine: "claude", model, effort,
     access: isReadOnlyLockedRole(stage.role?.roleId) ? undefined : stage.access }, stage.kind, ports.roleLookup, pipeline.project);
   if (!resolved.role) return resolved.error ?? "the role has no Claude configuration";
   if (resolved.role.engine !== "claude" || !isEffectiveRole(resolved.role)) return "the role has no Claude configuration";
@@ -5137,7 +5138,7 @@ function moveRefusedStageToClaudeOpus(pipeline: Pipeline, stage: PipelineStage, 
   recordGraphEdit(pipeline, ports, PIPELINE_CONTROLLER_ACTOR, {
     action: "override-stage", stageId: stage.id, ...reach, ...(pinned ? { accountOverride: null } : {}),
     cause: "codex-cybersecurity-refusal",
-    summary: `moved stage ${stage.id} to Claude ${resolved.role.model} ${resolved.role.effort} after Codex refused it twice as a cybersecurity risk${pinned ? "; the Codex account pin was cleared" : ""}${reach.effect === "pending-next-attempt" ? `; applies from attempt ${reach.appliesFromAttempt}` : ""}`,
+    summary: `moved stage ${stage.id} to ${resolved.role.model} ${resolved.role.effort} after Codex refused it twice as a cybersecurity risk${pinned ? "; the Codex account pin was cleared" : ""}${reach.effect === "pending-next-attempt" ? `; applies from attempt ${reach.appliesFromAttempt}` : ""}`,
   });
   return null;
 }
@@ -5155,7 +5156,7 @@ async function recoverCodexCybersecurityRefusal(pipeline: Pipeline, stage: Pipel
       await persist();
       return true;
     }
-    recordProviderRecovery(attempt, "switch", condition, `moving the stage to Claude ${stage.effectiveRole.model} after a second ${condition.label}`, ports.now());
+    recordProviderRecovery(attempt, "switch", condition, `moving the stage to ${stage.effectiveRole.model} after a second ${condition.label}`, ports.now());
     // The definition change is durable before the host stop; a restart
     // re-enters through the engine mismatch below and relaunches on Claude.
     await persist();
