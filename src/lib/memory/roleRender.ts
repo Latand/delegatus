@@ -282,7 +282,7 @@ export function lessonRequestLines(handed: HandedFindings | null): string[] {
     "A rule is a generic instruction to do a check that changes behaviour on a different task. A concrete defect, inconsistency or documentation/specification mismatch in this project is a problem to report to its designated seat.",
     "- problem: {statement, evidence}, a short observed problem and the evidence for it. The seat decides whether to propose a task or issue and asks the operator; create none yourself. A statement of what is broken belongs here; a way that works may name the script or file it uses. Machine rules must hold across projects.",
     "No lesson may be about a task. What happened on this task alone (a pull request, commit, lane, id, incident, or one module's quirk) belongs in your stage report; leave_lesson refuses it and stores nothing.",
-    "Any answer may also carry applied and misled, each up to five distinct exact ids of rules this attempt received. applied changed what you did; misled was wrong or stale. Use each id in only one field.",
+    "You may name up to five delivered rule ids per field. Use applied for a rule that changed your action, misled for bad or stale guidance, and repeated for a known error you made again despite the check. Use each id only once. A fix alone does not prove a repeat.",
     ...(fixRound ? ["A mistake made in one file is a class when it can be made in another."] : []),
     "Choose the narrowest level whose readers need the practice. Keep exceptions and permission limits intact.",
     "- role: only that role acts on it, in its own kind of work on this project; yours unless you name another. Reviewers and verifiers take no rules, so their own know-how has no memory scope.",

@@ -230,7 +230,7 @@ export function scopeChars(rules: readonly Pick<RoleMemoryRule, "id" | "rule" | 
 
 /** The text two rules are compared by: lower case, each word and each symbol
     one token whatever the spacing around it, a closing full stop dropped. */
-function canonical(text: string): string {
+export function canonicalRuleText(text: string): string {
   const tokens = text.normalize("NFKC").toLocaleLowerCase().match(/[\p{L}\p{N}]+|[^\s\p{L}\p{N}]/gu) ?? [];
   while (tokens.length && /^[.!。]$/u.test(tokens.at(-1)!)) tokens.pop();
   return tokens.join(" ");
@@ -238,7 +238,7 @@ function canonical(text: string): string {
 
 /** Two rules are one rule only when they say the same words and symbols in the same order. */
 export function sameRule(a: string, b: string): boolean {
-  return canonical(a) === canonical(b);
+  return canonicalRuleText(a) === canonicalRuleText(b);
 }
 
 /** Equal text is one rule only while it ends at the same time: merging a
@@ -250,12 +250,16 @@ export function duplicateRule(a: Pick<RoleMemoryRule, "rule" | "expiresAt">, b: 
 const commonWords = new Set("the and for with from this that before after when then into every only its any are not all one each has was have than your use".split(" "));
 /** The active rules that share the most telling words with a new one, closest
     first. Words found in few rules weigh more; a rule sharing none is left out. */
-export function closestRules<T extends Pick<RoleMemoryRule, "id" | "rule">>(text: string, rules: readonly T[], limit = 3): T[] {
+export function closestRules<T extends Pick<RoleMemoryRule, "id" | "rule">>(text: string, rules: readonly T[], limit = 3, minimumWords = 1): T[] {
   const words = (value: string) => new Set((value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).filter(word => !commonWords.has(word)));
   const wanted = words(text);
   const documents = rules.map(rule => ({ rule, words: words(rule.rule) }));
   const weight = new Map([...wanted].map(word => [word, Math.log(1 + rules.length / (1 + documents.filter(item => item.words.has(word)).length)) + 0.1]));
-  return documents.map(item => ({ rule: item.rule, score: [...wanted].reduce((sum, word) => sum + (item.words.has(word) ? weight.get(word)! : 0), 0) / Math.sqrt(item.words.size || 1) }))
+  return documents.map(item => {
+    const hits = [...wanted].filter(word => item.words.has(word));
+    const score = hits.length < minimumWords ? 0 : hits.reduce((sum, word) => sum + weight.get(word)!, 0) / Math.sqrt(item.words.size || 1);
+    return { rule: item.rule, score };
+  })
     .filter(item => item.score > 0).sort((a, b) => b.score - a.score || a.rule.id.localeCompare(b.rule.id)).slice(0, limit).map(item => item.rule);
 }
 

@@ -1,16 +1,19 @@
 import { textLengthError } from "@/lib/textLimits";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
+import { isReviewGate } from "@/lib/roles/sizing";
 import { ROLE_IDS } from "@/lib/roles/types";
 
 import { automaticMemoryExcluded, roleIsClean } from "./eligibility";
-import { LESSON_MATCH_MIN_CHARS, lettersAndDigits } from "./roleConsolidate";
+import { deliveredAttemptRules } from "./deliveryLedger";
+import { ruleWordingHash } from "./roleViewSource";
+import { closestRules, LESSON_MATCH_MIN_CHARS, lettersAndDigits } from "./roleConsolidate";
 import { lessonRequestLines, type HandedFindings } from "./roleRender";
-import { leaveCorrectionLessons, leaveOperatorLessons, leaveSeatLessons, leaveLessons, lessonRequest, recordLessonRequest, replaceSavedLesson, roleMemoryCollection, RoleMemoryRefusal, type LeftLesson } from "./roleStore";
+import { learnedRulesSnapshot, leaveCorrectionLessons, leaveOperatorLessons, leaveSeatLessons, leaveLessons, lessonRequest, recordLessonRequest, replaceSavedLesson, roleMemoryCollection, RoleMemoryRefusal, type LeftLesson } from "./roleStore";
 import { assertGenericRule, problemInput, WORKING_WAY_STEER } from "./roleProblems";
 import { scopeKind } from "./roleScopes";
-import { roleMemoryEnabled, roleMemorySelectorEnabled } from "./settings";
+import { roleMemoryEnabled, roleMemoryRollout, roleMemorySelectorEnabled } from "./settings";
 import { operatorMemoryEnabled } from "./operatorMemory";
-import { lessonText, lessonTextLength, OPERATOR_QUOTE_MAX_CHARS, OPERATOR_QUOTE_MIN_CHARS, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type LessonInput, type OperatorQuote, type ReplaceInput, type RewriteInput, type ProblemInput, type RuleSource } from "./roleTypes";
+import { lessonText, lessonTextLength, OPERATOR_QUOTE_MAX_CHARS, OPERATOR_QUOTE_MIN_CHARS, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type LessonInput, type LessonRequestRow, type OperatorQuote, type ReplaceInput, type RewriteInput, type ProblemInput, type RuleSource } from "./roleTypes";
 
 /* The three points where role memory meets a pipeline stage: the selector at
    spawn, the request in the answer to an accepted stage_report, and the
@@ -43,6 +46,39 @@ function handedFindings(pipeline: Pipeline, attempt: PipelineStageAttempt): Hand
   return { stageId: edge.stageId, findings: ranked.length ? ranked.map(finding => ({ severity: finding.severity ?? "unranked", text: finding.text })) : (verdict?.findings ?? []).map(text => ({ severity: "unranked", text })) };
 }
 
+/** Link the review's concrete findings to possible checks. A link needs an
+ * unbroken worker → independent review → fix lineage, with the exact same
+ * wording actually delivered on both worker attempts. It never casts a vote. */
+function reviewChecksForFix(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt,
+  handed: HandedFindings, now: string): LessonRequestRow["reviewChecks"] {
+  const edge = attempt.activatedBy;
+  if (!edge || edge.edge !== "fail" || !pipeline.taskIds?.[0] || roleMemoryRollout().legacySelection) return;
+  const review = attemptOf(pipeline, edge.stageId, edge.attempt);
+  const gate = pipeline.stages.find(stage => stage.id === edge.stageId);
+  const previous = review?.activatedBy;
+  if (!review?.conversationId || !gate || !isReviewGate(gate) || (review.verdict ?? review.report?.verdict)?.status !== "fail"
+    || !previous || previous.edge !== "pass" || review.conversationId === attempt.conversationId) return;
+  const worker = attemptOf(pipeline, previous.stageId, previous.attempt);
+  const role = attempt.effectiveRole.roleId ?? null;
+  if (!worker?.conversationId || worker.conversationId === review.conversationId || worker.state !== "passed"
+    || !attempt.conversationId || worker.effectiveRole.roleId !== role || worker === attempt) return;
+  const first = deliveredAttemptRules({ pipelineId: pipeline.id, stageId: previous.stageId, attempt: worker.n }, worker.conversationId);
+  if (!first.size) return;
+  const next = deliveredAttemptRules({ pipelineId: pipeline.id, stageId, attempt: attempt.n }, attempt.conversationId);
+  if (!next.size) return;
+  const eligible = learnedRulesSnapshot(pipeline.project, role, Infinity, undefined, false, now).candidates
+    .flatMap(scope => scope.rules).flatMap(row => {
+      const hash = first.get(row.id);
+      return hash && hash === next.get(row.id) && hash === ruleWordingHash(row.rule) ? [{ id: row.id, hash, rule: row.rule }] : [];
+    });
+  if (!eligible.length) return;
+  const matches = handed.findings.map((row, i) => ({ ...row, finding: i + 1 }))
+    .sort((a, b) => a.severity.localeCompare(b.severity)).slice(0, 5)
+    .flatMap(({ text, finding }) => closestRules(text, eligible, 2, 2).map(({ id, hash }) => ({ id, hash, finding })));
+  if (!matches.length) return;
+  return { stageId: edge.stageId, attempt: edge.attempt, workerStageId: previous.stageId, workerAttempt: previous.attempt, matches };
+}
+
 /** The lesson request for an accepted stage_report, once per attempt; null for a clean stage, the kill switch set, or a repeat. */
 export function lessonRequestForReport(pipeline: Pipeline, stageId: string, n: number, conversationId: string, now = new Date().toISOString()): string[] | null {
   const stage = pipeline.stages.find((candidate) => candidate.id === stageId) ?? null;
@@ -50,8 +86,21 @@ export function lessonRequestForReport(pipeline: Pipeline, stageId: string, n: n
   if (!stage || !attempt || attempt.conversationId !== conversationId) return null;
   const roleId = attempt.effectiveRole.roleId ?? null;
   if (stageMemoryExcluded(stage, roleId) || !roleMemoryEnabled()) return null;
-  const created = recordLessonRequest({ pipelineId: pipeline.id, taskId: pipeline.taskIds?.[0], stageId, attempt: n, project: pipeline.project, roleId, conversationId, at: now });
-  return created ? lessonRequestLines(handedFindings(pipeline, attempt)) : null;
+  const handed = handedFindings(pipeline, attempt);
+  let reviewChecks: LessonRequestRow["reviewChecks"];
+  if (handed?.findings.length) {
+    try { reviewChecks = reviewChecksForFix(pipeline, stageId, attempt, handed, now); }
+    catch { console.warn("[role-memory] review evidence unavailable, continuing with the normal lesson request"); }
+  }
+  const created = recordLessonRequest({ pipelineId: pipeline.id, taskId: pipeline.taskIds?.[0], stageId, attempt: n, project: pipeline.project, roleId, conversationId, at: now,
+    ...(reviewChecks ? { reviewChecks } : {}) });
+  if (!created) return null;
+  const lines = lessonRequestLines(handed);
+  if (reviewChecks) {
+    const checks = reviewChecks.matches.map(hit => `finding ${hit.finding}: ${hit.id}`).join(", ");
+    lines.splice(1, 0, `Possible checks supplied to both attempts, by original finding number: ${checks}. Verify the condition against the review. Similar wording alone does not establish a repeat.`);
+  }
+  return lines;
 }
 
 function text(value: unknown, field: string, min: number, max: number): string {
@@ -70,7 +119,7 @@ function recognisable(value: string, field: string): string {
   return value;
 }
 
-export interface LessonAnswerArgs { correction?: unknown; lesson?: unknown; rewrite?: unknown; none?: unknown; lessons?: unknown; problem?: unknown; applied?: unknown; misled?: unknown; replace?: unknown; operatorQuote?: unknown }
+export interface LessonAnswerArgs { correction?: unknown; lesson?: unknown; rewrite?: unknown; none?: unknown; lessons?: unknown; problem?: unknown; applied?: unknown; misled?: unknown; repeated?: unknown; replace?: unknown; operatorQuote?: unknown }
 
 /** Finds the operator's delivered message to a seat of the project that holds the quote. */
 export type OperatorQuoteFinder = (project: string, conversationId: string, quote: string) => OperatorQuote | null;
@@ -87,15 +136,16 @@ function operatorQuoteText(value: unknown): string {
   return quote;
 }
 
-export function lessonUsage(args: Pick<LessonAnswerArgs, "applied" | "misled">): { applied?: string[]; misled?: string[] } {
+export function lessonUsage(args: Pick<LessonAnswerArgs, "applied" | "misled" | "repeated">): { applied?: string[]; misled?: string[]; repeated?: string[] } {
   const parse = (value: unknown): string[] | undefined => {
     if (value === undefined) return undefined;
-    if (!Array.isArray(value) || value.length > 5 || value.some(id => typeof id !== "string" || !/^r_[a-f0-9]{16}$/.test(id)) || new Set(value).size !== value.length) throw new RoleMemoryRefusal("LESSON_INVALID", "applied and misled must each contain up to five distinct exact rule ids");
+    if (!Array.isArray(value) || value.length > 5 || value.some(id => typeof id !== "string" || !/^r_[a-f0-9]{16}$/.test(id)) || new Set(value).size !== value.length) throw new RoleMemoryRefusal("LESSON_INVALID", "applied, misled and repeated must each contain up to five distinct exact rule ids");
     return value;
   };
-  const applied = parse(args.applied), misled = parse(args.misled);
+  const applied = parse(args.applied), misled = parse(args.misled), repeated = parse(args.repeated);
   if (applied?.some(id => misled?.includes(id))) throw new RoleMemoryRefusal("LESSON_INVALID", "a rule cannot be both applied and misled in one answer");
-  return { ...(applied ? { applied } : {}), ...(misled ? { misled } : {}) };
+  if (repeated?.some(id => applied?.includes(id) || misled?.includes(id))) throw new RoleMemoryRefusal("LESSON_INVALID", "use a rule id in only one measurement");
+  return { ...(applied ? { applied } : {}), ...(misled ? { misled } : {}), ...(repeated ? { repeated } : {}) };
 }
 
 /** Fixed identifiers of a single change/run; semantic generality belongs to the agent and curator. */
@@ -123,7 +173,7 @@ export function ruleEnd(value: unknown, now: string): string {
 /** The link between a lesson already saved and the older rule it replaces. */
 function parseReplace(args: LessonAnswerArgs): ReplaceInput {
   const value = args.replace as Record<string, unknown> | null;
-  if ([args.none, args.rewrite, args.lesson, args.problem, args.applied, args.misled, args.lessons].some(item => item !== undefined)
+  if ([args.none, args.rewrite, args.lesson, args.problem, args.applied, args.misled, args.repeated, args.lessons].some(item => item !== undefined)
     || !value || typeof value !== "object" || Array.isArray(value)) {
     throw new RoleMemoryRefusal("LESSON_INVALID", "replace {id, replaces} is an answer of its own");
   }
@@ -133,7 +183,7 @@ function parseReplace(args: LessonAnswerArgs): ReplaceInput {
 /** Exactly one answer, validated before the request can be consumed. */
 export function parseLessons(args: LessonAnswerArgs, writerRole: string | null, now = new Date().toISOString()): { lessons: LessonInput[]; none: string | null; rewrite?: RewriteInput; problem?: ProblemInput } {
   if (args.correction !== undefined && args.correction !== true) throw new RoleMemoryRefusal("LESSON_INVALID", "correction must be true when supplied");
-  if (args.correction && (!args.lesson || args.applied !== undefined || args.misled !== undefined)) throw new RoleMemoryRefusal("LESSON_INVALID", "a correction requires lesson and carries no delivery measurement");
+  if (args.correction && (!args.lesson || args.applied !== undefined || args.misled !== undefined || args.repeated !== undefined)) throw new RoleMemoryRefusal("LESSON_INVALID", "a correction requires lesson and carries no delivery measurement");
   if (args.lessons !== undefined || [args.none, args.rewrite, args.lesson, args.problem].filter(value => value !== undefined).length !== 1) {
     throw new RoleMemoryRefusal("LESSON_INVALID", "give exactly one of none, rewrite, lesson or problem");
   }
@@ -241,7 +291,7 @@ export function leaveLessonForSeat(seat: { project: string | null; conversationI
   if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
   try {
     const usage = lessonUsage(args);
-    if (usage.applied?.length || usage.misled?.length) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage measurement belongs to a stage attempt's delivered rules");
+    if (usage.applied?.length || usage.misled?.length || usage.repeated?.length) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage measurement belongs to a stage attempt's delivered rules");
     const roleId = seat.roleId ?? "orchestrator";
     const source = { origin: "seat" as const, project: seat.project, roleId, fixRound: false as const, conversationId: seat.conversationId };
     const verifiedQuote = (): OperatorQuote | undefined => {
@@ -293,7 +343,7 @@ export function leaveLessonForOperator(caller: { project: string | null; convers
   try {
     refuseOperatorQuote(args);
     const usage = lessonUsage(args);
-    if (usage.applied?.length || usage.misled?.length) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage measurement belongs to a stage attempt's delivered rules");
+    if (usage.applied?.length || usage.misled?.length || usage.repeated?.length) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage measurement belongs to a stage attempt's delivered rules");
     const source = { origin: "operator" as const, project: caller.project, roleId: null, fixRound: false as const, conversationId: caller.conversationId };
     if (args.replace !== undefined) return { project: caller.project, roleId: null, ...replaceSavedLesson({ source, replace: parseReplace(args), now }) };
     const lesson = args.lesson as { scope?: unknown } | undefined;

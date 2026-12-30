@@ -297,9 +297,9 @@ export function memoryDeliveries(after = 0, limit = 100): { sequence: number; de
 
 /** Answer authority comes from delivered ids, including earlier starts of this
  * attempt. A currently readable rule or a shadow id grants no authority. */
-export function deliveredRuleIds(attempt: NonNullable<MemoryEngineStart["attempt"]>, conversationId: string): Set<string> {
+export function deliveredAttemptRules(attempt: NonNullable<MemoryEngineStart["attempt"]>, conversationId: string): Map<string, string | null> {
   const filename = statePath("role-memory", "delivery.sqlite");
-  if (!fs.existsSync(filename)) return new Set();
+  if (!fs.existsSync(filename)) return new Map();
   const Database = sqliteDatabase();
   const db = new Database(filename, { readonly: true });
   try {
@@ -307,14 +307,25 @@ export function deliveredRuleIds(attempt: NonNullable<MemoryEngineStart["attempt
     const rows = db.query<{ body: string }, [string, string, number, string]>(`SELECT body FROM deliveries
       WHERE json_extract(body,'$.attempt.pipelineId')=? AND json_extract(body,'$.attempt.stageId')=?
       AND json_extract(body,'$.attempt.attempt')=? AND json_extract(body,'$.conversationId')=?`).all(attempt.pipelineId, attempt.stageId, attempt.attempt, conversationId);
-    return new Set(rows.flatMap(row => {
+    const hashes = new Map<string, string | null>();
+    for (const row of rows) {
       const delivery = JSON.parse(row.body) as MemoryDelivery;
       // Stage reports already accepted v1 rows written before confirmation
       // existed. Keep that contract for those retained stage receipts only.
       const legacy = delivery.schemaVersion === 1 && !Object.hasOwn(delivery, "confirmed") && !Object.hasOwn(delivery, "receiptToken");
-      return delivery.confirmed === true || legacy ? delivery.rules.map(rule => rule.id) : [];
-    }));
+      if (delivery.confirmed !== true && !legacy) continue;
+      for (const { id, hash } of delivery.rules) {
+        // A legacy receipt proves eligibility, but does not prove a wording
+        // for learning. Neither does an attempt that saw conflicting hashes.
+        const proof = !legacy && /^[0-9a-f]{64}$/.test(hash) ? hash : null;
+        hashes.set(id, hashes.has(id) && hashes.get(id) !== proof ? null : proof);
+      }
+    }
+    return hashes;
   } finally { db.close(); }
+}
+export function deliveredRuleIds(attempt: NonNullable<MemoryEngineStart["attempt"]>, conversationId: string): Set<string> {
+  return new Set(deliveredAttemptRules(attempt, conversationId).keys());
 }
 /** Only confirmed starts of this conversation can prove one of the requested rules. */
 export function* deliveredRuleVersions(conversationId: string, ids: string[]) {

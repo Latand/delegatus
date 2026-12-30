@@ -28,8 +28,9 @@ import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
 import { renderLearnedRulesSelection } from "./roleRender";
 import { closestReadableRuleIds } from "./ruleIds";
 import { buildLessonIndex, lessonPatternsIn, type LessonIndex } from "./lessonMatcher";
-import { launchRuleRows, roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts, retainedRuleWording, ruleWordingHash } from "./roleViewSource";
-import { deliveredRuleIds } from "./deliveryLedger";
+import { orderForLaunch, ruleSignals } from "./ruleSignals";
+import { recentRuleFeedback, launchRuleRows, roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts, retainedRuleWording, ruleWordingHash } from "./roleViewSource";
+import { deliveredAttemptRules } from "./deliveryLedger";
 import {
   MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_HISTORY_LIMIT,
   type LessonInput, type LessonRequestRow, type RoleMemoryProjectView, type RoleMemoryRow,
@@ -290,6 +291,9 @@ export function learnedRulesSnapshot(project: string, roleId: string | null, max
     .flatMap(id => { const found = byId.get(id); return found?.state === "active" && !found.versionOf && resolve(found.scope) === scope ? [found] : []; })]));
   // An exception stands in for its standing rule at whatever level each is read.
   const inForce = new Set(rulesInForce([...activeByScope.values()].flat(), now, rule).map(row => row.id));
+  // This projection only changes order within a readable scope. Excluded
+  // rules never become candidates through a learned connection.
+  const feedback = !reader && !roleOnly && inForce.size ? recentRuleFeedback(project) : [];
   const scopes = wanted.map(scope => {
     if (scopeKind(scope) === "swarm") return { scope, revisions: [], rules: swarmRulesForRole(roleId!) };
     const active = activeByScope.get(scope)!.filter(row => inForce.has(row.id)).map(deliveredRule);
@@ -297,7 +301,8 @@ export function learnedRulesSnapshot(project: string, roleId: string | null, max
     // Preserve the active set until a writer or curator records a disposition.
     const revisions = stored.flatMap(row => resolve(row.scope) === scope
       ? [{ scope: row.scope, revision: row.revision, revisionScope: row.revisionScope ?? row.scope }] : []);
-    return { scope, revisions, rules: leavingOrder(active).reverse() };
+    const ordered = leavingOrder(active).reverse();
+    return { scope, revisions, rules: orderForLaunch(ordered, ruleSignals(ordered, feedback)) };
   });
   const rendered = renderLearnedRulesSelection(scopes, maxBytes, { ...(reader ? { reader } : {}), engineMemoryOff: engineMemoryOff() });
   const rules = rendered.rules.map(rule => ({ id: rule.id, hash: crypto.createHash("sha256").update(rule.rule).digest("hex") }));
@@ -505,6 +510,7 @@ interface LessonWriteInput {
   problem?: ProblemInput;
   applied?: string[];
   misled?: string[];
+  repeated?: string[];
   now?: string;
 }
 
@@ -521,7 +527,7 @@ export function leaveSeatLessons(input: Omit<LessonWriteInput, "source" | "none"
 }
 
 /** Correction lessons do not spend the stage's closing request. */
-export function leaveCorrectionLessons(input: Omit<LessonWriteInput, "none" | "rewrite" | "problem" | "applied" | "misled" | "operatorQuote">) {
+export function leaveCorrectionLessons(input: Omit<LessonWriteInput, "none" | "rewrite" | "problem" | "applied" | "misled" | "repeated" | "operatorQuote">) {
   return writeLessonAnswer({ ...input, correction: true, none: null });
 }
 
@@ -709,14 +715,23 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: StageLessonRequ
       || canonicalProject(request.project) !== project)) throw new RoleMemoryRefusal("LESSON_NOT_REQUESTED", "this request belongs to another attempt");
     if (input.request && !request) throw new RoleMemoryRefusal("LESSON_NOT_REQUESTED", "this stage attempt was not asked for a lesson");
     if (request && (request.none !== null || request.rewrote || request.ruleIds.length || request.problem)) throw new RoleMemoryRefusal("LESSON_LIMIT", "this stage attempt already answered its lesson request");
-    if (input.applied !== undefined || input.misled !== undefined) {
+    if (input.applied !== undefined || input.misled !== undefined || input.repeated !== undefined) {
       if (!request) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage requires a stage delivery");
-      const applied = input.applied ?? [], misled = input.misled ?? [];
-      if ([applied, misled].some(ids => !Array.isArray(ids) || ids.length > 5 || new Set(ids).size !== ids.length || ids.some(id => typeof id !== "string" || !/^r_[a-f0-9]{16}$/.test(id))) || applied.some(id => misled.includes(id))) throw new RoleMemoryRefusal("LESSON_INVALID", "usage must name up to five distinct ids per field with no overlap");
-      const delivered = deliveredRuleIds(request, request.conversationId);
-      if ([...applied, ...misled].some(id => !delivered.has(id))) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "applied and misled must name rules this attempt actually received");
-      if (input.applied !== undefined) request.applied = [...applied];
-      if (input.misled !== undefined) request.misled = [...misled];
+      const fields = [input.applied ?? [], input.misled ?? [], input.repeated ?? []];
+      const ids = fields.flat();
+      if (fields.some(field => !Array.isArray(field) || field.length > 5) || new Set(ids).size !== ids.length
+        || ids.some(id => typeof id !== "string" || !/^r_[a-f0-9]{16}$/.test(id))) {
+        throw new RoleMemoryRefusal("LESSON_INVALID", "usage must name up to five distinct ids per field with no overlap");
+      }
+      const delivered = deliveredAttemptRules(request, request.conversationId);
+      if (ids.some(id => !delivered.has(id)) || input.repeated?.some(id => !delivered.get(id))) {
+        throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage requires a delivered rule and a repeat requires its exact wording");
+      }
+      if (input.applied !== undefined) request.applied = [...input.applied];
+      if (input.misled !== undefined) request.misled = [...input.misled];
+      if (input.repeated !== undefined) request.repeated = [...input.repeated];
+      const proofs = ids.flatMap(id => delivered.get(id) ? [[id, delivered.get(id)!] as const] : []);
+      if (proofs.length) request.markHashes = Object.fromEntries(proofs);
     }
     const policyFor = (scope: string) => ({
       get canCurate() { return basePolicy.forScope(scope).canCurate; },

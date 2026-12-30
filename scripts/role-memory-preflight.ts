@@ -71,6 +71,7 @@ export function inspectMemoryCopy(filename: string, now = Date.now(), settings =
     }
     const rollout = readMemoryRollout(settings);
     return { rollout, inspectedAt: new Date(now).toISOString(), legacyBytes: LEGACY_BLOCK_BYTES, active, selections,
+      feedbackIndex: !!db.query("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='role_view_feedback'").get(),
       overrides, conflicts, oversized, needsReview: !!(overrides.length || conflicts.length || oversized.length || ["unreadable", "invalid"].includes(rollout.source)) };
   } finally { db.close(); }
 }

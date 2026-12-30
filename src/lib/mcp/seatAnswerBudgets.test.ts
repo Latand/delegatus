@@ -78,6 +78,22 @@ const tickDomain = {
   attentionAuthority: () => ({ kind: "worker", conversationId: SEAT, role: "orchestrator" }),
 };
 
+test("lesson statistics are a separate aggregate read for the authorized project seat only", async () => {
+  const mcp = await session(tickDomain);
+  try {
+    const read = await mcp.call("seat_tick_settings", { lessonStats: true });
+    expect(read.payload).toMatchObject({ ok: true, project: PROJECT, changed: false,
+      lessonStats: { measuredTasks: 0, unanswered: 0, missedTaskRate: null } });
+    expect(read.payload).not.toHaveProperty("settings");
+    expect(read.bytes).toBeLessThan(900);
+    expect((await mcp.call("seat_tick_settings", { lessonStats: true, enabled: false })).failed).toBe(true);
+    expect((await mcp.call("seat_tick_settings", { lessonStats: true, project: "unrelated" })).failed).toBe(true);
+  } finally { await mcp.close(); }
+  const worker = await session({ ...tickDomain, authorizedSeats: () => [] });
+  try { expect((await worker.call("seat_tick_settings", { lessonStats: true })).failed).toBe(true); }
+  finally { await worker.close(); }
+});
+
 test("seat_tick_settings acknowledges a write in 300 B, edits one note line for under 300 B sent, and reads the note back once (#2030)", async () => {
   const mcp = await session(tickDomain);
   try {

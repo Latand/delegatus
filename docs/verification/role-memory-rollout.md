@@ -1,6 +1,6 @@
 # Role memory rollout and downgrade
 
-The installation owner controls both settings in `role-memory-rollout.json` in the active state directory. Publish one complete JSON file by atomic replacement. Processes read the file on the next memory preparation or exceptional write. The first read after a policy change logs the effective values and source on stderr. A fresh process without a settings file starts silently with the defaults. No restart is needed.
+The installation owner controls both settings in `role-memory-rollout.json` in the active state directory. Publish one complete JSON file by atomic replacement. Processes read the file on the next memory preparation, use of the feedback cache or exceptional write. The first read after a policy change logs the effective values and source on stderr. A fresh process without a settings file starts silently with the defaults. No restart is needed.
 
 ```json
 { "version": 1, "blockTemporary": true, "legacySelection": false }
@@ -12,7 +12,7 @@ The installation owner controls both settings in `role-memory-rollout.json` in t
 | Valid file | Paused when `blockTemporary` is true | Local BM25 when `legacySelection` is true. Full active set otherwise. |
 | Unreadable, invalid or unknown version | Paused | Local BM25 |
 
-The legacy selector uses the same eligible scopes, clean-role exclusions, current instructions and privacy settings. It keeps the 24,000-byte block limit. A running context keeps its instructions. Resumes on this build preserve the first stored selection across either switch, subject to removal, consent, expiry and supersession notices. Start a new attempt for a genuinely fresh selection.
+The legacy selector uses the same eligible scopes, clean-role exclusions, current instructions and privacy settings. It ignores feedback ranking and keeps the 24,000-byte block limit. A running context keeps its instructions. Resumes on this build preserve the first stored selection across either switch, subject to removal, consent, expiry and supersession notices. Start a new attempt for a genuinely fresh selection.
 
 A hold refuses a new temporary instruction without consuming the closing request. It also prevents turning an existing rule into a temporary exception or bringing a previous exception back into force. Ordinary lessons still work. Existing temporary instructions keep their dates and take effect as usual until they expire or the operator removes them. Never save a time-limited instruction as a permanent one to work around a hold.
 
@@ -61,7 +61,7 @@ umask 077
 bun --no-env-file scripts/role-memory-preflight.ts "$BACKUP/state.sqlite"
 ```
 
-Exit 0 means no listed downgrade hazard. Exit 2 means the report needs human review. Exit 1 means inspection failed. The preflight opens the database read-only, takes one snapshot and prints identifiers and counts only. It reports the selection policy, active exceptions with the rules they cover, expired rows still marked active, conflict holds and every frozen selection over the earlier byte limit. It includes terminal and unknown attempts as a precaution. An operator must check actual resumability. Missing data or an unreadable file must be resolved before proceeding.
+Exit 0 means no listed downgrade hazard. Exit 2 means the report needs human review. Exit 1 means inspection failed. The preflight opens the database read-only, takes one snapshot and prints identifiers and counts only. It reports the selection policy, the presence of the optional index, active exceptions with the rules they cover, expired rows still marked active, conflict holds and every frozen selection over the earlier byte limit. It includes terminal and unknown attempts as a precaution. An operator must check actual resumability. Missing data or an unreadable file must be resolved before proceeding.
 
 In the isolated rehearsal, run the previous version, upgrade, prepare fresh and resumed launches with both adapters, write ordinary lessons, switch both settings, and check the inventory again. Record elapsed times. Check that the old selector returns the bounded set and a repeated resume stays identical. Verify a temporary write is refused during the hold. When explicitly testing exceptions in the isolated fixture, enable them, exercise the coverage and expiry paths, then reapply the hold.
 
@@ -89,4 +89,13 @@ bun --no-env-file -e '
 2. Inspect each temporary rule and conflict hold with its owner. An earlier binary can interpret a standing rule and its temporary exception as simultaneously active. It can also apply an expired instruction. A normal owner removal in the learned-rules window archives the selected rule. Verify the original is still active before removing its exception. Check the resulting selection on a copy. If the intended rule cannot be preserved, keep launches paused and repair forward.
 3. Prevent old-code resumes for every oversized attempt. Let it finish on the newer binary under supervision or start a fresh attempt. The earlier binary can permanently shorten the stored selection on resume. Upgrading again cannot reconstruct that selection automatically.
 4. Rehearse opening the prepared copy on the previous build, reading the current rules and preparing a fresh bounded start. Verify a clean role receives no automatic rules, withdrawals stay withdrawn and an unrelated project's rule stays absent. Confirm these checks again on upgrade.
+5. Keep the optional `role_view_feedback` index. The previous binary tolerates it. If maintenance explicitly requires removal, use an exclusive offline maintenance window with checked backups, no new writers and a rehearsal on a copy first. The startup owner recreates it on a future upgrade.
+
+```sql
+BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS role_view_feedback;
+COMMIT;
+PRAGMA quick_check;
+```
+
 Never replace current state with an older backup over subsequent work. Use the earlier backup for comparison and reviewed, targeted recovery. A successful database open alone does not establish equivalent behavior.

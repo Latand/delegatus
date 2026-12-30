@@ -328,9 +328,19 @@ export interface LessonRequestRow {
   ruleIds: string[];
   /** The one line an agent gave when it left no lesson. */
   none: string | null;
+  /** References to an independent review. A candidate carries no promotion
+   * and can be examined even if the close request goes unanswered. */
+  reviewChecks?: {
+    stageId: string; attempt: number; workerStageId: string; workerAttempt: number;
+    matches: { id: string; hash: string; finding: number }[];
+  };
   /** Self-reported use, validated against this attempt's delivery ledger. */
   applied?: string[];
   misled?: string[];
+  /** The check was already known but the failure occurred again. */
+  repeated?: string[];
+  /** Verified delivered wording only. Optional on legacy or ambiguous receipts. */
+  markHashes?: Record<string, string>;
   rewrote?: string;
   problem?: ProblemInput;
   problemDeliveredAt?: string;

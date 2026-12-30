@@ -13,11 +13,19 @@ const active = `${rules} AND ${current} AND json_extract(value_json,'$.state')='
 const problems = `collection='role_memory' AND row_key > 'q:' AND row_key < 'r;'
   AND json_valid(value_json) AND json_type(value_json,'$.problem') IS NOT NULL`;
 
+// Only answers with version-bound feedback participate. Older databases
+// gain this index at ordinary activation, with no rewrite of the ledger.
+const marked = `collection='role_memory' AND ${range("q")} AND json_valid(value_json)
+  AND json_type(value_json,'$.markHashes')='object'`;
+export const feedbackPage = `SELECT value_json FROM state_rows INDEXED BY role_view_feedback
+  WHERE ${marked} AND json_extract(value_json,'$.project')=?
+  ORDER BY row_order DESC, row_key DESC LIMIT ?`;
 export const roleViewIndexes = {
   role_view_scope: `(${scope}, json_extract(value_json,'$.versionOf'), row_key) WHERE ${rules}`,
   role_view_parent: `(${target}, row_key) WHERE ${parents}`,
   role_view_active: `(${role}, row_key) WHERE ${active}`,
   role_view_problem: `(row_key) WHERE ${problems}`,
+  role_view_feedback: `(json_extract(value_json,'$.project'), row_order DESC, row_key DESC) WHERE ${marked}`,
 };
 
 // Sort the matches explicitly. Letting the collection-order index satisfy

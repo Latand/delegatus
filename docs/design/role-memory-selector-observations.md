@@ -7,7 +7,9 @@ local BM25 fallback and the separate hold on new temporary exceptions.
 
 Memory-enabled roles receive every active rule available to their reader.
 The same scope resolver handles the role here, the role across projects,
-the project, the machine and any opted-in public rules. A title or task
+the project, the machine and any opted-in public rules. Within each scope,
+verified feedback can promote a missed check or group practices used together.
+Unrelated ties preserve the curator’s order, including nesting. A title or task
 description cannot exclude an otherwise eligible rule. Clean roles, review
 gates, the installation switch and explicit start-context choices still
 govern eligibility. The seat's standing orders travel separately.
@@ -29,6 +31,13 @@ ledger records identifiers, hashes and byte counts. A delivery receipt alone
 does not demonstrate that a model followed every rule.
 
 ## Evidence and compatibility
+
+The delivery ledger proves which wording the engine received. A closing
+answer records optional `repeated` ids and `markHashes` for the exact
+wording. The index `role_view_feedback` covers only marked requests.
+Existing readers can ignore the extra fields and index. The startup owner
+publishes the index, and launches keep curator order until it is available.
+There is no background rewrite of historical marks.
 
 A new full attempt uses the existing wire format with selector version 2.
 An older runtime can read the row but may apply its own size limit on

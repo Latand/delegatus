@@ -150,16 +150,20 @@ test("a stage reports applied and misled from a legacy delivery for its own atte
   expect(laterBlock).toContain("r_00000000000000ff");
   await confirmMemoryDelivery(receipt);
   for (const [index, invalid] of [
-    { applied: ids[0] }, { applied: [ids[0], ids[0]] }, { misled: Array(6).fill(ids[1]) }, { applied: [0] },
+    { repeated: [ids[0], ids[0]] }, { repeated: [ids[0]], applied: [ids[0]] }, { applied: ids[0] }, { applied: [ids[0], ids[0]] }, { misled: Array(6).fill(ids[1]) }, { applied: [0] },
   ].entries()) expect(await api.callTool("leave_lesson", { clientRequestId: `usage-invalid-${index}`, none, ...invalid })).toMatchObject({ ok: false });
   expect(await api.callTool("leave_lesson", { clientRequestId: "usage-foreign", none, applied: ["r_00000000000000ff"] })).toMatchObject({ ok: false, details: { code: "RULE_NOT_DELIVERED" } });
   expect(await api.callTool("leave_lesson", { clientRequestId: "usage-overlap", none, applied: [ids[0]], misled: [ids[0]] })).toMatchObject({ ok: false });
+  // The legacy receipt still allows its old applied mark. It cannot prove
+  // an exact wording for a new repeat signal.
+  expect(await api.callTool("leave_lesson", { clientRequestId: "usage-legacy-repeat", none, repeated: [ids[0]] }))
+    .toMatchObject({ ok: false, details: { code: "RULE_NOT_DELIVERED" } });
   expect(await api.callTool("leave_lesson", { clientRequestId: "usage-ok", none, applied: [ids[0]], misled: [ids[1]] })).toMatchObject({ ok: true });
   expect(lessonRequest(record.id, "fix", 1)).toMatchObject({ applied: [ids[0]], misled: [ids[1]], none });
   expect(await api.callTool("leave_lesson", { clientRequestId: "usage-again", none, applied: [ids[0]] })).toMatchObject({ ok: false, details: { code: "LESSON_LIMIT" } });
 });
 
-test.each(["lesson", "rewrite", "problem"] as const)("a %s answer preserves optional delivered-rule measurements", async kind => {
+test.each(["lesson", "rewrite", "problem", "repeat"] as const)("a %s answer preserves optional delivered-rule measurements", async kind => {
   const { learnedRulesForLaunchProfile } = await import("@/lib/memory/roleLaunch");
   const { leaveLessons, recordLessonRequest, lessonRequest } = await import("@/lib/memory/roleStore");
   const source = { project: PROJECT, pipelineId: `usage-seed-${fixture}`, stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "usage-seed" };
@@ -172,6 +176,11 @@ test.each(["lesson", "rewrite", "problem"] as const)("a %s answer preserves opti
   await confirmMemoryDelivery(receipt);
   const api = serviceAs("conversation_fix", false, record);
   await api.callTool("stage_report", { clientRequestId: "usage-kind-report", verdict: "pass" });
+  if (kind === "repeat") {
+    expect(await api.callTool("leave_lesson", { clientRequestId: "usage-repeat-answer", none: "The earlier check was missed.", repeated: [id] })).toMatchObject({ ok: true });
+    expect(lessonRequest(record.id, "fix", 1)).toMatchObject({ repeated: [id], markHashes: { [id]: expect.stringMatching(/^[a-f0-9]{64}$/) } });
+    return;
+  }
   const answer = kind === "problem" ? { problem: { statement: "A retained operation is missing its ownership record.", evidence: "The isolated fixture reproduced the missing owner." } }
     : kind === "rewrite" ? { rewrite: { id, rule: "Check the durable owner and operation identity before replaying a persisted acknowledgement.", why: "The earlier rule omitted the operation identity." } }
     : { lesson: { scope: "role", rule: "Inspect every consumer of a shared contract before changing its defaults.", why: "An earlier default differed between two consumers." } };

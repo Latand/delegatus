@@ -3,12 +3,13 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { databaseFileIdentity, openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { inRowOrder } from "@/lib/state/sqliteStateStore";
+import { roleMemoryRollout } from "./settings";
 import { observeSqlite } from "@/lib/sqliteReadAttribution";
-import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
-import { pendingRoleViewQuery, roleViewQueries } from "./roleViewQueries";
+import { canonicalProject, projectAliasKeys, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { feedbackPage, pendingRoleViewQuery, roleViewQueries } from "./roleViewQueries";
 import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
-import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
+import type { LessonRequestRow, RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { heldBack, legacyAcceptedRules, ruleExpired, scopeChars } from "./roleConsolidate";
 import { performanceSpans } from "@/lib/performanceSpans";
@@ -535,6 +536,30 @@ export function budgetArchiveCandidates(limit?: number, decisionsOnly = false, s
           ))))
     ORDER BY row_key LIMIT ?
   `).all(...(scopes ? [JSON.stringify(scopes)] : []), Number(decisionsOnly), JSON.stringify(legacyAcceptedRules), limit ?? -1).map(row => ({ ...row, scope: canonicalScope(row.scope) }));
+}
+
+/** A bounded, project-local window of marked answers. An older reader
+ * can open the same store without the optional ranking index. Avoid a
+ * full scan or a launch without rules during a rolling upgrade. */
+export function recentRuleFeedback(project: string): LessonRequestRow[] {
+  if (!roleMemoryCollection() || roleMemoryRollout().legacySelection) return [];
+  const db = reader("__llvCurationVersionReader");
+  const limit = 1024;
+  try {
+    const query = db.query<{ value_json: string }, [string, number]>(feedbackPage);
+    const projects = projectAliasKeys(project);
+    const rows = projects.flatMap(key => query.all(key, limit).map(row => {
+      const event = JSON.parse(row.value_json) as LessonRequestRow;
+      // Attribute a renamed task to the same project on both sides of the
+      // rename, using the alias snapshot that authorized this read.
+      event.project = projects[0];
+      return event;
+    }));
+    return rows.sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("no such index: role_view_feedback")) return [];
+    throw error;
+  }
 }
 
 /** Curator-only evidence, restricted to the requested rule ids. Usage is
