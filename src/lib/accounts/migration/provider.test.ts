@@ -976,7 +976,7 @@ test("a second provider instance that republishes a successor discards its pendi
   }
 });
 
-test.each(["codex", "claude"] as const)("a %s migration successor confirms its memory delivery and runs in the conversation's CPU cell", async (engine) => {
+test.each(["codex", "claude"] as const)("a %s migration successor keeps its memory evidence and runs in the conversation's CPU cell", async (engine) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), `llv-provider-${engine}-successor-cpu-`));
   roots.push(base);
   const source = accountRoot(engine, base, "source");
@@ -1049,8 +1049,23 @@ test.each(["codex", "claude"] as const)("a %s migration successor confirms its m
     __llvStructuredDeliveryController?: { registerActiveHost: ((item: unknown) => Promise<() => Promise<void>>) | null };
   }).__llvStructuredDeliveryController!;
   const originalRegister = controller.registerActiveHost;
+  const registrations: string[] = [];
+  const checkDelivery = (conversationId: string) => {
+    const entries = memoryDeliveries().filter(row => row.delivery.conversationId === conversationId);
+    expect(entries).toHaveLength(1);
+    const { delivery } = entries[0]!;
+    expect(delivery.rules).toContainEqual({ id, hash });
+    // The Claude double accepts the prompt but never observes model input.
+    // A verified Codex successor can confirm its instructions before registration.
+    expect(delivery.confirmed).toBe(engine === "codex");
+    expect(delivery.pendingObservation).toBe(engine === "claude" ? "claude-input" : undefined);
+    expect(deliveredRuleToConversation(conversationId, id, hash)).toBe(engine === "codex");
+    if (engine === "codex") expect(delivery.engineMemory).toEqual([]);
+  };
   controller.registerActiveHost = async () => {
-    expect(deliveredRuleToConversation(publishedConversations.at(-1)!, id, hash)).toBe(true);
+    const conversationId = publishedConversations.at(-1)!;
+    checkDelivery(conversationId);
+    registrations.push(conversationId);
     return async () => {};
   };
   const warn = spyOn(console, "warn").mockImplementation(() => {});
@@ -1062,12 +1077,8 @@ test.each(["codex", "claude"] as const)("a %s migration successor confirms its m
       { workload: "work", slice: "test-agents-work.slice", weight: 100, quotaPercent: 300 },
       { workload: "operator", slice: "test-agents.slice", weight: 1000, quotaPercent: null },
     ]);
-    for (const conversationId of publishedConversations) {
-      const delivery = memoryDeliveries().find(row => row.delivery.conversationId === conversationId)?.delivery;
-      expect(delivery?.rules).toEqual(expect.arrayContaining([expect.objectContaining({ id, hash })]));
-      expect(deliveredRuleToConversation(conversationId, id, hash)).toBe(true);
-      if (engine === "codex") expect(delivery?.engineMemory).toEqual([]);
-    }
+    expect(registrations).toEqual(publishedConversations);
+    for (const conversationId of publishedConversations) checkDelivery(conversationId);
     const reason = "the kernel applied no CPU controls to a scope in test-agents.slice; the cpu controller is off on one of its ancestors";
     setCpuPortsForTests({ probe: (): CpuContainment => ({ kind: "missing", reason }), runner: () => "" });
     await expect(publish(launch("pipeline"))).rejects.toThrow(`CPU containment for agent work is unavailable: ${reason}`);
