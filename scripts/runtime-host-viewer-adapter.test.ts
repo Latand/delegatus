@@ -2156,7 +2156,7 @@ test("retention stops the immediate rollback container and removes obsolete rele
     dockerScript: `#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
-if [ "$1 $2" = "container ls" ]; then printf 'viewer-current\nviewer-rollback\nviewer-obsolete\n'; exit 0; fi
+if [ "$1 $2" = "container ls" ]; then printf '${"a".repeat(64)} viewer-current\n${"b".repeat(64)} viewer-rollback\n${"c".repeat(64)} viewer-obsolete\n'; exit 0; fi
 if [ "$1 $2" = "container inspect" ]; then printf 'viewer:obsolete\n'; exit 0; fi
 if [ "$1 $2" = "container rm" ]; then exit 0; fi
 if [ "$1 $2" = "container stop" ]; then exit 0; fi
@@ -2168,7 +2168,7 @@ exit 1
   expect(result.code).toBe(0);
   expect(result.dockerCalls).toContain("container stop --time 10 viewer-rollback");
   expect(result.dockerCalls).not.toContain("container stop --time 10 viewer-current");
-  expect(result.dockerCalls).toContain("container rm -f viewer-obsolete");
+  expect(result.dockerCalls).toContain(`container rm -f ${"c".repeat(64)}`);
 });
 
 test.each(["exited", "running", "replaced"] as const)("retention checks the managed rollback container before stopping it (%s)", async state => {
@@ -2182,7 +2182,7 @@ test.each(["exited", "running", "replaced"] as const)("retention checks the mana
     dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
-  "container ls") echo viewer-rollback ;;
+  "container ls") echo "${id} viewer-rollback" ;;
   "container inspect")
     if [ -e "$FAKE_DOCKER_LOG.stopped" ]; then echo '${JSON.stringify({ ...inspection, status: "exited" })}';
     else echo '${JSON.stringify(inspection)}'; fi ;;
@@ -2209,7 +2209,7 @@ test("retention replays only the observation after a lost Docker response", asyn
     dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
-  "container ls") echo viewer-rollback ;;
+  "container ls") echo "${id} viewer-rollback" ;;
   "container inspect")
     if [ -e "$FAKE_DOCKER_LOG.done" ]; then echo '${JSON.stringify({ ...inspection, status: "exited" })}';
     else echo '${JSON.stringify({ ...inspection, status: "running" })}'; fi ;;
@@ -3465,14 +3465,22 @@ exit 0
       });
       expectAdapterSuccess(replay);
       expect(replay.dockerCalls).toEqual(result.dockerCalls);
+    }
+    if (matched || state.endsWith("replaced") || state === "cooperative-unbound") {
       const sweep = await runAction({
         sandbox, action: "retain-only", input: { releases: [
           { ...release, container: "viewer-serving" }, { ...release, container: "viewer-backup" },
         ] },
         dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
-if [ "$1 $2" = "container ls" ]; then echo '${candidate.container}'; exit 0; fi
-if [ "$1 $2" = "container inspect" ]; then echo "No such container: viewer-backup" >&2; exit 1; fi
+if [ "$1 $2" = "container ls" ]; then echo '${"b".repeat(64)} ${candidate.container}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then
+  for last do :; done
+  if [ "$last" = "viewer-backup" ]; then echo "No such container: viewer-backup" >&2; exit 1; fi
+  if [ "$4" = "{{.Id}}" ]; then echo '${"b".repeat(64)}'; else echo 'viewer:replacement'; fi
+  exit 0
+fi
+if [ "$1 $2" = "container rm" ] || [ "$1 $2" = "image rm" ]; then exit 0; fi
 exit 1
 `,
       });
@@ -3481,6 +3489,88 @@ exit 1
     }
   },
 );
+
+test("retention removes an artifact-bound obsolete release by ID once", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "retention-bound-"));
+  mirrorSandboxes.push(sandbox);
+  const id = "d".repeat(64);
+  const old = { id, revision: "b".repeat(40), image: "viewer:old", managed: "1", status: "running", startedAt: "2026-01-01T00:00:00Z" };
+  const name = "viewer-old";
+  const file = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(name));
+  const sweep = (reported: string) => runAction({
+    sandbox, preserveSandbox: true, action: "retain-only", input: { releases: [release, { ...release, container: "viewer-backup" }] },
+    dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$1 $2" in
+  "container ls") echo "${reported} ${name}" ;;
+  "container inspect")
+    for last do :; done
+    if [ "$last" = "viewer-backup" ]; then echo "No such container: viewer-backup" >&2; exit 1; fi
+    case "$4" in
+      "{{.Config.Image}}") echo "${old.image}" ;;
+      "{{index "*) echo "${old.revision}" ;;
+      *) echo '${JSON.stringify(old)}' ;;
+    esac ;;
+  "image rm"|"container rm") exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+  });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file + ".json", JSON.stringify({ containerId: id }));
+  const first = await sweep(id);
+  expectAdapterSuccess(first);
+  expect(first.dockerCalls.filter(call => call.startsWith("container rm"))).toEqual([`container rm -f ${id}`]);
+  const second = await sweep("e".repeat(64));
+  expectAdapterSuccess(second);
+  expect(second.dockerCalls.filter(call => call.startsWith("container rm"))).toEqual([`container rm -f ${id}`]);
+});
+
+test.each(["late", "lost", "resume"] as const)("retirement cleanup confirms a missing ID after a %s removal reply", async mode => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "removed-candidate-"));
+  mirrorSandboxes.push(sandbox);
+  const id = "f".repeat(64);
+  const candidate = { ...release, artifactEvidence: true, hotStateBackend: HOT_STATE_BACKEND };
+  const old = { id, image: candidate.image, revision: candidate.revision, managed: "1", status: "running", startedAt: "2026-01-01T00:00:00Z" };
+  const file = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(candidate.container));
+  const dockerScript = `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$1 $2" in
+  "container ls") exit 0 ;;
+  "container inspect")
+    for last do :; done
+    if [ -e "$FAKE_DOCKER_LOG.removed" ] || [ "$last" = "viewer-backup" ]; then
+      echo "Error: No such container: $last" >&2
+      exit 1
+    fi
+    echo '${JSON.stringify(old)}' ;;
+  "container rm")
+    touch "$FAKE_DOCKER_LOG.removed"
+    ${mode === "late" ? "sleep 6" : "echo 'unexpected EOF' >&2; exit 1"} ;;
+  "image rm") exit 0 ;;
+  *) exit 1 ;;
+esac
+`;
+  const setupState = () => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file + ".json", JSON.stringify({ containerId: id }));
+    if (mode === "resume") {
+      fs.writeFileSync(file + ".retirement.json", JSON.stringify({ ...candidate, id, retired: false }));
+      fs.writeFileSync(path.join(sandbox, "docker.log.removed"), "");
+    }
+  };
+  const result = await runAction({
+    sandbox, preserveSandbox: true, dockerScript, setupState,
+    action: mode === "resume" ? "retain-only" : "retire",
+    input: mode === "resume" ? { releases: [
+      { ...release, container: "viewer-serving", image: "viewer:other" }, { ...release, container: "viewer-backup", image: "viewer:old" },
+    ] } : { release: candidate },
+  });
+  expectAdapterSuccess(result);
+  expect(result.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(mode === "resume" ? [] : [`container rm -f ${id}`]);
+  expect(fs.existsSync(file + ".json")).toBeFalse();
+  expect(JSON.parse(fs.readFileSync(file + ".retirement.json", "utf8"))).toMatchObject({ id, retired: true });
+}, 20_000);
 
 test.each(["interrupted", "replaced", "stopped"] as const)("retention revisits only an unfinished retirement of the same container (%s)", async state => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "failed-retirement-"));
@@ -3513,7 +3603,7 @@ exit 1
     dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
-  "container ls") echo ${candidate.container} ;;
+  "container ls") echo '${actual} ${candidate.container}' ;;
   "container inspect")
     for last do :; done
     if [ "$last" = "viewer-backup" ]; then echo "No such container" >&2; exit 1; fi

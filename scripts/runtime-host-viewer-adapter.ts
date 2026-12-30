@@ -523,8 +523,8 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
   }
 }
 
-async function containerExists(container: string): Promise<boolean> {
-  try { await command(["docker", "container", "inspect", container], { timeoutMs: PROBE_TIMEOUT_MS }); return true; }
+async function containerExists(container: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<boolean> {
+  try { await command(["docker", "container", "inspect", container], { timeoutMs }); return true; }
   catch (error) {
     const message = error instanceof Error ? error.message : "";
     if (message.includes("No such container") || message.includes("No such object")) return false;
@@ -688,6 +688,40 @@ function readRetirement(container: string): { id: string | null; image: string; 
   return saved;
 }
 
+/** Docker may complete rm after the client has lost its reply. No name
+    lookup or second removal can settle that first request. */
+async function removeViewerContainer(id: string, force: boolean): Promise<void> {
+  if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("invalid container ID for retirement");
+  const deadline = Math.min(adapterActionStarted + hostActionDeadlineMs() - PROBE_TIMEOUT_MS, performance.now() + 30_000);
+  const remaining = () => Math.floor(deadline - performance.now());
+  const timeoutMs = Math.min(20_000, remaining() - PROBE_TIMEOUT_MS);
+  if (timeoutMs <= 0) throw new Error("container retirement deadline exhausted before removal");
+  try {
+    await command(["docker", "container", "rm", ...(force ? ["-f"] : []), id], { timeoutMs });
+  } catch (error) {
+    const uncertain = /timed out|timeout|unexpected EOF|connection reset|removal .*in progress/i.test(String(error));
+    while (remaining() > 0) {
+      if (!await containerExists(id, Math.min(remaining(), PROBE_TIMEOUT_MS))) return;
+      if (!uncertain) break;
+      await Bun.sleep(Math.min(250, Math.max(0, remaining())));
+    }
+    throw error;
+  }
+}
+
+function artifactContainerId(container: string): string | null | undefined {
+  let raw: string;
+  try { raw = fs.readFileSync(artifactFile(container), "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const id = JSON.parse(raw)?.containerId;
+  if (id == null) return null;
+  if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error("candidate artifact container ID is invalid");
+  return id;
+}
+
 async function retireRelease(candidate: Omit<ViewerReleaseIdentity, "endpoint">, retainedImages?: ReadonlySet<string>): Promise<void> {
   const prior = readRetirement(candidate.container);
   if (prior && (prior.image !== candidate.image || prior.revision !== candidate.revision)) {
@@ -697,25 +731,22 @@ async function retireRelease(candidate: Omit<ViewerReleaseIdentity, "endpoint">,
   const stop = readManagedStop(stopFile(candidate.container, "rollback"));
   // Cooperative rollback has no forced stop. Use the container ID bound
   // at candidate launch and preserve it even after removing the artifact.
-  const artifact: { containerId?: unknown } | null = !prior && candidate.artifactEvidence
-    ? JSON.parse(fs.readFileSync(artifactFile(candidate.container), "utf8")) : null;
+  const artifactId = !prior && candidate.artifactEvidence ? artifactContainerId(candidate.container) : undefined;
   const container = prior?.id === null ? null : await inspectRollbackIncumbent(
     prior?.id ? { ...candidate, container: prior.id } : candidate,
   );
   // A build can fail before creating any container. An absent ID permits
   // artifact cleanup only after Docker has confirmed the name is absent.
-  const id = prior ? prior.id : candidate.artifactEvidence ? artifact?.containerId ?? null : stop?.id ?? container?.id ?? null;
+  const id = prior ? prior.id : candidate.artifactEvidence ? artifactId ?? null : stop?.id ?? container?.id ?? null;
   if ((id !== null && (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)))
     || (stop && id !== stop.id) || (container && container.id !== id)) {
     throw new Error("candidate retirement does not match its original container");
   }
   if (stop && container) assertStoppedContainer(container, stop.id);
   const receipt = retirementFile(candidate.container);
-  const binding = { id, image: candidate.image, revision: candidate.revision };
+  const binding = { container: candidate.container, id, image: candidate.image, revision: candidate.revision };
   if (!prior) writeJsonDurably(receipt, { ...binding, retired: false });
-  if (container) {
-    await command(["docker", "container", "rm", ...(stop ? [] : ["-f"]), container.id], { timeoutMs: PROBE_TIMEOUT_MS });
-  }
+  if (container) await removeViewerContainer(container.id, !stop);
   if (!retainedImages?.has(candidate.image)) {
     try { await command(["docker", "image", "rm", candidate.image]); } catch { /* another retained release may use this image */ }
     await removeCandidateGateImage(candidate.image);
@@ -734,24 +765,51 @@ async function retireRelease(candidate: Omit<ViewerReleaseIdentity, "endpoint">,
 
 async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
   if (releases.length === 0) throw new Error("at least one retained release is required");
-  const output = await command(["docker", "container", "ls", "-a", "--filter", "label=dev.live-log-viewer.managed=1", "--format", "{{.Names}}"]);
-  const containers = output.split("\n").map((item) => item.trim()).filter(Boolean);
+  const output = await command(["docker", "container", "ls", "-a", "--no-trunc", "--filter", "label=dev.live-log-viewer.managed=1", "--format", "{{.ID}} {{.Names}}"]);
+  const containers = new Map<string, string>();
+  for (const row of output.split("\n").filter(Boolean)) {
+    const match = /^([a-f0-9]{64}) ([\w.-]+)$/.exec(row);
+    if (!match) throw new Error("Docker returned an invalid managed container identity");
+    containers.set(match[2]!, match[1]!);
+  }
+  const keep = releases.map(item => item.container);
   const retainedImages = new Set(releases.map((item) => item.image));
-  for (const container of obsoleteManagedViewerContainers(containers, releases.map((item) => item.container))) {
+  // A lost removal reply or an interrupted adapter may leave only the
+  // receipt. Finish the artifacts after confirming the original ID is gone.
+  const evidence = path.dirname(retirementFile(releases[0]!.container));
+  if (fs.statSync(evidence, { throwIfNoEntry: false })) {
+    for (const file of fs.readdirSync(evidence)) {
+      if (!/^[a-f0-9]{24}\.retirement\.json$/.test(file)) continue;
+      const pending = JSON.parse(fs.readFileSync(path.join(evidence, file), "utf8"));
+      const name = pending?.container;
+      if (pending?.retired !== false || typeof name !== "string" || !/^[\w.-]+$/.test(name)
+        || path.basename(retirementFile(name)) !== file || keep.includes(name) || containers.has(name)) continue;
+      const prior = readRetirement(name);
+      if (!prior || prior.retired || (prior.id && await containerExists(prior.id))) continue;
+      await retireRelease({ container: name, image: prior.image, revision: prior.revision }, retainedImages);
+    }
+  }
+  for (const container of obsoleteManagedViewerContainers([...containers.keys()], keep)) {
+    const id = containers.get(container)!;
     // A health refusal may have reached its terminal write even though
     // Docker removal failed. Only resume cleanup for the original ID.
     const retirement = readRetirement(container);
     if (retirement) {
-      if (!retirement.retired && retirement.id
-        && (await command(["docker", "container", "inspect", "--format", "{{.Id}}", container])) === retirement.id) {
+      if (!retirement.retired && retirement.id === id) {
         await retireRelease({ container, image: retirement.image, revision: retirement.revision }, retainedImages);
       }
       continue;
     }
     const stop = readManagedStop(stopFile(container, "rollback"));
-    if (stop && (await command(["docker", "container", "inspect", "--format", "{{.Id}}", container])) !== stop.id) continue;
-    const image = await command(["docker", "container", "inspect", "--format", "{{.Config.Image}}", container]);
-    await command(stop ? ["docker", "container", "rm", stop.id] : ["docker", "container", "rm", "-f", container]);
+    const artifactId = artifactContainerId(container);
+    if ((artifactId !== undefined && artifactId !== id) || (stop && stop.id !== id)) continue;
+    const image = await command(["docker", "container", "inspect", "--format", "{{.Config.Image}}", id]);
+    if (artifactId || stop) {
+      const revision = await command(["docker", "container", "inspect", "--format", '{{index .Config.Labels "dev.live-log-viewer.revision"}}', id]);
+      await retireRelease({ container, image, revision, artifactEvidence: !!artifactId }, retainedImages);
+      continue;
+    }
+    await removeViewerContainer(id, true);
     fs.rmSync(composeConfigFile(container), { force: true });
     fs.rmSync(artifactFile(container), { force: true });
     fs.rmSync(handoffFile(container), { force: true });
