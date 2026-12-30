@@ -2646,7 +2646,8 @@ test("an undecided predecessor row is held out of adoption, listed by the deferr
 });
 
 test.each([
-  "succeeds", "fails", "replaces the deferral", "adds a held row", "sees a changed stamp", "is aborted", "resumes then aborts",
+  "succeeds", "fails", "replaces the deferral", "adds a held row", "replaces during the read",
+  "sees a changed stamp", "changes before claim", "changes during claim", "is aborted", "resumes then aborts",
 ] as const)("restart cut cap while a pending pass %s", async outcome => {
   const start = Date.parse("2026-11-17T12:00:00Z");
   setSystemTime(start);
@@ -2660,7 +2661,10 @@ test.each([
     engine: "claude", sessionId, status: "live", turn: "busy", activeTurnRef: "held-turn",
     transcriptRecords: recentClaudeRecords("tool-call"), transcriptSuffix: "\n{\"type\":\"assist",
   });
-  const replace = outcome === "replaces the deferral" || outcome === "adds a held row" || outcome === "sees a changed stamp";
+  const changesAtClaim = outcome === "changes before claim" || outcome === "changes during claim";
+  const addPeer = outcome === "adds a held row" || outcome === "replaces during the read"
+    || outcome === "sees a changed stamp" || changesAtClaim;
+  const replace = outcome === "replaces the deferral" || addPeer;
   const peer = ["f6000000", "0000", "4000", "8000", "000000000002"].join("-");
   const lifetime = new AbortController();
   const ledger = createFakeDeliveryLedger();
@@ -2670,6 +2674,9 @@ test.each([
   const send = spyOn(host, "send");
   const timers: { run: () => void | Promise<void>; delay: number }[] = [];
   const release = Promise.withResolvers<void>();
+  const resumeRead = Promise.withResolvers<void>();
+  let pausedRead = false, claimAttempted = false;
+  let open: { mockRestore(): void } | undefined;
   let passes = 0, adoptions = 0, readAtCap = false, requestedPass = false;
   client.startupGeneration = async () => {
     if (++passes === 2) {
@@ -2692,7 +2699,16 @@ test.each([
     adopt: async () => [],
     adoptClaude: (store, options, env, filter, progress, hooks) => adoptClaudeRegistryHosts(
       store, options, { ...env, LLV_STRUCTURED_HOSTS: "1" }, filter, progress,
-      { ...hooks, adoptHost: async () => { adoptions++; return host as never; } }),
+      { ...hooks,
+        adoptHost: async () => { adoptions++; return host as never; },
+        claimHost: async (entry, owner) => {
+          claimAttempted = true;
+          if (outcome === "changes before claim") fs.appendFileSync(artifactPath, "a");
+          const claimed = await hooks!.claimHost!(entry, owner);
+          if (outcome === "changes during claim" && claimed) fs.appendFileSync(artifactPath, "a");
+          return claimed;
+        },
+      }),
   });
   let pending: Promise<unknown> | undefined, probe: void | Promise<void> = undefined;
   try {
@@ -2721,13 +2737,23 @@ test.each([
     } else pending = boot();
     await waitFor(() => passes === 2, 5_000);
     setSystemTime(start + 61_000);
+    if (outcome === "replaces during the read") {
+      const realOpen = fs.promises.open.bind(fs.promises);
+      open = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+        if (args[0] === artifactPath && !pausedRead) {
+          pausedRead = true;
+          await resumeRead.promise;
+        }
+        return realOpen(...args);
+      });
+    }
     probe = timers.shift()!.run();
-    await waitFor(() => requestedPass, 5_000);
+    await waitFor(() => outcome === "replaces during the read" ? pausedRead : requestedPass, 5_000);
     expect(passes).toBe(2);
     expect(restartCutEvidenceHolds(hostKey)).toBe(true);
     expect(send).not.toHaveBeenCalled();
     if (outcome === "is aborted") lifetime.abort();
-    if (outcome === "adds a held row" || outcome === "sees a changed stamp") {
+    if (addPeer) {
       const other = addStructuredRestartConversation(registry, directory, {
         engine: "claude", sessionId: peer, status: "live", turn: "busy", activeTurnRef: "new-turn",
         transcriptRecords: recentClaudeRecords("tool-call"), transcriptSuffix: "\n{\"type\":\"assist",
@@ -2737,6 +2763,7 @@ test.each([
     }
     release.resolve();
     await pending;
+    resumeRead.resolve();
     await probe;
     if (outcome === "is aborted" || outcome === "resumes then aborts") {
       expect(passes).toBe(outcome === "is aborted" ? 2 : 3);
@@ -2753,18 +2780,23 @@ test.each([
       if (outcome === "sees a changed stamp") fs.appendFileSync(artifactPath, "a");
       setSystemTime(Date.now() + delay);
       await timers.shift()!.run();
-      if (outcome === "sees a changed stamp") {
-        expect(restartCutEvidenceHolds(hostKey)).toBe(true);
+      if (addPeer) expect(restartCutEvidenceHolds(`claude:${peer}`)).toBe(true);
+      if (outcome === "sees a changed stamp" || changesAtClaim) {
+        expect(claimAttempted).toBe(changesAtClaim);
         expect(adoptions).toBe(0);
+        expect(registry.snapshot().entries[hostKey]).toMatchObject({
+          claimEpoch: outcome === "changes during claim" ? 4 : 3, claimOwner: null,
+        });
+        expect(restartCutEvidenceHolds(hostKey)).toBe(true);
+        expect(send).not.toHaveBeenCalled();
         expect(timers.map(timer => timer.delay)).toEqual([1_000]);
         return;
       }
-      if (outcome === "adds a held row") expect(restartCutEvidenceHolds(`claude:${peer}`)).toBe(true);
     }
     expect(restartCutEvidenceHolds(hostKey)).toBe(false);
     expect(adoptions).toBe(1);
     expect(passes).toBe(3);
-    expect(timers.map(timer => timer.delay)).toEqual(outcome === "fails" ? [2_000] : outcome === "adds a held row" ? [1_000] : []);
+    expect(timers.map(timer => timer.delay)).toEqual(outcome === "fails" ? [2_000] : addPeer ? [1_000] : []);
     projectHostedRestart(journal, "claude", conversation.id, sessionId, directory, artifactPath);
     await drainHeldDeliveries(conversation.id, {
       deliver: async ({ delivery, path, clientMessageId }) => await deliverHeldStructuredMessage({
@@ -2778,7 +2810,9 @@ test.each([
     expect(ledger.writes).toMatchObject([{ id: operationId, text: "after release" }]);
   } finally {
     release.resolve();
+    resumeRead.resolve();
     await Promise.allSettled([pending, probe]);
+    open?.mockRestore();
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close();
     registry.close();

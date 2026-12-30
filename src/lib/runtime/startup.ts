@@ -3898,11 +3898,14 @@ async function adoptStructuredHostsPass(
   /* A queued message's on-demand recovery waits for these rows as well, until
      the re-probe decides them or reaches its cap. */
   const stamps = recognition.stamps;
-  const admitsPendingWork = (key: string) => {
-    const capped = admitHeldPendingWork?.get(key);
-    return capped !== undefined && capped.value === stamps.get(key)?.value;
+  const admitsPendingWork = (entry: AgentRegistryEntry | undefined) => {
+    if (!entry || !admitHeldPendingWork) return false;
+    const key = sessionKeyId(entry.key);
+    const stamp = stamps.get(key);
+    return stamp !== undefined && admitHeldPendingWork.get(key)?.value === stamp.value
+      && currentRestartCutStamp(stamp, entry) === stamp.value;
   };
-  for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitsPendingWork(key) });
+  for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitsPendingWork(recoveryBoundarySnapshot.entries[key]) });
   const nameUnresolvedRow = (key: string) => {
     const entry = recoveryBoundarySnapshot.entries[key];
     const conversation = registryConversationsForEntryKey(recoveryBoundarySnapshot, key).find(row =>
@@ -3956,7 +3959,7 @@ async function adoptStructuredHostsPass(
     console.error("[structured hosts] restart cut evidence moved after it was decided; holding the row", { key });
     withdrawMovedProposals(key, stamp);
     heldHostKeys.add(key);
-    holdRestartCutRow(key, { admitPendingWork: admitsPendingWork(key) });
+    holdRestartCutRow(key);
     nameUnresolvedRow(key);
     return true;
   };
@@ -4178,7 +4181,7 @@ async function adoptStructuredHostsPass(
         /* The stamp is compared before the claim and again on the claimed
            row, where nothing can write the evidence any more. Once the
            re-probe has reached its cap, pending work takes a held row. */
-        && (!evidenceMoved(entry) || (admitsPendingWork(sessionKeyId(entry.key)) && eligible.pendingWork(entry)))
+        && (!evidenceMoved(entry) || (admitsPendingWork(entry) && eligible.pendingWork(entry)))
         && eligible(entry);
     };
     const rows = await startupStructuredHostEntries(adoptionSnapshot, assertActive);
@@ -5185,6 +5188,10 @@ async function reprobeDeferredStructuredStartup(
   registry: AgentRegistry,
   state: DeferredStructuredStartup,
 ): Promise<void> {
+  // A full pass can replace this probe during either evidence read. Mark
+  // only the rows due now. A changed stamp loses its pending admission.
+  const atCap = state.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS;
+  if (atCap) for (const stamp of state.held.values()) stamp.cap ??= "pending";
   let unchanged = true;
   try {
     if (state.conversationIds.size > 0 || state.fencedReceipts > 0) {
@@ -5209,14 +5216,8 @@ async function reprobeDeferredStructuredStartup(
     }
   }
   if (dependencies.signal?.aborted || deferredStartup !== state) return;
-  const atCap = state.held.size > 0 && !held.moved && state.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS;
-  // Mark the stamps before waiting so a replacement can take over the probe.
-  if (atCap) {
-    for (const stamp of state.held.values()) {
-      if (!stamp.cap || held.queuedDelivery) stamp.cap = "pending";
-    }
-  }
-  const admitPendingWork = [...state.held.values()].some(stamp => stamp.cap === "pending");
+  const admitPendingWork = [...state.held.values()].some(stamp =>
+    stamp.cap === "pending" || (stamp.cap === "admitted" && atCap && held.queuedDelivery));
   if (unchanged && !held.decidable && !admitPendingWork && state.retryHostKeys.size === 0) {
     state.delayMs = held.moved
       ? DEFERRED_STARTUP_REPROBE_INITIAL_MS
