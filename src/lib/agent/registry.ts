@@ -107,6 +107,7 @@ import {
   staleUndeliverableHeldDeliveryIds, uncertainDeliveryPastGrace, type AccountLivenessOptions,
 } from "./accountLiveness";
 import { loadSpawnNestingPolicy } from "./nestingPolicy";
+import { readOnlyRoleProfile } from "./readOnlyRole";
 import {
   SpawnAdmissionError,
   isSpawnDeniedRole,
@@ -208,6 +209,10 @@ export interface TmuxHostEvidence {
 }
 
 export interface StructuredHostColumns {
+  /** Stable launcher installation identity, retained around a launcher restart. */
+  installId?: string;
+  /** Detached transport helpers whose lifetime follows the native host. */
+  supportProcesses?: readonly ProcessIdentity[];
   viewerMcp?: ViewerMcpObservation;
   exitProcess?: ProcessIdentity;
   signalDomain?: AgentSignalDomain;
@@ -3473,6 +3478,8 @@ function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
   }
   return {
     kind: host.kind,
+    ...(typeof host.installId === "string" && /^[a-f0-9]{16}$/.test(host.installId) ? { installId: host.installId } : {}),
+    ...(host.supportProcesses?.length ? { supportProcesses: normalizeStructuredTerminationSurvivors(host.supportProcesses) } : {}),
     ...(host.viewerMcp !== undefined ? { viewerMcp: normalizeViewerMcpObservation(host.viewerMcp) } : {}),
     ...(host.exitProcess ? { exitProcess: host.exitProcess } : {}),
     ...(signalDomain ? { signalDomain } : {}),
@@ -10161,9 +10168,12 @@ export class AgentRegistry {
         parentConversationId,
       });
       const currentProfile = existingConversation?.generations.at(-1)?.launchProfile;
-      const profile = input.purpose === "resume-successor" && currentProfile
-        ? mergeResumeLaunchProfile(currentProfile, requestedProfile)
-        : requestedProfile;
+      /* A role's read-only boundary is recorded with every launch and every
+         resume, before a host reads the profile. */
+      const profile = readOnlyRoleProfile(existingConversation?.agentRole ?? role, input.engine,
+        input.purpose === "resume-successor" && currentProfile
+          ? mergeResumeLaunchProfile(currentProfile, requestedProfile)
+          : requestedProfile);
       /* Reviewer/verifier conversations never regain native multi-agent
          tooling (#393): the sticky-true resume merge and any historically
          corrupted profile are both overridden here, so restart adoption and
@@ -10503,6 +10513,13 @@ export class AgentRegistry {
       if (receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner)) {
         return { claimed: false, receipt: clone(receipt) };
       }
+      // A previous release may have queued both copies before role restrictions
+      // existed. Apply them atomically before handing either copy to a new owner.
+      const queued = receipt.queuedPinnedSpawn;
+      if (queued) {
+        receipt.launchProfile = readOnlyRoleProfile(receipt.agentRole, receipt.engine, receipt.launchProfile);
+        queued.spec.launchProfile = readOnlyRoleProfile(receipt.agentRole, receipt.engine, queued.spec.launchProfile);
+      }
       receipt.admissionOwner = captureProcessIdentity(process.pid);
       return { claimed: true, receipt: clone(receipt) };
     });
@@ -10537,6 +10554,10 @@ export class AgentRegistry {
       // Queue release restores the spec, so keep that same admitted profile.
       if (receipt.launchProfile.startContext) {
         normalized.spec.launchProfile = { ...receipt.launchProfile, title: normalized.spec.launchProfile.title };
+      }
+      // The queued spec becomes the recorded profile once the launch leaves the queue.
+      if (normalized.spec.launchProfile) {
+        normalized.spec.launchProfile = readOnlyRoleProfile(receipt.agentRole, receipt.engine, normalized.spec.launchProfile);
       }
       receipt.queuedPinnedSpawn = normalized;
       if (receipt.operatorLaunchWake?.state === "reserved") receipt.operatorLaunchWake.state = "pending";
@@ -12178,6 +12199,7 @@ export class AgentRegistry {
     conversationId: ViewerConversationId,
     key: SessionKey,
     expected?: Readonly<{ process: ProcessIdentity; claimEpoch: number }>,
+    explicitKillEpoch?: number | null,
   ): false | "current" | "predecessor" {
     return this.mutate((file) => {
       const conversation = file.conversations[conversationId];
@@ -12194,10 +12216,20 @@ export class AgentRegistry {
       const retainedSurvivors = entry?.structuredTerminationSurvivors ?? [];
       const domain = entry?.structuredHost?.signalDomain;
       const staleStructuredWrapper = structuredProcess !== null && !this.ownerAlive(structuredProcess);
+      // A wrapper can exit between recording its exit and releasing its
+      // writer. Only an explicit kill admitted for this same epoch may retire
+      // that orphan, with independent proof for both recorded processes.
+      const exit = entry?.structuredHost?.exitProcess ?? entry?.hostExitProcess;
+      const owner = entry?.claimOwner && structuredClaimIdentity(entry.claimOwner);
+      const exitedWriter = explicitKillEpoch != null && entry?.claimEpoch === explicitKillEpoch
+        && !structuredProcess && exit && processIdentityStatus(exit) === "dead"
+        && owner && processIdentityStatus(owner) === "dead";
       if (!conversation
         || conversation.engine !== key.engine
         || !conversation.generations.some((generation) => generation.id === key.sessionId)
         || !entry
+        || (explicitKillEpoch !== undefined && (entry.claimEpoch !== explicitKillEpoch
+          || !structuredProcess && exit && processIdentityStatus(exit) !== "dead"))
         || (expected && (!structuredProcess
           || !sameRecordedProcessIdentity(structuredProcess, expected.process)
           || entry.claimEpoch !== expected.claimEpoch
@@ -12206,11 +12238,12 @@ export class AgentRegistry {
         || retainedSurvivors.length > 0
         || (domain && [domain.monitor, domain.bubblewrap, domain.init, domain.native].some(identity => processIdentityStatus(identity) !== "dead"))
         || (structuredProcess !== null && !staleStructuredWrapper)
-        || (entry.claimOwner && !staleStructuredWrapper)
+        || (entry.claimOwner && !staleStructuredWrapper && !exitedWriter)
         || (!staleStructuredWrapper && entry.status !== "dead" && entry.status !== "unhosted")) return false;
       const replacement = {
         ...entry,
         host: null,
+        hostExitProcess: entry.structuredHost?.exitProcess ?? structuredProcess ?? entry.hostExitProcess,
         structuredHost: domain ? { ...entry.structuredHost!, endpoint: "stdio:released", process: null, activeTurnRef: null,
           pendingAttention: [], activeFlags: [], signalDomain: { ...domain, retired: true as const } } : null,
         status: "dead" as const,
@@ -13194,6 +13227,12 @@ export class AgentRegistry {
       canonicalConversationId: id => resolveConversationAlias(file, id),
       conversation: id => file.conversations[resolveConversationAlias(file, id)] ?? null,
     }), { skipColdKeyInitialization: true });
+  }
+
+  /** Every id this conversation is known by, its canonical one included, read
+      through the alias index: the cost is this conversation's own aliases. */
+  conversationIdentities(id: ViewerConversationId): readonly ViewerConversationId[] {
+    return this.readKeyed(file => conversationIdentities(file, id), { skipColdKeyInitialization: true });
   }
 
   canonicalConversationId(id: ViewerConversationId): ViewerConversationId {

@@ -84,7 +84,7 @@ test.each([
   };
   const stop = () => action === "close"
     ? closeAndDrain(ordinaryId, { action: "close" }, f.h.ports)
-    : patchPipeline(ordinaryId, { action: "pause", reason: "Hold requested work" }, f.h.ports);
+    : patchPipeline(ordinaryId, { action: "pause", stopNow: true, reason: "Hold requested work" }, f.h.ports);
   expect((await stop()).error).toBeUndefined();
   const stopped = loadPipelines().find(lane => lane.id === ordinaryId)!;
   if (action === "close") {

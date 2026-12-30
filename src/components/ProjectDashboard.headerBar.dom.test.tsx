@@ -437,13 +437,19 @@ test("the bar holds no view switch: the Board is the one desktop view", async ()
   expect(groups).toEqual(["where", "status", "find", "create", "trail", "panels", "more"]);
 });
 
-test("the recent agents are the panel group's last segment: an icon with its name, and the list under it", async () => {
+const panelSegments = (panels: Element) => Array.from(panels.children).map((child) =>
+  child.hasAttribute("data-orchestrator-toggle") ? "orchestrator"
+    : child.hasAttribute("data-bar-recent") ? "recent"
+      : child.hasAttribute("data-board-timeline-toggle") ? "timeline" : child.tagName,
+);
+
+test("the recent agents open their list from a named icon between Orchestrator and Timeline", async () => {
   const host = mount();
   expect(await waitFor(() => host.querySelector("[data-kanban-board]") !== null)).toBe(true);
   await settle();
 
   const panels = bar(host).querySelector('[data-bar-group="panels"]') as HTMLElement;
-  expect(Array.from(panels.children).map((child) => child.hasAttribute("data-orchestrator-toggle") ? "orchestrator" : child.hasAttribute("data-bar-recent") ? "recent" : child.tagName)).toEqual(["orchestrator", "recent"]);
+  expect(panelSegments(panels)).toEqual(["orchestrator", "recent", "timeline"]);
   const toggle = panels.querySelector("[data-bar-recent-toggle]") as HTMLElement;
   /* A quiet icon: no words in the row, its name in the tooltip and for assistive technology. */
   expect(text(toggle)).toBe("");
@@ -822,7 +828,7 @@ test("no Tasks panel control in the row and no task panel on the board, even whe
     await settle();
     const inBar = bar(host);
     expect(inBar.querySelector("[data-task-panel-toggle]")).toBeNull();
-    expect(Array.from((inBar.querySelector('[data-bar-group="panels"]') as HTMLElement).children).map((child) => child.hasAttribute("data-orchestrator-toggle") ? "orchestrator" : child.hasAttribute("data-bar-recent") ? "recent" : child.tagName)).toEqual(["orchestrator", "recent"]);
+    expect(panelSegments(inBar.querySelector('[data-bar-group="panels"]')!)).toEqual(["orchestrator", "recent", "timeline"]);
     expect(host.querySelector("[data-task-panel], .kb-aside")).toBeNull();
     expect(text(inBar)).not.toContain(en["tasks.panelTitle"]);
     expect(inBar.hasAttribute("data-bar-wrap")).toBe(false);

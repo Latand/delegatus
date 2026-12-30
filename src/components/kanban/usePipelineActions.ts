@@ -10,7 +10,7 @@ import { stageNames } from "./PipelineSection";
 import type { Pipeline } from "@/lib/pipelines/types";
 
 import { isStageChanged, predictedPauseResume, type PipelinePorts } from "./pipelinePorts";
-import { actionObserved, pipelineActionOptions, type PipelineActionKind } from "./stagesModel";
+import { actionObserved, pipelineActionOptions, runningPauseTarget, type PipelineActionKind } from "./stagesModel";
 
 /**
  * Pipeline actions from the board (#1695 K5b) over `PATCH /api/pipelines/:id`.
@@ -51,6 +51,7 @@ export interface PipelineActionIntent {
   /** The card's title, for receipts. */
   title: string;
   action: PipelineActionKind;
+  stopNow?: boolean;
   /** Retry and skip: the stage the operator chose, as the pipeline showed it. */
   stageId: string | null;
   stageName: string | null;
@@ -102,7 +103,7 @@ export function usePipelineActions(ports: PipelinePorts, show: Show, t: TFunctio
     let predicted = intent.pipeline && !recheck ? predictedPauseResume(intent.pipeline, action) : null;
     if (predicted) inflight.current.add(pipelineId);
     else busy(pipelineId, action);
-    const label = (stage: string | null) => t(`kanban.pipelineAct.label.${action}`, { stage: stage ?? "" });
+    const label = (stage: string | null) => t(intent.stopNow ? "kanban.pipelineAct.stopNow" : `kanban.pipelineAct.label.${action}`, { stage: stage ?? "" });
     void (async () => {
       const stageName = intent.stageName;
       const stageBound = STAGE_BOUND.has(action);
@@ -129,13 +130,15 @@ export function usePipelineActions(ports: PipelinePorts, show: Show, t: TFunctio
           return;
         }
       }
+      const stop = intent.stopNow && intent.pipeline && runningPauseTarget(intent.pipeline);
       const result = await ports.patch(pipelineId, stageBound
         ? { action, expectedStageId: intent.stageId ?? "", ...(intent.expectedAttempt !== null ? { expectedAttempt: intent.expectedAttempt } : {}) }
         : action === "continue-review"
           ? { action, addRounds: 1, expectedRevision: revision ?? "", clientRequestId: intent.requestId ?? mintRequestId() }
           : action === "accept-head"
             ? { action, expectedRevision: revision ?? "", clientRequestId: intent.requestId ?? mintRequestId() }
-            : { action }, predicted ?? undefined);
+            : action === "pause" && stop ? { action, stopNow: true, ...stop }
+              : { action }, predicted ?? undefined);
       busy(pipelineId, null);
       if (result.ok) {
         /* For retry and skip the engine checked this stage and attempt before acting. */
@@ -167,7 +170,7 @@ export function usePipelineActions(ports: PipelinePorts, show: Show, t: TFunctio
   check.current = (intent) => {
     const { pipelineId, title, action, stageId, stageName } = intent;
     const again = { label: t("kanban.pipelineAct.checkAgain"), run: () => check.current(intent) };
-    const label = t(`kanban.pipelineAct.label.${action}`, { stage: stageName ?? "" });
+    const label = t(intent.stopNow ? "kanban.pipelineAct.stopNow" : `kanban.pipelineAct.label.${action}`, { stage: stageName ?? "" });
     void ports.read(pipelineId).then((read) => {
       const now = read?.pipeline;
       if (now && actionObserved(action, stageId, now)) show(t(`kanban.pipelineAct.observed.${action}`, { title, stage: stageName ?? "" }));

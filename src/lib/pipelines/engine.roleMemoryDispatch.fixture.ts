@@ -39,13 +39,15 @@ export async function ownedIdleChild() {
   return child;
 }
 
-export async function fixture(name: string, sqliteWriterDeadlineMs?: number, engine: "codex" | "claude" = "codex") {
+export async function fixture(name: string, sqliteWriterDeadlineMs?: number, engine: "codex" | "claude" = "codex", critic = false) {
   setSystemTime(new Date("2026-11-03T12:00:00Z"));
   let sequence = 0;
   const ids = spyOn(crypto, "randomUUID").mockImplementation(() => `00000000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`);
   cleanups.push(() => ids.mockRestore());
   const h = harness();
-  const lane = await create(h.ports, [{ id: "plan", kind: "run", role: { roleId: "builder" }, engine,
+  if (critic) h.ports.roleLookup = (await import("./roles")).pipelineRoleLookup;
+  const lane = await create(h.ports, critic ? [{ id: "plan", kind: "run", role: { roleId: "visual-critic" }, prompt: "Check the frames",
+    next: null }] as never : [{ id: "plan", kind: "run", role: { roleId: "builder" }, engine,
     ...(engine === "claude" ? { model: "fable" } : {}),
     access: "read-only", prompt: "Build safely", next: null }] as never);
   // Hold dispatch when the reservation appears, even on the provisioning tick.

@@ -26,7 +26,7 @@ import { pastAttemptLabel, pastAttemptState, pastAttemptTone, pipelineTitle } fr
 import { laneState } from "../kanban/cardState";
 import { laneAnswerItems, menuAnswers } from "../kanban/laneAnswerMenu";
 import { browserPipelinePorts, type PipelinePorts } from "../kanban/pipelinePorts";
-import { currentStageId, pipelineActionOptions, shownAttempt, type PipelineActionKind } from "../kanban/stagesModel";
+import { currentStageId, pipelineActionOptions, runningPauseTarget, shownAttempt, type PipelineActionKind } from "../kanban/stagesModel";
 import { usePipelineActions, type PipelineActionIntent } from "../kanban/usePipelineActions";
 import { stageConversationFile } from "../pipelines/cloudConversation";
 import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
@@ -220,7 +220,7 @@ export function useClosingPipelines(store: PendingPipelineActs = pendingPipeline
     spent review budget are not here: they are inside the stage they are
     about (§3.13). */
 export interface MobilePipelineActionSpec {
-  key: "pause" | "resume" | "archive";
+  key: "pause" | "stopNow" | "resume" | "archive";
   action: PipelineActionKind;
 }
 
@@ -232,7 +232,10 @@ export function mobilePipelineActions(pipeline: Pipeline): MobilePipelineActionS
   const specs: MobilePipelineActionSpec[] = [];
   for (const option of pipelineActionOptions(pipeline)) {
     if (option.refusal) continue;
-    if (option.action === "pause") specs.push({ key: "pause", action: "pause" });
+    if (option.action === "pause") {
+      specs.push({ key: "pause", action: "pause" });
+      if (runningPauseTarget(pipeline)) specs.push({ key: "stopNow", action: "pause" });
+    }
     if (option.action === "resume") specs.push({ key: "resume", action: "resume" });
   }
   specs.push({ key: "archive", action: "close" });
@@ -241,6 +244,7 @@ export function mobilePipelineActions(pipeline: Pipeline): MobilePipelineActionS
 
 const ACTION_ICON = {
   pause: Pause,
+  stopNow: CircleX,
   resume: Play,
   /* Labelled «Close lane» (#1671): the row names what it does, which is stop
      the lane's agents. */
@@ -311,7 +315,7 @@ export function usePhonePipelineActs({ ports, acts, onClosed }: {
     /** The act this page sent or holds for the lane, until it is answered. */
     acting: (pipeline: Pipeline): PipelineActionKind | null => actions.acting.get(pipeline.id) ?? (pending?.pipelineId === pipeline.id ? pending.action : null),
     held: (pipeline: Pipeline): boolean => pending?.pipelineId === pipeline.id,
-    start: (pipeline: Pipeline, action: PipelineActionKind): void => actions.start(intent(pipeline, action)),
+    start: (pipeline: Pipeline, action: PipelineActionKind, stopNow = false): void => actions.start({ ...intent(pipeline, action), stopNow }),
     closeLane,
     answer,
   };
@@ -605,12 +609,12 @@ export function MobilePipelineScreen({
                   key={spec.key}
                   icon={<Icon className="h-[18px] w-[18px]" aria-hidden />}
                   label={t(`mobile2.pipeline.${spec.key}`)}
-                  danger={spec.key === "archive"}
+                  danger={spec.key === "archive" || spec.key === "stopNow"}
                   disabled={Boolean(acting)}
                   onSelect={() => {
                     close();
                     if (spec.key === "archive") lane.closeLane(pipeline);
-                    else lane.start(pipeline, spec.action);
+                    else lane.start(pipeline, spec.action, spec.key === "stopNow");
                   }}
                   attrs={{ "data-mobile2-pipeline-action": spec.key, "data-mobile2-pipeline-patch": spec.action }}
                 />

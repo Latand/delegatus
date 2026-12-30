@@ -33,7 +33,9 @@ import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
+import { parseSqliteJson } from "@/lib/sqliteReadAttribution";
+import { openArchivePredicate } from "@/lib/state/pipelineControllerSchedule";
+import { sharedStateReadonlyDatabase, initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -967,7 +969,7 @@ function cachedPipelines(): readonly Pipeline[] {
     pass `loadPipelines` uses, so a projection overlay can never write into the
     cache. */
 export function loadPipelinesForProjection(onSource?: (source: Pipeline) => void): Pipeline[] {
-  return cachedPipelines().map((pipeline) => {
+  return boardPipelines(cachedPipelines()).map((pipeline) => {
     onSource?.(pipeline);
     return withDeliveryPublicationDetail(cloneLoadedPipeline(pipeline));
   });
@@ -998,6 +1000,34 @@ export function withDeliveryPublicationDetail(pipeline: Pipeline): Pipeline {
 const pipelineProjectKeys = new WeakMap<readonly Pipeline[], { aliases: string; projects: ReadonlySet<string> }>();
 export function loadPipelinesForList(): readonly Pipeline[] {
   return registerPipelineProjects(cachedPipelines());
+}
+
+// Keep controller and history walks on their original collections. Only
+// board readers supplement the hot generation with visible unfinished rows.
+const boardGenerations = new WeakMap<readonly Pipeline[], { revision: number; rows: readonly Pipeline[] }>();
+export function loadBoardPipelines(): readonly Pipeline[] {
+  return registerPipelineProjects(boardPipelines(cachedPipelines()));
+}
+
+function boardPipelines(hot: readonly Pipeline[]): readonly Pipeline[] {
+  const archive = archiveStore();
+  const revision = archive.revision();
+  const held = boardGenerations.get(hot);
+  if (held?.revision === revision) return held.rows;
+  const db = sharedStateReadonlyDatabase(archive.filename);
+  const extra: Pipeline[] = [];
+  let active: Set<string> | undefined;
+  for (const row of db.query<{ row_key: string; value_json: string }, []>(
+    `SELECT row_key,value_json FROM state_rows WHERE ${openArchivePredicate}`,
+  ).iterate()) {
+    active ??= new Set(hot.map(lane => lane.id));
+    if (active.has(row.row_key)) continue;
+    const lane = decodePipeline(parseSqliteJson(row.value_json, db), "pipelines_archive");
+    if (lane) extra.push(lane);
+  }
+  const rows = extra.length ? [...hot, ...extra] : hot;
+  boardGenerations.set(hot, { revision, rows });
+  return rows;
 }
 
 function registerPipelineProjects(pipelines: readonly Pipeline[], snapshot = projectAliasSnapshot()): readonly Pipeline[] {

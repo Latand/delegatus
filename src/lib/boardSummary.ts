@@ -5,6 +5,7 @@ import type { PrototypeReviewNotice } from "./prototypeReview/types";
 import { setFingerprint } from "./fingerprint";
 import { stageConfigurable } from "./pipelines/stageChip";
 import { laneStopKind } from "./pipelines/laneStop";
+import { settledPublicationForHead } from "./pipelines/publicationEvidence";
 import { DONE_TASK_BOARD_RETENTION_MS } from "./tasks/boardVisibility";
 import { withTaskCompletion } from "./tasks/completion";
 import { admissionKeys, isSeatConversation, seatAssignment, seatOnlyTask, type SeatRefs } from "./tasks/groupHide";
@@ -289,6 +290,7 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?:
          Any other text is empty here, which tells the report line there is one to read. */
       summary: !entry.summary ? null : pipeline.state === "needs_decision" && entry.status === "needs_decision" ? entry.summary : "" })) } : {}),
     ...(projectedDelivery !== undefined ? { delivery: projectedDelivery } : {}),
+    ...(pipeline.state === "completed" && settledPublicationForHead(pipeline, pipeline.lastPassedCommit) ? { boardPublishedHead: pipeline.lastPassedCommit } : {}),
     ...(boardRevision ? { boardRevision } : {}),
     ...(linked && Object.keys(linked).length ? { boardLinkedTaskIds: linked } : {}),
     omitted: { texts: true },

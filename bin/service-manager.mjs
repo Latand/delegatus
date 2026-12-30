@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 
 export const SERVICE_NAME = "delegatus.service";
@@ -64,7 +64,10 @@ export function serviceCommand(command, args, { env = process.env, signal, timeo
     signal?.addEventListener("abort", abort, { once: true });
     const collect = (chunk, output) => {
       bytes += Buffer.byteLength(chunk);
-      if (bytes > 65536) { stop(new Error("Service manager output exceeds the diagnostic bound")); return; }
+      if (bytes > 65536) {
+        stop(Object.assign(new Error("Service manager output exceeds the diagnostic bound"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }));
+        return;
+      }
       if (output) stdout += chunk; else stderr += chunk;
     };
     child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
@@ -72,10 +75,54 @@ export function serviceCommand(command, args, { env = process.env, signal, timeo
     child.stderr.on("data", chunk => collect(chunk, false));
     child.stdout.on("error", stop); child.stderr.on("error", stop);
     child.once("error", error => { failure ??= error; });
-    child.once("close", code => {
+    child.once("close", (code, exitSignal) => {
       clearTimeout(timer); signal?.removeEventListener("abort", abort);
       if (failure) reject(failure);
-      else resolve({ code: code ?? 1, stdout, stderr });
+      // The client died before it reported. A job it submitted still runs.
+      else if (exitSignal || code === null) reject(Object.assign(new Error("Service manager client was interrupted"), { killed: true, signal: exitSignal }));
+      else resolve({ code, stdout, stderr });
     });
   });
+}
+
+/** Whether the service manager runs this process as a login service. launchd
+ * is the parent of its own job and names it; the name alone is inherited by
+ * everything the job starts.
+ * @param {{ platform?: string, env?: Record<string, string | undefined>, ppid?: number }} [input]
+ */
+export function launchdOwned({ platform = process.platform, env = process.env, ppid = process.ppid } = {}) {
+  return platform === "darwin" && env.XPC_SERVICE_NAME === AGENT_NAME && ppid === 1;
+}
+
+/** Why the service manager is sending this launcher TERM: `restart` for a
+ * restart job on its unit, `stop` for a stop job, `null` when no job of the
+ * manager concerns it (a foreground launcher, `kill`, `delegatus stop --all`).
+ * systemd keeps the job type through the whole stop phase of a restart. The
+ * unit is found by its main process: this launcher, or the bootstrap that
+ * started it and forwards the signal. An unanswered question from a process
+ * systemd started itself is `unknown`.
+ * @param {{ env?: NodeJS.ProcessEnv, pid?: number, ppid?: number }} [input]
+ * @returns {"restart" | "stop" | "unknown" | null}
+ */
+export function systemdTermination({ env = process.env, pid = process.pid, ppid = process.ppid } = {}) {
+  if (process.platform !== "linux" || !env.INVOCATION_ID) return null;
+  const unanswered = [String(pid), String(ppid)].includes(env.SYSTEMD_EXEC_PID ?? "") ? "unknown" : null;
+  // MANAGERPID is set only by a user manager.
+  const ask = args => {
+    const result = spawnSync("systemctl", [...(env.MANAGERPID ? ["--user"] : []), ...args], { env, encoding: "utf8", timeout: 2_000 });
+    return result.status === 0 && !result.error ? result.stdout : null;
+  };
+  const listed = ask(["list-jobs", "--no-legend", "--no-pager", "--plain"]);
+  if (listed === null) return unanswered;
+  const jobs = new Map(listed.split("\n").map(line => line.trim().split(/\s+/))
+    .filter(([, unit, type]) => unit?.endsWith(".service") && type).map(([, unit, type]) => [unit, type]));
+  if (!jobs.size) return null;
+  const shown = ask(["show", "--property=Id", "--property=MainPID", "--", ...jobs.keys()]);
+  if (shown === null) return unanswered;
+  for (const block of shown.split("\n\n")) {
+    const main = Number(/^MainPID=(\d+)$/m.exec(block)?.[1]);
+    const type = jobs.get(/^Id=(.+)$/m.exec(block)?.[1] ?? "");
+    if (type && main > 1 && (main === pid || main === ppid)) return type === "stop" ? "stop" : "restart";
+  }
+  return null;
 }

@@ -24,15 +24,24 @@ export class HostedRateLimit extends HostedCloudError {
   constructor(message: string, category: HostedCloudFailure, readonly retryAfterMs: number | null) { super(message, category, true); }
 }
 
-/** The account is signed in as somebody else than when the task was submitted. */
+/** The account is signed in as somebody else than when the task was submitted.
+ * `sender` is the digest of whom the provider itself named, where it did. */
 export class HostedLoginChanged extends HostedCloudError {
-  constructor(label: string) { super(`${label} login changed since the task was submitted`, "account-limit", true); }
+  constructor(label: string, readonly sender?: string) { super(`${label} login changed since the task was submitted`, "account-limit", true); }
 }
 
 /** Nothing records which user of the account submitted the task, so no login can be shown to be theirs. */
 export class HostedSubmitterUnknown extends HostedCloudError {
   constructor(label: string) { super(`${label} task has no record of the login that submitted it`, "account-limit", true); }
 }
+
+/** Nobody is signed in to the account now, or its sign-in has expired. */
+export class HostedSignedOut extends HostedCloudError {
+  constructor(label: string) { super(`${label} account is signed out`, "account-limit", true); }
+}
+
+/** The provider answers that the session is not there. Its message and category stay what a refused read already had. */
+export class HostedSessionGone extends HostedCloudError {}
 
 /** One reply was larger than the transport reads; a smaller page may fit. */
 export class HostedReplyTooLarge extends HostedCloudError {

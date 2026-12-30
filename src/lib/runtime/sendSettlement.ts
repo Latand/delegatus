@@ -28,7 +28,7 @@ import {
 } from "@/lib/agent/registry";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { registryHotKeysMatching } from "@/lib/agent/sqliteRegistryStore";
+import { registryHotKeysMatching, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
 import { readConfirmedSendEvidence, type ConfirmedSendEvidence } from "./confirmedSend";
@@ -455,6 +455,32 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
     evidence: "delivery-record",
     ...acknowledged,
   };
+}
+
+/**
+ * What became of a launch's first message, including every retry admitted for
+ * it. A retry settles on its own row while the original keeps its failed
+ * answer, so the original alone cannot prove the instruction is finished.
+ */
+export function firstMessageReceiptFor(file: RegistryFile, launchId: string): SendReceipt | null {
+  const operationId = `spawn_message_${launchId}`;
+  const original = sendReceiptFor(file, operationId);
+  const source = file.deliveryOperationOwners[operationId];
+  if (!original) return null;
+  const conversations = new Set([original.conversationId, source?.conversationId].filter((id): id is ViewerConversationId => !!id));
+  const owners = [...conversations].flatMap(id => registryRowsMatching(file, "deliveryOperationOwners", "conversationId", id));
+  const chain = new Set([operationId]);
+  for (let size = 0; size !== chain.size;) {
+    size = chain.size;
+    for (const owner of owners) if (owner.retryOfOperationId
+      && (chain.has(owner.retryOfOperationId) || !!source && owner.deliveryId === source.deliveryId)) chain.add(owner.command.operationId);
+  }
+  chain.delete(operationId);
+  if (!chain.size) return original;
+  const receipts = [original, ...[...chain].flatMap(id => sendReceiptFor(file, id) ?? [])];
+  return receipts.find(receipt => receipt.state === "in-flight") ?? receipts.find(receipt => receipt.state === "delivered")
+    ?? (original.duplicateRisk || !receipts.some(receipt => receipt.duplicateRisk) ? original
+      : { ...original, duplicateRisk: true, resend: "verify-first" });
 }
 
 /**

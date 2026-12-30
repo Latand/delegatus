@@ -234,13 +234,16 @@ for (const route of ["ordinary", "cleaner"] as const) {
     const lib = dlopen("/usr/lib/libSystem.B.dylib", {
       getrlimit: { args: ["i32", "ptr"], returns: "i32" }, setrlimit: { args: ["i32", "ptr"], returns: "i32" },
     });
+    // Enter the fixture before limiting descriptors. The scan and mutation
+    // fence both run under the limit.
+    const scan = nativeScan(repo);
     const saved = Buffer.alloc(16);
     expect(lib.symbols.getrlimit(8, ptr(saved))).toBe(0);
     const limited = Buffer.from(saved);
     limited.writeBigUInt64LE(BigInt(256));
     try {
       expect(lib.symbols.setrlimit(8, ptr(limited))).toBe(0);
-      const report = await f[route](nativeScan(repo));
+      const report = await f[route](scan);
       expect(report.removed, JSON.stringify(report)).toBe(1);
       expect(attemptMutationCurrent(dirs.map(directory => ({ directory, content: false })), () => {
         fs.symlinkSync(f.directory, path.join(dirs[299]!, "late"));

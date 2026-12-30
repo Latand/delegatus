@@ -412,19 +412,21 @@ test("a failed scan still starts independent sweeps and a later tick recovers", 
     },
     sweepForgeLinks: () => { sweeps.push("forge"); },
     sweepAutoMerge: () => { sweeps.push("merge"); },
+    // One that cannot start holds up neither the ones after it nor the cycle.
+    sweepCloudTranscripts: () => { sweeps.push("cloud"); throw new Error("fixture cloud sweep failure"); },
     sweepSpawnNotices: () => { sweeps.push("notice"); },
     publishHeartbeat: (heartbeat) => { heartbeats.push(heartbeat); },
     log: () => {},
   }, { maxPasses: 2 });
 
   await expect(controller.tick()).rejects.toBe(failure);
-  expect(sweeps).toEqual(["forge", "merge", "notice"]);
+  expect(sweeps).toEqual(["forge", "merge", "cloud", "notice"]);
   expect(heartbeats.at(-1)).toMatchObject({ phase: "scan", state: "failed" });
   expect(controller.idle()).toBe(true);
 
   await controller.tick();
   expect(scans).toBe(2);
-  expect(sweeps).toEqual(["forge", "merge", "notice", "forge", "merge", "notice"]);
+  expect(sweeps).toEqual(["forge", "merge", "cloud", "notice", "forge", "merge", "cloud", "notice"]);
   expect(heartbeats.at(-1)).toMatchObject({ phase: "idle", state: "idle" });
 });
 

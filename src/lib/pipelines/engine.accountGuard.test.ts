@@ -65,9 +65,9 @@ test.each(["binding", "credit", "exhausted", "abort"])("%s stops the old host an
   expect(f.h.spawnInputs.at(-1)).toMatchObject({ requestedAccountId: "account-b", requireAccountCapacity: true, cwd: f.lane.worktreeDir });
 });
 
-test("pause stops a running turn; restart keeps it stopped; resume continues on the newly allowed account", async () => {
+test("an immediate pause stops a running turn and resumes on the newly allowed account after restart", async () => {
   const f = await fixture();
-  expect((await patchPipeline(f.lane.id, { action: "pause" }, f.h.ports)).error).toBeUndefined();
+  expect((await patchPipeline(f.lane.id, { action: "pause", stopNow: true }, f.h.ports)).error).toBeUndefined();
   expect(f.current().state).toBe("paused");
   expect(f.current().runs[0]!.attempts[0]!.suspension?.stoppedAt).toBeDefined();
   f.allow(["account-b"]);
@@ -248,8 +248,8 @@ test.each(["account", "recovered pause"] as const)("account guard stops a denied
     f.h.ports.stopStageAgent = async (_target, options) => ({
       outcome: "unconfirmed", operationId: options?.operationId ?? null, detail: "pause remains pending",
     });
-    expect((await patchPipeline(f.lane.id, { action: "pause" }, f.h.ports)).pipeline?.state).toBe("paused");
-    expect((await patchPipeline(f.lane.id, { action: "resume" }, f.h.ports)).pipeline?.state).toBe("running");
+    expect((await patchPipeline(f.lane.id, { action: "pause", stopNow: true }, f.h.ports)).pipeline?.state).toBe("paused");
+    expect((await patchPipeline(f.lane.id, { action: "resume" }, f.h.ports)).pipeline?.state).toBe("paused");
     expect(f.current().runs[0]!.attempts[0]!.suspension?.reason).toBe("pause");
   }
   const requestedAt = f.h.ports.now();
@@ -700,4 +700,43 @@ test("a stage moved to Claude before it starts launches on Claude with no Codex 
     expect(role).toMatchObject({ engine: "claude", model: "opus", effort: "high" });
     for (const key of ["serviceTier", "serviceTierSource", "preferredServiceTier"] as const) expect(role[key as keyof typeof role]).toBeUndefined();
   }
+});
+
+test("a paused and resumed account stop keeps one withdrawal key and reaches a decision", async () => {
+  const f = await fixture();
+  expect((await patchPipeline(f.lane.id, { action: "override-stage", stageId: "build", account: null }, f.h.ports)).error).toBeUndefined();
+  f.allow(["account-b"]);
+  const keys = new Set<string>();
+  let confirmed = false;
+  f.h.ports.invalidateProviderContinuation = async (_id, owner) => {
+    keys.add(owner!.key);
+    if (!confirmed) throw new Error("provider withdrawal awaits a confirmed receipt");
+  };
+  await tickPipelines([], f.h.ports);
+  const stopped = f.current().runs[0]!.attempts[0]!.suspension!;
+  expect(stopped).toMatchObject({ reason: "account", stoppedAt: expect.any(String) });
+  f.h.advanceWallClock(5_000);
+  await patchPipeline(f.lane.id, { action: "pause" }, f.h.ports);
+  f.h.advanceWallClock(5_000);
+  expect((await patchPipeline(f.lane.id, { action: "resume" }, f.h.ports)).pipeline?.state).toBe("paused");
+  for (let n = 0; n < 2; n++) {
+    await tickPipelines([], { ...f.h.ports });
+    expect(f.current().state).toBe("paused");
+    f.h.advanceWallClock(20_000);
+  }
+  f.h.advanceWallClock(21_000);
+  await tickPipelines([], { ...f.h.ports });
+  const parked = f.current();
+  expect(parked).toMatchObject({ state: "needs_decision", pausedState: null });
+  expect(parked.runs[0]!.attempts).toHaveLength(1);
+  expect(parked.runs[0]!.attempts[0]).toMatchObject({ launchId: f.attempt.launchId,
+    suspension: { requestedAt: stopped.requestedAt, stoppedAt: stopped.stoppedAt } });
+  expect(keys.size).toBe(1);
+  await tickPipelines([], { ...f.h.ports });
+  expect(f.current().state).toBe("needs_decision");
+  confirmed = true;
+  expect((await patchPipeline(f.lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, f.h.ports)).error).toBeUndefined();
+  expect(keys.size).toBe(1);
+  expect(f.current().runs[0]!.attempts).toHaveLength(2);
+  expect(f.current().runs[0]!.attempts[1]!.accountId).toBe("account-b");
 });

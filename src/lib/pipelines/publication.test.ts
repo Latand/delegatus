@@ -206,6 +206,7 @@ test.each([
   "owned runner: surviving owned processes: fixture",
   "owned runner: budget cleanup failed: child tree could not be stopped",
   "owned test child guardian: surviving owned processes: fixture",
+  "owned test child guardian: ledger ends with an unfinished line (12 bytes, no pid); a process it recorded may have survived",
   "owned test child guardian could not end an owned process",
   "owned runner guardian exceeded cleanup deadline",
   "stop them before pushing again",
