@@ -244,7 +244,6 @@ import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/o
 import { contextReading, readOrchestratorTranscriptFacts, rotationRecommendation } from "@/lib/orchestrator/health";
 import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
 import { splitRelayMessageText } from "@/lib/orchestrator/relayText";
-import { prepareDecisionWordDates } from "@/lib/memory/roleViewSource";
 import { checkLessonAction, leaveCorrectionForRole, leaveLessonForOperator, leaveLessonForSeat, leaveLessonForConversation, lessonRequestForReport, stageMemoryExcluded } from "@/lib/memory/roleStage";
 import { operatorMemoryEnabled, storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import { readMemoryProblem } from "@/lib/memory/roleProblems";
@@ -3375,13 +3374,11 @@ async function stageReport(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
       ...(result.slots ? { slots: result.slots } : {}),
     });
   }
-  /* The tick the settlement path needs is the ordinary one: the report is an
-     intent, and the attempt settles when its turn ends. Asking for a tick here
-     only shortens the wait between the turn ending and the stage moving. */
+  // Materialize the durable obligation before asking for early settlement.
+  const details = await stageReportDetails(result, dependencies, context);
   requestPipelineTick();
   return {
-    // Keep the next action visible even in a shortened tool response.
-    ...await stageReportDetails(result, dependencies, context),
+    ...details,
     pipelineId: result.pipelineId,
     stageId: result.stageId,
     attempt: result.attempt,
@@ -3454,8 +3451,6 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   try {
     const answer = { correction: args.correction, lesson: args.lesson, rewrite: args.rewrite, none: args.none, problem: args.problem, applied: args.applied, misled: args.misled, replace: args.replace, operatorQuote: args.operatorQuote };
     checkLessonAction(answer);
-    // Recover dates before reading the live caller and seat designation.
-    await prepareDecisionWordDates();
     const caller = attributionOf(dependencies);
     /* Root conversations stay gateway-attributed for ordinary tool behavior,
        but a freshly authorized designation is enough to establish seat

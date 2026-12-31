@@ -115,6 +115,31 @@ function order(scope: string, ...ids: string[]): CurationApply["scopes"] {
   return [{ scope, revision: held?.kind === "scope" ? held.revision : 0, order: [...(held?.kind === "scope" ? held.active : []), ...ids] }];
 }
 
+test("an undated legacy decision follows only its own adoption receipt before and after history drain", async () => {
+  const { decisionWordDate } = await import("../roleViewSource");
+  lesson();
+  const chosen = form(1);
+  answer(chosen, 0, words, 1);
+  const pass = claimPass({ project: serviceProject, now: START + 6, repoDir: null })!;
+  const ref = pass.decisionEvidence![0]!;
+  const scope = projectScope(formProject);
+  applyCuration(pass, {
+    scopes: order(scope, `decision:${ref.id}`),
+    adoptDecision: [{ evidence: ref.id, to: scope, rule, why, note: why }],
+  }, at(7));
+  patchPass(pass.id, { state: "succeeded", endedAt: at(8) });
+  const original = activeRule(ref.id);
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, wordAt: undefined }));
+  const check = () => {
+    expect(decisionWordDate(ref.id, scope)).toBe(ref.at);
+    expect(decisionWordDate(ref.id, LEGATUS_SCOPE)).toBeUndefined();
+    expect(projectView(formProject).scopes.find(row => row.scope === scope)?.active.find(row => row.id === ref.id)?.wordAt).toBe(ref.at);
+  };
+  check();
+  expect(await drainRoleHistory({ minEntries: 1, now: START + 11, newestBackupAt: () => START + 11 })).toBeGreaterThan(0);
+  check();
+});
+
 test("curation ranks operator answers, attributes literal quotes, runs privacy hints, and replays one write", async () => {
   lesson();
   const typed = form(1), changed = form(2), recommended = form(3), agent = form(4), legatus = form(5);

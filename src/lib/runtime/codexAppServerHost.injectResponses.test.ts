@@ -41,7 +41,7 @@ async function fixture(developerInstructions?: string) {
   const requests: Array<{ body: { input?: unknown[] } }> = [];
   let releaseFirst!: () => void;
   const held = new Promise<void>(resolve => { releaseFirst = resolve; });
-  let dropInjectAck = false;
+  let dropInjectAck = false, refuseMemoryUpdate = false;
   let processChild: ChildProcessWithoutNullStreams | undefined;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const raw = new Uint8Array(await req.arrayBuffer());
@@ -106,13 +106,22 @@ plugins = false
       child.stdin.write = (chunk: unknown, encoding?: BufferEncoding | ((error?: Error | null) => void), callback?: (error?: Error | null) => void) => {
         for (const line of String(chunk).split("\n")) {
           if (!line.trim()) continue;
-          try { const m = JSON.parse(line); if (m.method) rpcOut.push({ at: Date.now(), method: m.method, id: m.id }); if (m.method === "account/read") accountReadIds.add(m.id); } catch {}
+          try {
+            const m = JSON.parse(line);
+            if (m.method) rpcOut.push({ at: Date.now(), method: m.method, id: m.id });
+            if (m.method === "account/read") accountReadIds.add(m.id);
+            if (refuseMemoryUpdate && m.method === "thread/inject_items") {
+              queueMicrotask(() => shimmed.write(JSON.stringify({ jsonrpc: "2.0", id: m.id,
+                error: { code: -32601, message: "fixture does not support injection" } }) + "\n"));
+              return true;
+            }
+          } catch {}
         }
         return typeof encoding === "string" ? write(chunk, encoding, callback) : write(chunk, encoding);
       };
-      /* Gate shim: ONLY the host's account/read answer is rewritten to a chatgpt
+      /* The host's account/read answer is rewritten to a chatgpt
          account (the local no-auth provider always reports account:null). Every
-         other byte, including all thread/turn/inject traffic, is the real
+         other byte, except an explicitly refused injection, is the real
          app-server's. */
       const shimmed = new PassThrough();
       let shimBuf = "";
@@ -183,6 +192,7 @@ plugins = false
       return journal.operationResult(result.operationId)!.receipt;
     },
     drift: () => { currentBinding = { ...currentBinding, writerClaim: "fixture-owner:2" }; },
+    refuseMemory: () => { refuseMemoryUpdate = true; },
     dropAck: () => { dropInjectAck = true; },
     killChild: () => processChild!.kill("SIGKILL"),
     admit(text = "injected fixture context", turnId?: string | null) {
@@ -329,6 +339,34 @@ test("real Codex supersedes old guidance with an empty directive on stop and res
     await f.stop();
   }
 }, 75_000 + 4 * STARTUP_ALLOWANCE_MS);
+
+test.each([false, true])("real Codex refuses a stale resume before dispatch when an empty directive is rejected (old option %s)", async retained => {
+  const previous = process.env.LLV_ROLE_MEMORY;
+  const rule = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Check the fixture display.";
+  const f = await fixture(rule);
+  try {
+    f.releaseFirst();
+    await f.host.send({ id: "known", text: "first fixture turn" });
+    await until(() => f.requests.length === 1 && f.notes.some(note => note.method === "turn/completed"));
+    expect(JSON.stringify(f.requests[0]!.body)).toContain("Check the fixture display.");
+    await f.host.release();
+    process.env.LLV_ROLE_MEMORY = "off";
+    f.refuseMemory();
+    const start = f.rpcOut.length;
+    let rejected: unknown;
+    try {
+      const resumed = await f.resume(retained ? {} : { developerInstructions: undefined });
+      try { await resumed.send({ id: "stale", text: "turn after stop" }); }
+      finally { await resumed.release(); }
+    } catch (error) { rejected = error; }
+    expect(String(rejected)).toContain("could not verify removal of previous learned rules");
+    expect(f.rpcOut.slice(start).some(row => ["turn/start", "turn/steer", "thread/queue/start"].includes(row.method))).toBe(false);
+    expect(f.requests).toHaveLength(1);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+    await f.stop();
+  }
+}, 75_000 + 2 * STARTUP_ALLOWANCE_MS);
 
 test("real Codex starts with no automatic rule or historical withdrawal when memory is off", async () => {
   const previous = process.env.LLV_ROLE_MEMORY;

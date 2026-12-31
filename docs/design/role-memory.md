@@ -52,9 +52,10 @@ the current set is empty, including when `LLV_ROLE_MEMORY=off`, a new
 directive explicitly supersedes any earlier role guidance and says that
 no learned rules apply. Earlier turns can still contain old text. A fresh
 start with memory off receives no learned rules. A subsequent start with
-memory on can supply the eligible rules again. If the host cannot verify an
-insertion, delivery remains unconfirmed. No launch is repeated to gain
-credit. This does not change the instructions of an already running turn.
+memory on can supply the eligible rules again. If the host cannot verify a new
+nonempty block, it leaves delivery unconfirmed. If it cannot verify removal
+of previous rules, the resume fails before queued or new turns can start.
+An existing turn retains the instructions it started with.
 
 A prepared Claude instruction file provides evidence of preparation only.
 For a nonempty selection the ledger records `confirmed: false` and
@@ -63,10 +64,13 @@ cannot confirm model input. These starts can run, but they give no new
 delivery credit for citations, lesson measurements or curator evidence.
 
 **Recovery.** An accepted stage report can precede a busy memory write.
-The system first saves the attempt identity and report time under
-`role-memory/pending-lessons` in the state directory. The original agent
-can answer after the attempt settles. Replaying the report cannot create a
-second answer. Curator edit intent survives the same contention under
+The first report writes its attempt identity and report time under
+`role-memory/pending-lessons` immediately before the verdict transaction
+commits. Only an independently stored, matching report makes this marker
+visible. A failed commit grants no lesson. A replacement by the same agent
+keeps the original obligation. The agent can answer once after settlement.
+A missing older request can be recovered from one matching live attempt or
+a single completed attempt with a recorded agent report. Curator edit intent survives the same contention under
 `role-memory/pending-edits`. These files contain identifiers and revision
 metadata only. Preserve both directories with the state backup.
 
@@ -82,7 +86,11 @@ retains the existing controls for protected guidance.
 date for the operator's own word and the end in brackets for a temporary rule.
 The date is that of the original word: a split part takes its source's, an
 imported rule the day it was written, a decision the day of the answer or
-message, an amended rule the day of the quoted word. An edit never moves it. Dates add prompt tokens. Stored scope bounds still count rule text alone.
+message, an amended rule the day of the quoted word. For older decisions
+without a stored date, the reader follows the source scope's creation receipt
+to the adopting pass. If that receipt is missing, the creation date is the
+fallback. A normal lesson needs no curator history lookup. Stored scope
+bounds still count rule text alone.
 
 **A resumed attempt** keeps its first text. When a rule in it has since been
 replaced or covered, or an exception in it has ended, one added line names that

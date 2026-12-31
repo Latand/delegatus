@@ -9,6 +9,7 @@ import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity"
 import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, type HostStopDiagnostic } from "./hostExit";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { engineMemoryOff } from "@/lib/memory/source";
+import { roleMemorySelectorEnabled } from "@/lib/memory/settings";
 import { carriesRoleMemory, CLEARED_ROLE_MEMORY, codexMemoryEvidence } from "./codexRoleMemory";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
 import type { LaunchedWorker } from "@/lib/agent/launchedWorker";
@@ -1857,7 +1858,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
          the model only what changed, so there the line goes into its history
          below, where the next turn reads it. An engine too old to take a
          history item still gets the instructions. */
-      const learnedInstructions = options.cleanMemory && !clean ? undefined : options.developerInstructions;
+      // An earlier launch option can survive across a stop and a resume.
+      const stopped = !roleMemorySelectorEnabled() && carriesRoleMemory(options.developerInstructions);
+      const learnedInstructions = (options.cleanMemory && !clean) || stopped ? undefined : options.developerInstructions;
       const noticeIntoHistory = !clean && !options.socketOwner && telegram.unavailable && Boolean(threadId) && provisional.supportsNativeHistory() && !learnedInstructions;
       /* The thread parameter replaces the account's own developer
          instructions; keep those before this run's learned rules and notice. */
@@ -2058,13 +2061,19 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   /** Acknowledging thread/resume does not put new instructions into the
    * next model request. Refresh an idle thread before its queued work starts.
-   * A missing proof leaves the delivery unconfirmed without preventing
-   * recovery of the operator's conversation. */
+   * A missing proof cannot earn credit. A failed withdrawal must stop
+   * adoption before queued or manual dispatch can use an earlier rule. */
   private async refreshRoleMemory(text: string, hasTurns: boolean): Promise<boolean> {
     const path = this.identity.path;
     const prior = await codexMemoryEvidence(path, text, hasTurns);
     if (prior === "current" || prior === "empty") return true;
-    if (prior !== "refresh" || this.injectCapability !== "supported" || !this.idleQueueRecoveryAllowed()) return false;
+    const unverified = () => {
+      if (text === CLEARED_ROLE_MEMORY && (prior === "refresh" || !roleMemorySelectorEnabled())) {
+        throw new Error("Codex resume could not verify removal of previous learned rules. No new turn was dispatched.");
+      }
+      return false;
+    };
+    if (prior !== "refresh" || this.injectCapability !== "supported" || !this.idleQueueRecoveryAllowed()) return unverified();
     const update = "Use this current Delegatus role memory in place of earlier learned-rule blocks. Keep later operator corrections in force.\n\n" + text;
     try {
       await this.rpc("thread/inject_items", {
@@ -2078,7 +2087,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
       if (await codexMemoryEvidence(path, text, true) === "current") return true;
     }
-    return false;
+    return unverified();
   }
 
   /**

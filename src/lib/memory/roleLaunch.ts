@@ -5,7 +5,6 @@ import { statePath } from "@/lib/configDir";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { roleIsClean } from "./eligibility";
 import { learnedRulesSnapshot } from "./roleStore";
-import { prepareDecisionWordDates } from "./roleViewSource";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { recordMemoryDelivery, type MemoryDeliveryReceipt, type MemoryEngineStart } from "./deliveryLedger";
@@ -124,7 +123,6 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
     return block;
   };
   if (!marker || excluded || roleIsClean(marker.roleId) || !roleMemoryEnabled()) return start ? record(bounded) : bounded()?.block;
-  await prepareDecisionWordDates();
   const legacy = roleMemoryRollout().legacySelection;
   if (!legacy && !start?.attempt && !marker.reader && !roleOnly) {
     // Read once at ledger admission. No time spent scoring a generic seat

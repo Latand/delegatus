@@ -449,7 +449,7 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
         {!view && !failed.has("overview") ? <p role="status" data-rules-window-loading="" className="m-4 text-[13px] text-muted">{t("roleMemory.reading")}</p> : null}
         {failed.has("overview") ? <ReadFailed text={t("roleMemory.failed.levels")} onRetry={() => retry("overview")} className={view ? "border-b border-border px-4 py-1.5" : "m-4"} /> : null}
         {lookup && failed.has(lookup) ? <ReadFailed text={t("roleMemory.failed.linked")} onRetry={() => retry(lookup)} className="border-b border-border px-4 py-1.5" /> : null}
-        {saveFailed ? <p role="alert" className="m-0 border-b border-border px-4 py-1.5 text-[12px] text-danger">{t("roleMemory.saveFailed")}</p> : null}
+        {saveFailed ? <p role="alert" className="m-0 border-b border-border px-4 py-1.5 text-[12px] text-danger">{t(saveFailed === "conflict" ? "roleMemory.pendingQuestion" : "roleMemory.saveFailed")}</p> : null}
         {/* The kill switch keeps its banner; the engines position names the Settings row that pauses the rules (memory-source-switch.md §3.4). */}
         {view && !view.enabled ? <p data-rules-window-off={view.pausedBy ?? "override"} className="m-0 border-b border-border bg-warning-soft px-4 py-1.5 text-[12px] text-primary">{t(view.pausedBy === "memorySource" ? "roleMemory.pausedBySource" : "roleMemory.off")}</p> : null}
         {view ? <details data-curation-history="" onToggle={event => { if (event.currentTarget.open) setPassPages(held => held || 1); }} className="shrink-0 border-b border-border px-4 py-1.5 text-[11.5px] leading-4 text-secondary">

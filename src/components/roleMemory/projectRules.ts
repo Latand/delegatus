@@ -78,7 +78,7 @@ export function predictedRules(view: RulesReading, press: RulePress): RulesReadi
 }
 
 interface Held { stamp: string; items: unknown[]; next: string | null; pages: number; chars?: number }
-interface Snapshot { reading: RulesReading | null; served: RulesReading | null; failed: ReadonlySet<ReadKey>; saveFailed: boolean; lists: ReadonlyMap<ReadKey, Held> }
+interface Snapshot { reading: RulesReading | null; served: RulesReading | null; failed: ReadonlySet<ReadKey>; saveFailed: boolean | "conflict"; lists: ReadonlyMap<ReadKey, Held> }
 class ChangedDuringRead extends Error {}
 
 /** Only a whole answer is drawn; anything else reads as a failed read. */
@@ -110,7 +110,7 @@ class ProjectRules {
   private due = false;
   private live = false;
   private presses: (RulePress & { seq: number })[] = [];
-  private saveFailed = false;
+  private saveFailed: Snapshot["saveFailed"] = false;
   private undone = 0;
   private seq = 0;
   private flight: { key: ReadKey; abort: AbortController } | null = null;
@@ -158,14 +158,17 @@ class ProjectRules {
   readonly act = async (press: Omit<RulePress, "at">): Promise<boolean> => {
     const seq = ++this.seq, drawn = { ...press, at: new Date().toISOString(), seq };
     this.presses = [...this.presses, drawn]; this.publish();
-    let saved = false;
+    let saved = false, pendingQuestion = false;
     try {
       const response = await fetch("/api/role-memory", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project: this.project, action: press.action, ruleId: press.id }) });
       saved = response.ok;
+      if (response.status === 409 && press.action === "delete") {
+        pendingQuestion = (await response.json()).error === "RULE_CONFLICT_PENDING";
+      }
     } catch { /* The refusal below says it. */ }
     this.presses = this.presses.filter(held => held.seq !== seq);
-    this.saveFailed = !saved;
+    this.saveFailed = pendingQuestion ? "conflict" : !saved;
     if (saved) {
       this.keep(drawn);
       if (press.action === "revert-pass") this.undone++;

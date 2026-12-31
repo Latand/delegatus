@@ -348,6 +348,36 @@ test("an accepted stage report keeps one visible lesson obligation through conte
   expect(api.reports()).toBe(1);
 });
 
+test("after a crash before journaling, the sole settled report still accepts one answer", async () => {
+  const record = pipeline(), attempt = record.runs[1].attempts[0];
+  attempt.report = { at: "2026-10-07T12:00:00.000Z", actor: { kind: "agent", conversationId: "conversation_fix", role: "builder" } } as typeof attempt.report;
+  attempt.state = "passed";
+  attempt.completedAt = "2026-10-07T12:01:00.000Z";
+  const api = serviceAs("conversation_fix", false, record);
+  const answer = { clientRequestId: "after-crash", none: "Existing guidance was sufficient." };
+  expect(await api.callTool("leave_lesson", answer)).toMatchObject({ ok: true, none: answer.none });
+  expect(await api.callTool("leave_lesson", { ...answer, clientRequestId: "second-answer" })).toMatchObject({ ok: false, details: { code: "LESSON_LIMIT" } });
+  expect(api.reports()).toBe(0);
+  expect(lessonRequest(record.id, "fix", 1)).toMatchObject({ none: answer.none });
+});
+
+test("a replacement report cannot strand a pending lesson after settlement", async () => {
+  const record = pipeline(), api = serviceAs("conversation_fix", false, record);
+  const input = { clientRequestId: "pending-original-report", verdict: "pass" };
+  expect(await heldMemoryWriter("through-deadline", () => api.callTool("stage_report", input))).toMatchObject({ ok: true });
+  const attempt = record.runs[1].attempts[0];
+  const prior = lessonRequest(record.id, "fix", 1)!;
+  expect(prior.pendingInsert).toBe(true);
+  attempt.report = { ...attempt.report!, at: new Date(Date.parse(prior.at) + 10_000).toISOString() };
+  attempt.state = "passed";
+  attempt.completedAt = new Date(Date.parse(prior.at) + 20_000).toISOString();
+  const answer = { clientRequestId: "replaced-after-cut", none: "The corrected summary adds no reusable rule." };
+  expect(await api.callTool("leave_lesson", answer)).toMatchObject({ ok: true, none: answer.none });
+  expect(lessonRequest(record.id, "fix", 1)).toMatchObject({ at: prior.at, none: answer.none });
+  expect(await api.callTool("leave_lesson", { ...answer, clientRequestId: "duplicate-after-replacement" })).toMatchObject({ ok: false, details: { code: "LESSON_LIMIT" } });
+  expect(api.reports()).toBe(1);
+});
+
 test("a persistent answer lock releases only the unadmitted key and can be retried without a duplicate", async () => {
   const record = pipeline();
   const api = serviceAs("conversation_fix", false, record);

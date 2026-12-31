@@ -441,40 +441,32 @@ export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
   return { ...rule, operatorAncestrySize: edges, ...(ids.size ? { acceptedDecisionIds: [...ids] } : {}) };
 }
 
-/* When the operator gave each decision a curator adopted before rules stored
-   that date. The evidence id is the rule id and the passes keep both; a new
-   adoption stores the date on the rule, so this list never grows. Read once
-   per database, in bounded slices, before the first launch or lesson. */
-const DECISION_DATE_PAGE = 100;
-const decisionDates = globalThis as typeof globalThis & { __llvDecisionWordDates?: { file: string; dates: Map<string, string> }; __llvDecisionWordDatesPending?: Promise<void> };
-export function decisionWordDate(id: string): string | undefined {
-  const held = decisionDates.__llvDecisionWordDates;
-  return held?.file === statePath("state.sqlite") ? held.dates.get(id) : undefined;
-}
-export async function prepareDecisionWordDates(): Promise<void> {
-  try {
-    const file = statePath("state.sqlite");
-    if (decisionDates.__llvDecisionWordDates?.file === file || !roleMemoryCollection()) return;
-    await (decisionDates.__llvDecisionWordDatesPending ??= readDecisionWordDates(file).finally(() => { decisionDates.__llvDecisionWordDatesPending = undefined; }));
-  } catch {
-    // Neither a launch nor a write waits for a date; the next one reads again.
-    console.warn("[role-memory] operator decision dates unavailable; adoption dates shown");
+/** Older decisions lack wordAt. Follow only the adoption receipt of an
+ * effective decision (including a merged source), then seek its exact pass.
+ * The scope may keep its receipt inline or in separate history rows. Normal
+ * lessons and already dated decisions never open curator evidence. */
+export function decisionWordDate(id: string, scope: string): string | undefined {
+  const db = reader("__llvCurationVersionReader");
+  const receipt = db.query<{ pass: string | null; stored: string | null }, [string, string]>(`
+    SELECT (SELECT json_extract(h.value, '$.pass') FROM json_each(s.value_json, '$.history') h
+      CROSS JOIN json_each(h.value, '$.created') c WHERE c.value = ?2 AND json_extract(h.value, '$.by') = 'curator'
+      LIMIT 1) AS pass, json_extract(s.value_json, '$.historyRows') AS stored
+    FROM state_rows s WHERE s.collection='role_memory' AND s.row_key=?1`).get(`s:${scope}`, id);
+  let pass = receipt?.pass;
+  if (!pass && receipt?.stored) {
+    const bounds = historyRange(JSON.parse(receipt.stored) as HistoryRows);
+    pass = db.query<{ pass: string }, [string, string, string]>(`
+      SELECT json_extract(h.value_json,'$.entry.pass') AS pass
+      FROM state_rows h CROSS JOIN json_each(h.value_json,'$.entry.created') c
+      WHERE h.collection='role_memory_history' AND h.row_key >= ? AND h.row_key < ?
+        AND c.value = ? AND json_extract(h.value_json,'$.entry.by') = 'curator' LIMIT 1`).get(...bounds, id)?.pass;
   }
-}
-async function readDecisionWordDates(file: string): Promise<void> {
-  const dates = new Map<string, string>();
-  const page = `WITH page AS MATERIALIZED (SELECT row_key, value_json FROM state_rows WHERE collection='role_memory_curation'
-      AND row_key > ? AND row_key < 'r;' ORDER BY row_key LIMIT ${DECISION_DATE_PAGE})
-    SELECT page.row_key AS key, json_extract(ref.value, '$.id') AS id, json_extract(ref.value, '$.at') AS at
-    FROM page LEFT JOIN json_each(page.value_json, '$.decisionEvidence') ref ON 1 ORDER BY page.row_key`;
-  for (let after = "r:"; ;) {
-    const rows = reader("__llvCurationVersionReader").query<{ key: string; id: string | null; at: string | null }, [string]>(page).all(after);
-    for (const row of rows) if (row.id && row.at) dates.set(row.id, row.at);
-    if (!rows.length) break;
-    after = rows.at(-1)!.key;
-    await yieldToRuntime();
-  }
-  decisionDates.__llvDecisionWordDates = { file, dates };
+  if (!pass) return;
+  return db.query<{ at: string }, [string, string]>(`
+    SELECT json_extract(ref.value, '$.at') AS at
+    FROM state_rows p CROSS JOIN json_each(p.value_json, '$.decisionEvidence') ref
+    WHERE p.collection='role_memory_curation' AND p.row_key=? AND json_extract(ref.value, '$.id')=? LIMIT 1`)
+    .get(`r:${pass}`, id)?.at;
 }
 
 /** Drive each keyed lookup from the recursive row. SQLite may otherwise put

@@ -202,7 +202,7 @@ import { resolveStageTestGuidance } from "./testGuidance";
 import { namedStageRuntime, takeTableRuntime, tableForBoundWork, tableForHeldEngine } from "./tableRuntime";
 import { PIPELINE_ROLE_IDS, pipelineRoleLookup, resolvePipelineRole, stageRuntimeIsExplicit, validatePipelineRoleParams, type PipelineRoleLookup } from "./roles";
 import { isReadOnlyLockedRole } from "@/lib/roles/locks";
-import { stageMemoryForLaunch } from "@/lib/memory/roleStage";
+import { stageLessonCommit, stageMemoryForLaunch } from "@/lib/memory/roleStage";
 import { withPrivacyWorkerOwner } from "@/lib/memory/privacyDiagnostics";
 import { ROLE_MEMORY_PREPARATION_MESSAGE, isRoleMemoryDeferralReason, ROLE_MEMORY_CHANGED_MESSAGE, roleMemoryRevisionToken, storedLessonRevision } from "@/lib/memory/roleStore";
 import { RoleMemoryPreparationDeferred, roleMemoryDeferralReason, RoleMemoryChanged, withCurrentRoleMemory, withRoleMemoryRetry, withoutStoredLessonsAsync } from "@/lib/memory/privacy";
@@ -24570,7 +24570,7 @@ export async function reportStageCompletion(
     const exclusions = reportReceipts.flatMap(row => row.exclusion ? [row.exclusion] : []);
     if (exclusions.length) report.excludedRecordedChecks = exclusions;
     recordStageReport(pipeline, stageId, attempt, report);
-    await persist();
+    await persist(undefined, prior ? undefined : stageLessonCommit(pipeline, stageId, attempt));
     /* The pictures the report names live in the lane checkout, its scratch
        directory or a temp directory; their copies outlast all three. */
     keepReportPicturesSoon([report.summary, report.result, report.taskSummary, report.verdict], pipeline.id);

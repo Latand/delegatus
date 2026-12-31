@@ -6,7 +6,7 @@ The reproduction uses synthetic role-memory rows in isolated state. It does not 
 
 Pressure survives because ending a curator turn only settles its pass and advances `lastAt`. `applyCuration` stamps `curatedAt` on rules in the submitted scope orders. A failed turn, a successful turn that submits no scope changes, a partially processed scope, or rules added after a submitted scope leave unseen rules. As long as that scope remains at least 90% full, pressure stays true. The existing pressure regression on the base explicitly expected the restarted process to report `due: true` and another claim after the cooldown.
 
-Every trigger now waits for the configured interval after the later persisted claim/end time. The claim transaction repeats that bound against the current project row, including aliased project history. Failure and no-op completion consume the interval, apart from the two short retries under “How a pass ends”; a restart cannot reset it. New lessons and pressure remain diagnostic facts and obey the same interval. There is no claim of a performance improvement.
+Ordinary triggers wait for the configured interval after the later claim or completion time. A changed over-limit scope, an import or a short retry of unfinished work can become eligible sooner. Recheck eligibility at claim time. See the recovery cases below.
 
 ## Behavior
 

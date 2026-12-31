@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import fs from "node:fs";
+import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
+import { rememberEdit, pendingEdits } from "../pendingWrites";
 import os from "node:os";
 import path from "node:path";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
@@ -159,6 +161,37 @@ test.each(["read", "previous commit", "repaired"])("a writer busy before edit in
     expect(done.unfinished).toEqual([BUILDER]);
     expect(done.checkpoint?.[BUILDER]).toBeUndefined();
   }
+});
+
+test("settlement fences an edit arriving after the last journal listing", async () => {
+  rule(BUILDER, "r_first");
+  const pass = started();
+  await readCuration(pass);
+  await readCuration(pass, BUILDER);
+  const read = fs.readdirSync;
+  let reached = false, refused = false, published = false;
+  const listing = spyOn(fs, "readdirSync").mockImplementation(((pathName: string, ...args: unknown[]) => {
+    try { return Reflect.apply(read, fs, [pathName, ...args]); }
+    finally {
+      if (!reached && typeof pathName === "string" && pathName.includes("pending-edits")) {
+        reached = true;
+        try {
+          rememberEdit(pass.id, "overlap", { [BUILDER]: 1 });
+          published = true;
+        } catch (error) { refused = error instanceof FileTransactionBusyError; }
+      }
+    }
+  }) as typeof fs.readdirSync);
+  try {
+    const result = end(pass, NOW + MINUTE);
+    expect(reached).toBe(true);
+    expect(published).toBe(false);
+    expect(refused).toBe(true);
+    recordApplyIntent(pass.id, [{ scope: BUILDER }], "late");
+    expect(pendingEdits(pass.id)).toEqual({});
+    expect(result.state).toBe("succeeded");
+    expect(result.unfinished ?? []).toEqual([]);
+  } finally { listing.mockRestore(); }
 });
 
 test("a small tidy scope read to the end is a finished pass and earns no retry", async () => {

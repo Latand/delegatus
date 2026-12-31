@@ -12,7 +12,7 @@ import { ROLE_IDS } from "@/lib/roles/types";
 import { roleIsClean } from "../eligibility";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "../settings";
 import { swarmRulesForRole } from "../swarmPack";
-import { archivedRule, isPrinciple, isRuleParent, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, scopeChars,
+import { archivedRule, awaitsOperatorAnswer, replacementChain, isPrinciple, isRuleParent, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, scopeChars,
   heldBack, operatorHeld, operatorWordDate, withoutConflict } from "../roleConsolidate";
 import { taskIdentifier } from "../roleStage";
 import { assertGenericRule, problemInput } from "../roleProblems";
@@ -145,7 +145,8 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
   const operations = operation ? curationCollection(true)! : undefined;
   // Read the archive outside BEGIN IMMEDIATE. Every rule write increments
   // this clock, including peer changes to earlier merges and held rules.
-  const checksHolders = input.archive?.length || input.reviewArchive?.length || input.split?.length || input.merge?.length;
+  const checksHolders = input.archive?.length || input.reviewArchive?.length || input.split?.length || input.merge?.length
+    || input.problem?.length || input.move?.length || input.rewrite?.length || input.restore?.length;
   const ruleClock = checksHolders ? privacyRuleRevision() : null;
   const outside = checksHolders ? activeRuleHolders() : [];
   let result!: CurationApplyResult;
@@ -247,19 +248,31 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         work.set(id, { ...archived, scope: canonicalScope(row.scope) });
         continue;
       }
-      const successor = row.reason === "contradicted" && row.against ? work.get(row.against) ?? tx.get(`r:${row.against}`) : undefined;
-      if (successor?.kind === "rule" && successor.state === "active" && successor.replaces?.includes(id)) {
-        if (operatorHeld(successor)) refuse("CURATE_RESTORE", "the operator's word replaced this rule; only the operator can bring it back");
-        if (work.has(successor.id)) work.set(successor.id, { ...work.get(successor.id)!, replaces: successor.replaces.filter(item => item !== id) });
+      if (row.reason === "contradicted" && row.against) {
+        // A legacy one-way archive merely cites a reference. An explicit
+        // replacement has a reverse link. Follow merges and the entire
+        // original chain before this call can detach or restore any member.
+        const lookup = (key: string) => tx.get(`r:${key}`);
+        const immediate = lookup(row.against);
+        const direct = mergeSurvivor(row.against, lookup);
+        if (direct?.replaces?.includes(id) || (immediate?.kind === "rule" && immediate.replaces?.includes(id))) {
+          const { current, replaced } = replacementChain(id, lookup);
+          if (!direct || !current || current.state === "active" && (replaced.length !== 1 || current.id !== direct.id
+            || operatorHeld(recoverDecisionAncestry(current)) || awaitsOperatorAnswer(current, lookup)
+            || !work.has(current.id) || outside.some(holder => heldBack(holder, now!, lookup).includes(current.id)))) {
+            refuse("CURATE_RESTORE", "the replacement needs an operator decision before this instruction can be restored");
+          }
+          if (current.state === "active") {
+            const live = work.get(current.id)!;
+            work.set(live.id, { ...live, replaces: live.replaces?.filter(item => item !== id) });
+          }
+        }
       }
       const restored = recoverCuratorWording(tx, recoverDecisionAncestry(row));
       before.set(id, restored); work.set(id, { ...restored, scope: canonicalScope(row.scope), state: "active", sweepReviewedAt: undefined, reason: undefined, mergedInto: undefined, mergedAt: undefined, against: undefined, where: undefined }); touched.add(id);
     }
     const source = (id: string) => work.get(id) ?? held.get(`r:${id}`);
-    const awaitsAnswer = (rule: RoleMemoryRule) => !!rule.conflictsWith?.some(id => {
-      const peer = source(id);
-      return peer?.kind === "rule" && peer.state === "active" && !!(rule.problem || peer.problem);
-    });
+    const awaitsAnswer = (rule: RoleMemoryRule) => awaitsOperatorAnswer(rule, source);
     // The question itself protects both endpoints, even when neither was
     // marked stricter. Check the original pair before changing either row.
     for (const item of [...input.rewrite ?? [], ...input.move ?? [], ...input.split ?? [],
@@ -285,6 +298,9 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const holder = covered.get(id);
       if (holder) refuse("CURATE_TEMPORARY", `${work.has(holder) ? holder : "Another scope"} holds this rule back for now; keep the rule whole until that ends`);
     };
+    // An exception must return the same standing instruction to the same
+    // readers. This includes project edits when the holder is on the machine.
+    for (const item of [...input.move ?? [], ...input.rewrite ?? [], ...input.problem ?? []]) requireUncovered(item.id);
     // A level without a project, on either side, is judged by reach alone.
     const staysInProject = (from: string, to: string) => {
       const own = scopeProject(canonicalScope(from)), wanted = scopeProject(to);
@@ -397,7 +413,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         refuse("CURATE_NARROWS", "a rule leaves as a duplicate only of one that all its readers also read; a rule of another project or of a narrower level never takes its place");
       }
       // An exception ends; the standing rule it covers has to be there then.
-      if (item.reason === "budget" && standing.state === "active") requireUncovered(item.id);
+      if (standing.state === "active") requireUncovered(item.id);
       const rule = dispose(item.id, true); requireCuratorEdit(rule);
       if (moved.has(item.id) || mergedTargets.has(item.id) || !reasons.includes(item.reason)) refuse("CURATE_PARTITION", "archive needs one valid disposition");
       note(item.note);

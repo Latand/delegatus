@@ -34,7 +34,10 @@ type TFunction = import("@/lib/i18n").TFunction;
 const t = ((key: string, params?: Record<string, unknown>) => translate("en", key as never, params as never)) as TFunction;
 
 registerPipelineTick(async () => {});
-afterAll(() => fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true }));
+afterAll(async () => {
+  await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker();
+  fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true });
+});
 
 const HEAD = "48c739bbcc87b3244aee7fb0e2d1b3f8e312548f";
 const PULL_REQUEST = '[{"url":"https://forge.example/repo/pull/1730","number":1730,"state":"OPEN"}]';
@@ -162,6 +165,47 @@ async function started(ports: PipelinePorts, stages: unknown[], publication: Pip
 
 const current = () => loadPipelines()[0]!;
 const attemptsOf = (stageId: string) => current().runs.find((run) => run.stageId === stageId)!.attempts;
+
+test("a committed report survives a crash before the MCP callback, including a later replacement", async () => {
+  const { lessonRequest, stageLessons } = await import("@/lib/memory/roleStore");
+  const { leaveLessonForConversation } = await import("@/lib/memory/roleStage");
+  const h = harness();
+  const id = await started(h.ports, [stage("build", "verify"), stage("verify", null)]);
+  const first = await h.report(1, { verdict: "pass", summary: "First report." });
+  expect(first).toMatchObject({ pipelineId: id, stageId: "build", attempt: 1, replaced: false });
+  // The engine has committed. No post-report MCP execution follows it.
+  const pending = () => lessonRequest(id, "build", 1);
+  const visible = () => stageLessons(current().project).filter(row => row.pipelineId === id);
+  expect(pending()).toMatchObject({ pendingInsert: true, at: first.report!.at });
+  expect(visible()).toHaveLength(1);
+  const next = await h.report(1, { verdict: "pass", summary: "Corrected summary." });
+  expect(next).toMatchObject({ replaced: true });
+  expect(next.report!.at).not.toBe(first.report!.at);
+  await tickPipelines([h.endTurn(1, "Ready.")], h.ports);
+  expect(attemptsOf("build")[0]!.state).toBe("passed");
+  expect(pending()).toMatchObject({ pendingInsert: true, at: first.report!.at });
+  const answer = () => leaveLessonForConversation([current()], "conversation_stage_1", { none: "The existing instructions were sufficient." });
+  expect(answer().none).toBe("The existing instructions were sufficient.");
+  expect(answer).toThrow();
+  expect(pending()?.pendingInsert).toBeUndefined();
+  expect(visible()).toHaveLength(1);
+  expect(current().stageReports?.filter(entry => entry.stageId === "build")).toHaveLength(2);
+});
+
+test("a crash before report commit makes no phantom lesson visible", async () => {
+  const { stageLessonCommit } = await import("@/lib/memory/roleStage");
+  const { lessonRequest, stageLessons } = await import("@/lib/memory/roleStore");
+  const h = harness();
+  const id = await started(h.ports, [stage("build", null)]);
+  const lane = current(), attempt = lane.runs[0]!.attempts[0]!;
+  attempt.report = { at: h.ports.now(), actor: agent("conversation_stage_1") } as typeof attempt.report;
+  const fence = stageLessonCommit(lane, "build", attempt)!;
+  expect(() => fence(() => { throw Error("fixture interrupted commit"); }, "fixture")).toThrow("fixture interrupted commit");
+  expect(lessonRequest(id, "build", 1)).toBeNull();
+  expect(stageLessons(lane.project).some(row => row.pipelineId === id)).toBe(false);
+  expect(await h.report(1, { verdict: "pass" })).toMatchObject({ replaced: false });
+  expect(lessonRequest(id, "build", 1)).toMatchObject({ pendingInsert: true });
+});
 
 test("stage_report durably accepts pending provenance without waiting for the forge", async () => {
   const h = harness();

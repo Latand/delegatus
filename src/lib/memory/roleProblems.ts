@@ -79,8 +79,7 @@ function heldAlone(row: RoleMemoryRule): string | undefined {
 function otherLevel(row: RoleMemoryRule): boolean {
   return !!row.conflictsWith?.some(id => { const other = roleMemoryCollection()?.get(`r:${id}`); return other?.kind === "rule" && other.state === "active" && canonicalScope(other.scope) !== canonicalScope(row.scope); });
 }
-/** Two rules a curator left in force for a person to settle. The
-    report ends by itself once either of them leaves. */
+/** A retained pair stays on the agenda until the operator resolves it. */
 function conflictStands(row: RoleMemoryRule): boolean {
   const collection = roleMemoryCollection();
   return row.state === "active" && !!row.conflictsWith?.some(id => { const other = collection?.get(`r:${id}`); return other?.kind === "rule" && other.state === "active"; });
@@ -104,8 +103,16 @@ function problemId(row: LessonRequestRow | RoleMemoryRule): string {
 function problemSignal(row: (LessonRequestRow | RoleMemoryRule) & { problem: ProblemInput }): SeatTickSignalInput {
   const id = problemId(row);
   const alone = row.kind === "rule" && row.state === "active" ? heldAlone(row) : undefined;
-  if (row.kind === "rule" && row.state === "active") return { id, actionable: true, episode: problemEpisode(row),
-    label: otherLevel(row) ? redactBounded(`An operator's rule at another level: ${[row.id, ...row.conflictsWith ?? []].join(" and ")}. ${row.problem.statement} Both stay in force at their own levels. Ask the operator whether the rule may reach the wider level, then save the answer with leave_lesson rewrite and operatorQuote on the rule it concerns. Full report: seat_tick_settings verbose:true problemId=${id}. Evidence: ${row.problem.evidence}`, 1600) : redactBounded(`Conflicting operator rules ${[row.id, ...row.conflictsWith ?? []].join(" and ")}: ${row.problem.statement} ${alone ? `Until the operator answers, ${alone} holds alone.` : "Both stay in force."} Ask the operator which one holds, then call leave_lesson with replace {id, replaces} and operatorQuote. Full report: seat_tick_settings verbose:true problemId=${id}. Evidence: ${row.problem.evidence}`, 1600) };
+  if (row.kind === "rule" && row.state === "active") {
+    const wider = otherLevel(row);
+    const pair = [row.id, ...row.conflictsWith ?? []].join(" and ");
+    const status = wider ? "Both stay in force at their own levels."
+      : alone ? `Until the operator answers, ${alone} holds alone.` : "Both stay in force.";
+    const ask = wider ? "Ask the operator whether the rule may reach the wider level." : "Ask the operator which instruction applies.";
+    const action = "Only the operator can resolve it with a rewrite in their own Delegatus conversation. Otherwise leave the question open.";
+    return { id, actionable: true, episode: problemEpisode(row),
+      label: redactBounded(`${ask} ${action} ${status} Rules ${pair}. Full report: seat_tick_settings verbose:true problemId=${id}. ${row.problem.statement} Evidence: ${row.problem.evidence}`, 1600) };
+  }
   return { id,
     actionable: true,
     episode: problemEpisode(row),

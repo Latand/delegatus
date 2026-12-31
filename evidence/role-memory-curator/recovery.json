@@ -373,7 +373,7 @@
       {
         "label": "1440-uk-dark-reviewed",
         "width": 294,
-        "height": 70,
+        "height": 88,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -389,7 +389,7 @@
       {
         "label": "1440-uk-dark-unknown",
         "width": 294,
-        "height": 129,
+        "height": 111,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -397,7 +397,7 @@
       {
         "label": "1440-uk-dark-unread",
         "width": 294,
-        "height": 87,
+        "height": 105,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -437,7 +437,7 @@
       {
         "label": "1440-uk-light-reviewed",
         "width": 294,
-        "height": 70,
+        "height": 88,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -453,7 +453,7 @@
       {
         "label": "1440-uk-light-unknown",
         "width": 294,
-        "height": 129,
+        "height": 111,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -461,7 +461,7 @@
       {
         "label": "1440-uk-light-unread",
         "width": 294,
-        "height": 87,
+        "height": 105,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -885,7 +885,7 @@
       {
         "label": "768-uk-dark-reviewed",
         "width": 294,
-        "height": 70,
+        "height": 88,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -901,7 +901,7 @@
       {
         "label": "768-uk-dark-unknown",
         "width": 294,
-        "height": 129,
+        "height": 111,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -909,7 +909,7 @@
       {
         "label": "768-uk-dark-unread",
         "width": 294,
-        "height": 87,
+        "height": 105,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -949,7 +949,7 @@
       {
         "label": "768-uk-light-reviewed",
         "width": 294,
-        "height": 70,
+        "height": 88,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -965,7 +965,7 @@
       {
         "label": "768-uk-light-unknown",
         "width": 294,
-        "height": 129,
+        "height": 111,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true
@@ -973,7 +973,7 @@
       {
         "label": "768-uk-light-unread",
         "width": 294,
-        "height": 87,
+        "height": 105,
         "pageOverflow": 0,
         "overflow": 0,
         "visible": true

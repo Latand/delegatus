@@ -33,10 +33,10 @@ the original blanket write refusals below.
 **Timer amendment, 2026-10-17.** The current timer contract is documented in
 [Role memory curator timer](../verification/role-memory-curator.md). Each project
 has an independent `curation` switch and an interval of 1–168 hours (default 6)
-in `seat_tick_settings`. All triggers respect that interval after the later
-persisted claim/end time, including pressure, ten new lessons, failed passes
-and successful no-op passes. This supersedes the original early-trigger and
-30-minute claim wording below. The existing tick panel shows the controls,
+in `seat_tick_settings`. Ordinary triggers use the later claim or end time.
+A changed over-limit scope can request an earlier pass. An import can
+continue early, and incomplete reviews have two short recovery attempts.
+The interval is therefore not a hard daily spending limit. The existing tick panel shows the controls,
 latest completed result and conversation, any live pass separately, and next
 eligibility.
 
@@ -45,14 +45,22 @@ operator evidence, expired or covered rules and outstanding questions.
 A recorded question stays open even when neither rule has priority. The
 curator cannot archive a member of that pair to make the question disappear.
 When one existing rule takes precedence, delivery respects that decision
-until an operator answers. Existing temporary exceptions retain their
-original end date. Rules for separate projects stay separate.
+until an operator answers. Ordinary deletion cannot erase a pending
+question. The operator can settle it with a direct rewrite in their own
+Delegatus conversation, or leave it open. An active exception protects
+its standing instruction from archival, transfer, split, move and merge,
+including across scopes. Restoring a rule follows explicit replacements
+through archives and merges. An older one-way reference keeps its ordinary
+restore behavior.
 
 The server rejects new links, conflict reports, temporary instructions and
 per-source merge conditions before it records an editorial attempt. Routine
 reads, rewrites, merges and other authorized edits remain available.
 
 An edit has a durable record before it competes for the database writer.
+A per-pass file lock orders publication of this record against the final
+settlement transaction and cleanup. An editor arriving later rechecks that
+the pass is live. It cannot append a late obligation to a settled pass.
 At settlement, only the current, completely read or committed revision can
 count as reviewed. A later revision or an unresolved edit leaves the scope
 open for another pass. Turning automatic memory off suppresses delivery and

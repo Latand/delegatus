@@ -17,7 +17,7 @@ import { effectiveCurationSetting, readSeatTickSettings, seatTickSettingsPath } 
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 
 import { appendRule as appendWithPolicy, archivedRule, isPrinciple, isRuleParent, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, legacyAcceptedRules, pendingCorrection, sameRule, scopeChars,
-  closestRules, coversReach, duplicateRule, heldBack, withoutConflict, mergeSurvivor, replacementChain, operatorHeld, ruleExpired, rulesInForce, wordDate } from "./roleConsolidate";
+  awaitsOperatorAnswer, closestRules, coversReach, duplicateRule, heldBack, withoutConflict, mergeSurvivor, replacementChain, operatorHeld, ruleExpired, rulesInForce, wordDate } from "./roleConsolidate";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
@@ -811,11 +811,14 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: StageLessonRequ
 export function deleteRule(ruleId: string, now = new Date().toISOString()): RoleMemoryRule {
   requireMemoryWrites();
   joinMovedScopes(now);
-  return roleMemoryCollection(true)!.boundedPatch(8, (tx) => {
+  return roleMemoryCollection(true)!.boundedPatch(32, (tx) => {
     const rule = tx.get(`r:${ruleId}`);
     if (rule?.kind !== "rule") throw new RoleMemoryRefusal("RULE_NOT_FOUND", "no such rule");
     if (rule.versionOf) throw new RoleMemoryRefusal("RULE_IS_VERSION", "an earlier text is a version; revert it on its original rule");
     if (rule.state !== "active") throw new RoleMemoryRefusal("RULE_NOT_ACTIVE", "this rule is not in the injected list");
+    if (awaitsOperatorAnswer(rule, id => tx.get(`r:${id}`))) {
+      throw new RoleMemoryRefusal("RULE_CONFLICT_PENDING", "resolve the open operator question before deleting either instruction");
+    }
     const held = tx.get(`s:${canonicalScope(rule.scope)}`);
     if (held?.kind !== "scope") throw new RoleMemoryRefusal("RULE_NOT_FOUND", "the rule's scope is missing");
     const revision = held.revision + 1;

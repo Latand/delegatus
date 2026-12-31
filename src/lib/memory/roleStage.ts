@@ -1,9 +1,11 @@
+import { canonicalProject } from "@/lib/projects/aliases";
 import { textLengthError } from "@/lib/textLimits";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { ROLE_IDS } from "@/lib/roles/types";
 
 import { automaticMemoryExcluded, roleIsClean } from "./eligibility";
 import { LESSON_MATCH_MIN_CHARS, lettersAndDigits } from "./roleConsolidate";
+import { lessonCommitFence } from "./pendingWrites";
 import { lessonRequestLines, type HandedFindings } from "./roleRender";
 import { leaveCorrectionLessons, leaveOperatorLessons, leaveSeatLessons, leaveLessons, lessonRequest, recordLessonRequest, requireTemporaryWrites, ruleActionPaused, roleMemoryCollection, RoleMemoryRefusal, type LeftLesson } from "./roleStore";
 import { assertGenericRule, problemInput, WORKING_WAY_STEER } from "./roleProblems";
@@ -41,6 +43,18 @@ function handedFindings(pipeline: Pipeline, attempt: PipelineStageAttempt): Hand
   const verdict = source?.verdict ?? source?.report?.verdict;
   const ranked = verdict?.rankedFindings ?? [];
   return { stageId: edge.stageId, findings: ranked.length ? ranked.map(finding => ({ severity: finding.severity ?? "unranked", text: finding.text })) : (verdict?.findings ?? []).map(text => ({ severity: "unranked", text })) };
+}
+
+/** A stage can settle on another process before MCP handles the reply.
+ * The first actual agent report owns one obligation for the whole attempt. */
+export function stageLessonCommit(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt) {
+  const report = attempt.report, roleId = attempt.effectiveRole.roleId ?? null;
+  if (!report || report.actor.kind !== "agent" || !attempt.conversationId || report.actor.conversationId !== attempt.conversationId
+    || attempt.historical || !roleMemoryEnabled()) return;
+  const stage = pipeline.stages.find(item => item.id === stageId);
+  if (!stage || stageMemoryExcluded(stage, roleId)) return;
+  return lessonCommitFence({ pipelineId: pipeline.id, stageId, attempt: attempt.n, conversationId: attempt.conversationId,
+    project: pipeline.project, roleId, at: report.at, taskId: pipeline.taskIds?.[0] });
 }
 
 /** The lesson request for an accepted stage_report, once per attempt; null for a clean stage, the kill switch set, or a repeat. */
@@ -186,15 +200,18 @@ export function leaveLessonForConversation(pipelines: readonly Pipeline[], conve
   if (stageMemoryExcluded(latest.stage, roleId)) throw new RoleMemoryRefusal("LESSON_CLEAN_STAGE", "a review stage reads no learned rules and leaves only explicit operator correction lessons");
   if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
   // A stage report and its lesson request live in separate transactions.
-  // A journaled obligation can outlive its turn. An older report with no
-  // journal can only repair the single current attempt. The caller never
-  // supplies the report time or identity.
+  // A replacement can change the report time, never the attempt key.
+  // For pre-journal crashes a single matching completed attempt is enough
+  // to recover the missing row. The caller supplies none of this identity.
   const report = target?.attempt.report;
   const saved = requested[0]?.request;
   const proven = report?.actor.kind === "agent" && report.actor.conversationId === conversationId && Number.isFinite(Date.parse(report.at));
   if (saved?.pendingInsert && (!proven || saved.conversationId !== conversationId || saved.roleId !== roleId
-    || saved.at !== report.at || !target?.stage)) throw new RoleMemoryRefusal("LESSON_NOT_REQUESTED", "the pending lesson does not match this report");
-  const reportedAt = proven && (saved?.pendingInsert || !requested.length && live.length === 1) ? report.at : undefined;
+    || !target?.stage || canonicalProject(saved.project) !== canonicalProject(target.pipeline.project))) throw new RoleMemoryRefusal("LESSON_NOT_REQUESTED", "the pending lesson does not match this report");
+  const settled = !!target?.stage && !!target.attempt.completedAt
+    && (target.attempt.state === "passed" || target.attempt.state === "failed");
+  const reportedAt = proven && saved?.pendingInsert ? saved.at
+    : proven && !requested.length && (live.length === 1 || settled) ? report.at : undefined;
   if (!target || (!requested.length && !reportedAt)) throw new RoleMemoryRefusal("LESSON_NOT_REQUESTED", "report the stage with stage_report first; its answer asks for the lesson");
   const parsed = parseLessons(args, roleId, now);
   const usage = lessonUsage(args);
@@ -203,7 +220,7 @@ export function leaveLessonForConversation(pipelines: readonly Pipeline[], conve
     if (row?.kind === "rule") assertGenericRule(parsed.rewrite.rule, scopeKind(row.scope));
   }
   const result = leaveLessons({
-    request: { pipelineId: target.pipeline.id, stageId: target.stageId, attempt: target.attempt.n, reportedAt, taskId: target.pipeline.taskIds?.[0] },
+    request: { pipelineId: target.pipeline.id, stageId: target.stageId, attempt: target.attempt.n, reportedAt, taskId: saved?.pendingInsert ? saved.taskId : target.pipeline.taskIds?.[0] },
     source: {
       project: target.pipeline.project, pipelineId: target.pipeline.id, stageId: target.stageId, attempt: target.attempt.n,
       roleId, fixRound: target.attempt.activatedBy?.edge === "fail", conversationId,

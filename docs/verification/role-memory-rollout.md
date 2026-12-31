@@ -43,9 +43,11 @@ starts with a nonempty instruction file remain unconfirmed pending direct
 input observation.
 
 The history check reads up to 2 MiB from the end of the assigned transcript.
-An older block outside that window can be refreshed again. When the host
-cannot verify delivery, the conversation stays available and the prepared
-memory entry stays unconfirmed. A socket reconnect to an existing process
+An older block outside that window can be refreshed again. An unverified
+nonempty refresh leaves the host available without giving delivery credit.
+If history insertion is refused or unobserved during a withdrawal, require
+an explicit admission failure before any turn is dispatched. Verify that
+the loopback responder receives no follow-up request with obsolete rules. A socket reconnect to an existing process
 does not start another delivery.
 
 In the rehearsal, start an isolated Codex thread with no role rules and a

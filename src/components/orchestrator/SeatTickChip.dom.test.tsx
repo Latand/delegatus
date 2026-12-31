@@ -1779,7 +1779,11 @@ test.each(["starting", "unknown"] as const)("curation: an open launch shows its 
     launch: { state, wait: state === "starting" ? "deployment" : null, deadlineAt: ago(1) } } });
   const { root } = await mount(); await open(root); await go(root, "curation");
   const row = cGroup().querySelector('[data-seat-tick-curation-row="running"]')!;
-  expect(row.textContent).toContain(state === "starting" ? "since" : "result unknown");
+  if (state === "starting") expect(row.textContent).toContain("since");
+  else {
+    expect(row.textContent?.match(/result unknown/gi)).toHaveLength(1);
+    expect(row.textContent).toContain("Started ");
+  }
   expect(row.querySelector(`[data-seat-tick-curation-launch="${state}"]`)!.textContent)
     .toBe(state === "starting" ? "Waits for the running deployment to finish." : "Checking whether the launch happened. No second curator is started.");
 });

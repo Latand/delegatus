@@ -5,11 +5,11 @@ import os from "node:os";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { applyCuration, type CurationApply } from "./curation/apply";
 import { claimPass, curationCollection } from "./curation/store";
-import { memoryProblemSignals } from "./roleProblems";
+import { memoryProblemSignals, readMemoryProblem } from "./roleProblems";
 import { memoryDeliveries } from "./deliveryLedger";
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
 import { leaveLessonForSeat } from "./roleStage";
-import { joinMovedScopes, learnedRulesSnapshot, projectScope, restoreRule, roleMemoryCollection, type RoleMemoryRefusal } from "./roleStore";
+import { deleteRule, joinMovedScopes, learnedRulesSnapshot, projectScope, restoreRule, roleMemoryCollection, type RoleMemoryRefusal } from "./roleStore";
 import { activeRoleRuleRows } from "./roleViewSource";
 import type { RoleMemoryRule } from "./roleTypes";
 
@@ -184,4 +184,83 @@ test("a curator can still archive a contradicted lesson without creating a repla
   restoreRule(first, at(3));
   expect(visible()).toEqual([first, second, strict, loose].sort());
   expect(roleMemoryCollection()!.get("r:" + first)).toMatchObject({ state: "active", keptByOperatorAt: at(3) });
+});
+
+test.each([false, true])("a curator cannot restore the ancestor of a protected instruction through a chain (merged %s)", merged => {
+  const rows: RoleMemoryRule[] = [
+    { ...one, state: "archived", reason: "contradicted", against: second },
+    { ...two, state: "archived", reason: "contradicted", against: third, replaces: [first] },
+    row(third, "Use the current channel for the weekly report.", { replaces: [second],
+      ...(merged ? { state: "merged" as const, mergedInto: strict } : { operatorWord: { at: at(1) } }) }),
+  ];
+  if (merged) rows.push(row(strict, "Post the report in the operator's release channel.", {
+    operatorWord: { at: at(1) }, mergedFrom: [third], replaces: [second],
+  }));
+  save(rows);
+  const survivor = merged ? strict : third;
+  const pass = claimPass({ project, repoDir: root, now: Date.now() })!;
+  const before = roleMemoryCollection()!.snapshot();
+  expect(errorCode(() => applyCuration(pass, { scopes: [{ scope, revision: 1, order: [first, survivor] }], restore: [first] })))
+    .toBe("CURATE_RESTORE");
+  expect(roleMemoryCollection()!.snapshot()).toEqual(before);
+  expect(visible()).toEqual([survivor]);
+});
+
+test("a curator may restore an ordinary one-way archive without disturbing its reference", () => {
+  save([{ ...one, state: "archived", reason: "contradicted", against: second }, two]);
+  const pass = claimPass({ project, repoDir: root, now: Date.now() })!;
+  applyCuration(pass, { scopes: [{ scope, revision: 1, order: [first, second] }], restore: [first] });
+  expect(visible()).toEqual([first, second]);
+});
+
+test("every curator removal preserves a standing rule under a wider exception", () => {
+  save([one, two]);
+  const machine = row(third, "Send the report only to the rehearsal channel.", {
+    scope: "machine", expiresAt: at(4), covers: [first],
+  });
+  roleMemoryCollection()!.boundedPatch(2, tx => {
+    tx.put(machine);
+    tx.put({ kind: "scope", scope: "machine", active: [third], revision: 1, history: [] });
+  });
+  const pass = claimPass({ project, repoDir: root, now: Date.now() })!;
+  const before = roleMemoryCollection()!.snapshot();
+  const removals: Partial<CurationApply>[] = [
+    ...(["stale", "duplicate", "contradicted", "budget", "task-specific", "no-reader", "in-code", "in-instructions"] as const)
+      .map(reason => ({ archive: [{ id: first, reason, against: second, note: why }] })),
+    { problem: [{ id: first, statement: "The displayed report count is stale.", evidence: "The saved report has a different count.", note: why }] },
+    { move: [{ id: first, to: "machine", note: why }] },
+  ];
+  for (const edit of removals) {
+    const scopes = [{ scope, revision: 1, order: [second] }];
+    if (edit.move) scopes.push({ scope: "machine", revision: 1, order: [first, third] });
+    expect(errorCode(() => applyCuration(pass, { scopes, ...edit }))).toBe("CURATE_TEMPORARY");
+    expect(roleMemoryCollection()!.snapshot()).toEqual(before);
+  }
+  expect(visible()).toEqual([second, third]);
+  setSystemTime(new Date(at(5)));
+  expect(visible()).toEqual([first, second]);
+});
+
+test.each([true, false])("ordinary deletion cannot resolve an open question and its instructions are usable (different levels %s)", different => {
+  const operatorWord = { at: at(1) };
+  const pending = { statement: "Two instructions disagree on publication.", evidence: "Both arrived before the last review." };
+  const primary = { ...one, operatorWord, conflictsWith: [second], problem: pending, problemEpisode: "retained" };
+  const peer = { ...two, operatorWord, conflictsWith: [first] };
+  if (different) {
+    save([primary]);
+    roleMemoryCollection()!.boundedPatch(2, tx => {
+      tx.put({ ...peer, scope: "machine" });
+      tx.put({ kind: "scope", scope: "machine", active: [second], revision: 1, history: [] });
+    });
+  } else save([primary, peer]);
+  const before = roleMemoryCollection()!.snapshot(), questions = memoryProblemSignals(project, []);
+  expect(questions).toHaveLength(1);
+  for (const id of [first, second]) {
+    expect(errorCode(() => deleteRule(id, at(2)))).toBe("RULE_CONFLICT_PENDING");
+    expect(roleMemoryCollection()!.snapshot()).toEqual(before);
+    expect(memoryProblemSignals(project, [])).toEqual(questions);
+    expect(readMemoryProblem(project, questions[0].id)).toMatchObject(pending);
+  }
+  expect(questions[0].label).not.toMatch(/operatorQuote|replace \{|lesson\.replaces/);
+  expect(questions[0].label).toContain("leave the question open");
 });

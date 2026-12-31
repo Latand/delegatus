@@ -230,7 +230,7 @@ test("an opened swarm rule's detail line starts with its first provenance word, 
 
 /* Audit B26: delete leaves at once, a refusal puts the rule back with the
    save error; restore and a text's revert are predicted the same way. */
-test("a delete leaves the list at once while the write is held, and a refusal brings the rule back with the save error", async () => {
+test.each(["busy", "conflict"])("a delete leaves the list at once and a refusal brings the rule back with its reason (%s)", async reason => {
   const dom = new Window();
   dom.HTMLElement.prototype.scrollIntoView = () => {};
   const globals = { window: dom, document: dom.document, navigator: dom.navigator, HTMLElement: dom.HTMLElement };
@@ -246,7 +246,7 @@ test("a delete leaves the list at once while the write is held, and a refusal br
     if (init?.method !== "POST") return rolePanelAnswer(view as RoleMemoryProjectView, String(input));
     posts.push(JSON.parse(String(init.body)));
     await new Promise<void>((resolve) => { refuse = resolve; });
-    return Response.json({ error: "busy" }, { status: 503 });
+    return reason === "conflict" ? Response.json({ error: "RULE_CONFLICT_PENDING" }, { status: 409 }) : Response.json({ error: "busy" }, { status: 503 });
   }) as unknown as typeof fetch;
   const host = dom.document.createElement("div"); dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
@@ -259,7 +259,9 @@ test("a delete leaves the list at once while the write is held, and a refusal br
     expect(posts).toEqual([{ project: "held-window", action: "delete", ruleId: "r_held" }]);
     await act(async () => { refuse(); await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(dom.document.querySelector('[data-learned-rule="r_held"]')).not.toBeNull();
-    expect(dom.document.querySelector('[role="alert"]')?.textContent).toBe("The change was not saved. Try again.");
+    expect(dom.document.querySelector('[role="alert"]')?.textContent).toBe(reason === "conflict"
+      ? "Both rules are still active. Resolve the open question in your own Delegatus conversation before removing either rule."
+      : "The change was not saved. Try again.");
   } finally {
     await act(() => root.unmount());
     globalThis.fetch = oldFetch;

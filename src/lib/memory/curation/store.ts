@@ -7,7 +7,7 @@ import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasKeys, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { ROLE_IDS } from "@/lib/roles/types";
-import { finishEdits, pendingEdits, rememberEdit } from "../pendingWrites";
+import { finishEdits, pendingEdits, rememberEdit, withEditFence } from "../pendingWrites";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { canonicalScope, projectScope, roleMemoryCollection, RoleMemoryRefusal, roleScope } from "../roleStore";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeBound, scopeProject } from "../roleScopes";
@@ -888,7 +888,11 @@ export function recordApplyIntent(id: string, scopes: unknown, requestId?: strin
   if (operation && curationCollection()?.get(operation)) return;
   const revisions = new Map(scopeMembershipRows(selected).map(row => [row.scope, row.revision]));
   const clear = rememberEdit(id, requestId ?? JSON.stringify(selected),
-    Object.fromEntries(selected.map(scope => [scope, revisions.get(scope) ?? 0])));
+    Object.fromEntries(selected.map(scope => [scope, revisions.get(scope) ?? 0])), () => {
+      const live = readPassAuthority(id);
+      return !!live?.evidence && passIsLive(live) && (!operation || !curationCollection()?.get(operation));
+    });
+  if (!clear) return;
   curationCollection(true)!.boundedPatch(3, tx => {
     if (operation && tx.get(operation)) return;
     const pass = tx.get(`r:${id}`);
@@ -975,6 +979,13 @@ function leftWork(next: CuratorPass, failure: string) {
   next.outcome = next.state = "partial"; next.partialReason = "incomplete";
 }
 export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass | null {
+  if (patch.state && !["claimed", "launching", "running"].includes(patch.state)) {
+    return withEditFence(id, () => patchPassState(id, patch));
+  }
+  return patchPassState(id, patch);
+}
+
+function patchPassState(id: string, patch: Partial<CuratorPass>): CuratorPass | null {
   const original = readPassAuthority(id);
   const projectRowsBefore = original ? projectRows(original.project) : [];
   const result = curationCollection(true)!.boundedPatch(16, tx => {
@@ -1118,7 +1129,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
     }
     return next;
   });
-  if (result && !passIsLive(result)) finishEdits(id);
+  if (patch.state && !["claimed", "launching", "running"].includes(patch.state) && result && !passIsLive(result)) finishEdits(id);
   return result;
 }
 export function curationView(project: string, now = Date.now(), scopeRows = curationScopes(project), cacheSummary = true) {

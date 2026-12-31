@@ -28927,6 +28927,11 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
           await rows.waitFor({ timeout: 10_000 });
           await rows.evaluate(node => node.scrollIntoView({ block: "center" }));
           expect(await page.locator(`[data-seat-tick-curation-launch="${state}"]`).count(), label).toBe(state === "starting" || state === "unknown" ? 1 : 0);
+          if (state === "unknown") {
+            const live = await rows.locator('[data-seat-tick-curation-row="running"]').innerText();
+            expect(live.match(lang === "uk" ? /результат невідомий/gi : /result unknown/gi), label).toHaveLength(1);
+            expect(live, label).toContain(lang === "uk" ? "Запуск розпочато " : "Started ");
+          }
           expect(await rows.evaluate(node => [node, ...node.querySelectorAll("*")].every(item => item.scrollWidth <= item.clientWidth + 1 || getComputedStyle(item).display === "inline")), `${label} fits`).toBe(true);
           expect(await rows.textContent(), label).not.toMatch(/launch-|rules-unread|host-died|seatTick\.|undefined/);
           const layout = await rows.evaluate(node => {

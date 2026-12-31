@@ -304,18 +304,15 @@ test.each(["refused", "unflushed"] as const)("a resume refresh that is %s keeps 
   } finally { await host.release(); }
 });
 
-test("a withdrawn final block does not earn credit when the empty directive cannot be verified", async () => {
+test("a withdrawn final block stops admission when the empty directive cannot be verified", async () => {
   const server = new InjectAppServer(scratchRoot());
   writeTurn(server, [{ role: "developer", text: memoryForResume }]);
   server.persistOnInject = false;
-  const host = await startHost(server, {}, true);
-  try {
-    const injected = server.requests.filter(r => r.method === "thread/inject_items");
-    expect(injected).toHaveLength(1);
-    expect(JSON.stringify(injected)).not.toContain("Current fixture practice.");
-    expect(host.roleMemoryUnconfirmed).toBe(true);
-    expect(server.requests.some(r => TURN_MUTATIONS.includes(r.method))).toBe(false);
-  } finally { await host.release(); }
+  await expect(startHost(server, {}, true)).rejects.toThrow("could not verify removal of previous learned rules");
+  const injected = server.requests.filter(r => r.method === "thread/inject_items");
+  expect(injected).toHaveLength(1);
+  expect(JSON.stringify(injected)).not.toContain("Current fixture practice.");
+  expect(server.requests.some(r => TURN_MUTATIONS.includes(r.method))).toBe(false);
 });
 
 test("a clean resume never appends role memory and a new thread never gets two copies", async () => {

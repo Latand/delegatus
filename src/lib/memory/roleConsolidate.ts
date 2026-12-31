@@ -16,6 +16,14 @@ export const legacySeatCopies = legacyDecisionPairs.map(pair => pair.copy);
 
 type RuleLookup = (id: string) => RoleMemoryRow | null | undefined;
 
+/** A reported question protects both endpoints, even when neither has priority. */
+export function awaitsOperatorAnswer(rule: RoleMemoryRule, lookup: RuleLookup): boolean {
+  return rule.state === "active" && !!rule.conflictsWith?.some(id => {
+    const peer = lookup(id);
+    return peer?.kind === "rule" && peer.state === "active" && !!(rule.problem || peer.problem);
+  });
+}
+
 /** Follow live merge edges only. An operator restore severs the source edge. */
 export function mergeSurvivor(id: string, lookup: RuleLookup): RoleMemoryRule | undefined {
   const seen = new Set<string>();
@@ -86,12 +94,13 @@ export function operatorHeld(rule: RoleMemoryRule): boolean {
 /** The day of a rule's original word. An edit moves `changedAt` and leaves
     this alone; a split part takes the date of its source. Guidance that
     carries merged operator decisions shows the newest of those words. */
-export function wordDate(rule: RoleMemoryRule, lookup: RuleLookup = () => undefined, decisionAt: (id: string) => string | undefined = () => undefined): string {
+export function wordDate(rule: RoleMemoryRule, lookup: RuleLookup = () => undefined, decisionAt: (id: string, scope: string) => string | undefined = () => undefined): string {
   const own = (row: RoleMemoryRule): string => {
     const seen = new Set<string>();
     for (let current = row; ;) {
       seen.add(current.id);
-      const at = current.operatorWord?.at ?? current.wordAt ?? decisionAt(current.versionOf ?? current.id);
+      const at = current.operatorWord?.at ?? current.wordAt
+        ?? (current.source?.origin === "decision" ? decisionAt(current.versionOf ?? current.id, current.scope) : undefined);
       if (at) return at;
       if (current.source?.origin === "import") {
         const written = current.source.occurrences.flatMap(item => item.writtenAt ? [item.writtenAt] : []).sort()[0];
@@ -113,7 +122,7 @@ export function wordDate(rule: RoleMemoryRule, lookup: RuleLookup = () => undefi
 
 /** When the operator last spoke for this rule; undefined for a lesson. Returning
     a rule to the list counts as speaking for it. */
-export function operatorWordDate(rule: RoleMemoryRule, lookup?: RuleLookup, decisionAt?: (id: string) => string | undefined): string | undefined {
+export function operatorWordDate(rule: RoleMemoryRule, lookup?: RuleLookup, decisionAt?: (id: string, scope: string) => string | undefined): string | undefined {
   if (!operatorHeld(rule)) return undefined;
   const at = wordDate(rule, lookup, decisionAt);
   return rule.keptByOperatorAt && rule.keptByOperatorAt > at ? rule.keptByOperatorAt : at;

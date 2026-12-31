@@ -590,7 +590,7 @@ const HISTORY_TOUCHES: Record<string, number> = {
   "src/lib/memory/roleHistoryRows.ts": 4,
   "src/lib/memory/roleStore.ts": 9,
   "src/lib/memory/roleTypes.ts": 1,
-  "src/lib/memory/roleViewSource.ts": 16,
+  "src/lib/memory/roleViewSource.ts": 17,
   "src/lib/memory/weeklyMetrics.ts": 4,
   "src/lib/pipelines/engine.ts": 1,
   "src/lib/pipelines/git.ts": 1,
