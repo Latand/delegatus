@@ -57,7 +57,8 @@ import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntim
 import { hardenedRedact } from "@/lib/view/compactText";
 import { firstMessageReceiptFor, resolveSendReceipt, SEND_LOST_REASON, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
-import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
+import { FOREIGN_LAUNCH_SESSION, interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, suspendedLaunchJournalRefusal,
+  suspendedLaunchRegistryRefusal, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
 import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication, STAGE_SETTLEMENT_ADMISSION_SUPERSEDED, supersededAdmission } from "./publicationHistory";
 import type { RuntimeSwitchDelivery } from "./runtimeSwitch";
@@ -449,6 +450,9 @@ export interface PipelinePorts {
   /** Original launch/message journal evidence, freshly fenced by the failed
       receipt. An unavailable read never proves that a prompt was absent. */
   unpublishedLaunchRetrySafe?(launchId: string, signal?: AbortSignal): Promise<boolean>;
+  /** Null once a suspended attempt's launch is over and never reached the
+      provider; otherwise what is unproven. Ends an abandoned reservation. */
+  suspendedLaunchRefusal?(launchId: string, conversationId: string, released: boolean): Promise<string | null>;
   retireInterruptedStageLaunch?(launchId: string, failure: string, eligible: () => boolean, signal: AbortSignal): Promise<string | null>;
   fencedFirstMessageRetrySafe?(launchId: string, conversationId: string, eligible: () => boolean): Promise<boolean>;
   /** The durable delivery record of a launch's first message
@@ -2953,6 +2957,25 @@ export function defaultPipelinePorts(
         invalidateRegistryProjection();
       }
       return null;
+    },
+    suspendedLaunchRefusal: async (launchId, conversationId, released) => {
+      const refusal = (file: RegistryFile) => suspendedLaunchRegistryRefusal(file, launchId, conversationId as ViewerConversationId, released);
+      const signal = AbortSignal.any([AbortSignal.timeout(10_000), ...(currentOperationLease() ? [currentOperationLease()!.abort.signal] : [])]);
+      const source = dependencies.spawnRecoveryClient ? dependencies.spawnRecoveryClient() : runtimeHostClient();
+      if (!source) return "the runtime host is unavailable";
+      const unproven = refusal(registry.readOnlySnapshot())
+        ?? await suspendedLaunchJournalRefusal(withRuntimeRecoveryReads(source, signal), launchId, conversationId, released, signal)
+          .catch(error => `the runtime journal could not be read (${redactBounded(String(error), 200)})`);
+      if (unproven) return unproven;
+      if (registry.spawnReceipt(launchId)?.state === "starting") {
+        // Its Viewer exited. Ending the reservation refuses every later staging.
+        await registry.failStructuredSpawnOffLoop(launchId, "stage launch never started: its attempt was suspended",
+          { announce: false, recoveryFence: file => refusal(file) === null });
+        invalidateRegistryProjection();
+        if (registry.spawnReceipt(launchId)?.state === "starting") return "its abandoned launch reservation could not be ended yet";
+      }
+      // The journal read yielded; a receipt that moved meanwhile wins.
+      return refusal(registry.readOnlySnapshot());
     },
     unpublishedLaunchRetrySafe: async (launchId, inheritedSignal) => {
       const signal = AbortSignal.any([AbortSignal.timeout(10_000), ...(inheritedSignal ? [inheritedSignal] : [])]);
@@ -5608,7 +5631,9 @@ export async function invalidateProviderContinuation(conversationId: string, cli
     client.readSession?.({ conversationId }, { signal }) ?? null);
   const { artifactPath } = owner;
   if (!session || session.conversationId !== conversationId || !artifactPath || session.artifactPath !== artifactPath) {
-    throw previous ? pending() : new Error("provider withdrawal cannot prove session authority");
+    throw previous ? pending() : new Error(`provider withdrawal cannot prove session authority: ${!session
+      ? "no session exists for this conversation" : !artifactPath ? "the attempt recorded no transcript to match its session"
+        : "the session belongs to another owner"}`);
   }
   let replay: WithdrawalBinding | undefined;
   let retry: WithdrawalBinding | undefined;
@@ -12406,6 +12431,13 @@ function suspensionStopKey(pipeline: Pipeline, stage: PipelineStage, attempt: Pi
 
 const WITHDRAWAL_DECISION = "; retry-stage after confirming delivery settlement";
 
+/** Suspended with a reserved launch and no trace of a session. Its launch
+ * receipt, not a session, says whether a continuation can exist (#4789). */
+function suspendedBeforeSession(attempt: PipelineStageAttempt, ports: PipelinePorts): boolean {
+  return !!attempt.suspension && !!ports.suspendedLaunchRefusal && !!attempt.launchId && !!attempt.conversationId
+    && !attempt.agentPath && !attempt.sessionId && !attempt.paneId;
+}
+
 /** A resumed stop that cannot go on by itself becomes a decision the guarded
  * retry accepts. The attempt and its confirmed stop stay as they are. */
 async function parkSuspendedStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, detail: string): Promise<void> {
@@ -12431,8 +12463,10 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
     ? pauseResumeDetail("paused", pipeline.pause?.actor ?? null) ?? suspension.detail
     : suspension.detail;
   await persist();
+  const beforeSession = suspendedBeforeSession(attempt, ports);
   const withdraw = async (): Promise<string | undefined> => {
     try {
+      if (beforeSession) return await ports.suspendedLaunchRefusal!(attempt.launchId!, attempt.conversationId!, !!suspension.retryRequestedAt) ?? undefined;
       // An authorized retry starts another agent, so it confirms the withdrawal
       // itself. A pause can cancel a wait that never queued a continuation.
       const alreadyWithdrawn = !suspension.retryRequestedAt && attempt.providerWait?.retryCancelled
@@ -12493,11 +12527,13 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
     return true;
   };
   const waitForWithdrawal = async (reason: string): Promise<false> => {
-    const since = suspension.retryRequestedAt ?? suspension.resumeRequestedAt;
+    const since = suspension.retryRequestedAt ?? suspension.resumeRequestedAt ?? (beforeSession && pipeline.state !== "paused" ? suspension.requestedAt : null);
     if (since && unixMs(ports.now()) - unixMs(since) >= 60_000) {
       // A deadline ends automatic polling. It can never prove a queued
       // message harmless or authorize a second agent.
-      await parkSuspendedStage(pipeline, stage, attempt, reason + WITHDRAWAL_DECISION);
+      await parkSuspendedStage(pipeline, stage, attempt, reason + (!beforeSession ? WITHDRAWAL_DECISION
+        : reason.endsWith(FOREIGN_LAUNCH_SESSION) ? "; no retry can replace this attempt, so close the lane and start a new one"
+          : "; retry-stage starts a fresh attempt once nothing recorded of this launch can still run"));
     } else {
       pipeline.stateDetail = reason;
       ports.scheduleTick?.(1_000);
@@ -12510,7 +12546,8 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
   if (!await stop()) return false;
   const withdrawalFailure = await withdraw();
   if (withdrawalFailure !== undefined) {
-    return waitForWithdrawal(`${detail}; host stopped, waiting to withdraw queued continuation: ${withdrawalFailure}`);
+    return waitForWithdrawal(beforeSession ? `${detail}; the attempt has no session, and it is unproven that its launch ${attempt.launchId} never started: ${withdrawalFailure}`
+      : `${detail}; host stopped, waiting to withdraw queued continuation: ${withdrawalFailure}`);
   }
   if (!await stop()) return false;
   if (pipelineSurvivorRefusal(pipeline) || attempt.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId)) {
@@ -12524,7 +12561,7 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   if (stage.kind === "run" && attempt.suspension && !attempt.report && !attempt.verdict) {
     const suspension = attempt.suspension;
     if (pipeline.state === "needs_decision" && !suspension.retryRequestedAt
-      && (suspension.reason === "pause" || attempt.error?.endsWith(WITHDRAWAL_DECISION))) return true;
+      && (suspension.reason === "pause" || attempt.error?.endsWith(WITHDRAWAL_DECISION) && !suspendedBeforeSession(attempt, ports))) return true;
     // Older controllers restored running before the host's withdrawal settled.
     if (suspension.reason === "pause" && pipeline.state === "running" && !suspension.retryRequestedAt && !openRuntimeSwitch(attempt)) {
       suspension.resumeRequestedAt ??= pipeline.resumedAt ?? ports.now();
@@ -22687,10 +22724,11 @@ async function applyPipelinePatch(
       const boundSpawnRetry = stage?.kind === "run" && attempt?.launchId && !attempt.report && !attempt.verdict
         && pipeline.state === "needs_decision"
         && (attempt.error?.startsWith("stage launch recovery cannot prove no dispatch began:")
-          || launchToRetry?.state === "starting" && launchCut !== null
+          // The account guard owns the launch it suspended and named in its park.
+          || !suspendedBeforeSession(attempt, ports) && (launchToRetry?.state === "starting" && launchCut !== null
           || attempt.retiredLaunches?.length && launchToRetry?.state === "failed"
           || isUnverifiedDeliverySpawnFailure(launchToRetry?.error ?? "")
-          || isPrepublicationSpawnFailure(launchToRetry?.error ?? ""));
+          || isPrepublicationSpawnFailure(launchToRetry?.error ?? "")));
       const unreservedSpawnRetry = stage?.kind === "run" && attempt
         && (boundSpawnRetry || !attempt.launchId && (attempt.retiredLaunches?.length || isStructuredSpawnPark(pipeline, attempt))
           && pipeline.state === "needs_decision");

@@ -1,6 +1,7 @@
-import { missingSetupProcess, REGISTRY_WRITER_BUSY, resolveConversationAlias, setupProcessMayOwn,
+import { missingSetupProcess, REGISTRY_WRITER_BUSY, resolveConversationAlias, setupProcessMayOwn, setupTreeProvenGone,
   type RegistryFile, type SpawnReceipt } from "@/lib/agent/registry";
 import { registryKeysMatching } from "@/lib/agent/sqliteRegistryStore";
+import { procBackend } from "@/lib/proc";
 import { processIdentityStatus } from "@/lib/processIdentity";
 import { readRuntimeSnapshot } from "@/lib/runtime/snapshotReads";
 import { readRuntimeSession, type RuntimeHostClient } from "@/lib/runtime/client";
@@ -47,6 +48,14 @@ function unstartedStageProcessRefusal(receipt: SpawnReceipt, cut: "before-admiss
   return null;
 }
 
+function launchDeliveryRecorded(file: RegistryFile, { launchId, conversationId }: Pick<SpawnReceipt, "launchId" | "conversationId">): boolean {
+  const messageId = `spawn_message_${launchId}`;
+  return !!file.deliveryOperationOwners[messageId] || !!file.deliveryEvidenceCompactions[conversationId]
+    || registryKeysMatching(file, "heldDeliveries", "command.operationId", messageId).length > 0
+    || registryKeysMatching(file, "heldDeliveries", "conversationId", conversationId).length > 0
+    || registryKeysMatching(file, "deliveryOperationOwners", "conversationId", conversationId).length > 0;
+}
+
 export function unstartedStageLaunchRefusal(file: RegistryFile, receipt: SpawnReceipt, failure: string,
   reconcileCleanup = false): string | null {
   const cut = interruptedStageLaunch(failure);
@@ -62,13 +71,7 @@ export function unstartedStageLaunchRefusal(file: RegistryFile, receipt: SpawnRe
     || Object.values(file.entries).some(entry => entry.structuredHostOperationId === receipt.launchId)) {
     return "the original launch has session, transcript or host evidence";
   }
-  const messageId = `spawn_message_${receipt.launchId}`;
-  if (file.deliveryOperationOwners[messageId] || file.deliveryEvidenceCompactions[receipt.conversationId]
-    || registryKeysMatching(file, "heldDeliveries", "command.operationId", messageId).length
-    || registryKeysMatching(file, "heldDeliveries", "conversationId", receipt.conversationId).length
-    || registryKeysMatching(file, "deliveryOperationOwners", "conversationId", receipt.conversationId).length) {
-    return "the original launch has durable delivery evidence";
-  }
+  if (launchDeliveryRecorded(file, receipt)) return "the original launch has durable delivery evidence";
   return unstartedStageProcessRefusal(receipt, cut, failure, reconcileCleanup);
 }
 
@@ -148,4 +151,54 @@ export async function prepublicationStageJournalProof(
   return !signal.aborted && currentMessage === null
     && JSON.stringify(currentLaunch?.receipt) === JSON.stringify(launch?.receipt)
     && JSON.stringify(currentSession) === JSON.stringify(session);
+}
+
+/** Why the registry does not show that a suspended attempt's launch is over
+ * (#4789). Staging writes the session key and registers the conversation in one
+ * transaction, only on an open receipt, and the first message needs that
+ * identity. A receipt that ended unstaged therefore never reached the provider
+ * and never can. `released` is an explicit retry-stage: it accepts a missing
+ * receipt or an unconfirmed cleanup, but nothing recorded that may still run. */
+export function suspendedLaunchRegistryRefusal(file: RegistryFile, launchId: string, conversationId: SpawnReceipt["conversationId"], released: boolean): string | null {
+  const receipt = file.receipts[launchId];
+  if (receipt && receipt.conversationId !== conversationId) return "its launch receipt names another conversation";
+  if (file.conversations[resolveConversationAlias(file, conversationId)]
+    || receipt && (receipt.key || receipt.artifactPath || receipt.artifactLifecycle === "materialized" || receipt.pane || receipt.verifiedHost)) {
+    return "its launch recorded a session identity, so an agent may have started";
+  }
+  if (!released && launchDeliveryRecorded(file, { launchId, conversationId })) return "a message to its conversation is on record";
+  if (!receipt) return released ? null : "its launch receipt is missing";
+  if (!["starting", "failed", "conflicted"].includes(receipt.state)) return `its launch receipt is ${receipt.state}`;
+  if (receipt.state === "starting" && (receipt.queuedPinnedSpawn
+    || receipt.admissionOwner && processIdentityStatus(receipt.admissionOwner) !== "dead")) {
+    return "its launch is still being admitted by a running Viewer";
+  }
+  const setup = receipt.hostSetup;
+  if (setup ? setup.cleanupConfirmed && !setup.cleanupIncomplete && setupTreeProvenGone(receipt, setup) : !receipt.hostSetupStartedAt) return null;
+  if (setup && ([...setup.processes, ...setup.cleanupSurvivors ?? []].some(setupProcessMayOwn)
+    || setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid)))) {
+    return "a host process of its launch may still run";
+  }
+  return released ? null : "the cleanup of its launch's host processes is unconfirmed";
+}
+
+/** The session of the attempt's conversation is another launch's or writer's. */
+export const FOREIGN_LAUNCH_SESSION = "the runtime session of its conversation belongs to another owner";
+
+/** The journal's side of the same proof. Admission files a placeholder session
+ * keyed by the conversation id; any other session has an owner, and that is
+ * never this unstaged launch. */
+export async function suspendedLaunchJournalRefusal(client: RuntimeHostClient, launchId: string, conversationId: string,
+  released: boolean, signal: AbortSignal): Promise<string | null> {
+  const messageId = `spawn_message_${launchId}`;
+  if (!client.launchDispatchEvidence) return "the runtime host cannot show whether its first message was sent";
+  const [message, session, evidence] = await Promise.all([client.operationStatus(messageId),
+    readRuntimeSession(client, { conversationId }), client.launchDispatchEvidence(conversationId, launchId, messageId, { signal })]);
+  if (session && (session.conversationId !== conversationId || session.sessionKey.sessionId !== conversationId
+    || session.artifactPath || session.writerClaim)) return FOREIGN_LAUNCH_SESSION;
+  if (session && (session.host === "hosted" || session.host === "recovering" || session.activeTurnId || session.turn === "running")) {
+    return "a host of its launch may still run";
+  }
+  if (message && ["pending", "queued", "delivering", "applying"].includes(message.receipt.status)) return "its first message is still on its way";
+  return !released && (message || evidence.messageSeen || evidence.nativeTurnSeen) ? "the runtime journal has a message or a turn of its launch" : null;
 }

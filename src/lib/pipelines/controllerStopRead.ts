@@ -87,6 +87,12 @@ export function runControllerStopReadLane<T>(id: string, ports: PipelinePorts, r
     return boundedPort("pipelines.provider-continuation-withdrawal", () =>
       withViewerOperation("pipelines.evidence", () => withdraw.call(ports, conversationId, ownershipKey)));
   };
+  const unstarted = ports.suspendedLaunchRefusal;
+  if (unstarted) localPorts.suspendedLaunchRefusal = async (...args) => {
+    if (!hasCapacity()) return "its launch evidence is waiting for controller capacity";
+    return boundedPort("pipelines.suspended-launch-evidence", () =>
+      withViewerOperation("pipelines.evidence", () => unstarted.apply(ports, args)));
+  };
   const work = lane.run(() => run(localPorts)).finally(() => {
     clearTimeout(laneDeadline);
     parent?.abort.signal.removeEventListener("abort", cancel);
