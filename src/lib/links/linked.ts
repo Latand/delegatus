@@ -12,9 +12,9 @@ import type { BoardTask } from "@/lib/tasks/types";
 
 import { boardLinksRevision, remoteProjects, seatCapability } from "./boardLinks";
 import { installPrefix } from "./stamp";
-import { linkFile, readGrants, readPeers, sha, sharedProjects, type LegatusPermission } from "./state";
+import { linkFile, projectsFor, readGrants, readPeers, sha, sharedProjects, type LegatusPermission } from "./state";
 
-export type LinkedPeer = LegatusPermission & { key: string; side: "peer" | "grant"; id: string; install: string; prefix: string; label: string; projects: ReadonlySet<string> };
+export type LinkedPeer = LegatusPermission & { key: string; side: "peer" | "grant"; id: string; install: string; prefix: string; label: string; limited?: boolean; projects: ReadonlySet<string> };
 export type LinkedContext = { self: { id: string; prefix: string } | null; all: ReadonlySet<string>; links: readonly LinkedPeer[]; labels: ReadonlyMap<string, string> };
 
 const EMPTY: LinkedContext = { self: null, all: new Set(), links: [], labels: new Map() };
@@ -38,7 +38,7 @@ export function linkedContextSignature(): string | null {
   // Nothing shared and no identity: no project can be linked, and no row can
   // name another machine this install could know.
   if (shared === "-" && selfStat === "-") return null;
-  return [statePath(), shared, selfStat, stat(linkFile("peers")), stat(linkFile("grants")), projectStoreSignature("project-remotes.json"), boardLinksRevision()].join("|");
+  return [statePath(), shared, selfStat, stat(linkFile("peers")), stat(linkFile("grants")), projectStoreSignature("project-remotes.json"), projectStoreSignature("project-aliases.json"), boardLinksRevision()].join("|");
 }
 
 /** The linked projects of every live link, and this install's identity. */
@@ -47,19 +47,21 @@ export function linkedContext(): LinkedContext {
   if (signature === null) return EMPTY;
   if (cached?.signature === signature) return cached.context;
   const installId = readInstallId();
-  const local = new Set(sharedProjects().map((project) => project.key));
+  const shared = sharedProjects();
   const links: LinkedPeer[] = [];
   const labels = new Map<string, string>();
   for (const peer of readPeers().peers) {
     labels.set(peer.install, peer.label);
     if (peer.state === "revoked") continue;
+    const local = new Set(projectsFor(peer, shared).map(p => p.key));
     const projects = new Set(remoteProjects(peer.id).map((project) => project.key).filter((key) => local.has(key)));
-    links.push({ key: `peer:${peer.id}`, side: "peer", id: peer.id, install: peer.install, prefix: installPrefix(peer.install), label: peer.label, legatus: peer.legatus, legatusRevision: peer.legatusRevision, projects });
+    links.push({ key: `peer:${peer.id}`, side: "peer", id: peer.id, install: peer.install, prefix: installPrefix(peer.install), label: peer.label, legatus: peer.legatus, legatusRevision: peer.legatusRevision, limited: !!peer.allowedProjects, projects });
   }
   for (const grant of readGrants().grants) {
     if (!labels.has(grant.install)) labels.set(grant.install, grant.label);
+    const local = new Set(projectsFor(grant, shared).map(p => p.key));
     const projects = new Set(remoteProjects(grant.id).map((project) => project.key).filter((key) => local.has(key)));
-    links.push({ key: `grant:${grant.id}`, side: "grant", id: grant.id, install: grant.install, prefix: installPrefix(grant.install), label: grant.label, legatus: grant.legatus, legatusRevision: grant.legatusRevision, projects });
+    links.push({ key: `grant:${grant.id}`, side: "grant", id: grant.id, install: grant.install, prefix: installPrefix(grant.install), label: grant.label, legatus: grant.legatus, legatusRevision: grant.legatusRevision, limited: !!grant.allowedProjects, projects });
   }
   const all = new Set(links.flatMap((link) => [...link.projects]));
   const context: LinkedContext = { self: installId ? { id: installId, prefix: installPrefix(installId) } : null, all, links, labels };

@@ -51,7 +51,7 @@ function ask(now = Date.now(), over: object = {}) {
 
 test("a refusal made while the code is being minted wins, and the code is withdrawn", async () => {
   const { id, verifier } = ask();
-  expect((await decideLinkRequest(id, "link", [])).ok).toBe(true);
+  expect((await decideLinkRequest(id, "link", [], Date.now, undefined, undefined, readLinkRequest(id)?.review)).ok).toBe(true);
   const collecting = claimLinkRequest({ v: 1, request: id, verifier });
   // The mint is still checking the address; the operator withdraws.
   const withdrawn = await decideLinkRequest(id, "refuse", []);
@@ -64,7 +64,7 @@ test("a refusal made while the code is being minted wins, and the code is withdr
 
 test("two collections at once mint one code", async () => {
   const { id, verifier } = ask();
-  await decideLinkRequest(id, "link", []);
+  await decideLinkRequest(id, "link", [], Date.now, undefined, undefined, readLinkRequest(id)?.review);
   const answers = await Promise.all([claimLinkRequest({ v: 1, request: id, verifier }), claimLinkRequest({ v: 1, request: id, verifier })]);
   expect(answers.map((answer) => answer.body.state).sort()).toEqual(["approved", "pending"]);
   expect(listCodes().filter((code) => !code.used)).toHaveLength(1);
@@ -73,8 +73,8 @@ test("two collections at once mint one code", async () => {
 test("a collection a restart cut off can be made again after a minute, and no sooner", async () => {
   const { id, verifier } = ask(NOW);
   const file = path.join(process.env.LLV_STATE_DIR!, "links/requests.json");
-  const stored = JSON.parse(fs.readFileSync(file, "utf8")) as { requests: Record<string, unknown>[] };
-  Object.assign(stored.requests[0]!, { status: "claiming", claiming: NOW });
+  const stored = JSON.parse(fs.readFileSync(file, "utf8")) as { limitedRequests: Record<string, unknown>[] };
+  Object.assign(stored.limitedRequests[0]!, { status: "claiming", claiming: NOW });
   atomicWrite(file, stored);
   expect((await claimLinkRequest({ v: 1, request: id, verifier }, () => NOW + 59_000)).body).toEqual({ state: "pending" });
   expect((await claimLinkRequest({ v: 1, request: id, verifier }, () => NOW + 61_000)).body.state).toBe("approved");

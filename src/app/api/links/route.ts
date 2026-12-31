@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
+import { linkOwner } from "@/lib/links/browser";
 import { setLegatusPermission } from "@/lib/links/state";
 import { currentSelf, saveAddress, checkSavedAddress } from "@/lib/links/self";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
@@ -56,13 +56,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 }
 
 export async function PATCH(req: NextRequest): Promise<NextResponse> {
-  const denied = () => rejectCrossOrigin(req) ?? (!operatorBrowserRequest(req) || accessKeyWithheld(req)
-    ? NextResponse.json({ error: "owner-required" }, { status: 403 }) : null);
-  const rejection = denied();
+  const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
+  const owner = linkOwner(req);
+  const denied = () => NextResponse.json({ error: "owner-required" }, { status: 403 });
+  if (!owner || accessKeyWithheld(req)) return denied();
   const body = await req.json().catch(() => null);
-  const later = denied();
-  if (later) return later;
+  if (linkOwner(req) !== owner || accessKeyWithheld(req)) return denied();
   if (isStagingMode()) return NextResponse.json({ error: "staging" }, { status: 409 });
   if (!body || (body.side !== "peer" && body.side !== "grant") || typeof body.id !== "string" || typeof body.legatus !== "boolean")
     return NextResponse.json({ error: "malformed" }, { status: 400 });

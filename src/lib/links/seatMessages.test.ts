@@ -252,6 +252,20 @@ test("a linked sender name always ends with the whole source installation label 
   expect(messageOriginProject(marked)).toBe(marked);
 });
 
+test("a review choice saved before permission negotiation leaves both ends disabled", async () => {
+  const { readGrants, setLegatusPermission } = await import("./state");
+  const peer = { ...readPeers().peers[0]!, allowedProjects: [], legatus: true };
+  atomicWrite(linkFile("peers"), { v: 1, peers: [], limitedPeers: [peer] });
+  atomicWrite(linkFile("grants"), { v: 1, codes: [], grants: [], limitedGrants: [{ id: "incoming", allowedProjects: [], legatus: true }] });
+  expect(readPeers().peers[0]!.legatus).toBe(false);
+  expect(readGrants().grants[0]!.legatus).toBe(false);
+  expect(setLegatusPermission("peer", peer.id, true)).toBe(true);
+  expect(setLegatusPermission("grant", "incoming", true)).toBe(true);
+  for (const row of [readPeers().peers[0], readGrants().grants[0]]) {
+    expect(row).toMatchObject({ allowedProjects: [], legatus: true, legatusRevision: 1 });
+  }
+});
+
 test("a forged permission claim cannot deliver to a disabled link or bypass a changed revision", () => {
   recordSeatMessages(link.key, true, true, 1);
   for (const [suffix, live] of [["1", { ...link, legatus: false }], ["2", { ...link, legatusRevision: 3 }]] as const) {

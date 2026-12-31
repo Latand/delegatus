@@ -318,7 +318,7 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
     const malformed = !validMessage(message, link.projects, legatus) || (message.p === "legatus" && !verified);
     const proof = message.p === "legatus" && targetRevision === permissionRevision(link) ? legatusConnection(link) : undefined;
     const code = malformed ? "malformed" : message.p === "legatus" && !proof ? DISABLED : Date.now() - message.at > 30 * DAY ? "expired" : message.at > Date.now() + 3_600_000 ? "malformed" : null;
-    const display = message.p === "legatus" ? "Legatus" : sharedProjects().find(project => project.key === message.p)?.name ?? "";
+    const display = malformed ? "" : message.p === "legatus" ? "Legatus" : sharedProjects().find(project => project.key === message.p)?.name ?? "";
     const connectionKey = connection(link);
     const installationLabel = linkedSeatMessageLabel(link.label, "Linked machine");
     const linkedSeat: LinkedSeatOrigin = {

@@ -2,8 +2,12 @@
 import fs from "node:fs";
 import pathModule from "node:path";
 import http from "node:http";
+import https from "node:https";
+import tls from "node:tls";
+import dns from "node:dns/promises";
 import { NextRequest } from "next/server";
 
+import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { saveAddress } from "./self";
 import { proxy } from "@/proxy";
 import { dropRemoteProjects } from "./boardLinks";
@@ -18,6 +22,7 @@ import * as peerOne from "@/app/api/links/peers/[id]/route";
 import * as grants from "@/app/api/links/grants/route";
 import * as shared from "@/app/api/links/shared/route";
 import * as authorizeRoute from "@/app/api/links/authorize/route";
+import * as linkAgent from "@/app/api/links/agent/route";
 import * as connectRoute from "@/app/api/links/connect/route";
 import { listProposals, pollLinkProposals } from "./linkProposals";
 import * as filesRoute from "@/app/api/files/route";
@@ -65,6 +70,20 @@ process.env.LLV_STATE_DIR = dir;
 process.env.XDG_CONFIG_HOME = `${dir}/config`;
 process.env.LLV_STATE_OWNER = "viewer";
 process.env.LLV_TOKEN = "key";
+// Only the fixture's reserved name resolves. Simulate the public DNS answer
+// and route its pinned sockets back to the test's ephemeral TLS proxy.
+if (process.argv.includes("--fixture-site")) {
+  const address = "93.184.216.34";
+  const dial = https.request, handshake = tls.connect;
+  dns.lookup = (async (name: string) => {
+    if (!["board.example.test", "wrong.example.test"].includes(name)) throw Error("unexpected lookup");
+    return [{ address, family: 4 }];
+  }) as unknown as typeof dns.lookup;
+  https.request = ((options: https.RequestOptions, cb: (response: http.IncomingMessage) => void) =>
+    dial({ ...options, hostname: options.hostname === address ? "127.0.0.1" : options.hostname }, cb)) as typeof https.request;
+  tls.connect = ((options: tls.ConnectionOptions, cb: () => void) =>
+    handshake({ ...options, host: options.host === address ? "127.0.0.1" : options.host }, cb)) as typeof tls.connect;
+}
 fs.mkdirSync(dir, { recursive: true });
 // Mirror the Viewer boot preparation before keyed relay recovery can run.
 await agentRegistry().prepareReadOnlySnapshot(undefined, { recoveryIndexes: true });
@@ -326,6 +345,7 @@ const server = http.createServer(async (request, response) => {
       return;
     }
     if (path === "/test/schedule") { await schedule.tick(); json(response, { open: boardOpen([query.get("project")!]), delay: schedule.nextDelay() }); return; }
+    if (path === "/test/gate") { process.env.LLV_TOKEN = query.has("off") ? "" : "key"; json(response, {}); return; }
     if (path === "/test/clock") { clockOffset = Number(query.get("offset") ?? 0); json(response, { clockOffset }); return; }
     if (path === "/test/legacy-task-wire") { legacyTaskWire = query.get("on") === "1"; json(response, { legacyTaskWire }); return; }
     if (path === "/test/capture") { capturing = query.get("on") !== "0"; captured = []; json(response, { capturing }); return; }
@@ -616,12 +636,12 @@ const server = http.createServer(async (request, response) => {
     // Exercise the same proxy then route order used by the Viewer for peers.
     const perimeter = path === "/api/peer" || path.startsWith("/api/peer/") ? proxy(req) : null;
     if (perimeter && perimeter.headers.get("x-middleware-next") !== "1") result = perimeter;
-    else if (path === "/api/peer/v1/self-check") result = method === "POST" ? selfCheck.POST(req) : selfCheck.GET(req);
+    else if (path === "/api/peer/v1/self-check") result = method === "POST" ? selfCheck.POST(req) : await selfCheck.GET(req);
     else if (path.startsWith("/api/peer/v1/")) {
       const context = { params: Promise.resolve({ path: path.slice("/api/peer/v1/".length).split("/") }) };
       result = method === "GET" ? await peer.GET(req, context) : method === "DELETE" ? await peer.DELETE(req, context) : await peer.POST(req, context);
-    } else if (path === "/api/peer") result = peerRoot.GET(req);
-    else if (path.startsWith("/api/peer/")) result = peerUnknown.GET(req);
+    } else if (path === "/api/peer") result = await peerRoot.GET(req);
+    else if (path.startsWith("/api/peer/")) result = await peerUnknown.GET(req);
     else if (path === "/api/links") result = method === "GET" ? links.GET(req) : method === "PATCH" ? await links.PATCH(req) : await links.POST(req);
     else if (path === "/api/links/codes") result = method === "GET" ? codes.GET(req) : method === "DELETE" ? await codes.DELETE(req) : await codes.POST(req);
     else if (path === "/api/links/peers") result = method === "GET" ? peers.GET(req) : await peers.POST(req);
@@ -632,6 +652,7 @@ const server = http.createServer(async (request, response) => {
     else if (path === "/api/links/agents") result = agentsRoute.GET(req);
     else if (path === "/api/links/shared") result = method === "GET" ? shared.GET(req) : method === "PATCH" ? await shared.PATCH(req) : await shared.POST(req);
     else if (path === "/api/links/authorize") result = method === "GET" ? authorizeRoute.GET(req) : await authorizeRoute.POST(req);
+    else if (path === "/api/links/agent") result = await linkAgent.POST(req);
     else if (path === "/api/links/connect") result = method === "GET" ? connectRoute.GET(req) : method === "DELETE" ? connectRoute.DELETE(req) : await connectRoute.POST(req);
     else if (path === "/api/files") result = method === "HEAD" ? filesRoute.HEAD(req) : await filesRoute.GET(req);
     else if (path === "/api/tasks") result = method === "GET" ? await tasksRoute.GET(req) : await tasksRoute.POST(req);
@@ -700,6 +721,7 @@ server.listen(requestedPort, "127.0.0.1", async () => {
     const saved = await saveAddress(`http://127.0.0.1:${port}`, pathBasename(dir));
     if (saved.refusal) throw new Error(saved.refusal);
   }
+  fs.writeFileSync(pathModule.join(dir, "test-owner"), soloBrowserSession(Date.now(), "link-owner"), { mode: 0o600 });
   process.stdout.write(JSON.stringify({ port }) + "\n");
 });
 function pathBasename(value: string) { return value.split("/").filter(Boolean).at(-1) ?? "install"; }

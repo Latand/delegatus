@@ -624,7 +624,7 @@ for (const reachable of [true, false]) {
 }
 
 const ownerPage = { cookie: "llv_auth=key", "sec-fetch-site": "same-origin" };
-async function switchLetters(base: string, side: "peer" | "grant", id: string, legatus: unknown, headers: Record<string, string> = ownerPage) {
+async function switchLetters(base: string, side: "peer" | "grant", id: string, legatus: unknown, headers: Record<string, string> = { ...ownerPage, cookie: fixtures.ownerCookie(base) }) {
   const response = await fetch(base + "/api/links", { method: "PATCH", headers: { ...headers, "content-type": "application/json" },
     body: JSON.stringify({ side, id, legatus }) });
   return response.status;
@@ -946,8 +946,9 @@ test("existing links need owner consent at both ends while projects still exchan
     await request(base, "/test/seat", "POST", { project: otherKey });
     const agent = (await request(base, "/test/capability", "POST", { project: otherKey })).body.capability;
     expect(typeof agent).toBe("string");
-    for (const headers of [{}, { authorization: "Bearer key" }, { ...ownerPage, "sec-fetch-site": "cross-site" },
-      { ...ownerPage, [VIEWER_SPAWN_CAPABILITY_HEADER]: String(agent) }] as Record<string, string>[])
+    const signedIn = { ...ownerPage, cookie: fixtures.ownerCookie(base) };
+    for (const headers of [{}, ownerPage, { authorization: "Bearer key" }, { ...signedIn, "sec-fetch-site": "cross-site" },
+      { ...signedIn, [VIEWER_SPAWN_CAPABILITY_HEADER]: String(agent) }] as Record<string, string>[])
       expect(await switchLetters(base, side, row, true, headers)).toBe(403);
     expect(await switchLetters(base, side, row, "true")).toBe(400);
     expect(await switchLetters(base, side, "missing", true)).toBe(404);
