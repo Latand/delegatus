@@ -21,8 +21,9 @@ export type Shared = { v: 1; all: boolean; projects: string[] };
 export type PairCode = { id: string; hash: string; expires: number; attempts: number; failures: number[]; scopes: Scope[]; used: boolean; burned?: boolean;
   /** Set on a code one confirmed link request collected (M.14). */
   install?: string; share?: string[] };
-export type Grant = { lastCall?: number | null; syncError?: string | null; syncDetail?: string; id: string; hash: string; install: string; label: string; scopes: Scope[]; created: number; lastUsed: number | null; requests: number; days?: Record<string, number>; movedAt: number | null; flushedAt: number | null };
-export type Link = { id: string; url: string; token: string; grantId: string; install: string; label: string; store: string; state: "active" | "failing" | "revoked"; lastCall: number | null; error: string | null;
+export type LegatusPermission = { legatus?: boolean; legatusRevision?: number };
+export type Grant = LegatusPermission & { lastCall?: number | null; syncError?: string | null; syncDetail?: string; id: string; hash: string; install: string; label: string; scopes: Scope[]; created: number; lastUsed: number | null; requests: number; days?: Record<string, number>; movedAt: number | null; flushedAt: number | null };
+export type Link = LegatusPermission & { id: string; url: string; token: string; grantId: string; install: string; label: string; store: string; state: "active" | "failing" | "revoked"; lastCall: number | null; error: string | null;
   /** The limit, field or cause behind `error`, when there is one to name. */
   detail?: string };
 type Grants = { v: 1; codes: PairCode[]; grants: Grant[] };
@@ -108,13 +109,28 @@ export function safeEqual(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
+// A revision survives a disable/enable cycle even when the link is offline.
+export function setLegatusPermission(side: "peer" | "grant", id: string, enabled: boolean): boolean {
+  const file = side === "peer" ? readPeers() : readGrants();
+  const link = "peers" in file ? file.peers.find(row => row.id === id && row.state !== "revoked")
+    : file.grants.find(row => row.id === id);
+  if (!link) return false;
+  if ((link.legatus === true) !== enabled) {
+    link.legatusRevision = (link.legatusRevision ?? (link.legatus === true ? 1 : 0)) + 1;
+    link.legatus = enabled;
+    if ("peers" in file) writePeers(file);
+    else writeGrants(file);
+  }
+  return true;
+}
+
 export function grantView(grant: Grant) {
   const current = memoryCounts.get(`${linkFile("grants")}:${grant.id}`);
   const days = current?.days ?? grant.days ?? {};
   const now = Date.now();
   const today = new Date(now).toISOString().slice(0, 10);
   const oldest = new Date(now - 6 * 86_400_000).toISOString().slice(0, 10);
-  return { id: grant.id, label: grant.label, scopes: grant.scopes, created: grant.created,
+  return { id: grant.id, label: grant.label, legatus: grant.legatus === true, scopes: grant.scopes, created: grant.created,
     lastUsed: current?.lastUsed ?? grant.lastUsed, requests: current?.requests ?? grant.requests,
     today: days[today] ?? 0, sevenDays: Object.entries(days).reduce((count, [day, value]) => count + (day >= oldest && day <= today ? value : 0), 0) };
 }

@@ -8997,6 +8997,37 @@ describe("linked boards M1 settings", () => {
     } finally { await browser.close(); server.stop(); }
   }, 20_000);
 
+  browserTest("Legatus link switches show independent permissions in both languages and themes", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-scratch", "legatus-link-frames");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links": { self: { label: "Machine A", publicUrl: "https://board.example.test", check: { code: "ok", at: "2026-09-28T00:00:00Z" } }, state: "ok", entry: { port: 8897, publishable: true }, keyOn: true },
+      "/api/links/shared": { shared: { v: 1, all: false, projects: [] }, known: [], states: [] },
+      "/api/links/peers": { peers: [{ id: "fixture-peer", label: "Machine B", url: "https://peer.example.test", state: "active", legatus: true }] },
+      "/api/links/grants": { grants: [{ id: "fixture-grant", label: "Machine C", requests: 12, today: 3, sevenDays: 12, lastUsed: null }] },
+      "/api/links/connect": { proposals: [] },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1280, 390]) {
+        const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 900 }, theme, lang, "reduce", width === 390);
+        try {
+          await openEventDialog(page, "delegatus:open-linked-settings");
+          const dialog = page.locator("[data-linked-settings]");
+          const switches = dialog.getByRole("switch");
+          await switches.nth(1).waitFor();
+          expect(await switches.count()).toBe(2);
+          expect(await switches.first().isChecked()).toBe(true);
+          expect(await switches.last().isChecked()).toBe(false);
+          expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+          await switches.last().scrollIntoViewIfNeeded();
+          if (width === 1280) await page.screenshot({ path: path.join(out, `${lang}-${theme}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 120_000);
+
   browserTest("pairing and shared projects fit at desktop and 390 px", async () => {
     const out = path.resolve(".artifacts/linked-boards-m1");
     fs.mkdirSync(out, { recursive: true });

@@ -794,6 +794,7 @@ export const en = {
   "links.peerName": "Name on this machine",
   "links.revoked": "Revoked",
   "links.syncWaiting": "Waiting for a successful sync",
+  "links.legatus": "Legatus seats can write to each other",
   "links.syncNow": "Sync now",
   "links.syncedAgo": "Synced {ago}",
   "links.syncStale": "Last successful sync {ago}",

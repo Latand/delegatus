@@ -46,6 +46,7 @@ import { applyTaskCuratorProposals, collectTaskCuratorInputs } from "@/lib/tasks
 import { Database, Statement } from "bun:sqlite";
 import { agentRegistry } from "@/lib/agent/registry";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
+import { internalServiceHeaders } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { seatMessageReceipt, recoverSeatMessage, seatMessageRetryFence } from "./seatMessages";
@@ -69,14 +70,15 @@ fs.mkdirSync(dir, { recursive: true });
 await agentRegistry().prepareReadOnlySnapshot(undefined, { recoveryIndexes: true });
 let seatCrash: "before" | "after" | null = null;
 let dropSeatAnswer = false;
-let seatDeliveryMode: "hold" | "retry" | null = null;
+let seatDeliveryMode: "hold" | "retry" | "retry-legatus" | null = null;
 let seatDeliveryHeld = false;
 let seatRuntimeCommands = 0;
 let releaseSeatDelivery: (() => void) | null = null;
 setLinkedSeatEnqueueForTests(async message => {
   if (seatCrash === "before") process.exit(0);
   // The recipient's host cannot take the words yet: nothing is admitted.
-  if (seatDeliveryMode === "retry") return { ok: false, status: 503, error: "fixture host unavailable" } as Awaited<ReturnType<typeof enqueueStructuredMessage>>;
+  if (seatDeliveryMode === "retry" || (seatDeliveryMode === "retry-legatus" && message.origin?.linkedSeat?.project === "legatus"))
+    return { ok: false, status: 503, error: "fixture host unavailable" } as Awaited<ReturnType<typeof enqueueStructuredMessage>>;
   const result = await enqueueStructuredMessage(message, {
   enabled: () => true, registry: agentRegistry, client: () => ({
     readSession: async ({ conversationId }: { conversationId: string }) => {
@@ -220,7 +222,7 @@ const server = http.createServer(async (request, response) => {
     if (path === "/test/seat-delivery") {
       const mode = query.get("mode");
       if (mode === "release") releaseSeatDelivery?.();
-      else if (mode === "hold" || mode === "retry") seatDeliveryMode = mode;
+      else if (mode === "hold" || mode === "retry" || mode === "retry-legatus") seatDeliveryMode = mode;
       else if (mode === "reset") seatDeliveryMode = null;
       json(response, { held: seatDeliveryHeld, commands: seatRuntimeCommands }); return;
     }
@@ -249,10 +251,27 @@ const server = http.createServer(async (request, response) => {
       seatCapabilities.set(project, registry.rotateSpawnCapabilityForReceipt(receipt.launchId));
       const clientRequestId = `fixture-seat-${receipt.conversationId}`;
       if (path === "/test/seat") {
-      beginOrchestratorSeatIntent({ project, mandate: "Fixture mandate", clientRequestId, mode: "spawn" });
-      completeOrchestratorSeatIntent({ project, clientRequestId, conversationId: receipt.conversationId, path: null });
+        let workspace;
+        if (body().member === true) {
+          const { teamStore } = await import("@/lib/team/store");
+          const { createWorkspace } = await import("@/lib/team/workspaces");
+          const { memberWorkspacePrincipal } = await import("@/lib/team/workspacePrincipal");
+          const store = teamStore(), at = "2026-01-01T00:00:00.000Z";
+          const owner = { id: "fixture-owner", name: "Owner", role: "owner" as const, status: "active" as const,
+            color: "teal" as const, telegram: null, createdAt: at, createdBy: "claim", revokedAt: null };
+          const member = { ...owner, id: "fixture-member", name: "Member", role: "member" as const };
+          store.insertMember(owner);
+          store.insertMember(member);
+          const id = "w_" + "1".repeat(32);
+          createWorkspace(store, owner, { id, name: "Restricted", projects: ["fixture-project"] });
+          store.putWorkspaceMember(id, member.id, "member", owner.id, at);
+          workspace = memberWorkspacePrincipal(store, member.id, project);
+          if (!workspace) throw new Error("Missing member principal");
+        }
+        beginOrchestratorSeatIntent({ project, mandate: "Fixture mandate", clientRequestId, mode: "spawn", workspace });
+        completeOrchestratorSeatIntent({ project, clientRequestId, conversationId: receipt.conversationId, path: null });
       }
-      json(response, { designated: path === "/test/seat", seatEpoch: orchestratorSeatFor(project).active?.seatEpoch }); return;
+      json(response, { designated: path === "/test/seat", conversationId: receipt.conversationId, seatEpoch: orchestratorSeatFor(project).active?.seatEpoch }); return;
     }
     if (path === "/test/seat-recover") {
       const input = body();
@@ -274,7 +293,7 @@ const server = http.createServer(async (request, response) => {
         if (active?.conversationId) capability = agentRegistry().rotateSpawnCapabilityForConversation(active.conversationId)?.capability;
       }
       const req = new NextRequest(`http://127.0.0.1/api/orchestrator/message`, { method: "POST",
-        headers: { host: "127.0.0.1", "content-type": "application/json", ...(capability ? { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability } : {}) },
+        headers: { host: "127.0.0.1", "content-type": "application/json", ...(capability ? { ...internalServiceHeaders("mcp"), [VIEWER_SPAWN_CAPABILITY_HEADER]: capability } : {}) },
         body: JSON.stringify(input) });
       const result = await seatMessageRoute.POST(req);
       response.statusCode = result.status; json(response, await result.json()); return;
@@ -603,7 +622,7 @@ const server = http.createServer(async (request, response) => {
       result = method === "GET" ? await peer.GET(req, context) : method === "DELETE" ? await peer.DELETE(req, context) : await peer.POST(req, context);
     } else if (path === "/api/peer") result = peerRoot.GET(req);
     else if (path.startsWith("/api/peer/")) result = peerUnknown.GET(req);
-    else if (path === "/api/links") result = method === "GET" ? links.GET(req) : await links.POST(req);
+    else if (path === "/api/links") result = method === "GET" ? links.GET(req) : method === "PATCH" ? await links.PATCH(req) : await links.POST(req);
     else if (path === "/api/links/codes") result = method === "GET" ? codes.GET(req) : method === "DELETE" ? await codes.DELETE(req) : await codes.POST(req);
     else if (path === "/api/links/peers") result = method === "GET" ? peers.GET(req) : await peers.POST(req);
     else if (path.startsWith("/api/links/peers/")) {

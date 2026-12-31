@@ -38,6 +38,14 @@ export const TASK_QUESTION_SKIP_WIRE_VERSION = 7;
 export const TASK_OPERATOR_WAIT_WIRE_VERSION = 8;
 export const TASK_WIRE_VERSION = TASK_OPERATOR_WAIT_WIRE_VERSION;
 
+/** Board sync v9 adds the Legatus address to sm. Its task encoding stays
+ * at v8, so a peer upgrade must not invalidate task cursors. */
+export const LEGATUS_WIRE_VERSION = 9;
+export const BOARD_SYNC_VERSION = Math.max(TASK_WIRE_VERSION, LEGATUS_WIRE_VERSION);
+export function supportsLinkedLegatus(version: unknown): boolean {
+  return typeof version === "number" && Number.isSafeInteger(version) && version >= LEGATUS_WIRE_VERSION;
+}
+
 export const isWireGone = (row: WireRow): row is WireGone => "gone" in row;
 export const isWireStub = (row: WireRow): row is WireStub => "withheld" in row;
 export const isWireTask = (row: WireRow): row is WireTask => !isWireGone(row) && !isWireStub(row);

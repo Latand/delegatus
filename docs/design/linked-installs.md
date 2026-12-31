@@ -2673,6 +2673,62 @@ link nor a code is returned to the agent. The seat hears the outcome as a
 message. On the connecting side the poller asks every 3 s while a proposal
 waits and resumes it after a restart.
 
+### M.15 Direct messages between the two Legatus seats
+
+Board sync advertises support with `taskWireVersion: 9` and the existing
+strict `sm` v1 envelope. Version 9 has the same task rows and cursors as
+version 8. This keeps idle calls the same size and avoids a task replay.
+A server answering a pre-v9 client still advertises 8. Only after the peer
+advertises support can a sender include `p: "legatus"` in the same
+`sm.out` as shared `repo-…` rows, using the same `smAuthors`, acknowledgements,
+outbox and `seatmsg_` receipts.
+
+In Linked installs, the owner turns on **Legatus seats can write to each
+other** for that connection on both machines. Only an authenticated owner
+in the browser can change it. The caller stores the optional boolean
+`legatus` on its link and the other machine on its grant. Missing means off.
+Project messages and boards work independently of this permission.
+
+A change increments `legatusRevision`. Sync announces a positive revision
+for on and a negative one for off in `lg` until echoed in `lgAck`. Idle
+calls carry neither field. A direct page names the intended recipient
+revision in `smTo`. Each end checks its own permission and binds waiting
+letters to both revisions. Switching off invalidates them even if the owner
+switches back on before the next sync. The sender learns about a remote
+change at sync. A new send gets `legatus_messages_disabled` with directions
+to the switch. An unsent letter or a proved refusal gets `not-delivered`.
+An unanswered offer remains uncertain until its receipt arrives.
+
+The two addresses share 20 waiting messages and 200 admissions per day.
+Each sync skips IDs it already offered before applying the ten-row and
+byte limits. For replies, v9 sends up to 20 IDs in `smSeen` and follows
+`smMore` while the page adds new IDs. These optional fields sit outside
+`sm` and are absent on idle calls. A full reply rotates by last offer time
+so interrupted syncs also advance. Only an acknowledgement settles delivery.
+
+The local capability record uses version 2 for a link with direct messages.
+It holds a generation ID that stays fixed across ordinary syncs and restarts.
+A direct row stores this ID in a local `unknown` receipt until the peer
+answers. This keeps the row readable and out of a v1 reader's project
+backlog. The current reader counts it while the generation matches. A sync
+with either end on v1 replaces the capability record, permanently closing
+that generation. Upgrading creates a fresh ID. A never-offered message from
+the closed generation returns `refused` with `peer_cannot_relay_legatus`
+and update guidance. An unanswered offer stays `unknown` until a late
+acknowledgement resolves it. Check the destination before sending again.
+
+Only the installation's designated, unrestricted Legatus can call
+`send_message_to_orchestrator` with `project: "legatus"` and a linked
+`machine`. No project sharing is required. The receiver resolves its own
+main Legatus at delivery and checks the link and designation at admission.
+The authenticated link supplies the machine name. The receiver records
+the agent role `legatus` and a digest of the local connection. A queued
+turn or redirect checks that same connection and the current main Legatus
+again before dispatch. A new pairing cannot revive the old message.
+Quoted decisions remain foreign, including when the words quote an operator. This grants no board access or local authority. An unavailable
+machine can catch up on the next sync. A missing main Legatus returns
+`legatus_not_designated` through `message_receipt`.
+
 ## 10. Later phase: projects and work on a linked install
 
 After the activity slices, and only on top of them. §10.1 is superseded by the
