@@ -146,7 +146,7 @@ export type RunRecord = {
     leaseLoss?: { at: string; delivery: "unconfirmed" | null; answerStartedAt?: string };
     /** Persisted before /complete; an absent ACK never authorizes /send. */
     completionAttempt?: { body: ExternalRelayCompletion; files: import("./attachments").StagedAttachment[] };
-    lateAnswer?: { body: ExternalRelayCompletion; files: import("./attachments").StagedAttachment[];
+    lateAnswer?: { body: ExternalRelayCompletion; legatusReceipt?: string; files: import("./attachments").StagedAttachment[];
       /** Local outcome and private cause for a converted handoff. */
       failureNotice?: OwnerTurnDiagnostic;
       clientKey?: string; payload?: import("./cloneSend").CloneSendInput; firstAttemptAt?: number; nextAttemptAt?: number;
@@ -726,26 +726,35 @@ export async function bindLegatusHandoff(operationId: string, leaseId: string, b
     const ledger = readRelayRequestLedger();
     const claim = ledger.claims.find(claim => claim.requestId === binding.requestId && claim.leaseId === leaseId);
     const now = Date.now();
-    if (!claim || claim.ownerPid !== process.pid || claim.terminalAt !== undefined || now >= binding.deadlineAt) return;
+    if (!claim || claim.ownerPid !== process.pid || claim.ownerIdentity !== procBackend.processIdentity(process.pid)
+      || claim.terminalAt !== undefined || now >= binding.deadlineAt) return;
     const retained = Object.fromEntries(Object.entries(ledger.legatusHandoffs ?? {})
       .filter(([, handoff]) => now - handoff.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS));
-    if (!retained[operationId]) writeRelayFile(file, { ...ledger, legatusHandoffs: { ...retained, [operationId]: binding } });
+    // A prior reservation may have crossed the transport boundary even if
+    // its receipt is still absent. A fresh lease may only read its evidence.
+    if (retained[operationId] || Object.values(retained).some(row => row.requestId === binding.requestId)) return;
+    writeRelayFile(file, { ...ledger, legatusHandoffs: { ...retained, [operationId]: binding } });
     bound = true;
   }, binding.deadlineAt);
   return bound;
 }
+type RequestClaimResult = { kind: "claimed"; legatusOperationId?: string } | { kind: "duplicate" }
+  | { kind: "terminal"; completion: ExternalRelayCompletion | null };
 /** Atomically claim request identity independently of the execution-slot ledger. */
-export async function claimRelayRequestAsync(requestId: string, leaseId: string, until: number): Promise<
-  { kind: "claimed" } | { kind: "duplicate" } | { kind: "terminal"; completion: ExternalRelayCompletion | null }
-> {
+export async function claimRelayRequestAsync(requestId: string, leaseId: string, until: number): Promise<RequestClaimResult> {
   const file = externalRelayFile("requests");
   const ownerPid = process.pid;
   const ownerIdentity = procBackend.processIdentity(ownerPid);
   if (!ownerIdentity) throw new Error("relay request owner identity unavailable");
-  let result: { kind: "claimed" } | { kind: "duplicate" } | { kind: "terminal"; completion: ExternalRelayCompletion | null } = { kind: "duplicate" };
+  let result: RequestClaimResult = { kind: "duplicate" };
   await withFileLockAsync(file, () => {
     const now = Date.now();
     const ledger = readRelayRequestLedger();
+    const claimed = (): RequestClaimResult => {
+      const prior = Object.entries(ledger.legatusHandoffs ?? {}).find(([, row]) => row.requestId === requestId
+        && now - row.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS);
+      return prior ? { kind: "claimed", legatusOperationId: prior[0] } : { kind: "claimed" };
+    };
     // A claim whose owner process is gone can be claimed again at any time, so
     // past the retention window it fences nothing and leaves with the tombstones.
     const claims = ledger.claims.filter(claim => claim.terminalAt === undefined
@@ -764,7 +773,7 @@ export async function claimRelayRequestAsync(requestId: string, leaseId: string,
       }
       const recovered = claims.filter(claim => claim.requestId !== requestId || claim.leaseId !== leaseId);
       writeRelayFile(file, { ...ledger, claims: [...recovered, { requestId, leaseId, ownerPid, ownerIdentity, claimedAt: now }] });
-      result = { kind: "claimed" };
+      result = claimed();
       return;
     }
     const actionVerifications = Object.fromEntries(Object.entries(ledger.actionVerifications ?? {}).flatMap(([key, values]) => {
@@ -772,7 +781,7 @@ export async function claimRelayRequestAsync(requestId: string, leaseId: string,
       return Object.keys(retained).length ? [[key, retained]] : [];
     }));
     writeRelayFile(file, { ...ledger, actionVerifications, claims: [...claims, { requestId, leaseId, ownerPid, ownerIdentity, claimedAt: now }] });
-    result = { kind: "claimed" };
+    result = claimed();
   }, until);
   return result;
 }

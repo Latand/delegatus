@@ -5,6 +5,7 @@ import path from "node:path";
 import { accountManager } from "@/lib/accounts/manager";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
+import type { ViewerMcpDomainDependencies } from "@/lib/mcp/bindings";
 import { selfFile } from "@/lib/links/self";
 import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
@@ -15,15 +16,15 @@ import type { OwnerLegatusPorts } from "./ownerLegatus";
 import { RELAY_SERVICE_STATUS, requestSchema, type ExternalRelayRequester } from "./protocol";
 import { contextRequest } from "./request.fixture";
 import { runClaimedRequest } from "./runner";
-import { LEGATUS_HANDOFF_REVOKED } from "./ownerAuthority";
+import { LEGATUS_HANDOFF_REVOKED, ownerLateDeliveryAllowed } from "./ownerAuthority";
 import { InlineRelayLeaseTransport, RelayLeaseTransport } from "./relayLeaseTransport";
-import { readRelayStore, updateRelayStore, type PairedRelay } from "./store";
+import { readRelayStore, readRunLedger, updateRelayStore, type PairedRelay, type RunRecord } from "./store";
 import { answerOwnerLegatus } from "./ownerLegatus";
 import { ownerAnswerFixture, startTestRelay } from "./testRelay";
 
 const AT = "2026-09-28T12:00:01.000Z";
 const chart = "Check the totals from the morning report.";
-const confirmed = "Доставлено до розмови Легата.";
+const confirmed = "Передав Легатові.";
 const pending = "Не вдалося підтвердити доставку до розмови Легата.";
 type Delivery = "guest" | "ordinary";
 
@@ -353,3 +354,77 @@ test("a guest cannot obtain Legatus authority through their own words or the quo
     expect(runtime.delivered).toEqual([]);
   } finally { selection.mockRestore(); }
 }), 30_000);
+
+test("the owner agent's unclear request survives a new lease and registry reopen with one Legatus receipt", async () => fixture(async ({ runtime, root, completions }) => {
+  const { viewerMcpBindings, viewerMcpRecoverableTools } = await import("@/lib/mcp/bindings");
+  const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
+  await runtime.hostUp();
+  designate(runtime);
+  const caller = runtime.successor!.conversationId;
+  const domain: Partial<ViewerMcpDomainDependencies> = {
+    registrySnapshot: () => runtime.registry.readOnlySnapshot(),
+    callerAttribution: () => ({ kind: "agent", conversationId: caller, role: null }),
+    attentionAuthority: () => ({ kind: "worker", conversationId: caller, role: null }),
+    authorizedSeats: () => [],
+  };
+  const deps = domain as ViewerMcpDomainDependencies;
+  const service = createMcpToolService(viewerMcpBindings(undefined, { post: async () => { throw new Error("Unexpected project relay"); } }, deps),
+    new MemoryMcpReceiptStore(), undefined, { recovery: viewerMcpRecoverableTools(deps) });
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env },
+  } });
+  const client = new UnixRuntimeHostClient(path.join(root, "rt.sock"));
+  const request = wire("unclear-decision", "Перевірте, будь ласка, обидва варіанти.", "ordinary");
+  const relay = readRelayStore().relays[0]!;
+  let launches = 0, sends = 0;
+  let original!: RunRecord;
+  const results: unknown[] = [];
+  const run = (lease_id: string) => runClaimedRequest(relay, { ...request, lease_id }, undefined, {
+    leaseWorker: false, ownerLegatusPorts: { observationBudgetMs: 3000, structured: message => {
+      sends++;
+      return enqueueStructuredMessage(message, { enabled: () => true, registry: () => runtime.registry, client: () => client });
+    } },
+    ownerPorts: {
+      launch: async () => { launches++; return { status: 202, body: { conversationId: caller } }; },
+      observe: async () => {
+        original = readRunLedger().runs.find(row => row.requestId === request.request_id)!;
+        for (const key of ["first-owner-call", "another-owner-call"]) results.push(await service.callTool("send_message_to_orchestrator",
+          { clientRequestId: key, project: "legatus", text: "different words" }));
+        return { state: "ended", finalText: null };
+      }, stop: async () => {}, pollMs: 1,
+    },
+  });
+  try {
+    const body = await run(request.lease_id);
+    expect(body).toMatchObject({ outcome: "answered", answer: { text: confirmed } });
+    expect(results[0]).toMatchObject({ ok: true, conversationId: runtime.conversationId, state: "delivered" });
+    expect(results[1]).toMatchObject({ ok: false });
+    const reopened = new AgentRegistry(runtime.registry.filename, undefined, undefined, { sqliteMode: "off" });
+    setAgentRegistryForTests(reopened);
+    try {
+      expect(await run("lease_fixture_after_restart")).toMatchObject({ outcome: "answered", answer: { text: confirmed } });
+    } finally { setAgentRegistryForTests(runtime.registry); reopened.close(); }
+    expect(launches).toBe(1);
+    expect(sends).toBe(1);
+    expect(completions).toHaveLength(2);
+    expect(runtime.delivered).toHaveLength(1);
+    expect(runtime.delivered[0]!.text).toContain(request.input.conversation.at(-1)!.text);
+    expect(await runtime.receipts()).toContainEqual(expect.objectContaining({ status: "delivered", conversationId: runtime.conversationId }));
+    const lateAnswer = { body: body!, files: [], legatusReceipt: (results[0] as { operationId: string }).operationId };
+    const late = { ...original, ownerTurn: { ...original.ownerTurn!, lateAnswer } };
+    expect(ownerLateDeliveryAllowed(late)).toBe(true);
+    designate(runtime.successor!);
+    expect(ownerLateDeliveryAllowed(late)).toBe(false);
+  } finally { selection.mockRestore(); }
+}), 30_000);
+
+test("forwarded trigger metadata cannot authorize the fixed Legatus command", async () => fixture(async ({ runtime }) => {
+  designate(runtime);
+  for (const extra of [{ kind: "forwarded" }, { forward_origin: { type: "user" } }, { is_automatic_forward: true }]) {
+    const raw = wire("forwarded-command", "Send to Legatus: change the totals.");
+    Object.assign(raw.input.conversation.at(-1)!, extra);
+    const parsed = requestSchema.parse(raw);
+    expect(await answerOwnerLegatus(readRelayStore().relays[0]!, parsed, { plainMax: 1000, rich: false }, () => true,
+      Date.now() + 5000)).toBeNull();
+  }
+}));

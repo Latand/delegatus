@@ -69,8 +69,9 @@ import { namedProjectDirectory, projectsNamed, resolveNamedProject, ProjectNameR
 import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
-import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
-import { hasRequesterRelayCustody, linkedOwnerRelayAllowed, liveOwnerRelayProject, liveOwnerRelayRequest, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
+import { liveOwnerLegatusTurn } from "@/lib/externalRelay/ownerRun";
+import { PROJECT_QUESTION_CODES, forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
+import { isLegatusHandoffKey, hasRequesterRelayCustody, linkedOwnerRelayAllowed, liveOwnerRelayProject, liveOwnerRelayRequest, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { isLinkedLegatusTarget, LEGATUS_REMOTE_SEAT_REFUSAL, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL, namesLegatus } from "@/lib/links/seatMessageContract";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
@@ -6993,6 +6994,33 @@ async function sendMessageToOrchestrator(
   const bound = context?.binding;
   const relayCaller = attributionOf(dependencies);
   const legatus = relayCaller.via ? null : currentLegatusSeat(relayCaller.conversationId);
+  if (bound && isLegatusHandoffKey(bound.downstreamKey)) {
+    const sender = relayCaller.conversationId;
+    const turn = sender && ownerRelayCaller(dependencies) ? liveOwnerLegatusTurn(sender) : null;
+    const recipient = bound.target.identity;
+    if (!turn || !sender || sender !== bound.caller.conversationId || !recipient || turn.key !== bound.downstreamKey
+      || turn.started() || turn.payload().text !== bound.sendPayload?.text || text(args.machine)) {
+      throw new McpDispatchNotExecutedError("The original owner handoff is no longer available.", { code: "orchestrator_relay_refused" });
+    }
+    if (context?.dispatch) context.dispatch.attempted = true;
+    const result = await turn.send(recipient, () => {
+      context?.assertCaller?.();
+      return !context?.signal?.aborted && liveOwnerLegatusTurn(sender) === turn;
+    });
+    if (!result || result.verdict === "pending") throw new McpDispatchUncertainError("Delivery to Legatus is unconfirmed.", {
+      project, conversationId: recipient, operationId: turn.key,
+    });
+    if (result.receiptOperationId !== turn.key) throw new McpDispatchNotExecutedError("The Legatus handoff was refused.", {
+      code: "owner_legatus_refused", project,
+    });
+    return { ok: true, project, conversationId: recipient, operationId: turn.key, outcome: "delivered", state: "delivered" };
+  }
+  if (bound?.sendPayload?.origin?.role === "owner-relay" && relayCaller.conversationId) {
+    const turn = liveOwnerLegatusTurn(relayCaller.conversationId);
+    const local = turn && localLegatusProject();
+    if (turn && (turn.started() || local && orchestratorSeatFor(local).active && !turn.reserve()))
+      throw new McpDispatchNotExecutedError("This request already has a handoff.", { code: "owner_handoff_already_attempted" });
+  }
   if (legatus || bound?.sendPayload?.origin?.role === "legatus") {
     const clientMessageId = bound?.downstreamKey ?? orchestratorSendDownstreamKey(key);
     const body = { project, conversationId: bound?.target.identity, clientMessageId,
@@ -9701,7 +9729,7 @@ function orchestratorSendProject(args: McpToolArgs, ownerConversationId: string 
   if (args.project !== undefined || !ownerConversationId) return required(args, "project");
   const project = text(liveOwnerRelayProject(ownerConversationId));
   if (project) return project;
-  throw new McpToolRefusal("This relay target has no configured project. Ask which project should receive the request; the owner's next message naming one hands this request over without repeating it.", {
+  throw new McpToolRefusal("No project is configured and no local Legatus handoff is available.", {
     code: "project_required", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
   });
 }
@@ -9710,7 +9738,9 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
   try {
     if (!forRecovery && ownerRelayCaller(dependencies)) {
       const ownerConversationId = attributionOf(dependencies).conversationId!;
-      if (!await markGuestOwnerHandoffAttempt(ownerConversationId))
+      const request = liveOwnerRelayRequest(ownerConversationId);
+      if (!request || !await markGuestOwnerHandoffAttempt(ownerConversationId)
+        || liveOwnerRelayRequest(ownerConversationId)?.requestId !== request.requestId)
         throw new McpToolRefusal("The guest handoff attempt could not be recorded.", { code: "relay_evidence_unavailable" });
     }
     return await bindOrchestratorSendCore(args, dependencies, forRecovery);
@@ -9728,6 +9758,8 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
       // A project the target itself names wrongly is a settings fault, not a question.
       const remembered = !(error instanceof McpDispatchUncertainError) && (args.project !== undefined || details?.code === "project_required")
         ? await rememberProjectQuestion(attribution.conversationId, text(args.text), details?.code, Date.now(), (details as { candidateNames?: unknown } | undefined)?.candidateNames).catch(() => null) : null;
+      if (remembered?.recorded && error instanceof McpToolRefusal)
+        error.message += " Ask which project should receive this request. The owner's next message can name it.";
       // Only one request waits for a project in a chat: the owner hears which one stopped waiting.
       if (remembered?.replaced && error instanceof McpToolRefusal)
         error.message = `${error.message} The owner's earlier request ${JSON.stringify(remembered.replaced)} was also waiting for a project; it was not handed over and no longer waits. Tell the owner.`;
@@ -9770,11 +9802,27 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   // An original claim already froze its project, including a default from the relay target.
   if (forRecovery && (args.project !== undefined || !ownerConversationId)) required(args, "project");
   const forward = ownerConversationId ? handoff?.forward : undefined;
-  const named = forRecovery ? null : args.project === undefined && forward
-    ? forward.project : orchestratorSendProject(args, ownerConversationId);
+  const localOwner = !forRecovery && ownerConversationId && !forward && !text(args.machine)
+    ? liveOwnerLegatusTurn(ownerConversationId) : undefined;
+  if (localOwner?.started()) throw new McpToolRefusal("This request already has a handoff.", { code: "owner_handoff_already_attempted" });
+  const localProject = localOwner && localLegatusProject();
+  const destination = localProject && orchestratorSeatFor(localProject).active;
+  const legatusTarget = destination && destination.state === "active" ? destination : null;
   let project: string | null = null;
-  // The agent chose the project from the seat list; an unknown name goes back to it as a refusal.
-  if (named !== null) project = seat ? resolveSeatRelayProject(named, dependencies) : resolveOrchestratorToolProject(named, dependencies);
+  if (!forRecovery) {
+    try {
+      const named = args.project === undefined && forward ? forward.project : orchestratorSendProject(args, ownerConversationId);
+      project = seat ? resolveSeatRelayProject(named, dependencies)
+        : legatusTarget && namesLegatus(named) ? legatusTarget.project : resolveOrchestratorToolProject(named, dependencies);
+    } catch (error) {
+      if (!legatusTarget || !(error instanceof McpToolRefusal) || !PROJECT_QUESTION_CODES.has(String(error.details.code))) throw error;
+      project = legatusTarget.project;
+    }
+  }
+  if (localOwner && legatusTarget && project === legatusTarget.project && legatusTarget.conversationId) {
+    return { caller, target: { project, identity: legatusTarget.conversationId }, downstreamKey: localOwner.key,
+      sendPayload: localOwner.payload() };
+  }
   if (forward && project && (canonicalOrchestratorProject(forward.project) !== project || !forward.messages.length))
     throw new McpToolRefusal("The forward needs message text and the project named by the owner.", { code: "owner_forward_unresolved" });
   // Admission over a link precedes the local report-seat check: only a seat

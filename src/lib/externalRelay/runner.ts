@@ -1,6 +1,6 @@
 import { requesterCodeMatch, redactRequesterCodes } from "./requesterEnrolment";
 import { answerDmTask, dmTaskTrigger } from "./dmTask";
-import { answerOwnerLegatus, type OwnerLegatusPorts } from "./ownerLegatus";
+import { answerOwnerLegatus, ownerLegatusTurn, type OwnerLegatusTurn, type OwnerLegatusPorts } from "./ownerLegatus";
 import { answerProjectFollowUp, openProjectQuestion } from "./ownerProjectQuestion";
 import { safeRelayHttpReason } from "./httpDiagnostics";
 import { checkProviderOpens } from "./providerOpens";
@@ -417,6 +417,7 @@ export async function runClaimedRequest(
   let ownerTools: ReturnType<typeof openOwnerServiceTools> | null = null;
   let localOwnerConversationId: string | null = null;
   let ownerFailureBinding: RunRecord | undefined;
+  let legatusTurn: OwnerLegatusTurn;
   const failureHandoffStatus = () => {
     if (!ownerFailureBinding || owner?.entry?.tier !== "owner") return undefined;
     const evidence = ownerHandoffEvidence({ ...ownerFailureBinding, conversationId: localOwnerConversationId ?? ownerFailureBinding.conversationId });
@@ -489,7 +490,16 @@ export async function runClaimedRequest(
     if (finishing) return finishing;
     finishing = (async () => {
     leaveRelayHold(requestId);
-    const actionAnswer = !ownerStatusReply && request && actionOutcomeAnswer(request, loop?.results ?? ownerTools?.loop.results ?? []);
+    // A verified send owns the chat answer, including refusals and uncertainty.
+    const handoff = legatusTurn?.result();
+    if (handoff && !ownerStatusReply) {
+      stagedAttachments = [];
+      answerRoute = "owner-legatus";
+      body = { lease_id: leaseId, outcome: "answered", answer: handoff.answer, duration_ms: Date.now() - deadline.receivedAt };
+      receiptOperationId = handoff.receiptOperationId;
+      authorizeFixedHandoff = handoff.authorized;
+    }
+    const actionAnswer = !handoff && !ownerStatusReply && request && actionOutcomeAnswer(request, loop?.results ?? ownerTools?.loop.results ?? []);
     // The service already announced every outcome in the chat, so an owner
     // turn settles this ignore quietly: past the window it has nothing to
     // deliver late and must not become a late answer.
@@ -519,6 +529,7 @@ export async function runClaimedRequest(
         expiredHandoff && !turn.diagnostic ? { ...turn, diagnostic: expiredHandoff.cause } : turn;
       const savedLateAnswer = (row: RunRecord) => ({
         ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments,
+        ...(receiptOperationId ? { legatusReceipt: receiptOperationId } : {}),
         ...(expiredHandoff ? { failureNotice: expiredHandoff.cause } : {}),
       });
       if (recovery && ownerExecution && owner && (body.outcome === "declined" || body.outcome === "failed")) {
@@ -670,7 +681,7 @@ export async function runClaimedRequest(
           recorder?.annotateV2({ outcome: RELAY_FAILURE_NOTICE_OUTCOME, answer: expiredHandoff.body.answer });
         }
       }
-      if (!finishQuietly && !initiallyLate && body.outcome === "answered" && sent.delivery === "refused"
+      if (!authorizeFixedHandoff && !finishQuietly && !initiallyLate && body.outcome === "answered" && sent.delivery === "refused"
         && sent.refusalCode !== "malformed"
         && !sent.formatRepaired && ownerPastWindow()
         && ownerExecution && allowOwnerReply?.()) {
@@ -1012,9 +1023,10 @@ export async function runClaimedRequest(
         answer: { action: "reply", text: "Відповіді на форми приймаються лише в приватному чаті з ботом. Відкрийте форму там або в Delegatus.",
           reply_to: guestFormMessage.messageId, ...(caps?.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } });
     }
+    const recoverLegatus = requestClaim.legatusOperationId ? { recover: requestClaim.legatusOperationId } : undefined;
     if (!recovery && !prototype) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
-      const legatus = await answerOwnerLegatus(relay, request, caps!, leaseHeld, deadline.at, runtime?.ownerLegatusPorts);
+      const legatus = await answerOwnerLegatus(relay, request, caps!, leaseHeld, deadline.at, runtime?.ownerLegatusPorts, recoverLegatus);
       if (legatus) {
         answerRoute = "owner-legatus";
         if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
@@ -1123,6 +1135,12 @@ export async function runClaimedRequest(
         candidate.forward = ownerForwardContext(request, candidate, target.project);
         candidate.publications = await resolveOwnerPublications(request, candidate, relay);
       }
+    }
+    // Keep the original redacted chat window before the guest prompt is narrowed.
+    if (!prototype && !recovery && (guestOwner ?? owner)?.entry?.tier === "owner") {
+      legatusTurn = ownerLegatusTurn(relay, { ...request, input: { ...request.input } }, caps!,
+        () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && !callAbort.signal.aborted
+          && Date.now() < serviceDeadline.at, serviceDeadline.at, runtime?.ownerLegatusPorts);
     }
     // Keep guest conversation rows and media within the explicit reply chain.
     // A named forward carries only its selected chat text separately.
@@ -1288,6 +1306,16 @@ export async function runClaimedRequest(
     if (Date.now() >= deadline.at || (admissionHeld && Date.now() >= deadline.declineAt)) {
       await releaseAdmission();
       return await finish(declined(leaseId, "busy"));
+    }
+    if (recovery && recoverLegatus) {
+      // The interrupted agent already reserved its one send. Recover only the
+      // receipt, using the existing late-answer path for a closed window.
+      const current = () => !releaseRequested && !callAbort.signal.aborted && !!allowOwnerReply?.();
+      const prior = await answerOwnerLegatus(relay, request, caps!, current, deadline.at, runtime?.ownerLegatusPorts, recoverLegatus);
+      if (!prior) return await finish(failed(leaseId, "cancelled"));
+      answerRoute = "owner-legatus";
+      return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
+        answer: prior.answer }, prior.authorized, prior.receiptOperationId);
     }
     const lease = {
       deadlineAt: serviceDeadline.at,
@@ -1583,7 +1611,7 @@ export async function runClaimedRequest(
             ...(conversation?.conversationId ? { continuation: { conversationId: conversation.conversationId, prompt: preparedOwner!.prompt } } : {}),
             authorize: () => { if ((cloud || requesterTier) && Date.now() >= executionDeadline || leaseUnavailable && !ownerExecution || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked or execution deadline expired"); },
             credentials: ownerCredentials,
-            priorHandoffStatus,
+            priorHandoffStatus, legatus: legatusTurn,
             onDiagnostic: recordDiagnostic,
             rawDeadlineAt: rawRequest.deadline_at,
             preparedPrompt: preparedOwner!,
