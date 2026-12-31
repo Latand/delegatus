@@ -530,7 +530,7 @@ test.each([0, 3])("a later review-read failure preserves membership and its cap 
       async () => ({code: 0, output: ""}), async args => {
         if (args[0] === "api" && args[1] === "graphql") {
           const number = Number(args.find(arg => arg.startsWith("number=")).slice(7));
-          return views.get(number).closingIssuesReferences.map(issue => issue.number).join("\\n");
+          return views.get(number).closingIssuesReferences.map(issue => issue.repository + "#" + issue.number).join("\\n");
         }
         return JSON.stringify(views.get(Number(args[2])));
       }).gate();`;

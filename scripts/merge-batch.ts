@@ -508,7 +508,8 @@ export function patchId(cwd: string, base: string, head: string): string {
 type PrView = {
   number: number; title: string; body: string; state: string; isDraft: boolean;
   baseRefName: string; headRefOid: string; headRefName: string;
-  closingIssuesReferences: { number: number }[];
+  /** `repository` is absent only in run state saved before it was recorded. */
+  closingIssuesReferences: { repository?: string; number: number }[];
   headRepository: { name: string } | null;
   reviewDecision?: string | null;
 };
@@ -917,12 +918,13 @@ export class MergeBatch {
     // pagination preserves all references, including members closing >100 issues.
     const references = await this.gh(["api", "graphql", "--paginate",
       "-F", "owner={owner}", "-F", "name={repo}", "-F", `number=${number}`,
-      "-f", "query=query($owner:String!,$name:String!,$number:Int!,$endCursor:String) { repository(owner:$owner,name:$name) { pullRequest(number:$number) { closingIssuesReferences(first:100,after:$endCursor) { nodes { number } pageInfo { hasNextPage endCursor } } } } }",
-      "--jq", ".data.repository.pullRequest.closingIssuesReferences.nodes[].number"]);
+      "-f", "query=query($owner:String!,$name:String!,$number:Int!,$endCursor:String) { repository(owner:$owner,name:$name) { pullRequest(number:$number) { closingIssuesReferences(first:100,after:$endCursor) { nodes { number repository { nameWithOwner } } pageInfo { hasNextPage endCursor } } } } }",
+      "--jq", '.data.repository.pullRequest.closingIssuesReferences.nodes[] | .repository.nameWithOwner + "#" + (.number | tostring)']);
     view.closingIssuesReferences = references.trim() ? references.trim().split(/\s+/).map(value => {
-      const issue = Number(value);
-      if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(issue)) throw new Error("Invalid closing issue response");
-      return { number: issue };
+      const match = /^([\w.-]+\/[\w.-]+)#([1-9]\d*)$/.exec(value);
+      const issue = Number(match?.[2]);
+      if (!match || !Number.isSafeInteger(issue)) throw new Error("Invalid closing issue response");
+      return { repository: match[1]!, number: issue };
     }) : [];
     return view;
   }
@@ -1844,11 +1846,17 @@ export class MergeBatch {
     }
   }
 
-  private body(state: RunState): string {
+  /** A bare number names an issue of the batch PR's own repository, so any
+   * other repository stays in the reference. */
+  private body(state: RunState, repository: string): string {
     const rows = state.rows.filter((row) => row.status === "clean");
-    const issues = [...new Set(rows.flatMap((row) => row.view.closingIssuesReferences.map((issue) => issue.number)))];
+    const issues = [...new Set(rows.flatMap((row) => row.view.closingIssuesReferences.map((issue) => {
+      if (!issue.repository) throw new Error(`Closing issue #${issue.number} has no recorded repository`);
+      const issueRepository = issue.repository.toLowerCase();
+      return issueRepository === repository.toLowerCase() ? `#${issue.number}` : `${issueRepository}#${issue.number}`;
+    })))];
     return ["Reviewed patches, one commit per pull request.", ...rows.map((row) => `- #${row.number} at ${row.head}`),
-      "", ...issues.map((number) => `Closes #${number}`),
+      "", ...issues.map((issue) => `Closes ${issue}`),
       ...testDecisionReport(state.testInventories?.flatMap(inventory => inventory.decisions) ?? state.gated?.decisions ?? [], state.attributionLog),
       ...hostedAttributionReport(state)].join("\n");
   }
@@ -1903,7 +1911,11 @@ export class MergeBatch {
     this.requireGate(state);
     const title = mergeBatchTitle(state.rows.filter((row) => row.status === "clean").map((row) => row.number));
     const bodyFile = join(dirname(this.stateFile), "merge-batch-body.md");
-    writeFileSync(bodyFile, this.body(state), { mode: 0o600 });
+    for (const row of state.rows) {
+      if (row.status !== "clean" || row.view.closingIssuesReferences.every((issue) => issue.repository)) continue;
+      row.view.closingIssuesReferences = (await this.view(row.number)).closingIssuesReferences;
+    }
+    writeFileSync(bodyFile, this.body(state, repository), { mode: 0o600 });
     // Recheck the exact candidate and public body with the pinned main scanner
     // immediately before any push or PR edit.
     const candidatePrivacy = await this.trustedPrivacy(state, ["--check-commits", "--require-known-values"], state.work, state.base, true);

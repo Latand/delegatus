@@ -69,7 +69,7 @@ export function fixture() {
     const sha = git(repo, ["rev-parse", "HEAD"]);
     git(repo, ["push", "origin", `${sha}:refs/pull/${number}/head`, `${sha}:refs/heads/topic-${number}`]);
     views.set(number, { number, title: `Feature ${number}`, body: "Summary.", state: "OPEN", isDraft: false,
-      baseRefName: "main", headRefOid: sha, headRefName: `topic-${number}`, closingIssuesReferences: [{ number: number + 100 }], headRepository: { name: "fixture" } });
+      baseRefName: "main", headRefOid: sha, headRefName: `topic-${number}`, closingIssuesReferences: [{ repository: "example/fixture", number: number + 100 }], headRepository: { name: "fixture" } });
     git(repo, ["checkout", "main"]);
     return sha;
   };
@@ -83,7 +83,7 @@ export function fixture() {
     if (args[0] === "--version") return "gh version 2.45.0 (fixture)";
     if (args[0] === "api" && args[1] === "graphql") {
       const number = Number(args.find(arg => arg.startsWith("number="))!.slice(7));
-      return (views.get(number)!.closingIssuesReferences as { number: number }[]).map(issue => issue.number).join("\n");
+      return (views.get(number)!.closingIssuesReferences as { repository: string; number: number }[]).map(issue => `${issue.repository}#${issue.number}`).join("\n");
     }
     if (args[0] === "pr" && args[1] === "view") {
       const { closingIssuesReferences: _references, ...view } = views.get(Number(args[2]))!;

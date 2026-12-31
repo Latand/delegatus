@@ -117,6 +117,27 @@ test("the real main scanner checks the batch, then an unproven hosted red blocks
   expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${built.branch}`])).not.toBe("");
 }, 30_000);
 
+test("a batch saved without issue repositories reads them again before it publishes", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "healthy.txt", "healthy change\n");
+  f.views.get(12)!.closingIssuesReferences = [{ repository: "other/widgets", number: 42 }];
+  await f.batch.build(`12@${head}`);
+  await f.batch.gate();
+  const state = f.batch.read();
+  state.rows[0]!.view.closingIssuesReferences = [{ number: 42 }];
+  f.batch.save(state);
+  let body = "";
+  const gh = async (args: string[]) => {
+    if (args[0] === "pr" && args[1] === "create") {
+      body = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
+      return "https://github.com/example/fixture/pull/99";
+    }
+    return f.batch.gh(args);
+  };
+  await restartBatch(f, gh).land();
+  expect(body.split("\n").filter(line => line.startsWith("Closes "))).toEqual(["Closes other/widgets#42"]);
+});
+
 test("the real main scanner blocks a sensitive generated PR body before push", async () => {
   const scans: { code: number; output: string }[] = [];
   const f = landingFixture("green", undefined, (fixture) => {
@@ -129,7 +150,7 @@ test("the real main scanner blocks a sensitive generated PR body before push", a
   await f.batch.gate();
   // Exercise the publication fence even if persisted metadata is corrupted.
   const state = f.batch.read();
-  state.rows[0]!.view.closingIssuesReferences = [{ number: sensitiveBody as unknown as number }];
+  state.rows[0]!.view.closingIssuesReferences = [{ repository: "example/fixture", number: sensitiveBody as unknown as number }];
   f.batch.save(state);
 
   await expect(f.batch.land()).rejects.toThrow("Batch PR body failed the publication gate");

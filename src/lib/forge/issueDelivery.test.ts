@@ -185,25 +185,51 @@ test.each(["pr", "404"])("uncached title that resolves to %s is skipped without 
   else { const run = f.ports.run; f.ports.run = args => args[1]!.endsWith("/issues/3900") ? Promise.reject(new Error("HTTP 404")) : run(args); }
   await f.sweep(); expect(f.writes).toEqual([]); expect(f.lanes[0]!.issueDelivery).toMatchObject([{ state: "skipped", reason: "not-an-issue" }]);
 });
-/** The base fixture answers every issue route with one object; these tests need each issue's own state. */
+/** The base fixture answers every issue route with one object; these tests need
+ * each repository's own issues. `mergeWith` is GitHub's part of a merge: it
+ * closes exactly what the PR body names with a closing keyword. */
 function separateIssues(f: ReturnType<typeof fixture>) {
-  const run = f.ports.run;
-  f.ports.run = args => {
-    const route = /\/issues\/\d+$/.test(args[1]!) ? args[1]! : null;
-    return route ? Promise.resolve(JSON.stringify(f.writes.some(a => a[1] === route && a.includes("state=closed"))
-      ? { state: "closed", state_reason: "completed" } : { state: "open" })) : run(args);
+  const closed = new Set<string>();
+  const { run, write } = f.ports;
+  const issueOf = (route: string) => /^repos\/(.+)\/issues\/(\d+)$/.exec(route);
+  f.ports.run = async args => {
+    const issue = issueOf(args[1]!);
+    if (!issue) return run(args);
+    f.reads.push(args);
+    return JSON.stringify(closed.has(`${issue[1]}#${issue[2]}`) ? { state: "closed", state_reason: "completed" } : { state: "open" });
+  };
+  f.ports.write = async (args, repository, before) => {
+    const result = await write(args, repository, before);
+    const issue = issueOf(args[1]!);
+    if (issue && args.includes("state=closed")) closed.add(`${issue[1]}#${issue[2]}`);
+    return result;
+  };
+  return {
+    state: (reference: string) => closed.has(reference) ? "closed" : "open",
+    mergeWith: (body: string) => {
+      const references = [...body.matchAll(/\bCloses ([\w.-]+\/[\w.-]+)?#(\d+)/g)].map(([, repository = REPO, number]) => ({ repository, number: Number(number) }));
+      cached(f, 3909, "merged");
+      f.data.repositories[REPO]!.prs["3909"]!.closes = references.filter(r => r.repository === REPO).map(r => r.number);
+      for (const reference of references) closed.add(`${reference.repository}#${reference.number}`);
+    },
   };
 }
-test.each(["a lane link", "a closing keyword"])("a merge delivering a sub-issue through %s leaves the task's epic and sibling issue alone", async through => {
-  const attached = through === "a lane link";
+test.each([
+  { through: "a lane link", attached: true, body: "", target: `${REPO}#3901` },
+  { through: "a closing keyword", attached: false, body: "Closes #3901", target: `${REPO}#3901` },
+  // The same number as the local epic, in another repository.
+  { through: "a closing keyword for another repository", attached: false, body: "Closes other/widgets#3900", target: "other/widgets#3900" },
+])("a merge delivering a sub-issue through $through leaves the task's epic and sibling issue alone", async ({ attached, body, target }) => {
   const f = fixture(); f.lanes[0]!.task = "Deliver the first slice"; f.lanes[0]!.workLinks = attached ? [link(3901)] : [];
   f.tasks.push({ id: "outcome", workLinks: [link(3900), link(3901), link(3902)] } as BoardTask);
-  separateIssues(f);
-  // GitHub closes what the PR names by keyword, at the merge; the sweep adds nothing.
-  if (!attached) { cached(f, 3909, "merged"); f.data.repositories[REPO]!.prs["3909"]!.closes = [3901]; }
+  const issues = separateIssues(f);
+  issues.mergeWith(body);
   await f.sweep();
+  expect(issues.state(target)).toBe("closed");
+  expect([3900, 3902].map(number => issues.state(`${REPO}#${number}`))).toEqual(["open", "open"]);
+  // The sweep adds nothing to what the keyword closed.
   expect(f.writes.map(args => args[1])).toEqual(attached ? [`repos/${REPO}/issues/3901/comments`, `repos/${REPO}/issues/3901`] : []);
-  expect(f.reads.filter(args => /\/issues\/390[02]/.test(args[1]!))).toEqual([]);
+  expect([...new Set(f.reads.flatMap(args => /\/issues\/(\d+)/.exec(args[1]!)?.[1] ?? []))]).toEqual(attached ? ["3901"] : []);
   expect(f.lanes[0]!.issueDelivery?.map(row => row.number) ?? []).toEqual(attached ? [3901] : []);
 });
 test("merging one lane leaves the issue of its sibling on the same task open", async () => {

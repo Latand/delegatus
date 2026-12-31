@@ -174,9 +174,12 @@ title was the only place the reported lanes named their issue.
 - `true` marks partial delivery. `false` authorizes closure when the lane lands.
 - Omission preserves the stored value.
 
-Both values are stored on lane links. At settlement, a successor defaults to
-partial for unmarked links from its lane and tasks, including links stored before
-the change. The sweep uses a refresh reference, a delivery ownership epoch above
+Both values are stored on lane links. They matter only for a link the lane
+delivers: an issue of the landed PR's own repository, attached to the lane
+(§4.2). At settlement, an unmarked lane link is a full delivery, except on a
+successor, where it defaults to partial, including links stored before the
+change. A link that only sits on the task gets no default, no note and no
+receipt, on a successor as on any other lane. To find a successor, the sweep uses a refresh reference, a delivery ownership epoch above
 one, or an earlier same-task lane with a recorded PR matching the title's
 repository and number. A reference to the current lane's own PR supplies no
 predecessor evidence.
@@ -276,7 +279,7 @@ type IssueDelivery = {
   has no final entry, for at most 30 days after `closedAt`. This mirrors the task-finish
   hold at `:2450-2451`.
 - **Cost.** Each controller cycle makes one in-memory pass over the shared lane
-  and task lists. GitHub I/O happens only for landed, unsettled issues. No speed
+  list. It reads no board task. GitHub I/O happens only for landed, unsettled issues. No speed
   change is claimed.
 
 ### 4.6 Batch merges and Git-only projects
@@ -303,7 +306,9 @@ policy. Changes to the lane, issue link or reviewed head invalidate an in-flight
 attempt before any issue write. Persisted attempt times let other waiting lanes
 make progress within the ten-issue quota.
 
-`merge-batch.ts` is unchanged. When its forwarded `Closes #N` closes a lane's
+`merge-batch.ts` repeats each carried PR's closing references on the batch PR
+with the repository they name: `Closes #N` for the batch PR's own repository,
+`Closes owner/repo#N` for any other. When a forwarded reference closes a lane's
 issue first, the lane records `already-closed`. When that issue is marked
 `part`, the closer check in §4.3 reopens it.
 
