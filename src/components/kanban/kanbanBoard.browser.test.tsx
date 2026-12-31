@@ -55996,13 +55996,21 @@ describe("relay requester enrolment on the board", () => {
           await frame("2-code");
           status = "candidate";
           await panel.getByText("Demo participant", { exact: false }).waitFor();
+          const pending = panel.locator('[data-requester-pending="candidate"]');
+          const pendingText = await pending.innerText();
           await frame("3-candidate");
           await panel.getByRole("button", { name: action("confirm") }).click();
           await panel.getByText(translate(lang, "externalRelay.requesters.reach"), { exact: true }).waitFor();
           expect(await panel.getByRole("alertdialog").locator("[data-requester-candidate]").textContent()).toContain("Demo participant · Workshop group");
           if (project === null) {
-            await panel.getByText(translate(lang, "externalRelay.requesters.unassigned"), { exact: false }).waitFor();
+            const confirmation = panel.getByRole("alertdialog");
+            await confirmation.getByText(translate(lang, "externalRelay.requesters.unassigned"), { exact: false }).waitFor();
+            expect(await panel.locator("[data-requester-time]").count()).toBe(1);
+            expect(await panel.getByText(translate(lang, "externalRelay.requesters.verify"), { exact: true }).count()).toBe(1);
             await frame("confirm-without-project");
+            await confirmation.getByRole("button", { name: translate(lang, "common.cancel") }).click();
+            expect(await pending.innerText()).toBe(pendingText);
+            await panel.getByRole("button", { name: action("confirm") }).click();
           }
           await panel.getByRole("alertdialog").getByRole("button", { name: action("confirm") }).click();
           await panel.getByText(label, { exact: true }).waitFor();

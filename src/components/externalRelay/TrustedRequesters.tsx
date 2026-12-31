@@ -109,6 +109,8 @@ export function TrustedRequesters({ relay, target, project, projects, grantStatu
   // An open confirmation takes the place of the control that asked for it, so it sits directly under its own entry.
   const action = confirm?.operation.action;
   const entryId = confirm && "entryId" in confirm.operation ? confirm.operation.entryId : undefined;
+  const confirmingWithoutProject = action === "confirm" && confirm?.subjectProject === null
+    && pending?.status === "candidate" && pending.id === entryId;
   const inPlace = action === "remove" ? view.entries.some(entry => entry.id === entryId)
     : action === "start_enrolment" ? !pending : Boolean(pending);
   function ask(operation: RequesterOperation, subject: string, subjectProject = view!.project) {
@@ -153,7 +155,7 @@ export function TrustedRequesters({ relay, target, project, projects, grantStatu
           {action === "remove" && entryId === entry.id && <div className="basis-full">{confirmation}</div>}
         </li>)}
       </ul>}
-    {pending ? <div data-requester-pending={pending.status} className="space-y-2 rounded-control border border-border p-2">
+    {confirmingWithoutProject ? confirmation : pending ? <div data-requester-pending={pending.status} className="space-y-2 rounded-control border border-border p-2">
       <p className="break-words text-ui font-semibold">{pending.label} · {t(`externalRelay.requesters.status.${pending.status}`)}</p>
       {issued && pending.status === "waiting" && <IssuedCode value={issued} />}
       {pending.candidate && <p className="break-words text-ui">{[pending.candidate.name, pending.candidate.chatTitle].filter(Boolean).join(" · ")} · <When time={pending.candidate.at} /></p>}
