@@ -316,6 +316,8 @@ test("the completed relay key survives compaction of both transport receipts and
   const original = await legatusSend(runtime.conversationId, "compact-original", "Already delivered", "urgent");
   await runtime.waitForDelivery(runtime.conversationId, 1);
   await waitFor(() => runtime.registry.deliverySnapshotForOperation(original).deliveryOperationOwners[original]?.terminalState === "delivered", 2000);
+  // Mirror the real settlement before removing both transport records.
+  expect(await resolveSendReceipt(original, { registry: runtime.registry, client: null })).toMatchObject({ state: "delivered" });
   const conversation = runtime.conversationId as `conversation_${string}`;
   setSystemTime(new Date(Date.parse(AT) + 8 * 24 * 60 * 60_000));
   for (let index = 0; index < 201; index++) {
@@ -334,14 +336,18 @@ test("the completed relay key survives compaction of both transport receipts and
   const { Database } = await import("bun:sqlite");
   using agendaDb = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
   agendaDb.query("UPDATE legatus_outbox SET text = 'Already delivered' WHERE operation = ?").run(original);
-  expect(await resolveSendReceipt(original, { registry: runtime.registry, client: null })).toMatchObject({
-    state: "failed", resend: "verify-first", duplicateRisk: true,
-  });
+  // The key still fences replay, but expiry alone cannot establish failure.
+  expect(await resolveSendReceipt(original, { registry: runtime.registry, client: null,
+    progress: { get: () => null, settle: () => {} } })).toBeNull();
+  const arrival = readDeliveryProgress([original]).get(original);
+  expect(arrival).toMatchObject({ originalKey: original, terminal: { state: "delivered" } });
+  expect(await resolveSendReceipt(original, { registry: runtime.registry, client: null }))
+    .toMatchObject({ state: "delivered", resend: "not-needed" });
 
   setSystemTime(new Date(AT));
   designate(runtime, true);
-  await expect(legatusSend(runtime.successor!.conversationId, "compact-original", "Already delivered", "urgent"))
-    .rejects.toThrow("delivery history expired");
+  expect(await legatusSend(runtime.successor!.conversationId, "compact-original", "Already delivered", "urgent")).toBe(original);
+  expect(runtime.registry.hasDeliveryOperation(original)).toBe(false);
   expect(runtime.delivered).toHaveLength(1);
   expect(runtime.successor!.delivered).toEqual([]);
 }), 15_000);
@@ -442,6 +448,9 @@ test("a fresh Viewer admits earlier Legatus redirects before a later send to the
     expect(seatChannelRecord(originals[1]!)).toBeNull();
     expect(runtime.successor!.delivered).toEqual([]);
   } finally { status.mockRestore(); }
+  // The new Viewer must own the admission wake before it can acknowledge
+  // redirects. The revoked source remains unavailable.
+  await runtime.holdTurn!(true);
   const history = spyOn(runtime.registry, "revokedSeatDeliveries");
   let third: string;
   try {
@@ -1022,3 +1031,38 @@ test("seat inbox revocation composes with channel, owner and epoch reconciliatio
   expect(runtime.delivered).toHaveLength(0);
   expect(runtime.successor!.delivered).toHaveLength(2);
 }, { pauseDeliveryQueue: true }));
+
+test("a compacted redirect uses only proof for its exact successor after payload retirement", async () => fixture(async (runtime, ports) => {
+  designateLegatus();
+  designate(runtime);
+  const original = await legatusSend(runtime.conversationId, "compact-redirect", "Check the report", "urgent");
+  designate(runtime, true);
+  expect(await reconcileSeatChannel(orchestratorRevocations().at(-1)!, ports)).toBe(true);
+  const link = seatChannelRecord(original)!;
+  const target = link.toOperationId!;
+  const destination = runtime.successor!.conversationId;
+  expect(link).toMatchObject({ outcome: "redirected", toConversationId: destination });
+  await runtime.holdTurn!(false);
+  await runtime.waitForDelivery(destination, 1);
+  await waitFor(() => runtime.registry.deliverySnapshotForOperation(target).deliveryOperationOwners[target]?.terminalState === "delivered", 3000);
+  const key = runtime.registry.deliverySnapshotForOperation(target).deliveryOperationOwners[target]!.clientMessageId;
+  expect(relayPayload(original)?.text).toBeNull();
+  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "trimmed.json"), undefined, undefined, { sqliteMode: "off" });
+  const { DeliveryProgressStore } = await import("@/lib/runtime/deliveryProgress");
+  const progress = new DeliveryProgressStore(null, () => Date.parse(AT));
+  try {
+    const read = (id: string) => resolveSendReceipt(id, { registry, client: null, progress });
+    const missing = await Promise.all([read(original), read(target)]);
+    progress.backfillEnded({ operationId: target, conversationId: destination, originalKey: key, kind: "send",
+      admittedAt: AT, settledAt: AT, state: "delivered", reason: null });
+    expect(await read(original)).toMatchObject({ operationId: original, state: "delivered",
+      redirectedTo: { operationId: target, conversationId: destination }, resend: "not-needed" });
+    expect(await read(target)).toMatchObject({ operationId: target, state: "delivered", conversationId: destination });
+    expect(missing).toEqual([null, null]);
+    const record = progress.get(target)!;
+    for (const mismatch of [{ conversationId: runtime.conversationId }, { originalKey: "wrong-key" }, { operationId: original }]) {
+      const wrong = { get: () => ({ ...record, ...mismatch }), settle: () => {} };
+      for (const id of [original, target]) expect(await resolveSendReceipt(id, { registry, client: null, progress: wrong })).toBeNull();
+    }
+  } finally { progress.close(); registry.close(); }
+}, { pauseDeliveryQueue: true }), 20_000);

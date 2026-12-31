@@ -15,9 +15,10 @@ import { isWaitingHead, useReportDeliveryIssue, useWaitingHead } from "./unconfi
 /** Keep the same feed renderer from draft through adoption. Only the
  * delivery controls and their evidence change when custody passes to the
  * Viewer. The local queue still owns unsent entries and launch prompts. */
-export function OperatorMessageRow({ conversationId, submissionId, menuScope, ...props }: ComponentProps<typeof FeedMessageRow> & {
+export function OperatorMessageRow({ conversationId, submissionId, menuScope, restoredArrival, ...props }: ComponentProps<typeof FeedMessageRow> & {
   conversationId?: string;
   submissionId: string;
+  restoredArrival?: boolean;
   /** The composer's card the counter files menu requests under. */
   menuScope?: string;
 }) {
@@ -35,7 +36,8 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
   const { delivery: observed, check, stillWaiting } = useOperatorMessage(projected ? conversationId : undefined, key, revision, expected);
   const localRetry = localFailure && !entry.needsReattach && !entry.originalOperationOnly && entry.intent !== "context"
     && entry.deliveryReceipt?.reason !== "delivery-discarded" && !!actions && !readOnly;
-  const delivery = localRetry ? { state: "lost", proof: "rejected" } as const : observed;
+  const delivery = restoredArrival && canonical ? { state: "confirmed", proof: "delivery-progress" } as const
+    : localRetry ? { state: "lost", proof: "rejected" } as const : observed;
   const copy = operatorMessageCopy(locale, delivery);
   const row = (projected || localRetry) && entry && !canonical && (delivery.state === "lost" || delivery.state === "accepted")
     ? messageRowModel(t, entry, { switchHold: props.switchHold, session: props.session, nowMs: 0 })
