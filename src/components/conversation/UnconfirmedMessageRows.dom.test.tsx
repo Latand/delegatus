@@ -333,3 +333,24 @@ test("a team member's unconfirmed message names that member, and the viewer's ow
     expect(row("mine").querySelector("[data-message-sender]")).toBeNull();
   } finally { await act(async () => root.unmount()); }
 });
+
+test("a restored receipt loses its warning and count when the delivery read confirms it", async () => {
+  const prior = globalThis.fetch;
+  const receipt = unknown("restored", 4);
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const params = new URL(String(input), "http://localhost").searchParams;
+    return Response.json({ operatorMessages: [{
+      operationId: params.get("operationId"), conversationId: params.get("conversationId"), submissionId: params.get("submissionId"),
+      state: "confirmed", proof: "delivery-progress",
+    }] });
+  }) as typeof fetch;
+  const { host, root } = await render(<Surface receipts={[receipt]} />);
+  try {
+    expect(host.querySelector("[data-user-bubble]")?.textContent).toContain("Message restored");
+    expect(host.querySelector("[data-operator-delivery=confirmed]")).not.toBeNull();
+    expect(host.querySelector("[data-unconfirmed-counter], [data-unconfirmed-indicator], [data-send-again]")).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = prior;
+  }
+});

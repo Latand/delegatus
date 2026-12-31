@@ -8,7 +8,7 @@ import { sameMessageOrigin } from "./messageOrigin";
 import { operatorArrivals, type Recipient } from "./operatorMessageArrival";
 import { withOperatorJournal } from "./operatorMessageJournal";
 import type { ArrivalProof, OperatorMessage, OperatorMessageReference, OperatorMessageState } from "./operatorMessageState";
-import { lookupOriginalSend, SEND_DISCARDED_REASON, sendSettlementDue } from "./sendSettlement";
+import { deliveredProgressReceipt, lookupOriginalSend, SEND_DISCARDED_REASON, sendSettlementDue } from "./sendSettlement";
 import { structuredContentDigest } from "./structuredContent";
 
 interface Attempt {
@@ -49,7 +49,18 @@ function submission(registry: AgentRegistry, ref: OperatorMessageReference): Sub
   const byId = ref.operationId ? registry.deliverySnapshotForOperation(ref.operationId, { recipientEvidence: true }) : null;
   const source = byId && ref.operationId ? byId.deliveryOperationOwners[ref.operationId]
     ?? Object.values(byId.heldDeliveries).find(d => d.command.operationId === ref.operationId) : undefined;
-  if (byId && (!source || ref.submissionId && source.clientMessageId !== ref.submissionId)) return null;
+  if (byId && !source) {
+    // Older builds dropped both rows. Only an exact operation in the
+    // requested conversation can fill this gap. Never bypass a conflicting
+    // key, a redirect or the normal authorization and second read below.
+    if (!ref.operationId || !ref.submissionId || !ref.conversationId?.startsWith("conversation_")
+      || seatChannelRecord(ref.operationId)) return null;
+    const file = registry.deliverySnapshotForMessageKey(ref.conversationId, ref.submissionId);
+    if (!file.conversations[ref.conversationId] || Object.keys(file.deliveryOperationOwners).length
+      || Object.keys(file.heldDeliveries).length) return null;
+    return { attempts: [{ id: ref.operationId, conversationId: ref.conversationId }], incomplete: true };
+  }
+  if (source && ref.submissionId && source.clientMessageId !== ref.submissionId) return null;
   const conversationId = source?.conversationId ?? ref.conversationId;
   const clientMessageId = source?.clientMessageId ?? ref.submissionId;
   if (!conversationId || !conversationId.startsWith("conversation_")) return null;
@@ -197,7 +208,7 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
     if (options.authorize) for (const id of recipients) if (!await options.authorize(id)) return answers;
     if (signal.aborted) return answers;
     const progress = readDeliveryProgress(attempts.map(a => a.id));
-    return withOperatorJournal(registry.filename, facts => {
+    return withOperatorJournal(registry.filename, (facts, journalDb) => {
       const resultPage = [...answers];
       for (const [index, prior] of before.entries()) {
         if (!prior || JSON.stringify(prior) !== JSON.stringify(read(page[index]!))) continue;
@@ -208,6 +219,16 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
             : journal.nativeArrival ? "codex-queue" : undefined;
           if (journal.conflict || (journal.refusal && proof)) return null;
           if (proof) return { state: "confirmed", proof };
+          const source = owner ?? held;
+          const arrival = deliveredProgressReceipt(id, progress.get(id), journalDb);
+          if (arrival && arrival.conversationId === attempt.conversationId
+            && arrival.clientMessageId === (source?.clientMessageId ?? page[index]!.submissionId)
+            && (!source || (source.runtimeConversationId === arrival.conversationId && source.command.kind === arrival.kind
+              && (owner?.terminalState ?? held?.state) === "delivered" && !owner?.directAdmission
+              && Date.parse(arrival.settledAt!) >= Date.parse(source.createdAt)))) {
+            return journal.refusal || journal.nativeArrival === false ? unknown : { state: "confirmed", proof: "delivery-progress" };
+          }
+          if (!source) return unknown;
           if (journal.refusal && options.poll) return unknown;
           if (journal.refusal) return { state: "lost", proof: journal.refusal };
           return journal.closed ? unknown : openAttempt(registry, attempt, progress.get(id), journal.status);
