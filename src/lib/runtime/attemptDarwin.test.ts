@@ -4,73 +4,15 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { closeAgentRegistryForTests } from "@/lib/agent/registry";
-import { runCleanerSweep } from "@/lib/cleaner/diskSweep";
-import { createCleanerJournal, diskCleanerStateFile } from "@/lib/cleaner/diskJournal";
-import { savePipelines } from "@/lib/pipelines/store";
-import { writeJsonDurably } from "@/lib/state/durableJson";
 import { attemptTempJournalPath, readAttemptTempTrash, type ProcessScan } from "@/lib/tempSweep";
-import { plantKeepMarker, removeKeepMarkers } from "./keepMarker.testSupport";
+import { plantKeepMarker } from "./keepMarker.testSupport";
 import * as filesystem from "./attemptTempFilesystem";
 import { checkBusyUnlink, restoreDarwinScratch } from "./attemptDarwinRemoval";
-import { attemptReferencesClear } from "./attemptTempFilesystem";
 import { attemptMutationCurrent, attemptPathWatches } from "./attemptMutationFence";
-import { darwinAttemptScan, darwinOwners, darwinTreeIdle } from "./attemptDarwinScan";
-import { attemptScratchAuthority, recordingAttemptTempState } from "./attemptTempProduction";
-import { AttemptTempStore, sweepAttemptTemps, type AttemptTempSweepOptions } from "./attemptTempRetention";
-import { finishedLane } from "./attemptTempRetention.testSupport";
+import { darwinOwners, darwinTreeIdle } from "./attemptDarwinScan";
+import { cleanDarwinFixtures, cleanup, fixture, mac, nativeScan } from "./attemptDarwin.testSupport";
 
-const mac = process.platform === "darwin";
-const now = () => Date.UTC(2032, 1, 1);
-const cleanup: Array<() => void> = [];
-afterEach(() => { removeKeepMarkers(); for (const end of cleanup.splice(0).reverse()) end(); });
-
-function fixture() {
-  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "scratch-owners-"));
-  const cwd = process.cwd();
-  const env = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CLEANER: process.env.LLV_CLEANER, PORT: process.env.PORT };
-  cleanup.push(() => {
-    process.chdir(cwd);
-    for (const [key, value] of Object.entries(env)) {
-      if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    }
-    fs.rmSync(root, { force: true, recursive: true });
-  });
-  const state = process.env.LLV_STATE_DIR = path.join(root, "state");
-  // Authority checks open a process-wide registry bound to this state root.
-  cleanup.push(closeAgentRegistryForTests);
-  delete process.env.PORT;
-  process.env.LLV_CLEANER = "on";
-  const lane = finishedLane(root, new Date(now() - 3 * 86400_000).toISOString());
-  lane.runs[0]!.attempts.push({ n: 1, state: "passed", effectiveRole: lane.stages[0]!.effectiveRole,
-    launchId: "scratch-launch", conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null,
-    startedAt: lane.closedAt!, completedAt: lane.closedAt!, input: null, activatedBy: null, output: null, verdict: null, error: null });
-  savePipelines([lane]);
-  const store = new AttemptTempStore();
-  cleanup.push(() => store.close());
-  const directory = path.join(state, "scratch", "llv-stage-mac001");
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const payload = path.join(directory, "payload");
-  fs.writeFileSync(payload, Buffer.alloc(8192, 3));
-  store.register({ directory, pipelineId: lane.id, launchId: "scratch-launch", retainUntilClose: false, createdAt: now() - 4 * 86400_000 });
-  store.release(directory);
-  store.measure(directory, 8192, now());
-  store.retainRoot(directory, now() - 86400_000);
-  const authority: NonNullable<AttemptTempSweepOptions["authority"]> = (owner, inventory) => attemptScratchAuthority(owner, inventory, now);
-  const ordinary = (scan: AttemptTempSweepOptions["scan"]) => sweepAttemptTemps(store, {
-    ...(!mac ? { references: (original: string, current: string, observed: ProcessScan) =>
-      attemptReferencesClear(original, current, observed, async () => true) } : {}),
-    scan, now, scheduledOnly: true, requireExpired: true, authority, state: recordingAttemptTempState(store, authority),
-    availableBytes: () => 1e12, totalBytes: () => 2e12, mode: "on",
-  });
-  const id = "a".repeat(36);
-  const cleaner = (scan: AttemptTempSweepOptions["scan"]) => {
-    createCleanerJournal(id);
-    writeJsonDurably(diskCleanerStateFile(), { id, startedAt: now(), project: lane.project, mode: "on", episode: null, before: [] });
-    return runCleanerSweep({ id, class: "attempt-temp", after: "" }, { now, scan, ...(!mac ? { containerReferences: async () => true } : {}) });
-  };
-  return { root, directory, payload, ordinary, cleaner };
-}
+afterEach(cleanDarwinFixtures);
 
 const record = (...fields: string[]) => fields.join("\0") + "\0\n";
 const census = new Map([[process.pid, ["program"]]]);
@@ -148,11 +90,6 @@ test.skipIf(!mac)("scratch vnode fence catches late pins, hardlink writes, absen
   expect(() => attemptMutationCurrent([alias + "-absent"], () => true)).toThrow("watch unavailable");
 });
 
-function nativeScan(root: string, pids: number[] = []) {
-  process.chdir(root);
-  return (directories: readonly string[]) => darwinAttemptScan(directories, pids);
-}
-
 for (const route of ["ordinary", "cleaner"] as const) {
   test(`scratch ${route} accounts for a refused vnode among complete cwd and text rows`, async () => {
     const f = fixture();
@@ -225,31 +162,26 @@ for (const route of ["ordinary", "cleaner"] as const) {
     } finally { child.stdin.end("done\n"); await closed; }
   }, 60000);
 
-  test.skipIf(!mac)(`scratch ${route} fits a 300-directory checkout under a 256 descriptor limit`, async () => {
-    const f = fixture(), repo = path.join(f.root, "checkout");
-    fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
-    const dirs = Array.from({ length: 300 }, (_, n) => path.join(repo, String(n)));
-    for (const directory of dirs) fs.mkdirSync(directory);
-    const { dlopen, ptr } = await import("bun:ffi");
-    const lib = dlopen("/usr/lib/libSystem.B.dylib", {
-      getrlimit: { args: ["i32", "ptr"], returns: "i32" }, setrlimit: { args: ["i32", "ptr"], returns: "i32" },
-    });
-    // Enter the fixture before limiting descriptors. The scan and mutation
-    // fence both run under the limit.
-    const scan = nativeScan(repo);
-    const saved = Buffer.alloc(16);
-    expect(lib.symbols.getrlimit(8, ptr(saved))).toBe(0);
-    const limited = Buffer.from(saved);
-    limited.writeBigUInt64LE(BigInt(256));
-    try {
-      expect(lib.symbols.setrlimit(8, ptr(limited))).toBe(0);
-      const report = await f[route](scan);
-      expect(report.removed, JSON.stringify(report)).toBe(1);
-      expect(attemptMutationCurrent(dirs.map(directory => ({ directory, content: false })), () => {
-        fs.symlinkSync(f.directory, path.join(dirs[299]!, "late"));
-        return true;
-      })).toBeFalse();
-    } finally { lib.symbols.setrlimit(8, ptr(saved)); lib.close(); }
+  // bun test keeps every directory its resolver reads open for the life of the
+  // process, more than a thousand here. The case measures the sweep, so it runs
+  // in a plain Bun process, as the sweep helper does.
+  test.skipIf(process.platform === "win32")(`scratch ${route} fits a 300-directory checkout under a 256 descriptor limit`, async () => {
+    const child = spawn("/bin/sh", ["-c", 'ulimit -Sn 256 && exec "$@"', "sh", process.execPath,
+      path.join(import.meta.dir, "attemptDarwinLimit.fixture.ts"), route], { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 50_000);
+    let code: number | null;
+    try { [code] = await once(child, "close"); } finally { clearTimeout(timer); }
+    expect(code, stdout + stderr).toBe(0);
+    const result = JSON.parse(stdout.trim().split("\n").at(-1)!);
+    console.log(`scratch ${route} descriptors: ${JSON.stringify(result.descriptors)}`);
+    expect(result.descriptors.limit).toBe(256);
+    expect(result.directories).toBe(300);
+    expect(result.report.removed, JSON.stringify(result.report)).toBe(1);
+    expect(result.scratchLeft).toBeFalse();
+    expect(result.lateLinkAdmitted).toBeFalse();
   }, 60000);
 
   test.skipIf(process.platform === "win32")(`scratch ${route} deletes quiet scratch and leaves the target of an outgoing symlink`, async () => {
