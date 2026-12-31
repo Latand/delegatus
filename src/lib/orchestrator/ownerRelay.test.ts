@@ -131,7 +131,7 @@ const { endRequesterLease, openRequesterLease, requesterLeaseWriter } = await im
 const { ownerTierFor } = await import("@/lib/externalRelay/profile");
 const { runOwnerAgent } = await import("@/lib/externalRelay/ownerRun");
 const { structuredHostAccessPolicy } = await import("@/lib/runtime/structuredSpawn");
-const { requestSchema } = await import("@/lib/externalRelay/protocol");
+const { relayFormatSchema, requestSchema } = await import("@/lib/externalRelay/protocol");
 const { contextRequest } = await import("@/lib/externalRelay/request.fixture");
 const { loadTasks } = await import("@/lib/tasks/store");
 const { evidenceFromTasks } = await import("@/lib/monitor/evidence");
@@ -2398,7 +2398,7 @@ for (const scenario of ["legatus", "guest owner", "forwarded", "missing", "unkno
       }
       if (scenario === "answer parts") {
         wire.features = ["relay_rich_messages"];
-        wire.input.format = formatGuide;
+        wire.input.format = relayFormatSchema.parse(formatGuide);
       }
       if (late || restart) wire.owner_delivery = { chat_id: 101, reply_to_message_id: 26, message_thread_id: null };
       if (late) Object.assign(wire, { deadline_at: new Date(start + 60_000).toISOString() });
