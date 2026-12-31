@@ -9491,6 +9491,20 @@ browserTest("a restored receipt stays in send order until its own transcript ent
           if (state === "reload") await page.screenshot({ path: path.join(out, lang + "-" + theme + "-800.png") });
           expect(pageErrors).toEqual([]);
         }
+        const label = page.getByText(lang === "uk" ? "Передано новому оркестратору" : "Passed to the new orchestrator");
+        for (const state of ["redirected", "unverified"]) {
+          await page.goto(url + state);
+          await page.reload();
+          const verified = state === "redirected";
+          await page.locator(`[data-unconfirmed-counter="${verified ? 1 : 2}"]`).waitFor({ timeout: 5000 });
+          if (verified) await label.waitFor({ timeout: 5000 });
+          expect(await label.count()).toBe(Number(verified));
+          expect(await page.locator("[data-operator-delivery=confirmed]").count()).toBe(Number(verified));
+          expect(await page.locator("[data-send-again]").count()).toBe(0);
+          await page.evaluate(() => document.fonts.ready);
+          await page.screenshot({ path: path.join(out, state + "-" + lang + "-" + theme + "-800.png") });
+          expect(pageErrors).toEqual([]);
+        }
       } finally { await context.close(); }
     }
   } finally { await browser.close(); served.stop(); }

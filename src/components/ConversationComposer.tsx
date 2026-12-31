@@ -693,7 +693,7 @@ export function RuntimeComposerReceipts({
       key: receipt.idempotencyKey,
       text: receipt.text!,
       at: receipt.admittedAt ?? receipt.at,
-      confirmed: recoveredArrival(receipt),
+      recovered: recoveredArrival(receipt),
       status: unknownStatusText(receipt),
       retry: offered ? {
         label: t(retry ? "runtime.receipt.retry" : "composer.payloadRecheck"),

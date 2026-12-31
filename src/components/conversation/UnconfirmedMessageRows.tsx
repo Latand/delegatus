@@ -6,6 +6,7 @@ import { UserMessageRow } from "@/components/feed/UserMessageRow";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { Trash2 } from "@/components/icons";
 import { operatorMessageCopy } from "./operatorMessageCopy";
+import type { OperatorMessageState } from "@/lib/runtime/operatorMessageState";
 import { MessageDeliveryPresentation, useOperatorMessage } from "@/hooks/useDeliveryProgress";
 import { useFullDeliveryText } from "@/hooks/useFullDeliveryText";
 import { useLocale } from "@/lib/i18n";
@@ -39,17 +40,16 @@ export function UnconfirmedMessageRows({ conversation }: { conversation: string 
 }
 
 export function UnconfirmedMessage({ conversation, item }: { conversation: string; item: UnconfirmedDelivery }) {
+  const { delivery } = useOperatorMessage(item.recovered || item.retryLost ? conversation : undefined, item.key, item.status, item.operationId);
   return (
-    <div data-feed-kind="user" data-own-message="" data-feed-key={`unconfirmed:${item.key}`} data-unconfirmed-message={item.confirmed ? undefined : item.operationId}>
-      <UnconfirmedMessageRow conversation={conversation} item={item} />
+    <div data-feed-kind="user" data-own-message="" data-feed-key={`unconfirmed:${item.key}`} data-unconfirmed-message={delivery.state === "confirmed" ? undefined : item.operationId}>
+      <UnconfirmedMessageRow conversation={conversation} item={item} delivery={delivery} />
     </div>
   );
 }
 
-function UnconfirmedMessageRow({ conversation, item }: { conversation: string; item: UnconfirmedDelivery }) {
+function UnconfirmedMessageRow({ conversation, item, delivery }: { conversation: string; item: UnconfirmedDelivery; delivery: OperatorMessageState }) {
   const { t, locale } = useLocale();
-  const { delivery: observed } = useOperatorMessage(!item.confirmed && item.retryLost ? conversation : undefined, item.key, item.status, item.operationId);
-  const delivery = item.confirmed ? { state: "confirmed", proof: "delivery-progress" } as const : observed;
   const lost = delivery.state === "lost" && delivery.proof !== "reservation-fence";
   const copy = operatorMessageCopy(locale, delivery);
   // A team member's send is drawn under their name, as `OperatorMessageRow` draws it.
@@ -87,7 +87,7 @@ function UnconfirmedMessageRow({ conversation, item }: { conversation: string; i
         <MessageDeliveryMenu scope={conversation} messageKey={item.key} text={text}
           at={Number.isFinite(at) ? at : null} tone={lost || item.failure ? "danger" : "warning"}
           dot={lost ? undefined : <UnconfirmedDot failed={Boolean(item.failure)} />}
-          inlineRetry={lost} state={lost ? "lost" : "unknown"} label={lost ? copy.label : item.status}
+          inlineRetry={lost} state={lost ? "lost" : "unknown"} label={lost || item.recovered ? copy.label : item.status}
           detail={lost ? copy.detail : item.failure ?? undefined} actions={actions}
           indicatorAttrs={{ "data-unconfirmed-indicator": item.operationId }} />
       ),

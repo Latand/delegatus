@@ -112,7 +112,7 @@ type ConversationRow =
       anchorKey?: string | null;
       entry: OutboxEntry | null;
       canonical: CanonicalMessage | null;
-      restoredAt?: number;
+      restored?: UnconfirmedDelivery;
       /** The transcript line of the canonical record. */
       src?: number;
       /** The agent works on something else and has not taken it yet. */
@@ -144,7 +144,7 @@ function timelineSource(row: ConversationRow, retired: ReadonlyMap<string, numbe
       kind: "message", key: row.key, anchorKey: row.anchorKey ?? null, at: recorded ?? row.entry?.at ?? null,
       from: "person", name: "", conversationId: null, text: row.entry?.text || row.canonical?.text || "", pictures: [], files: [],
       entry: null, sent: row, ...(row.waiting ? { waiting: true as const } : {}), ...(recorded === null ? { browserTime: true as const } : {}),
-      sentAt: row.entry?.at ?? row.restoredAt ?? retired.get(row.key.slice("msg:".length)) ?? row.canonical?.sentAt ?? null,
+      sentAt: row.entry?.at ?? (row.restored ? Date.parse(row.restored.at) : undefined) ?? retired.get(row.key.slice("msg:".length)) ?? row.canonical?.sentAt ?? null,
     };
     return { item, src: row.src, row };
   }
@@ -1509,8 +1509,8 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
        screen (round-4 P1). The rule is the invariant, not a retirement
        timing. */
     const adopted = new Set<string>();
-    const restored = new Map(receiptRows.filter(row => row.confirmed).map(row => [deliveryDedupToken(row.operationId), row]));
-    const recoveredTimes = new Map([...restored.values()].map(row => [row.key, Date.parse(row.at)]));
+    const restored = new Map(receiptRows.filter(row => row.recovered).map(row => [deliveryDedupToken(row.operationId), row]));
+    const recoveredByKey = new Map([...restored.values()].map(row => [row.key, row]));
     let rows: ConversationRow[] = visibleItems.flatMap((record, visibleIndex) => {
       const { anchorKey, key, item, submissionDedup, src } = record;
       if (submissionDedup && withheldRecords.has(submissionDedup)) return [];
@@ -1622,7 +1622,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
              slice exists to remove. */
           src,
           entry: bound ?? null,
-          restoredAt: recoveredTimes.get(messageKey.slice("msg:".length)),
+          restored: recoveredByKey.get(messageKey.slice("msg:".length)),
           canonical: {
             at,
             sentAt,
@@ -2236,7 +2236,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
                       menuScope={memoryKey ?? undefined}
                       entry={from.entry}
                       canonical={from.canonical}
-                      restoredArrival={from.restoredAt !== undefined}
+                      restoredOperationId={from.restored?.operationId}
                       at={item.sentAt ?? item.at}
                       pictures={item.pictures.length || item.files.length ? [...item.pictures, ...item.files] : undefined}
                       switchHold={outboxSwitchHold}

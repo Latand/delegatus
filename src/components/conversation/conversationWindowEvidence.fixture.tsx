@@ -2820,7 +2820,8 @@ else if (root && (requested === "long-history" || requested === "codex-history")
 else if (root && requested === "own-message-steps") mountOwnMessageSteps(root);
 else if (root && requested === "restart-delivery") {
   const state = params.get("state");
-  const restored = state === "restored" || state === "transcribed";
+  const redirect = state === "redirected" || state === "unverified";
+  const restored = redirect || state === "restored" || state === "transcribed";
   const compacted = state === "compacted" || restored;
   const waiting = state === "waiting" || state === "orphan";
   const delivered = state === "delivered";
@@ -2846,7 +2847,7 @@ else if (root && requested === "restart-delivery") {
   }
   if (compacted) {
     fakeHost.lines.push(line(10, uk ? "Додаю до звіту останню зміну." : "Adding the last change to the report."),
-      ...(state === "restored" ? [] : [line(22, structuredUserText(key, text), "user_message")]),
+      ...(state === "restored" || redirect ? [] : [line(22, structuredUserText(key, text), "user_message")]),
       line(60, uk ? "Перевірив. У звіті є всі шість змін." : "I checked. All six changes are in the report."),
       line(86400, uk ? "Оновив підсумок за сьогодні." : "I updated today's summary."));
     fakeHost.receipts = [lifecycleReceipt("no-proof", "uncertain", { admittedAt: new Date(at + 35_000).toISOString(),
@@ -2863,6 +2864,7 @@ else if (root && requested === "restart-delivery") {
       if (url.pathname !== "/api/runtime/operations/" + operationId) return new Response(null, { status: 404 });
       return Response.json({ receipt: lifecycleReceipt(key, "delivered", {
         admittedAt: new Date(at).toISOString(), at: new Date(at + 22_000).toISOString(), text: undefined,
+        ...(redirect ? { redirectedTo: { operationId: "next", conversationId: "conversation_next" } } : {}),
       }) });
     }
     if (state === "unclaimed" && url.pathname === "/api/runtime/send" && init?.method === "POST") {
@@ -2875,7 +2877,8 @@ else if (root && requested === "restart-delivery") {
       return Response.json({ error: "fixture" }, { status: 409 });
     }
     if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
-    const delivery = compacted ? { state: "confirmed", proof: "delivery-progress" }
+    const delivery = state === "unverified" ? { state: "unknown" }
+      : compacted ? { state: "confirmed", proof: "delivery-progress", ...(redirect ? { redirected: true } : {}) }
       : waiting ? { state: "accepted", wait: state === "orphan" ? "awaiting-orchestrator" : "recovering-host" }
       : delivered ? { state: "confirmed", proof: "codex-rollout" } : { state: "lost", proof: state === "unclaimed" ? "reservation-fence" : "rejected" };
     return Response.json({ operatorMessages: url.searchParams.getAll("submissionId").map((submissionId, i) => ({

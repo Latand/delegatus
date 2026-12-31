@@ -1417,7 +1417,8 @@ export async function resolveSendReceipt(
     }
   }
   if (redirectedTo) {
-    const original = sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId);
+    const file = registry.deliverySnapshotForOperation(operationId);
+    const original = sendReceiptFor(file, operationId);
     const target = await settleSendReceipt(targetOperation, ports);
     ports.assertActive?.();
     const receipt = original ?? source;
@@ -1427,7 +1428,22 @@ export async function resolveSendReceipt(
       ? await resolveSendReceipt(targetOperation, ports)
       : pendingLegatusHandoff(targetOperation, target, registry) ?? target ?? compactedReceipt(targetOperation, registry, ports);
     if (result && (result.conversationId !== redirectedTo.conversationId || result.clientMessageId !== targetKey)) return null;
-    return receipt && result ? { ...result, operationId, conversationId: receipt.conversationId,
+    if (result?.state === "delivered") {
+      const owner = file.deliveryOperationOwners[operationId] ?? deliveryForOperation(file, operationId);
+      // A replacement admits a new payload under a derived key. Reuse the
+      // operator read's two snapshots and recipient proof before projecting
+      // that arrival onto the old submission. Only a bound relay can survive
+      // complete retirement of its source.
+      if (!owner && !retainedLegatusReceipt(operationId, registry)) return null;
+      if (owner?.command.origin?.kind === "operator") {
+        const { operatorMessageDelivery } = await import("./operatorMessageDelivery");
+        const [proof] = await operatorMessageDelivery(registry, [{ operationId, conversationId: owner.conversationId,
+          submissionId: owner.clientMessageId ?? undefined }], { expectedRedirect: redirectedTo });
+        ports.assertActive?.();
+        if (proof?.state !== "confirmed" || !proof.redirected) return null;
+      }
+    }
+    return receipt && result ? { ...result, acceptedAt: original?.acceptedAt ?? result.acceptedAt, operationId, conversationId: receipt.conversationId,
       clientMessageId: receipt.clientMessageId, redirectedTo } : null;
   }
   const receipt = await settleSendReceipt(operationId, ports);

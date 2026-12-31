@@ -171,7 +171,8 @@ function openAttempt(registry: AgentRegistry, attempt: Attempt, progress?: Deliv
 /** Read the primary receipt twice around asynchronous recipient IO. A change
  * invalidates the answer, including a retry admitted under the original key. */
 export async function operatorMessageDelivery(registry: AgentRegistry, refs: OperatorMessageReference[],
-  options: { authorize?: (id: string) => Promise<boolean>; poll?: boolean; arrivals?: typeof operatorArrivals } = {}): Promise<OperatorMessage[]> {
+  options: { authorize?: (id: string) => Promise<boolean>; poll?: boolean; arrivals?: typeof operatorArrivals;
+    expectedRedirect?: { operationId: string; conversationId: string } } = {}): Promise<OperatorMessage[]> {
   const page = refs.slice(0, 64);
   const answers: OperatorMessage[] = page.map(ref => ({ ...ref, ...unknown }));
   if (!page.length) return answers;
@@ -185,7 +186,13 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
 
   async function collect(): Promise<OperatorMessage[]> {
     const read = (ref: OperatorMessageReference) => {
-      try { return submission(registry, ref); } catch { return null; }
+      try {
+        const result = submission(registry, ref);
+        const expected = options.expectedRedirect;
+        if (expected && !result?.attempts.some(a => a.redirected && a.id === expected.operationId
+          && a.conversationId === expected.conversationId)) return null;
+        return result;
+      } catch { return null; }
     };
     await registry.prepareRecoveryIndexes(signal);
     signal.throwIfAborted();
