@@ -216,6 +216,11 @@ export interface AgentLaunchDraft {
   catalog: LaunchAccountCatalog | null;
   accounts: LaunchAccountOption[];
   activeAccountId: string;
+  allowedAccounts?: ReadonlySet<string>;
+  outsideAccountId?: string;
+  accountMissing?: boolean;
+  accountPending?: boolean;
+  pickAccount?(id: string): void;
   setEngine(engine: LaunchEngine): void;
   setModel(model: string): void;
   setEffort(effort: string): void;
@@ -463,9 +468,10 @@ export function LaunchAccountSelect({
     const weekly = draft.engine === "copilot" ? null : accountWeeklyLeft(readings.find((entry) => entry.id === account.id)?.limits, now, tint);
     const pickable = account.authPresent && !account.signedOut;
     const active = account.id === draft.activeAccountId;
-    const name = [account.label, active ? t("accounts.active") : null, account.signedOut ? t("kanban.account.tagSignedOut") : null, weekly ? weeklyLeftAria(t, weekly) : null].filter(Boolean).join(" · ");
-    const title = [account.label, active ? t("accounts.active") : null, account.signedOut ? t("kanban.account.tagSignedOut") : null, weekly ? weeklyLeftHint(t, weekly, now) : null].filter(Boolean).join(" · ");
-    return { account, weekly, pickable, active, name, title };
+    const outside = draft.allowedAccounts && !draft.allowedAccounts.has(account.id) ? t("kanban.account.tagOutside") : null;
+    const name = [account.label, outside, active ? t("accounts.active") : null, account.signedOut ? t("kanban.account.tagSignedOut") : null, weekly ? weeklyLeftAria(t, weekly) : null].filter(Boolean).join(" · ");
+    const title = [account.label, outside, active ? t("accounts.active") : null, account.signedOut ? t("kanban.account.tagSignedOut") : null, weekly ? weeklyLeftHint(t, weekly, now) : null].filter(Boolean).join(" · ");
+    return { account, weekly, pickable, active, name, title, outside };
   });
   const tabStop = chips.some((chip) => chip.account.id === focusId) ? focusId : chips.some((chip) => chip.account.id === selected) ? selected : chips[0]!.account.id;
 
@@ -473,7 +479,7 @@ export function LaunchAccountSelect({
     const chip = chips.find((entry) => entry.account.id === id);
     if (!chip?.pickable || disabled) return;
     setHint(null);
-    draft.setAccountId(id);
+    (draft.pickAccount ?? draft.setAccountId)(id);
   };
   const moveFocus = (index: number) => {
     const chip = chips[(index + chips.length) % chips.length]!;
@@ -507,7 +513,7 @@ export function LaunchAccountSelect({
         style={phone ? edgeFade(edges.start, edges.end) : undefined}
         className={`flex min-w-0 items-center gap-1 ${phone ? "overflow-x-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "flex-wrap"}`}
       >
-        {chips.map(({ account, weekly, pickable, active, name, title }) => {
+        {chips.map(({ account, weekly, pickable, active, name, title, outside }) => {
           const chosen = account.id === selected;
           return (
             <button
@@ -545,6 +551,7 @@ export function LaunchAccountSelect({
               {active ? <span aria-hidden data-launch-account-active className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" /> : null}
               {/* The whole name: one that is wider than the row breaks between words onto a second line inside the chip. */}
               <span data-launch-account-label="" className={`min-w-0 whitespace-normal break-words py-0.5 leading-tight ${chosen ? "font-semibold text-primary" : pickable ? "font-medium text-secondary" : "text-muted"}`}>{account.label}</span>
+              {outside ? <span className="whitespace-normal text-caption font-semibold text-warning">{outside}</span> : null}
               {account.signedOut ? (
                 <span className="shrink-0 text-caption font-semibold text-warning" data-launch-account-signed-out>{t("kanban.account.tagSignedOut")}</span>
               ) : null}

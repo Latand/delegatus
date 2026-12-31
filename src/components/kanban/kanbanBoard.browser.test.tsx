@@ -87,6 +87,52 @@ const LAUNCH: LaunchOptions = { headless: true, args: ["--no-sandbox"], ...(proc
 /** Where a memory-profile block keeps its frames: under MEMORY_PROFILE_OUT when set, otherwise under .artifacts. */
 const memoryOut = (name: string) => process.env.MEMORY_PROFILE_OUT ? path.resolve(process.env.MEMORY_PROFILE_OUT, name) : path.resolve(".artifacts", name);
 
+describe("orchestrator project accounts", () => {
+  browserTest("project account choices and denied links", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-accounts");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "seat-frames-")));
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [390, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        for (const pool of ["allowed", "missing", "denied"]) {
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=orchestrator-first&pool=${pool}`, { width, height: phone ? 844 : 960 }, theme, lang, "reduce", phone);
+          try {
+            const shot = async (name: string) => {
+              await page.screenshot({ path: path.join(out, `${name}-${width}-${lang}-${theme}.png`), animations: "disabled" });
+              expect(pageErrors).toEqual([]);
+            };
+            if (pool === "denied") {
+              await page.locator("[data-project-access-denied]").waitFor();
+              await shot(pool);
+              continue;
+            }
+            if (phone) await page.locator("[data-mobile2-seat-invitation]").click();
+            await page.locator("[data-orchestrator-runs-on-change]").click();
+            const selected = page.locator('[data-launch-account][aria-checked="true"]');
+            const warning = page.locator("[data-seat-account-warning]");
+            if (pool === "missing") {
+              await warning.waitFor();
+              expect(await selected.count()).toBe(0);
+              expect(await page.locator("[data-orchestrator-confirm]").isDisabled()).toBe(true);
+              await shot(pool);
+            } else {
+              await selected.waitFor();
+              expect(await selected.getAttribute("data-launch-account")).toBe("spare");
+              await shot(pool);
+              await page.locator('[data-launch-account="primary"]').click();
+              await warning.waitFor();
+              expect(await selected.getAttribute("data-launch-account")).toBe("primary");
+              await shot("foreign");
+            }
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
+});
+
 describe("public provisioning step", () => {
   browserTest("provisioning step and age fit the desktop board", async () => {
     const { captureProvisioningStepGeometry, ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");

@@ -106,6 +106,10 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.startsWith("/api/orchestrator/rotate") && method === "POST") return postRotate(body);
   if (url.startsWith("/api/orchestrator/seat/status")) return json(incumbentAnswer);
   if (url.startsWith("/api/orchestrator/seat")) return json(seatAnswer);
+  if (url.startsWith("/api/account-project-bindings?")) {
+    const policy = { restricted: false, allowed: [] };
+    return json({ engines: { claude: policy, codex: policy } });
+  }
   if (url.startsWith("/api/accounts")) return json(accounts);
   return json({});
 }) as typeof fetch;

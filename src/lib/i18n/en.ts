@@ -4955,6 +4955,10 @@ export const en = {
   "orchPanel.cwdInherited": "The successor continues in {cwd}",
 
   // Orchestrator on the phone: the pinned row + its fullscreen sheet (#979)
+  "orchPanel.noAccount": "No project account is available for this engine. Sign in, add an account to the project or change engines.",
+  "orchPanel.outsideAccount": "You chose an account outside this project. The orchestrator will use that account.",
+  "viewer.noProjectAccess": "You don’t have access to this project or conversation.",
+  "viewer.backToOverview": "Back to overview",
   "orchMobile.create": "Create orchestrator",
   "orchMobile.unreadable": "unreadable",
   "orchMobile.rowCreateAria": "Create this project's orchestrator",

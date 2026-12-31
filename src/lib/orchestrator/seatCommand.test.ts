@@ -213,6 +213,56 @@ describe("seat request session admission", () => {
   }
 
   for (const route of ["seat", "rotate"] as const) {
+    test(`${route} requires both the owner's session and the matching outside account choice`, async () => {
+      teamStore().putWorkspaceDefaults(workspaceId, { accounts: { claude: ["spare"] } });
+      const { deps, recorded } = dependencies({ projectRoot: () => sandbox,
+        engineReadiness: (_, project) => project === null ? "connected" : "signed-out" });
+      useCommands(deps);
+      if (route === "rotate") {
+        const incumbent = { project: "proj-a", clientRequestId: "seat-before-choice", conversationId: OLD_ID, now: AT };
+        beginOrchestratorSeatIntent({ ...incumbent, mandate: "Own the board", mode: "existing" });
+        completeOrchestratorSeatIntent({ ...incumbent, path: path.join(sandbox, "seat.jsonl") });
+      }
+      const send = route === "seat" ? designateSeat : rotateSeat;
+      const submit = (headers: Record<string, string>, outsideAccountId?: string) =>
+        send(post(`orchestrator/${route}`, { project: "proj-a", mandate: "Own the board", engine: "claude",
+          clientRequestId: "seat-account-choice", accountId: "primary", outsideAccountId }, headers));
+      const owner = session().headers;
+      for (const response of [await submit(owner), await submit(owner, "spare"),
+        await submit(session(memberId).headers, "primary"), await submit(internalServiceHeaders("mcp"), "primary")]) {
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ code: "outside_account_list", admission: "refused" });
+      }
+      expect(recorded.spawns).toHaveLength(0);
+      const accepted = await submit(owner, "primary");
+      expect(accepted.status, JSON.stringify(await accepted.json())).toBe(200);
+      expect(recorded.spawns[0]?.accountId).toBe("primary");
+    });
+  }
+
+  test("an automatic replacement drops a foreign pin and checks the actual account again at reservation", async () => {
+    const store = teamStore();
+    store.putWorkspaceDefaults(workspaceId, { accounts: { claude: ["spare"] } });
+    const incumbent = { project: "proj-a", clientRequestId: "seat-before-recovery", conversationId: OLD_ID, now: AT };
+    beginOrchestratorSeatIntent({ ...incumbent, mandate: "Own the board", mode: "existing" });
+    const active = completeOrchestratorSeatIntent({ ...incumbent, path: path.join(sandbox, "seat.jsonl") });
+    if (active.kind !== "activated") throw new Error(active.kind);
+    const { deps } = dependencies({
+      automaticReplacementHold: () => null,
+      spawn: async (body, _, admission) => {
+        expect(body.accountId).toBeUndefined();
+        expect(() => admission!.assertAccount!("spare")).not.toThrow();
+        store.putWorkspaceDefaults(workspaceId, { accounts: { claude: ["other"] } });
+        expect(() => admission!.assertAccount!("spare")).toThrow();
+        return { status: 200, body: { ok: true, conversationId: NEW_ID } };
+      },
+    });
+    const result = await executeOrchestratorRotation({ ...spawnRequest(), accountId: "primary" }, deps, null,
+      { autonomous: true, automaticReplacement: { conversationId: OLD_ID, seatEpoch: active.seat.seatEpoch } });
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+  });
+
+  for (const route of ["seat", "rotate"] as const) {
     for (const kind of ["project", "Legatus"] as const) {
       test.each(["body read", "intent admission"])(`${route} refuses the ${kind} seat change on revocation during %s`, async barrier => {
         const { deps, recorded } = dependencies({ projectRoot: () => sandbox });

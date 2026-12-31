@@ -1,6 +1,7 @@
 import { ensureLegatusProject, legatusSeatForProject, localLegatusProject } from "./legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { conversationWorkspaceReach, memberWorkspacePrincipal, type WorkspacePrincipal, type WorkspaceReach } from "@/lib/team/workspacePrincipal";
+import { allowedAccountIdsForProject, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
 import { teamActor } from "@/lib/team/actor";
 import type { TeamActor } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
@@ -25,7 +26,7 @@ import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { agentRegistry, identityMaterializationFence } from "@/lib/agent/registry";
 import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { defaultModelFor, normalizeClaudeLaunchModel } from "@/lib/agent/models";
-import { internalServiceHeaders, rotationActor, type ViewerActor } from "@/lib/agent/operatorAuthority";
+import { internalServiceHeaders, operatorBrowserRequest, rotationActor, type ViewerActor } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { startDeferredSpawnWork } from "@/lib/agent/spawnDeferral";
 import { deliverConversationMessage } from "@/lib/delivery";
@@ -181,6 +182,7 @@ export interface SeatLaunchAdmission {
   seatRecovery?: boolean;
   seatRulesInFile?: boolean;
   automaticReplacement?: OrchestratorSeat["intent"]["automaticReplacement"];
+  canOverrideAccount?(): boolean;
   assertAccount?(accountId: string): void;
   assertReservation?(): void;
   /** Slow evidence collection runs before the spawn lease; only the returned
@@ -194,8 +196,14 @@ export interface SeatLaunchAdmission {
 /** Keep the member admitted before the body read. A revoked cookie must
  * never fall through to an installation-wide seat change. */
 export function seatRequestAdmission(request: NextRequest, caller: Exclude<TeamActor, { kind: "agent" }>): SeatLaunchAdmission | undefined {
-  if (caller.kind === "operator" || caller.kind === "service") return undefined;
+  if (caller.kind === "service") return undefined;
+  if (caller.kind === "operator") return { canOverrideAccount: () => teamActor(request).kind === "operator" && operatorBrowserRequest(request) };
   return {
+    canOverrideAccount() {
+      const current = teamActor(request);
+      return operatorBrowserRequest(request) && caller.kind === "member" && current.kind === "member" && current.memberId === caller.memberId
+        && existingTeamStore()?.member(current.memberId)?.role === "owner";
+    },
     workspaceMemberId: caller.kind === "member" ? caller.memberId : undefined,
     assertOwner() {
       const current = teamActor(request);
@@ -267,7 +275,7 @@ export interface SeatCommandDependencies {
   /** Whether the seat's engine can launch here (#1876): its command resolves
       and an account is signed in. Absent answers "connected", which leaves the
       launch's own refusal as the only check. */
-  engineReadiness?(engine: EngineName, project: string): EngineReadiness | Promise<EngineReadiness>;
+  engineReadiness?(engine: EngineName, project: string | null): EngineReadiness | Promise<EngineReadiness>;
   /** The folder this project was recorded at — the root "Create project"
       stored, else one the local state knows — when it exists on disk. */
   projectRoot?(project: string): string | null;
@@ -1667,6 +1675,21 @@ async function runOrchestratorSeatRequest(
   // fresh agent spawn still needs admission after any awaited handoff work.
   const hold = agentSeatLaunchHold(project, clientRequestId, triggeredBy, admission?.autonomous);
   if (hold) return hold;
+  // A stored draft or inherited pin is not an owner choosing an exception.
+  const engine = resolvedRuntime.value.config.engine;
+  const named = text(rawBody.accountId);
+  const override = (id: string) => id === named && rawBody.outsideAccountId === id
+    && !admission?.autonomous && triggeredBy?.kind !== "agent" && admission?.canOverrideAccount?.();
+  let outsideChoice = false;
+  if (!legatus && named && (engine === "claude" || engine === "codex")) {
+    const allowed = allowedAccountIdsForProject(project, engine);
+    if (allowed && !allowed.includes(named)) {
+      if (override(named)) outsideChoice = true;
+      else if (admission?.automaticReplacement) delete rawBody.accountId;
+      else return { status: 403, body: { admission: "refused", code: "outside_account_list",
+        error: "This account is outside the project's list. Only the owner can explicitly choose it in the form." } };
+    }
+  }
   if (admission?.assertAccount) admission.assertAccount(text(rawBody.accountId));
   // A fixed member designation cannot select the installation connector.
   // Message-bound seats retain their separate Telegram bot grant.
@@ -1753,7 +1776,7 @@ async function runOrchestratorSeatRequest(
      question about folders (#2167). */
   const launchEngine: string = spawnRuntime.engine ?? resolvedRuntime.value.config.engine;
   const checkedEngine: EngineName | null = launchEngine === "claude" || launchEngine === "codex" ? launchEngine : null;
-  const readiness = checkedEngine ? await (dependencies.engineReadiness?.(checkedEngine, project) ?? "connected") : "connected";
+  const readiness = checkedEngine ? await (dependencies.engineReadiness?.(checkedEngine, outsideChoice ? null : project) ?? "connected") : "connected";
   if (checkedEngine && readiness !== "connected") {
     const refusal = { role, engine: checkedEngine, reason: readiness };
     const error = engineNotConnectedMessage(refusal);
@@ -1793,6 +1816,15 @@ async function runOrchestratorSeatRequest(
     clientAttemptId: clientRequestId,
   };
   const spawnAdmission: SeatLaunchAdmission = { ...admission,
+    assertAccount(id) {
+      admission?.assertAccount?.(id);
+      // Check the actual account under the spawn reservation, after readiness and quota reads.
+      if (legatus || (checkedEngine !== "claude" && checkedEngine !== "codex")) return;
+      const allowed = allowedAccountIdsForProject(project, checkedEngine);
+      if (allowed && !allowed.includes(id) && !(outsideChoice && override(id))) {
+        throw new MemberAccountRefusedError({ kind: "outside_account_list", allowedAccountIds: allowed }, checkedEngine, id, project);
+      }
+    },
     seatRulesInFile: begun.seat.linkedRotation === "file",
     assertReservation: () => {
       const current = orchestratorSeatFor(project);
@@ -2348,6 +2380,7 @@ async function runOrchestratorRotation(
         : readable?.cwd
           ? { cwd: readable.cwd }
           : {}),
+    outsideAccountId: rawBody.outsideAccountId,
     ...(rawBody.accountId !== undefined ? { accountId: rawBody.accountId } : {}),
   }, dependencies, triggeredBy, admission, composed.delivery);
   return {

@@ -115,6 +115,7 @@ const { resetMessageProvenanceCacheForTests } = await import("../feed/messagePro
 const { SEAT_POLL_MS, resetOrchestratorSeatCacheForTests } = await import("./useOrchestratorSeat");
 const { resetOrchestratorIncumbentCacheForTests } = await import("./useOrchestratorIncumbent");
 
+let allowed: string[] | null;
 const accounts = {
   claude: { active: "primary", accounts: [{ id: "primary", label: "primary", authPresent: true }, { id: "spare", label: "spare", authPresent: true }] },
   codex: { active: "codex-primary", accounts: [{ id: "codex-primary", label: "codex-primary", authPresent: true }] },
@@ -184,6 +185,10 @@ function installFetch(): void {
       if (seatReadGate) await seatReadGate;
       const target = new URL(url, "http://localhost").searchParams.get("project");
       return Response.json(target === "atlas" ? seatStatus : { seat: null, pending: null, exists: true });
+    }
+    if (url.startsWith("/api/account-project-bindings?")) {
+      const policy = { restricted: allowed !== null, allowed: (allowed ?? []).map(accountId => ({ accountId })) };
+      return Response.json({ engines: { claude: policy, codex: policy } });
     }
     if (url === "/api/accounts") return { ok: true, status: 200, json: async () => accounts } as Response;
     /* The seat's report log (#2146): an empty page. */
@@ -310,6 +315,7 @@ const hostedSession = (): RuntimeSessionView => ({
 
 const roots = new Set<Root>();
 beforeEach(() => {
+  allowed = null;
   setLogFeedDependenciesForTests(feedDependencies);
   /* Both answer caches are this TAB's memory (#1149), so each test starts as a
      tab that has never read a seat. */
@@ -841,6 +847,45 @@ test("a designation left pending by a dead request can be finished, by re-postin
   /* Its OWN key: the seat command completes the original intent instead of
      beginning a second one. */
   expect(seatPosts[0]!.clientRequestId).toBe("req-bbbbbbbb");
+});
+
+test("the project account replaces the default and only a fresh choice sends an exception", async () => {
+  allowed = ["spare"];
+  const host = mount();
+  await settle();
+  openRunsOn(host);
+  expect(chosenAccount(host, "Claude")).toBe("spare");
+  const outside = host.querySelector<HTMLButtonElement>('[data-launch-account="primary"]')!;
+  expect(outside.textContent).toContain("outside this project");
+  flushSync(() => outside.click());
+  expect(host.querySelector("[data-seat-account-warning]")).not.toBeNull();
+  flushSync(() => confirmButton(host).click());
+  await settle();
+  expect(seatPosts[0]).toMatchObject({ accountId: "primary", outsideAccountId: "primary" });
+});
+
+test("changing engines clears the exception and a missing project account blocks submission", async () => {
+  allowed = ["spare"];
+  const host = mount();
+  await settle();
+  openRunsOn(host);
+  flushSync(() => host.querySelector<HTMLButtonElement>('[data-launch-account="primary"]')!.click());
+  const switchTo = (name: string) => flushSync(() => [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(node => node.textContent === name)!.click());
+  switchTo("Codex");
+  expect(chosenAccount(host, "Codex")).toBeNull();
+  expect(confirmButton(host).disabled).toBe(true);
+  expect(host.querySelector("[data-seat-account-warning]")?.textContent).toContain("Sign in");
+  switchTo("Claude");
+  expect(chosenAccount(host, "Claude")).toBe("spare");
+  expect(confirmButton(host).disabled).toBe(false);
+});
+
+test("rotation replaces an incumbent outside the project list", async () => {
+  allowed = ["primary"];
+  const host = await mountLive();
+  flushSync(() => rotateButton(host).click());
+  await settle();
+  expect(chosenAccount(host, "Claude")).toBe("primary");
 });
 
 test("switching to Codex offers the codex account catalog and launches on it", async () => {

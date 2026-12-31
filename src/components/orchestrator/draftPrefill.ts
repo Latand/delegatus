@@ -181,7 +181,7 @@ export function usePendingSeatConfirm(
       held.current = null;
       return;
     }
-    if (read === "waiting" || !draft.catalog) return;
+    if (read === "waiting" || draft.accountPending || !draft.catalog) return;
     const wanted = pending.launch;
     const section = draft.catalog[wanted.engine];
     if (wanted.account) {

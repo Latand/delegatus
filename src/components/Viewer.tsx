@@ -336,7 +336,7 @@ function ViewerApp() {
   /* The link that has waited long enough to be announced, held by identity: a
      new link starts its own wait. */
   const [pendingNoticeFor, setPendingNoticeFor] = useState<ConversationHash | null>(null);
-  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, restored = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
+  const { accessDenied, systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, restored = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
   /* A dismissal is drawn the moment a card's Dismiss is clicked: layered over
      the polled rows here, the one place they are read, so the cards, the
      phone's ⚠ count and the queue stop flagging it in the same frame
@@ -2361,6 +2361,18 @@ function ViewerApp() {
       ) : null}
     </div>
   );
+
+  if (accessDenied && (project !== OVERVIEW || pendingHash)) {
+    return (
+      <main data-project-access-denied role="alert" className="flex min-h-dvh flex-col items-center justify-center gap-5 bg-canvas px-6 text-center text-primary">
+        <h1 className="max-w-md text-xl font-semibold">{t("viewer.noProjectAccess")}</h1>
+        <button type="button" className="min-h-11 rounded-control bg-brand px-4 font-semibold text-on-brand"
+          onClick={() => { cancelPendingIntent(); selectProject(OVERVIEW); }}>
+          {t("viewer.backToOverview")}
+        </button>
+      </main>
+    );
+  }
 
   /* The app's ONE screen wake-lock owner (issue #712). It wraps the shell rather
      than living inside it so the mobile header's «Keep screen awake» row — which
