@@ -59249,12 +59249,15 @@ describe("live workspace board", () => {
       return { origin: await ready.promise, stop: async () => { child.kill(); await child.exited; } };
     };
     let api: Awaited<ReturnType<typeof start>> | undefined;
+    const failures: string[] = [];
     const proxy = async (request: Request) => {
       if (!api) return new Response(null, { status: 503 });
       const url = new URL(request.url);
       const headers = new Headers(request.headers);
       headers.set("accept-encoding", "identity");
-      return fetch(api.origin + url.pathname + url.search, { headers, method: request.method, body: request.body });
+      const response = await fetch(api.origin + url.pathname + url.search, { headers, method: request.method, body: request.body });
+      if (response.status >= 400) failures.push(`${request.method} ${url.pathname} ${response.status}`);
+      return response;
     };
     const routes: Record<string, unknown> = { "/api/team": proxy, "/api/team/workspaces": proxy, "/api/tasks": proxy, "/api/files": proxy };
     const server = await serveEvidenceFixture(path.join(scratch, "bundle"), undefined, routes);
@@ -59318,6 +59321,7 @@ describe("live workspace board", () => {
       const foreign = await create("outside", "other");
       const unchanged = await nextRead();
       expect(unchanged.status()).toBe(304);
+      expect(failures).toEqual([]);
       expect(await reader.locator(`.card[data-id="task:${foreign}"]`).count()).toBe(0);
       const ownerOnly = /^\/api\/(streams|files\?view=storage-health|self-update\/events|view\/presence|attention(?:\?|$))/;
       expect((await requests(reader)).filter(url => ownerOnly.test(url))).toEqual([]);
