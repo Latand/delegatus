@@ -13145,7 +13145,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     return !!lane && lane.cursor?.stageId === stageId && current?.n === n && !current.historical
       && cloudExecutionFence(lane, stageId) === authority && JSON.stringify(current.cloud) === JSON.stringify(original);
   };
-  return startPipelineControllerJob(id, async (_wait, takeExportSlot) => {
+  return startPipelineControllerJob(id, async (waitOutsideCapacity, takeExportSlot) => {
     await phaseDone;
     let expected = original;
     const checkpoint = async (next: CloudStageAttempt, accountId?: string, receiptOnly = false): Promise<boolean> =>
@@ -13414,7 +13414,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
             return text;
           }),
           writable: bound.effectiveRole.access === "read-write", model: bound.model!, reasoningEffort: attempt.effectiveRole.effort, allowProviderModelFallback: false,
-          account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal, assertCurrent,
+          account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal, assertCurrent, waitOutsideCapacity,
           ...(runtime === "claude-cloud" ? { claudeSubmission: cloud.claudeSubmission, checkpointSubmission: async submission => {
             assertCurrent(); cloud.claudeSubmission = submission;
             if (!await checkpoint(cloud)) throw new Error("Claude Cloud submission journal was superseded");

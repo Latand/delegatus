@@ -138,6 +138,8 @@ export type CloudStageSubmitInput = {
   reasoningEffort: string | null; serviceTier?: string | null; environmentPrincipal?: string;
   environmentScope?: { repository: string; ref: string }; allowProviderModelFallback: false;
   account: AccountContext; signal: AbortSignal; assertCurrent: () => void;
+  /** Runs an idle provider wait without the controller's job slot. `signal` ends the wait for that slot too. */
+  waitOutsideCapacity?: (wait: Promise<void>, signal?: AbortSignal) => Promise<void>;
   claudeSubmission?: ClaudeSubmission;
   checkpointSubmission?: (submission: ClaudeSubmission) => Promise<void>;
 };

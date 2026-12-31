@@ -17,7 +17,7 @@ import { signalDetachedProcessGroup } from "@/lib/processGroup";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { demandCloudEnvironment } from "@/lib/projects/cloudEnvironmentDemand";
-import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudSignIn, type CloudStageClient, type CloudTaskAccess, type CloudTranscriptEntry, type CloudTranscriptPage } from "./cloudStage";
+import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudSignIn, type CloudStageClient, type CloudStageSubmitInput, type CloudTaskAccess, type CloudTranscriptEntry, type CloudTranscriptPage } from "./cloudStage";
 
 // Bun hoists static imports of ws in the runtime-host bundle. Load it when
 // this module initializes, after the entry point has dispatched vacuum mode.
@@ -27,6 +27,14 @@ const HostedWebSocket = require("ws") as typeof WebSocket;
 // Desktop app protocol, verified against the hosted service; not a public API.
 const ENDPOINT = "https://codex-cloud-backend.chatgpt.com";
 const MAX_FRAME = 16 * 1024 * 1024;
+/** How long a new container is waited for: the registry answers
+ * `environment_offline` while it is still pending or starting. Inside the
+ * stage's 30-minute preparation deadline. */
+export const CLOUD_CONNECT_WAIT_MS = 20 * 60_000;
+const CLOUD_CONNECT_INTERVAL_MS = 3_000;
+export const CLOUD_CONNECT_MAX_WAITS = CLOUD_CONNECT_WAIT_MS / CLOUD_CONNECT_INTERVAL_MS;
+/** How often a connect wait rechecks that the lane still wants it. */
+const CLOUD_CONNECT_AUTHORITY_MS = 1_000;
 /** Diff bytes per container read: 8,000 base64 characters, inside the 8,192 output cap. */
 export const DIFF_CHUNK_BYTES = 6000;
 type Row = Record<string, unknown>;
@@ -414,21 +422,70 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
     return client.rpc("command/exec", { environmentId: text(environment.environmentId, "environment instance missing"),
       processId, command: ["sh", "-lc", script], cwd: text(environment.cwd, "environment cwd missing"), outputBytesCap: 8192, timeoutMs });
   }
-  async function connectAndExecute(client: HostedConnection, environment: Row, script: string, scope: HostedCloudGuard) {
+  /** Waits for a container that is still starting. The twenty minutes, the
+   * stage signal and the lane's authority end a sleep, an unanswered command and
+   * a queued resumption alike, and nothing is dispatched afterwards. */
+  async function connectAndExecute(client: HostedConnection, environment: Row, script: string, scope: HostedCloudGuard,
+    outside: NonNullable<CloudStageSubmitInput["waitOutsideCapacity"]> = wait => wait) {
     // This exact registry-offline refusal proves no command was dispatched.
     // Unknown conflicts and transport loss are never replayed. Retries retain
-    // the thread, environment and the controller's persisted stage deadline.
-    const processId = dependencies.uuid();
-    for (let attempt = 0; ; attempt++) {
+    // the thread, environment, process id and the controller's stage deadline.
+    const processId = dependencies.uuid(), giveUpAt = performance.now() + CLOUD_CONNECT_WAIT_MS;
+    const end = new AbortController();
+    // Set while the last reply was that refusal: no command is outstanding.
+    let refusal: HostedEnvironmentOffline | undefined, attempt = 0;
+    const overdue = () => performance.now() >= giveUpAt;
+    const expired = () => refusal ?? new HostedCloudError("Codex Cloud environment connect timed out", "unavailable");
+    const ended = new Promise<never>((_, reject) => end.signal.addEventListener("abort", () => reject(end.signal.reason), { once: true }));
+    ended.catch(() => {});
+    // Rejects the waiters before the socket fails them with its own reason.
+    const stop = (reason: unknown) => { if (!end.signal.aborted) { end.abort(reason); client.close(); } };
+    const stopped = () => stop(scope.signal.reason);
+    const expiry = setTimeout(() => stop(expired()), CLOUD_CONNECT_WAIT_MS);
+    // A cancelled or superseded lane is only visible to `assertCurrent`.
+    const watch = setInterval(() => { try { guard(scope); } catch (error) { stop(error); } }, CLOUD_CONNECT_AUTHORITY_MS);
+    scope.signal.addEventListener("abort", stopped, { once: true });
+    async function once() {
       guard(scope);
-      try { const result = await execute(client, environment, script, processId); guard(scope); return result; }
-      catch (error) {
+      end.signal.throwIfAborted();
+      if (overdue()) throw expired();
+      refusal = undefined;
+      try {
+        const result = await execute(client, environment, script, processId);
         guard(scope);
-        if (!(error instanceof HostedEnvironmentOffline) || attempt >= 40) throw error;
-        if (dependencies.waitForEnvironment) await dependencies.waitForEnvironment(scope.signal);
-        else await delay(3_000, undefined, { signal: scope.signal });
+        if (overdue()) throw expired();
+        return result;
+      } catch (error) {
         guard(scope);
+        if (!(error instanceof HostedEnvironmentOffline) || attempt++ >= CLOUD_CONNECT_MAX_WAITS || overdue()) throw error;
+        refusal = error;
+        return undefined;
       }
+    }
+    async function retry() {
+      for (;;) {
+        const pause = Math.max(0, Math.min(CLOUD_CONNECT_INTERVAL_MS, giveUpAt - performance.now()));
+        if (dependencies.waitForEnvironment) await dependencies.waitForEnvironment(end.signal);
+        else await delay(pause, undefined, { signal: end.signal });
+        const result = await once();
+        if (result) return result;
+      }
+    }
+    async function connect() {
+      const first = await once();
+      if (first) return first;
+      let result: Row | undefined;
+      // A starting container must not hold one of the controller's job slots.
+      await outside(Promise.race([retry().then(value => { result = value; }), ended])
+        .finally(() => clearTimeout(expiry)), end.signal);
+      return result!;
+    }
+    try {
+      guard(scope);
+      return await Promise.race([connect(), ended]);
+    } finally {
+      clearTimeout(expiry); clearInterval(watch);
+      scope.signal.removeEventListener("abort", stopped);
     }
   }
   async function command(client: HostedConnection, environment: Row, script: string, timeoutMs?: number) {
@@ -535,7 +592,7 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       const branch = shell(input.branch), location = shell(cwd);
       requireCloud(input.branch.length > 0 && !input.branch.startsWith("-") && !input.branch.includes("\0"), "branch invalid");
       const prepared = await connectAndExecute(client, environment,
-        `git -C ${location} fetch -q --no-tags origin ${shell("refs/heads/" + input.branch)} && git -C ${location} checkout -q -B ${branch} FETCH_HEAD && git -C ${location} rev-parse HEAD`, scope);
+        `git -C ${location} fetch -q --no-tags origin ${shell("refs/heads/" + input.branch)} && git -C ${location} checkout -q -B ${branch} FETCH_HEAD && git -C ${location} rev-parse HEAD`, scope, input.waitOutsideCapacity);
       // The provider ran the command: a non-zero exit is the environment's
       // preparation failing, not a stage configuration error.
       if (prepared.exitCode !== 0) throw hostedPreparationFailure(prepared.exitCode, prepared.stderr, [auth.token, auth.account]);

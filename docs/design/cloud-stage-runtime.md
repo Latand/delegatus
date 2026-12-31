@@ -410,9 +410,16 @@ A ready ASB configuration can create a thread whose runtime environment has not
 connected yet. `thread/start` uses `deferredEnvironment: true`; the first
 `command/exec` can answer RPC `-32602` with registry HTTP 409 and the provider's
 `environment_offline` cause. Before the lane checkout, the client retries only
-that confirmed no-effect refusal on the same thread and environment, at most
-40 waits of three seconds, under the persisted stage deadline. Unknown 409s,
-transport loss, executed commands and model turns are never retried by this loop.
+that confirmed no-effect refusal on the same thread, environment and process id,
+every three seconds for up to 20 minutes (at most 400 waits), under the
+persisted 30-minute stage deadline. A new container can stay `pending` or
+`starting` for minutes and answers this refusal until then. The 20 minutes also
+bound a sleep and an unanswered command, and no command or turn is sent after
+them. Cancellation and the stage deadline end the wait at once; a superseded
+owner is noticed within a second. No model turn starts after any of these.
+After the first refusal the job gives up its controller settlement slot, so
+other lanes progress, and takes one again once the container answers. Unknown 409s, transport loss, executed commands and model turns are
+never retried by this loop.
 The [manual verification](../verification/codex-cloud-connect.md) records the
 provider reproduction and one completed Cloud turn.
 
