@@ -24721,8 +24721,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
     try {
       for (const width of [1280, 390]) for (const theme of ["light", "dark"] as const) {
         const phone = width === 390;
-        const lang = theme === "dark" ? "uk" : "en";
-        for (const start of ["claude", "none"]) {
+        for (const lang of ["en", "uk"] as const) for (const start of ["claude", "none"]) {
           const url = `${server.base}?lang=${lang}&legatus=not-started&scenario=forms&forms=2&start=${start}`;
           const { page, context } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
           try {
@@ -24733,6 +24732,12 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
             await page.click("[data-legatus-start]");
             const line = page.locator(start === "claude" ? "[data-legatus-fallback]" : "[data-legatus-start-error]");
             await line.waitFor();
+            if (start === "claude") {
+              expect(await page.locator('[data-legatus-start][aria-busy="true"]:disabled').count()).toBe(1);
+              for (const key of ["legatus.starting", "legatus.fallback"] as const) {
+                expect((await page.locator("body").innerText()).split(translate(lang, key))).toHaveLength(2);
+              }
+            }
             expect(await line.textContent()).toBe(translate(lang, start === "claude" ? "legatus.fallback" : "legatus.codex.config"));
             await page.evaluate(() => document.fonts.ready);
             expect(await line.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);

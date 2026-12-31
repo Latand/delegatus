@@ -51,12 +51,12 @@ function sharedStoreMachine(): { transcript: string; accounts: ReturnType<typeof
   return { transcript, accounts: claude.listClaudeAccounts() };
 }
 
-test("a shared-store transcript resumes under its recorded account", () => {
+test("a shared-store transcript resumes under its recorded account", async () => {
   const { transcript, accounts } = sharedStoreMachine();
   const recorded = accounts.at(-1)!;
 
   const eligibility = resumeEligibility("claude-projects", transcript, { accountId: recorded.id, cwd: SANDBOX });
-  const spec = resumeSpecFor("claude-projects", transcript, { accountId: recorded.id, cwd: SANDBOX });
+  const spec = await resumeSpecFor("claude-projects", transcript, { accountId: recorded.id, cwd: SANDBOX });
 
   expect(eligibility).toEqual({ ok: true, engine: "claude", sessionId: SESSION_ID, home: recorded.home, cwd: SANDBOX });
   expect(spec?.command).toContain(`'--resume' '${SESSION_ID}'`);
@@ -64,18 +64,18 @@ test("a shared-store transcript resumes under its recorded account", () => {
   expect(spec?.command).not.toContain(accounts[0]!.home);
 });
 
-test("a shared-store transcript with no recorded account still resumes, under the routed one", () => {
+test("a shared-store transcript with no recorded account still resumes, under the routed one", async () => {
   const { transcript, accounts } = sharedStoreMachine();
   claude.setActiveClaudeAccount(accounts[1]!.id);
 
-  const spec = resumeSpecFor("claude-projects", transcript, { cwd: SANDBOX });
+  const spec = await resumeSpecFor("claude-projects", transcript, { cwd: SANDBOX });
 
   expect(spec).not.toBeNull();
   expect(spec?.command).toContain(`'--resume' '${SESSION_ID}'`);
   expect(spec?.command).toContain(accounts[1]!.home);
 });
 
-test("each refusal names the one condition that failed", () => {
+test("each refusal names the one condition that failed", async () => {
   const { transcript } = sharedStoreMachine();
   const subagent = path.join(path.dirname(transcript), "subagents", `${SESSION_ID}.jsonl`);
   const missing = path.join(path.dirname(transcript), "aaaaaaaa-1234-1234-1234-123456789abc.jsonl");
@@ -105,6 +105,6 @@ test("each refusal names the one condition that failed", () => {
   // Every refusal above is a spec of `null`, which is exactly what the generic
   // message used to hide.
   for (const pathname of [subagent, missing, outside]) {
-    expect(resumeSpecFor("claude-projects", pathname)).toBeNull();
+    expect(await resumeSpecFor("claude-projects", pathname)).toBeNull();
   }
 });

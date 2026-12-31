@@ -48,9 +48,17 @@ import { spawn } from "node:child_process";
 const mcp = process.argv[2] === "--mcp-names";
 const args = mcp ? ["-c", "features.plugins=false"] : process.argv.slice(2);
 const child = spawn(process.argv[1], [...args, "app-server"], {
-  stdio: ["pipe", "pipe", "ignore"], detached: true,
+  stdio: ["pipe", "pipe", "pipe"], detached: true,
 });
 const ownedPid = child.pid;
+let stderr = "";
+let rpcConfigError = false;
+let nativeExit = null;
+let nativeSignal = null;
+child.stderr.setEncoding("utf8");
+child.stderr.on("data", chunk => {
+  if (stderr.length < 256) stderr += chunk.slice(0, 256 - stderr.length);
+});
 let closed = false;
 let failed = false;
 let buffer = "";
@@ -59,7 +67,9 @@ let nextId = 0;
 const failure = () => new Error("Codex shell policy could not be read safely");
 const rejectPending = () => { failed = true; for (const { reject } of pending.values()) reject(failure()); };
 child.on("error", rejectPending);
-child.on("close", () => {
+child.on("close", (status, signal) => {
+  nativeExit = status;
+  nativeSignal = signal;
   closed = true;
   rejectPending();
 });
@@ -81,7 +91,10 @@ child.stdout.on("data", (chunk) => {
       const request = pending.get(response.id);
       if (!request) continue;
       pending.delete(response.id);
-      if (response.error) request.reject(failure());
+      if (response.error) {
+        if (request.method === "config/read" && /config|toml/i.test(response.error.message ?? "")) rpcConfigError = true;
+        request.reject(failure());
+      }
       else request.resolve(response.result);
     } catch { rejectPending(); }
   }
@@ -90,7 +103,7 @@ function request(method, params) {
   return new Promise((resolve, reject) => {
     if (failed || closed) { reject(failure()); return; }
     const id = ++nextId;
-    pending.set(id, { resolve, reject });
+    pending.set(id, { method, resolve, reject });
     child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
   });
 }
@@ -120,6 +133,12 @@ finally {
       const timer = setTimeout(() => { signalOwned("SIGKILL"); resolve(); }, 1_000);
       child.once("close", () => { clearTimeout(timer); resolve(); });
     });
+  }
+  if (mcp && process.exitCode) {
+    if (rpcConfigError && process.exitCode === 1) process.exitCode = 78;
+    const prefix = stderr.match(/^(?:error: )?(?:unexpected argument|unrecognized subcommand|failed to load (?:bootstrap )?config(?:uration)?|error loading config|invalid config|TOML parse error)/i)?.[0];
+    console.error(prefix || (stderr ? "[redacted]" : ""));
+    console.error("native exit=" + nativeExit + " signal=" + (nativeSignal || "-"));
   }
 }
 `;

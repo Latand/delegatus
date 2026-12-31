@@ -106,7 +106,7 @@ import { claudeProjectRoots, listClaudeAccounts, mirroredClaudeTranscriptPath } 
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
-import { freshSpecFor } from "@/lib/agent/cli";
+import { freshSpawnSpec } from "@/lib/agent/cli";
 import { agentRegistry, conversationIdsResolvingTo, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, setupTreeProvenGone, resolveConversationAlias, isRegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
@@ -1044,7 +1044,7 @@ async function spawnPipelineAgent(
   }
   const scopeReview = !!proactiveLane?.proactiveTaskIds?.length && proactiveLane.stages[0]?.id === input.membership.stageId
     && input.role.roleId === "reviewer" && input.role.access === "read-only";
-  const specBase = freshSpecFor(input.role.engine, input.cwd, {
+  const specBase = await freshSpawnSpec(input.role.engine, input.cwd, {
     ...(input.role.engine === "codex" ? { omitSkillsInstructions: true } : {}),
     model: input.role.model,
     effort: input.role.effort,

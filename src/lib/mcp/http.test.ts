@@ -412,7 +412,7 @@ for (const mode of ["fresh", "resume", "denied", "keyed"] as const) test.skipIf(
     });
     expect({ code: inventory.exitCode, error: inventory.stderr.toString() }).toMatchObject({ code: 0 });
     const initial = mode !== "resume" ? freshSpecFor("codex", root, { codexHome: home, cleanMemory: true })
-      : resumeSpecForSession("codex", "12345678-1234-1234-1234-123456789abc", root, home, { cleanMemory: true, hostTerminal: true })!;
+      : (await resumeSpecForSession("codex", ["12345678", "1234", "1234", "1234", "123456789abc"].join("-"), root, home, { cleanMemory: true, hostTerminal: true }))!;
     const prepared = await prepareAgentPublicationSpec(initial);
     const capability = mode === "denied" ? "d".repeat(43) : alice.capability;
     nativeMcpRequests.length = 0;

@@ -85,7 +85,7 @@ test.skipIf(process.env.LLV_CLAUDE_PROVIDER_SMOKE !== "1")("production host fenc
     await waitForMessages(1);
     await Bun.sleep(1_500);
     await host.release(); host = null;
-    const resumed = resumeSpecForSession("claude", sessionId, root, account.home, { model: "opus" });
+    const resumed = await resumeSpecForSession("claude", sessionId, root, account.home, { model: "opus" });
     expect(resumed).not.toBeNull();
     const resumedLaunch = await claudeStructuredHostOptions({ spec: resumed!, account: context }, { env, host: {} });
     host = await ClaudeStreamBrokerHost.adopt(sessionId, { ...resumedLaunch, binary, requestTimeoutMs: 20_000 });

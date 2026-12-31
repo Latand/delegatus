@@ -92,7 +92,7 @@ test.each([false, true])(`host launch recovers skills policy from durable profil
           process: { pid: 2147482500 + index, startIdentity: "skills-fixture" }, eventCursor: 0,
           protocolVersion: "0.162.1", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
       expect(registry.finalizeStructuredSpawn(receipt.launchId).kind).toBe("settled");
-      const attached = resolveLaunchAttachCommand({ receipt: registry.spawnReceipt(receipt.launchId),
+      const attached = await resolveLaunchAttachCommand({ receipt: registry.spawnReceipt(receipt.launchId),
         materializationFence: identityMaterializationFence(), materializedPath: null,
         resolveByPath: () => ({ ok: false, error: "not scanned", status: 404 }),
         resumeSpecForSession, homeForAccount: () => cwd, accountLabelFor: () => "Account A" });

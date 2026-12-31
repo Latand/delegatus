@@ -7,8 +7,8 @@ import { sessionOriginFor } from "./pluginAllowlist";
  *
  * Every datum needed already sits in the registry / account manager — the
  * account home (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`), the cwd, and the resumable
- * session id — so the command is composed synchronously with *no spawning and
- * no waiting*. The dialog opens instantly; the user pastes the string into their
+ * session id — and Codex policy is probed asynchronously before rendering.
+ * The user pastes the string into their
  * own terminal to take the conversation over with the correct account env.
  *
  * The command itself is exactly the `resumeSpecFor` boot string (same env
@@ -92,7 +92,7 @@ export interface AttachLaunchProfile {
 
 export interface AttachResolverDeps {
   files: FileEntry[];
-  resumeSpecFor: (root: string, path: string, options?: ResumeSpecOptions) => ResumeSpec | null;
+  resumeSpecFor: (root: string, path: string, options?: ResumeSpecOptions) => ResumeSpec | null | Promise<ResumeSpec | null>;
   accountIdForPath: (path: string) => string;
   accountLabelFor: (engine: AgentEngine, accountId: string) => string;
   /** The conversation's live launch profile (#663). Authoritative for cwd,
@@ -115,7 +115,7 @@ export interface AttachResolverDeps {
  * resumable session of its own, so it walks up its `parent` chain to the root
  * conversation and returns that command with a `subagent-root` note.
  */
-export function resolveAttachCommand(path: string, deps: AttachResolverDeps): AttachResolution {
+export async function resolveAttachCommand(path: string, deps: AttachResolverDeps): Promise<AttachResolution> {
   const entry = deps.files.find((f) => f.path === path);
   if (!entry) return { ok: false, error: "file is unknown to the viewer", status: 404 };
   if (entry.engine === "shell") return { ok: false, error: "shell tasks have no agent session to attach", status: 409 };
@@ -136,7 +136,7 @@ export function resolveAttachCommand(path: string, deps: AttachResolverDeps): At
   if (profile?.startContext?.clean) return cleanAttachRefusal();
   const effectiveCwd = profile?.cwd || target.entry.cwd || entry.cwd || null;
   const accountId = deps.accountIdForPath(target.entry.path);
-  const spec = deps.resumeSpecFor(target.entry.root, target.entry.path, {
+  const spec = await deps.resumeSpecFor(target.entry.root, target.entry.path, {
     ...(target.entry.engine === "codex" && (profile?.omitSkillsInstructions === true || sessionOriginFor({
       agentRole: target.entry.durableLineage?.role,
       parentConversationId: target.entry.durableLineage?.parentConversationId,
@@ -198,14 +198,14 @@ export interface LaunchAttachDeps {
   materializationFence: Pick<IdentityMaterializationFence, "allowsReceipt">;
   /** The conversation's transcript path when it is already in the scan. */
   materializedPath: string | null;
-  resolveByPath: (path: string) => AttachResolution;
+  resolveByPath: (path: string) => AttachResolution | Promise<AttachResolution>;
   resumeSpecForSession: (
     engine: AgentEngine,
     sessionId: string,
     cwd: string,
     home: string,
     options?: ResumeSpecOptions,
-  ) => ResumeSpec | null;
+  ) => ResumeSpec | null | Promise<ResumeSpec | null>;
   homeForAccount: (engine: AgentEngine, accountId: string) => string | null;
   accountLabelFor: (engine: AgentEngine, accountId: string) => string;
 }
@@ -215,7 +215,7 @@ export interface LaunchAttachDeps {
  * provisional receipt stays unavailable; after finalization, the scanned path
  * leads and durable receipt data covers scan lag. Native question policy also reads the active seat designation.
  */
-export function resolveLaunchAttachCommand(deps: LaunchAttachDeps): AttachResolution {
+export async function resolveLaunchAttachCommand(deps: LaunchAttachDeps): Promise<AttachResolution> {
   const receipt = deps.receipt;
   if (!receipt) return { ok: false, error: "the launch is unknown to the viewer", status: 404 };
   if (!deps.materializationFence.allowsReceipt(receipt)) {
@@ -223,7 +223,7 @@ export function resolveLaunchAttachCommand(deps: LaunchAttachDeps): AttachResolu
   }
   if (receipt.launchProfile.startContext?.clean) return cleanAttachRefusal();
   if (deps.materializedPath) {
-    const byPath = deps.resolveByPath(deps.materializedPath);
+    const byPath = await deps.resolveByPath(deps.materializedPath);
     if (byPath.ok) return byPath;
     /* A transient path-resolution miss (scan lag) falls through to the durable
        receipt composition below rather than surfacing the path error. */
@@ -233,7 +233,7 @@ export function resolveLaunchAttachCommand(deps: LaunchAttachDeps): AttachResolu
   }
   const home = receipt.accountId ? deps.homeForAccount(receipt.engine, receipt.accountId) : null;
   if (!home) return { ok: false, error: "the launch account is unavailable for a terminal command", status: 409 };
-  const spec = deps.resumeSpecForSession(receipt.engine, receipt.key.sessionId, receipt.cwd, home, {
+  const spec = await deps.resumeSpecForSession(receipt.engine, receipt.key.sessionId, receipt.cwd, home, {
     ...(receipt.engine === "codex" && (receipt.launchProfile.omitSkillsInstructions === true || sessionOriginFor(receipt) === "delegated")
       ? { omitSkillsInstructions: true } : {}),
     model: receipt.launchProfile.model,

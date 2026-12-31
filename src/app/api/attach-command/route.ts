@@ -58,7 +58,7 @@ function jsonFor(resolution: AttachResolution): NextResponse<AttachCommand | Api
  * synthetic, so the durable receipt supplies the finalized identity while the
  * scanner catches up.
  */
-function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<AttachCommand | ApiError> {
+async function resolveLaunchPath(launchId: string, files: FileEntry[]): Promise<NextResponse<AttachCommand | ApiError>> {
   const registry = agentRegistry();
   const snapshot = registry.readOnlySnapshot();
   const receipt = snapshot.receipts[launchId] ?? null;
@@ -80,7 +80,7 @@ function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<A
      there, never on the receipt). Prefer the live profile so this flow and the
      transcript-path flow compose the same command (#663). */
   const liveProfile = conversation?.generations.at(-1)?.launchProfile ?? null;
-  return jsonFor(resolveLaunchAttachCommand({
+  return jsonFor(await resolveLaunchAttachCommand({
     receipt: receipt
       ? {
         ...receipt,
@@ -108,8 +108,8 @@ function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<A
 
 /**
  * `GET /api/attach-command?path=…` — compose the resume/attach command for a
- * conversation instantly from data already in the registry (issue #247 item 2).
- * Pure lookup: no spawning, no viewer-side pane. Works on live, finished, and
+ * conversation using registry data and asynchronous Codex probes.
+ * No viewer-side pane. Works on live, finished, and
  * dead-host conversations alike (the dead-host escape hatch, §5/§6).
  */
 async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachCommand | ApiError>> {
@@ -128,7 +128,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachComman
        through the durable receipt so provisional identity remains fenced. */
     if (path.startsWith("spawn:")) {
       const files = (await cachedFileScan()).snapshot.files;
-      return resolveLaunchPath(path.slice("spawn:".length), files);
+      return await resolveLaunchPath(path.slice("spawn:".length), files);
     }
     if (!materialization.allowsPath(path)) {
       return NextResponse.json(
@@ -147,7 +147,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachComman
        subagent resumes through its ROOT session — so the fence checks the
        target's conversation too, or a held root's command would leak out via
        its subagent path (#257). */
-    /* Instant by construction (#561): the command is composed from data the
+    /* Shared scan (#561): the command is composed from data the
        viewer already holds — the account home, the resume session id, and the
        conversation's recorded cwd. Reading the shared scan snapshot instead of
        launching a private full-corpus scan removes the multi-second wait the
@@ -165,7 +165,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachComman
         );
       }
     }
-    const resolution = resolveAttachCommand(path, {
+    const resolution = await resolveAttachCommand(path, {
       files,
       resumeSpecFor,
       accountIdForPath: registryFirstAccountIdForPath,

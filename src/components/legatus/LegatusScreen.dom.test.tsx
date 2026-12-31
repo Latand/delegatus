@@ -408,6 +408,20 @@ test("a missing explicitly selected Claude command offers an installation action
   expect(host.querySelector("[data-legatus-start-error]")?.textContent).toBe("Claude Code is missing. Install the Claude CLI.");
 });
 
+test("a lost automatic start answer replays its key and shows the Claude notice once", async () => {
+  const host = await render(<LegatusScreen {...screenProps} initial={{ project: null, seat: null, pending: false, owner: true, workers: null, orchestrators: [] }} initialSystem={null} />);
+  startAnswer = () => { throw new Error("lost answer"); };
+  await click(host.querySelector("[data-legatus-start]"));
+  await until(() => Boolean(host.querySelector("[data-legatus-start-error]")));
+  startAnswer = () => Response.json({ ok: true, replayed: true, fallback: "claude" });
+  await click(host.querySelector("[data-legatus-start]"));
+  await until(() => Boolean(host.querySelector("[data-legatus-fallback]")));
+  const bodies = calls.filter(call => call.method === "POST").map(call => call.body);
+  expect(bodies).toHaveLength(2);
+  expect(bodies[1]).toEqual(bodies[0]);
+  expect(host.querySelectorAll("[data-legatus-fallback]")).toHaveLength(1);
+});
+
 test("a one-time Claude choice survives a lost answer without exposing diagnostics", async () => {
   const host = await render(<LegatusScreen {...screenProps} initial={{ project: null, seat: null, pending: false, owner: true, workers: null, orchestrators: [] }} initialSystem={null} />);
   startAnswer = () => Response.json({ error: "private details", codexFailure: "timeout", offerClaude: true }, { status: 409 });

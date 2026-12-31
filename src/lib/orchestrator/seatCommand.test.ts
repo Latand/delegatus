@@ -12,7 +12,7 @@ import { AgentRegistry, agentRegistry, closeAgentRegistryForTests, setAgentRegis
 import { spawnAdmissionBodyDigest } from "@/lib/agent/spawnIdentity";
 import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { resolveSpawnRole, roleFenceBlock, roleSpawnPrompt } from "@/lib/roles/registry";
-import { changeProjectRoleMapping, loadRoleDefinitionsOrDefaults, saveRoleOverrides } from "@/lib/roles/store";
+import { changeRoleMapping, loadRoleOverrides, changeProjectRoleMapping, loadRoleDefinitionsOrDefaults, saveRoleOverrides } from "@/lib/roles/store";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain } from "@/lib/selfUpdate/drain";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
@@ -106,17 +106,38 @@ test("Legatus switches only after a pre-reservation Codex refusal and replays th
   const result = await executeLegatusSeatRequest(request, () => true, deps);
   expect(result.body).toMatchObject({ fallback: "claude", seat: { engine: "claude" } });
   expect(recorded.spawns[0]).toMatchObject({ engine: "claude", model: defaultModelFor("claude") });
-  expect((await executeLegatusSeatRequest(request, () => true, deps)).body.replayed).toBe(true);
+  expect((await executeLegatusSeatRequest(request, () => true, deps)).body).toMatchObject({ replayed: true, fallback: "claude" });
   expect(recorded.spawns).toHaveLength(1);
 });
 
-test.each(["saved", "explicit", "disconnected", "default"])("Legatus respects the %s engine decision", async choice => {
-  if (choice === "saved") saveRoleOverrides({ legatus: { config: { engine: "codex" } } });
+test("an explicit Claude start and its replay carry no automatic switch notice", async () => {
+  const { deps, recorded } = dependencies({ resolveProject: undefined, engineReadiness: () => "connected" });
+  const request = { cwd: sandbox, clientRequestId: "legatus-explicit", engine: "claude", model: defaultModelFor("claude"), effort: "high", claudeFallback: true };
+  for (const replay of [false, true]) {
+    const result = await executeLegatusSeatRequest(request, () => true, deps);
+    expect(result.status).toBe(200);
+    expect(result.body.replayed === true).toBe(replay);
+    expect(result.body.fallback).toBeUndefined();
+  }
+  expect(recorded.spawns).toHaveLength(1);
+});
+
+test.each(["saved", "reset", "explicit", "disconnected", "default"])("Legatus respects the %s engine decision", async choice => {
+  if (choice === "saved" || choice === "reset") {
+    const shipped = ROLE_DEFAULTS.find(role => role.id === "legatus")!.config;
+    expect(changeRoleMapping({ legatus: { config: { engine: "claude", model: defaultModelFor("claude"), effort: "high" } } }, {}).state).toBe("written");
+    expect(changeRoleMapping({ legatus: { config: shipped } }, {}).state).toBe("written");
+    expect(loadRoleOverrides().overrides.legatus?.config).toEqual(shipped);
+    if (choice === "reset") {
+      expect(changeRoleMapping({ legatus: { config: null } }, {}).state).toBe("written");
+      expect(loadRoleOverrides().overrides.legatus?.config).toBeUndefined();
+    }
+  }
   const { deps, recorded } = dependencies({ resolveProject: undefined,
     engineReadiness: engine => engine === "codex" ? "cli-missing" : choice === "disconnected" ? "signed-out" : "connected" });
   const result = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "legatus-choice",
     ...(choice === "explicit" ? { engine: "codex" } : {}) }, () => true, deps);
-  if (choice === "default") {
+  if (choice === "default" || choice === "reset") {
     expect(result.body.fallback).toBe("claude");
     expect(recorded.spawns[0]?.engine).toBe("claude");
   } else {

@@ -172,6 +172,7 @@ function seatWorkspaceInput(reach: WorkspaceReach): { workspace?: WorkspacePrinc
 class SeatOwnerRequired extends Error {}
 
 export interface SeatLaunchAdmission {
+  claudeFallback?: boolean;
   assertOwner?: () => void;
   /** Trusted serving-Viewer project start authority, never read from the body. */
   assertProjectStart?(): void;
@@ -599,6 +600,7 @@ function replayedSeatResponse(seat: OrchestratorSeat): SeatCommandResult {
     body: {
       ok: true,
       replayed: true,
+      ...(seat.intent.claudeFallback ? { fallback: "claude" } : {}),
       state: seat.path ? "settled" : accepted ? "accepted" : "starting",
       accepted,
       conversationId: seat.conversationId,
@@ -1387,7 +1389,8 @@ export async function executeLegatusSeatRequest(rawBody: Record<string, unknown>
   const assertOwner = () => { if (!ownerCurrent()) throw new SeatOwnerRequired(error); };
   const project = ensureLegatusProject();
   const request = { ...rawBody, project, mandate: text(rawBody.mandate) || legatusMandate() };
-  const start = (body: Record<string, unknown>) => executeOrchestratorSeatRequest(body, dependencies, null, { assertOwner });
+  const start = (body: Record<string, unknown>, claudeFallback = false) =>
+    executeOrchestratorSeatRequest(body, dependencies, null, { assertOwner, claudeFallback });
   const result = await start(request);
   // Only a fresh intent closed before reservation can switch engines. A
   // pending replay or an uncertain launch must keep its original identity.
@@ -1399,9 +1402,7 @@ export async function executeLegatusSeatRequest(rawBody: Record<string, unknown>
     || loadRoleRegistrySnapshot(project).projectRows?.legatus) {
     return { ...result, body: { ...result.body, offerClaude: true } };
   }
-  const fallback = await start({ ...request, engine: "claude", model: defaultModelFor("claude"), effort: "high" });
-  return fallback.status >= 200 && fallback.status < 300
-    ? { ...fallback, body: { ...fallback.body, fallback: "claude" } } : fallback;
+  return start({ ...request, engine: "claude", model: defaultModelFor("claude"), effort: "high" }, true);
 }
 
 /** An install that predates the guide has run Delegatus before: it is never on a first run. A marker that cannot be read grants nothing. */
@@ -1714,6 +1715,7 @@ async function runOrchestratorSeatRequest(
     telegramGrant,
     ...(firstRun ? { firstRun: true } : {}),
     automaticReplacement: admission?.automaticReplacement,
+    claudeFallback: admission?.claudeFallback,
     promptVersion,
     triggeredBy,
     replayOnly: tooLarge !== null,
@@ -1799,6 +1801,7 @@ async function runOrchestratorSeatRequest(
   const spawnBody: Record<string, unknown> = {
     ...Object.fromEntries(spawnFields.flatMap((field) => (rawBody[field] === undefined ? [] : [[field, rawBody[field]]]))),
     ...spawnRuntime,
+    ...(begun.seat.intent.claudeFallback ? { effort: "high" } : {}),
     role,
     ...(!legatus && !begun.seat.workspace && begun.seat.telegramGrant ? { mcpServers: ["telegram"] } : {}),
     roleParams: rawBody.roleParams ?? (legatus ? {} : { mode: "standard" }),
@@ -1891,8 +1894,8 @@ async function runOrchestratorSeatRequest(
     conversationId: spawnedConversationId,
     path: typeof spawned.body.path === "string" ? spawned.body.path : null,
     launchId: launchId || null,
-    engine: resolvedRuntime.value.config.engine,
-    model: resolvedRuntime.value.config.model,
+    engine: spawnRuntime.engine ?? resolvedRuntime.value.config.engine,
+    model: spawnRuntime.model ?? resolvedRuntime.value.config.model,
   }, dependencies, admission);
   if (!activated) return { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
   if (activated.hold) return activated.hold;
@@ -1900,6 +1903,7 @@ async function runOrchestratorSeatRequest(
     status: spawned.status,
     body: {
       ...spawned.body,
+      ...(activated.seat.intent.claudeFallback ? { fallback: "claude" } : {}),
       ...(acceptedPending ? { accepted: true, state: "accepted" } : {}),
       seat: activated.seat,
     },

@@ -52,7 +52,7 @@ import { STRUCTURED_HOST_STAMP_ENV, structuredHostStamp } from "@/lib/scanner/pr
 import { viewerMcpTransportForLaunch } from "@/lib/agent/spawnPolicy";
 import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { headlessCodexThreadConfig } from "@/lib/codexHeadlessConfig";
-import { codexAppServerFeatureArgs, codexApprovalReviewer, codexReviewerArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, readCodexFeatures } from "@/lib/agent/codexSpawnPolicy";
+import { codexAppServerFeatureArgs, codexApprovalReviewer, codexReviewerArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, readCodexFeaturesAsync, type CodexFeature } from "@/lib/agent/codexSpawnPolicy";
 import { codexProcessCleanupArgs, codexProcessCleanupConfig } from "@/lib/agent/processCleanupPolicy";
 import { nativeCodexActivityMethod } from "./codexSubagentDetection";
 import { codexMemoryHookArgs, codexMemoryHookConfig, installCodexMemoryHook } from "@/lib/memory/hook";
@@ -1650,12 +1650,12 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     let protocol: CodexPinnedProtocol;
     try { protocol = await resolveCodexProtocol((options.readProtocolVersion ?? installedCodexVersion)(binary, options.env ?? process.env), binary, options.env ?? process.env, options.generateProtocolSchemas); }
     catch (error) { options.releaseCleanup?.(); throw error; }
-    let features: ReturnType<typeof readCodexFeatures>;
+    let features: CodexFeature[];
     let cleanupArgs: string[];
     let toolPolicy: ReturnType<typeof codexNativeToolPolicy>;
     try {
       options.assertCurrent?.();
-      features = options.socketOwner || options.allowSubagents === true ? [] : readCodexFeatures(binary, options.env ?? process.env);
+      features = options.socketOwner || options.allowSubagents === true ? [] : await readCodexFeaturesAsync(binary, options.env ?? process.env);
       cleanupArgs = options.socketOwner ? [] : codexProcessCleanupArgs(options.codexHome);
       if (!options.socketOwner) {
         toolPolicy = codexNativeToolPolicy(options, options.codexHome);
@@ -1877,9 +1877,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         ...(clean && !options.startContext!.repository ? { project_doc_max_bytes: 0 } : {}),
       };
       const result = threadId
-        ? await provisional.resumeThreadTolerantly(options.socketOwner ? { threadId, ...(Object.keys(reconnectConfig).length ? { config: reconnectConfig } : {}) } : {
+        ? await provisional.resumeThreadTolerantly(options.socketOwner ? { threadId, cwd: options.cwd, ...(Object.keys(reconnectConfig).length ? { config: reconnectConfig } : {}) } : {
           threadId,
-          ...(options.cleanerDiskWorkspace ? { cwd: options.cwd } : {}),
+          cwd: options.cwd,
           ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}),
           ...launchAccess,
           ...runInstructions,
@@ -1895,9 +1895,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
           config,
         });
       const identity = threadFromResult(result, threadId ? "thread/resume" : "thread/start");
-      if (threadId && options.cleanerDiskWorkspace) {
+      if (threadId) {
         const returnedCwd = stringField(record(record(result)?.thread), "cwd");
-        if (returnedCwd !== options.cwd) throw new Error("thread/resume did not adopt the cleaner workspace cwd");
+        if (returnedCwd !== options.cwd) throw new Error("thread/resume did not adopt the requested cwd");
       }
       options.assertCurrent?.();
       if (threadId && identity.threadId !== threadId) {

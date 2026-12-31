@@ -607,6 +607,7 @@ export type BeginSeatIntentResult =
 export type NotReplayedSeatIntent = { kind: "not_replayed" };
 
 export interface BeginSeatIntentInput {
+  claudeFallback?: boolean;
   assertOwner?: () => void;
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   /** See `OrchestratorSeat.workspaceFromMessage`. */
@@ -735,6 +736,7 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
       triggeredBy: input.triggeredBy ?? null,
       state: "pending",
       intent: { clientRequestId: input.clientRequestId, mode: input.mode, launchId: null, error: null,
+        ...(input.claudeFallback ? { claudeFallback: true } : {}),
         ...(input.automaticReplacement ? { automaticReplacement: { ...input.automaticReplacement } } : {}) },
       designatedAt: input.now ?? new Date().toISOString(),
       activatedAt: null,

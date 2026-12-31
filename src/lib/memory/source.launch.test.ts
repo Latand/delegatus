@@ -43,13 +43,13 @@ function assertClaude(value: Record<string, unknown>, off: boolean) {
   expect((value.env as Record<string, unknown>).CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe(off ? "1" : undefined);
 }
 
-test.each([...SOURCE_STATES])("%s: Claude policy, terminal specs, account terminals and reviewers", state => {
+test.each([...SOURCE_STATES])("%s: Claude policy, terminal specs, account terminals and reviewers", async state => {
   const home = path.join(root, "claude"); fs.mkdirSync(home);
   chooseSource("unchosen");
   const policyOptions = { allowSubagents: true, profileId: "fixed", cwd: root };
   const original = fs.readFileSync(applyClaudeSpawnPolicy(home, policyOptions).settingsPath, "utf8");
   const baselineFresh = freshSpecFor("claude", root, { claudeConfigDir: home }).command;
-  const baselineResume = resumeSpecForSession("claude", SID, root, home)!.command;
+  const baselineResume = (await resumeSpecForSession("claude", SID, root, home))!.command;
   chooseSource(state);
   const off = sourceTurnsEnginesOff(state);
   const value = fs.readFileSync(applyClaudeSpawnPolicy(home, policyOptions).settingsPath, "utf8");
@@ -57,7 +57,7 @@ test.each([...SOURCE_STATES])("%s: Claude policy, terminal specs, account termin
   if (!off) expect(value).toBe(original);
   for (const cleanMemory of [false, true]) {
     const fresh = freshSpecFor("claude", root, { claudeConfigDir: home, cleanMemory });
-    const resume = resumeSpecForSession("claude", SID, root, home, { cleanMemory })!;
+    const resume = (await resumeSpecForSession("claude", SID, root, home, { cleanMemory }))!;
     expect(fresh.launchProfile?.cleanMemory).toBe(cleanMemory);
     expect(resume.launchProfile?.cleanMemory).toBe(cleanMemory);
     assertClaude(settings(fresh.command), off || cleanMemory);
@@ -89,12 +89,12 @@ test.each([...SOURCE_STATES])("%s: Codex fresh/resume terminals, accounts, threa
   chooseSource("unchosen");
   const options = { codexHome: home, allowSubagents: true };
   const baseline = freshSpecFor("codex", root, options).command;
-  const resumeBaseline = resumeSpecForSession("codex", SID, root, home, options)!.command;
+  const resumeBaseline = (await resumeSpecForSession("codex", SID, root, home, options))!.command;
   chooseSource(state);
   const off = sourceTurnsEnginesOff(state);
   for (const cleanMemory of [false, true]) {
     const command = freshSpecFor("codex", root, { ...options, cleanMemory }).command;
-    const resume = resumeSpecForSession("codex", SID, root, home, { ...options, cleanMemory })!.command;
+    const resume = (await resumeSpecForSession("codex", SID, root, home, { ...options, cleanMemory }))!.command;
     expect(command.includes("features.memories=false")).toBe(off || cleanMemory);
     expect(resume.includes("features.memories=false")).toBe(off || cleanMemory);
     if (!off && !cleanMemory) { expect(command).toBe(baseline); expect(resume).toBe(resumeBaseline); }
@@ -110,7 +110,7 @@ test.each([...SOURCE_STATES])("%s: Codex fresh/resume terminals, accounts, threa
   expect(reviewer.args.slice(reviewer.args.indexOf("memories") - 1, reviewer.args.indexOf("memories") + 1)).toEqual(["--disable", "memories"]);
 });
 
-test("resume reads the new setting rather than the original launch profile", () => {
+test("resume reads the new setting rather than the original launch profile", async () => {
   const home = path.join(root, "resume"); fs.mkdirSync(home);
   for (const engine of ["claude", "codex"] as const) {
     chooseSource("unchosen");
@@ -118,7 +118,7 @@ test("resume reads the new setting rather than the original launch profile", () 
     const original = freshSpecFor(engine, root, options);
     for (const state of ["active", "engines"] as const) {
       chooseSource(state);
-      const resume = resumeSpecForSession(engine, SID, root, home, options)!;
+      const resume = (await resumeSpecForSession(engine, SID, root, home, options))!;
       if (engine === "claude") assertClaude(settings(resume.command), state === "active");
       else expect(resume.command.includes("features.memories=false")).toBe(state === "active");
     }
