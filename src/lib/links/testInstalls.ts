@@ -173,6 +173,24 @@ export function createLinkTestInstalls() {
     fs.writeFileSync(path.join(projects, `${sessionId}.jsonl`), records.map((record) => JSON.stringify(record)).join("\n") + "\n");
   }
 
+  function selfIdentity(installName: string): { installId: string; label: string } {
+    return JSON.parse(fs.readFileSync(path.join(root, installName, "links/self.json"), "utf8"));
+  }
+
+  function seedSelfIdentity(name: string, suffix: number, prefix = "11223344"): void {
+    const dir = path.join(root, name, "links");
+    fs.mkdirSync(dir, { recursive: true });
+    const installId = [prefix, "5566", "4777", "8899", String(suffix).padStart(12, "0")].join("-");
+    fs.writeFileSync(path.join(dir, "self.json"), JSON.stringify({ v: 1, installId, label: name, publicUrl: null, check: null }));
+  }
+
+  async function expectScannedClaudeAgents(base: string, count: number): Promise<void> {
+    const scan = await request(base, "/test/scan");
+    expect(scan.status).toBe(200);
+    const files = scan.body.files as { engine: string }[];
+    expect(files.filter(file => file.engine === "claude")).toHaveLength(count);
+  }
+
   async function stopAll(): Promise<void> {
     for (const url of [...installProcesses.keys()]) await stopInstall(url);
     // A startup timeout still owns its recorded child, even without a URL.
@@ -188,5 +206,5 @@ export function createLinkTestInstalls() {
   /** The handles of the servers that still run. */
   const servers = () => [...children];
   return { root, remote, key, ownerCookie, install, stopInstall, stopAll, cleanup, servers, request, link, sync,
-    tasksOf, taskOn, createOn, patchOn, captured, oldSource, seedTranscript };
+    tasksOf, taskOn, createOn, patchOn, captured, oldSource, seedTranscript, selfIdentity, seedSelfIdentity, expectScannedClaudeAgents };
 }
