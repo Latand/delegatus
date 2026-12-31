@@ -935,6 +935,19 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   pipelines = pipelines.map((pipeline) => ({ ...pipeline, project: remapProject(pipeline.project) }));
   workflows = workflows.map((workflow) => ({ ...workflow, project: remapProject(workflow.project) }));
   let boardTasks = tasks.tasks.map((task) => ({ ...task, project: remapProject(task.project) }));
+  // A task without a transcript still needs a board. Account for tasks
+  // before the board summary leaves out older completed rows.
+  const byProject = new Map(effectiveProjectCatalog.map(entry => [entry.project, entry]));
+  for (const task of boardTasks) {
+    if (!task.project) continue;
+    const entry = byProject.get(task.project);
+    if (entry) entry.hasTasks = true;
+    else {
+      const row: ProjectCatalogEntry = { project: task.project, smt: Date.parse(task.createdAt) / 1000 || 0, conversations: 0, hasTasks: true };
+      byProject.set(task.project, row);
+      effectiveProjectCatalog.push(row);
+    }
+  }
   const projectNames = new Map(effectiveProjectCatalog.map((entry) => [entry.project, entry.displayName] as const));
   for (const file of projected.files) {
     file.projectName = projectNames.get(file.project) ?? file.projectName;
@@ -1035,7 +1048,10 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   /* The operator's chosen name outlives every derived label, including the
      repository-derived one once sessions exist in the created project. */
   for (const manual of curation.manualProjects) {
-    projectDisplayNames[remapProject(resolveCatalogAlias(manual.project, projectAliases.aliases))] = manual.displayName;
+    const project = remapProject(resolveCatalogAlias(manual.project, projectAliases.aliases));
+    projectDisplayNames[project] = manual.displayName;
+    const entry = byProject.get(project);
+    if (entry) entry.registered = true;
   }
   const presentation = projectPresentationSnapshot();
   const presentedCatalogProjects = new Set<string>();

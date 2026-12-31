@@ -464,7 +464,7 @@ describe("crown, archive, delete", () => {
     expect(selected).toEqual(["__overview__"]);
   });
 
-  test("a refused delete stays on its page with how many were left", async () => {
+  test("a refused delete stays on its page with the refusal", async () => {
     answerFor = (url, method) => {
       if (url.startsWith("/api/conversations")) return { status: 200, body: { items: [file("atlas")], nextCursor: null } };
       if (method === "POST") return { status: 403, body: { error: "path not allowed" } };
@@ -474,7 +474,7 @@ describe("crown, archive, delete", () => {
     await click(host.querySelector("[data-rail-row-menu='atlas']"));
     await click(menu()!.querySelector("[data-row-menu-item='delete']"));
     await click(menu()!.querySelector("[data-row-menu-confirm='delete']"));
-    expect(menu()!.querySelector("[data-row-menu-error]")?.textContent).toBe(t("trash.notDeleted", { failed: 1, total: 1 }));
+    expect(menu()!.querySelector("[data-row-menu-error]")?.textContent).toBe(t("trash.projectDeleteFailed"));
     expect(selected).toEqual([]);
   });
 });
@@ -592,4 +592,37 @@ describe("this project and the other machines", () => {
       dom.document.body.replaceChildren();
     }
   });
+});
+
+test("a created project without conversations can leave the list", async () => {
+  answerFor = (_, method) => ({ status: 200, body: method === "POST" ? { ok: true, deleted: 0 } : { items: [], nextCursor: null } });
+  const host = await render({ files: [], projectCatalog: [{ ...catalog[0]!, conversations: 0 }] });
+  await click(host.querySelector("[data-rail-row-menu='atlas']"));
+  await click(menu()!.querySelector("[data-row-menu-item='delete']"));
+  expect(menu()!.textContent).not.toContain(t("trash.projectLoadFailed"));
+  const confirm = menu()!.querySelector<HTMLButtonElement>("[data-row-menu-confirm='delete']")!;
+  expect(confirm.disabled).toBe(false);
+  await click(confirm);
+  expect(requests.at(-1)?.body).toEqual({ project: "atlas", paths: [] });
+  expect(selected).toEqual(["__overview__"]);
+});
+
+test("a refused empty deletion keeps the selected row and explains the designated seat", async () => {
+  answerFor = (_, method) => method === "POST" ? { status: 409, body: { code: "PROJECT_SEAT" } } : { status: 200, body: { items: [] } };
+  const host = await render({ files: [], projectCatalog: [{ ...catalog[0]!, conversations: 0 }] });
+  await click(host.querySelector("[data-rail-row-menu='atlas']"));
+  await click(menu()!.querySelector("[data-row-menu-item='delete']"));
+  await click(menu()!.querySelector("[data-row-menu-confirm='delete']"));
+  expect(menu()!.textContent).toContain(t("trash.projectSeat"));
+  expect(selected).toEqual([]);
+});
+
+for (const native of [true, false]) test(`a retained project explains why it stays (native=${native})`, async () => {
+  answerFor = () => ({ status: 200, body: { items: native ? [file("atlas", { root: "opencode-sessions" })] : [] } });
+  const host = await render({ files: [], projectCatalog: [{ ...catalog[0]!, conversations: native ? 1 : 0, ...(!native ? { hasTasks: true as const } : {}) }] });
+  await click(host.querySelector("[data-rail-row-menu='atlas']"));
+  await click(menu()!.querySelector("[data-row-menu-item='delete']"));
+  expect(menu()!.textContent).toContain(t(native ? "trash.keepSessions" : "trash.keepWork"));
+  expect(menu()!.textContent).not.toContain(t("rail.row.deleteTitle", { name: "Atlas" }));
+  expect(menu()!.querySelector("[data-row-menu-confirm='delete']:disabled")).toBeTruthy();
 });
