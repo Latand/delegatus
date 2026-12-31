@@ -264,3 +264,14 @@ test("the profile names what the thread was OBSERVED on, and the request as a re
     { model: null, effort: null },
   )).toEqual({ observed: null, requested: "gpt-6-astra · low" });
 });
+
+test("a held entry allows only a server-authorized removal, while access loss keeps its message and reason", () => {
+  const base = entry({ entryId: "held", nativeSubmissionId: null, state: "admitted", mutationOperationId: "held", canRemoveHeld: true });
+  const held = { ...base, versions: [{ ...base.versions[0]!, origin: { kind: "operator" as const, teammate: true as const } }] };
+  const lost = entry({ entryId: "lost", state: "refused", nativeSubmissionId: null, reason: "message-author-access-lost" });
+  expect(view({ entries: [held, lost] }).rows).toMatchObject([
+    { actions: ["delete"], blocked: { code: "held" } },
+    { actions: [], blocked: { code: "refused", detail: lost.reason } },
+  ]);
+  expect(view({ entries: [held], inFlight: new Set(["held"]) }).rows[0]!.actions).toEqual([]);
+});

@@ -58,6 +58,7 @@ function post(body: Record<string, unknown>, journal: RuntimeJournalType, cookie
         return journal.executeOperation(command);
       },
       nativeQueueRead: async (id: string) => journal.nativeQueueRead(id),
+      nativeQueueTransition: async (...args: Parameters<RuntimeJournalType["nativeQueueTransition"]>) => journal.nativeQueueTransition(...args),
     }) as unknown as RuntimeHostClient,
     enabled: () => true,
     kick: () => {},
@@ -160,7 +161,7 @@ test.each([undefined, "same-origin", "none"])("a member's queue entry and edit k
       expectedRevision: receipt.nativeQueue.revision }, journal, cookie, headers);
   }
   expect(sent.map(command => [command.action, "origin" in command ? command.origin : null])).toEqual([
-    ["add", { kind: "operator", teammate: true }], ["update", { kind: "operator", teammate: true }],
+    ["add", { kind: "operator", teammate: true, teammateId: member.member.id }], ["update", { kind: "operator", teammate: true, teammateId: member.member.id }],
     ["add", { kind: "operator" }], ["update", { kind: "operator" }],
   ]);
 });
@@ -174,4 +175,41 @@ test("a failed native queue authority write refuses without a journal effect", a
     expect(response.status).toBe(503);
     expect(journal.nativeQueueRead(conversationId)).toEqual([]);
   } finally { write.mockRestore(); }
+});
+
+test.each(["owner", "author", "preparing", "deferred"] as const)("only the owner and author can withdraw a held add before dispatch: %s", async mode => {
+  const store = teamStore(), owner = claimInstall(store, "Owner", DESKTOP);
+  const author = redeemJoin(store, createInvite(store, owner.member, null).code, "Author", DESKTOP);
+  const other = redeemJoin(store, createInvite(store, owner.member, null).code, "Other", DESKTOP);
+  const journal = makeJournal();
+  setCallerConversationResolverForTests(() => null);
+  try {
+    expect((await post({ ...add("held", "waiting"), origin: { kind: "operator", teammateId: other.member.id } }, journal, author.cookie)).status).toBe(202);
+    const entry = journal.nativeQueueRead(conversationId)[0]!;
+    expect(entry.versions[0]!.origin?.teammateId).toBe(author.member.id);
+    const remove = { action: "delete", conversationId, binding, expectedRevision: entry.revision, entryId: entry.entryId,
+      idempotencyKey: "withdraw", origin: { kind: "operator", teammateId: author.member.id }, canRemoveHeld: true };
+    expect((await post(remove, journal)).status).toBe(401);
+    expect((await post(remove, journal, other.cookie)).status).toBe(403);
+    expect((await post({ ...remove, expectedRevision: 2 }, journal, owner.cookie)).status).toBe(409);
+    expect(journal.nativeQueueRead(conversationId)[0]!.state).toBe("admitted");
+    if (mode === "preparing" || mode === "deferred") {
+      journal.nativeQueueTransition(entry.entryId, { phase: "prepared", input: [{ type: "text", text: "waiting" }] });
+      if (mode === "deferred") journal.nativeQueueTransition(entry.entryId, { phase: "deferred", reason: "waiting" });
+    }
+    const cookie = mode === "author" ? author.cookie : owner.cookie;
+    const answer = await post(remove, journal, cookie);
+    if (mode === "preparing") {
+      expect(answer.status).toBe(409);
+      expect(journal.operationResult(entry.entryId)?.receipt.status).toBe("delivering");
+      return;
+    }
+    expect(await answer.json()).toMatchObject({ withdrawn: { entryId: entry.entryId, conversationId, idempotencyKey: "withdraw" } });
+    expect(journal.operationResult(entry.entryId)?.receipt).toMatchObject({ status: "failed", reason: "delivery-discarded" });
+    const { agentRegistry } = await import("@/lib/agent/registry");
+    expect(agentRegistry().deliverySnapshotForOperation(entry.entryId).deliveryOperationOwners[entry.entryId])
+      .toMatchObject({ terminalState: "failed", terminalReason: "delivery-discarded", terminalDisposition: "lost" });
+    expect((await post(remove, journal, cookie)).status).toBe(200);
+    expect(() => journal.nativeQueueTransition(entry.entryId, { phase: "prepared", input: [{ type: "text", text: "waiting" }] })).toThrow();
+  } finally { journal.close(); }
 });

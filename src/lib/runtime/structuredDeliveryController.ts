@@ -76,7 +76,8 @@ import { MissingDeliveryTranscript, readConfirmedSendEvidence, type Confirmation
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
 import { StructuredDeliveryQueue, TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
-import type { MessageOrigin } from "./messageOrigin";
+import { queuedAuthorAccess } from "./queuedAuthor";
+import { AUTHOR_ACCESS_LOST, type MessageOrigin } from "./messageOrigin";
 import { isTeammateInput, recordTurnInput, teammateInputHeldFromNativeQueue, telegramWithheld } from "./telegramAuthority";
 import { deliveryProgressStore, type DeliveryProgressSink, type DeliveryProgressStore } from "./deliveryProgress";
 import { cancelDeliveryWakeForKick, DeliveryHostPage, DeliveryWake } from "./deliveryWake";
@@ -1190,6 +1191,12 @@ export async function bindStructuredDeliveryQueue(
     if (fence === "refused") throw new StructuredSendRefusedError(TELEGRAM_HELD_FOR_OWNER);
     if (fence) throw new StructuredDispatchDeferredError("the host restarts without the owner's Telegram first");
   };
+  const authorAccess = (id: string, origin?: MessageOrigin) => queuedAuthorAccess(lookup, id, origin);
+  const assertAuthorAccess = (id: string, origin?: MessageOrigin) => {
+    const access = authorAccess(id, origin);
+    if (access === "denied") throw new StructuredSendRefusedError(AUTHOR_ACCESS_LOST);
+    if (access === "unknown") throw new StructuredDispatchDeferredError("message author access is unavailable");
+  };
   /* Last before the write, so a refused input records nothing. */
   const recordTelegramTurn = (conversationId: string, origin?: MessageOrigin, opensTurn = false) => {
     try { recordTurnInput(lookup, conversationId, origin, opensTurn, hostResolver(registry, hosts)(conversationId)?.telegramConnector === true); }
@@ -1217,9 +1224,14 @@ export async function bindStructuredDeliveryQueue(
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
       assertTelegramFence(conversationId, origin);
       authorizeAccountDispatch(conversationId, operationId);
+      assertAuthorAccess(conversationId, origin);
       recordTelegramTurn(conversationId, origin, hostResolver(registry, hosts)(conversationId)?.agentControlState?.().idle);
     },
     dispatchRefused: async (conversationId, operationId, reason) => {
+      if (reason === AUTHOR_ACCESS_LOST) {
+        await settleNativeQueueEntry(registry, { conversationId, entryId: operationId, state: "refused", reason }, progressStore);
+        return;
+      }
       if (reason !== LEGATUS_ACCESS_CHANGED) return;
       const owner = registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId];
       if (owner?.clientMessageId) await refuseTickLegatusAgenda(conversationId, owner.clientMessageId, operationId);
@@ -1468,6 +1480,14 @@ export async function bindStructuredDeliveryQueue(
         // An edit would put the teammate's words into an entry Codex already holds.
         refusalReason ?? (command.action === "update" && teammateInputHeldFromNativeQueue(lookup, command.origin)
           ? TEAMMATE_EDIT_HELD : undefined), note, step, settled),
+      authorAccess,
+      withdrawHeldAdd: async operationId => {
+        if (!client.nativeQueueTransition) throw new Error("native queue journal is unavailable");
+        const { receipt } = await client.nativeQueueTransition(operationId, { phase: "seat-withdrawal", reason: AUTHOR_ACCESS_LOST });
+        if (receipt.status !== "failed" || receipt.reason !== AUTHOR_ACCESS_LOST) throw new Error("native queue entry changed");
+        await settleNativeQueueEntry(registry, { conversationId: receipt.conversationId, entryId: operationId,
+          state: "refused", reason: receipt.reason }, progressStore);
+      },
       holdsNativeAdd: origin => teammateInputHeldFromNativeQueue(lookup, origin),
       nativeQueueReconcile: async () => {
         if (!client.nativeQueueRead) return;
@@ -1595,6 +1615,7 @@ export async function bindStructuredDeliveryQueue(
           if (!ownerRelaySpawnAuthorized(receipt?.clientAttemptId))
             throw new StructuredSendRefusedError("owner relay first prompt authorization revoked");
         }
+        assertAuthorAccess(conversationId, origin);
         recordTelegramTurn(conversationId, origin, opensTurn);
       },
       seatRecipientAsync: async conversationId => {

@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
+import { recheckWaitingMessages } from "@/lib/runtime/queuedAuthor";
 import { TeamError } from "@/lib/team/members";
 import { crossOrigin, readJson, requireMember, teamErrorResponse, teamJson } from "@/lib/team/http";
 import { placeProject, requestWorkspaceOptions } from "@/lib/team/workspaces";
@@ -18,7 +19,9 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
   try {
     const body = await readJson(req);
     if (!Object.hasOwn(body, "workspaceId")) throw new TeamError("invalid_id", "workspaceId is a workspace id or null");
-    return teamJson(placeProject(authed.store, authed.live.member, body.project, body.workspaceId, requestWorkspaceOptions()));
+    const placed = placeProject(authed.store, authed.live.member, body.project, body.workspaceId, requestWorkspaceOptions());
+    void recheckWaitingMessages().catch(() => console.error("[team] queued messages await an access check"));
+    return teamJson(placed);
   } catch (error) {
     return teamErrorResponse(error);
   }

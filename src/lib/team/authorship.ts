@@ -21,6 +21,15 @@ export function admitConversationMember(actor: TeamActor, conversationId: string
   store.admitConversationMember(id, actor.memberId);
 }
 
+/** Only a live owner or the person behind this specific admission can
+ * withdraw a waiting message. Never use a client-supplied authorship claim. */
+export function canRemoveMessage(actor: TeamActor, origin?: MessageOrigin): boolean {
+  if (actor.kind === "operator") return !origin?.teammate;
+  if (actor.kind !== "member") return false;
+  const member = existingTeamStore()?.member(actor.memberId);
+  return member?.status === "active" && (member.role === "owner" || origin?.teammateId === member.id);
+}
+
 /** The origin of input typed in the app. A person who is not proven to be the
  * active owner is marked, so a queued message keeps that fact until it runs. */
 export function personMessageOrigin(actor: TeamActor): MessageOrigin {
@@ -29,7 +38,7 @@ export function personMessageOrigin(actor: TeamActor): MessageOrigin {
     const member = existingTeamStore()?.member(actor.memberId);
     if (member?.role === "owner" && member.status === "active") return { kind: "operator" };
   } catch { /* unread membership proves no owner */ }
-  return { kind: "operator", teammate: true };
+  return { kind: "operator", teammate: true, teammateId: actor.memberId };
 }
 
 /*

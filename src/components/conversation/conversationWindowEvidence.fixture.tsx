@@ -145,6 +145,7 @@ export type ConversationWindowCase =
   | "delivery-settlement"
   | "delivery-stalled"
   | "delivery-check-card"
+  | "held-author"
   | "consumed-delivery"
   | "unconfirmed-acknowledged"
   | "unconfirmed-delivery"
@@ -1484,11 +1485,12 @@ function consumedQueueEntry(id: string, proven: boolean): NativeQueueRecord {
   };
 }
 
-function ConsumedDeliveryFixture() {
+function ConsumedDeliveryFixture({ heldAuthor = false }: { heldAuthor?: boolean }) {
+  const uk = params.get("lang") === "uk";
   const { t } = useLocale();
   const [proven, setProven] = useState(false);
   const composer = useComposer({
-    initialText: () => "an unsent draft",
+    initialText: () => heldAuthor ? "" : "an unsent draft",
     persistText: () => undefined,
     submit: () => undefined,
     acceptFiles: true,
@@ -1502,10 +1504,10 @@ function ConsumedDeliveryFixture() {
   const staged = useRef(false);
   const addFiles = composer.attachments.addFiles;
   useEffect(() => {
-    if (staged.current) return;
+    if (heldAuthor || staged.current) return;
     staged.current = true;
     addFiles([pngFile()]);
-  }, [addFiles]);
+  }, [addFiles, heldAuthor]);
   const unknown = (operationId: string): RuntimeReceipt => ({
     operationId, idempotencyKey: `${operationId}-key`, conversationId: "conversation_consumed", kind: "send", status: "failed",
     text: CONSUMED_TEXT, at: new Date().toISOString(), revision: 3,
@@ -1514,7 +1516,17 @@ function ConsumedDeliveryFixture() {
   const consumed: RuntimeReceipt = proven
     ? { ...unknown("consumed-tick"), status: "delivered", reason: null, resend: "not-needed", revision: 4 }
     : unknown("consumed-tick");
-  const view = projectNativeQueue({
+  const held = (id: string, text: string, refused: boolean): NativeQueueRecord => ({
+    ...consumedQueueEntry(id, false), nativeSubmissionId: null, state: refused ? "refused" : "admitted",
+    mutationOperationId: refused ? null : id, canRemoveHeld: !refused, reason: refused ? "message-author-access-lost" : null,
+    versions: [{ revision: 1, operationId: id, text, images: [], contentDigest: id, origin: { kind: "operator", teammate: true } }],
+  });
+  const view = heldAuthor ? projectNativeQueue({
+    turn: "running", activeTurnId: "turn-live",
+    entries: [held("refused", uk ? "Онови звіт за тиждень." : "Update the weekly report.", true),
+      held("waiting", uk ? "Перевір підсумки за грудень." : "Check the December totals.", false)],
+    native: { threadId: "thread-consumed", stale: false, items: [] },
+  }) : projectNativeQueue({
     turn: "running", activeTurnId: "turn-live",
     entries: [consumedQueueEntry("consumed-tick", proven), consumedQueueEntry("held-same-text", false)],
     native: { threadId: "thread-consumed", stale: false, items: [{ id: "native-held-same-text", clientUserMessageId: "held-same-text",
@@ -1523,7 +1535,8 @@ function ConsumedDeliveryFixture() {
   return (
     <div data-evidence-case="consumed-delivery" data-proven={proven ? "" : undefined} className="flex h-dvh flex-col bg-canvas px-4 py-6 text-primary">
       <div data-evidence-transcript className="my-3 flex min-h-0 flex-1 items-start justify-start overflow-hidden">
-        <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface border border-border px-4 py-2.5">Ready for the next task.</div>
+        <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface border border-border px-4 py-2.5">{heldAuthor
+          ? uk ? "Перевіряю таблицю витрат…" : "Checking the expenses table…" : "Ready for the next task."}</div>
       </div>
       {/* The pane's composer box and its bound before the box is measured:
           the transcript keeps 60% of the column, a phone's box at most 38dvh. */}
@@ -1556,7 +1569,7 @@ function ConsumedDeliveryFixture() {
           cardId="conversation_consumed" mintKey={() => "consumed-edit"} submit={async () => ({ ok: true })} onRefresh={() => {}} t={t} />}
         receiptsHidden={!receiptsDrawn}
         receiptsMinHeight={receiptsOpen ? receiptsFirstRowSpace : null}
-        receipts={<RuntimeComposerReceipts receipts={[unknown("unknown-send"), consumed]}
+        receipts={<RuntimeComposerReceipts receipts={heldAuthor ? [] : [unknown("unknown-send"), consumed]}
           onRetry={() => {}} onEdit={() => {}} onDiscard={() => {}}
           chipMount={chipSlot} onOpenChange={setReceiptsOpen} onRegionChange={setReceiptsDrawn}
           onFirstRowSpace={setReceiptsFirstRowSpace} />}
@@ -1942,6 +1955,7 @@ function Fixture({ id }: { id: ConversationWindowCase }) {
   const { t } = useLocale();
   if (id === "delivery-settlement") return <DeliverySettlementFixture />;
   if (id === "delivery-check-card") return <DeliveryCheckCardFixture />;
+  if (id === "held-author") return <ConsumedDeliveryFixture heldAuthor />;
   if (id === "consumed-delivery") return <ConsumedDeliveryFixture />;
   if (id === "unconfirmed-acknowledged") return <UnconfirmedAcknowledgedFixture />;
   if (id === "runtime-model-face") return <RuntimeModelFaceFixture />;

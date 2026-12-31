@@ -5,6 +5,7 @@ import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { processIdentityStatus, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { terminateStructuredHostTree } from "@/lib/runtime/structuredHostControl";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
+import { recheckWaitingMessages } from "@/lib/runtime/queuedAuthor";
 import { kickStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { existingTeamStore, type TeamStore, type MemberRevocation, type MemberRevocationTarget } from "./store";
@@ -265,10 +266,13 @@ async function reconcile(ports: RevocationPorts): Promise<boolean> {
   const assertActive = ports.assertActive ?? (() => {
     if (!viewerReleaseOwnsTraffic()) throw new Error("revocation lost Viewer release authority");
   });
+  let queueError: string | null = null;
+  try { await recheckWaitingMessages(registry, assertActive); }
+  catch { queueError = "waiting messages still need an access check"; }
   const deadline = performance.now() + 250;
   let complete = true;
   for (const revocation of pending) {
-    let error: string | null = null;
+    let error = queueError;
     try {
       assertActive();
       if (!revocation.planned) { plan(store, registry, revocation); revocation.planned = true; }

@@ -1,3 +1,4 @@
+import { grantQueueWorkspace } from "@/test-helpers/queueWorkspace";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -145,6 +146,7 @@ for (const policy of ["queue", "steer-or-queue"] as const) native(`a teammate's 
     resetTeamStoreForTests();
     for (const role of ["owner", "member"] as const) teamStore().insertMember({ id: `m_${role}`, name: role, role, status: "active", color: "teal",
       telegram: null, createdAt: "2026-01-01T00:00:00.000Z", createdBy: "claim", revokedAt: null });
+    grantQueueWorkspace(path.join(directory, "workspace"));
     const write = async (role: "owner" | "member", operationId: string, via: "queue" | "steer-or-queue" = "queue") => {
       teamStore().admitConversationMember(id, `m_${role}`);
       r.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId, conversationId: id, text: `TEXT-${operationId}`, policy: via,

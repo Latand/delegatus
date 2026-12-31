@@ -1151,7 +1151,11 @@ export class RuntimeJournal {
         this.retainStopBoundary(command, committedReceipt, event.seq, true);
       this.appendOperationConsequences(command, committedReceipt, operationId);
       const durableRequest = command.kind === "kill" && command.targets
-        ? stableJson({ ...requestValue, targets: command.targets }) : requestJson;
+        ? stableJson({ ...requestValue, targets: command.targets })
+        // A terminal retry rebuilds its command from this row. Preserve
+        // the first admission's author independently of the replay hash.
+        : (command.kind === "send" || command.kind === "steer") && command.origin?.teammate
+          ? stableJson({ ...requestValue, origin: command.origin }) : requestJson;
       this.db.query("INSERT INTO operations(operation_id, conversation_id, idempotency_key, request_hash, request_json, receipt_json, event_seq) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .run(operationId, command.conversationId, command.idempotencyKey, requestHash, durableRequest, stableJson(committedReceipt), event.seq);
       this.db.exec("COMMIT");
@@ -1625,12 +1629,13 @@ export class RuntimeJournal {
          operation-scoped receipt above never reaches it. A proof that settles
          an entry through its operation tells the session once, keyed by the
          entry and its revision, so a replayed proof appends nothing. */
-      if (nativeEntry && nativeTransition?.phase === "proven") {
+      if (nativeEntry && (nativeTransition?.phase === "proven" || nativeEntry.state === "refused")) {
+        const refused = nativeEntry.state === "refused";
         this.appendInTransaction(normalizeRuntimeEventInput({
           scope: { type: "session", id: nativeEntry.conversationId },
           kind: "native-queue-changed",
-          producer: { kind: "runtime-effect", eventKey: `native-queue:${nativeEntry.entryId}:proven:${nativeEntry.revision}`, hostEpoch: Number(this.meta("host_epoch")) },
-          payload: { conversationId: nativeEntry.conversationId, threadId: nativeEntry.binding.threadId, entryId: nativeEntry.entryId, settledBy: "canonical-proof" },
+          producer: { kind: "runtime-effect", eventKey: `native-queue:${nativeEntry.entryId}:${refused ? "refused" : "proven"}:${nativeEntry.revision}`, hostEpoch: Number(this.meta("host_epoch")) },
+          payload: { conversationId: nativeEntry.conversationId, threadId: nativeEntry.binding.threadId, entryId: nativeEntry.entryId, settledBy: refused ? "refusal" : "canonical-proof" },
         }));
       }
       const committed = { ...next, revision: event.revision };

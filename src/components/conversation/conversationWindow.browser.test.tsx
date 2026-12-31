@@ -9175,3 +9175,34 @@ describe("figures in the feed", () => {
     await run("defaultBrowser", (driver, browser, server) => driver.measureDefaultBrowser(browser, server));
   }, 900_000);
 });
+
+describe("messages held for a busy conversation", () => {
+  browserTest("author access refusal and removal at desktop and phone width", async () => {
+    const out = path.resolve(".artifacts/held-author");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [1440, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=held-author&lang=${lang}`,
+          { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390);
+        try {
+          const refusal = page.locator('[data-entry="refused"] [data-testid="native-queue-row-status"]');
+          const remove = page.locator('[data-entry="waiting"] [data-testid="native-queue-delete"]');
+          await remove.waitFor();
+          await page.evaluate(() => document.fonts.ready);
+          expect(await refusal.innerText()).toBe(translate(lang, "receipt.human.authorAccessLost"));
+          expect(await remove.innerText()).toBe(translate(lang, "queue.delete"));
+          expect(await page.locator('[data-entry="refused"] button').count()).toBe(0);
+          await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}.png`) });
+          for (const item of [refusal, remove]) expect(await item.evaluate(element => {
+            const rect = element.getBoundingClientRect();
+            const parent = element.closest("ul")!.getBoundingClientRect();
+            return rect.top >= parent.top && rect.bottom <= parent.bottom && rect.left >= 0 && rect.right <= innerWidth;
+          })).toBe(true);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); served.stop(); }
+  });
+});

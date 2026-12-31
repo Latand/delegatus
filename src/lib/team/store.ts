@@ -900,6 +900,19 @@ export class TeamStore {
     }));
   }
 
+  /** Exact project keys only, including their live workspace. */
+  workspacePlacements(keys: readonly string[]): StoredWorkspaceProject[] {
+    const rows: StoredWorkspaceProject[] = [];
+    for (let offset = 0; offset < keys.length; offset += 400) {
+      const batch = keys.slice(offset, offset + 400);
+      rows.push(...this.db.query<StoredWorkspaceProject, string[]>(`
+        SELECT p.project, p.workspace_id AS workspaceId, p.added_at AS addedAt, p.added_by AS addedBy
+        FROM workspace_projects p JOIN workspaces w ON w.id = p.workspace_id
+        WHERE p.project IN (${batch.map(() => "?").join(",")})`).all(...batch));
+    }
+    return rows;
+  }
+
   workspaceProjectRows(): StoredWorkspaceProject[] {
     return this.db.query<Row, []>("SELECT * FROM workspace_projects ORDER BY added_at, project").all().map((row) => ({
       project: String(row.project),
@@ -1018,7 +1031,11 @@ export class TeamStore {
 
   /** Recorded as an input is written to the engine: a teammate's joins the
    * turn; any other one clears the record when it opens a turn of its own. */
-  recordTurnInput(conversationId: string, teammate: boolean): void {
+  recordTurnInput(conversationId: string, teammate: boolean, author?: string): void {
+    if (teammate && author) {
+      this.writeTurnInput(conversationId, author, true);
+      return;
+    }
     const current = this.turnTeammate(conversationId);
     if (teammate === (current !== null)) return;
     const known = this.db.query<{ member_id: string }, [string]>("SELECT member_id FROM conversation_turn_input WHERE conversation_id = ?")

@@ -20,6 +20,8 @@
 
 import type { SelectedContextRef } from "@/lib/selection/selectedContext";
 
+export const AUTHOR_ACCESS_LOST = "message-author-access-lost";
+
 export interface MessageOrigin {
   kind: "operator" | "agent";
   /** Sender role for agent origins, as attributed server-side at admission.
@@ -37,6 +39,9 @@ export interface MessageOrigin {
   /** A signed-in person other than the installation owner wrote it, or an
       agent working for one. */
   teammate?: true;
+  /** Server-side identity at admission. A later author of either conversation
+      cannot take over a waiting message. */
+  teammateId?: string;
 }
 
 /** Compare durable authorship without depending on object property order. */
@@ -208,5 +213,8 @@ export function parseMessageOrigin(value: unknown): MessageOrigin | null {
   const linkedSeat = role === "orchestrator" ? parseLinkedSeatOrigin(body.linkedSeat) : undefined;
   const localConversationId = conversationId && !linkedSeat ? conversationId : undefined;
   return { kind: body.kind, ...(localConversationId && body.urgent === true ? { urgent: true } : {}), ...(role ? { role } : {}), ...(project ? { project } : {}),
-    ...(localConversationId ? { conversationId: localConversationId } : {}), ...(channel ? { channel } : {}), ...(body.teammate === true ? { teammate: true as const } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
+    ...(localConversationId ? { conversationId: localConversationId } : {}), ...(channel ? { channel } : {}), ...(body.teammate === true ? {
+      teammate: true as const,
+      ...(typeof body.teammateId === "string" && /^m_[a-zA-Z0-9_-]{1,128}$/.test(body.teammateId) ? { teammateId: body.teammateId } : {}),
+    } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
 }

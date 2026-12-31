@@ -20,7 +20,7 @@ import { parseRuntimeCommand, parseRuntimeIdleKillFence, parseRuntimeKillTargets
 import { withConversationActuation, type ActuationLease } from "@/lib/deliveryActuation";
 import { parseSelectedContextRef, type SelectedContextRef } from "@/lib/selection/selectedContext";
 
-import { parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
+import { AUTHOR_ACCESS_LOST, parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
 import { relayBinding } from "@/lib/monitor/legatusRelay";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
@@ -102,6 +102,8 @@ export interface StructuredDeliveryQueuePort {
     /** The durable settlement fence an add's first actuation must pass. */
     settled?: () => Promise<Evidence<boolean>>,
   ): Promise<NativeQueueExecution>;
+  authorAccess?(conversationId: string, origin?: MessageOrigin): "allowed" | "denied" | "unknown";
+  withdrawHeldAdd?(operationId: string): Promise<void>;
   /** Whether an add stays in this queue until the conversation is idle, and
       then opens its own turn, instead of entering Codex's queue. */
   holdsNativeAdd?(origin?: MessageOrigin): boolean;
@@ -929,10 +931,12 @@ async function sendWithReadRetry(host: EngineHost, entry: QueueEntry, firstDispa
       observeTiming?.("host-send");
       return await host.send(entry, attempt === 1 ? firstDispatch : undefined, authorize, observeTiming);
     } catch (error) {
-      if (attempt > 1 && error instanceof RoleMemoryRefusal && error.message === ROLE_MEMORY_CHANGED_MESSAGE) {
+      if (attempt > 1 && ((error instanceof RoleMemoryRefusal && error.message === ROLE_MEMORY_CHANGED_MESSAGE)
+        || (error instanceof StructuredSendRefusedError && error.message === AUTHOR_ACCESS_LOST)
+        || error instanceof StructuredDispatchDeferredError)) {
         // An earlier call may have written before its confirmation read failed.
         // This authorization refusal proves only that the retry did not write.
-        throw new Error(`${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${ROLE_MEMORY_CHANGED_MESSAGE}`);
+        throw new Error(`${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${error.message}`);
       }
       // A failed confirmation read can follow a successful write.
       if (entry.origin?.kind === "operator" || attempt === THREAD_READ_ATTEMPTS || !isThreadReadTimeout(error)) throw error;
@@ -2102,6 +2106,7 @@ export class StructuredDeliveryQueue {
       effects = effects.filter(isControlEffect);
       if (effects.length === 0) return true;
     }
+    const unknownAuthors = new Set<string>();
     const openEffects: DeliveryEffect[] = [];
     const durableStatuses = new Map<string, StructuredOperationStatus | null>();
     let nativeReceiptUnavailable = false;
@@ -2134,6 +2139,26 @@ export class StructuredDeliveryQueue {
         this.firstDispatches.delete(effect.operationId);
         this.contendedRecoveries.delete(effect.operationId);
         continue;
+      }
+      // Visit all queued authors before a busy head, a switch or a missing
+      // host can stop the lane. The journal fences both paths against a
+      // concurrent hand-over. A later write checks live access again.
+      if ((isMessageEffect(effect) || (effect.kind === "native-queue" && effect.action === "add"))
+        && effect.origin?.teammate && (durable.value?.status === "pending" || durable.value?.status === "queued")
+        && !durable.value.deliveryUnverified && durable.value.reason !== "delivery-auto-retry") {
+        const access = this.port.authorAccess?.(effect.conversationId, effect.origin);
+        if (access === "unknown") unknownAuthors.add(effect.operationId);
+        if (access === "denied") {
+          if (effect.kind === "native-queue") {
+            if (!this.port.withdrawHeldAdd) throw new Error("native queue withdrawal unavailable");
+            await this.port.withdrawHeldAdd(effect.operationId);
+            this.settleProgress(effect.operationId, "failed", AUTHOR_ACCESS_LOST);
+          } else {
+            await this.transitionUnlessSettled(effect.operationId, "failed", { reason: AUTHOR_ACCESS_LOST },
+              { fromStatuses: ["pending", "queued"] });
+          }
+          continue;
+        }
       }
       // The acknowledgement may have vanished after journal admission. Recover
       // an unconditional kill's saved cohort before expiry or any actuation.
@@ -2415,7 +2440,7 @@ export class StructuredDeliveryQueue {
     for (const [index, effect] of effects.entries()) {
       const priorityRuntimeCanJoin = effect.kind === "send" && effect.policy === "interrupt-active" && effect.origin?.kind === "operator"
         && effect.runtime && pendingBatch.every(p => !p.effect.runtime);
-      if (pendingBatch.length && (!canCoalesce(effect)
+      if (pendingBatch.length && (unknownAuthors.has(effect.operationId) || !canCoalesce(effect)
         || pendingBatch[0]!.host !== this.resolveHost(effect.conversationId)
         || effect.kind === "send" && pendingBatch[0]!.effect.turnId !== effect.turnId
         || (JSON.stringify(pendingBatch[0]!.effect.runtime) !== JSON.stringify(effect.kind === "send" || effect.kind === "steer" ? effect.runtime : undefined)
@@ -2437,6 +2462,12 @@ export class StructuredDeliveryQueue {
           replacesTurn: effect.kind !== "inject" && effect.policy === "interrupt-active" };
       }
       if (this.port.handoffHeld?.()) { blockRest("update-handoff"); this.noteWait(effect, "update-handoff"); return true; }
+      if (unknownAuthors.has(effect.operationId)) {
+        this.noteWait(effect, "evidence-unreadable", { wake: "retry", detail: "message author access is unavailable" });
+        blockRest("conversation-busy", "retry");
+        this.retrySoon();
+        return true;
+      }
       const seat = !isControlEffect(effect) && !isReconfigureEffect(effect)
         && !(effect.kind === "native-queue" && (effect.action === "delete" || effect.action === "reorder")) ? await (this.port.seatRecipientAsync?.(effect.conversationId) ?? this.port.seatRecipient?.(effect.conversationId)) : undefined;
       if (seat?.kind === "unknown") {
@@ -3376,7 +3407,8 @@ export class StructuredDeliveryQueue {
     if ("error" in outcome) {
       const error = outcome.error;
       const reason = failureReason(error);
-      if (error instanceof RoleMemoryRefusal && reason === ROLE_MEMORY_CHANGED_MESSAGE) {
+      if ((error instanceof RoleMemoryRefusal && reason === ROLE_MEMORY_CHANGED_MESSAGE)
+        || (error instanceof StructuredSendRefusedError && reason === AUTHOR_ACCESS_LOST)) {
         // The queued snapshot can predate another executor's retry. Read the
         // evidence retained by our committed fence before claiming non-execution.
         const current = await this.readStatus(effect.operationId);

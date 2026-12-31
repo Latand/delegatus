@@ -921,7 +921,7 @@ export function RuntimeComposerReceipts({
     const discardable = serverBacked
       && isRetryableReceipt(receipt)
       && receipt.reason !== "delivery-discarded"
-      && (exitable || (failed && receipt.resend === "verify-first"));
+      && (exitable || (pending && wait?.phase === "awaiting-turn") || (failed && receipt.resend === "verify-first"));
     const retryingBusy = pending
       && !uncertain
       && typeof receipt.reason === "string"

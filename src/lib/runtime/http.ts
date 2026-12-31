@@ -17,7 +17,7 @@ import { operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
 import { recordOperatorMessageAdmission } from "@/lib/suggestions/store";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, recordConversationEvent, refuseAnonymous, settleMessageAuthor, teamActor, type PriorSubmission } from "@/lib/team";
-import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
+import { admitConversationMember, canRemoveMessage, personMessageOrigin } from "@/lib/team/authorship";
 import { limitedImageReach } from "@/lib/team/workspaceRoute";
 import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { agentMessageOrigin } from "./agentMessageAuthor";
@@ -381,7 +381,10 @@ async function dispatchRuntimeCommand(
           catch { return { kind: "agent" as const, role: "agent", conversationId: person.conversationId }; }
         })()
         : API_CLIENT_ORIGIN;
-      command = { ...command, origin };
+      const directMessage = !dependencies.enqueue && (command.kind === "send" || command.kind === "steer" || command.kind === "inject");
+      command = { ...command, origin: directMessage
+        ? admitAgentInput(id => (dependencies.registry ?? agentRegistry)().conversation(id as `conversation_${string}`), origin, command.conversationId)
+        : origin };
     }
     if ((command.kind === "send" || command.kind === "steer" || command.kind === "inject" || command.kind === "answer") && byOperator) {
       dependencies.recordOperatorRequest?.(request, {
@@ -755,7 +758,14 @@ export async function handleRuntimeDiscard(
     }
     const registry = (dependencies.registry ?? agentRegistry)();
     const presentationOperationId = operation.receipt.presentationOperationId ?? operation.operationId;
-    const deliveryRecord = sendReceiptFor(registry.deliverySnapshotForOperation(presentationOperationId), presentationOperationId);
+    const snapshot = registry.deliverySnapshotForOperation(presentationOperationId);
+    const owner = snapshot.deliveryOperationOwners[presentationOperationId];
+    const origin = owner?.command.origin ?? Object.values(snapshot.heldDeliveries)
+      .find(row => row.command.operationId === presentationOperationId)?.command.origin;
+    if (!canRemoveMessage(teamActor(request), origin)) {
+      return NextResponse.json({ error: "only the author or owner may remove this message" }, { status: 403 });
+    }
+    const deliveryRecord = sendReceiptFor(snapshot, presentationOperationId);
     const settleDelivered = async () => {
       /* Off the loop; refused, the answer still reports the journal's
          delivery and the queue's projection or the sweep writes it. */

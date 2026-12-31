@@ -54,6 +54,8 @@ export interface NativeQueueProof {
   input: NativeQueueInput[];
 }
 export interface NativeQueueRecord {
+  /** Per-request projection only. Never accepted as authority. */
+  canRemoveHeld?: boolean;
   entryId: string;
   conversationId: string;
   binding: NativeQueueBinding;
@@ -70,6 +72,11 @@ export interface NativeQueueRecord {
   proof: NativeQueueProof | null;
   reason: string | null;
 }
+export function heldByDelegatus(entry: NativeQueueRecord): boolean {
+  return entry.state === "admitted" && !entry.nativeSubmissionId && !entry.proof && entry.dispatchedRevision === null
+    && entry.versions.find(version => version.revision === entry.revision)?.origin?.teammate === true;
+}
+
 export type NativeQueueTransition =
   | { phase: "prepared"; input: NativeQueueInput[]; binding?: NativeQueueBinding }
   | { phase: "seat-withdrawal"; reason: string }

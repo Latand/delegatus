@@ -983,6 +983,7 @@ export const RECEIPT_REASON_KEYS: Record<string, MessageKey> = {
   "turn-active": "receipt.human.turnActive",
   "busy-turn": "receipt.human.turnActive",
   "no-active-turn": "receipt.human.noTurn",
+  "message-author-access-lost": "receipt.human.authorAccessLost",
   "delivery-discarded": "receipt.human.discarded",
   /* A held send waits for the conversation's account switch; the server
      records why on the reservation and answers it on the receipt. */

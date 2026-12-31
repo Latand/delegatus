@@ -13,7 +13,9 @@ import { claimInstall, createInvite, redeemJoin } from "@/lib/team/members";
 import { MEMBER_COOKIE } from "@/lib/team/sessions";
 import { existingTeamStore, resetTeamStoreForTests, teamStore, teamStoreFile, TeamStore } from "@/lib/team/store";
 
-import { handleRuntimeCommand, type RuntimeHttpDependencies } from "./http";
+import { migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
+import { projectHostedRestart, runtimeJournalClient } from "./startupRecipient.fixture";
+import { handleRuntimeDiscard, handleRuntimeCommand, type RuntimeHttpDependencies } from "./http";
 
 /* The composer's send route and the team (sign-in-and-team §7.1): in team
    mode a person's message needs a member and is stamped with them against the
@@ -238,7 +240,7 @@ test.each((["send", "steer", "inject"] as const).flatMap(kind => [undefined, "sa
     await handleRuntimeCommand(request({ conversationId: "conversation_direct", text: id, idempotencyKey: id },
       { cookie: `${MEMBER_COOKIE}=${cookie}`, ...(site ? { "sec-fetch-site": site } : {}) }), kind, dependencies(enqueued));
   }
-  expect(enqueued.map(entry => entry.origin)).toEqual([{ kind: "operator", teammate: true }, { kind: "operator" }]);
+  expect(enqueued.map(entry => entry.origin)).toEqual([{ kind: "operator", teammate: true, teammateId: member.member.id }, { kind: "operator" }]);
 });
 
 test("a failed runtime authority write refuses before enqueue", async () => {
@@ -252,4 +254,29 @@ test("a failed runtime authority write refuses before enqueue", async () => {
     expect(enqueued).toEqual([]);
     expect((await response.json()).delivery).toBe("refused");
   } finally { write.mockRestore(); }
+});
+
+test("ordinary discard uses the author of the reserved command, ignoring a forged origin", async () => {
+  setCallerConversationResolverForTests(null);
+  const store = teamStore();
+  const owner = claimInstall(store, "Owner", DESKTOP);
+  const author = redeemJoin(store, createInvite(store, owner.member, null).code, "Author", DESKTOP);
+  const other = redeemJoin(store, createInvite(store, owner.member, null).code, "Peer", DESKTOP);
+  const f = migrationDeliveryFixture("claude");
+  try {
+    projectHostedRestart(f.journal, "claude", f.conversation.id, f.key.sessionId, f.root, f.conversation.generations.at(-1)!.path, "running");
+    const client = runtimeJournalClient(f.journal);
+    for (const [id, actor] of [["by-owner", owner], ["by-author", author]] as const) {
+      const origin = { kind: "operator", teammate: true, teammateId: author.member.id } as const;
+      f.registry.holdDelivery(f.conversation.id, id, id, "text", [], null, { operationId: id, origin });
+      f.journal.executeOperation({ kind: "send", text: id, idempotencyKey: id, operationId: id,
+        policy: "queue", conversationId: f.conversation.id, origin });
+      const discard = (cookie: string) => handleRuntimeDiscard(request({ origin }, { cookie: `${MEMBER_COOKIE}=${cookie}` }), id,
+        { ...dependencies([]), client: () => client, registry: () => f.registry, kick: () => {} });
+      expect((await discard(other.cookie)).status).toBe(403);
+      expect(f.journal.operationResult(id)?.receipt.status).toBe("queued");
+      expect((await discard(actor.cookie)).status).toBe(200);
+      expect(f.journal.operationResult(id)?.receipt.reason).toBe("delivery-discarded");
+    }
+  } finally { await f.cleanup(); }
 });

@@ -1,7 +1,7 @@
 import { projectSpelling } from "@/lib/displayNames";
 import type { Locale } from "@/lib/i18n/core";
 import { operatorLocale } from "@/lib/operator/settings";
-import { projectAliasResolver } from "@/lib/projects/aliases";
+import { projectAliasKeys, projectAliasResolver } from "@/lib/projects/aliases";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { distinctProjectLabels } from "@/lib/projects/projectName";
 import { conversationCatalogProjectsSnapshot, conversationCatalogReady, conversationCatalogSnapshot } from "@/lib/scanner/conversationCatalog";
@@ -79,6 +79,14 @@ function winningRow(canonical: string, rows: readonly StoredWorkspaceProject[]):
     || compareCodeUnits(a.addedAt, b.addedAt)
     || compareCodeUnits(a.project, b.project)
   ))[0]!;
+}
+
+/** The same winning placement as workspaceDirectory, without loading
+ * unrelated projects or the catalog for a single dispatch decision. */
+export function projectWorkspace(store: TeamStore, project: string): string | null {
+  const keys = projectAliasKeys(project);
+  const rows = store.workspacePlacements(keys);
+  return rows.length ? winningRow(keys[0]!, rows).workspaceId : null;
 }
 
 function rowsByProject(store: TeamStore, resolve: ProjectResolver, known: ReadonlySet<string>): Map<string, StoredWorkspaceProject[]> {

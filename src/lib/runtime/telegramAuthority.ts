@@ -84,12 +84,12 @@ export function admitAgentInput<T extends MessageOrigin | undefined>(lookup: Con
   let store: TeamStore | null;
   // An unreadable team store already withholds the connector everywhere.
   try { store = existingTeamStore(); } catch { return marked; }
-  const memberId = store && senderMember(lookup, origin, store);
+  const memberId = origin.teammate ? origin.teammateId : store && senderMember(lookup, origin, store);
   const target = targetId ? lookup(targetId)?.id : null;
   if (store && memberId && target && target !== lookup(origin.conversationId!)?.id && telegramWithheld(lookup, target, true)) {
     store.admitConversationMember(target, memberId);
   }
-  return marked;
+  return memberId && memberId !== UNREADABLE_SENDER ? { ...marked, teammateId: memberId } : marked;
 }
 
 /** Whether an input must stay out of Codex's own queue. Codex starts a retained
@@ -118,7 +118,7 @@ export function recordTurnInput(lookup: ConversationLookup, conversationId: stri
   const teammate = isTeammateInput(lookup, origin);
   if (!teammate && !(origin?.kind === "operator" || origin?.conversationId)) return;
   if (!teammate && !opensTurn && !(connector && telegramWithheld(lookup, conversationId, true))) return;
-  try { existingTeamStore()?.recordTurnInput(lookup(conversationId)!.id, teammate); }
+  try { existingTeamStore()?.recordTurnInput(lookup(conversationId)!.id, teammate, origin?.teammateId); }
   catch (error) { if (teammate) throw error; /* an uncleared record only withholds */ }
 }
 

@@ -1,5 +1,6 @@
 "use client";
 
+import { AUTHOR_ACCESS_LOST } from "@/lib/runtime/messageOrigin";
 import { useEffect, useRef, useState } from "react";
 
 import {
@@ -108,12 +109,13 @@ export interface NativeQueuePanelProps {
 /** The projection names a condition; this is where it becomes words, in the
     operator's own language. */
 function blockedText(blocked: NativeQueueBlocked, t: TFunction): string {
+  if (blocked.code === "refused" && blocked.detail === AUTHOR_ACCESS_LOST) return t("receipt.human.authorAccessLost");
+  if (blocked.code === "held") return t("queue.blocked.held");
   const reason = blocked.code === "busy" ? t("queue.blocked.busy")
     : blocked.code === "dispatched" ? t("queue.blocked.dispatched")
       : blocked.code === "delivered" ? t("queue.blocked.delivered")
         : blocked.code === "removed" ? t("queue.blocked.removed")
           : blocked.code === "withdrawn-running" ? t("queue.blocked.withdrawnRunning")
-            : blocked.code === "held" ? t("queue.blocked.held")
             : blocked.code === "unacknowledged" ? t("queue.blocked.unacknowledged")
               : blocked.code === "refused" ? t("queue.blocked.refused")
                 : t("queue.blocked.uncertain");
@@ -241,7 +243,7 @@ export function NativeQueuePanel({ view, error, thread, cardId, binding, unresol
       <header className="flex shrink-0 items-center gap-2 border-b border-border/60 px-2 py-1">
         <span className="text-caption font-medium text-secondary">{t("queue.title")}</span>
         <span data-testid="native-queue-count" className="text-caption text-muted">
-          {t("queue.count", { count: view.rows.length })}
+          {t("queue.count", { count: view.rows.filter(row => row.state !== "refused").length })}
         </span>
         <span className="flex-1" />
         {view.canStart ? (
@@ -414,7 +416,7 @@ export function NativeQueuePanel({ view, error, thread, cardId, binding, unresol
                 />
               </div>
             )}
-            <p data-testid="native-queue-row-status" className="mt-0.5 text-caption text-muted">
+            <p data-testid="native-queue-row-status" className={`mt-0.5 text-caption ${row.state === "refused" ? "text-danger" : "text-muted"}`}>
               {row.blocked
                 ? blockedText(row.blocked, t)
                 /* A WITHDRAWN ROW IS NOT WAITING FOR ANYTHING. Codex no longer
@@ -431,7 +433,7 @@ export function NativeQueuePanel({ view, error, thread, cardId, binding, unresol
                   A row that is finished, refused or unresolved is not going to
                   be dispatched, so saying which settings it would use is noise
                   on the one line the operator is reading for the reason. */}
-              {!row.blocked || row.blocked.code === "busy" || row.blocked.code === "held" || row.blocked.code === "unacknowledged"
+              {!row.blocked || row.blocked.code === "busy" || row.blocked.code === "unacknowledged"
                 ? <>{" · "}{profileText(row, thread, t)}</>
                 : null}
             </p>
