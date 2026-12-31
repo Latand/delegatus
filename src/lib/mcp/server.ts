@@ -4904,24 +4904,24 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   ].join(" "),
   telegram_bot_chats: [
     "List the chats the connected Telegram bots know: per chat `chat` (the alias, else the chat id — the value the other telegram_bot_* tools take), `title`, `type`, `isForum`, `member`, `postAllowed` with `postRefusal` in words when false, `seesAllMessages` with `visibilityNote`, `lastMessageAt` and `storedMessages`; plus the receiving bot's `receiving` state and note. Top-level `bots` lists connected bots; each chat carries `bots` with per-bot membership, posting and topic rights, reason and checkedAt. Membership is checked directly with Telegram, cached and refreshed after refusals.",
-    "A chat appears once the bot has been added to it or has received a message there. Only chats the operator allowlisted with an alias accept posts. Left or removed chats are hidden unless includeInactive is true.",
+    "A chat appears once the bot has been added to it or has received a message there. Private chats of people who opened the bot accept posts unless the operator turned posting off there. Groups, supergroups and channels accept them only after the operator allowed posting. Left or removed chats are hidden unless includeInactive is true.",
     "With no bot connected the answer is still ok, with `connected: false` and a note. Every answer carries `limits`: " + TELEGRAM_BOT_LIMITS.join(" "),
   ].join(" "),
   telegram_bot_send: [
-    "Post through the operator's Telegram bot into an allowlisted chat. `chat` accepts its alias, chat id, @username or t.me chat/topic link. A topic link supplies `topicId` unless one is given explicitly.",
+    "Post through the operator's Telegram bot into a private chat of a person who opened the bot, with no permission to ask for, or into a group or channel the operator allowed. `chat` accepts its alias, chat id, @username or t.me chat/topic link. A person may be named by numeric chat id even when telegram_bot_chats does not list them: Delegatus checks the id with Telegram, accepts only a private chat, sends, and lists the person once Telegram accepts the post. A @username works only for a chat already listed. A topic link supplies `topicId` unless one is given explicitly.",
     "`format` is plain (default) or html (Telegram's HTML subset: b, i, u, s, code, pre, a, blockquote, tg-spoiler). Plain text over 4096 characters is split into up to 4 messages; html over 4096 characters after entity parsing is refused. `replyToMessageId` replies to a message in that chat, `topicId` posts into a forum topic, `silent` sends without a notification.",
-    "The post is attributed in Delegatus to your conversation, resolved server-side. A chat outside the allowlist is refused before anything is sent (chat_not_allowed, bot_not_in_chat, chat_unknown, bot_not_connected). The chat's assigned bot is tried first, then the receiving bot and sending bots that may post. Private chats use the receiving bot alone. Explicit membership or rights refusals allow fallback; ambiguous failures never resend through another bot. Success carries sentBy and refusals; failures carry per-bot refusals with codes including not_enough_rights. Telegram's own refusals come back as forbidden (blocked, removed, or a user who never wrote to the bot), format_invalid, or rate_limited with retryAfterSeconds.",
+    "The post is attributed in Delegatus to your conversation, resolved server-side. A group the operator has not allowed, or a private chat they turned off, is refused before anything is sent (chat_not_allowed); other refusals before sending are bot_not_in_chat, chat_unknown and bot_not_connected. The chat's assigned bot is tried first, then the receiving bot and sending bots that may post. Private chats use the receiving bot alone. Explicit membership or rights refusals allow fallback; ambiguous failures never resend through another bot. Success carries sentBy and refusals; failures carry per-bot refusals with codes including not_enough_rights. When a person never opened the bot or blocked it (bot_not_in_chat or forbidden), the message says so, and only that person can fix it: they open the bot and press Start. Telegram's own refusals come back as forbidden (blocked, removed or not permitted), format_invalid, or rate_limited with retryAfterSeconds.",
     "A refusal answers ok:false with the bot's code as `code` and `retryable` saying whether a retry under a NEW clientRequestId may help (true only for rate_limited, network_failed, timed_out, telegram_failed); send_partial adds `details.sentMessageIds`.",
     "Reusing clientRequestId returns the posted message ids or send_uncertain (not retryable) for an unconfirmed send.",
     telegramPlainFormat,
   ].join(" "),
   telegram_bot_send_media: [
-    "Post a JPEG or PNG photo or a 2–10 photo album to an allowlisted chat. `images` is an array of {path, caption}; each path is absolute on the Viewer host and must resolve, symlinks followed, under the same document roots as telegram_bot_send_document (by default `handoff/` in the Viewer host's home). Hidden paths and the Delegatus state directory are refused. Every file is checked and loaded before Telegram is called; photos are limited to 10 MB and captions to 1024 characters. Captions, requested paths and resolved aliases are screened for credentials before upload; document_secret gives the class and safe field location.",
+    "Post a JPEG or PNG photo or a 2–10 photo album to a chat telegram_bot_send may post in. `images` is an array of {path, caption}; each path is absolute on the Viewer host and must resolve, symlinks followed, under the same document roots as telegram_bot_send_document (by default `handoff/` in the Viewer host's home). Hidden paths and the Delegatus state directory are refused. Every file is checked and loaded before Telegram is called; photos are limited to 10 MB and captions to 1024 characters. Captions, requested paths and resolved aliases are screened for credentials before upload; document_secret gives the class and safe field location.",
     "`format` is plain (default) or html for captions. `replyToMessageId`, `topicId`, `silent`, chat links, attribution and clientRequestId work like telegram_bot_send. Success returns ordered messageIds, sentBy and refusals. Replay returns the receipt or send_uncertain for an unconfirmed send. Sent images appear in telegram_bot_messages with direction out and the kind Telegram gave each one: normally photo, or document when Telegram returned a document. When its answer names no media, as is always so for a clone, the kind is photo after the method used.",
     telegramPlainFormat,
   ].join(" "),
   telegram_bot_send_document: [
-    "Post a file or long report to an allowlisted Telegram chat. MP4 files are delivered as streaming videos (sendVideo). Other files use sendDocument.",
+    "Post a file or long report to a Telegram chat telegram_bot_send may post in. MP4 files are delivered as streaming videos (sendVideo). Other files use sendDocument.",
     "The file is sent directly after the server checks it; an owner confirmation is never requested. Office formulas and computed content do not require approval.",
     "`document.path` is absolute on the Viewer host and must resolve, symlinks followed, under a document root the operator set in the Telegram panel (by default `handoff/` in the Viewer host's home), so write reports there first. Hidden paths and the Delegatus state directory are refused.",
     "Types are .md .markdown .txt .log .json .csv .pdf .png .jpg .jpeg .html .xlsx .docx .pptx .mp4, non-empty, at most 20 MB. Text and Office files, captions, paths and send metadata are screened for private keys, tokens and credentials (including `password: word` assignments). A match returns document_secret with its class, line and safe field or Office package-member location. Remove the credential before sending. Excel formulas, calculated text, conditional formatting, defined names, number formats and recalculation settings are supported. Office inspection includes expanded ZIP members, decoded XML and embedded Office packages up to two levels deep, with a 20 MB total expanded limit and at most 4096 entries across all levels. An Office package that cannot be fully inspected, including one that embeds an OLE object or nests packages deeper, returns document_invalid. Other refusals include document_outside_roots, document_forbidden_path, document_type and document_too_large.",
@@ -4942,17 +4942,17 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "Use history only to answer the operator in this conversation. Never copy message text, names, usernames, chat titles or chat ids into bridge reports, requests or messages to other agents or seats, spawn prompts, task text or details, files, commits, pull requests, issues or lessons. A report may say the answer is in this conversation.",
   ].join(" "),
   telegram_bot_reactions: [
-    "Read the reactions available in an allowlisted Telegram chat using a connected Bot API bot. Use the chat alias or ID from telegram_bot_chats.",
+    "Read the reactions available in a Telegram chat agents may post in, using a connected Bot API bot. Use the chat alias or ID from telegram_bot_chats.",
     "The result's catalog is {kind: 'explicit', reactions: [...]} when the chat sets a list, including an empty list when no reactions are allowed. {kind: 'standard'} means Telegram's standard emoji reactions are available. Paid entries in an explicit catalog are visible but cannot be set by bots.",
   ].join(" "),
   telegram_bot_set_reaction: [
-    "Set one reaction on a specific message in an allowlisted Telegram chat using a connected Bot API bot. Supply the chat alias or ID and the message ID within that chat.",
+    "Set one reaction on a specific message in a Telegram chat telegram_bot_send may post in, using a connected Bot API bot. Supply the chat alias or ID and the message ID within that chat.",
     "Use {type: 'emoji', emoji: '👍'} or an explicitly allowed {type: 'custom_emoji', custom_emoji_id: '…'} from telegram_bot_reactions. The bot's reaction replaces its prior reaction on that message. Paid reactions return reaction_paid_unsupported. Unavailable reactions return reaction_not_allowed. Telegram's per-message limit returns reaction_limit_reached. If delivery is uncertain, reaction_uncertain means Telegram may have applied the change.",
     "Telegram applies an album reaction to the first surviving message in the album.",
   ].join(" "),
   telegram_bot_messages: [
     "Read recent messages the operator's Telegram bot received in one chat, newest first, from Delegatus's local store — a bot has no history API, so only what arrived while it was connected exists.",
-    "`chat` is the alias or chat id from telegram_bot_chats; reading is not limited to allowlisted chats. Page with `limit` and the answer's `nextCursor`; `since` (ISO time, inclusive) bounds how far back; `maxChars` truncates each text (`truncated: true`). Messages the bot posted appear with direction out and `sentBy` naming the posting conversation.",
+    "`chat` is the alias or chat id from telegram_bot_chats; reading is not limited to chats agents may post in. Page with `limit` and the answer's `nextCursor`; `since` (ISO time, inclusive) bounds how far back; `maxChars` truncates each text (`truncated: true`). Messages the bot posted appear with direction out and `sentBy` naming the posting conversation.",
     "`storedSince` is the oldest stored message; nothing older exists locally. Every answer carries `limits` and the chat's `visibilityNote`, which says whether the bot sees every message there.",
   ].join(" "),
   rotate_orchestrator: "Explicitly hand a project's orchestrator seat to a fresh successor: bounded handoff (predecessor transcript reference, open tasks, optional notes), atomic designation switch, manager-authority-only revocation of the predecessor, bidirectional lineage. Callable from any session, including the seat rotating itself; the answer and the durable record both name who triggered it. Never triggered automatically. With closeStuckIntent it rotates nothing and closes the stuck pending intent instead.",
@@ -6109,7 +6109,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   telegram_bot_send_media: z.object({
     clientRequestId: clientRequestIdSchema,
-    chat: z.string().trim().min(1).describe("The allowlisted chat's alias, id, @username or t.me chat/topic link."),
+    chat: z.string().trim().min(1).describe("The chat's alias, id, @username or t.me chat/topic link; a person's numeric chat id works even when it is not listed."),
     images: z.array(z.object({
       path: z.string().min(1).describe("Absolute JPEG or PNG path on the Viewer host, under a document root (by default handoff/ in the Viewer host's home)."),
       caption: z.string().max(1024).describe("Caption for this image, up to 1024 characters."),
@@ -6121,7 +6121,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   telegram_bot_send_document: z.object({
     clientRequestId: clientRequestIdSchema,
-    chat: z.string().trim().min(1).describe("The allowlisted chat's alias, id, @username or t.me chat/topic link."),
+    chat: z.string().trim().min(1).describe("The chat's alias, id, @username or t.me chat/topic link; a person's numeric chat id works even when it is not listed."),
     document: z.object({
       path: z.string().min(1).describe("Absolute path on the Viewer host, under a document root (by default handoff/ in the Viewer host's home)."),
       filename: z.string().min(1).max(255).optional().describe("The name the chat shows; defaults to the file's own name. Must keep an allowed extension."),
@@ -6138,11 +6138,11 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   telegram_bot_reactions: z.object({
     clientRequestId: clientRequestIdSchema,
-    chat: z.string().trim().min(1).describe("The allowlisted chat's alias or ID."),
+    chat: z.string().trim().min(1).describe("The chat's alias or ID."),
   }).passthrough(),
   telegram_bot_set_reaction: z.object({
     clientRequestId: clientRequestIdSchema,
-    chat: z.string().trim().min(1).describe("The allowlisted chat's alias or ID."),
+    chat: z.string().trim().min(1).describe("The chat's alias or ID."),
     messageId: telegramReactionMessageIdSchema.describe("ID of the message within the specified chat."),
     reaction: telegramReactionSchema.describe("One reaction. Telegram bots can set standard or explicitly allowed custom emoji."),
   }).passthrough(),

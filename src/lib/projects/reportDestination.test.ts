@@ -17,7 +17,7 @@ process.env.LLV_STATE_DIR = SANDBOX;
 fs.writeFileSync(path.join(SANDBOX, "project-remotes.json"), JSON.stringify({ schemaVersion: 1, remotes: { "repo-with-github": "github.com/acme/widgets" } }));
 
 const { effectiveReportTelegram, reportHeaderName, reportTelegram, reportTelegramChoice, resetProjectSettingsForTests, setReportTelegram } = await import("./settings");
-const { projectReportOverview, withReportDestinations } = await import("./reportDestination");
+const { postableReportChats, projectReportOverview, withReportDestinations } = await import("./reportDestination");
 
 import type { TelegramBotChatView, TelegramBotStatusPayload } from "@/lib/telegram/bot/contracts";
 
@@ -123,4 +123,13 @@ test("a chosen chat that refuses posts keeps its reports line, marked refused", 
   expect(panel.chats[0]!.reports).toBeUndefined();
   const gone = withReportDestinations(status([chat({}), { ...lounge, member: false }]), [PROJECT]);
   expect(gone.chats[1]!.reports).toEqual([{ name: "Atlas", refused: true }]);
+});
+
+test("a private chat open to agents by default is no report destination until the operator sets it up", () => {
+  expect(postableReportChats([
+    { chat: "team-reports", type: "supergroup", alias: "team-reports", postAllowed: true },
+    { chat: "700000303", type: "private", alias: null, postAllowed: true },
+    { chat: "person-b", type: "private", alias: "person-b", postAllowed: true },
+    { chat: "person-c", type: "private", alias: "person-c", postAllowed: false },
+  ])).toEqual(["team-reports", "person-b"]);
 });
