@@ -411,6 +411,8 @@ test("MCP refuses a retired creator and its cross-project successor without retr
     const retired = await call("conversation_creator", request);
     expect(retired).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false });
     expect(JSON.stringify(retired)).not.toContain("conversation_successor");
+    expect(await call("conversation_creator", decision)).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false,
+      details: { status: 403 }, error: expect.stringContaining("target project's current seat") });
     expect(await call("conversation_successor", request)).toMatchObject({ ok: false, code: "delivery_refused", retryable: false,
       details: { status: 403 }, error: expect.stringContaining("operator") });
     expect(await call("conversation_successor", decision)).toMatchObject({ ok: false, code: "decision_refused", retryable: false,
@@ -430,6 +432,7 @@ test.each(["same", "other", "unseated", "designated later"] as const)("custody a
     expect(parked.stateDetail).toContain("creator seat was superseded");
     expect(parked.stateDetail).not.toContain("conversation_");
     if (shape === "same") {
+      expect(parked.stateDetail).toContain("Its successor holds the target project's seat");
       expect(await act("conversation_creator")).toMatchObject({ status: 403, retryable: false });
     } else {
       expect(parked.stateDetail).toContain("does not inherit");
@@ -450,6 +453,16 @@ test.each(["same", "other", "unseated", "designated later"] as const)("custody a
         error: expect.stringContaining("current designated seat") });
     }
     if (shape === "unseated") {
+      const answer = (clientRequestId: string) => rawPatchPipeline(parked.id, { ...decision, clientRequestId },
+        f.h.ports, agent("conversation_successor"));
+      savePipelines([{ ...parked, srcConversationId: "conversation_ordinary" }]);
+      const ordinary = await answer("answer-ordinary");
+      expect(ordinary.error).not.toContain("superseded");
+      expect(ordinary).toMatchObject({ status: 403, retryable: false, error: expect.stringContaining("original creator conversation may also act") });
+      savePipelines([{ ...parked, delivery: { ...parked.delivery!, target: { ...parked.delivery!.target, remote: "" } } }]);
+      expect(await answer("answer-no-remote")).toMatchObject({ status: 403, retryable: false,
+        error: expect.stringContaining("Publishing requires a delivery remote") });
+      savePipelines([parked]);
       damageStoredSeatRecord();
       expect(await act("conversation_successor")).toMatchObject({ status: 403, retryable: true,
         error: expect.stringContaining("status is unavailable") });
