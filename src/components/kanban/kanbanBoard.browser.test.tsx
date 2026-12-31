@@ -39566,8 +39566,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
       await glide();
       expect(await page.locator(LIST).evaluate((list) => getComputedStyle(list).scrollSnapType)).toStartWith("y");
     }],
-    /* A render during the glide starts the rows' animations anew: one more question of the same project, or another project selected. */
-    ...([["count", 0, 0], ["count", 40, 0], ["count", 100, 0], ["selection", 30, 0], ["count", 0, 69], ["count", 40, 69], ["count", 100, 69]] as const).map(([change, after, kept]): (typeof askCases)[number] => [`${kept ? "scrolled, the pointer over the list" : "at the top"}, a new ${change} ${after} ms into the glide`, async ({ ask, at, over, glide, whole, page }) => {
+    /* A render during the glide starts the rows' animations anew: one more question of the same project, or another project selected.
+       The time is that of the update; its render follows some 20 ms later. */
+    ...([["count", 0, 0], ["count", 40, 0], ["count", 80, 0], ["selection", 30, 0], ["count", 0, 69], ["count", 40, 69], ["count", 80, 69]] as const).map(([change, after, kept]): (typeof askCases)[number] => [`${kept ? "scrolled, the pointer over the list" : "at the top"}, a new ${change} ${after} ms into the glide`, async ({ ask, at, over, glide, whole, page }) => {
       if (kept) {
         await page.locator(LIST).evaluate((list, kept) => { list.scrollTop = kept; }, kept);
         await page.waitForTimeout(150);
@@ -39633,8 +39634,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
       const kept = await at();
       if (finger !== "still") expect(kept, "the finger scrolls the list").toBeGreaterThan(97);
       await ask(LOWEST);
-      /* Shorter than a long press, longer than the glide. */
-      await page.waitForTimeout(400);
+      /* A finger that has not moved opens the row's menu after half a second. */
+      if (finger === "still") await page.waitForTimeout(400);
+      else await glide();
       expect(await at(), "the finger down").toBe(kept);
       if (finger === "flicking") await drag(35, 90);
       await touch("touchEnd");
