@@ -1,5 +1,5 @@
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -24,7 +24,7 @@ process.env.LLV_STATE_DIR = path.join(SANDBOX, "state");
 process.env.LLV_CODEX_HOME = path.join(SANDBOX, "legacy");
 process.env.LLV_CLAUDE_HOME = path.join(SANDBOX, "legacy-claude");
 
-const { claudeEnvPrefix, freshSpecFor, resumeSpecFor, resumeSpecForSession, withSpawnCapability, prepareAgentPublicationSpec } = await import("./cli");
+const { claudeEnvPrefix, freshSpecFor, freshSpawnSpec, resumeSpecFor, resumeSpecForSession, withSpawnCapability, prepareAgentPublicationSpec } = await import("./cli");
 const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
 const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
 const { saveTelegramSession, telegramConnectorTokenPath, telegramSessionPath } = await import("@/lib/telegram/sessionStore");
@@ -518,7 +518,23 @@ test("finding 1: attach enumerates MCP servers at the RECORDED project cwd even 
   }
 });
 
-test("fresh and resumed tmux Codex fail closed when layered enumeration fails without user config", () => {
+function mcpProbe(binary: string, listing: string, table: unknown) {
+  fs.writeFileSync(binary, `#!${process.execPath}
+import { createInterface } from "node:readline";
+if (process.argv.includes("list")) { ${listing} }
+if (!process.argv.includes("features.plugins=false") || !process.argv.includes("app-server")) process.exit(2);
+for await (const line of createInterface({ input: process.stdin })) {
+  const request = JSON.parse(line);
+  if (!request.id) continue;
+  const config = { mcp_servers: ${JSON.stringify(table)} };
+  const result = request.method === "initialize" ? {} :
+    request.method === "config/read" && request.params.cwd === process.cwd() ? { config } : {};
+  console.log(JSON.stringify({ id: request.id, result }));
+}
+`, { mode: 0o700 });
+}
+
+test("fresh and resumed Codex recover project servers through config/read after a listing failure", async () => {
   const home = process.env.LLV_CODEX_HOME!;
   const cwd = path.join(SANDBOX, "codex-enumeration-failure");
   const binary = path.join(SANDBOX, "codex-mcp-list-no-user-failure");
@@ -527,20 +543,29 @@ test("fresh and resumed tmux Codex fail closed when layered enumeration fails wi
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.rmSync(path.join(home, "config.toml"), { force: true });
   fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd } }) + "\n");
-  fs.writeFileSync(binary, "#!/bin/sh\nexit 1\n");
-  fs.chmodSync(binary, 0o755);
+  mcpProbe(binary, 'console.error("Error: failed to load config private-value"); process.exit(9)', { viewer: {}, project: {} });
+  const warnings = spyOn(console, "warn").mockImplementation(() => {});
   const previousBinary = process.env.LLV_CODEX_BINARY;
   process.env.LLV_CODEX_BINARY = binary;
   try {
-    expect(() => freshSpecFor("codex", cwd, { codexHome: home })).toThrow("could not be enumerated safely");
-    expect(() => resumeSpecFor("codex-sessions", transcript)).toThrow("could not be enumerated safely");
+    const options = { codexHome: home, mcpServers: ["project"] };
+    for (const spec of [freshSpecFor("codex", cwd, options), await freshSpawnSpec("codex", cwd, options),
+      resumeSpecFor("codex-sessions", transcript, options)]) {
+      expect(spec?.command).toContain("mcp_servers.viewer.enabled=true");
+      expect(spec?.command).toContain("mcp_servers.project.enabled=false");
+    }
+    const log = warnings.mock.calls.flat().join(" ");
+    expect(log).toContain("exit=9");
+    expect(log).toContain("failed to load config");
+    expect(log).not.toContain("private-value");
   } finally {
+    warnings.mockRestore();
     if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
     else process.env.LLV_CODEX_BINARY = previousBinary;
   }
 });
 
-test("tmux Codex rejects invalid native enumeration even when user config is locally parseable", () => {
+test("invalid JSON uses all native layers and an unreadable second source never grants access", () => {
   const home = path.join(SANDBOX, "codex-mcp-invalid-native-output");
   const binary = path.join(SANDBOX, "codex-mcp-list-invalid-output");
   fs.mkdirSync(home, { recursive: true });
@@ -551,12 +576,15 @@ test("tmux Codex rejects invalid native enumeration even when user config is loc
     'command = "unrelated-mcp"',
     "",
   ].join("\n"));
-  fs.writeFileSync(binary, "#!/bin/sh\nprintf invalid-json\n");
-  fs.chmodSync(binary, 0o755);
+  mcpProbe(binary, 'console.log("banner []"); process.exit(0)', { viewer: {}, unrelated: {}, project: {} });
   const previousBinary = process.env.LLV_CODEX_BINARY;
   process.env.LLV_CODEX_BINARY = binary;
   try {
-    expect(() => freshSpecFor("codex", SANDBOX, { codexHome: home })).toThrow("could not be enumerated safely");
+    const command = freshSpecFor("codex", SANDBOX, { codexHome: home }).command;
+    expect(command).toContain("mcp_servers.project.enabled=false");
+    expect(command).toContain("mcp_servers.unrelated.enabled=false");
+    mcpProbe(binary, "process.exit(1)", null);
+    expect(() => freshSpecFor("codex", SANDBOX, { codexHome: home })).toThrow("Codex launch check failed");
   } finally {
     if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
     else process.env.LLV_CODEX_BINARY = previousBinary;

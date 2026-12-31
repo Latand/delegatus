@@ -41,11 +41,13 @@ export async function readCodexShellPolicy(binary: string, cwd: string, env: Nod
 }
 
 // Keep the bridge bundled with this release, including packaged MCP callers.
-const CODEX_POLICY_BRIDGE = String.raw`
+export const CODEX_POLICY_BRIDGE = String.raw`
 import { spawn } from "node:child_process";
 
 // Metadata only: no thread, account, model or turn requests are issued.
-const child = spawn(process.argv[1], [...process.argv.slice(2), "app-server"], {
+const mcp = process.argv[2] === "--mcp-names";
+const args = mcp ? ["-c", "features.plugins=false"] : process.argv.slice(2);
+const child = spawn(process.argv[1], [...args, "app-server"], {
   stdio: ["pipe", "pipe", "ignore"], detached: true,
 });
 const ownedPid = child.pid;
@@ -97,6 +99,7 @@ function signalOwned(signal) {
 }
 process.on("SIGTERM", () => { signalOwned("SIGTERM"); signalOwned("SIGKILL"); process.exit(1); });
 const timeout = setTimeout(() => {
+  process.exitCode = 124;
   rejectPending();
 }, 8_000);
 try {
@@ -104,10 +107,10 @@ try {
   child.stdin.write(JSON.stringify({ method: "initialized" }) + "\n");
   const result = await request("config/read", { cwd: process.cwd(), includeLayers: false });
   if (!result?.config || typeof result.config !== "object") throw failure();
-  const policy = result.config.shell_environment_policy ?? {};
+  const policy = mcp ? result.config.mcp_servers : result.config.shell_environment_policy ?? {};
   if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw failure();
-  process.stdout.write(JSON.stringify(policy));
-} catch { process.exitCode = 1; }
+  process.stdout.write(JSON.stringify(mcp ? Object.keys(policy) : policy));
+} catch { process.exitCode ||= 1; }
 finally {
   clearTimeout(timeout);
   child.stdin.end();

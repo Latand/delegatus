@@ -5,7 +5,7 @@ import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisi
 import type { LaunchedWorker } from "./launchedWorker";
 import { codexNativeToolPolicy } from "./operatorQuestionPolicy";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +15,7 @@ import { accountForSpawn, codexHomeOwningSessionPath, isManagedCodexHome } from 
 import { claudeProviderForHome, claudeProviderLauncherPath, claudeSettingsPath, claudeTranscriptOwnership, isManagedClaudeHome, legacyClaudeHome } from "@/lib/accounts/claude";
 import { homeDirectory } from "@/lib/platformHome";
 import { agentCodexPublicationArgs, agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
-import { readCodexShellPolicy } from "@/lib/git/codexShellPolicy";
+import { CODEX_POLICY_BRIDGE, readCodexShellPolicy } from "@/lib/git/codexShellPolicy";
 import { mcpHttpAccessToken, MCP_HTTP_ACCESS_ENV } from "@/lib/mcp/httpAccess";
 import { codexMemoryHookArgs, installCodexMemoryHook } from "@/lib/memory/hook";
 import { isUnderClaudeSubagentsDir } from "@/lib/scanner/claudeNative";
@@ -368,25 +368,89 @@ function normalizedMcpServers(value: readonly string[] | undefined): string[] {
   return grantedMcpServers(value);
 }
 
-function configuredCodexMcpServers(home: string, cwd: string): string[] {
-  const env = withoutOperatorCredentials({ ...process.env, CODEX_HOME: home });
-  // eslint-disable-next-line no-restricted-syntax -- Legacy terminal-launch MCP discovery invoked by serving launch controls.
-  const listed = spawnSync(resolveCodexBinary(), ["-c", "features.plugins=false", "mcp", "list", "--json"], {
-    cwd,
-    env,
-    encoding: "utf8",
-    timeout: 10_000,
-    maxBuffer: 2 * 1024 * 1024,
-  });
+type CodexFailure = "cli-missing" | "too-old" | "config" | "timeout" | "unavailable";
+
+export class CodexLaunchError extends Error {
+  constructor(readonly reason: CodexFailure) {
+    super(`Codex launch check failed (${reason})`);
+  }
+}
+
+type Probe = { stdout: string; stderr: string; status: number | null; signal?: string | null; code?: string };
+type RunProbe = (binary: string, args: string[]) => Promise<Probe>;
+
+function probeOptions(home: string, cwd: string) {
+  return { cwd, env: withoutOperatorCredentials({ ...process.env, CODEX_HOME: home }),
+    encoding: "utf8" as const, timeout: 10_000, maxBuffer: 2 * 1024 * 1024 };
+}
+
+// Retain only known diagnostic prefixes. Even the first line can contain
+// arbitrary TOML, credentials, command arguments or an absolute path.
+function diagnostic(result: Probe, bridge: boolean): CodexFailure {
+  const line = result.stderr?.split(/[\r\n]/, 1)[0] ?? "";
+  const prefix = line.match(/^(?:error: )?(?:unexpected argument|unrecognized subcommand|failed to load (?:bootstrap )?config(?:uration)?|error loading config|invalid config|TOML parse error)/i)?.[0];
+  const reason = result.code === "ENOENT" ? "cli-missing"
+    : result.code === "ETIMEDOUT" || (bridge && result.status === 124) ? "timeout"
+    : /unexpected argument|unrecognized subcommand/i.test(prefix ?? "") ? "too-old"
+    : prefix ? "config" : "unavailable";
+  console.warn(`[codex] ${bridge ? "config/read" : "mcp list"} exit=${result.status} signal=${result.signal ?? "-"} reason=${reason} stderr=${prefix ?? (line ? "[redacted]" : "[empty]")}`);
+  return reason;
+}
+
+function* discoverMcp(binary: string): Generator<[string, string[]], string[], Probe> {
+  const listed = yield [binary, ["-c", "features.plugins=false", "mcp", "list", "--json"]];
   if (listed.status === 0) {
     try {
-      const parsed = JSON.parse(listed.stdout) as unknown;
-      if (Array.isArray(parsed) && parsed.every((server) => server && typeof server === "object" && typeof (server as { name?: unknown }).name === "string")) {
-        return parsed.map((server) => (server as { name: string }).name);
+      const parsed: unknown = JSON.parse(listed.stdout);
+      if (Array.isArray(parsed) && parsed.every(server => typeof server?.name === "string" && server.name)) {
+        return parsed.map(server => server.name);
       }
-    } catch { /* fail closed below */ }
+    } catch { /* use the effective native config below */ }
   }
-  throw new Error("Codex MCP configuration could not be enumerated safely");
+  const reason = diagnostic(listed, false);
+  if (reason === "cli-missing") throw new CodexLaunchError(reason);
+  // A table override merges on recent Codex. Ask the same interpreter for
+  // all layers, including trusted project config, without opening a thread.
+  const read = yield [process.execPath, ["--eval", CODEX_POLICY_BRIDGE, binary, "--mcp-names"]];
+  if (read.status === 0) {
+    try {
+      const names: unknown = JSON.parse(read.stdout);
+      if (Array.isArray(names) && names.every(name => typeof name === "string" && name)) return names;
+    } catch { /* never infer an empty table */ }
+  }
+  const failure = diagnostic(read, true);
+  throw new CodexLaunchError(failure === "timeout" ? failure : reason);
+}
+
+function configuredCodexMcpServers(home: string, cwd: string): string[] {
+  const probe = discoverMcp(resolveCodexBinary());
+  let step = probe.next();
+  while (!step.done) {
+    // eslint-disable-next-line no-restricted-syntax -- Legacy synchronous terminal spec API only.
+    const result = spawnSync(...step.value, probeOptions(home, cwd));
+    step = probe.next({ ...result, code: (result.error as NodeJS.ErrnoException)?.code });
+  }
+  return step.value;
+}
+
+/** Serving spawn requests wait off-loop, before any launch reservation. */
+export async function freshSpawnSpec(engine: AgentEngine, cwd: string, options: FreshSpecOptions): Promise<ResumeSpec> {
+  if (engine !== "codex") return freshSpecFor(engine, cwd, options);
+  const settings = probeOptions(options.codexHome ?? accountForSpawn().home, cwd);
+  const run: RunProbe = (binary, args) => new Promise(resolve => {
+    execFile(binary, args, settings, (error, stdout, stderr) => resolve({
+      stdout, stderr, status: error ? typeof error.code === "number" ? error.code : null : 0,
+      signal: error?.signal, code: error?.killed ? "ETIMEDOUT" : typeof error?.code === "string" ? error.code : undefined,
+    }));
+  });
+  const probe = discoverMcp(resolveCodexBinary());
+  let step = probe.next();
+  while (!step.done) step = probe.next(await run(...step.value));
+  try { return buildFreshSpec(engine, cwd, options, step.value); }
+  catch (error) {
+    if (error instanceof Error && error.message.startsWith("Codex features could not be enumerated")) throw new CodexLaunchError("too-old");
+    throw error;
+  }
 }
 
 /** Terminal commands are persisted and become shell argv. Read the credential
@@ -423,9 +487,9 @@ function codexViewerMcpArgs(transport: "stdio" | "http", source: NodeJS.ProcessE
     .map(override => `-c ${shellQuote(override)}`).join(" ");
 }
 
-function codexMcpRuntimeOverrides(home: string, cwd: string, allowlist: readonly string[]): { overrides: string[]; viewerMcpArgs: string } {
+function codexMcpRuntimeOverrides(home: string, cwd: string, allowlist: readonly string[], names?: string[]): { overrides: string[]; viewerMcpArgs: string } {
   const enabled = new Set(allowlist);
-  const configured = configuredCodexMcpServers(home, cwd);
+  const configured = names ?? configuredCodexMcpServers(home, cwd);
   const overrides = [
     /* Plugin-contributed servers (computer-use, github, …) carry no
        `[mcp_servers.*]` block in config.toml, so a fabricated
@@ -462,6 +526,10 @@ export function effectiveClaudePermissionMode(
 
 /** Boot spec for a brand-new agent (no prior conversation) in a chosen directory. */
 export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpecOptions = {}): ResumeSpec {
+  return buildFreshSpec(engine, cwd, options);
+}
+
+function buildFreshSpec(engine: AgentEngine, cwd: string, options: FreshSpecOptions, names?: string[]): ResumeSpec {
   const mcpServers = normalizedMcpServers(options.mcpServers);
   if (engine === "claude") {
     /* A pre-chosen session id makes the transcript path knowable right at
@@ -612,7 +680,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
   const home = options.codexHome ?? accountForSpawn().home;
   args.push(...agentCodexPublicationArgs({}, process.env));
   if (isManagedCodexHome(home)) args.push("-c", "cli_auth_credentials_store=file");
-  const mcp = codexMcpRuntimeOverrides(home, cwd, mcpServers);
+  const mcp = codexMcpRuntimeOverrides(home, cwd, mcpServers, names);
   for (const override of mcp.overrides) args.push("-c", override);
   if (options.model) args.push("-m", options.model);
   if (options.effort) args.push("-c", `model_reasoning_effort=${options.effort}`);

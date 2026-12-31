@@ -41,7 +41,7 @@ import { pathAllowed } from "@/lib/scanner/roots";
 import { hasUserAuthoredMessage } from "@/lib/session/reader";
 import { resolveSpawnRole } from "@/lib/roles/registry";
 import { mappingRowRefusal, type LaunchRuntime } from "@/lib/roles/sizing";
-import { loadRoleDefinitionsOrDefaults } from "@/lib/roles/store";
+import { loadRoleDefinitionsOrDefaults, loadRoleOverrides, loadRoleRegistrySnapshot } from "@/lib/roles/store";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 import { derivedSpawnTitle } from "@/lib/title";
 import { telegramSetUp } from "@/lib/telegram/launchReadiness";
@@ -1380,13 +1380,28 @@ function legatusMandate(): string {
 }
 
 /** Explicit start uses the local service identity and the regular durable intent. */
-export function executeLegatusSeatRequest(rawBody: Record<string, unknown>, ownerCurrent: () => boolean,
+export async function executeLegatusSeatRequest(rawBody: Record<string, unknown>, ownerCurrent: () => boolean,
   dependencies: SeatCommandDependencies = productionSeatCommandDependencies): Promise<SeatCommandResult> {
   const error = "only the owner starts Legatus";
-  if (!ownerCurrent()) return Promise.resolve({ status: 403, body: { error, admission: "refused" } });
+  if (!ownerCurrent()) return { status: 403, body: { error, admission: "refused" } };
   const assertOwner = () => { if (!ownerCurrent()) throw new SeatOwnerRequired(error); };
-  return executeOrchestratorSeatRequest({ ...rawBody, project: ensureLegatusProject(),
-    mandate: text(rawBody.mandate) || legatusMandate() }, dependencies, null, { assertOwner });
+  const project = ensureLegatusProject();
+  const request = { ...rawBody, project, mandate: text(rawBody.mandate) || legatusMandate() };
+  const start = (body: Record<string, unknown>) => executeOrchestratorSeatRequest(body, dependencies, null, { assertOwner });
+  const result = await start(request);
+  // Only a fresh intent closed before reservation can switch engines. A
+  // pending replay or an uncertain launch must keep its original identity.
+  if (!result.body.codexFailure || result.body.admission !== "refused") return result;
+  const connected = await dependencies.engineReadiness?.("claude", project) === "connected";
+  if (!connected) return result;
+  if (!ownerCurrent()) return { status: 403, body: { error, admission: "refused" } };
+  if (rawBody.engine || rawBody.model || rawBody.accountId || loadRoleOverrides().overrides.legatus?.config?.engine
+    || loadRoleRegistrySnapshot(project).projectRows?.legatus) {
+    return { ...result, body: { ...result.body, offerClaude: true } };
+  }
+  const fallback = await start({ ...request, engine: "claude", model: defaultModelFor("claude"), effort: "high" });
+  return fallback.status >= 200 && fallback.status < 300
+    ? { ...fallback, body: { ...fallback.body, fallback: "claude" } } : fallback;
 }
 
 /** An install that predates the guide has run Delegatus before: it is never on a first run. A marker that cannot be read grants nothing. */
@@ -1762,6 +1777,7 @@ async function runOrchestratorSeatRequest(
       status: 409,
       body: {
         error, code: ENGINE_NOT_CONNECTED, details: engineNotConnectedDetails(refusal), seat: terminalized?.seat ?? null,
+        ...(legatus && checkedEngine === "codex" && terminalized ? { codexFailure: readiness } : {}),
         ...(begun.kind === "begun" ? { admission: "refused" } : {}),
       },
     };
@@ -1863,6 +1879,10 @@ async function runOrchestratorSeatRequest(
     const settlement = dependencies.launchSettlement({ launchId: launchId || null, clientRequestId });
     const terminalized = settlement.kind === "settled" || !refused && settlement.kind === "unknown" && !!begun.seat.intent.automaticReplacement
       ? null : failOrchestratorSeatIntent(project, clientRequestId, error, dependencies.now());
+    if (legatus && begun.kind === "begun" && terminalized && settlement.kind === "unreserved" && launchEngine === "codex"
+      && spawned.body.code === "codex_launch_check" && !launchId && !spawned.body.operationId && !spawned.body.actuation) {
+      return { status: 409, body: { error, codexFailure: spawned.body.reason, admission: "refused" } };
+    }
     return { status: spawned.status, body: { ...spawned.body, ...(refused ? { admission: "refused" } : {}), seat: terminalized?.seat ?? null } };
   }
   const activated = await activate({
