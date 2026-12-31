@@ -622,7 +622,7 @@ const server = http.createServer(async (request, response) => {
       result = method === "GET" ? await peer.GET(req, context) : method === "DELETE" ? await peer.DELETE(req, context) : await peer.POST(req, context);
     } else if (path === "/api/peer") result = peerRoot.GET(req);
     else if (path.startsWith("/api/peer/")) result = peerUnknown.GET(req);
-    else if (path === "/api/links") result = method === "GET" ? links.GET(req) : await links.POST(req);
+    else if (path === "/api/links") result = method === "GET" ? links.GET(req) : method === "PATCH" ? await links.PATCH(req) : await links.POST(req);
     else if (path === "/api/links/codes") result = method === "GET" ? codes.GET(req) : method === "DELETE" ? await codes.DELETE(req) : await codes.POST(req);
     else if (path === "/api/links/peers") result = method === "GET" ? peers.GET(req) : await peers.POST(req);
     else if (path.startsWith("/api/links/peers/")) {

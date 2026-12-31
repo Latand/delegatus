@@ -10,11 +10,11 @@ import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
 import type { BoardTask } from "@/lib/tasks/types";
 
-import { boardLinksRevision, remoteProjects } from "./boardLinks";
+import { boardLinksRevision, remoteProjects, seatCapability } from "./boardLinks";
 import { installPrefix } from "./stamp";
-import { linkFile, readGrants, readPeers, sharedProjects } from "./state";
+import { linkFile, readGrants, readPeers, sha, sharedProjects, type LegatusPermission } from "./state";
 
-export type LinkedPeer = { key: string; side: "peer" | "grant"; id: string; install: string; prefix: string; label: string; projects: ReadonlySet<string> };
+export type LinkedPeer = LegatusPermission & { key: string; side: "peer" | "grant"; id: string; install: string; prefix: string; label: string; projects: ReadonlySet<string> };
 export type LinkedContext = { self: { id: string; prefix: string } | null; all: ReadonlySet<string>; links: readonly LinkedPeer[]; labels: ReadonlyMap<string, string> };
 
 const EMPTY: LinkedContext = { self: null, all: new Set(), links: [], labels: new Map() };
@@ -54,12 +54,12 @@ export function linkedContext(): LinkedContext {
     labels.set(peer.install, peer.label);
     if (peer.state === "revoked") continue;
     const projects = new Set(remoteProjects(peer.id).map((project) => project.key).filter((key) => local.has(key)));
-    links.push({ key: `peer:${peer.id}`, side: "peer", id: peer.id, install: peer.install, prefix: installPrefix(peer.install), label: peer.label, projects });
+    links.push({ key: `peer:${peer.id}`, side: "peer", id: peer.id, install: peer.install, prefix: installPrefix(peer.install), label: peer.label, legatus: peer.legatus, legatusRevision: peer.legatusRevision, projects });
   }
   for (const grant of readGrants().grants) {
     if (!labels.has(grant.install)) labels.set(grant.install, grant.label);
     const projects = new Set(remoteProjects(grant.id).map((project) => project.key).filter((key) => local.has(key)));
-    links.push({ key: `grant:${grant.id}`, side: "grant", id: grant.id, install: grant.install, prefix: installPrefix(grant.install), label: grant.label, projects });
+    links.push({ key: `grant:${grant.id}`, side: "grant", id: grant.id, install: grant.install, prefix: installPrefix(grant.install), label: grant.label, legatus: grant.legatus, legatusRevision: grant.legatusRevision, projects });
   }
   const all = new Set(links.flatMap((link) => [...link.projects]));
   const context: LinkedContext = { self: installId ? { id: installId, prefix: installPrefix(installId) } : null, all, links, labels };
@@ -74,6 +74,16 @@ export function linkedPeer(side: "peer" | "grant", id: string): LinkedPeer | nul
 /** A new pairing with the same installation cannot inherit pending words. */
 export function seatMessageConnection(link: LinkedPeer): string {
   return link.side === "grant" ? link.key : `${link.key}:${readPeers().peers.find(peer => peer.id === link.id)?.grantId ?? "missing"}`;
+}
+
+/** Zero means never enabled. A negative revision withdraws permission. */
+export function permissionRevision(link: LegatusPermission) {
+  return link.legatus === true ? link.legatusRevision ?? 1 : -(link.legatusRevision ?? 0);
+}
+
+export function legatusConnection(link: LinkedPeer) {
+  const local = permissionRevision(link), remote = seatCapability(link.key)?.remotePermission ?? 0;
+  if (local > 0 && remote > 0) return sha(`${seatMessageConnection(link)}:${local}:${remote}`);
 }
 
 /** M.4: absent means this machine. */

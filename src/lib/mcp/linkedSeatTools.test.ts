@@ -49,7 +49,7 @@ const install = ["00112233", "4455", "4677", "8899", "aabbccddeeff"].join("-");
 const selfFile = path.join(process.env.LLV_STATE_DIR!, "links/self.json");
 const self = { v: 1, installId: selfId, label: "Here", publicUrl: null };
 atomicWrite(selfFile, self);
-atomicWrite(linkFile("peers"), { v: 1, peers: [{ id: install, install, grantId: randomUUID(), token: "fixture", label: "Other", url: "http://127.0.0.1:1", store: randomUUID(), state: "active", lastCall: Date.now(), error: null }] });
+atomicWrite(linkFile("peers"), { v: 1, peers: [{ legatus: true, id: install, install, grantId: randomUUID(), token: "fixture", label: "Other", url: "http://127.0.0.1:1", store: randomUUID(), state: "active", lastCall: Date.now(), error: null }] });
 updateRemoteProjects(install, [{ key: project.project, name: "widget" }], randomUUID());
 recordSeatMessages(`peer:${install}`, true);
 const caller = `conversation_${randomUUID()}`;
@@ -216,7 +216,7 @@ test("direct Legatus binds the install, recovers verbatim text after a lost resp
   expect(await send({ urgent: true, clientRequestId: "urgent" })).toMatchObject({ ok: false });
   expect(await send({ machine: "here", clientRequestId: "here" })).toMatchObject({ ok: false });
   expect(posts).toHaveLength(0);
-  recordSeatMessages("peer:" + install, true, true);
+  recordSeatMessages("peer:" + install, true, true, 1);
   try {
     await send();
     const replay = await send();

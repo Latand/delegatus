@@ -26,8 +26,8 @@ type State = {
   tailnetUrl?: string | null;
 };
 type SharedState = { shared: { v: 1; all: boolean; projects: string[] }; known: { key: string; name: string }[]; states: { id: string; label: string; projects: { key: string; name: string; state: string }[] }[] };
-type PeerState = { peers: { id: string; label: string; url: string; state: string; error: string | null; detail?: string | null; lastCall: number | null }[] };
-type GrantState = { grants: { id: string; label: string; created: number; requests: number; today: number; sevenDays: number; lastUsed: number | null; lastCall?: number | null; state?: string; error?: string | null; detail?: string | null }[] };
+type PeerState = { peers: { id: string; legatus?: boolean; label: string; url: string; state: string; error: string | null; detail?: string | null; lastCall: number | null }[] };
+type GrantState = { grants: { id: string; legatus?: boolean; label: string; created: number; requests: number; today: number; sevenDays: number; lastUsed: number | null; lastCall?: number | null; state?: string; error?: string | null; detail?: string | null }[] };
 type Role = "accept" | "connect";
 type CodeState = { id: string; expiresAt: number; wrongAttempts: number; used: boolean; burned: boolean };
 
@@ -310,6 +310,13 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   const snippetAddress = savedAddress ?? address;
   const noGrantsOrPeers = peers !== null && grants !== null && !peers.peers.length && !grants.grants.length;
   const hasLinks = Boolean(peers?.peers.length || grants?.grants.length);
+  const legatusSwitch = (side: "peer" | "grant", row: { id: string; legatus?: boolean }) => (
+    <label className="flex min-h-11 items-center gap-3 text-ui text-primary">
+      <input type="checkbox" role="switch" checked={row.legatus === true} disabled={busy}
+        onChange={(event) => void linkedAction("/api/links", "PATCH", { side, id: row.id, legatus: event.target.checked })} />
+      {t("links.legatus")}
+    </label>
+  );
   const connectedMachines = (
     <section className={`space-y-3 ${hasLinks ? "border-b pb-5" : "border-t pt-5"} border-border`} aria-label={t("links.connectedMachines")}>
       <h3 className="text-body font-semibold text-primary">{t("links.connectedMachines")}</h3>
@@ -321,9 +328,12 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
         <p className="text-muted">{peer.state === "revoked" ? t("links.revoked") : peer.url}</p>
         <SyncLine lastCall={peer.lastCall} failing={peer.state !== "active"} now={syncNow} />
         {peer.error ? <p className="mt-1 text-danger" data-linked-peer-error={peer.error}>{peerErrorMessage(t, peer.error, peer.label, peer.detail)}</p> : null}
+        {peer.state !== "revoked" && legatusSwitch("peer", peer)}
         <div className="mt-2 flex gap-2"><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/peers/${encodeURIComponent(peer.id)}`, "POST")} className="min-h-11 rounded-[8px] border border-border px-3 text-primary disabled:opacity-50">{t("links.syncNow")}</button><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/peers/${encodeURIComponent(peer.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3 text-primary">{t("links.remove")}</button></div>
       </div>)}
-      {grants?.grants.map((grant) => <div key={grant.id} data-linked-grant="" className="flex items-center justify-between gap-2 rounded-[8px] border border-border p-3 text-ui"><div><p>{t("links.grantRow", { name: grant.label })} · {t("links.counts", { today: grant.today, seven: grant.sevenDays })}</p><SyncLine lastCall={grant.lastCall ?? null} failing={Boolean(grant.error)} now={syncNow} />{grant.error ? <p className="mt-1 text-danger" data-linked-grant-error={grant.error}>{peerErrorMessage(t, grant.error, grant.label, grant.detail, "grant")}</p> : null}</div><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/grants?id=${encodeURIComponent(grant.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3">{t("links.revoke")}</button></div>)}
+      {grants?.grants.map((grant) => <div key={grant.id} data-linked-grant="" className="flex items-center justify-between gap-2 rounded-[8px] border border-border p-3 text-ui"><div><p>{t("links.grantRow", { name: grant.label })} · {t("links.counts", { today: grant.today, seven: grant.sevenDays })}</p><SyncLine lastCall={grant.lastCall ?? null} failing={Boolean(grant.error)} now={syncNow} />{grant.error ? <p className="mt-1 text-danger" data-linked-grant-error={grant.error}>{peerErrorMessage(t, grant.error, grant.label, grant.detail, "grant")}</p> : null}
+        {legatusSwitch("grant", grant)}
+      </div><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/grants?id=${encodeURIComponent(grant.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3">{t("links.revoke")}</button></div>)}
     </section>
   );
   return (

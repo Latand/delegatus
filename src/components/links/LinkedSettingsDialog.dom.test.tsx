@@ -394,6 +394,23 @@ test("each way a board exchange stops reads as its own sentence, naming the fiel
   setLocale("en");
 });
 
+test("each Legatus switch changes just its own connection and reads the saved value back", async () => {
+  const fx = serve({ status: 200, body: {} }, { peers: [peer()], grants: [grant({ legatus: true })] });
+  await mount();
+  const switches = () => [...document.querySelectorAll<HTMLInputElement>('[data-linked-settings] input[role="switch"]')];
+  expect(switches().map(input => input.checked)).toEqual([false, true]);
+  fx.fixture.peers = [peer({ legatus: true })];
+  await click(switches()[0]!);
+  expect(switches().map(input => input.checked)).toEqual([true, true]);
+  fx.fixture.grants = [grant({ legatus: false })];
+  await click(switches()[1]!);
+  expect(switches().map(input => input.checked)).toEqual([true, false]);
+  expect(fx.requests.filter(item => item.method === "PATCH")).toEqual([
+    { method: "PATCH", url: "/api/links", body: { side: "peer", id: "peer-1", legatus: true } },
+    { method: "PATCH", url: "/api/links", body: { side: "grant", id: "grant-1", legatus: false } },
+  ]);
+});
+
 test("everything that worked before still calls the same routes", async () => {
   const fx = serve({ status: 200, body: { code: "ABCDEF-GHJKM-NPQRS", expiresAt: Date.now() + 600_000 } },
     { links: { ...view("ok"), keyOn: false }, peers: [peer()], grants: [grant()], known: [{ key: "repo-1", name: "Board" }] });
@@ -410,7 +427,7 @@ test("everything that worked before still calls the same routes", async () => {
   expect(posted("POST", "/api/links/peers/peer-1").length).toBe(1);
   expect(posted("DELETE", "/api/links/peers/peer-1").length).toBe(1);
   expect(posted("DELETE", "/api/links/grants?id=grant-1").length).toBe(1);
-  await click(document.querySelector('label input[type="checkbox"]')!);
+  await click(document.querySelector('label input[type="checkbox"]:not([role="switch"])')!);
   expect(posted("PATCH", "/api/links/shared")).toEqual([{ all: true }]);
   await allow();
   await click(byText(en("links.cancelCode"))!);

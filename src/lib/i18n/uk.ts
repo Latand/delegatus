@@ -793,6 +793,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "links.peerName": "Назва на цій машині",
   "links.revoked": "Доступ відкликано",
   "links.syncWaiting": "Очікуємо успішної синхронізації",
+  "links.legatus": "Легати можуть писати один одному",
   "links.syncNow": "Синхронізувати",
   "links.syncedAgo": "Синхронізовано {ago}",
   "links.syncStale": "Остання успішна синхронізація {ago}",

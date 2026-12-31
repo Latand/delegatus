@@ -10159,7 +10159,7 @@ async function recoverSend(
       reason: "The 35-day seat-message history has expired. Check delivery manually on the destination before sending again; automatic resend is unsafe.",
       ids: {}, facts: found,
     };
-    if (found?.state === "not-delivered") return {
+    if (found?.state === "not-delivered" && !("operationId" in found)) return {
       outcome: "not-executed", evidence: "seat-message-admission-fence",
       reason: "The MCP-to-outbox hop did not admit this message. The old attempt is fenced; resend safely with the same clientRequestId.",
       ids: {}, facts: { ...found, nextAction: "retry-same-key" }, seatMessageFenced: true,

@@ -5,8 +5,7 @@ import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { statePath } from "@/lib/configDir";
-import { linkedContext, seatMessageConnection } from "@/lib/links/linked";
-import { sha } from "@/lib/links/state";
+import { legatusConnection, linkedContext } from "@/lib/links/linked";
 import { hasRequesterRelayCustody, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
 import { currentLegatusSeat, legatusConversationPrincipal, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
@@ -56,7 +55,7 @@ export function legatusDispatchAllowed(operation: string, origin: MessageOrigin 
   if (linked?.project === "legatus") {
     return origin?.kind === "agent" && origin.role === "legatus" && !!mainLegatusSeat(recipient)
       && linkedContext().links.some(link => link.install === linked.source?.installationId
-        && sha(seatMessageConnection(link)) === linked.connectionId);
+        && !!linked.connectionId && legatusConnection(link) === linked.connectionId);
   }
   // A journal retry has its own id but inherits the original sender's grant.
   for (let depth = 0; operation.startsWith("retry_"); depth++) {

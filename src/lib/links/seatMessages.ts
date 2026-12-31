@@ -7,7 +7,7 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import type { LinkedSeatOrigin } from "@/lib/runtime/messageOrigin";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature } from "@/lib/state/sqliteStateStore";
 import { peerSeatMessages, seatCapability, wasSeatLinkRevoked } from "./boardLinks";
-import { linkedContext, seatMessageConnection as connection, type LinkedPeer } from "./linked";
+import { legatusConnection, linkedContext, permissionRevision, seatMessageConnection as connection, type LinkedPeer } from "./linked";
 import { grantRows, peerRows } from "./protocol";
 import { readSelf } from "./self";
 import { sha, sharedProjects } from "./state";
@@ -16,6 +16,8 @@ import { deliverLinkedSeatMessage, linkedSeatAuthor, linkedSeatMessageLabel } fr
 import { linkStoreStep } from "./syncFailure";
 
 type Ack = { id: string; st: "accepted" | "refused"; code?: string };
+const DISABLED = "legatus_messages_disabled";
+const ENABLE_GUIDANCE = "Turn on “Legatus seats can write to each other” for this link in Linked installs on both machines.";
 const UPDATE_CODE = "peer_cannot_relay_legatus";
 // A v1 reader counts every outbound row without an ack against project
 // capacity. Give it a conservative local receipt. Only the matching generation
@@ -24,7 +26,7 @@ type DirectPending = { st: "unknown"; code: typeof UPDATE_CODE; linkKey: string;
 export type SeatMessage = { id: string; p: string; at: number; k: string; t: string };
 export type SeatMessagePart = { v: 1; out?: SeatMessage[]; ack?: Ack[] };
 type SeatMessageAuthor = { installationId: string; seatEpoch: number };
-type SeatMessageExchange = { sm: SeatMessagePart; smAuthors?: Record<string, SeatMessageAuthor>; smMore?: true };
+type SeatMessageExchange = { sm: SeatMessagePart; smAuthors?: Record<string, SeatMessageAuthor>; smMore?: true; smTo?: number };
 type Row = { key: string; dir: "out" | "in"; id: string; link: string; connection: string; p: string; at: number; k: string;
   t?: string; ackPending?: boolean; digest: string; sentAt?: number; ack?: Ack | DirectPending; receivedAt?: number; prelude?: string;
   sender?: SeatMessageAuthor; linkedSeat?: LinkedSeatOrigin;
@@ -130,8 +132,15 @@ export function seatMessageMachineAddress(link: LinkedPeer): string {
 function messageProject(project: string) {
   return project === "legatus" ? project : canonicalProject(project);
 }
+function generationFor(link: LinkedPeer, capability = seatCapability(link.key)) {
+  const local = permissionRevision(link);
+  if (capability?.legatus && local > 0 && (capability.remotePermission ?? 0) > 0)
+    return `${capability.legatus}:${local}:${capability.remotePermission}`;
+}
 function requireLegatusGeneration(link: LinkedPeer) {
-  return seatCapability(link.key)?.legatus ?? refuse(UPDATE_CODE, `Update Delegatus on ${link.label} to receive messages for Legatus.`);
+  const capability = seatCapability(link.key);
+  if (!capability?.legatus) refuse(UPDATE_CODE, `Update Delegatus on ${link.label} to receive messages for Legatus.`);
+  return generationFor(link, capability) ?? refuse(DISABLED, ENABLE_GUIDANCE);
 }
 
 function awaitingAnswer(row: Row, generation: string | undefined): boolean {
@@ -147,9 +156,18 @@ function eligible(row: Row, link: LinkedPeer, generation: string | undefined, of
 }
 
 function disposition(row: Row) {
+  if (row.p === "legatus" && row.ack?.st === "refused" && row.ack.code === DISABLED)
+    return { state: "not-delivered", code: DISABLED, reason: ENABLE_GUIDANCE, duplicateRisk: false };
   if (row.ack && row.ack.st !== "unknown") return { state: row.ack.st, ...(row.ack.code ? { code: row.ack.code } : {}) };
-  if (row.p === "legatus" && !awaitingAnswer(row, row.ack && seatCapability(row.ack.linkKey)?.legatus)) {
+  if (row.p === "legatus") {
+    const pending = row.ack;
+    const link = linkedContext().links.find(item => item.key === pending?.linkKey && item.install === row.link);
+    if (!link || connection(link) !== row.connection) return;
+    const capability = seatCapability(link.key);
+    if (awaitingAnswer(row, generationFor(link, capability))) return;
     const offered = row.sentAt !== undefined;
+    if (capability?.legatus && pending?.generation.startsWith(capability.legatus + ":"))
+      return { state: offered ? "unknown" : "not-delivered", code: DISABLED, duplicateRisk: offered, reason: ENABLE_GUIDANCE };
     return { state: offered ? "unknown" : "refused", code: UPDATE_CODE, duplicateRisk: offered,
       reason: "This link lost Legatus support. Update Delegatus on both machines." +
         (offered ? " Verify delivery there before sending again." : " This message was never offered.") };
@@ -181,7 +199,7 @@ export function queueSeatMessage(link: LinkedPeer, project: string, text: string
     const connectionKey = connection(link);
     const direct: DirectPending | undefined = p === "legatus"
       ? { st: "unknown", code: UPDATE_CODE, linkKey: link.key, generation: requireLegatusGeneration(link) } : undefined;
-    const generation = direct?.generation ?? seatCapability(link.key)?.legatus;
+    const generation = direct?.generation ?? generationFor(link);
     const waiting = all.filter(row => Date.now() - row.at <= 30 * DAY && awaitingAnswer(row, generation)
       && (row.p !== "legatus" || row.connection === connectionKey));
     if (waiting.length >= SEAT_BACKLOG) refuse("message_backlog", `${SEAT_BACKLOG} messages to ${link.label} are still waiting.`);
@@ -251,9 +269,10 @@ export function messagesPending(id: string, offered?: ReadonlySet<string>): bool
   const link = linkedContext().links.find(link => link.side === "peer" && link.id === id);
   if (!link) return false;
   const capability = seatCapability(link.key);
+  const generation = generationFor(link, capability);
   return !!capability && rows().some(row => row.dir === "in"
     ? row.ackPending && (row.st === "accepted" || row.st === "refused") && row.link === link.install && row.connection === connection(link)
-    : eligible(row, link, capability.legatus, offered));
+    : eligible(row, link, generation, offered));
 }
 
 /** The envelope is strict. Invalid individual rows with a valid id get a refusal. */
@@ -278,7 +297,7 @@ function readSeatMessageAuthor(value: unknown): SeatMessageAuthor | undefined {
     && Number.isSafeInteger(seatEpoch) && seatEpoch > 0) return { installationId, seatEpoch };
 }
 
-export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, authors?: unknown, legatus = false): number {
+export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, authors?: unknown, legatus = false, targetRevision?: unknown): number {
   if (!part.out?.length && !part.ack?.length) return 0;
   const newMessages = (part.out ?? []).filter(message => !rows().some(row => row.key === `in:${link.install}:${message.id}`));
   const today = rows().filter(row => row.dir === "in" && row.link === link.install && (row.receivedAt ?? 0) >= Date.now() - DAY).length;
@@ -297,13 +316,14 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
     const sender = OBJECT(authors) && Object.hasOwn(authors, message.id) ? readSeatMessageAuthor(authors[message.id]) : undefined;
     const verified = sender && sender.installationId === link.install && sender.installationId !== self;
     const malformed = !validMessage(message, link.projects, legatus) || (message.p === "legatus" && !verified);
-    const code = malformed ? "malformed" : Date.now() - message.at > 30 * DAY ? "expired" : message.at > Date.now() + 3_600_000 ? "malformed" : null;
+    const proof = message.p === "legatus" && targetRevision === permissionRevision(link) ? legatusConnection(link) : undefined;
+    const code = malformed ? "malformed" : message.p === "legatus" && !proof ? DISABLED : Date.now() - message.at > 30 * DAY ? "expired" : message.at > Date.now() + 3_600_000 ? "malformed" : null;
     const display = message.p === "legatus" ? "Legatus" : sharedProjects().find(project => project.key === message.p)?.name ?? "";
     const connectionKey = connection(link);
     const installationLabel = linkedSeatMessageLabel(link.label, "Linked machine");
     const linkedSeat: LinkedSeatOrigin = {
       project: message.p, installationLabel, decisionScope: "foreign-only",
-      ...(message.p === "legatus" ? { connectionId: sha(connectionKey) } : {}),
+      ...(proof ? { connectionId: proof } : {}),
       ...(verified ? { source: { ...sender, seatId: message.k } } : {}),
     };
     collection(true)!.boundedPatch(2, tx => {
@@ -341,7 +361,7 @@ export function replyExclusions(input: unknown): ReadonlySet<string> | undefined
 export function seatMessagesPart(link: LinkedPeer | null, legatus = false, offered?: ReadonlySet<string>): SeatMessageExchange {
   const capability = link && seatCapability(link.key);
   if (!link || !capability) return { sm: { v: 1 } };
-  const generation = legatus ? capability.legatus : undefined;
+  const generation = legatus ? generationFor(link, capability) : undefined;
   const all = rows();
   const candidates = all.filter(row => eligible(row, link, generation, offered))
     .sort((a, b) => (a.sentAt ?? 0) - (b.sentAt ?? 0) || a.at - b.at || a.id.localeCompare(b.id));
@@ -367,7 +387,7 @@ export function seatMessagesPart(link: LinkedPeer | null, legatus = false, offer
       const row = tx.get(`in:${link.install}:${item.id}`);
       if (row?.ackPending) { row.ackPending = false; tx.put(row); }
     }
-    const liveGeneration = generation && seatCapability(link.key)?.legatus;
+    const liveGeneration = generation && generationFor(link);
     for (const row of mark) {
       const held = tx.get(row.key);
       if (!held || held.id !== row.id || !eligible(held, link, liveGeneration, offered)) {
@@ -383,6 +403,7 @@ export function seatMessagesPart(link: LinkedPeer | null, legatus = false, offer
   // exchange fields. Only export authors for messages in this page.
   const authors = pending.flatMap(row => row.sender ? [[row.id, row.sender] as const] : []);
   return { sm: { v: 1, ...(out.length ? { out } : {}), ...(ack.length ? { ack } : {}) },
+    ...(pending.some(row => row.p === "legatus") ? { smTo: capability.remotePermission } : {}),
     ...(legatus && more ? { smMore: true as const } : {}),
     ...(authors.length ? { smAuthors: Object.fromEntries(authors) } : {}) };
 }
@@ -406,6 +427,8 @@ export async function drainSeatMessages(link: LinkedPeer): Promise<void> {
       const admissionGuard = () => {
         const live = linkedContext().links.find(current => current.key === link.key && current.install === link.install && connection(current) === held.connection);
         if (!live) throw new DeliveryAdmissionRefusedError("link_revoked");
+        if (held.p === "legatus" && (!held.linkedSeat?.connectionId || legatusConnection(live) !== held.linkedSeat.connectionId))
+          throw new DeliveryAdmissionRefusedError(DISABLED);
         if (held.p !== "legatus" && !live.projects.has(held.p)) throw new DeliveryAdmissionRefusedError("project_not_linked");
       };
       const author = linkedSeatMessageLabel(held.prelude ?? "", "Shared project on linked machine");

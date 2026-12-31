@@ -2683,6 +2683,22 @@ advertises support can a sender include `p: "legatus"` in the same
 `sm.out` as shared `repo-…` rows, using the same `smAuthors`, acknowledgements,
 outbox and `seatmsg_` receipts.
 
+In Linked installs, the owner turns on **Legatus seats can write to each
+other** for that connection on both machines. Only an authenticated owner
+in the browser can change it. The caller stores the optional boolean
+`legatus` on its link and the other machine on its grant. Missing means off.
+Project messages and boards work independently of this permission.
+
+A change increments `legatusRevision`. Sync announces a positive revision
+for on and a negative one for off in `lg` until echoed in `lgAck`. Idle
+calls carry neither field. A direct page names the intended recipient
+revision in `smTo`. Each end checks its own permission and binds waiting
+letters to both revisions. Switching off invalidates them even if the owner
+switches back on before the next sync. The sender learns about a remote
+change at sync. A new send gets `legatus_messages_disabled` with directions
+to the switch. An unsent letter or a proved refusal gets `not-delivered`.
+An unanswered offer remains uncertain until its receipt arrives.
+
 The two addresses share 20 waiting messages and 200 admissions per day.
 Each sync skips IDs it already offered before applying the ten-row and
 byte limits. For replies, v9 sends up to 20 IDs in `smSeen` and follows

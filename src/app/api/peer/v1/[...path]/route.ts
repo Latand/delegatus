@@ -4,7 +4,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { authorizePeer, incomingSync, markGrantSync, pairIncoming, probePair, revokeGrant, sharedDigest } from "@/lib/links/protocol";
 import { supportsLinkedLegatus } from "@/lib/links/taskWire";
 import { drainSeatMessages, replyExclusions, seatMessagesPart, SeatMessageRefusal } from "@/lib/links/seatMessages";
-import { linkedPeer } from "@/lib/links/linked";
+import { permissionExchange } from "@/lib/links/boardLinks";
+import { linkedPeer, permissionRevision } from "@/lib/links/linked";
 import { readSelf } from "@/lib/links/self";
 import { sharedProjects, usedGrant } from "@/lib/links/state";
 import { unauthorizedPeer } from "@/lib/links/peerResponse";
@@ -125,6 +126,13 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
           return seatMessagesPart(live?.install === freshLink.install ? live : null, direct, direct ? replyExclusions(input) : undefined);
         }, () => { waited = true; }) : { sm: { v: 1 } };
         Object.assign(result.body, seatExchange);
+        if (supportsLinkedLegatus(body.taskWireVersion)) {
+          const live = linkedPeer("grant", current.id);
+          if (!live) return unauthorized();
+          const remote = (input as { lg?: unknown }).lg;
+          const local = permissionRevision(live);
+          if (local || remote) Object.assign(result.body, permissionExchange(live.key, local, remote));
+        }
         // A wait for the store yields: the answer leaves only while the grant
         // and the sharing it was built under still hold.
         if (waited) {

@@ -9,8 +9,8 @@ import { ensureSelf } from "./self";
 import { findPeer, grantRows, markPeerCall, peerRows, putPeer, remoteProjects, removePeer, sharedDigest, updateRemoteProjects } from "./protocol";
 import { isSharedProject, readPeers, sharedProjects, type Link, type SharedProject } from "./state";
 import { LOOPBACK_PROBE_HOSTS } from "@/runtime-host/deploymentProxy";
-import { ownBoardStoreId, recordSeatMessages } from "./boardLinks";
-import { linkedContext, linkedPeer } from "./linked";
+import { ownBoardStoreId, permissionExchange, recordSeatMessages } from "./boardLinks";
+import { linkedContext, linkedPeer, permissionRevision } from "./linked";
 import { forgetTaskExchange, taskExchange, TaskSyncError } from "./taskExchange";
 import { BOARD_SYNC_VERSION, supportsLinkedLegatus } from "./taskWire";
 import { acceptAgents, agentCursors, agentPart, decodeCursor, dropAgents, encodeCursor } from "./agentFeed";
@@ -201,6 +201,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
     let publicationCalls = 0;
     // Each sync confirms the current lists before exporting queued words.
     let messagesAgreed = false, legatus = false;
+    let acknowledgePermission: unknown;
     for (let calls = 0; calls < MAX_SYNC_CALLS; calls++) {
       stillLinked();
       // A prior delivery can wait for the runtime host. Build every wire part
@@ -236,12 +237,13 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
         ? await linkStoreStep("seat-part", () => { stillLinked(); return seatMessagesPart(linkedPeer("peer", id), legatus, offeredMessages); })
         : { sm: { v: 1 } };
       const { sm } = seatExchange;
-      stillLinked();
+      const permission = permissionRevision(stillLinked());
       if (sharedDigest(sharedProjects()) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
       const pushAgents = outboundAgents && ("rows" in outboundAgents || "reset" in outboundAgents) ? outboundAgents : null;
       const push = pushAgents ? { ...(taskParts.push ?? {}), agents: pushAgents } : taskParts.push;
       for (const message of sm.out ?? []) offeredMessages.add(message.id);
       const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, ...seatExchange, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: BOARD_SYNC_VERSION,
+        ...(permission || acknowledgePermission ? permissionExchange(`peer:${id}`, permission, acknowledgePermission) : {}),
         ...(legatus && receivedMessages ? { smSeen: [...receivedMessages] } : {}),
         ...(batch ? { shared: batch, index: sent, total: local.length } : {}),
         ...(remoteTotal !== null ? { want: received.length } : {}), ...taskParts,
@@ -285,12 +287,13 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       legatus = supportsLinkedLegatus(answer.body.taskWireVersion);
       const messages = answer.body.sm as SeatMessagePart | undefined;
       let replyMore = false;
-      await linkStoreStep("seat-capability", () => { stillLinked(); recordSeatMessages(`peer:${id}`, messages !== undefined, legatus); });
+      await linkStoreStep("seat-capability", () => { stillLinked(); recordSeatMessages(`peer:${id}`, messages !== undefined, legatus, answer.body.lg, answer.body.lgAck); });
+      acknowledgePermission = legatus ? answer.body.lg : undefined;
       if (messages !== undefined) {
         messageMoved += await linkStoreStep("seat-messages", () => {
           stillLinked();
           const link = linkedPeer("peer", id);
-          return link ? acceptSeatMessages(link, messages, answer.body.smAuthors, legatus) : 0;
+          return link ? acceptSeatMessages(link, messages, answer.body.smAuthors, legatus, answer.body.smTo) : 0;
         });
         if (legatus && messages.out?.length) {
           receivedMessages ??= new Set();
@@ -397,7 +400,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       const linkedAfter = new Set(remote.map((project) => project.key).filter((key) => localKeys.has(key)));
       const linkedSame = linkedAfter.size === linked.size && [...linkedAfter].every((key) => linked.has(key));
       // A word the peer holds without answering waits for the next sync.
-      if (!send && remoteTotal === null && answer.body.s === remoteHash && answer.body.need !== true && (!linked.size || !exchange?.pending()) && !agentMore && !publicationMore && !replyMore && !messagesPending(id, offeredMessages) && (linkedSame || !exchange)) break;
+      if (!send && remoteTotal === null && answer.body.s === remoteHash && answer.body.need !== true && (!linked.size || !exchange?.pending()) && !agentMore && !publicationMore && !replyMore && !(calls === 0 && acknowledgePermission) && !messagesPending(id, offeredMessages) && (linkedSame || !exchange)) break;
       agentMore = false;
       if (calls === MAX_SYNC_CALLS - 1) {
         // Cursors are saved page by page, so a long sync resumes where it

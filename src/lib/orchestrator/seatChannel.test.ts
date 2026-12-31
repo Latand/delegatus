@@ -1023,17 +1023,18 @@ test("seat inbox revocation composes with channel, owner and epoch reconciliatio
   expect(runtime.successor!.delivered).toHaveLength(2);
 }, { pauseDeliveryQueue: true }));
 
-for (const rotate of [false, true]) for (const revoke of [false, true]) {
+for (const rotate of [false, true]) for (const revoke of [false, true, "disable"] as const) {
   test(`linked Legatus rechecks the original link before a queued turn, rotate=${rotate}, revoked=${revoke}`, async () => fixture(async (runtime, ports) => {
     const { writePeers, sha } = await import("@/lib/links/state");
     const project = ensureLegatusProject();
     designate(runtime, false, project);
     const install = ["11223344", "5566", "4777", "8899", "000000000033"].join("-");
-    const peer = { id: install, install, label: "Other", grantId: "grant-one", token: "fixture", state: "active" as const,
+    const peer = { id: install, install, legatus: true, label: "Other", grantId: "grant-one", token: "fixture", state: "active" as const,
       lastCall: Date.parse(AT), error: null, url: "http://127.0.0.1:1", store: "fixture" };
     writePeers({ v: 1, peers: [peer] });
+    (await import("@/lib/links/boardLinks")).recordSeatMessages("peer:" + install, true, true, 1);
     const linkedSeat = { project: "legatus", decisionScope: "foreign-only" as const, installationLabel: peer.label,
-      connectionId: sha("peer:" + install + ":" + peer.grantId),
+      connectionId: sha("peer:" + install + ":" + peer.grantId + ":1:1"),
       source: { installationId: install, seatEpoch: 1, seatId: "0123456789abcdef" } };
     const origin: MessageOrigin = { kind: "agent", role: "legatus", project: "Legatus on Other", linkedSeat };
     const sent = await ports.enqueue({ conversationId: runtime.conversationId, path: runtime.artifactPath, clientMessageId: "peer:fixture:waiting",
@@ -1042,7 +1043,8 @@ for (const rotate of [false, true]) for (const revoke of [false, true]) {
     const operation = sent.operationId;
     await waitFor(() => readDeliveryProgress([operation]).get(operation)?.waitReason === "awaiting-turn", 2000);
     expect(legatusDispatchAllowed(operation, origin, runtime.conversationId)).toBe(true);
-    if (revoke) writePeers({ v: 1, peers: [{ ...peer, grantId: "replacement" }] });
+    if (revoke === "disable") writePeers({ v: 1, peers: [{ ...peer, legatus: false }] });
+    else if (revoke) writePeers({ v: 1, peers: [{ ...peer, grantId: "replacement" }] });
     if (rotate) {
       designate(runtime, true, project);
       const revocation = orchestratorRevocations().at(-1)!;
