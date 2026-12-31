@@ -67,7 +67,7 @@ export function legacyRequesterId(targetId: string): string {
   return `earlier-switch-${targetId}`;
 }
 
-export function earlierSwitchEntry(relay: Pick<PairedRelay, "pairedAt">, target: RelayTargetSettings): TrustedRequesterEntry | null {
+export function earlierSwitchEntry(relay: Pick<PairedRelay, "pairedAt">, target: RelayTargetSettings): z.infer<typeof pairedEntry> | null {
   if (target.ownerTier !== true || target.requesters !== undefined) return null;
   return { id: legacyRequesterId(target.id), kind: "paired-owner", project: canonicalRelayProject(target.project),
     label: "Paired owner", addedAt: relay.pairedAt, source: "earlier-switch" };
