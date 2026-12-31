@@ -1051,7 +1051,10 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     const project = remapProject(resolveCatalogAlias(manual.project, projectAliases.aliases));
     projectDisplayNames[project] = manual.displayName;
     const entry = byProject.get(project);
-    if (entry) entry.registered = true;
+    if (entry) {
+      entry.registered = true;
+      entry.displayName = manual.displayName;
+    }
   }
   const presentation = projectPresentationSnapshot();
   const presentedCatalogProjects = new Set<string>();

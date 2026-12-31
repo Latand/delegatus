@@ -407,7 +407,7 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
       <div data-row-menu-page={page}>
         {backRow}
         <div className="flex flex-col gap-1.5 px-2 pb-1.5 pt-0.5">
-          <p data-row-menu-question="" className="text-[12px] font-bold leading-4 text-primary">
+          <p data-row-menu-question="" className="[overflow-wrap:anywhere] text-[12px] font-bold leading-4 text-primary">
             {deleting ? deletion.title : t("rail.row.archiveTitle", { name: target.name })}
           </p>
           {deleting && !deletion.plan ? (

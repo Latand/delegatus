@@ -1081,7 +1081,7 @@ test("the header retries a failed read and confirms an empty project", async () 
   let body: unknown;
   globalThis.fetch = (async (input, init) => {
     if (String(input).startsWith("/api/conversations?")) return ++reads === 1
-      ? new Response(null, { status: 503 }) : Response.json({ items: [], nextCursor: null });
+      ? new Response(null, { status: 503 }) : Response.json({ revision: "seen", items: [], nextCursor: null });
     if (String(input) === "/api/log/project-delete") {
       body = JSON.parse(String(init?.body));
       return Response.json({ ok: true, deleted: 0 });
@@ -1100,6 +1100,6 @@ test("the header retries a failed read and confirms an empty project", async () 
     expect(text(menu)).not.toContain(en["trash.projectLoadFailed"]);
     click(menu.querySelector("[data-row-menu-confirm='delete']"));
     await settle();
-    expect(body).toEqual({ project: PROJECT, paths: [] });
+    expect(body).toEqual({ project: PROJECT, revision: "seen", paths: [] });
   } finally { globalThis.fetch = previous; }
 });

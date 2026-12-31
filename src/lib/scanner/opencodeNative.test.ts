@@ -552,7 +552,7 @@ test("project delete submits and removes only the ordinary transcript in a mixed
   const created = createManualProject("Clay", repoA);
   if (!created.ok) throw new Error(created.code);
   const file = claudeTranscript("deletable");
-  // Exercise the real recursive cleanup with the database in the companion.
+  // Exercise companion cleanup with the database in the companion.
   const companion = file.slice(0, -".jsonl".length);
   fs.mkdirSync(companion);
   const originalDatabase = database;
@@ -583,7 +583,7 @@ test("project delete submits and removes only the ordinary transcript in a mixed
     return deleteProject(new NextRequest(url, { ...init, headers, signal: init.signal ?? undefined }));
   };
   const proposal = await loadProjectConversations(project, fetcher);
-  expect(proposal).toEqual({ paths: [file], retained: [native.path] });
+  expect(proposal).toEqual({ revision: expect.any(String), paths: [file], retained: [native.path] });
   expect(projectCurationSnapshot().manualProjects).toContainEqual(created.entry);
   expect(await deleteProjectFiles(project, proposal, fetcher)).toEqual({ ok: true });
   expect(projectCurationSnapshot().manualProjects).not.toContainEqual(created.entry);
@@ -888,7 +888,10 @@ test("a workspace member can remove their empty registration and cannot remove a
   const outside = createManualProject("Outside", path.join(root, "outside"), new Set(), { createMissingRoot: true });
   if (!inside.ok || !outside.ok) throw new Error("creation failed");
   const { request } = workspaceRequests(inside.entry.project);
-  const remove = (project: string) => deleteProject(request("/api/log/project-delete", { project, paths: [] }));
+  const remove = async (project: string) => {
+    const { revision } = await (await getConversations(request("/api/conversations?deletion=1&project=" + project))).json();
+    return deleteProject(request("/api/log/project-delete", { project, paths: [], revision }));
+  };
   expect((await remove(outside.entry.project)).status).toBe(403);
   expect((await remove(inside.entry.project)).status).toBe(200);
   expect(projectCurationSnapshot().manualProjects).toEqual([outside.entry]);
@@ -900,9 +903,10 @@ test("a registered OpenCode project retains its native conversation and refuses 
   if (!created.ok) throw new Error(created.code);
   const { project } = created.entry;
   const native = (await conversationPage({ project })).items.find(row => row.engine === "opencode")!;
+  const { revision } = await (await getConversations(new Request("http://localhost/api/conversations?deletion=1&project=" + project))).json();
   const post = (retained: string[]) => deleteProject(new NextRequest("http://localhost/api/log/project-delete", {
     method: "POST", headers: { host: "localhost", origin: "http://localhost", "content-type": "application/json" },
-    body: JSON.stringify({ project, paths: [], retained }),
+    body: JSON.stringify({ project, revision, paths: [], retained }),
   }));
   expect((await post([])).status).toBe(409);
   expect(projectCurationSnapshot().manualProjects).toContainEqual(created.entry);

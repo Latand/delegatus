@@ -164,7 +164,7 @@ export function ProjectActionsSheetBody({ target, view, rights, actions, loaded,
       <div data-row-menu-page={page}>
         {back}
         <div className="flex flex-col gap-1 px-4 pb-2 pt-1">
-          <p data-row-menu-question="" className="text-body font-semibold text-primary">{deleting ? deletion.title : t("rail.row.archiveTitle", { name: target.name })}</p>
+          <p data-row-menu-question="" className="[overflow-wrap:anywhere] text-body font-semibold text-primary">{deleting ? deletion.title : t("rail.row.archiveTitle", { name: target.name })}</p>
           {deleting && !deletion.plan ? (
             deletion.counting ? <p className="text-label text-muted">{t("rail.row.counting")}</p> : null
           ) : (

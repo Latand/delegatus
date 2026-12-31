@@ -1,4 +1,4 @@
-import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { requestWorkspaceScope, filterWorkspaceRows, workspaceDenied, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { compareConversationCatalogEntries, continueConversationSearch, conversationCatalogEntry, scopeConversationCatalog, catalogEntryToFileEntry, conversationCatalogReady, conversationCatalogSnapshot, ExpiredConversationCatalogCursorError, loadConversationCatalogPage, type ConversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { conversationSearchProjection } from "@/lib/scanner/conversationSearchProjection";
 import { searchTextForTranscript } from "@/lib/scanner/describe";
@@ -7,6 +7,10 @@ import { refreshFileCatalogMembership } from "@/lib/scanner/scanCache";
 import { overlayConversationLineage } from "@/lib/agent/lineageMarkers";
 import { deputyConversationRefs } from "@/lib/orchestrator/deputies";
 import { overlaySessionProjects, overlaySessionTitles, searchSessionTitleProjector, sessionProjectProjection } from "@/lib/session/titleProjection";
+import { projectAliasKeys } from "@/lib/projects/aliases";
+import { projectRemoval } from "@/lib/projects/curation";
+import { isDeletableProjectTranscript } from "@/lib/scanner/deleteSafety";
+import { deletionRevision } from "../log/project-delete/revision";
 import { cleanTitle } from "@/lib/title";
 
 export const runtime = "nodejs";
@@ -104,6 +108,7 @@ async function workspaceGET(request: Request): Promise<Response> {
   };
   try {
     let page;
+    let revision: string | null = null;
     let projectTotal: number | undefined;
     if (options.cursor) {
       // The cursor owns its frozen ordering; do not rehydrate the corpus for
@@ -133,6 +138,19 @@ async function workspaceGET(request: Request): Promise<Response> {
       overlaySessionProjects(projectEntries);
       const projectByPath = new Map(projectEntries.map((entry) => [entry.path, entry.project]));
       const projected = filterWorkspaceRows(scope, source.map((entry) => ({ ...entry, project: projectByPath.get(entry.path) ?? entry.project })));
+      // Resolve only after checking both original and registry ownership.
+      // Never let an alias grant access to an otherwise hidden transcript.
+      if (options.project) {
+        const keys = projectAliasKeys(options.project);
+        const members = new Set(keys);
+        for (const entry of projected) if (members.has(entry.project)) entry.project = options.project;
+        if (url.searchParams.get("deletion") === "1") {
+          if (scope && keys.some(key => !scope.canAct(key))) return workspaceDenied();
+          const targets = projected.filter(entry => entry.project === options.project && isDeletableProjectTranscript(entry));
+          revision = await deletionRevision(projectRemoval(keys).revision, targets.map(entry => entry.path));
+          if (!revision) return Response.json({ error: "conversation changed" }, { status: 409 });
+        }
+      }
       page = await loadConversationCatalogPage(projected, options, undefined, hydrateSearchText);
       overlaySessionTitles(page.items);
     }
@@ -146,6 +164,7 @@ async function workspaceGET(request: Request): Promise<Response> {
     if (shown.length !== page.items.length) page = { ...page, items: shown, total: Math.max(0, page.total - (page.items.length - shown.length)) };
     return Response.json({
       ...page,
+      ...(revision ? { revision } : {}),
       // Conversations started since the last completed scan may be missing.
       ...(catalogRefreshing ? { catalogRefreshing } : {}),
       // Lets a caller tell an empty search from an unknown project without a

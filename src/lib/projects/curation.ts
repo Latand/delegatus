@@ -1,4 +1,5 @@
 import { projectCurationStore, readProjectDocument } from "./persistence";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -42,6 +43,7 @@ export type CreateProjectFailure =
   | "MKDIR_FAILED"
   | "DUPLICATE_PROJECT"
   | "DUPLICATE_NAME"
+  | "WORKSPACE_CONFLICT"
   | "STORE_ERROR";
 
 export interface CreateProjectOptions {
@@ -53,6 +55,8 @@ export interface CreateProjectOptions {
       the route always passes them, so what can be created is exactly what can
       be offered (issue #1223). */
   allowedRoots?: readonly string[];
+  /** Owner binding an existing folder. Checked with the final identity before writing. */
+  admitPlacement?: (project: string) => boolean;
   projectStart?: { id: string; assertCurrent(): void; nameReservation?: { scope: string; key: string } };
 }
 
@@ -118,6 +122,7 @@ export function projectRemoval(keys: readonly string[]) {
   const reservations = starts.size ? Object.entries(readSnapshot().startNames)
     .filter(([, held]) => starts.get(held.project) === held.operationId) : [];
   return {
+    revision: JSON.stringify(registrations),
     registered: registrations.some(({ row }) => row !== null),
     commit() {
       return projectCurationStore.patchRows(file, keys.length * 4 + reservations.length * 2, tx => {
@@ -223,6 +228,9 @@ export function createManualProject(
     return projectCurationStore.patchRows<CreateProjectResult>(curationFile(), options.projectStart?.nameReservation ? 4 : 2, tx => {
       const rowKey = `manual:${identity.project}`;
       if (existingProjects.has(identity.project) || tx.get(rowKey)) return { ok: false, code: "DUPLICATE_PROJECT", message: "a project with this identity already exists" };
+      if (options.admitPlacement && !options.admitPlacement(identity.project)) {
+        return { ok: false, code: "WORKSPACE_CONFLICT", message: "workspace access denied" };
+      }
       options.projectStart?.assertCurrent();
       const reservation = options.projectStart?.nameReservation;
       const reservationKey = reservation && `start-name:${reservation.scope}:${reservation.key}`;
@@ -232,7 +240,7 @@ export function createManualProject(
           return { ok: false, code: "DUPLICATE_NAME", message: "a project with this name is already registered in the selected scope" };
         tx.put({ key: reservationKey, value: { project: identity.project, operationId: options.projectStart!.id } });
       }
-      tx.put({ key: rowKey, value: { entry, order: Date.now(), ...(options.projectStart ? { projectStartId: options.projectStart.id } : {}) } });
+      tx.put({ key: rowKey, value: { entry, registrationId: randomUUID(), order: Date.now(), ...(options.projectStart ? { projectStartId: options.projectStart.id } : {}) } });
       return { ok: true, entry };
     });
   } catch (error) {

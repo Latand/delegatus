@@ -3,6 +3,9 @@ import fs from "node:fs/promises";
 
 import { NextRequest, NextResponse } from "next/server";
 
+import { agentRegistry } from "@/lib/agent/registry";
+import { processIdentityMayRun } from "@/lib/processIdentity";
+import { forgetProjectPresentation } from "@/lib/projects/presentation";
 import { seatProjectNow } from "@/lib/orchestrator/seatProjectIdentity";
 import { readOrchestratorSeatStore } from "@/lib/orchestrator/seatStore";
 import { projectAliasKeys } from "@/lib/projects/aliases";
@@ -14,12 +17,12 @@ import { isDeletableProjectTranscript, ownerTranscriptMayExist, transcriptDeleti
 import { projectForCwd } from "@/lib/scanner/describe";
 import { removeProjectTranscriptsFromDisk } from "@/lib/scanner/deleteTranscript";
 import { refreshConversationCatalog } from "@/lib/scanner/discover";
-import { agentProcesses } from "@/lib/scanner/process";
+import { agentProcesses, projectAgentCwds, writingHolders } from "@/lib/scanner/process";
 import { pathAllowed } from "@/lib/scanner/roots";
 import { claudeSubagentOwnerPath, transcriptProcessMayBeRunning } from "@/lib/scanner/transcripts";
 import { overlaySessionProjects } from "@/lib/session/titleProjection";
-import type { ApiError } from "@/lib/types";
 
+import { deletionRevision } from "./revision";
 import { projectDeletionMembershipMatches } from "./membership";
 
 export const runtime = "nodejs";
@@ -27,7 +30,7 @@ export const dynamic = "force-dynamic";
 
 const MAX_PROJECT_PATHS = 10_000;
 
-async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true; deleted: number } | ApiError>> {
+async function workspacePOST(req: NextRequest): Promise<NextResponse> {
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
   let body: unknown;
@@ -37,6 +40,7 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
     return NextResponse.json({ error: "invalid request" }, { status: 400 });
   }
   const project = (body as { project?: unknown } | null)?.project;
+  const revision = (body as { revision?: unknown } | null)?.revision;
   const paths = (body as { paths?: unknown } | null)?.paths;
   const retained = (body as { retained?: unknown } | null)?.retained ?? [];
   const validPaths = (value: unknown): value is string[] => Array.isArray(value) && value.length <= MAX_PROJECT_PATHS
@@ -64,7 +68,13 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
       || Object.values(file.seats).some(seat => members.has(seatProjectNow(seat)))) {
       return NextResponse.json({ error: "remove the project orchestrator first", code: "PROJECT_SEAT" }, { status: 409 });
     }
-    if (agentProcesses(true).some(proc => proc.cwd && members.has(projectForCwd(proc.cwd) ?? ""))) return active();
+    const inProject = (cwd: string) => members.has(projectForCwd(cwd) ?? "");
+    const registry = agentRegistry();
+    if (projectAgentCwds().some(inProject)
+      || registry.openSpawnReceipts().some(row => members.has(row.explicitProject ?? row.launchProfile.project ?? "") || inProject(row.cwd))
+      || registry.agentStateProcessEntries().some(row => row.structuredHost?.process
+        && (members.has(row.launchProfile?.project ?? "") || inProject(row.cwd))
+        && processIdentityMayRun(row.structuredHost.process))) return active();
   }
 
   // An incomplete discovery leaves the previous catalog published. It cannot
@@ -83,12 +93,13 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
   const refusal = guard();
   if (refusal) return refusal;
   const removal = projectRemoval(keys);
-  if (!targets.length && !removal.registered) return changed();
+  if (typeof revision !== "string" || (!targets.length && !removal.registered)) return changed();
   if (!await checkMembership(targets)) return changed();
   for (const target of targets) {
     const stat = await fs.stat(target).catch(() => null);
     if (!stat?.isFile() || !pathAllowed(target)) return NextResponse.json({ error: "path not allowed" }, { status: 403 });
   }
+  if (await deletionRevision(removal.revision, targets) !== revision) return changed();
   // Recheck the process and owner evidence at staging, including a project
   // whose only sessions are read-only. Only ordinary paths reach disk cleanup.
   for (let pass = 0; pass < 2; pass++) {
@@ -115,18 +126,34 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
       if (blocker) return NextResponse.json({ error: blocker, code: "PROJECT_ACTIVE" }, { status: 409 });
     }
   }
-  const blocked = guard();
+  function finalGuard() {
+    return guard() ?? (projectRemoval(keys).revision !== removal.revision ? changed() : undefined);
+  }
+  const blocked = finalGuard();
   if (blocked) return blocked;
   try {
     if (targets.length) {
-      await removeProjectTranscriptsFromDisk(targets);
-      // Publish the new membership before an immediate create in the same folder.
-      if (!await checkMembership([])) return changed();
-      const last = guard();
-      if (last) return last;
+      await removeProjectTranscriptsFromDisk(targets, undefined, async staged => {
+        // Until this callback succeeds every rename is reversible. Check the
+        // actual files moved, including a replacement racing the first rename.
+        if (!await checkMembership([])) throw changed();
+        if (await deletionRevision(removal.revision, targets, staged) !== revision) throw changed();
+        if (writingHolders(staged.values(), true).size) throw active();
+        const last = finalGuard();
+        if (last) throw last;
+      });
     }
-    if (!removal.commit()) return changed();
-  } catch {
+    const committed = removal.registered && !keep.size
+      ? forgetProjectPresentation(keys, removal.commit) : removal.commit();
+    if (!committed) {
+      if (!targets.length) return changed();
+      throw new Error("project registration changed during cleanup");
+    }
+  } catch (error) {
+    if (error instanceof NextResponse) {
+      if (targets.length) await refreshConversationCatalog();
+      return error;
+    }
     return NextResponse.json({ error: "could not delete project" }, { status: 500 });
   }
   return NextResponse.json({ ok: true as const, deleted: targets.length, projects: keys });

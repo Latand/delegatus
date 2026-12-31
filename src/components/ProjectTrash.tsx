@@ -28,20 +28,25 @@ function gotoOverview() {
 type ProjectDeleteFetcher = (input: string, init?: RequestInit) => Promise<Response>;
 
 interface DeletionPlan {
+  revision: string;
   paths: string[];
   retained: string[];
 }
 
 export async function loadProjectConversations(project: string, fetcher: ProjectDeleteFetcher = fetch): Promise<DeletionPlan> {
-  const plan: DeletionPlan = { paths: [], retained: [] };
+  const plan: DeletionPlan = { paths: [], retained: [], revision: "" };
   const cursors = new Set<string>();
   let cursor: string | null = null;
   do {
-    const params = new URLSearchParams({ project, limit: "100" });
+    const params = new URLSearchParams({ project, limit: "100", deletion: "1" });
     if (cursor) params.set("cursor", cursor);
     const response = await fetcher(`/api/conversations?${params}`);
     if (!response.ok) throw new Error(`conversation catalog request failed: ${response.status}`);
-    const page = await response.json() as { items?: FileEntry[]; nextCursor?: string | null };
+    const page = await response.json() as { revision?: string; items?: FileEntry[]; nextCursor?: string | null };
+    if (!cursor) {
+      if (!page.revision || typeof page.revision !== "string") throw new Error("missing deletion revision");
+      plan.revision = page.revision;
+    }
     if (!Array.isArray(page.items)) throw new Error("conversation catalog response is invalid");
     for (const item of page.items) {
       if (!item.path) throw new Error("conversation path is missing");
@@ -54,12 +59,12 @@ export async function loadProjectConversations(project: string, fetcher: Project
   return plan;
 }
 
-export async function deleteProjectFiles(project: string, { paths, retained }: DeletionPlan, fetcher: ProjectDeleteFetcher = fetch): Promise<ProjectActionResult> {
+export async function deleteProjectFiles(project: string, { paths, retained, revision }: DeletionPlan, fetcher: ProjectDeleteFetcher = fetch): Promise<ProjectActionResult> {
   try {
     const response = await fetcher("/api/log/project-delete", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ project, paths, ...(retained.length ? { retained } : {}) }),
+      body: JSON.stringify({ project, paths, revision, ...(retained.length ? { retained } : {}) }),
     });
     const result = await response.json() as { ok?: boolean; code?: string; projects?: string[] };
     if (!response.ok || !result.ok) return { ok: false, code: result.code ?? null };
@@ -294,7 +299,7 @@ export function DeleteProjectButton({ project, name, files, available, rowClassN
   };
   return (
     <div className="flex flex-col gap-1.5 whitespace-normal px-2 py-1 text-[12px] leading-4">
-      <strong className="break-words">{deletion.title}</strong>
+      <strong className="[overflow-wrap:anywhere]">{deletion.title}</strong>
       {deletion.counting ? t("rail.row.counting") : deletion.plan ? deletion.body : null}
       {deletion.retry || error ? <p role="alert" className="text-danger">{error ?? t("trash.projectLoadFailed")}</p> : null}
       <div className="flex justify-end gap-2 font-semibold">
