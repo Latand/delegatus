@@ -1,8 +1,8 @@
 import { TASK_PRIORITIES, type TaskPriority } from "./types";
 
 /**
- * When each priority fits, one line each. Rendered into the create_task and
- * update_task descriptions so both say the same thing.
+ * When each priority fits, one line each. Rendered into the create_task
+ * description; update_task's field points at it.
  */
 export const TASK_PRIORITY_RULE: readonly { priority: TaskPriority; when: string }[] = [
   { priority: "high", when: "take it before anything else in the Inbox: something broken for the operator, a blocker for other work, or asked for as urgent" },
@@ -10,7 +10,7 @@ export const TASK_PRIORITY_RULE: readonly { priority: TaskPriority; when: string
   { priority: "low", when: "worth doing when nothing else waits: a nice-to-have, a cleanup, an idea to keep" },
 ];
 
-/** The rule as one sentence, the form both tool descriptions carry. */
+/** The rule as one sentence, the form the tool description carries. */
 export function renderTaskPriorityRule(): string {
   return `\`priority\` orders the Inbox, high first and low last; the other columns keep their order. ${TASK_PRIORITY_RULE.map(({ priority, when }) => `${priority} = ${when}`).join("; ")}.`;
 }

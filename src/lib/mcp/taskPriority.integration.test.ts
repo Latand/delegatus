@@ -132,13 +132,12 @@ test("the in-memory list filters and answers priority the same way", async () =>
   expect((await list({ priority: "normal" })).map((row) => row.id)).toEqual(["t-normal"]);
 });
 
-test("both task tools say when to use each level, and list_tasks names the filter", async () => {
+test("both task tools offer the three levels, and create_task says when to use each", async () => {
   const p = await protocol();
   try {
     const { tools } = await p.client.listTools();
     const describe = (name: string) => tools.find((tool) => tool.name === name)!;
     expect(describe("create_task").description).toContain(renderTaskPriorityRule());
-    expect(describe("update_task").description).toContain(renderTaskPriorityRule());
     const property = (name: string, field: string) => (describe(name).inputSchema.properties as Record<string, { description?: string; enum?: string[] }>)[field];
     expect(property("create_task", "priority")?.description).toContain("high, normal, low");
     expect(property("update_task", "priority")?.enum).toEqual(["high", "normal", "low"]);
