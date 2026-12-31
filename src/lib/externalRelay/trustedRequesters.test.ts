@@ -775,6 +775,8 @@ test("two owner chats keep their launch, seat and late delivery rights across pr
     const current = readRelayStore().relays[0]!;
     const raw = request(id);
     raw.chat = { key: `fixture_chat_key_${chat}`, type: chat };
+    raw.input.respond_to = raw.input.conversation[0]!.id = id;
+    if (tier === "requester") raw.input.conversation[0]!.reply_to = "during_group";
     if (tier === "owner") {
       raw.input.requester.is_owner = true;
       raw.input.requester.key = raw.input.conversation[0]!.author.key = "owner";
