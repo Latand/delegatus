@@ -5,7 +5,8 @@ import { captureProcessIdentity, processIdentityMayRun } from "@/lib/processIden
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { RuntimeJournal } from "@/runtime-host/journal";
-import { runControllerStopReadLane } from "./controllerStopRead";
+import { PIPELINE_CONTROLLER_MAX_JOBS } from "./controllerJobs";
+import { pipelineStopReadLanes, runControllerStopReadLane, settlePipelineStopReadLanes } from "./controllerStopRead";
 import { create, defaultPipelinePorts, engineModule, expect, fs, harness, loadPipelines, patchPipeline, path, savePipelines, test, tickPipelines } from "./engine.fixture";
 
 /* Issue #4789: the usage guard suspends an attempt whose launch reserved its
@@ -79,7 +80,9 @@ async function fixture(launch: Launch = "failed", cut: StagedCut = {}) {
     producerCursor: async () => 0,
     appendSessionFenced: async () => { throw new Error("nothing may be appended for an unstarted launch"); },
   } as unknown as RuntimeHostClient;
-  const production = () => defaultPipelinePorts({ spawnRecoveryClient: () => client });
+  const scopeStops: string[] = [];
+  const production = () => defaultPipelinePorts({ spawnRecoveryClient: () => client,
+    termination: { stopScope: async (scope, options) => { options.authorize(); scopeStops.push(scope.unit); } } });
   Object.assign(h.ports, {
     spawnReceipt: (id: string) => production().spawnReceipt(id),
     suspendedLaunchRefusal: (...args: unknown[]) => (production() as unknown as Record<string, (...input: unknown[]) => unknown>)
@@ -95,6 +98,7 @@ async function fixture(launch: Launch = "failed", cut: StagedCut = {}) {
     stopStageAgent: (...args: Parameters<typeof h.ports.stopStageAgent>) => production().stopStageAgent(...args),
     // Every pass copies the registered generation into the attempt.
     pathForConversation: (id: string) => production().pathForConversation(id),
+    claimSpawnRetry: (id: string, claimId: string) => production().claimSpawnRetry(id, claimId),
     conversationGeneration: (id: string) => production().conversationGeneration!(id),
     scheduleTick: () => {},
   });
@@ -146,7 +150,7 @@ async function fixture(launch: Launch = "failed", cut: StagedCut = {}) {
   const closeJournal = () => { if (!closed) journal.close(); closed = true; };
   disposers.push(() => { closeJournal(); savePipelines([]); fs.rmSync(directory, { recursive: true, force: true }); });
   const tick = async (times = 1) => { for (let n = 0; n < times; n++) await tickPipelines([], h.ports); };
-  return { h, registry, journal, journalFile, closeJournal, directory, reads, row, attempts, tick, ...ids,
+  return { h, registry, journal, journalFile, closeJournal, directory, reads, row, attempts, tick, scopeStops, ...ids,
     messageId: `spawn_message_${ids.launchId}`,
     reach: (value: boolean) => { reachable = value; },
     expireWait: () => h.advanceWallClock(61_000),
@@ -182,6 +186,36 @@ test.each(["", "; retry-stage after confirming delivery settlement"])("a lane st
   expect(f.attempts()).toHaveLength(2);
   expect(f.attempts()[1]).toMatchObject({ state: "running", accountId: "account-b" });
   expect(f.started()).toBe(1);
+});
+
+test.each(["the next pass", "retry-stage"])("a lane whose retry-stage the earlier controller refused recovers on %s", async way => {
+  const f = await fixture();
+  earlierLaunch(f, true);
+  const lane = f.row(), attempt = lane.runs[0]!.attempts[0]!;
+  // The refusal that controller stored while its Viewer still owned the launch.
+  const refusal = `stage launch recovery cannot prove no dispatch began: a reserved receipt is not recorded on the attempt as safely retired; reconcile original operation spawn_message_${f.launchId} (failed: ${REFUSAL})`;
+  attempt.suspension = { reason: "account", detail: "the stage account reached its usage or paid-credit guard",
+    requestedAt: "1970-01-01T00:00:01.000Z", stoppedAt: "1970-01-01T00:00:02.000Z" };
+  Object.assign(attempt, { error: refusal, spawnCalls: 1 });
+  lane.stateDetail = refusal;
+  savePipelines([lane]);
+  if (way === "retry-stage") {
+    expect((await f.retry()).error).toBeUndefined();
+    expect(f.row().stateDetail ?? "").not.toContain("cannot prove no dispatch began");
+  }
+  await f.tick(3);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.attempts()[1]).toMatchObject({ state: "running", accountId: "account-b" });
+  expect(f.started()).toBe(1);
+});
+
+test("a lane whose refused retry left its error still parks while its launch is unproven", async () => {
+  const f = await fixture("starting");
+  const lane = f.row();
+  lane.runs[0]!.attempts[0]!.suspension = { reason: "account", detail: "the stage account reached its usage or paid-credit guard", requestedAt: f.h.ports.now() };
+  lane.stateDetail = lane.runs[0]!.attempts[0]!.error = "stage launch recovery cannot prove no dispatch began: the original launch still has an admission owner; original launch retained";
+  savePipelines([lane]);
+  await expectPark(f, "its launch is still being admitted by a running Viewer");
 });
 
 /** Holds for an unproven launch: it waits, then parks with the reason and the way out. */
@@ -264,11 +298,11 @@ test("a reservation whose Viewer exited is ended before its replacement, and can
 });
 
 /** The late host's own registration, as the spawn layer writes it. */
-function stage(f: Awaited<ReturnType<typeof fixture>>, host: ReturnType<typeof captureProcessIdentity> | null = captureProcessIdentity(process.pid), cwd = f.directory) {
+function stage(f: Awaited<ReturnType<typeof fixture>>, host: ReturnType<typeof captureProcessIdentity> | null = captureProcessIdentity(process.pid), cwd = f.directory, scope?: string) {
   const lateKey = { engine: "codex" as const, sessionId: lateSessionId() };
   return f.registry.stageStructuredSpawn(f.launchId, { key: lateKey, artifactPath: path.join(f.directory, `${lateKey.sessionId}.jsonl`),
     cwd, accountId: "account-a", status: "idle", host: null,
-    structuredHost: structuredHostFixture(host, "codex-app-server"),
+    structuredHost: { ...structuredHostFixture(host, "codex-app-server"), ...(scope ? { scope: { unit: scope, bootEpoch: host!.bootEpoch! } } : {}) },
     claimEpoch: 1, claimOwner: null, pendingAction: null });
 }
 
@@ -464,7 +498,7 @@ test("a missing launch receipt parks, and the retry-stage it names clears it", a
 
 /** An earlier launch of the same attempt: retired on its record, or known only
  * from the registry's history of the attempt's requests. */
-function earlierLaunch(f: Awaited<ReturnType<typeof fixture>>, retired: boolean, host?: ReturnType<typeof captureProcessIdentity>) {
+function earlierLaunch(f: Awaited<ReturnType<typeof fixture>>, retired: boolean, host?: ReturnType<typeof captureProcessIdentity>, scope?: string) {
   const lane = f.row(), attempt = lane.runs[0]!.attempts[0]!;
   const { receipt } = beginLegacySpawnFixture(f.registry, { engine: "codex", cwd: lane.worktreeDir, transport: "structured",
     clientAttemptId: `pipeline_${lane.id}_build_1`,
@@ -474,7 +508,7 @@ function earlierLaunch(f: Awaited<ReturnType<typeof fixture>>, retired: boolean,
     f.registry.beginStructuredHostSetup(receipt.launchId, receipt.admissionOwner!, Date.parse(f.h.ports.now()));
     f.registry.recordStructuredHostSetup(receipt.launchId, receipt.admissionOwner!);
     f.registry.recordStructuredHostSetup(receipt.launchId, receipt.admissionOwner!, host);
-    expect(stage({ ...f, launchId: receipt.launchId }, host, lane.worktreeDir)).toMatchObject({ kind: "settled" });
+    expect(stage({ ...f, launchId: receipt.launchId }, host, lane.worktreeDir, scope)).toMatchObject({ kind: "settled" });
     // The refused launch keeps the row of the host whose release was not confirmed.
     f.registry.failStructuredSpawn(receipt.launchId, REFUSAL, { retainRegisteredHost: true });
   } else f.registry.failSpawn(receipt.launchId, REFUSAL);
@@ -527,6 +561,83 @@ test("an earlier launch's live host is stopped by its recorded identity before t
   expect(processIdentityMayRun(host.identity)).toBe(false);
 });
 
+test.each(["this lane", "another owner"])("an earlier launch's live scoped host retired under the retry claim of %s", async owner => {
+  const f = await fixture();
+  const host = await liveHost();
+  const unit = "delegatus-agent-retired-fixture.scope";
+  const { launchId } = earlierLaunch(f, true, host.identity, unit);
+  const own = `${f.row().id}:build:${launchId}`;
+  expect(await f.h.ports.claimSpawnRetry(launchId, owner === "this lane" ? own : "another-owner")).toBe("claimed");
+  if (owner === "this lane") {
+    await f.tick(4);
+    expect(processIdentityMayRun(host.identity)).toBe(false);
+    expect(f.scopeStops).toEqual([unit]);
+    expect(f.attempts()).toHaveLength(2);
+    expect(f.started()).toBe(1);
+    return;
+  }
+  await f.tick(2);
+  f.expireWait();
+  await f.tick(2);
+  expect(f.row()).toMatchObject({ state: "needs_decision" });
+  expect(f.row().stateDetail).toContain("the stage launch no longer owns the recorded scope");
+  expect((await f.retry()).error).toBeUndefined();
+  await f.tick(2);
+  expect(processIdentityMayRun(host.identity)).toBe(true);
+  expect(f.scopeStops).toEqual([]);
+  expect(f.attempts()).toHaveLength(1);
+  expect(f.started()).toBe(0);
+});
+
+test.each(["this lane", "another owner"])("the suspended launch's own live scoped host, claimed by %s", async owner => {
+  const f = await fixture("starting");
+  const host = await liveHost();
+  const unit = "delegatus-agent-current-fixture.scope";
+  const { admissionOwner } = f.registry.spawnReceipt(f.launchId)!;
+  f.registry.beginStructuredHostSetup(f.launchId, admissionOwner!, Date.parse(f.h.ports.now()));
+  f.registry.recordStructuredHostSetup(f.launchId, admissionOwner!);
+  f.registry.recordStructuredHostSetup(f.launchId, admissionOwner!, host.identity);
+  expect(stage(f, host.identity, f.directory, unit)).toMatchObject({ kind: "settled" });
+  f.registry.failStructuredSpawn(f.launchId, REFUSAL, { retainRegisteredHost: true });
+  expect(await f.h.ports.claimSpawnRetry(f.launchId, owner === "this lane" ? `${f.row().id}:build:${f.launchId}` : "another-owner")).toBe("claimed");
+  await f.tick(4);
+  const own = owner === "this lane";
+  expect(processIdentityMayRun(host.identity)).toBe(!own);
+  expect(f.scopeStops).toEqual(own ? [unit] : []);
+  expect(f.attempts()).toHaveLength(own ? 2 : 1);
+  expect(f.started()).toBe(own ? 1 : 0);
+  if (!own) expect(f.row().stateDetail).toContain("the stage launch no longer owns the recorded scope");
+});
+
+test("a pause that lands while the ordinary stop fails withdraws the stop by recorded identity", async () => {
+  const f = await fixture("starting");
+  const host = await liveHost();
+  const { admissionOwner } = f.registry.spawnReceipt(f.launchId)!;
+  f.registry.beginStructuredHostSetup(f.launchId, admissionOwner!, Date.parse(f.h.ports.now()));
+  f.registry.recordStructuredHostSetup(f.launchId, admissionOwner!);
+  f.registry.recordStructuredHostSetup(f.launchId, admissionOwner!, host.identity);
+  expect(stage(f, host.identity, f.directory, "delegatus-agent-paused-fixture.scope")).toMatchObject({ kind: "settled" });
+  f.registry.failStructuredSpawn(f.launchId, REFUSAL, { retainRegisteredHost: true });
+  const stop = f.h.ports.stopStageAgent;
+  let paused = false;
+  f.h.ports.stopStageAgent = async (target, options) => {
+    const answer = await stop(target, options);
+    if (!paused) {
+      paused = true;
+      expect(answer).toMatchObject({ outcome: "failed" });
+      const lane = f.row();
+      Object.assign(lane, { state: "paused", pausedState: "needs_decision", pausedAt: f.h.ports.now() });
+      savePipelines([lane]);
+    }
+    return answer;
+  };
+  await f.tick().catch(() => { /* The pause also refuses this pass's own checkpoint. */ });
+  expect(paused).toBe(true);
+  expect(processIdentityMayRun(host.identity)).toBe(true);
+  expect(f.scopeStops).toEqual([]);
+  expect(f.attempts()).toHaveLength(1);
+});
+
 test("an earlier launch without a readable receipt blocks both paths, and closing the lane works", async () => {
   const f = await fixture();
   const lane = f.row();
@@ -577,12 +688,31 @@ test("unconfirmed host cleanup parks; retry-stage waits for a live process and c
   expect(f.started()).toBe(1);
 });
 
-test("the controller lane passes the launch proof through unchanged", async () => {
-  const f = await fixture("starting");
-  const answer = await runControllerStopReadLane("suspended-launch-proof", f.h.ports, ports =>
-    ports.suspendedLaunchRefusal!(f.launchId, f.conversationId, false));
-  expect(answer).toBe("its launch is still being admitted by a running Viewer");
-});
+test("the controller lane hands over a slow launch proof, and refuses another while every slot is taken", async () => {
+  const gate = Promise.withResolvers<string | null>();
+  const asked: string[] = [];
+  const ports = { suspendedLaunchRefusal: async (launchId: string) => { asked.push(launchId); return gate.promise; } } as unknown as Parameters<typeof runControllerStopReadLane>[1];
+  const answers: Array<string | null> = [];
+  const lane = (id: string) => runControllerStopReadLane(id, ports, async lanePorts => {
+    const answer = await lanePorts.suspendedLaunchRefusal!(id, "conversation_fixture", false);
+    answers.push(answer);
+    return answer;
+  });
+  const slots = Array.from({ length: PIPELINE_CONTROLLER_MAX_JOBS }, (_, n) => `slow-launch-proof-${n}`);
+  try {
+    // The proof is still open, so each pass gets its lane back without an answer.
+    for (const id of slots) expect(await lane(id)).toBeUndefined();
+    expect(pipelineStopReadLanes()).toEqual(slots);
+    expect(answers).toEqual([]);
+    expect(await lane("one-too-many")).toBe("its launch evidence is waiting for controller capacity");
+    expect(asked).toEqual(slots);
+  } finally {
+    gate.resolve("proven later");
+    await settlePipelineStopReadLanes();
+  }
+  expect(answers.slice(1)).toEqual(slots.map(() => "proven later"));
+  expect(pipelineStopReadLanes()).toEqual([]);
+}, 20_000);
 
 test("a controller killed after ending the reservation leaves one replacement to its successor", async () => {
   const f = await fixture("starting-orphaned");
