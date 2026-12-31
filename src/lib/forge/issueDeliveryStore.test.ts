@@ -11,6 +11,7 @@ const child = `
 const { buildPipeline, assignPipelineDelivery, loadPipelines, savePipelines, withPipelineMutation, archiveSettledPipelines,
   hasLaterArchivedDeliveryOwner } = await import("./src/lib/pipelines/store");
 const { creationIssueLinks, issueDeliverySince, sweepIssueDelivery } = await import("./src/lib/forge/issueDelivery");
+const { loadTasksByIds, saveTasks } = await import("./src/lib/tasks/store");
 const { emptyRepositoryEntry, forgeViewOf } = await import("./src/lib/forge/cache");
 const { ForgeAppWriteRefused } = await import("./src/lib/forge/appWrite");
 const scenario = process.env.DELIVERY_CASE;
@@ -22,11 +23,16 @@ const data = { schemaVersion: 1, repositories: { [repo]: emptyRepositoryEntry() 
 data.repositories[repo].prs["9"] = { url: "https://github.com/acme/widgets/pull/9", headRefName: "pipeline/source", createdAt: at, state: scenario === "closed-batch-wait" ? "closed" : "merged", mergedAt: at, checkedAt: at, closes: [] };
 const prOf = lane => ({ repository: repo, number: lane.delivery.target.pr });
 if (!loadPipelines().length && process.env.DELIVERY_PASS === "0") {
-  const lane = buildPipeline({ id: "source", task: "Issue #7: Deliver widgets", taskIds: [], project: "fixture", repoDir: "fixture", stages: [{ id: "build", kind: "run", prompt: "Build", next: null, onFail: null, effectiveRole: { roleId: null, engine: "claude", model: null, effort: null, access: "read-write", promptScaffold: null } }], srcPath: null, srcConversationId: null, now: at });
+  const taskOnly = scenario.startsWith("task-only");
+  if (taskOnly) saveTasks([{ id: "outcome", project: "fixture", status: "assigned", text: "Widget outcome", placement: "unplaced",
+    createdAt: at, updatedAt: at, assignments: [], workLinks: [{ repository: repo, number: 7, kind: "issue", addedAt: at, addedBy: "agent" }] }]);
+  const lane = buildPipeline({ id: "source", task: taskOnly ? "Deliver widgets" : "Issue #7: Deliver widgets", taskIds: taskOnly ? ["outcome"] : [], project: "fixture", repoDir: "fixture", stages: [{ id: "build", kind: "run", prompt: "Build", next: null, onFail: null, effectiveRole: { roleId: null, engine: "claude", model: null, effort: null, access: "read-write", promptScaffold: null } }], srcPath: null, srcConversationId: null, now: at });
   lane.state = "completed"; lane.closedAt = at; lane.cursor = null;
   assignPipelineDelivery(lane, { repository: "fixture", remote: "https://github.com/acme/widgets.git", branch: "refs/heads/pipeline/source", pr: 9 });
   lane.workLinks = creationIssueLinks(lane, { repository: repo, cache: forgeViewOf(data), lanes: [] });
   if (["noted", "reopened"].includes(scenario)) lane.workLinks[0].part = true;
+  // What the sweep before this change left behind for a task-level close.
+  if (scenario === "task-only-pending") lane.issueDelivery = [{ repository: repo, number: 7, pr: 9, mode: "close", state: "pending", failures: 1, reason: "github-unavailable", retryAt: at, at }];
   if (scenario === "legacy-other-base") lane.issueDelivery = [{ repository: repo, number: 7, pr: 9, mode: "close", state: "skipped", reason: "other-base", at }];
   if (scenario.startsWith("archived-owner")) {
     lane.closedAt = "2026-11-03T12:00:00.000Z";
@@ -50,7 +56,7 @@ let state = ["already-closed", "reopened"].includes(scenario) ? "closed" : "open
 let calls = 0;
 const writes = [];
 if (!process.env.ISSUE_DELIVERY_OFFLINE) await sweepIssueDelivery({
-  now: () => now, since: () => issueDeliverySince(now), loadPipelines, loadTasks: () => [],
+  now: () => now, since: () => issueDeliverySince(now), loadPipelines, loadTasks: loadTasksByIds,
   hasArchivedOwner: hasLaterArchivedDeliveryOwner,
   repositoryOf: () => repo, pullRequestOf: prOf, cache: () => ({ data, view: forgeViewOf(data) }), inspectTitle: async () => true,
   mutate: async (id, change) => withPipelineMutation(async (rows, persist) => {
@@ -131,6 +137,21 @@ test("unresolved own issue holds real archival, then expires after thirty days",
   expect(held.archived).toBe(0);
   const expired = await run("pending", 1, { ARCHIVE_NOW: String(at + 31 * day) });
   expect(expired.archived).toBe(1);
+});
+
+test("a task's issue link holds no lane out of the archive", async () => {
+  const day = 86400_000; const at = Date.parse("2026-11-01T12:00:00.000Z");
+  const result = await run("task-only", 0, { ARCHIVE_NOW: String(at + 10 * day) });
+  expect(result.writes).toEqual([]);
+  expect(result.archived).toBe(1);
+});
+
+test("a task-level close left pending before the change is dropped for good across restarts", async () => {
+  const first = await run("task-only-pending");
+  expect(first.receipt).toBeUndefined();
+  expect(first).toMatchObject({ calls: 0, writes: [], state: "open" });
+  const second = await run("task-only-pending", 1, { ARCHIVE_NOW: String(Date.parse("2026-11-11T12:00:00.000Z")) });
+  expect(second).toMatchObject({ calls: 0, writes: [], state: "open", archived: 1 });
 });
 
 test("an already archived successor fences the stale owner after restarting the sweep process", async () => {

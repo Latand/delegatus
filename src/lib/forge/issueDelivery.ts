@@ -1,7 +1,6 @@
 import { publicationLanguageHints } from "./publicationLanguage";
 import fs from "node:fs";
 import type { Pipeline } from "@/lib/pipelines/types";
-import type { BoardTask } from "@/lib/tasks/types";
 import { statePath } from "@/lib/configDir";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -111,11 +110,12 @@ export function creationIssueLinks(lane: Pipeline, options: {
   return links.slice(0, MAX_WORK_LINKS);
 }
 
-/** Lane links override task markers. Tasks themselves never store partials. */
-export function deliveredIssues(lane: Pipeline, tasks: readonly Pick<BoardTask, "id" | "workLinks">[], repository: string, cache: ForgeCacheView): StoredWorkLink[] {
+/** A lane delivers the issues attached to the lane itself. A link on its board
+ * task delivers nothing (#4928); a PR's closing keyword is GitHub's to act on. */
+export function deliveredIssues(lane: Pipeline, repository: string, cache: ForgeCacheView): StoredWorkLink[] {
   const links = new Map<string, StoredWorkLink>();
   const deliveryRepo = canonical(repository, cache);
-  for (const link of [...tasks.filter(t => lane.taskIds.includes(t.id)).flatMap(t => t.workLinks ?? []), ...(lane.workLinks ?? [])]) {
+  for (const link of lane.workLinks ?? []) {
     const repo = canonical(link.repository, cache);
     if (link.kind === "pr" || repo !== deliveryRepo || cache.repository(repo)?.pr(link.number)) continue;
     links.set(workLinkKey(repo, link.number), { ...link, repository: repo });
@@ -184,7 +184,6 @@ export interface IssueDeliveryPorts {
   loadPipelines(): readonly Pipeline[];
   loadTaskHistory?(taskIds: readonly string[]): readonly Pipeline[];
   hasArchivedOwner?(target: NonNullable<Pipeline["delivery"]>["target"], epoch: number, matches: (lane: Pipeline) => boolean): boolean;
-  loadTasks(ids: ReadonlySet<string>): readonly BoardTask[];
   repositoryOf(lane: Pipeline): string | null;
   pullRequestOf: PullRequestOf;
   cache(): { data: ForgeCacheFile; view: ForgeCacheView };
@@ -241,12 +240,23 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
         if (Date.parse(claim?.at ?? other.createdAt) > landing.latestAt) return false;
         const title = titleWorkLink(other.task, landing.repository);
         if (!title || !titleNamesLane(title, predecessor, snapshot.view)) return false;
-        const successorLink = deliveredIssues(other, ports.loadTasks(new Set(other.taskIds)), landing.repository, snapshot.view)
+        const successorLink = deliveredIssues(other, landing.repository, snapshot.view)
           .find(candidate => keyOf(candidate) === keyOf(link));
         return successorLink?.part === true;
       });
     };
-    // Read only tasks belonging to a landed lane in this rollout.
+    // A pending or refused receipt whose issue the lane does not carry owes
+    // nothing: a task-level delivery recorded before #4928, or a detached link.
+    // It is dropped, so attaching the issue to the lane later still delivers it.
+    const owedBy = (lane: Pipeline) => (row: IssueDelivery) => (row.state !== "pending" && row.state !== "refused")
+      || !!lane.workLinks?.some(link => link.kind !== "pr" && identity(link) === identity(row));
+    for (const lane of lanes) {
+      if (lane.issueDelivery?.every(owedBy(lane)) ?? true) continue;
+      await ports.mutate(lane.id, live => {
+        live.issueDelivery = live.issueDelivery?.filter(owedBy(live));
+        return true;
+      });
+    }
     const landed = lanes.flatMap(lane => {
       const repository = ports.repositoryOf(lane);
       if (!repository) return [];
@@ -262,11 +272,9 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
       // the cutoff below is applied to that delivery time.
       return landing ? [{ lane, landing, repository }] : [];
     });
-    const tasks = ports.loadTasks(new Set(landed.flatMap(({ lane }) => lane.taskIds)));
-    const taskIndex = new Map(tasks.map(task => [task.id, task]));
     const candidates = landed.flatMap(({ lane, landing, repository }) => {
       let successor: boolean | undefined;
-      return deliveredIssues(lane, lane.taskIds.flatMap(id => taskIndex.get(id) ?? []), repository, snapshot.view).flatMap(link => {
+      return deliveredIssues(lane, repository, snapshot.view).flatMap(link => {
         const prior = lane.issueDelivery?.find(row => identity(row) === keyOf(link));
         if (prior && issueDeliveryFinal(prior)) return [];
         const part = link.part ?? (successor ??= isSuccessor(lane, repository, lanes));
@@ -303,7 +311,7 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
           const known = live.merge?.reviewedHead || live.lastPassedCommit || undefined;
           if (headFence.fromKnown ? known !== headFence.head : known && known !== headFence.head) throw new DeliveryChanged();
         }
-        const links = deliveredIssues(live, ports.loadTasks(new Set(live.taskIds)), repo, snapshot.view);
+        const links = deliveredIssues(live, repo, snapshot.view);
         const liveLink = links.find(l => keyOf(l) === key);
         if (!liveLink || (liveLink.part ?? isSuccessor(live, repo, rows)) !== part) throw new DeliveryChanged();
         const row = live.issueDelivery?.find(r => identity(r) === key);
@@ -518,8 +526,8 @@ export function issueDeliverySeatSignals(lanes: readonly Pipeline[], project: st
 }
 
 /** Own issue links keep a completed lane hot for at most thirty days. */
-export function issueDeliveryHoldsArchive(lane: Pipeline, now: number, taskLinks: readonly StoredWorkLink[] = []): boolean {
+export function issueDeliveryHoldsArchive(lane: Pipeline, now: number): boolean {
   return lane.state === "completed" && !!lane.closedAt && now - Date.parse(lane.closedAt) < 30 * 86400_000
     && ((lane.issueDelivery ?? []).some(row => !issueDeliveryFinal(row))
-      || [...(lane.workLinks ?? []), ...taskLinks].some(l => l.kind !== "pr" && !lane.issueDelivery?.some(r => keyOf(r) === keyOf(l) && issueDeliveryFinal(r))));
+      || (lane.workLinks ?? []).some(l => l.kind !== "pr" && !lane.issueDelivery?.some(r => keyOf(r) === keyOf(l) && issueDeliveryFinal(r))));
 }

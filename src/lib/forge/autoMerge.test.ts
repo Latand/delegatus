@@ -3690,7 +3690,7 @@ test("held issue delivery owns one slot while later merge and task finish cycles
   const started = new Promise<void>(resolve => { entered = resolve; });
   const host = globalThis as typeof globalThis & { __llvAutoMergeRunning?: Promise<unknown> | null; __llvPostMergeRunning?: Promise<unknown> | null; __llvIssueDeliveryRunning?: Promise<unknown> | null };
   const ports = { ...h.ports, prepareRead: async () => {}, issueDelivery: {
-    repositoryOf: () => REPO, since: () => iso(T0 - 1), loadTasks: () => [],
+    repositoryOf: () => REPO, since: () => iso(T0 - 1),
     cache: () => ({ data: { schemaVersion: 1 as const, repositories: {} }, view: { repository: () => null } }),
     run: async () => { issueReads++; entered(); await held; throw new Error("issue read unavailable"); },
   } };
