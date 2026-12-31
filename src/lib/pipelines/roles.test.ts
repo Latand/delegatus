@@ -365,11 +365,13 @@ test("a reviewer diff source past the stage cap is refused, a usual one keeps it
     expect(resolved.role).toBeUndefined();
     expect(resolved.error).toBe(`role reviewer parameter diffSource makes its scaffold ${looked!.parameterOverflow!.characters} characters longer than the ${MAX_SCAFFOLD_LENGTH} a stage stores, which would cut the end of its rules; shorten it by at least ${looked!.parameterOverflow!.characters} characters`);
   }
-  const usual = "origin/main...pipeline/role-prompts-and-orchestrator-mandate-im-cf4db9bf";
-  const resolved = resolvePipelineRole({ role: { roleId: "reviewer", params: { diffSource: usual } } }, "review-loop", pipelineRoleLookup);
-  const scaffold = resolved.role?.promptScaffold ?? "";
-  expect(scaffold).toContain(`Change under review: ${usual}`);
-  expect(scaffold).toEndWith(pipelineRoleLookup("reviewer")!.promptScaffold!.slice(-2_000));
+  const reviewer = ROLE_DEFAULTS.find(definition => definition.id === "reviewer")!;
+  const defaults = Object.fromEntries(reviewer.parameters.map(parameter => [parameter.key, defaultRoleParameterValue(parameter)]));
+  for (const diffSource of ["x", "main...HEAD", "origin/main...pipeline/role-prompts-and-orchestrator-mandate-im-cf4db9bf"]) {
+    const resolved = resolvePipelineRole({ role: { roleId: "reviewer", params: { diffSource } } }, "review-loop", pipelineRoleLookup);
+    expect(resolved.error).toBeUndefined();
+    expect(resolved.role?.promptScaffold).toBe(roleScaffoldBody(reviewer, { ...defaults, diffSource }) + roleFenceBlock(reviewer));
+  }
 });
 
 test("pipeline role lookup ignores the retired orchestrator maxWorkers parameter", () => {

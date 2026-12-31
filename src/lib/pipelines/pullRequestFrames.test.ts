@@ -8,7 +8,7 @@ import { fs, os, path, realExec, tickPipelines, loadPipelines, savePipelines, en
 import { CAPTURE_DRIVERS_FILE, frameRecorder } from "./frameReceipts";
 import { fixture, publishedHeadFixture, REMOTE, isBodyPatch, withoutGitProof } from "./stagePullRequest.fixture";
 import { frameSection, sweepPullRequestFrames, withFrameSection, withoutFrameSection, type FramePorts } from "./pullRequestFrames";
-import { ensureStagePullRequest } from "./stagePullRequest";
+import { ensureStagePullRequest, inspectPullRequestText } from "./stagePullRequest";
 import { pipelineArtifactsDir } from "./store";
 import { normalizeStageCompletion, parseStageVerdict, stageVerdictFrom } from "./verdict";
 
@@ -413,6 +413,33 @@ test("screenshots that arrive while a stage edits the description do not fail th
     expect(result).toEqual({ ok: true });
     expect(body).toContain("Fix stage passed.");
   } finally { f.close(); }
+});
+
+for (const signedIn of [false, true]) test(`publication checks inspect the whole screenshot body (signedIn=${signedIn})`, async () => {
+  const commit = "a".repeat(40);
+  const section = frameSection([reported("one")], { commit, shown: [0], signedIn }, "example/widgets", "1".repeat(40), false);
+  const url = signedIn ? `https://github.com/example/widgets/blob/${commit}/frame-1.png?raw=true`
+    : `https://raw.githubusercontent.com/example/widgets/${commit}/frame-1.png`;
+  expect(section).toContain(`src="${url}"`);
+  const body = withFrameSection("Summary", section) + "\nReview notes";
+  const mailbox = ["fixture-person", "private.dev"].join("@");
+  const secret = "ghp_" + "A".repeat(36);
+  const file = statePath("screenshot-body.md");
+  try {
+    for (const [text, safe] of [
+      [body, true],
+      [mailbox + "\n" + body, false],
+      [body.replace("Review notes", mailbox), false],
+      [body.replace("## Screenshots", "## Screenshots " + mailbox), false],
+      [body.replace(url, url + (signedIn ? "&" : "?") + "key=" + secret), false],
+      [body.replace(url, url.replace("example/widgets", "example/other") + "#" + secret), false],
+      [body + `\n[Details](https://example.invalid/${secret})`, false],
+    ] as const) {
+      expect((await inspectPullRequestText("body", text)).ok).toBe(safe);
+      fs.writeFileSync(file, text);
+      expect(inspectPaths([file]).size === 0).toBe(safe);
+    }
+  } finally { fs.rmSync(file, { force: true }); }
 });
 
 test("every section passes the publication gate, and the tracker audit reads the images without failing", async () => {
