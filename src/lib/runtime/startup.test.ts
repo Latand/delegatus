@@ -2701,7 +2701,7 @@ test.each([
     assertActive: () => { if (readAtCap) requestedPass = true; },
     adopt: async () => [],
     adoptClaude: (store, options, env, filter, progress, hooks) => adoptClaudeRegistryHosts(
-      store, options, { ...env, LLV_STRUCTURED_HOSTS: "1" }, filter, progress,
+      store, options, { ...env, NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, filter, progress,
       { ...hooks,
         adoptHost: async () => { adoptions++; return host as never; },
         claimHost: async (entry, owner) => {
