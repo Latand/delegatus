@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
+import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import type { BoardTask } from "@/lib/tasks/types";
 
 export type Captured = { request: string; response: string };
@@ -207,4 +208,46 @@ export function createLinkTestInstalls() {
   const servers = () => [...children];
   return { root, remote, key, ownerCookie, install, stopInstall, stopAll, cleanup, servers, request, link, sync,
     tasksOf, taskOn, createOn, patchOn, captured, oldSource, seedTranscript, selfIdentity, seedSelfIdentity, expectScannedClaudeAgents };
+}
+
+export function createLegatusTestInstalls() {
+  const fixtures = createLinkTestInstalls();
+  const { key, install, link, request, sync, oldSource, selfIdentity, seedSelfIdentity } = fixtures;
+  const ownerPage = { cookie: "llv_auth=key", "sec-fetch-site": "same-origin" };
+  async function switchLetters(base: string, side: "peer" | "grant", id: string, legatus: unknown, headers: Record<string, string> = { ...ownerPage, cookie: fixtures.ownerCookie(base) }) {
+    const response = await fetch(base + "/api/links", { method: "PATCH", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ side, id, legatus }) });
+    return response.status;
+  }
+
+  async function legatusPair(name: string, old?: "client" | "server" | "shared" | "off") {
+    const left = name + "-a", right = name + "-b";
+    seedSelfIdentity(left, 31);
+    seedSelfIdentity(right, 32, "22334455");
+    const a = await install(left, {}, old === "client" ? oldSource("d4f39325") : undefined);
+    const b = await install(right, {}, old === "server" ? oldSource("d4f39325") : undefined);
+    const id = await link(a, b, { projects: old ? [key] : [] });
+    const first = selfIdentity(left), second = selfIdentity(right);
+    const grant = ((await request(b, "/api/links/grants")).body.grants as { id: string }[])[0]!.id;
+    if (old !== "off") {
+      if (old !== "client") expect(await switchLetters(a, "peer", id, true)).toBe(200);
+      if (old !== "server") expect(await switchLetters(b, "grant", grant, true)).toBe(200);
+      await sync(a, id);
+    }
+    const designate = (base: string, member = false) => request(base, "/test/seat", "POST", {
+      project: "legatus:" + (base === a ? first : second).installId, member,
+    });
+    const send = (base: string, clientMessageId: string, extra = {}) => request(base, "/test/seat-send", "POST", {
+      project: "legatus", machine: (base === a ? second : first).installId, clientMessageId, text: "Wait.",
+      senderProject: "legatus:" + (base === a ? first : second).installId, ...extra,
+    });
+    return { a, b, id, first, second, designate, send, left, right, grant };
+  }
+
+  const linkedDeliveries = async (base: string) => (await request(base, "/test/seat-deliveries")).body as unknown as
+    { conversationId: string; text: string; command: { origin: MessageOrigin } }[];
+  const receiptFor = async (base: string, sent: { body: Record<string, unknown> }) =>
+    (await request(base, "/test/seat-receipt?operationId=" + sent.body.operationId)).body;
+
+  return { ...fixtures, ownerPage, switchLetters, legatusPair, linkedDeliveries, receiptFor };
 }
