@@ -16,7 +16,7 @@ import { InterruptionJournalBusyError } from "./interruptionObligations";
 import { recordOrphanedSeatCut } from "./orphanedSeatCut";
 import { forgetOrphanedHostGrace, ORPHANED_SEAT_BACKGROUND_GRACE_MS, orphanedHostFirstObservedAt, protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
 import { recordedHostHeld } from "@/lib/recordedChecks/store";
-import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
+import { confirmMemoryDelivery, priorCodexRules, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import type {
   AgentHostStatus,
   AgentRegistry,
@@ -1752,6 +1752,7 @@ export async function adoptCodexRegistryHosts(
           const { memoryDelivery, ...preparedOptions } = await optionsFor(claimed);
           const options = {
             ...preparedOptions,
+            priorCodexRules: priorCodexRules(registry, recordedConversation?.id),
             initialEventCursor: claimed.structuredHost.eventCursor,
             ...(socketOwner ? { socketOwner, readProtocolVersion: () => retainedProtocolVersion ?? "unknown" } : {}),
           };

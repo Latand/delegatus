@@ -150,7 +150,7 @@ for (const scenario of ["new thread", "no confirmed delivery", "prior delivery",
         } finally { await host.release(); }
       }
       expect(reads).toBe(fresh || scenario === "available history" ? 0 : 1);
-      expect(server.requests.some(r => ["turn/start", "turn/steer", "thread/queue/start"].includes(r.method))).toBe(false);
+      expect(server.requests.some(r => r.method === "turn/start" || r.method === "turn/steer" || r.method === "thread/queue/start")).toBe(false);
     } finally { writer?.close(); }
   });
 }
