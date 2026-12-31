@@ -283,6 +283,7 @@ async function sendTheLongWay(words: string, run: (view: { host: HTMLElement; ro
     await settle(() => pressEnter(textarea));
     await turns();
     await run({ host, root, textarea, requests, answerReads });
+    return requests;
   } finally {
     answerReads();
     await turns();
@@ -390,17 +391,12 @@ for (const away of [false, true]) test(`words neither the message nor the draft 
 });
 
 test("a reload while a message of plain words is still being prepared sends it once", async () => {
-  const waitFor = async (ready: () => boolean) => {
-    const deadline = performance.now() + 2_000;
-    while (!ready() && performance.now() < deadline) await turns(1);
-    expect(ready()).toBe(true);
-  };
-  await sendTheLongWay("plain and unfinished", async ({ root, requests, answerReads }) => {
+  const observed = await sendTheLongWay("plain and unfinished", async ({ root, requests, answerReads }) => {
     await act(async () => root.unmount());
     /* The page is gone, and with it the preparation: only what it stored is left. */
     const stored = sessionStorage.getItem("llvOutbox:" + LONG_WAY)!;
     answerReads();
-    await waitFor(() => !composerSubmissionSaving(LONG_WAY));
+    while (composerSubmissionSaving(LONG_WAY)) await turns(1);
     for (const ref of await composerSubmissionPayloads.list(LONG_WAY)) await composerSubmissionPayloads.settle(ref);
     const key = "cut-short", row = JSON.parse(stored)[0];
     sessionStorage.setItem("llvOutbox:" + LONG_WAY, JSON.stringify([{ ...row, id: key }]));
@@ -409,11 +405,14 @@ test("a reload while a message of plain words is still being prepared sends it o
     expect(requests).toEqual([]);
     const again = await renderInto(<ConversationComposer file={{ ...file, conversationId: LONG_WAY, project: `long-way-${longWays += 1}` }} />);
     try {
-      await waitFor(() => requests.length > 0);
+      /* Dispatch follows recovery of this row. Keep the composer mounted
+         through queued effects that could send the same message again. */
+      while (readOutbox(LONG_WAY).find(entry => entry.id === key)?.dispatchedAt === undefined) await turns(1);
+      await turns(32);
       expect(await composerSubmissionPayloads.list(LONG_WAY)).toEqual([]);
     } finally { await act(async () => again.root.unmount()); }
-    expect(requests).toEqual(["/api/conversation-host"]);
   });
+  expect(observed).toEqual(["/api/conversation-host"]);
 });
 
 for (const [name, after, from, left] of [
