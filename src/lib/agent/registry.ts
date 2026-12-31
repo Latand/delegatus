@@ -1011,6 +1011,9 @@ export interface DeliveryOperationOwner {
       after the reservation is compacted or a successor is committed. */
   targetGenerationId?: string | null;
   evidenceText?: string | null;
+  /** Five-word sequences this message shares with earlier, retired relays.
+   * Null means the bounded comparison was inconclusive. */
+  retiredAgentWords?: string[] | null;
   evidenceImageCount?: number;
   createdAt: string;
   /** The reservation order within this recipient, retained after compaction. */
@@ -4665,6 +4668,10 @@ function normalizeDeliveryOperationOwners(
         targetGenerationId: typeof owner.targetGenerationId === "string"
           ? owner.targetGenerationId
           : referencedDelivery?.generationId ?? settledDelivery?.generationId ?? null,
+        ...(owner.retiredAgentWords === undefined ? {} : {
+          retiredAgentWords: Array.isArray(owner.retiredAgentWords) && owner.retiredAgentWords.every(word => typeof word === "string")
+            ? owner.retiredAgentWords : null,
+        }),
         evidenceText: typeof owner.evidenceText === "string"
           ? owner.evidenceText
           : referencedDelivery?.text ?? settledDelivery?.text ?? null,
@@ -4797,14 +4804,49 @@ function deliveryOwnerHeldByAlarm([operationId, owner]: [string, DeliveryOperati
   try { return sendFailureNoticeOpen(operationId); } catch { return true; }
 }
 
+/** Preserve only overlap with the operator's own words. Unlike retaining
+ * whole relays, shared boilerplate cannot evict a different source. */
+function rememberRetiredWords(operators: DeliveryOperationOwner[], retired: DeliveryOperationOwner[]) {
+  if (!operators.length || !retired.length) return;
+  const latest = operators.reduce((at, owner) => Math.max(at, Date.parse(owner.createdAt)), 0);
+  const earliest = new Map<string, number>();
+  let incompleteFrom = Infinity;
+  for (const agent of retired) {
+    const at = Date.parse(agent.createdAt);
+    if (at > latest) continue;
+    for (const phrase of copyWindows(agent.evidenceText ?? "")) {
+      if (earliest.size >= 32_768) {
+        incompleteFrom = Math.min(incompleteFrom, at);
+        break;
+      }
+      earliest.set(phrase, Math.min(earliest.get(phrase) ?? Infinity, at));
+    }
+  }
+  if (!earliest.size) return;
+  for (const operator of operators) {
+    if (operator.retiredAgentWords === null) continue;
+    const at = Date.parse(operator.createdAt);
+    if (at >= incompleteFrom) { operator.retiredAgentWords = null; continue; }
+    const matches = new Set(operator.retiredAgentWords);
+    for (const phrase of copyWindows(operator.evidenceText ?? "")) {
+      if ((earliest.get(phrase) ?? Infinity) <= at) matches.add(phrase);
+      if (matches.size > 1024) break;
+    }
+    if (matches.size !== (operator.retiredAgentWords?.length ?? 0))
+      operator.retiredAgentWords = matches.size > 1024 ? null : [...matches];
+  }
+}
+
 function compactDeliveryOperationOwners(
   file: RegistryFile,
   onlyConversationId?: ViewerConversationId,
   nowMs?: number,
   touchedConversations?: Iterable<ViewerConversationId>,
-): void {
+): number {
+  let removed = 0;
   const terminalGroups = new Map<ViewerConversationId, Array<[string, DeliveryOperationOwner]>>();
   const operatorGroups = new Map<ViewerConversationId, Array<[string, DeliveryOperationOwner]>>();
+  const operatorMessages = new Map<ViewerConversationId, DeliveryOperationOwner[]>();
   const selectedOwners = onlyConversationId
     ? conversationRegistryEntries(file, "deliveryOperationOwners", onlyConversationId)
     : touchedConversations
@@ -4814,10 +4856,18 @@ function compactDeliveryOperationOwners(
   for (const [operationId, owner] of selectedOwners) {
     if (seen.has(operationId)) continue;
     seen.add(operationId);
-    if (owner.terminalState === null) continue;
+    const operator = owner.command.origin?.kind === "operator";
+    if (!operator && owner.terminalState === null) continue;
     const canonicalId = resolveConversationAlias(file, owner.conversationId);
     if (onlyConversationId && canonicalId !== resolveConversationAlias(file, onlyConversationId)) continue;
-    const groups = owner.command.origin?.kind === "operator" ? operatorGroups : terminalGroups;
+    // A copy may still be in flight when its source ages out.
+    if (operator) {
+      const messages = operatorMessages.get(canonicalId) ?? [];
+      messages.push(owner);
+      operatorMessages.set(canonicalId, messages);
+    }
+    if (owner.terminalState === null) continue;
+    const groups = operator ? operatorGroups : terminalGroups;
     const group = groups.get(canonicalId) ?? [];
     group.push([operationId, owner]);
     groups.set(canonicalId, group);
@@ -4827,65 +4877,31 @@ function compactDeliveryOperationOwners(
     const operator = owners[0]![1].command.origin?.kind === "operator";
     const protectedByAge = (owner: DeliveryOperationOwner) => operator && (nowMs === undefined
       || nowMs - Date.parse(owner.settledAt ?? owner.createdAt) <= TERMINAL_DELIVERY_RETENTION_MS);
-    /* Newest first, and the rows that say a send MAY HAVE ARRIVED ahead of
-       them: those are the duplicate-send evidence an exact replay is answered
-       from, so within one bounded retention they are the last to go (#1131). */
+    // Open alarms need their receipt to close. Next retain unverified
+    // attempts for replay safety, then the newest ordinary history.
+    const alarms = new Set(owners.filter(deliveryOwnerHeldByAlarm).map(([id]) => id));
     owners.sort(([leftId, left], [rightId, right]) =>
-      Number(right.terminalDisposition === "unverified") - Number(left.terminalDisposition === "unverified")
+      Number(alarms.has(rightId)) - Number(alarms.has(leftId))
+      || Number(right.terminalDisposition === "unverified") - Number(left.terminalDisposition === "unverified")
       || right.createdAt.localeCompare(left.createdAt)
       || rightId.localeCompare(leftId));
-    /* A receipt an open alarm still refers to is the only thing that can close
-       that alarm, so the others go first. The bound holds either way: when the
-       alarms alone fill it, the oldest of them leave. */
-    // A copy must not become an operator decision just because the agent
-    // who wrote it left the history first. Prefer keeping its source within
-    // the agent budget. Only build the index when that budget overflows.
-    const operators = operatorGroups.get(conversationId);
-    const repeated = new Map<string, string>();
-    if (!operator && operators) {
-      // Bound the temporary index even for very long pasted reports.
-      indexWords: for (const [, message] of operators) {
-        for (const phrase of copyWindows(message.evidenceText ?? "")) {
-          if (repeated.size >= 32_768) break indexWords;
-          if ((repeated.get(phrase) ?? "") < message.createdAt) repeated.set(phrase, message.createdAt);
-        }
-      }
-    }
-    const copySource = (owner: DeliveryOperationOwner) => {
-      if (repeated.size) for (const phrase of copyWindows(owner.evidenceText ?? "")) {
-        if ((repeated.get(phrase) ?? "") >= owner.createdAt) return true;
-      }
-      return false;
-    };
-    // Loading a reservation reconstructs its owner. Evict another owner
-    // first so tied timestamps cannot grow the group again on restart.
-    const retained = (entry: [string, DeliveryOperationOwner]) =>
-      deliveryOwnerHeldByAlarm(entry) || file.heldDeliveries[entry[1].deliveryId]?.command.operationId === entry[0];
-    const excess = owners.length - TERMINAL_OWNER_LIMIT;
-    const dropped: typeof owners = [];
-    // Preserve the newest reservation window even when every message
-    // shares boilerplate. Alarms still take precedence over copy sources.
-    let protectedCopies = 0;
-    for (let index = owners.length - 1; index >= 0 && dropped.length < excess; index -= 1) {
-      const entry = owners[index]!;
-      if (protectedByAge(entry[1]) || retained(entry)) continue;
-      if (index >= DELIVERED_RESERVATION_LIMIT && protectedCopies < TERMINAL_OWNER_LIMIT - DELIVERED_RESERVATION_LIMIT
-        && copySource(entry[1])) {
-        protectedCopies++;
-        continue;
-      }
-      dropped.push(...owners.splice(index, 1));
-    }
     const limit = operator ? OPERATOR_WEEK_LIMIT : TERMINAL_OWNER_LIMIT;
-    for (let index = owners.length - 1; owners.length > limit && index >= 0; index--) {
-      if (!retained(owners[index]!)) dropped.push(...owners.splice(index, 1));
-    }
-    if (owners.length > limit) dropped.push(...owners.splice(limit));
+    const dropped = owners.filter(([, owner], index) => index >= limit
+      || (index >= TERMINAL_OWNER_LIMIT && !protectedByAge(owner)));
+    if (!operator) rememberRetiredWords(operatorMessages.get(conversationId) ?? [], dropped.map(([, owner]) => owner));
     for (const [operationId, owner] of dropped) {
+      // A retained reservation would reconstruct this owner on the next
+      // load. A retry may share a reservation owned by another operation.
+      const held = file.heldDeliveries[owner.deliveryId];
+      if (held?.command.operationId === operationId && (held.state === "delivered" || held.state === "failed")) {
+        dropCompactedHeldDelivery(file, held);
+        removed++;
+      }
       recordDroppedDeliveryEvidence(file, owner.conversationId, owner.clientMessageId);
       delete file.deliveryOperationOwners[operationId];
     }
   }
+  return removed;
 }
 
 /* Terminal deliveries only serve duplicate-send absorption; a week covers every
@@ -5032,7 +5048,7 @@ function compactDeliveryReservations(
       removed += 1;
     }
   }
-  compactDeliveryOperationOwners(file, onlyConversationId, nowMs, onlyConversationId || full ? undefined : ownerConversations);
+  removed += compactDeliveryOperationOwners(file, onlyConversationId, nowMs, onlyConversationId || full ? undefined : ownerConversations);
   return { removed, nextExpiryAt };
 }
 
@@ -8312,7 +8328,12 @@ export class AgentRegistry {
       const ids = conversationIdsResolvingTo(file, resolveConversationAlias(file, conversationId));
       return ids.flatMap(id => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
         { field: "conversationId", value: id }, { field: "custodyState", value: "terminal" },
-      ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => clone(file.deliveryOperationOwners[key]!)));
+      ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => {
+        // The SQLite descriptor runs the same row admission as a property
+        // read, without wrapping every nested value for mutation tracking.
+        const row = Object.getOwnPropertyDescriptor(file.deliveryOperationOwners, key)?.value;
+        return clone(row ?? file.deliveryOperationOwners[key]!);
+      }));
     }, { skipColdKeyInitialization: true });
   }
 
@@ -15788,6 +15809,7 @@ export class AgentRegistry {
            conversation's currently committed generation after recovery. */
         targetGenerationId: conversation?.generations.at(-1)?.id ?? null,
         evidenceText: source.evidenceText ?? delivery?.text ?? null,
+        ...(previous?.retiredAgentWords !== undefined ? { retiredAgentWords: previous.retiredAgentWords } : {}),
         evidenceImageCount: source.evidenceImageCount ?? delivery?.runtimeImages.length ?? 0,
         createdAt: now(),
         admissionSeq: nextAdmissionSeq(file, resolveConversationAlias(file, source.conversationId)),

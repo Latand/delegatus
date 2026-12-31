@@ -2738,7 +2738,8 @@ else if (root && (requested === "long-history" || requested === "codex-history")
 else if (root && requested === "own-message-steps") mountOwnMessageSteps(root);
 else if (root && requested === "restart-delivery") {
   const state = params.get("state");
-  const compacted = state === "compacted";
+  const restored = state === "restored" || state === "transcribed";
+  const compacted = state === "compacted" || restored;
   const waiting = state === "waiting" || state === "orphan";
   const delivered = state === "delivered";
   const key = "restart-message";
@@ -2754,18 +2755,20 @@ else if (root && requested === "restart-delivery") {
   fakeHost.lines = [line(-120, uk ? "Звіт за тиждень готовий." : "The weekly report is ready.")];
   if (!sessionStorage.getItem("restart-seeded")) {
     sessionStorage.setItem("restart-seeded", "1");
-    enqueueOutbox(LIFE_CARD, { id: key, text, at, images: 0 });
+    if (!restored) enqueueOutbox(LIFE_CARD, { id: key, text, at, images: 0 });
     const status = compacted ? "uncertain" : waiting ? "queued" : delivered ? "delivered" : state === "unclaimed" ? "failed" : "rejected";
     const receipt = lifecycleReceipt(key, status, { admittedAt: new Date(at).toISOString(), at: new Date(at + 4000).toISOString(),
       ...(state === "unclaimed" ? { resend: "safe" } : {}) });
-    updateOutbox(LIFE_CARD, key, { operationId, deliveryReceipt: receipt, deliveryUncertain: compacted || undefined, state: waiting || compacted ? "delivering" : delivered ? "delivered" : "failed" });
+    if (restored) sessionStorage.setItem("llvRecoveryReceipts:" + LIFE_CARD, JSON.stringify([{ ...receipt, text }]));
+    else updateOutbox(LIFE_CARD, key, { operationId, deliveryReceipt: receipt, deliveryUncertain: compacted || undefined, state: waiting || compacted ? "delivering" : delivered ? "delivered" : "failed" });
   }
   if (compacted) {
-    fakeHost.lines.push(line(10, "Додаю до звіту останню зміну."),
-      line(22, structuredUserText(key, text), "user_message"), line(60, "Перевірив. У звіті є всі шість змін."),
-      line(86400, "Оновив підсумок за сьогодні."));
+    fakeHost.lines.push(line(10, uk ? "Додаю до звіту останню зміну." : "Adding the last change to the report."),
+      ...(state === "restored" ? [] : [line(22, structuredUserText(key, text), "user_message")]),
+      line(60, uk ? "Перевірив. У звіті є всі шість змін." : "I checked. All six changes are in the report."),
+      line(86400, uk ? "Оновив підсумок за сьогодні." : "I updated today's summary."));
     fakeHost.receipts = [lifecycleReceipt("no-proof", "uncertain", { admittedAt: new Date(at + 35_000).toISOString(),
-      at: new Date(at + 86400_000).toISOString(), text: "Додай посилання на звіт." })];
+      at: new Date(at + 86400_000).toISOString(), text: uk ? "Додай посилання на звіт." : "Add a link to the report." })];
   }
   if (delivered) fakeHost.lines.push(line(0, structuredUserText(key, text), "user_message"),
     line(140, uk ? "Перевірив. У звіті є всі шість змін." : "I checked. All six changes are in the report."));
@@ -2777,7 +2780,7 @@ else if (root && requested === "restart-delivery") {
     if (compacted && url.pathname.startsWith("/api/runtime/operations/")) {
       if (url.pathname !== "/api/runtime/operations/" + operationId) return new Response(null, { status: 404 });
       return Response.json({ receipt: lifecycleReceipt(key, "delivered", {
-        admittedAt: new Date(at).toISOString(), at: new Date(at + 22_000).toISOString(),
+        admittedAt: new Date(at).toISOString(), at: new Date(at + 22_000).toISOString(), text: undefined,
       }) });
     }
     if (state === "unclaimed" && url.pathname === "/api/runtime/send" && init?.method === "POST") {

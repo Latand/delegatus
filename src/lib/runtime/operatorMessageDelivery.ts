@@ -208,7 +208,7 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
     if (options.authorize) for (const id of recipients) if (!await options.authorize(id)) return answers;
     if (signal.aborted) return answers;
     const progress = readDeliveryProgress(attempts.map(a => a.id));
-    return withOperatorJournal(registry.filename, facts => {
+    return withOperatorJournal(registry.filename, (facts, journalDb) => {
       const resultPage = [...answers];
       for (const [index, prior] of before.entries()) {
         if (!prior || JSON.stringify(prior) !== JSON.stringify(read(page[index]!))) continue;
@@ -220,7 +220,7 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
           if (journal.conflict || (journal.refusal && proof)) return null;
           if (proof) return { state: "confirmed", proof };
           const source = owner ?? held;
-          const arrival = deliveredProgressReceipt(id, progress.get(id));
+          const arrival = deliveredProgressReceipt(id, progress.get(id), journalDb);
           if (arrival && arrival.conversationId === attempt.conversationId
             && arrival.clientMessageId === (source?.clientMessageId ?? page[index]!.submissionId)
             && (!source || (source.runtimeConversationId === arrival.conversationId && source.command.kind === arrival.kind

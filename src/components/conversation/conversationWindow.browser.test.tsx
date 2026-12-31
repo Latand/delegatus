@@ -9210,3 +9210,38 @@ browserTest("compacted delivery returns to its send time and only the unknown me
     expect(readings).toEqual(Array(8).fill({ ordered: true, confirmed: 1, count: "1" }));
   } finally { await browser.close(); served.stop(); }
 }, 90_000);
+
+browserTest("a restored receipt stays in send order until its own transcript entry arrives", async () => {
+  const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "restored");
+  fs.mkdirSync(out, { recursive: true });
+  const served = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "restored"), FIXTURE);
+  const browser = await chromium.launch(LAUNCH);
+  try {
+    for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+      const url = served.base + "?case=restart-delivery&frame=bounded&lang=" + lang + "&state=";
+      const { page, context, pageErrors } = await openFixture(browser, url + "restored",
+        { width: 800, height: 844 }, theme, lang, "reduce", false, 1, new Date("2026-12-26T08:22:35Z"));
+      try {
+        for (const state of ["open", "reload", "transcribed"]) {
+          if (state === "reload") await page.reload();
+          if (state === "transcribed") await page.goto(url + state);
+          await page.locator('[data-unconfirmed-counter="1"]').waitFor({ timeout: 5000 });
+          await page.locator("[data-operator-delivery=confirmed]").first().waitFor({ state: "attached", timeout: 5000 });
+          await page.evaluate(() => document.fonts.ready);
+          const reading = await page.evaluate(lang => {
+            const feed = document.querySelector<HTMLElement>("[data-log-feed-scroller]")!;
+            const words = lang === "uk" ? ["Перевір, чи", "Додаю до звіту", "Додай посилання", "Перевірив."]
+              : ["Check that", "Adding the last", "Add a link", "I checked."];
+            const positions = words.map(s => feed.innerText.indexOf(s));
+            return { ordered: positions.every((n, i) => n >= 0 && (!i || n > positions[i - 1]!)),
+              copies: feed.innerText.split(words[0]!).length - 1, confirmed: feed.querySelectorAll("[data-operator-delivery=confirmed]").length,
+              canonical: !!feed.querySelector('[data-row-key="msg:restart-message"]') };
+          }, lang);
+          expect(reading).toEqual({ ordered: true, copies: 1, confirmed: 1, canonical: state === "transcribed" });
+          if (state === "reload") await page.screenshot({ path: path.join(out, lang + "-" + theme + "-800.png") });
+          expect(pageErrors).toEqual([]);
+        }
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); served.stop(); }
+}, 90_000);

@@ -9,6 +9,7 @@ import { ArrowDown, ChevronUp } from "@/components/icons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { LogTailState } from "@/hooks/useLogTail";
 import { useToolActivityCues } from "@/hooks/useToolActivityCues";
+import { deliveryDedupToken } from "@/lib/runtime/deliveryDedup";
 import { registerLiveFeed } from "@/lib/chime";
 import { accountIdFromPath } from "@/lib/accounts/badge";
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
@@ -111,6 +112,7 @@ type ConversationRow =
       anchorKey?: string | null;
       entry: OutboxEntry | null;
       canonical: CanonicalMessage | null;
+      restoredAt?: number;
       /** The transcript line of the canonical record. */
       src?: number;
       /** The agent works on something else and has not taken it yet. */
@@ -142,7 +144,7 @@ function timelineSource(row: ConversationRow, retired: ReadonlyMap<string, numbe
       kind: "message", key: row.key, anchorKey: row.anchorKey ?? null, at: recorded ?? row.entry?.at ?? null,
       from: "person", name: "", conversationId: null, text: row.entry?.text || row.canonical?.text || "", pictures: [], files: [],
       entry: null, sent: row, ...(row.waiting ? { waiting: true as const } : {}), ...(recorded === null ? { browserTime: true as const } : {}),
-      sentAt: row.entry?.at ?? retired.get(row.key.slice("msg:".length)) ?? row.canonical?.sentAt ?? null,
+      sentAt: row.entry?.at ?? row.restoredAt ?? retired.get(row.key.slice("msg:".length)) ?? row.canonical?.sentAt ?? null,
     };
     return { item, src: row.src, row };
   }
@@ -1507,6 +1509,8 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
        screen (round-4 P1). The rule is the invariant, not a retirement
        timing. */
     const adopted = new Set<string>();
+    const restored = new Map(receiptRows.filter(row => row.confirmed).map(row => [deliveryDedupToken(row.operationId), row]));
+    const recoveredTimes = new Map([...restored.values()].map(row => [row.key, Date.parse(row.at)]));
     let rows: ConversationRow[] = visibleItems.flatMap((record, visibleIndex) => {
       const { anchorKey, key, item, submissionDedup, src } = record;
       if (submissionDedup && withheldRecords.has(submissionDedup)) return [];
@@ -1528,7 +1532,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
       const part = native?.partIndex === undefined ? message : message?.parts?.[native.partIndex]?.provenance;
       const submission = part?.origin === "operator" && !part.mandate ? part.submissionId
         : item.kind === "user" && submissionDedup && provenanceLookup.forItem(item)?.origin !== "agent"
-          ? provenanceLookup.submissionFor(submissionDedup) : null;
+          ? provenanceLookup.submissionFor(submissionDedup) ?? restored.get(submissionDedup)?.key : null;
       const rowKey = item.kind === "user" ? messageRowKey(echoSourceId, submission ? `msg:${submission}` : key) : key;
       /* A record that carries no bubble of its own — a send that was nothing
          but an attachment — still belongs to a submission, and the delivery
@@ -1618,6 +1622,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
              slice exists to remove. */
           src,
           entry: bound ?? null,
+          restoredAt: recoveredTimes.get(messageKey.slice("msg:".length)),
           canonical: {
             at,
             sentAt,
@@ -1725,6 +1730,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
       return false;
     });
     for (const receipt of receiptRows) {
+      if (adopted.has(receipt.key) || tailOutbox.some(entry => entry.id === receipt.key)) continue;
       pending.push({ row: { kind: "receipt", key: `unconfirmed:${receipt.operationId}`, receipt },
         at: Date.parse(receipt.at) || Infinity });
     }
@@ -2230,6 +2236,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
                       menuScope={memoryKey ?? undefined}
                       entry={from.entry}
                       canonical={from.canonical}
+                      restoredArrival={from.restoredAt !== undefined}
                       at={item.sentAt ?? item.at}
                       pictures={item.pictures.length || item.files.length ? [...item.pictures, ...item.files] : undefined}
                       switchHold={outboxSwitchHold}

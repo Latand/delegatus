@@ -40,7 +40,7 @@ export function UnconfirmedMessageRows({ conversation }: { conversation: string 
 
 export function UnconfirmedMessage({ conversation, item }: { conversation: string; item: UnconfirmedDelivery }) {
   return (
-    <div data-feed-kind="user" data-own-message="" data-feed-key={`unconfirmed:${item.key}`} data-unconfirmed-message={item.operationId}>
+    <div data-feed-kind="user" data-own-message="" data-feed-key={`unconfirmed:${item.key}`} data-unconfirmed-message={item.confirmed ? undefined : item.operationId}>
       <UnconfirmedMessageRow conversation={conversation} item={item} />
     </div>
   );
@@ -48,7 +48,8 @@ export function UnconfirmedMessage({ conversation, item }: { conversation: strin
 
 function UnconfirmedMessageRow({ conversation, item }: { conversation: string; item: UnconfirmedDelivery }) {
   const { t, locale } = useLocale();
-  const { delivery } = useOperatorMessage(item.retryLost ? conversation : undefined, item.key, item.status, item.operationId);
+  const { delivery: observed } = useOperatorMessage(!item.confirmed && item.retryLost ? conversation : undefined, item.key, item.status, item.operationId);
+  const delivery = item.confirmed ? { state: "confirmed", proof: "delivery-progress" } as const : observed;
   const lost = delivery.state === "lost" && delivery.proof !== "reservation-fence";
   const copy = operatorMessageCopy(locale, delivery);
   // A team member's send is drawn under their name, as `OperatorMessageRow` draws it.

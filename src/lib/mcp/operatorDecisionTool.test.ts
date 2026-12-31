@@ -281,3 +281,34 @@ test("message_receipt reads an already compacted delivery from the progress file
     operationId, conversationId: seat, state: "delivered", resend: "not-needed",
   });
 });
+
+test("shared five-word openings cannot crowd out the exact copied instruction", async () => {
+  const opening = "Please move the primary navigation";
+  const copied = opening + " away from the top.";
+  const own = opening + " below the search box.";
+  for (let i = 0; i < 100; i++) {
+    setSystemTime(Date.parse(AT) + i * 1000);
+    say(seat, "suggestion-" + i, opening + " north, variant " + i, { kind: "agent" });
+  }
+  setSystemTime(Date.parse(AT) + 100_000);
+  say(seat, "source", copied, { kind: "agent" });
+  setSystemTime(Date.parse(AT) + 101_000);
+  say(seat, "paste", copied);
+  say(seat, "original", own);
+  for (let i = 0; i < 100; i++) {
+    setSystemTime(Date.parse(AT) + 102_000 + i * 1000);
+    say(seat, "later-" + i, "Later report " + i, { kind: "agent" });
+  }
+  closeAgentRegistryForTests();
+  agentRegistry().compactDeliveryReservations();
+  expect(await service(seat)({ quote: copied })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  expect(await service(seat)({ quote: "away from the top" })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  for (let i = 100; i < 201; i++) {
+    setSystemTime(Date.parse(AT) + 102_000 + i * 1000);
+    say(seat, "later-" + i, "Later report " + i, { kind: "agent" });
+  }
+  closeAgentRegistryForTests();
+  expect(agentRegistry().hasDeliveryOperation("op-source")).toBe(false);
+  expect(await service(seat)({ quote: copied })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  expect(await service(seat)({ quote: own })).toMatchObject({ ok: true });
+}, 90_000);

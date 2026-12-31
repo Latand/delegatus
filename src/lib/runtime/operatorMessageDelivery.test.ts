@@ -544,3 +544,48 @@ test("a compacted operation requires matching delivered progress and recipient a
     expect(await operatorMessageDelivery(registry, [{ ...ref, ...mismatch }])).toMatchObject([{ state: "unknown" }]);
   }
 });
+
+test("a compacted Codex add needs the original dispatch proof even with legacy delivered progress", async () => {
+  const { parseRuntimeCommand } = await import("./commands");
+  const { resolveSendReceipt } = await import("./sendSettlement");
+  const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true, now: () => Date.parse(at) });
+  const conversationId = registry.ensureConversation("codex", history, null).id;
+  const binding = { threadId: sessionId, accountId: null };
+  const frozen = [{ type: "text" as const, text: input.content.text }];
+  try {
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      conversationId, sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+      writerClaim: "writer:1", capabilities: { nativeQueue: true, steer: true, structuredAttention: true },
+    } });
+    for (const id of ["removed", "consumed", "edited"]) {
+      const key = "key-" + id;
+      const command = { conversationId, binding, origin, operationId: id, idempotencyKey: key, action: "add", text: input.content.text };
+      journal.executeOperation(parseRuntimeCommand("native-queue", command));
+      journal.nativeQueueTransition(id, { phase: "prepared", input: frozen });
+      journal.nativeQueueTransition(id, { phase: "acknowledged", nativeSubmissionId: "native-" + id });
+      progress.note(id, conversationId, { kind: "send", originalKey: key, waitReason: "awaiting-turn", admittedAt: at });
+      progress.settle(id, "delivered", null);
+      const outcomes = async () => [
+        (await resolveSendReceipt(id, { registry, client: null }))?.state ?? "unknown",
+        (await operatorMessageDelivery(registry, [{ operationId: id, conversationId, submissionId: key }]))[0]?.state,
+      ];
+      const queued = await outcomes();
+      const edit = id === "edited";
+      const changed = [{ type: "text" as const, text: "New input" }];
+      if (id !== "consumed") {
+        const mutation = "change-" + id;
+        journal.executeOperation(parseRuntimeCommand("native-queue", { conversationId, binding, operationId: mutation,
+          idempotencyKey: mutation, entryId: id, expectedRevision: 1, action: edit ? "update" : "delete",
+          ...(edit ? { text: "New input" } : {}) }));
+        if (edit) journal.nativeQueueTransition(mutation, { phase: "prepared", input: changed });
+        journal.nativeQueueTransition(mutation, { phase: "acknowledged", ...(edit ? { nativeSubmissionId: "native-" + id } : { deleted: true }) });
+      }
+      if (id === "removed") journal.nativeQueueTransition(id, { phase: "removed" });
+      else journal.nativeQueueTransition(id, { phase: "proven", proof: { threadId: sessionId, clientUserMessageId: id,
+        revision: edit ? 2 : 1, turnId: "turn", itemId: "item", input: edit ? changed : frozen } });
+      journal.compact(0, 0);
+      expect({ queued, final: await outcomes() }).toEqual({ queued: ["unknown", "unknown"],
+        final: id === "consumed" ? ["delivered", "confirmed"] : ["unknown", "unknown"] });
+    }
+  } finally { journal.close(); }
+});
