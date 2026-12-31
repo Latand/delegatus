@@ -12,7 +12,7 @@ import { LOOPBACK_PROBE_HOSTS } from "@/runtime-host/deploymentProxy";
 import { ownBoardStoreId, recordSeatMessages } from "./boardLinks";
 import { linkedContext, linkedPeer } from "./linked";
 import { forgetTaskExchange, taskExchange, TaskSyncError } from "./taskExchange";
-import { TASK_WIRE_VERSION } from "./taskWire";
+import { BOARD_SYNC_VERSION, supportsLinkedLegatus } from "./taskWire";
 import { acceptAgents, agentCursors, agentPart, decodeCursor, dropAgents, encodeCursor } from "./agentFeed";
 
 import { acceptSeatMessages, drainSeatMessages, messagesPending, seatMessagesPart, validSeatMessagePart, SeatMessageRefusal, type SeatMessagePart } from "./seatMessages";
@@ -239,7 +239,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       if (sharedDigest(sharedProjects()) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
       const pushAgents = outboundAgents && ("rows" in outboundAgents || "reset" in outboundAgents) ? outboundAgents : null;
       const push = pushAgents ? { ...(taskParts.push ?? {}), agents: pushAgents } : taskParts.push;
-      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, ...seatExchange, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
+      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, ...seatExchange, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: BOARD_SYNC_VERSION,
         ...(batch ? { shared: batch, index: sent, total: local.length } : {}),
         ...(remoteTotal !== null ? { want: received.length } : {}), ...taskParts,
         ...(linked.size ? { agents: encodeCursor(agentState.pull), ...(agentState.pullOffset ? { agentPage: agentState.pullOffset } : {}) } : {}), ...(push ? { push } : {}) }, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` }, undefined, SYNC_CALL_TIMEOUT_MS);
@@ -279,13 +279,14 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       if (answer.body.tp !== undefined && !validTelegramPublicationPart(answer.body.tp)) throw new LinkError("malformed", "tp");
 
       if (answer.body.sm !== undefined && !validSeatMessagePart(answer.body.sm)) throw new LinkError("malformed", "sm");
+      const legatus = supportsLinkedLegatus(answer.body.taskWireVersion);
       const messages = answer.body.sm as SeatMessagePart | undefined;
-      await linkStoreStep("seat-capability", () => { stillLinked(); recordSeatMessages(`peer:${id}`, messages !== undefined); });
+      await linkStoreStep("seat-capability", () => { stillLinked(); recordSeatMessages(`peer:${id}`, messages !== undefined, legatus); });
       if (messages !== undefined) {
         messageMoved += await linkStoreStep("seat-messages", () => {
           stillLinked();
           const link = linkedPeer("peer", id);
-          return link ? acceptSeatMessages(link, messages, answer.body.smAuthors) : 0;
+          return link ? acceptSeatMessages(link, messages, answer.body.smAuthors, legatus) : 0;
         });
         for (const message of sm.out ?? []) offeredMessages.add(message.id);
         if (sm.out?.length || sm.ack?.length || messages.out?.length || messages.ack?.length) messageMoved++;

@@ -8,7 +8,7 @@ import type { SharedProject } from "./state";
     and pushed to the peer store named by `store`, and the linked projects
     whose rows have fully crossed each way. */
 export type TaskCursor = { pull: [number] | [number, string] | null; pushed: [number] | [number, string] | null; pullCovered: string[]; pushCovered: string[]; boardReplayVersion?: number };
-type BoardLink = { key: string; store: string; shared: SharedProject[]; cursor?: TaskCursor; taskWireVersion?: number; titleRepair?: 1; label?: string };
+type BoardLink = { key: string; store: string; shared: SharedProject[]; cursor?: TaskCursor; taskWireVersion?: number; titleRepair?: 1; legatus?: true; label?: string };
 const seed = { collection: "board_links", schemaVersion: 1, migrationId: "linked-boards-m1", key: (row: BoardLink) => row.key, loadRecords: (): BoardLink[] => [] };
 const cache = new Map<string, SqliteStateCollection<BoardLink>>();
 
@@ -112,17 +112,17 @@ export function writeTaskCursor(id: string, store: string, cursor: TaskCursor, p
 
 /** Capability is persisted for MCP reads; idle exchanges change no row. */
 export function peerSeatMessages(key: string): boolean { return readRow(`seat-messages:${key}`)?.taskWireVersion === 1; }
-export function recordSeatMessages(key: string, capable: boolean): void {
+export function peerLegatusMessages(key: string): boolean { return readRow(`seat-messages:${key}`)?.legatus === true; }
+export function recordSeatMessages(key: string, capable: boolean, legatus = false): void {
   const rowKey = `seat-messages:${key}`;
-  const prior = readRow(rowKey);
-  if ((prior?.taskWireVersion === 1) === capable && (prior || !capable)) return;
+  const unchanged = (row: BoardLink | null | undefined) => (row?.taskWireVersion === 1) === capable
+    && (row?.legatus === true) === (capable && legatus);
+  if (unchanged(readRow(rowKey))) return;
   collection(true)!.boundedPatch(2, tx => {
-    const held = tx.get(rowKey);
-    if ((held?.taskWireVersion === 1) === capable && (held || !capable)) return;
-    tx.put({ key: rowKey, store: "", shared: [], taskWireVersion: capable ? 1 : 0 });
+    if (unchanged(tx.get(rowKey))) return;
+    tx.put({ key: rowKey, store: "", shared: [], taskWireVersion: capable ? 1 : 0, ...(capable && legatus ? { legatus: true as const } : {}) });
   });
 }
-
 
 /** Keep a token-free tombstone so removal remains distinguishable from an
  * unknown machine. Live links win resolution, including after re-pairing. */

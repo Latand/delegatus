@@ -2673,6 +2673,28 @@ link nor a code is returned to the agent. The seat hears the outcome as a
 message. On the connecting side the poller asks every 3 s while a proposal
 waits and resumes it after a restart.
 
+### M.15 Direct messages between the two Legatus seats
+
+Board sync advertises support with `taskWireVersion: 9` and the existing
+strict `sm` v1 envelope. Version 9 has the same task rows and cursors as
+version 8. This keeps idle calls the same size and avoids a task replay.
+A server answering a pre-v9 client still advertises 8. Only after the peer
+advertises support can a sender include `p: "legatus"` in the same
+`sm.out` as shared `repo-…` rows, using the same `smAuthors`, acknowledgements,
+outbox and `seatmsg_` receipts. An older version disables this address and
+asks the sender to update Delegatus there. Even on rollback the v1 store can
+read these rows and the reserved address cannot match a shared repository.
+
+Only the installation's designated, unrestricted Legatus can call
+`send_message_to_orchestrator` with `project: "legatus"` and a linked
+`machine`. No project sharing is required. The receiver resolves its own
+main Legatus at delivery and checks the link and designation at admission.
+The authenticated link supplies the machine name. The origin remains a
+linked agent with foreign-only decisions, including when the words quote
+an operator. This grants no board access or local authority. An unavailable
+machine can catch up on the next sync. A missing main Legatus returns
+`legatus_not_designated` through `message_receipt`.
+
 ## 10. Later phase: projects and work on a linked install
 
 After the activity slices, and only on top of them. §10.1 is superseded by the

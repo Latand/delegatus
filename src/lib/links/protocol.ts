@@ -9,7 +9,7 @@ import { forgetGrantCount, grantView, isSharedProject, patchShared, readGrants, 
 export { remoteProjects, updateRemoteProjects } from "./boardLinks";
 import { dropRemoteProjects, rememberRevokedSeatLink, ownBoardStoreId, remoteProjects, remoteStore, updateRemoteProjects } from "./boardLinks";
 import { serveTasks } from "./taskServe";
-import { TASK_WIRE_VERSION } from "./taskWire";
+import { BOARD_SYNC_VERSION, TASK_WIRE_VERSION, supportsLinkedLegatus } from "./taskWire";
 import { acceptAgents, agentPart, decodeCursor, dropAgents, touchAgents } from "./agentFeed";
 import { acceptSeatMessages, validSeatMessagePart } from "./seatMessages";
 import { recordSeatMessages } from "./boardLinks";
@@ -253,10 +253,11 @@ export async function incomingSync(grant: Grant, input: unknown): Promise<{ stat
     && sharedDigest(sharedProjects()) === localHash && sharedDigest(remoteProjects(grant.id)) === remoteHash;
   if (!stillGranted()) return changed;
   const projects = linkedPeer("grant", grant.id)?.projects ?? new Set<string>();
-  await linkStoreStep("seat-capability", () => recordSeatMessages(`grant:${grant.id}`, wire.sm !== undefined));
+  const legatus = supportsLinkedLegatus(wire.taskWireVersion);
+  await linkStoreStep("seat-capability", () => recordSeatMessages(`grant:${grant.id}`, wire.sm !== undefined, legatus));
   const messageMoved = agreed && wire.sm !== undefined ? await linkStoreStep("seat-messages", () => {
     const messageLink = linkedPeer("grant", grant.id);
-    return messageLink ? acceptSeatMessages(messageLink, wire.sm as import("./seatMessages").SeatMessagePart, wire.smAuthors) : 0;
+    return messageLink ? acceptSeatMessages(messageLink, wire.sm as import("./seatMessages").SeatMessagePart, wire.smAuthors, legatus) : 0;
   }) : 0;
   let agentAck: string | null | undefined;
   if (agreed && pushAgents !== undefined) {
@@ -270,7 +271,7 @@ export async function incomingSync(grant: Grant, input: unknown): Promise<{ stat
   if (!stillGranted()) return changed;
   // M.10: an idle call writes no grant file; a page with rows counts as movement.
   usedGrant(grant, !!messageMoved || served.moved || Boolean((pushAgents as { rows?: unknown[] } | undefined)?.rows?.length) || Boolean(agents && "rows" in agents));
-  return { status: 200, agreed, body: { v: 1, sm: { v: 1 }, now: Date.now(), store: ownStore, s: localHash, taskWireVersion: TASK_WIRE_VERSION,
+  return { status: 200, agreed, body: { v: 1, sm: { v: 1 }, now: Date.now(), store: ownStore, s: localHash, taskWireVersion: legatus ? BOARD_SYNC_VERSION : TASK_WIRE_VERSION,
     ...(wire.s !== remoteHash ? { need: true } : {}),
     ...(sendLocal ? { shared: local.slice(want, want + 100), index: want, total: local.length } : {}), ...served.parts,
     ...(agents ? { agents } : {}), ...(agentAck !== undefined ? { agentAck } : {}) } };

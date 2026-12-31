@@ -46,6 +46,7 @@ import { applyTaskCuratorProposals, collectTaskCuratorInputs } from "@/lib/tasks
 import { Database, Statement } from "bun:sqlite";
 import { agentRegistry } from "@/lib/agent/registry";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
+import { internalServiceHeaders } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { seatMessageReceipt, recoverSeatMessage, seatMessageRetryFence } from "./seatMessages";
@@ -249,10 +250,27 @@ const server = http.createServer(async (request, response) => {
       seatCapabilities.set(project, registry.rotateSpawnCapabilityForReceipt(receipt.launchId));
       const clientRequestId = `fixture-seat-${receipt.conversationId}`;
       if (path === "/test/seat") {
-      beginOrchestratorSeatIntent({ project, mandate: "Fixture mandate", clientRequestId, mode: "spawn" });
-      completeOrchestratorSeatIntent({ project, clientRequestId, conversationId: receipt.conversationId, path: null });
+        let workspace;
+        if (body().member === true) {
+          const { teamStore } = await import("@/lib/team/store");
+          const { createWorkspace } = await import("@/lib/team/workspaces");
+          const { memberWorkspacePrincipal } = await import("@/lib/team/workspacePrincipal");
+          const store = teamStore(), at = "2026-01-01T00:00:00.000Z";
+          const owner = { id: "fixture-owner", name: "Owner", role: "owner" as const, status: "active" as const,
+            color: "teal" as const, telegram: null, createdAt: at, createdBy: "claim", revokedAt: null };
+          const member = { ...owner, id: "fixture-member", name: "Member", role: "member" as const };
+          store.insertMember(owner);
+          store.insertMember(member);
+          const id = "w_" + "1".repeat(32);
+          createWorkspace(store, owner, { id, name: "Restricted", projects: ["fixture-project"] });
+          store.putWorkspaceMember(id, member.id, "member", owner.id, at);
+          workspace = memberWorkspacePrincipal(store, member.id, project);
+          if (!workspace) throw new Error("Missing member principal");
+        }
+        beginOrchestratorSeatIntent({ project, mandate: "Fixture mandate", clientRequestId, mode: "spawn", workspace });
+        completeOrchestratorSeatIntent({ project, clientRequestId, conversationId: receipt.conversationId, path: null });
       }
-      json(response, { designated: path === "/test/seat", seatEpoch: orchestratorSeatFor(project).active?.seatEpoch }); return;
+      json(response, { designated: path === "/test/seat", conversationId: receipt.conversationId, seatEpoch: orchestratorSeatFor(project).active?.seatEpoch }); return;
     }
     if (path === "/test/seat-recover") {
       const input = body();
@@ -274,7 +292,7 @@ const server = http.createServer(async (request, response) => {
         if (active?.conversationId) capability = agentRegistry().rotateSpawnCapabilityForConversation(active.conversationId)?.capability;
       }
       const req = new NextRequest(`http://127.0.0.1/api/orchestrator/message`, { method: "POST",
-        headers: { host: "127.0.0.1", "content-type": "application/json", ...(capability ? { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability } : {}) },
+        headers: { host: "127.0.0.1", "content-type": "application/json", ...(capability ? { ...internalServiceHeaders("mcp"), [VIEWER_SPAWN_CAPABILITY_HEADER]: capability } : {}) },
         body: JSON.stringify(input) });
       const result = await seatMessageRoute.POST(req);
       response.statusCode = result.status; json(response, await result.json()); return;

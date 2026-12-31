@@ -189,6 +189,47 @@ test("Legatus cannot write to a linked seat and is told to hand the message to t
   expect(posts).toMatchObject([{ machine: install, text: args.text }]);
 });
 
+test("direct Legatus binds the install, recovers verbatim text after a lost response and reads the receipt", async () => {
+  const { ensureLegatusProject } = await import("@/lib/orchestrator/legatusSeat");
+  const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+  const { relayMessageText } = await import("@/lib/orchestrator/relayText");
+  const legatus = "conversation_fixture_main_legatus";
+  const seat = { project: ensureLegatusProject(), conversationId: legatus, clientRequestId: "direct-legatus", now: "2026-12-02T00:00:00.000Z" };
+  beginOrchestratorSeatIntent({ ...seat, mandate: "Coordinate", mode: "existing" });
+  expect(completeOrchestratorSeatIntent({ ...seat, path: null }).kind).toBe("activated");
+  const who = { ...domain,
+    callerAttribution: () => ({ kind: "agent", conversationId: legatus, role: "legatus" }),
+    attentionAuthority: () => ({ kind: "worker", conversationId: legatus }),
+  } as unknown as ViewerMcpDomainDependencies;
+  const posts: Record<string, unknown>[] = [];
+  const control = { post: async (_path: string, body: Record<string, unknown>) => {
+    posts.push(body);
+    const link = resolveSeatMessageMachine(String(body.machine), String(body.project))!;
+    queueSeatMessage(link, String(body.project), String(body.text), legatus, String(body.clientMessageId));
+    throw new McpDispatchUncertainError("fixture lost reply");
+  } };
+  const receipts = new MemoryMcpReceiptStore();
+  const service = () => createMcpToolService(viewerMcpBindings(undefined, control, who), receipts, undefined, { recovery: viewerMcpRecoverableTools(who) });
+  const args = { project: "Legatus", machine: "Other", text: relayMessageText("Keep this quote.", "Fixture"), clientRequestId: "legatus-replay" };
+  const send = (extra = {}) => service().callTool("send_message_to_orchestrator", { ...args, ...extra });
+  expect(await send({ urgent: true, clientRequestId: "urgent" })).toMatchObject({ ok: false });
+  expect(await send({ machine: "here", clientRequestId: "here" })).toMatchObject({ ok: false });
+  expect(posts).toHaveLength(0);
+  recordSeatMessages("peer:" + install, true, true);
+  try {
+    await send();
+    const replay = await send();
+    expect(posts).toMatchObject([{ machine: install, project: "legatus", text: args.text }]);
+    expect(replay).toMatchObject({ ok: true, recipient: "remote-legatus", state: "queued" });
+    if (!replay.ok) throw new Error(replay.error);
+    const operationId = String(replay.operationId);
+    const link = resolveSeatMessageMachine(install, "legatus")!;
+    acceptSeatMessages(link, { v: 1, ack: [{ id: operationId.slice("seatmsg_".length), st: "accepted" }] });
+    expect(await service().callTool("message_receipt", { operationId })).toMatchObject({ ok: true, state: "accepted", recipient: "remote-legatus" });
+    expect(posts).toHaveLength(1);
+  } finally { recordSeatMessages("peer:" + install, true); }
+});
+
 test("a linked-seat relay queues stored rules verbatim and replays the same operation", async () => {
   const { splitRelayMessageText } = await import("@/lib/orchestrator/relayText");
   const { leaveLessons, lessonPublicationEnv, recordLessonRequest, storedLessonTexts } = await import("@/lib/memory/roleStore");

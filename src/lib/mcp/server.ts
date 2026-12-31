@@ -1,6 +1,6 @@
 import { relayImages, relayImageGuard, relayImageNote, withRelayImages, MAX_RELAY_IMAGE_CONTENT_BYTES, RELAY_IMAGE_LIMIT_NOTE } from "@/lib/externalRelay/ownerToolContent";
 import { declaredClassSchema, repeatReasonSchema } from "@/lib/pipelines/accounting";
-import { LEGATUS_ROUTE, LINKED_SEAT_RECEIPT_SCOPE } from "@/lib/links/seatMessageContract";
+import { LEGATUS_ROUTE, LINKED_LEGATUS_RECEIPT_SCOPE, LINKED_SEAT_RECEIPT_SCOPE } from "@/lib/links/seatMessageContract";
 import { taskDeclarationSchema, acceptTaskSchema } from "@/lib/tasks/accounting";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { FLOW_RETIREMENT } from "@/lib/flows/retirement";
@@ -3378,7 +3378,7 @@ export function createMcpToolService(
         // Retained answers may predate the linked seat's destination fields.
         if (result.ok && (typedTool === "send_message_to_orchestrator" || typedTool === "message_receipt")
           && typeof result.operationId === "string" && result.operationId.startsWith("seatmsg_")) {
-          result = { ...result, ...LINKED_SEAT_RECEIPT_SCOPE };
+          result = { ...result, ...(result.recipient === "remote-legatus" ? LINKED_LEGATUS_RECEIPT_SCOPE : LINKED_SEAT_RECEIPT_SCOPE) };
         }
         if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
         if (result.ok && result.replayed && context.refreshPrototypeFormReceipt) result = context.refreshPrototypeFormReceipt(result);
@@ -4698,7 +4698,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   ].join(" "),
   message_receipt: [
     "Answer what became of one accepted send by the exact `operationId` from the send acknowledgement. OPERATION_UNKNOWN is a non-retryable lookup refusal. Check the original acknowledgement and recover under its original key.",
-    "For a linked `seatmsg_` operation, the destination is the remote project seat. State `queued` means it is waiting in the link outbox. State `accepted` confirms remote admission for delivery to that seat. To reach Legatus, " + LEGATUS_ROUTE + ".",
+    "For a linked `seatmsg_` operation, recipient identifies the remote project seat or main Legatus. State `queued` means it is waiting in the link outbox. State `accepted` confirms remote admission for delivery to that seat. For a project seat to reach local Legatus, " + LEGATUS_ROUTE + ".",
     "For a direct conversation send, `state` is `delivered`, `failed` or `in-flight`, reconciled against the durable delivery journal. A later receipt can resolve an in-flight send to delivered or failed.",
     "`resend` says what is safe to do next: `not-needed` (it arrived), `safe` (the record proves it never executed and it is fenced, so the same instruction may be sent again), or `verify-first` (`duplicateRisk` is true — delivery began, or nothing proves it did not, so check the recipient before sending again).",
     "A resend is a NEW `send_message` under a NEW `clientRequestId`: the settled operation is fenced, so repeating the original `clientRequestId` replays that settled answer instead of delivering anything.",
@@ -4842,7 +4842,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "Legatus sends a message to a local project seat as an agenda item for its next wake. Set urgent to send directly. A busy seat receives it at its next turn boundary. Messages over 1200 UTF-16 units or 1400 JSON-encoded units arrive as a preview with a full text file path. To reach a seat on another machine, Legatus asks the shared project's local seat to relay.",
     "A designated orchestrator seat may relay to another project's designated seat, or to Legatus on this machine with project \"legatus\" in any letter case. That name always resolves to the currently designated Legatus conversation and is refused with legatus_not_designated when there is none. The recipient sees the sending project and agent authorship, never operator authority. A live owner-tier relay verified by the paired service may also hand the owner's request to a designated seat with operator authority; the server quotes the original owner request and retains agent authorship. A resolved Telegram report reply includes the stored report and is bound to its project and source seat; forward the approval verbatim. Ask one short question for an unresolved ambiguous approval before creating work. Other workers, non-owner relays, pipeline stages, deputies and unidentified callers are refused. If a handoff fails, carry on with your available tools or explain the failure and the owner's concrete next action. Owner relay board tasks default to assigned so the seat tick can wake on unstarted-task; report the task and project, checking that a seat and its tick are enabled. Seat relays must omit Delegatus authority markers and bridge trailers; a seat cannot create a missing recipient. The operator's voice gateway keeps its existing path.",
     "Only a live owner-tier relay may omit project. The Viewer uses the project configured for the relay target and requires its designated seat. For explicit cross-project requests or report replies, pass the intended project. When the project cannot be resolved, ask the owner which project should receive the request.",
-    "For a shared project, its designated seat can pass machine as a linked machine label, installation id or prefix from get_orchestrator.linkedSeats. The link ends at the remote project seat. A seatmsg_ receipt in state accepted confirms remote admission for delivery to that seat. The receiver treats quoted Legatus decisions as foreign and labels missing source evidence as unverified. To reach Legatus, " + LEGATUS_ROUTE + ". A linked Legatus target is refused with linked_legatus_unreachable.",
+    "For a shared project, its designated seat can pass machine as a linked machine label, installation id or prefix from get_orchestrator.linkedSeats. The link ends at the remote project seat. A seatmsg_ receipt in state accepted confirms remote admission for delivery to that seat. The receiver treats quoted Legatus decisions as foreign and labels missing source evidence as unverified. For a project seat to reach local Legatus, " + LEGATUS_ROUTE + ". Only the main Legatus can pass project \"legatus\" and machine to message the other main Legatus. No shared project is needed. Omit urgent and conversationId. The message carries agent authority only. Check message_receipt for legatus_not_designated. Update Delegatus there if the link lacks support.",
     "Both installations must support seat messages. The link can refuse with project_not_linked, link_revoked, peer_unreachable or peer_cannot_relay. Project seats can reply over the same link.",
     "For local delivery, the server resolves the project's selected orchestrator. A dead selected conversation is resumed. Auto-creation of a missing seat requires operator authority. A message still queued when the seat rotates is carried to the new seat. Recovery under the same key does not resend. Use message_receipt with the returned operationId to check the outcome.",
     RECOVERY_CONTRACT_DESCRIPTION,
@@ -5299,7 +5299,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   message_receipt: z.object({
     clientRequestId: clientRequestIdSchema.optional(),
-    operationId: z.string().min(1).describe("The exact operationId returned by the send. Linked seatmsg_ operations end at the remote project seat."),
+    operationId: z.string().min(1).describe("The exact operationId returned by the send. Linked seatmsg_ operations name a remote seat or main Legatus."),
   }).passthrough(),
   create_task: z.object({
     accounting: taskDeclarationSchema.optional().describe("Freeze acceptance criteria, task class, original-task membership and defect correction link at creation. Unknown fields stay null."),
@@ -5939,9 +5939,9 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     clientRequestId: clientRequestIdSchema,
     recoveryOnly: recoveryOnlySchema,
     project: z.string().min(1).optional().describe("Project key, display name or repository name. Required except on a verified owner relay using its configured project. A designated seat passes \"legatus\" to reach this machine's Legatus. Ambiguous or unknown projects are refused."),
-    machine: z.string().min(1).optional().describe("Linked machine label, installation id or 8-hex prefix. Delivery ends at that machine's shared project seat. Omit machine for local delivery, including every message to Legatus."),
+    machine: z.string().min(1).optional().describe("Linked machine label, installation id or 8-hex prefix. Selects the shared project seat, or the remote main Legatus when the main Legatus sends with project \"legatus\". Omit machine for local delivery."),
     urgent: z.boolean().optional().describe("Legatus only. Send directly to the seat at its next turn boundary. Omit to include it in the ordinary wake agenda."),
-    text: z.string().min(1).describe("The message. The recipient is resolved server-side as described for this tool: a local send reaches the project's selected seat, and a machine send ends at the remote project seat without resuming or creating it."),
+    text: z.string().min(1).describe("The message. The recipient is resolved server-side as described for this tool: a local send reaches the project's selected seat, and a machine send reaches the remote project seat or main Legatus without creating a seat."),
   }).passthrough(),
   ask_orchestrator_in_parallel: z.object({
     clientRequestId: clientRequestIdSchema,

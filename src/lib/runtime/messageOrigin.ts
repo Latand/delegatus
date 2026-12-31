@@ -181,7 +181,7 @@ export function messageOriginConversationId(value: unknown): string | undefined 
 function parseLinkedSeatOrigin(value: unknown): LinkedSeatOrigin | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const body = value as Partial<LinkedSeatOrigin>;
-  if (typeof body.project !== "string" || !/^repo-[0-9a-f]{32}$/.test(body.project) || body.decisionScope !== "foreign-only") return;
+  if (typeof body.project !== "string" || (body.project !== "legatus" && !/^repo-[0-9a-f]{32}$/.test(body.project)) || body.decisionScope !== "foreign-only") return;
   const installationLabel = messageOriginProject(body.installationLabel);
   const source = body.source;
   return { project: body.project, decisionScope: "foreign-only", ...(installationLabel ? { installationLabel } : {}),
