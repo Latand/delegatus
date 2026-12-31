@@ -16,6 +16,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
 import { call, connectPeer, LinkError, peerTarget, syncPeer } from "./client";
 import { challengeOf, confirmPath, LINK_REQUEST_PROJECTS, LINK_REQUEST_TTL_MS, matchCode, REQUEST_ID, VERIFIER } from "./handoff";
+import { sharedLinkState } from "./runtimeState";
 import { ensureSelf, readSelf } from "./self";
 import { atomicWrite, isSharedProject, knownProjects, patchShared, readPeers, shareable, type SharedProject } from "./state";
 
@@ -61,8 +62,11 @@ const file = () => statePath("links/proposals.json");
 /** Ended proposals stay readable this long, and this many are kept at most. */
 const KEEP_MS = 24 * 60 * 60_000;
 const KEEP = 20;
-/** A connection interrupted by a restart is judged after this long. */
-const STALE_CONNECT_MS = 60_000;
+// Include failures saved by older releases in the same diagnostic boundary.
+const PROPOSAL_ERRORS = new Set(["peer-not-ready", "request-lost", "interrupted", "cannot-share", "unreachable", "replaced",
+  "declined", "form-refused", "this-install-unset", "owner-required", "not-delegatus", "invalid-address", "http-public",
+  "invalid-code", "unauthorized", "already-linked", "grant-cleanup-needed", "code-spent", "version", "peer-open", "rate-limited", "malformed"]);
+const safeError = (error: string) => PROPOSAL_ERRORS.has(error) ? error : "not-delegatus";
 export const PROPOSAL_POLL_MS = 3_000;
 const NOTICE_RETRY_MS = 30_000;
 const STATUSES: readonly string[] = ["waiting", "connecting", "linked", "refused", "expired", "failed", "cancelled"];
@@ -87,7 +91,8 @@ export function readProposals(now = Date.now()): LinkProposal[] {
     throw error;
   }
   const rows = (parsed as { proposals?: unknown } | null)?.proposals;
-  return (Array.isArray(rows) ? rows : []).filter(isProposal).filter((row) => proposalOpen(row) || now - row.updated < KEEP_MS);
+  return (Array.isArray(rows) ? rows : []).filter(isProposal).filter((row) => proposalOpen(row) || now - row.updated < KEEP_MS)
+    .map(row => row.error ? { ...row, error: safeError(row.error) } : row);
 }
 const writeProposals = (rows: LinkProposal[]) => atomicWrite(file(), { v: 1, proposals: [...rows.filter((row) => !proposalOpen(row)).slice(-KEEP), ...rows.filter(proposalOpen)] });
 
@@ -125,7 +130,8 @@ export async function startLinkProposal(input: { url: string; name?: string; pro
     return { key, name: names.get(key) ?? key };
   });
   if (projects.length > LINK_REQUEST_PROJECTS) throw new LinkError("cannot-share");
-  const linked = () => readPeers().peers.some((peer) => peer.url === url && peer.state !== "revoked");
+  const linked = () => readPeers().peers.some((peer) => peer.url === url && peer.state !== "revoked")
+    || readProposals(ports.now()).some(row => row.url === url && row.status === "connecting");
   if (linked()) throw new LinkError("already-linked");
   const self = ensureSelf();
   if (!self) throw new LinkError("this-install-unset");
@@ -150,7 +156,7 @@ export async function startLinkProposal(input: { url: string; name?: string; pro
   const now = ports.now();
   if (linked()) throw new LinkError("already-linked");
   const row: LinkProposal = {
-    ...(input.prepared ? { install: self.installId, publicOnly: input.prepared.publicOnly } : {}),
+    install: self.installId, publicOnly: input.prepared?.publicOnly,
     id: randomUUID(), url, request, verifier, projects, source: input.source, status: "waiting",
     ...(input.name?.trim() ? { name: input.name.trim().slice(0, 100) } : {}), created: now, expires: now + LINK_REQUEST_TTL_MS, updated: now };
   // A newer proposal for the same address replaces the one still waiting.
@@ -171,58 +177,72 @@ export function cancelProposal(id: string, error?: string, now = Date.now()): Li
   return row;
 }
 
-const connecting = new Set<string>();
+const connecting = sharedLinkState("link.connecting", () => new Set<string>());
 
 async function advance(row: LinkProposal, ports: ProposalPorts): Promise<void> {
   const now = ports.now();
   if (row.status === "connecting") {
-    if (connecting.has(row.id) || now - row.updated < STALE_CONNECT_MS) return;
+    if (connecting.has(row.id)) return;
     const peer = readPeers().peers.find((entry) => entry.url === row.url && entry.state !== "revoked");
-    transition(row.id, ["connecting"], peer ? { status: "linked", peer: peer.id, error: undefined } : { status: "failed", error: "interrupted" }, now);
-    return;
+    if (peer) {
+      await finish(row, peer.id, ports);
+      return;
+    }
+    // A restart can lose either reply. Reclaim only this request with its
+    // original verifier, leaving other reviews fenced during recovery.
+    if (now >= row.expires) {
+      transition(row.id, ["connecting"], { status: "expired", error: "interrupted" }, now);
+      return;
+    }
   }
   const seat = row.source.kind === "seat" ? await ports.seat() : null;
-  if (seat?.declined(row)) { cancelProposal(row.id, "declined", ports.now()); return; }
-  if (ports.now() >= row.expires) { transition(row.id, ["waiting"], { status: "expired", error: undefined }, ports.now()); return; }
+  if (seat?.declined(row)) { transition(row.id, [row.status], { status: "cancelled", error: "declined" }, ports.now()); return; }
+  if (ports.now() >= row.expires) { transition(row.id, [row.status], { status: "expired", error: undefined }, ports.now()); return; }
   // Nothing is collected before both sides agreed, so no code waits unused.
   if (seat?.held(row)) return;
   let answer: Awaited<ReturnType<typeof call>>;
   try {
     const target = await peerTarget(row.url, "board:sync", row.publicOnly);
     if (ports.now() >= row.expires || seat?.held(row) || seat?.declined(row)
-      || !readProposals(ports.now()).some(current => current.id === row.id && current.status === "waiting")) return;
+      || !readProposals(ports.now()).some(current => current.id === row.id && current.status === row.status)) return;
     if (row.install && readSelf()?.installId !== row.install) {
-      transition(row.id, ["waiting"], { status: "failed", error: "this-install-unset" }, ports.now());
+      transition(row.id, [row.status], { status: "failed", error: "this-install-unset" }, ports.now());
       return;
     }
-    answer = await ports.call(target, "/api/peer/v1/link/claim", "POST", { v: 1, request: row.request, verifier: row.verifier }, {}, undefined, 30_000);
+    answer = await ports.call(target, "/api/peer/v1/link/claim", "POST", { v: 1, request: row.request, verifier: row.verifier, resume: true }, {}, undefined, 30_000);
   } catch { return; /* The next poll asks again until the request expires. */ }
-  if (answer.status === 410) { transition(row.id, ["waiting"], { status: "expired", error: undefined }, ports.now()); return; }
-  if (answer.status === 401) { transition(row.id, ["waiting"], { status: "failed", error: "request-lost" }, ports.now()); return; }
+  if (answer.status === 410) { transition(row.id, [row.status], { status: "expired", error: undefined }, ports.now()); return; }
+  if (answer.status === 401) { transition(row.id, [row.status], { status: "failed", error: "request-lost" }, ports.now()); return; }
   if (answer.status !== 200) return;
-  if (answer.body.state === "refused") { transition(row.id, ["waiting"], { status: "refused", error: undefined }, ports.now()); return; }
-  if (answer.body.state === "blocked") { if (row.error !== "peer-not-ready") transition(row.id, ["waiting"], { error: "peer-not-ready" }, ports.now()); return; }
+  if (answer.body.state === "refused") { transition(row.id, [row.status], { status: "refused", error: undefined }, ports.now()); return; }
+  if (answer.body.state === "blocked") { if (row.error !== "peer-not-ready") transition(row.id, [row.status], { error: "peer-not-ready" }, ports.now()); return; }
   const code = answer.body.code;
   if (answer.body.state !== "approved" || typeof code !== "string") return;
-  if (ports.now() >= row.expires) { transition(row.id, ["waiting"], { status: "expired" }, ports.now()); return; }
+  if (ports.now() >= row.expires) { transition(row.id, [row.status], { status: "expired" }, ports.now()); return; }
   // The answer here is read again: it may have changed while the claim travelled.
   if (seat && (seat.declined(row) || seat.held(row))) { cancelProposal(row.id, "declined", ports.now()); return; }
   // The operator may have withdrawn it while the answer travelled.
-  if (!transition(row.id, ["waiting"], { status: "connecting", error: undefined }, ports.now())) return;
+  if (connecting.has(row.id) || !ports.ownsTraffic()) return;
+  if (!transition(row.id, [row.status], { status: "connecting", error: undefined }, ports.now())) return;
   connecting.add(row.id);
   try {
     // The link stands once the code is redeemed; a first sync that fails says so on the link.
-    const peer = await ports.connect({ url: row.url, code, ...(row.name ? { name: row.name } : {}) }, { keepFailedSync: true, publicOnly: row.publicOnly, install: row.install });
-    let unshared = false;
-    for (const project of row.projects) {
-      try { patchShared({ project: project.key, enabled: true }); }
-      catch { unshared = true; }
-    }
-    if (row.projects.length) await syncPeer(peer.id).catch(() => {});
-    transition(row.id, ["connecting"], { status: "linked", peer: peer.id, ...(unshared ? { error: "cannot-share" } : {}) }, ports.now());
+    const peer = await ports.connect({ url: row.url, code, ...(row.name ? { name: row.name } : {}) }, { keepFailedSync: true, publicOnly: row.publicOnly, install: row.install, resume: row.verifier, authorized: ports.ownsTraffic });
+    await finish(row, peer.id, ports);
   } catch (error) {
-    transition(row.id, ["connecting"], { status: "failed", error: error instanceof LinkError ? error.code : "unreachable" }, ports.now());
+    const reason = error instanceof LinkError ? safeError(error.code) : "unreachable";
+    if (reason !== "unreachable") transition(row.id, ["connecting"], { status: "failed", error: reason }, ports.now());
   } finally { connecting.delete(row.id); }
+}
+
+async function finish(row: LinkProposal, peer: string, ports: ProposalPorts) {
+  let unshared = false;
+  for (const project of row.projects) {
+    try { patchShared({ project: project.key, enabled: true }); }
+    catch { unshared = true; }
+  }
+  if (row.projects.length) await syncPeer(peer).catch(() => {});
+  transition(row.id, ["connecting"], { status: "linked", peer, error: unshared ? "cannot-share" : undefined }, ports.now());
 }
 
 let polling: Promise<boolean> | null = null;

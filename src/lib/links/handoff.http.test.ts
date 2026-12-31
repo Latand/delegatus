@@ -28,8 +28,8 @@ afterEach(async () => {
 afterAll(fixtures.cleanup);
 
 /** The signed-in browser page of the accepting install's operator. */
-const OPERATOR = { cookie: "llv_auth=key", "sec-fetch-site": "same-origin" };
-async function page(base: string, route: string, body?: object, headers: Record<string, string> = OPERATOR) {
+const operator = (base: string) => ({ cookie: fixtures.ownerCookie(base), "sec-fetch-site": "same-origin" });
+async function page(base: string, route: string, body?: object, headers: Record<string, string> = operator(base)) {
   const response = await fetch(base + route, { method: body ? "POST" : "GET", headers: { ...headers, ...(body ? { "content-type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
@@ -112,6 +112,7 @@ test("only the accepting install's signed-in operator can confirm", async () => 
   const id = requestId(proposal);
   const seat = await request(b, "/test/seat", "POST", { project: key });
   expect(seat.status).toBe(200);
+  const OPERATOR = operator(b);
   const strangers: Record<string, string>[] = [
     {},
     { cookie: "llv_auth=wrong", "sec-fetch-site": "same-origin" },
@@ -228,7 +229,7 @@ test("a waiting proposal survives a restart, a withdrawn one never links, and an
   const b = await install("restart-B"), c = await install("restart-C");
   const first = (await propose(a, b)).proposal;
   const second = (await propose(a, c)).proposal;
-  expect((await fetch(`${a}/api/links/connect?id=${second.id}`, { method: "DELETE", headers: OPERATOR })).status).toBe(200);
+  expect((await fetch(`${a}/api/links/connect?id=${second.id}`, { method: "DELETE", headers: operator(a) })).status).toBe(200);
   await stopInstall(a);
   a = await install("restart-A");
   expect((await decide(b, requestId(first), "link")).status).toBe(200);
@@ -251,12 +252,22 @@ async function freshPair(prefix = "") {
     "-subj", "/CN=board.example.test", "-addext", "subjectAltName=DNS:board.example.test"], { stdio: "ignore" });
   let b = "";
   const calls: string[] = [];
-  const fault = { vouch: false, hold: undefined as (() => Promise<void>) | undefined };
+  const fault = { vouch: false, rewrite: false, diagnostic: "", reply: undefined as ((route: string) => Promise<void> | undefined) | undefined, hold: undefined as (() => Promise<void>) | undefined };
   const server = https.createServer({ key: fs.readFileSync(pem), cert: fs.readFileSync(ca) }, (incoming, outgoing) => {
     calls.push(incoming.url!);
-    const headers = { ...incoming.headers, "x-forwarded-proto": "https", ...(fault.vouch ? { authorization: "Bearer key" } : {}) };
+    if (fault.diagnostic && incoming.url === "/api/peer/v1/pair") {
+      incoming.resume();
+      outgoing.writeHead(400, { "content-type": "application/json" });
+      outgoing.end(JSON.stringify({ error: fault.diagnostic }));
+      return;
+    }
+    const headers = { ...incoming.headers, ...(fault.rewrite ? { host: new URL(b).host, "x-forwarded-host": incoming.headers.host } : {}), "x-forwarded-proto": "https", ...(fault.vouch ? { authorization: "Bearer key" } : {}) };
     const forward = http.request({ hostname: "127.0.0.1", port: new URL(b).port, path: incoming.url, method: incoming.method, headers },
-      response => { outgoing.writeHead(response.statusCode!, response.headers); response.pipe(outgoing); });
+      async response => {
+        await fault.reply?.(incoming.url!);
+        outgoing.writeHead(response.statusCode!, response.headers);
+        response.pipe(outgoing);
+      });
     forward.on("error", () => outgoing.destroy());
     if (fault.hold) void fault.hold().then(() => incoming.pipe(forward));
     else incoming.pipe(forward);
@@ -268,12 +279,13 @@ async function freshPair(prefix = "") {
   const start = (name: string) => install(prefix + name, {}, process.cwd(), site);
   b = await start("fresh-B");
   const a = await start("fresh-A");
-  const headers = { ...OPERATOR, host: new URL(origin).host, origin };
+  const headers = { ...operator(b), host: new URL(origin).host, origin };
   return { a, b, origin, calls, fault, headers, start };
 }
 
 test("fresh HTTPS installs verify silently, bind both presses, resume and sync without a save", async () => {
   const { a, b, origin, headers, calls, start, fault } = await freshPair();
+  const OPERATOR = operator(a);
   const connect = (body: object, auth: Record<string, string> = OPERATOR) => page(a, "/api/links/connect", body, auth);
   const preview = { action: "preview", origin };
   const seat = await request(a, "/test/seat", "POST", { project: key });
@@ -424,4 +436,147 @@ test("a stale challenge cannot create a second request after collection", async 
   expect((await decide(b, id, "link", [])).body.state).toBe("approved");
   expect((await request(b, "/api/peer/v1/link/claim", "POST", { v: 1, request: id, verifier })).body.state).toBe("approved");
   expect((await ask()).status).toBe(409);
+}, 60_000);
+
+test("the perimeter cookie alone cannot start, answer or mint on either install", async () => {
+  const a = await install("cookie-A"), b = await install("cookie-B");
+  const perimeter = { cookie: "llv_auth=key", "sec-fetch-site": "same-origin" };
+  const filed = await page(a, "/api/links/connect", { url: b }, perimeter);
+  const mint = await page(b, "/api/links/codes", {}, perimeter);
+  const { proposal } = await propose(a, b, []);
+  const answer = await decide(b, requestId(proposal), "link", [], perimeter);
+  expect([filed.status, mint.status, answer.status]).toEqual([403, 403, 403]);
+  expect(JSON.parse(stored("cookie-B", "requests.json")).requests).toHaveLength(1);
+  expect((await view(b, requestId(proposal))).state).toBe("pending");
+  expect((await request(b, "/api/links/codes")).body.codes).toEqual([]);
+  expect(await grants(b)).toEqual([]);
+}, 60_000);
+
+test("a manual code survives an independent automatic handoff and each redeems once", async () => {
+  const a = await install("manual-A"), b = await install("manual-B");
+  const code = (await request(b, "/api/links/codes", "POST")).body.code;
+  const { proposal } = await propose(a, b, []);
+  await decide(b, requestId(proposal), "link", []);
+  expect((await poll(a))[0].status).toBe("linked");
+  const redeem = () => request(b, "/api/peer/v1/pair", "POST", { code, install: "8".repeat(36), label: "Manual" });
+  expect((await redeem()).status).toBe(200);
+  expect((await redeem()).status).toBe(410);
+  expect(await grants(b)).toHaveLength(2);
+}, 60_000);
+
+test("a changed live proxy blocks both redemption and authenticated use on an unsaved site", async () => {
+  const { b, headers, fault } = await freshPair("rewrite-");
+  const verifier = "f".repeat(43), install = "7".repeat(36);
+  const filed = await page(b, "/api/peer/v1/link/request", { v: 1, install, label: "Home", challenge: challengeOf(verifier) }, headers);
+  const id = String(filed.body.request);
+  expect((await decide(b, id, "link", [], headers)).status).toBe(200);
+  const claimed = await page(b, "/api/peer/v1/link/claim", { v: 1, request: id, verifier }, headers);
+  const pair = () => page(b, "/api/peer/v1/pair", { code: claimed.body.code, install, label: "Home" }, headers);
+  fault.rewrite = true;
+  expect((await pair()).status).toBe(401);
+  expect(await grants(b)).toEqual([]);
+  fault.rewrite = false;
+  const grant = (await pair()).body.grant as { id: string; token: string };
+  const use = (route: string) => page(b, "/api/peer/" + route, undefined, { ...headers, "x-delegatus-peer": grant.id + "." + grant.token });
+  expect((await use("v1/info")).status).toBe(200);
+  fault.rewrite = true;
+  for (const route of ["v1/info", "v1/self-check", "v2/info"]) expect((await use(route)).status).toBe(401);
+  expect((await request(b, "/api/links")).body.self).toMatchObject({ publicUrl: null });
+}, 60_000);
+
+test("peer diagnostics cannot echo the verifier to storage, operator or agent", async () => {
+  const { a, b, origin, headers, fault } = await freshPair("echo-");
+  await request(a, "/test/seat", "POST", { project: key });
+  const { proposal } = await propose(a, origin, []);
+  await decide(b, requestId(proposal), "link", [], headers);
+  const echoedValue = JSON.parse(stored("echo-fresh-A", "proposals.json")).proposals[0].verifier;
+  fault.diagnostic = "unexpected " + echoedValue;
+  await poll(a);
+  const owner = await page(a, "/api/links/connect");
+  const agent = await page(a, "/api/links/agent", { action: "check" }, { [VIEWER_SPAWN_CAPABILITY_HEADER]: await agentCapability(a) });
+  expect([owner.status, agent.status]).toEqual([200, 200]);
+  for (const data of [owner.body, agent.body]) {
+    expect(JSON.stringify(data).includes(echoedValue)).toBe(false);
+    expect(data.proposals).toMatchObject([{ status: "failed", error: "not-delegatus" }]);
+  }
+  expect(JSON.parse(stored("echo-fresh-A", "proposals.json")).proposals[0].error === "not-delegatus").toBe(true);
+}, 60_000);
+
+for (const cut of ["link/claim", "pair"]) test("restarting the caller after " + cut + " recovers the original grant", async () => {
+  const { a, b, origin, headers, fault, start } = await freshPair("recover-" + cut.replace("/", "-"));
+  const { proposal } = await propose(a, origin, []);
+  const id = requestId(proposal);
+  await decide(b, id, "link", [], headers);
+  const pause = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  fault.reply = route => {
+    if (route !== "/api/peer/v1/" + cut) return;
+    pause.resolve();
+    return resume.promise;
+  };
+  const interrupted = poll(a).catch(() => null);
+  try {
+    await pause.promise;
+    await stopInstall(a);
+    await interrupted;
+    expect(await grants(b)).toHaveLength(cut === "pair" ? 1 : 0);
+    const status = await page(b, "/api/links/authorize?request=" + id, undefined, headers);
+    expect(status.body.state).toBe(cut === "pair" ? "linked" : "approved");
+  } finally { fault.reply = undefined; resume.resolve(); }
+  const resumed = await start("fresh-A");
+  await request(resumed, "/test/clock?offset=61000");
+  expect(await poll(resumed)).toMatchObject([{ id: proposal.id, status: "linked" }]);
+  expect(await peers(resumed)).toHaveLength(1);
+  expect(await grants(b)).toHaveLength(1);
+  await request(b, "/test/clock?offset=660000");
+  await sync(resumed, (await peers(resumed))[0].id);
+}, 60_000);
+
+test("two different reviews cannot redeem in parallel even if cleanup fails", async () => {
+  const { a, b, origin, headers, fault } = await freshPair("tabs-");
+  const preview = async () => (await page(a, "/api/links/connect", { action: "preview", origin })).body.preview as { id: string };
+  const first = await preview(), second = await preview();
+  const allow = (id: string) => page(a, "/api/links/connect", { action: "allow", id });
+  const proposal = (await allow(first.id)).body.proposal as ProposalView;
+  await decide(b, requestId(proposal), "link", [], headers);
+  await request(b, "/test/fail-grant-delete?on=503");
+  const pause = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  fault.reply = route => {
+    if (route !== "/api/peer/v1/pair") return;
+    pause.resolve();
+    return resume.promise;
+  };
+  const connecting = poll(a);
+  let another;
+  try {
+    await pause.promise;
+    another = await allow(second.id);
+    if (another.status === 200) await decide(b, requestId(another.body.proposal as ProposalView), "link", [], headers);
+  } finally { fault.reply = undefined; resume.resolve(); }
+  await connecting;
+  await poll(a);
+  expect(await grants(b)).toHaveLength(1);
+  expect(await peers(a)).toHaveLength(1);
+  expect(another.status).toBe(409);
+}, 60_000);
+
+test("a second approved request cannot redeem into an existing grant, and abandoned grants expire", async () => {
+  const b = await install("parallel-B");
+  const installId = "9".repeat(36);
+  const collect = async (verifier: string) => {
+    const filed = await request(b, "/api/peer/v1/link/request", "POST",
+      { v: 1, install: installId, label: "Home", challenge: challengeOf(verifier) });
+    const id = String(filed.body.request);
+    expect((await decide(b, id, "link", [])).status).toBe(200);
+    const claim = await request(b, "/api/peer/v1/link/claim", "POST", { v: 1, request: id, verifier });
+    return { code: claim.body.code, install: installId, label: "Home" };
+  };
+  const first = await collect("a".repeat(43)), second = await collect("b".repeat(43));
+  const redeem = (input: object) => request(b, "/api/peer/v1/pair", "POST", input);
+  expect((await redeem(first)).status).toBe(200);
+  expect((await redeem(second)).status).toBe(409);
+  expect((await redeem({ ...first, resume: "b".repeat(43) })).status).toBe(410);
+  expect(await grants(b)).toHaveLength(1);
+  await request(b, "/test/clock?offset=660000");
+  expect(await grants(b)).toEqual([]);
+  expect((await redeem({ ...first, resume: "a".repeat(43) })).status).toBe(410);
 }, 60_000);

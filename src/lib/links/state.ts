@@ -20,8 +20,8 @@ export function isSharedProject(value: unknown): value is SharedProject {
 export type Shared = { v: 1; all: boolean; projects: string[] };
 export type PairCode = { id: string; hash: string; expires: number; attempts: number; failures: number[]; scopes: Scope[]; used: boolean; burned?: boolean;
   /** Set on a code one confirmed link request collected (M.14). */
-  origin?: string; install?: string; share?: string[] };
-export type Grant = { origin?: string; lastCall?: number | null; syncError?: string | null; syncDetail?: string; id: string; hash: string; install: string; label: string; scopes: Scope[]; created: number; lastUsed: number | null; requests: number; days?: Record<string, number>; movedAt: number | null; flushedAt: number | null };
+  origin?: string; install?: string; share?: string[]; request?: string; challenge?: string; redeemed?: string };
+export type Grant = { origin?: string; pendingUntil?: number; lastCall?: number | null; syncError?: string | null; syncDetail?: string; id: string; hash: string; install: string; label: string; scopes: Scope[]; created: number; lastUsed: number | null; requests: number; days?: Record<string, number>; movedAt: number | null; flushedAt: number | null };
 export type Link = { publicOnly?: boolean; id: string; url: string; token: string; grantId: string; install: string; label: string; store: string; state: "active" | "failing" | "revoked"; lastCall: number | null; error: string | null;
   /** The limit, field or cause behind `error`, when there is one to name. */
   detail?: string };
@@ -53,7 +53,14 @@ const grantsValid = (value: unknown): value is Grants => object(value) && value.
 const peersValid = (value: unknown): value is Peers => object(value) && value.v === 1 && Array.isArray(value.peers);
 const sharedValid = (value: unknown): value is Shared => object(value) && value.v === 1 && typeof value.all === "boolean" && Array.isArray(value.projects) && value.projects.every((project) => typeof project === "string");
 
-export function readGrants(): Grants { return read(linkFile("grants"), { v: 1, codes: [], grants: [] }, grantsValid); }
+export function readGrants(): Grants {
+  const file = read(linkFile("grants"), { v: 1, codes: [], grants: [] }, grantsValid);
+  // A caller lost before saving its peer cannot leave a permanent grant.
+  // Manual and existing links have no pending deadline.
+  const now = Date.now();
+  file.grants = file.grants.filter(grant => grant.pendingUntil === undefined || grant.pendingUntil > now);
+  return file;
+}
 export function writeGrants(value: Grants): void { atomicWrite(linkFile("grants"), value); }
 export function readPeers(): Peers { return read(linkFile("peers"), { v: 1, peers: [] }, peersValid); }
 export function writePeers(value: Peers): void { atomicWrite(linkFile("peers"), value); }

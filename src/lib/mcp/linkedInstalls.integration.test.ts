@@ -139,8 +139,10 @@ test("a seat checks the address, proposes the link, the operator allows it here 
   const prepared = await call(seat, "link_propose", { clientRequestId: "propose", address: work, project }) as { linkPreview: string };
   expect(prepared.linkPreview).toBeString();
   expect(readProposals()).toEqual([]);
+  const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
+  const ownerCookie = "llv_auth=key; llv_link_owner=" + soloBrowserSession(Date.now(), "link-owner");
   const press = (body: object) => connect(new NextRequest(new URL("/api/links/connect", listener.url), { method: "POST",
-    headers: { host: listener.url.host, cookie: "llv_auth=key", "sec-fetch-site": "same-origin" }, body: JSON.stringify(body) }));
+    headers: { host: listener.url.host, cookie: ownerCookie, "sec-fetch-site": "same-origin" }, body: JSON.stringify(body) }));
   const shown = await press({ action: "preview", ticket: prepared.linkPreview, conversation: seatId });
   expect(shown.status).toBe(200);
   const started = await press({ action: "allow", id: (await shown.json()).preview.id });
@@ -164,7 +166,7 @@ test("a seat checks the address, proposes the link, the operator allows it here 
 
   // The operator's press, on the accepting install's page.
   const request = new URL(confirmUrl).searchParams.get("request")!;
-  const pressed = await fetch(`${work}/api/links/authorize`, { method: "POST", headers: { cookie: "llv_auth=key", "sec-fetch-site": "same-origin", "content-type": "application/json" },
+  const pressed = await fetch(`${work}/api/links/authorize`, { method: "POST", headers: { cookie: installs.ownerCookie(work), "sec-fetch-site": "same-origin", "content-type": "application/json" },
     body: JSON.stringify({ request, decision: "link", share: [project] }) });
   expect([pressed.status, (await pressed.json() as { state: string }).state]).toEqual([200, "approved"]);
   // This install has no link record of that address, so it waits for the answer here.

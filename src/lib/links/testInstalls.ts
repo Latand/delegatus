@@ -19,6 +19,8 @@ export function createLinkTestInstalls() {
   const installProcesses = new Map<string, ChildProcessWithoutNullStreams>();
   const installPorts = new Map<string, number>();
   const children = new Set<ChildProcessWithoutNullStreams>();
+  const cookies = new Map<string, string>();
+  const ownerCookie = (base: string) => cookies.get(base) ?? "llv_auth=key"; // Older test servers predate the signed fixture.
   async function install(name: string, extraRemotes: Record<string, string> = {}, source = process.cwd(), site?: { origin: string; ca: string }): Promise<string> {
     const state = path.join(root, name);
     fs.mkdirSync(state, { recursive: true });
@@ -67,6 +69,8 @@ export function createLinkTestInstalls() {
       setTimeout(() => reject(new Error(`test server did not start: ${errors}`)), 15_000).unref();
     });
     const url = `http://127.0.0.1:${port}`;
+    const session = path.join(state, "test-owner");
+    if (source === process.cwd() || fs.existsSync(session)) cookies.set(url, "llv_auth=key; llv_link_owner=" + fs.readFileSync(session, "utf8"));
     installPorts.set(name, port);
     installProcesses.set(url, child);
     return url;
@@ -84,7 +88,7 @@ export function createLinkTestInstalls() {
   }
 
   async function request(base: string, route: string, method = "GET", body?: object) {
-    const response = await fetch(base + route, { method, headers: body ? { "content-type": "application/json", ...(route === "/api/links/peers" ? { cookie: "llv_auth=key" } : {}) } : undefined, body: body ? JSON.stringify(body) : undefined });
+    const response = await fetch(base + route, { method, headers: { ...(body ? { "content-type": "application/json" } : {}), ...(["/api/links/peers", "/api/links/codes"].includes(route) ? { cookie: ownerCookie(base) } : {}) }, body: body ? JSON.stringify(body) : undefined });
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   }
 
@@ -183,6 +187,6 @@ export function createLinkTestInstalls() {
   }
   /** The handles of the servers that still run. */
   const servers = () => [...children];
-  return { root, remote, key, install, stopInstall, stopAll, cleanup, servers, request, link, sync,
+  return { root, remote, key, ownerCookie, install, stopInstall, stopAll, cleanup, servers, request, link, sync,
     tasksOf, taskOn, createOn, patchOn, captured, oldSource, seedTranscript };
 }

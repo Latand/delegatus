@@ -21,6 +21,8 @@ afterAll(async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+const cookies = new Map<string, string>();
+const ownerCookie = (base: string) => cookies.get(base)!;
 async function install(name: string, extraRemotes: Record<string, string> = {}, configureAddress = true): Promise<string> {
   const state = path.join(root, name);
   fs.mkdirSync(state, { recursive: true });
@@ -41,7 +43,10 @@ async function install(name: string, extraRemotes: Record<string, string> = {}, 
     child.on("exit", (code) => reject(new Error(`test server exited ${code}: ${errors}`)));
     setTimeout(() => reject(new Error(`test server did not start: ${errors}`)), 15_000).unref();
   });
-  return `http://127.0.0.1:${port}`;
+  const url = `http://127.0.0.1:${port}`;
+  const session = path.join(state, "test-owner");
+  cookies.set(url, "llv_auth=key; llv_link_owner=" + fs.readFileSync(session, "utf8"));
+  return url;
 }
 
 test("a fresh outbound install pairs without saving its own public address", async () => {
@@ -75,7 +80,7 @@ async function meter(target: string): Promise<Meter> {
 const withinWireBudget = (bytesPerCall: number) => expect(bytesPerCall).toBeLessThanOrEqual(WIRE_BUDGET);
 
 async function request(base: string, route: string, method = "GET", body?: object) {
-  const response = await fetch(base + route, { method, headers: body ? { "content-type": "application/json", ...(route === "/api/links/peers" ? { cookie: "llv_auth=key" } : {}) } : undefined, body: body ? JSON.stringify(body) : undefined });
+  const response = await fetch(base + route, { method, headers: { ...(body ? { "content-type": "application/json" } : {}), ...(["/api/links/peers", "/api/links/codes"].includes(route) ? { cookie: ownerCookie(base) } : {}) }, body: body ? JSON.stringify(body) : undefined });
   return { status: response.status, body: await response.json() as Record<string, unknown>, raw: response };
 }
 
@@ -360,7 +365,7 @@ test("project patches preserve sharing changes made after a row loaded", async (
 
 test("a null pairing request is rejected as malformed", async () => {
   const a = await install("null-pair-A");
-  const response = await fetch(`${a}/api/links/peers`, { method: "POST", headers: { "content-type": "application/json", cookie: "llv_auth=key" }, body: "null" });
+  const response = await fetch(`${a}/api/links/peers`, { method: "POST", headers: { "content-type": "application/json", cookie: ownerCookie(a) }, body: "null" });
   expect(response.status).toBe(400);
   expect(await response.json()).toEqual({ error: "malformed" });
 });

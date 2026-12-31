@@ -607,9 +607,10 @@ function caddyLike(site: () => string, upstream: () => number, unmatched: () => 
   });
 }
 
+const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
 const bearer = "Bearer test-access-key";
 const operatorRequest = (url: string, body?: object) => new NextRequest(`http://127.0.0.1:8898${url}`, {
-  method: "POST", headers: { host: "127.0.0.1:8898", authorization: bearer, "content-type": "application/json" },
+  method: "POST", headers: { host: "127.0.0.1:8898", authorization: bearer, cookie: "llv_auth=test-access-key; llv_link_owner=" + soloBrowserSession(Date.now(), "link-owner"), "content-type": "application/json" },
   body: body ? JSON.stringify(body) : undefined,
 });
 

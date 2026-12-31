@@ -17,9 +17,9 @@ import { statePath } from "@/lib/configDir";
 import { isStagingMode } from "@/lib/staging";
 
 import { CHALLENGE, challengeOf, LINK_REQUEST_PROJECTS, LINK_REQUEST_TTL_MS, matchCode, peerLabel, REQUEST_ID, VERIFIER } from "./handoff";
-import { cancelCode, mintCode, standingRefusal, type MintRefusal } from "./protocol";
+import { cancelCode, mintCode, resumeCode, standingRefusal, type MintRefusal } from "./protocol";
 import { checkAddress, checkSavedAddress, ensureSelf, readSelf } from "./self";
-import { atomicWrite, isSharedProject, safeEqual, shareable, sharedProjects, knownProjects, type SharedProject } from "./state";
+import { readGrants, atomicWrite, isSharedProject, safeEqual, shareable, sharedProjects, knownProjects, type SharedProject } from "./state";
 
 /** Requests awaiting an answer or their code, at once. */
 const OPEN_LIMIT = 5;
@@ -119,7 +119,11 @@ export type LinkRequestView = {
 
 function stateOf(row: IncomingRequest, now: number): LinkRequestState {
   if (row.status === "refused") return "refused";
-  if (row.status === "claimed") return "linked";
+  if (row.status === "claimed") {
+    const { codes, grants } = readGrants();
+    const code = codes.find(entry => entry.request === row.id && entry.redeemed);
+    if (code) return grants.some(grant => grant.id === code.redeemed) ? "linked" : "refused";
+  }
   if (now >= row.expires) return "expired";
   return row.status === "pending" ? "pending" : "approved";
 }
@@ -203,7 +207,13 @@ export async function claimLinkRequest(value: unknown, clock: () => number = Dat
     return unauthorized();
   }
   if (row.status === "refused") return answer(200, { state: "refused" });
-  if (row.status === "claimed") return answer(410, { error: "spent" });
+  if (row.status === "claimed") {
+    if (input.resume === true && now < row.expires && !isStagingMode() && !standingRefusal(row.origin)) {
+      const resumed = resumeCode(row.id);
+      if (resumed) return answer(200, { state: "approved", ...resumed });
+    }
+    return answer(410, { error: "spent" });
+  }
   if (now >= row.expires) return answer(410, { error: "expired" });
   if (row.status === "pending" || (row.status === "claiming" && now - (row.claiming ?? 0) < CLAIM_STALE_MS)) return answer(200, { state: "pending" });
   if (isStagingMode()) return answer(200, { state: "blocked" });
@@ -211,7 +221,7 @@ export async function claimLinkRequest(value: unknown, clock: () => number = Dat
   row.claiming = now;
   writeRequests(rows);
   let minted: Awaited<ReturnType<typeof mintCode>>;
-  try { minted = await mintCode({ install: row.install, share: row.share, origin: row.origin }); }
+  try { minted = await mintCode({ install: row.install, share: row.share, origin: row.origin, request: row.id, challenge: row.challenge, until: row.expires }); }
   catch (error) { settle(row.id, now, "approved", clock()); throw error; }
   if (!minted.code) {
     settle(row.id, now, "approved", clock());

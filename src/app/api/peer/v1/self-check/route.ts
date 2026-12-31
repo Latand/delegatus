@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
 import { consumeSelfNonce } from "@/lib/links/self";
+import { browserOriginForRequest } from "@/lib/sameOrigin";
 import { authorizePeer } from "@/lib/links/protocol";
 import { unauthorizedPeer } from "@/lib/links/peerResponse";
 
@@ -33,8 +34,8 @@ export function POST(req: NextRequest): NextResponse {
   });
 }
 
-function unsupported(req: NextRequest): NextResponse {
-  return authorizePeer(req.headers.get("x-delegatus-peer"))
+async function unsupported(req: NextRequest): Promise<NextResponse> {
+  return await authorizePeer(req.headers.get("x-delegatus-peer"), browserOriginForRequest(req))
     ? NextResponse.json({ error: "not found" }, { status: 404 }) : unauthorizedPeer();
 }
 export const GET = unsupported;

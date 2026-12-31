@@ -1,7 +1,7 @@
 import { exchangeTelegramPublications, telegramPublicationAvailable } from "@/lib/links/telegramPublication";
 import { NextRequest, NextResponse } from "next/server";
 
-import { authorizePeer, incomingSync, markGrantSync, pairIncoming, probePair, revokeGrant, sharedDigest } from "@/lib/links/protocol";
+import { authorizePeer, currentGrant, incomingSync, markGrantSync, pairIncoming, probePair, revokeGrant, sharedDigest } from "@/lib/links/protocol";
 import { drainSeatMessages, seatMessagesPart, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { linkedPeer } from "@/lib/links/linked";
 import { readSelf } from "@/lib/links/self";
@@ -75,10 +75,11 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
     }
   }
   if (path === "pair") {
-    try { const result = pairIncoming(await json(req), browserOriginForRequest(req)); const response = answer(result.body, result.status); if (result.status === 429) response.headers.set("retry-after", "60"); return response; }
+    try { const result = await pairIncoming(await json(req), browserOriginForRequest(req)); const response = answer(result.body, result.status); if (result.status === 429) response.headers.set("retry-after", "60"); return response; }
     catch { return unauthorized(); }
   }
-  const grant = authorizePeer(req.headers.get("x-delegatus-peer"), path === "boards/sync" ? "board:sync" : undefined);
+  const header = req.headers.get("x-delegatus-peer");
+  const grant = path === "boards/sync" ? currentGrant(header, "board:sync") : await authorizePeer(header, browserOriginForRequest(req));
   if (!grant) return unauthorized();
   if (path === "boards/sync") {
     let input: unknown;
@@ -86,17 +87,17 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
     try { input = await json(req); } catch (error) { refusal = error instanceof BodyRefusal ? error.limit : "json"; }
     // A body can arrive long after the headers; a grant revoked meanwhile
     // gets the same 401 as any stranger and writes nothing.
-    const current = authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync");
+    const current = await authorizePeer(header, browserOriginForRequest(req), "board:sync");
     if (current?.id !== grant.id) return unauthorized();
     if (refusal) { served(current, "malformed", refusal); return refusedPage(refusal); }
     try {
       const result = await incomingSync(current, input);
-      if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
+      if (currentGrant(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
       const link = linkedPeer("grant", current.id);
       if (result.status === 200 && link) {
         if (result.agreed) await drainSeatMessages(link);
         // A revocation while the delivery awaited a host never sends more data.
-        if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
+        if (currentGrant(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
         const freshLink = linkedPeer("grant", current.id);
         if (!freshLink || freshLink.install !== link.install) return unauthorized();
         const local = sharedProjects();
@@ -111,9 +112,9 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
         }
         if (result.agreed && telegramPublicationAvailable((input as { tp?: unknown }).tp)) {
           (result.body as Record<string, unknown>).tp = await exchangeTelegramPublications(freshLink, (input as { tp?: unknown }).tp, undefined, () => {
-            if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) throw Error("Telegram publication link revoked");
+            if (currentGrant(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) throw Error("Telegram publication link revoked");
           });
-          if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
+          if (currentGrant(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
           const finalLink = linkedPeer("grant", current.id);
           if (!finalLink || finalLink.install !== freshLink.install || finalLink.projects.size !== freshLink.projects.size
             || [...freshLink.projects].some(project => !finalLink.projects.has(project))) return unauthorized();
@@ -127,7 +128,7 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
         // A wait for the store yields: the answer leaves only while the grant
         // and the sharing it was built under still hold.
         if (waited) {
-          if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
+          if (currentGrant(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
           if ((result.body as { s?: unknown }).s !== sharedDigest(sharedProjects())) { served(current, "sharing-changed"); return answer({ error: "sharing-changed" }, 409); }
         }
       }
@@ -150,7 +151,7 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
 
 export async function GET(req: NextRequest, context: Context): Promise<NextResponse> {
   const path = (await context.params).path.join("/");
-  const grant = authorizePeer(req.headers.get("x-delegatus-peer"));
+  const grant = await authorizePeer(req.headers.get("x-delegatus-peer"), browserOriginForRequest(req));
   if (!grant) return unauthorized();
   if (path === "info") {
     usedGrant(grant, false);
@@ -165,7 +166,7 @@ export async function DELETE(req: NextRequest, context: Context): Promise<NextRe
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
   const path = (await context.params).path.join("/");
-  const grant = authorizePeer(req.headers.get("x-delegatus-peer"));
+  const grant = await authorizePeer(req.headers.get("x-delegatus-peer"), browserOriginForRequest(req));
   if (!grant) return unauthorized();
   if (path === "grant") { revokeGrant(grant.id); return answer({ removed: true }); }
   return answer({ error: "not found" }, 404);
@@ -173,7 +174,7 @@ export async function DELETE(req: NextRequest, context: Context): Promise<NextRe
 
 export async function OPTIONS(req: NextRequest, context: Context): Promise<NextResponse> {
   const path = (await context.params).path.join("/");
-  return authorizePeer(req.headers.get("x-delegatus-peer"), path === "boards/sync" ? "board:sync" : undefined)
+  return await authorizePeer(req.headers.get("x-delegatus-peer"), browserOriginForRequest(req), path === "boards/sync" ? "board:sync" : undefined)
     ? answer({ error: "not found" }, 404) : unauthorized();
 }
 export const PUT = OPTIONS;

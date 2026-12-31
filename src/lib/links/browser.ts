@@ -3,9 +3,11 @@ import type { NextRequest } from "next/server";
 import { INTERNAL_SERVICE_HEADER } from "@/lib/agent/callerClaims";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
-import { OPERATOR_COOKIE } from "@/lib/agent/operatorSession";
+import { OPERATOR_COOKIE, verifySoloBrowserSession } from "@/lib/agent/operatorSession";
 import { browserOriginForRequest, rejectCrossOrigin } from "@/lib/sameOrigin";
 import { requestSession, teamMode, sha256Hex } from "@/lib/team/sessions";
+
+export const LINK_OWNER_COOKIE = "llv_link_owner";
 
 /** Both presses require a browser session. A key, service or conversation
  * capability cannot stand in for it. Bind a preview to the same sign-in. */
@@ -20,5 +22,9 @@ export function linkOwner(req: NextRequest): string | null {
     const live = requestSession(req);
     return live?.member.role === "owner" ? `${origin}:${live.session.id}` : null;
   }
-  return `${origin}:solo:${sha256Hex(JSON.stringify([req.cookies.get(OPERATOR_COOKIE)?.value, req.cookies.get("llv_auth")?.value]))}`;
+  // A bearer-authenticated navigation also gets a normal solo cookie.
+  // Keyed installs need the separate sign-in from the host terminal.
+  const keyed = Boolean(process.env.LLV_TOKEN);
+  const session = req.cookies.get(keyed ? LINK_OWNER_COOKIE : OPERATOR_COOKIE)?.value;
+  return session && verifySoloBrowserSession(session, Date.now(), keyed ? "link-owner" : undefined) ? `${origin}:solo:${sha256Hex(session)}` : null;
 }

@@ -364,7 +364,7 @@ test("a failed connect is answered under the form and never as this install's ad
   const fx = serve({ status: 200, body: {} }, { links: view("ok", false, null), connect: { status: 409, body: { error: "something-new" } } });
   await mount();
   await connectWith(fx);
-  expect(panel("connect").querySelector("[data-linked-connect-error]")?.textContent).toBe(en("links.error.other", { reason: "something-new" }));
+  expect(panel("connect").querySelector("[data-linked-connect-error]")?.textContent).toBe(en("links.state.unavailable"));
 });
 
 test("a peer's failing sync reads as a sentence, and an unknown code is named", async () => {
@@ -766,4 +766,35 @@ test("a lost Allow response recovers the matching proposal only, without resubmi
   await settle();
   expect(dom.location.href).toBe(confirmUrl);
   expect(calls).toEqual(["preview", "allow", "read"]);
+});
+
+test("an unrecognized proposal failure cannot render a peer diagnostic", async () => {
+  serve({ status: 200, body: {} }, { links: view("ok", false, null) });
+  const fallback = globalThis.fetch;
+  const diagnostic = "echo " + "v".repeat(43);
+  globalThis.fetch = (async (input: string, init?: RequestInit) => input === "/api/links/connect"
+    ? Response.json({ proposals: [{ id: "failed", status: "failed", host: "work.example.test", url: "https://work.example.test", error: diagnostic }] })
+    : fallback(input, init)) as typeof fetch;
+  await mount();
+  const failure = document.querySelector('[data-linked-proposal="failed"]')!;
+  expect(failure.textContent).toContain(en("links.state.unavailable"));
+  expect(failure.textContent?.includes(diagnostic)).toBe(false);
+});
+
+test("terminal sign-in clears the fragment before sending its proof, and cannot approve a link", async () => {
+  const { LinkAuthorize } = await import("./LinkAuthorize");
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  dom.happyDOM.setURL("https://work.example.test/links/authorize#owner=fixture");
+  const calls: string[] = [];
+  globalThis.fetch = (async (input: unknown) => {
+    calls.push(String(input), window.location.hash);
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+  await act(async () => { root!.render(<LinkAuthorize />); });
+  await settle();
+  expect(calls).toEqual(["/api/links/owner", ""]);
+  expect(host.textContent).toBe(en("links.confirm.signedIn"));
+  expect(host.querySelector("button")).toBeNull();
 });

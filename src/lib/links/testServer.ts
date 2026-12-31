@@ -7,6 +7,7 @@ import tls from "node:tls";
 import dns from "node:dns/promises";
 import { NextRequest } from "next/server";
 
+import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { saveAddress } from "./self";
 import { proxy } from "@/proxy";
 import { dropRemoteProjects } from "./boardLinks";
@@ -616,12 +617,12 @@ const server = http.createServer(async (request, response) => {
     // Exercise the same proxy then route order used by the Viewer for peers.
     const perimeter = path === "/api/peer" || path.startsWith("/api/peer/") ? proxy(req) : null;
     if (perimeter && perimeter.headers.get("x-middleware-next") !== "1") result = perimeter;
-    else if (path === "/api/peer/v1/self-check") result = method === "POST" ? selfCheck.POST(req) : selfCheck.GET(req);
+    else if (path === "/api/peer/v1/self-check") result = method === "POST" ? selfCheck.POST(req) : await selfCheck.GET(req);
     else if (path.startsWith("/api/peer/v1/")) {
       const context = { params: Promise.resolve({ path: path.slice("/api/peer/v1/".length).split("/") }) };
       result = method === "GET" ? await peer.GET(req, context) : method === "DELETE" ? await peer.DELETE(req, context) : await peer.POST(req, context);
-    } else if (path === "/api/peer") result = peerRoot.GET(req);
-    else if (path.startsWith("/api/peer/")) result = peerUnknown.GET(req);
+    } else if (path === "/api/peer") result = await peerRoot.GET(req);
+    else if (path.startsWith("/api/peer/")) result = await peerUnknown.GET(req);
     else if (path === "/api/links") result = method === "GET" ? links.GET(req) : await links.POST(req);
     else if (path === "/api/links/codes") result = method === "GET" ? codes.GET(req) : method === "DELETE" ? await codes.DELETE(req) : await codes.POST(req);
     else if (path === "/api/links/peers") result = method === "GET" ? peers.GET(req) : await peers.POST(req);
@@ -701,6 +702,7 @@ server.listen(requestedPort, "127.0.0.1", async () => {
     const saved = await saveAddress(`http://127.0.0.1:${port}`, pathBasename(dir));
     if (saved.refusal) throw new Error(saved.refusal);
   }
+  fs.writeFileSync(pathModule.join(dir, "test-owner"), soloBrowserSession(Date.now(), "link-owner"), { mode: 0o600 });
   process.stdout.write(JSON.stringify({ port }) + "\n");
 });
 function pathBasename(value: string) { return value.split("/").filter(Boolean).at(-1) ?? "install"; }

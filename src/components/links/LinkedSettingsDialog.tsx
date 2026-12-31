@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 
 import { useNowSeconds } from "@/hooks/useNowSeconds";
@@ -82,9 +82,26 @@ export function LinkedSettingsDialog({ onClose, hint }: DialogProps & { hint?: L
 
 function Panel({ onClose, children }: DialogProps & { children: ReactNode }) {
   const { t } = useLocale();
+  const modal = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = modal.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
   return (
-    <div className={`fixed inset-0 ${Z.modal} flex items-center justify-center bg-black/40 p-0 sm:p-8`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <section role="dialog" aria-modal="true" aria-label={t("links.title")} data-linked-settings="" className="flex h-full w-full max-w-[640px] flex-col overflow-hidden bg-canvas shadow-2 sm:h-auto sm:max-h-[90vh] sm:rounded-[12px] sm:border sm:border-border">
+    <dialog ref={modal} aria-label={t("links.title")} onCancel={event => { event.preventDefault(); onClose(); }}
+      onKeyDown={event => {
+        event.stopPropagation();
+        if (event.key !== "Tab") return;
+        const buttons = event.currentTarget.querySelectorAll<HTMLElement>("button:enabled, input:enabled, a[href], textarea:enabled, select:enabled, [tabindex='0']");
+        const active = document.activeElement;
+        if (active === buttons[event.shiftKey ? 0 : buttons.length - 1]) {
+          event.preventDefault();
+          buttons[event.shiftKey ? buttons.length - 1 : 0]?.focus();
+        }
+      }}
+      className={`fixed inset-0 m-0 h-dvh w-full max-h-none max-w-none border-0 backdrop:bg-transparent ${Z.modal} flex items-center justify-center bg-black/40 p-0 sm:p-8`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section data-linked-settings="" className="flex h-full w-full max-w-[640px] flex-col overflow-hidden bg-canvas shadow-2 sm:h-auto sm:max-h-[90vh] sm:rounded-[12px] sm:border sm:border-border">
         <header className="flex min-h-14 items-center gap-3 border-b border-border px-4">
           <h2 className="min-w-0 flex-1 text-title font-bold text-primary">{t("links.title")}</h2>
           <button type="button" aria-label={t("common.close")} onClick={onClose} className="flex h-11 w-11 items-center justify-center rounded-[8px] text-muted hover:bg-sunken"><X className="h-5 w-5" /></button>
@@ -93,7 +110,7 @@ function Panel({ onClose, children }: DialogProps & { children: ReactNode }) {
           {children}
         </div>
       </section>
-    </div>
+    </dialog>
   );
 }
 

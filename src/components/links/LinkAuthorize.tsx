@@ -9,7 +9,7 @@ const BUTTON = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whi
 const PRIMARY = `${BUTTON} border-brand bg-brand text-on-brand hover:enabled:opacity-90 focus-visible:ring-accent/40`;
 const QUIET = `${BUTTON} border-border bg-card text-primary hover:enabled:bg-sunken focus-visible:ring-accent/40`;
 
-type Load = { kind: "loading" } | { kind: "view"; view: LinkRequestView } | { kind: "missing" } | { kind: "owner" } | { kind: "failed" };
+type Load = { kind: "signed-in" } | { kind: "loading" } | { kind: "view"; view: LinkRequestView } | { kind: "missing" } | { kind: "owner" } | { kind: "failed" };
 
 function Page({ children }: { children: ReactNode }) {
   return <main data-link-authorize="" className="h-dvh overflow-y-auto bg-canvas px-4 pb-6 pt-4 text-primary text-pretty sm:px-8 sm:pt-6">
@@ -50,10 +50,21 @@ export function LinkAuthorize() {
   const [error, setError] = useState<string | null>(null);
   const [unshared, setUnshared] = useState<ReadonlySet<string>>(new Set());
   const request = useRef("");
+  const login = useRef<Promise<boolean> | null>(null);
 
   const read = useCallback(() => readRequest(request.current).then((found) => setLoad(next(found))), []);
   useEffect(() => {
     const controller = new AbortController();
+    if (window.top === window && window.location.hash.startsWith("#owner=")) {
+      const proof = window.location.hash.slice(7);
+      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+      login.current = fetch("/api/links/owner", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(proof) }).then(response => response.ok, () => false);
+    }
+    if (login.current) {
+      void login.current.then(ok => { if (!controller.signal.aborted) setLoad({ kind: ok ? "signed-in" : "owner" }); });
+      return () => controller.abort();
+    }
     request.current = new URLSearchParams(window.location.search).get("request") ?? "";
     void readRequest(request.current, controller.signal).then((found) => setLoad(next(found)));
     return () => controller.abort();
@@ -81,6 +92,7 @@ export function LinkAuthorize() {
     finally { setBusy(null); }
   };
 
+  if (load.kind === "signed-in") return <Page><p role="status">{t("links.confirm.signedIn")}</p></Page>;
   if (load.kind === "loading") return <Page><p role="status" className="text-body text-muted">{t("links.confirm.loading")}</p></Page>;
   if (load.kind === "missing") return <Page><p role="status" data-link-authorize-state="missing" className="text-body text-secondary">{t("links.confirm.notFound")}</p></Page>;
   if (load.kind === "owner") {

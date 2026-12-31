@@ -101,3 +101,39 @@ describe("delegatus team", () => {
     expect((await run([])).out).toContain("delegatus team recover");
   });
 });
+
+test("only a fresh host sign-in grants solo linking, even after bearer navigation", async () => {
+  const { NextRequest } = await import("next/server");
+  const { proxy } = await import("@/proxy");
+  const { POST } = await import("@/app/api/links/owner/route");
+  const { linkOwner, LINK_OWNER_COOKIE } = await import("@/lib/links/browser");
+  const prior = process.env.LLV_TOKEN;
+  const site = "http://127.0.0.1:8898";
+  process.env.LLV_TOKEN = "key";
+  try {
+    const { code, out } = await run(["link-owner"]);
+    expect(code).toBe(0);
+    const proof = new URL(out.match(/http:\/\/\S+/)![0]).hash.slice(7);
+    const host = new URL(site).host;
+    const nav = proxy(new NextRequest(site, { headers: { host, authorization: "Bearer key", accept: "text/html" } }));
+    const normal = nav.cookies.get("llv_operator")?.value;
+    expect(Boolean(normal)).toBe(true);
+    const req = (session: string, value = proof, origin = site) => new NextRequest(site + "/api/links/owner", {
+      method: "POST", headers: { host, origin, cookie: "llv_auth=key; llv_operator=" + normal + "; " + LINK_OWNER_COOKIE + "=" + session },
+      body: JSON.stringify(value),
+    });
+    expect(linkOwner(req(normal!))).toBeNull();
+    expect((await POST(req("", proof, "https://other.example.test"))).status).toBe(403);
+    expect((await POST(req("", "x".repeat(43)))).status).toBe(403);
+    const signed = await POST(req(""));
+    expect(signed.status).toBe(200);
+    expect((await POST(req(""))).status).toBe(403);
+    const session = signed.cookies.get(LINK_OWNER_COOKIE)!.value;
+    expect(Boolean(linkOwner(req(session)))).toBe(true);
+    process.env.LLV_TOKEN = "rotated";
+    expect(linkOwner(req(session))).toBeNull();
+    expect((await run(["link-owner", "--origin", "http://public.example.test"])).code).toBe(2);
+  } finally {
+    if (prior === undefined) delete process.env.LLV_TOKEN; else process.env.LLV_TOKEN = prior;
+  }
+});

@@ -2611,19 +2611,26 @@ browser. The code flow of §2 stays, for an install without these routes.
 3. **Collect.** A asks `POST /api/peer/v1/link/claim` with the request id and
    the secret until B answers. B mints the code at that moment with `mintCode`,
    so each check of §2 and §3 runs once more, binds it to A's install id, and
-   returns it once. A redeems it at once through `POST /api/peer/v1/pair`. The
-   code is not stored, shown or logged on A; B keeps its digest, as for any
-   code. The confirmed projects are shared on B when the grant is made, and on
-   A when the link is.
+   returns it. A redeems it through `POST /api/peer/v1/pair`. B shows success
+   once the grant exists. The confirmed projects are shared on B when the grant
+   is made, and on A when the link is.
+
+A restart during collection or redemption can retry the same request while it
+is live. B uses its installation key to reconstruct the same answer and checks
+the original verifier on recovery. It records the redemption with the grant.
+A second automatic request for the same install cannot create another grant.
+A grant that never receives a board call expires with the request. Manual codes
+replace only manual codes. For an unsaved entry B probes the bound HTTPS origin
+again at redemption and on authenticated use.
 
 **The pairing checks, by hand and with one click.**
 
 | Property | Pair code by hand (§2) | One click |
 |---|---|---|
 | Who grants | B's operator presses "Allow a connection" | B's operator presses "Link" on a signed-in page; no key holder, agent or cross-site page can |
-| Who can redeem | whoever holds the code | only the install the request named, and only with the secret that never left A |
+| Who can redeem | whoever holds the code | the named install collects with a verifier disclosed to B during collection |
 | Transport | HTTPS or loopback (§3.2) | the same, for request, claim and pair |
-| Lifetime, reuse, attempts | 10 min, once, 20 attempts, 5 a minute | the code the same; a request lives 10 min, collects once, ends after 5 wrong secrets |
+| Lifetime, reuse, attempts | 10 min, once, 20 attempts, 5 a minute | the code the same; a request lives 10 min, grants once, ends after 5 wrong secrets |
 | Unsafe proxy | no code is minted or redeemed | no request for an open entry; the confirmation and the collection each run the check; redemption is unchanged; A's loopback probe is unchanged |
 | Seen by a person | the code, on screen and clipboard | never |
 

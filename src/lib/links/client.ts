@@ -8,7 +8,7 @@ import tls from "node:tls";
 import { pageWithin } from "@/lib/externalRelay/pageUrlPolicy";
 import { isPublicAddress } from "@/lib/oauth/clients";
 
-import { ensureSelf } from "./self";
+import { ensureSelf, readSelf } from "./self";
 import { findPeer, grantRows, markPeerCall, peerRows, putPeer, remoteProjects, removePeer, sharedDigest, updateRemoteProjects } from "./protocol";
 import { isSharedProject, readPeers, sharedProjects, type Link, type SharedProject } from "./state";
 import { LOOPBACK_PROBE_HOSTS } from "@/runtime-host/deploymentProxy";
@@ -111,7 +111,7 @@ export async function call(target: Target, route: string, method: "GET" | "POST"
 
 /** `keepFailedSync` answers with the link even when its first sync fails: the
     link exists once the code is redeemed, and its row says what failed. */
-export async function connectPeer(input: { url: string; code: string; name?: string }, options: { keepFailedSync?: boolean; publicOnly?: boolean; install?: string; authorized?(): boolean } = {}): Promise<Link> {
+export async function connectPeer(input: { url: string; code: string; name?: string }, options: { resume?: string; keepFailedSync?: boolean; publicOnly?: boolean; install?: string; authorized?(): boolean } = {}): Promise<Link> {
   const target = await peerTarget(input.url, "board:sync", options.publicOnly);
   const code = input.code.toUpperCase().replace(/[IL]/g, "1").replace(/O/g, "0").replace(/-/g, "");
   if (!/^[0-9A-HJKMNP-TV-Z]{16}$/.test(code)) throw new LinkError("invalid-code");
@@ -121,6 +121,7 @@ export async function connectPeer(input: { url: string; code: string; name?: str
   const id = code.slice(0, 6);
   const port = target.url.port || (target.url.protocol === "https:" ? "443" : "80");
   const check = () => {
+    if (readSelf()?.installId !== self.installId) throw new LinkError("this-install-unset");
     if (options.authorized && !options.authorized()) throw new LinkError("owner-required");
   };
   for (const host of LOOPBACK_PROBE_HOSTS(port)) {
@@ -131,8 +132,12 @@ export async function connectPeer(input: { url: string; code: string; name?: str
     } catch (error) { if (error instanceof LinkError && error.code === "peer-open") throw error; }
   }
   check();
-  const answer = await call(target, "/api/peer/v1/pair", "POST", { code: input.code, install: self.installId, label: self.label });
-  if (answer.status !== 200) throw new LinkError(typeof answer.body.error === "string" ? answer.body.error : "not-delegatus");
+  const answer = await call(target, "/api/peer/v1/pair", "POST", { code: input.code, install: self.installId, label: self.label, resume: options.resume });
+  if (answer.status !== 200) {
+    // The peer saw a verifier and a pairing code. Its diagnostics are private.
+    const expected = new Map([[401, "unauthorized"], [410, "code-spent"], [429, "rate-limited"], [409, "already-linked"]]).get(answer.status);
+    throw new LinkError(expected && answer.body.error === expected ? expected : "not-delegatus");
+  }
   const remote = answer.body.install as { id?: unknown; label?: unknown } | undefined;
   const grant = answer.body.grant as { id?: unknown; token?: unknown; scopes?: unknown } | undefined;
   if (typeof remote?.id !== "string" || !/^[0-9a-f-]{36}$/.test(remote.id) || typeof remote.label !== "string" || typeof grant?.id !== "string" || !/^[0-9a-f-]{36}$/.test(grant.id) || typeof grant.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(grant.token) || !Array.isArray(grant.scopes)) throw new LinkError("not-delegatus");
@@ -153,6 +158,7 @@ export async function connectPeer(input: { url: string; code: string; name?: str
   if (typeof answer.body.storeId !== "string" || !/^[0-9a-f-]{36}$/.test(answer.body.storeId)) {
     return rejectGrant("not-delegatus");
   }
+  try { check(); } catch { return rejectGrant("owner-required"); }
   if (remote.id === self.installId || answer.body.storeId === ownStore || readPeers().peers.some((peer) => peer.install === remote.id || peer.store === answer.body.storeId)) {
     return rejectGrant("already-linked");
   }

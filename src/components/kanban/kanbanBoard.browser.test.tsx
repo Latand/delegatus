@@ -9073,6 +9073,56 @@ describe("one-click linking", () => {
       .map((box) => `${Math.round(box.left)},${Math.round(box.top)},${Math.round(box.right)},${Math.round(box.bottom)}`);
   }, selector);
 
+  for (const reverse of [false, true]) browserTest(reverse ? "custom home port keeps guidance on the server" : "automatic review contains keyboard focus and returns it to the composer", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links/connect": (req: Request) => Response.json(reverse ? { acceptHere: new URL(req.url).origin }
+        : { preview: { id: "local", here: "Home", name: "Work", origin: waiting.url, match: waiting.match } }),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const { context, page } = await openFixture(browser, server.base + "?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview",
+        { width: 1440, height: 844 }, "dark", "en", "reduce");
+      try {
+        await page.click('[data-rail-project="harbor"]');
+        await page.locator('[data-id="task:fleet-webhook"] [data-stage="reviewer"]').first().click();
+        const field = page.locator("[data-kanban-reader] textarea:visible").first();
+        await field.waitFor({ timeout: 8000 });
+        await field.focus();
+        const original = page.url();
+        const draft = await field.inputValue();
+        const missing = Promise.withResolvers<void>();
+        await page.route("http://127.0.0.1:8898/**", async route => { await route.abort("connectionrefused"); missing.resolve(); });
+        await page.waitForFunction(() => (window as unknown as { evidence: { presence: { focusedPath?: string }[] } }).evidence.presence.at(-1)?.focusedPath, undefined, { timeout: 8000 });
+        await page.evaluate(() => {
+          const path = (window as unknown as { evidence: { presence: { focusedPath?: string }[] } }).evidence.presence.at(-1)?.focusedPath;
+          window.dispatchEvent(new CustomEvent("delegatus:link-result", { detail: { ticket: "prepared", path } }));
+        });
+        if (reverse) {
+          await missing.promise;
+          await page.locator('[data-linked-settings] [role="alert"]').waitFor({ timeout: 5000 });
+          expect(page.url()).toBe(original);
+          expect(await page.locator("[data-linked-settings]").innerText()).toContain("Ask in Delegatus on the home computer");
+          await page.screenshot({ path: path.join(out, "custom-port-1440-dark-en.png") });
+        } else {
+          await page.locator("[data-link-allow]").waitFor({ timeout: 5000 });
+          const inside = () => page.evaluate(() => !!document.activeElement?.closest("[data-linked-settings]"));
+          expect(await inside()).toBe(true);
+          await page.keyboard.type("review");
+          await field.evaluate(node => node.focus());
+          for (const key of ["Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
+            await page.keyboard.press(key);
+            expect(await inside()).toBe(true);
+          }
+          expect(await field.inputValue()).toBe(draft);
+          await page.keyboard.press("Escape");
+          await page.locator("[data-linked-settings]").waitFor({ state: "detached", timeout: 5000 });
+          expect(await field.evaluate(node => node === document.activeElement)).toBe(true);
+        }
+      } finally { await context.close(); }
+    } finally { await browser.close(); server.stop(); }
+  }, 60_000);
+
   browserTest("two owner presses cross origins in the same tab without fields", async () => {
     fs.mkdirSync(out, { recursive: true });
     const keyFile = path.join(os.tmpdir(), "fixture.key"), cert = path.join(os.tmpdir(), "fixture.crt");

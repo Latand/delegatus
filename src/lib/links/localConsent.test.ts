@@ -42,6 +42,7 @@ beforeEach(() => {
   // This install starts each case with no link record of any address.
   process.env.LLV_STATE_DIR = path.join(root, `consent-${++sequence}`);
   fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true });
+  OPERATOR.cookie = "llv_auth=key; llv_link_owner=" + soloBrowserSession(Date.now(), "link-owner");
   recordProjectRemote(projectIdentityFromRemote(`https://${installs.remote}`, root)!);
 });
 afterEach(async () => { stopLinkProposalPoller(); await installs.stopAll(); });
@@ -55,7 +56,8 @@ afterAll(async () => {
 });
 
 /** The signed-in browser page of an install's operator. */
-const OPERATOR = { cookie: "llv_auth=key", "sec-fetch-site": "same-origin", "content-type": "application/json" };
+const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
+const OPERATOR = { cookie: "", "sec-fetch-site": "same-origin", "content-type": "application/json" };
 const HERE = { host: "127.0.0.1:1" };
 const seatWorld = { ...prototypeWorld, caller: () => ({ conversationId: SEAT, project }), stage: () => null, orchestrator: () => SEAT, root: () => false };
 /** Decisions are recorded for real; nothing is sent to any conversation. */
@@ -83,7 +85,7 @@ async function propose(address: string): Promise<Proposed> {
 }
 /** The operator of the accepting install presses Link on its page. */
 async function confirmThere(there: string, proposal: Proposed): Promise<void> {
-  const answer = await fetch(`${there}/api/links/authorize`, { method: "POST", headers: OPERATOR,
+  const answer = await fetch(`${there}/api/links/authorize`, { method: "POST", headers: { ...OPERATOR, cookie: installs.ownerCookie(there) },
     body: JSON.stringify({ request: new URL(proposal.confirmUrl).searchParams.get("request"), decision: "link", share: [project] }) });
   expect([answer.status, (await answer.json() as { state: string }).state]).toEqual([200, "approved"]);
 }

@@ -2,8 +2,8 @@
 
 The December 2026 design covers a home computer (A) and a reachable HTTPS server (B).
 The agent finds the route. The owner checks the address on A and presses **Allow and
-continue**, then **Link** on B. Each site checks its own owner session. An agent misled
-into choosing a foreign server cannot let that server decide for both sides (#4650).
+continue**, then **Link** on B. Each site checks its own owner session. Before Allow, even a willing
+foreign server receives no request from an agent preview (#4650).
 One press would require prior delegation on B. No browser extension is needed.
 
 ## What already works at d4f39325
@@ -30,7 +30,8 @@ scan the network or inspect browser history. Stop on ambiguous matches.
 in preview mode. If unknown, say “Ask the server agent in your home computer’s browser.”
 Only a fresh preview result in the initiating owner’s active conversation opens A’s dialog.
 Ignore prose and history. On B use “accept here” in preview. B cannot dial home, so its
-page navigates in place to the launcher’s default local entry (`bin/cli.mjs`). Pass only
+desktop page checks whether the launcher’s default local entry answers before navigating
+there in place (`bin/cli.mjs`). Pass only
 the page’s HTTPS origin in the fragment. Clear it on arrival. This gives A its first hint.
 On phones, blocked navigation or custom ports say “Ask in Delegatus on the home computer.”
 If neither path finds the site, report the missing route. Never ask for an address.
@@ -86,6 +87,16 @@ Both screens explain the existing sharing policy above the buttons.
 >
 > Обидва комп’ютери бачать назви спільних проєктів. Вони можуть змінювати спільні дошки.
 
+## Signing in on a solo install
+
+When an access key protects the site, run `delegatus team link-owner` in the
+install’s terminal. Use `--origin` for a different browser origin. Open the private
+link in a separate tab of the browser that already has access to Delegatus.
+It works once within 15 minutes. Return to the request tab and reload it to
+continue with the same request. The linking session lasts up to 30 days and
+rotating the access key invalidates it. The access key and the normal session
+issued on navigation cannot authorize a link or a manual code on their own.
+
 ## What changes behind the buttons
 
 1. A fresh tool result signals the focused conversation through `useLogTail`.
@@ -111,7 +122,7 @@ Both screens explain the existing sharing policy above the buttons.
    target and verifier without projects. Never reuse another match. Explicit project
    proposals still need their existing sharing decision. Even the older agent command
    must wait for Allow before contacting an unfamiliar address. Open the returned
-   confirmation URL in this tab. Sharing stays as set. Shared boards can sync now.
+   confirmation URL in this tab. Sharing stays as set. Shared boards can sync after redemption.
 6. Carry the optional `requestedName` in M.14’s request. B stores it on the request
    alongside the challenge and A’s label. A repeat cannot change the name or install.
    B’s page reads the selected request only. A URL parameter cannot replace the name.
@@ -136,6 +147,10 @@ Both screens explain the existing sharing policy above the buttons.
 | Forged press | Refuse framed, cross-site, agent, service, key-only and non-owner actions. |
 
 HTTPS verifies the address. The owner must recognize it. Trust the sites and signed-in sessions.
+A foreign server at an address accepted by mistake can report approval and supply
+all subsequent pairing responses itself. The match code is derived from the request
+that the server received. Independent verification of the intended owner's approval
+requires a trusted binding to that owner established outside this exchange.
 Removing a mistaken link stops further sync. It cannot recall data already shared.
 
 ## Deferred

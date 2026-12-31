@@ -85,7 +85,14 @@ export function LinkReview({ hint, onClose }: { hint: LinkHint; onClose(): void 
       if (result.acceptHere && result.acceptHere === window.location.origin) {
         fail("home");
         if (!window.matchMedia("(pointer: coarse)").matches) {
-          window.location.assign("http://127.0.0.1:8898/#link=" + encodeURIComponent(result.acceptHere));
+          // A failed top-level navigation destroys the guidance. Check the
+          // default listener without sending this site's address or cookies.
+          const home = "http://127.0.0.1:8898/";
+          try {
+            await fetch(home + "api/ready", { mode: "no-cors", credentials: "omit",
+              referrerPolicy: "no-referrer", cache: "no-store", signal: AbortSignal.timeout(2500) });
+          } catch { return; }
+          if (active) window.location.assign(home + "#link=" + encodeURIComponent(result.acceptHere));
         }
       } else if (result.preview) {
         pending.current = result.preview.id;
