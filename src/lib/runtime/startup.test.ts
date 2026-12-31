@@ -2646,6 +2646,7 @@ test("an undecided predecessor row is held out of adoption, listed by the deferr
 });
 
 test.each([
+  "retry sees successor with moved evidence", "retry sees successor with unchanged evidence",
   "succeeds", "fails", "replaces the deferral", "adds a held row", "replaces during the read",
   "sees a changed stamp", "changes before claim", "changes during claim", "is aborted", "resumes then aborts",
 ] as const)("restart cut cap while a pending pass %s", async outcome => {
@@ -2664,6 +2665,8 @@ test.each([
   const changesAtClaim = outcome === "changes before claim" || outcome === "changes during claim";
   const addPeer = outcome === "adds a held row" || outcome === "replaces during the read"
     || outcome === "sees a changed stamp" || changesAtClaim;
+  const moved = outcome === "retry sees successor with moved evidence";
+  const successorRetry = moved || outcome === "retry sees successor with unchanged evidence";
   const replace = outcome === "replaces the deferral" || addPeer;
   const peer = ["f6000000", "0000", "4000", "8000", "000000000002"].join("-");
   const lifetime = new AbortController();
@@ -2684,7 +2687,7 @@ test.each([
       if (outcome === "fails") throw new Error("row retry failed");
     }
     if (passes === 3 && outcome === "resumes then aborts") lifetime.abort();
-    return replace && passes > 1 ? "successor" : "initial";
+    return (replace || successorRetry) && passes > 1 ? "successor" : "initial";
   };
   const boot = () => adoptStructuredHostsAtStartup({
     registry, client, signal: lifetime.signal, orchestratorSeats: () => [], resolveClaudeOwner: () => null,
@@ -2761,6 +2764,7 @@ test.each([
       registry.holdDelivery(other.conversation.id, "still held", "peer-send", "text", [], null,
         { operationId: "peer-send", kind: "send", policy: "queue" });
     }
+    if (moved) fs.appendFileSync(artifactPath, "a");
     release.resolve();
     await pending;
     resumeRead.resolve();
@@ -2772,10 +2776,21 @@ test.each([
       expect(send).not.toHaveBeenCalled();
       return;
     }
-    if (replace) {
+    if (replace || successorRetry) {
       expect(passes).toBe(2);
+      expect(claimAttempted).toBe(false);
       expect(adoptions).toBe(0);
-      const delay = outcome === "replaces the deferral" ? 30_000 : 1_000;
+      expect(restartCutEvidenceHolds(hostKey)).toBe(true);
+      expect(send).not.toHaveBeenCalled();
+      if (moved) {
+        for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000]) {
+          expect(timers.map(timer => timer.delay)).toEqual([delay]);
+          setSystemTime(Date.now() + delay);
+          await timers.shift()!.run();
+          expect(claimAttempted).toBe(false);
+        }
+      }
+      const delay = addPeer ? 1_000 : 30_000;
       expect(timers.map(timer => timer.delay)).toEqual([delay]);
       if (outcome === "sees a changed stamp") fs.appendFileSync(artifactPath, "a");
       setSystemTime(Date.now() + delay);

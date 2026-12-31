@@ -3583,10 +3583,12 @@ function startStructuredHostPass(
     }
     const readBefore = checkpoint ? startupCheckpointReads(checkpoint) : null;
     const hosts = await startupReadBudget.run(budget, () => withViewerOperation(isolatedRowRetry ? "runtime.startup-row" : "runtime.startup", async () => {
+      // A successor can adopt queued work outside the retry. Recognize all
+      // unretained rows before that work can enter adoption.
       const retained = replaced ? new Set(current.ready!.map(item => sessionKeyId(item.key))) : null;
       const work: StartupWorkKeys = new Set(resumeDeferred ?? []);
       return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
-        adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
+        adoptStructuredHostsPass({ ...dependencies, registry, client }, replaced ? null : resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
     })).catch((error: unknown) => {
       /* A pass that ran out of budget keeps what it read in the checkpoint.
          When this attempt added to it, the next attempt continues from there
