@@ -532,3 +532,15 @@ test("Waiting for you budgets both structured evidence hints before title contex
   expect(report.bytes).toBeLessThanOrEqual(BOARD_REPORT_CAP_BYTES);
   expect(Buffer.byteLength(report.text, "utf8")).toBe(report.bytes);
 });
+
+test("external progress and uncertain transcripts protect assigned work without adding a live process", () => {
+  const tasks = [task("external", { conversationIds: [WORKER] })];
+  for (const [reason, label] of [["unhosted_transcript_progress", "recent transcript activity"],
+    ["unhosted_transcript_unverified", "transcript activity unverified"]] as const) {
+    const report = composeBoardReport(facts({ tasks, agents: [agent({ reason, hostAlive: false })] }));
+    expect(report.text).toContain("0 agents live, 0 stalled");
+    expect(report.text).toContain(label);
+    expect(report.text).not.toContain("its last agent ended");
+  }
+  expect(composeBoardReport(facts({ tasks })).text).toContain("its last agent ended");
+});

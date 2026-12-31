@@ -474,13 +474,8 @@ function stalledLanes(input: SeatTickCheckInput): { pipeline: SeatTickPipelineIn
  * The children that are not moving (#1465), by the same two rules as the lanes
  * above and never by arithmetic over a launch instant.
  *
- * The liveness plane's verdict for the child's open turn is the first: a
- * `stalled` or `gone` verdict is the registry's own, already reconciled with
- * host death. The second is the registry's own evidence with no verdict to ask
- * for: a turn the registry records open with no host anywhere behind it. The
- * gather reports that as a `gone` verdict from the registry, so it reaches
- * here through the same clause. A long-running live turn the plane calls
- * `running` is never here, however long it has been open.
+ * Both hosted and unhosted open turns use targeted liveness. A missing
+ * host alone cannot rule out ongoing transcript work.
  */
 function stalledChildren(input: SeatTickCheckInput): { child: SeatTickChildInput; reason: string }[] {
   const found: { child: SeatTickChildInput; reason: string }[] = [];

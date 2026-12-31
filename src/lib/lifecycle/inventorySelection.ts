@@ -55,6 +55,8 @@ export interface ConversationSelectionRequest {
   projectMatches?(entry: Pick<FileEntry, "project" | "path">): boolean;
   /** Restrict to rows the scan projects as live or a verified owner hosts. */
   liveOnly?: boolean;
+  /** Admit recent work for tail verification even after the scanner's shorter live window. */
+  recentWorkAfterMs?: number;
   /** Case-insensitive substring over title, project and path. */
   query?: string;
   limit: number;
@@ -130,6 +132,7 @@ export function selectConversationEntries(
   const query = request.query ? request.query.toLocaleLowerCase() : "";
   const owned: FileEntry[] = [];
   const scanLive: FileEntry[] = [];
+  const recentWork: FileEntry[] = [];
   const hostedSeen = new Set<string>();
   let matched = 0;
   let scanned = 0;
@@ -140,17 +143,23 @@ export function selectConversationEntries(
        different project is still a row the caller need not recover. */
     if (request.hostedPaths?.has(entry.path)) hostedSeen.add(entry.path);
     const currentlyOwned = request.hostedPaths?.has(entry.path) ?? false;
-    if (request.liveOnly && entry.activity !== "live" && !currentlyOwned) continue;
+    const extra = request.liveOnly && entry.activity !== "live" && !currentlyOwned;
+    if (extra) {
+      if (request.recentWorkAfterMs == null || entry.activityReason === "jsonl_turn_completed"
+        || !((entry.lastAgentWorkAt ?? 0) > request.recentWorkAfterMs
+          || ((entry.activityReason === "mtime_recent" || entry.activityReason === "mtime_old"
+            || entry.activityReason === "jsonl_turn_stalled") && entry.mtime * 1000 > request.recentWorkAfterMs))) continue;
+    }
     if (request.projectMatches ? !request.projectMatches(entry) : request.project && entry.project !== request.project) continue;
     if (query && !`${entry.title}\n${entry.project}\n${entry.path}`.toLocaleLowerCase().includes(query)) continue;
     matched += 1;
     /* The completed scan can call a dead transcript `live` until its next
        refresh. Verified current owners must therefore take the bounded slots
        first; scan-only activity remains useful after them. */
-    const group = currentlyOwned ? owned : scanLive;
+    const group = currentlyOwned ? owned : extra ? recentWork : scanLive;
     if (group.length < limit) group.push(entry);
   }
-  const entries = [...owned, ...scanLive].slice(0, limit);
+  const entries = [...owned, ...scanLive, ...recentWork].slice(0, limit);
   return { entries, matched, scanned, hostedSeen };
 }
 

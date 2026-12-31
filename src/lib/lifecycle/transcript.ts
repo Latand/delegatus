@@ -143,15 +143,15 @@ function rememberProviderProgress(transcriptPath: string, observed: number | nul
  * same bytes; they come from one now.
  */
 export async function readLivenessTranscriptEvidence(
-  engine: "claude" | "codex",
+  engine: "claude" | "codex" | "copilot",
   transcriptPath: string,
-  options: { strict?: boolean } = {},
+  options: { strict?: boolean; now?: () => number } = {},
 ): Promise<LivenessTranscriptEvidence | null> {
   const identity = await transcriptFileIdentity(transcriptPath);
   const read = await readStableTailRecords(transcriptPath, undefined, { strict: options.strict });
   if (read.integrity !== "complete" || identity === null || identity !== await transcriptFileIdentity(transcriptPath)) return null;
   const turn = turnStateFromRecords(read.records, engine);
-  const activityFacts = activityFactsFromRecords(read.records);
+  const activityFacts = activityFactsFromRecords(read.records, options.now?.(), engine);
   // A native terminal record proves completion without its opening prompt only
   // when the retained blocks also show no outstanding tool call. Claude can
   // split one API message into several records that share `message.id`; a text
@@ -170,7 +170,7 @@ export async function readLivenessTranscriptEvidence(
     activityFacts,
     turn: turn.state === "terminal" ? "idle" : turn.state === "busy" ? "busy" : "unknown",
     lastRecordTs: newestRecordTimestamp(read.records),
-    providerProgressAt: rememberProviderProgress(transcriptPath, newestProviderProgressTimestamp(read.records, engine)),
+    providerProgressAt: engine === "copilot" ? null : rememberProviderProgress(transcriptPath, newestProviderProgressTimestamp(read.records, engine)),
   };
 }
 

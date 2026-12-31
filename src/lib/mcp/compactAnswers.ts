@@ -335,6 +335,8 @@ function compactLivenessRow(row: AgentLivenessRecord) {
     title: clampLine(row.title, TITLE_CHARS) ?? "",
     turnState: row.turnState,
     lifecycle: row.lifecycle,
+    ...(row.reason === "unhosted_transcript_progress" || row.reason === "unhosted_transcript_unverified"
+      ? { reason: row.reason } : {}),
     /* Operator waits ride the compact row; diagnosing them must not require a
        second full read. */
     ...(row.reason === "permission_request" && row.permission

@@ -8686,6 +8686,7 @@ async function agentActivity(
       transcriptPath,
       project: text(args.project) || undefined,
       liveOnly,
+      countUnhosted: liveOnly,
       stallAfterMs: typeof args.stallAfterMs === "number" ? args.stallAfterMs : undefined,
       limit: typeof args.limit === "number" ? args.limit : undefined,
       signal: deadline.signal,
@@ -8710,7 +8711,9 @@ async function agentActivity(
     }
     const journal = dependencies.refreshLifecycleJournal({ liveness: snapshot.conversations });
     const conversations = liveOnly ? snapshot.conversations.filter(livenessRecordIsLive) : snapshot.conversations;
-    const excludedGoneCount = snapshot.conversations.length - conversations.length;
+    const excludedProgressCount = liveOnly ? snapshot.conversations.filter(row => row.reason === "unhosted_transcript_progress").length : 0;
+    const excludedUnverifiedCount = liveOnly ? snapshot.conversations.filter(row => row.reason === "unhosted_transcript_unverified").length : 0;
+    const excludedGoneCount = snapshot.conversations.length - conversations.length - excludedProgressCount - excludedUnverifiedCount;
     const filtered = { ...snapshot, conversations, count: conversations.length,
       stalledCount: conversations.filter(row => row.lifecycle === "stalled").length,
       stalledConfirmedCount: conversations.filter(row => row.lifecycle === "stalled" && row.evidenceSource === "transcript").length };
@@ -8723,7 +8726,7 @@ async function agentActivity(
     return redactPayload({ ...(fullAnswer(args) ? filtered : compactLiveness(projectReadText(filtered, context))), journaled: journal.appended,
       deliveryEvidence: "not_checked",
       deliveryNote: "Lifecycle and verified describe host and turn observations. A waiting conversation can still fail delivery or recovery; read message_receipt for the send outcome.",
-      excludedGoneCount, omittedRecordCount: fullAnswer(args) ? 0 : conversations.length,
+      excludedGoneCount, excludedProgressCount, excludedUnverifiedCount, omittedRecordCount: fullAnswer(args) ? 0 : conversations.length,
       unselectedCount: Math.max(0, snapshot.selection.matched - snapshot.selection.selected),
       /* Every projection says what it could not confirm. `pending`: no
          generation completed inside the budget, so the rows are the hosts the

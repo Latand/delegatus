@@ -644,6 +644,7 @@ async function nextCheck(layer: ReturnType<typeof reservationLayer>, outstanding
  * ------------------------------------------------------------------------- */
 
 interface ChildFixture {
+  deadChildren: Record<string, Partial<AgentLivenessRecord>>;
   dir: string;
   cwd: string;
   project: string;
@@ -704,6 +705,7 @@ function childFixture(name: string, gitRepository = false, sqliteMode: "sqlite" 
   const now = Date.now() + 3 * MINUTE;
   const stateFile = path.join(dir, "seat-tick.json");
   const fixture: ChildFixture = {
+    deadChildren: {},
     dir,
     cwd,
     project,
@@ -782,6 +784,9 @@ function childFixture(name: string, gitRepository = false, sqliteMode: "sqlite" 
           observedAt: new Date(now - 5 * MINUTE).toISOString(),
         }]);
       }
+      if (options.host === "dead") {
+        fixture.deadChildren[child.id] = { lifecycle: "gone", reason: "host_gone_turn_open", turnState: "busy" };
+      }
       if (options.host) {
         registry.upsert({
           key: sessionKeyFromTranscript(engine, childPath)!,
@@ -807,7 +812,8 @@ function childFixture(name: string, gitRepository = false, sqliteMode: "sqlite" 
 }
 
 function childRig(fixture: ChildFixture, over: Parameters<typeof harness>[0] = {}): Harness {
-  return harness({ seat: fixture.seat, registry: fixture.registry, stateFile: fixture.stateFile, now: fixture.now, ...over });
+  return harness({ seat: fixture.seat, registry: fixture.registry, stateFile: fixture.stateFile, now: fixture.now, ...over,
+    childActivity: { ...fixture.deadChildren, ...over.childActivity } });
 }
 
 /** An instant `minutes` before the fixture's clock, for terminal outcomes. */

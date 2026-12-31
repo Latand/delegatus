@@ -147,6 +147,29 @@ reported rows. It is the same kind of false stall, so the fix covers it (§2.3).
 Five changes, each small. Nothing new is persisted. The vocabulary in
 `src/lib/lifecycle/vocabulary.ts` keeps its eight states.
 
+### Unhosted transcript activity (#5702)
+
+A missing managed process can coexist with a writer outside Delegatus.
+This includes a host marked `gone` with kind `none` and no recorded process
+or exit evidence, and an `unknown` host with no registry entry, receipt or
+reviewer. Current-turn assistant or tool work younger than `stallAfterMs`
+gives `running / unhosted_transcript_progress`. The native terminal boundary
+wins. User prompts, bookkeeping and future timestamps cannot extend this
+window. After it expires, the usual open-turn and boundary checks apply.
+A known dead process still leaves an open turn stalled immediately.
+
+If a tail is unreadable, lacks a clock or shows only bookkeeping after a
+clipped record, a fresh file stat defers judgment for the same window. The row reports
+`running / unhosted_transcript_unverified` with no silence or stall duration.
+It cannot issue a journal alarm or all-clear. Neither reason establishes
+process ownership, delivery readiness or permission to stop or clean up.
+
+Both compact and full `agent_activity` expose these reasons. Within the
+bounded selection, `liveOnly` counts these rows in `excludedProgressCount`
+and `excludedUnverifiedCount` respectively, separately from `excludedGoneCount`.
+Use `includeGone` to inspect the rows. Maintenance sees the same lifecycle
+and transcript age. Neither reason qualifies for the process filter or update drain.
+
 ### 2.1 No stall without a tail read
 
 `liveness.ts:1199` stops falling back to the catalog's mtime. A row whose tail

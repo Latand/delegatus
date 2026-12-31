@@ -19,3 +19,14 @@ test("unknown evidence never claims a finished worker; idle rows omitted", () =>
   const unknown = taskWorkEvidence(task, [{ ...worker, lifecycle: "unknown" }], [], NOW);
   expect(unknown.verdict).toBe("idle"); expect(workEvidenceLines([unknown], NOW)).toEqual([]);
 });
+
+test("fresh bookkeeping on a stalled worker cannot supply another worker or lane's activity", () => {
+  const stalled = { ...worker, lifecycle: "stalled" as const, lastRecordAt: at(604) };
+  const quiet = taskWorkEvidence(task, [stalled], [], NOW);
+  expect(quiet).toMatchObject({ verdict: "quiet", lastWorkAt: null });
+  expect(workEvidenceLines([quiet], NOW)[0]).toContain("stalled, transcript 0 min ago");
+  expect(taskWorkEvidence(task, [stalled], [lane], NOW).verdict).toBe("quiet");
+  const other = { ...worker, conversationId: "other", lastRecordAt: at(60_000) };
+  expect(taskWorkEvidence(task, [stalled, other], [], NOW)).toMatchObject({ verdict: "working", lastWorkAt: at(60_000) });
+  expect(taskWorkEvidence(task, [stalled], [{ ...lane, movedAt: at(60_000) }], NOW).verdict).toBe("working");
+});

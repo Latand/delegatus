@@ -53,14 +53,20 @@ export interface CopilotTurnState {
  * turn requested no tools. `abort` and `session.shutdown` close it outright.
  */
 export function copilotTurnState(records: Record<string, unknown>[]): CopilotTurnState {
+  return copilotTurnWindow(records).state;
+}
+
+/** Work before the latest prompt or terminal boundary belongs to a prior turn. */
+export function copilotTurnWindow(records: Record<string, unknown>[]) {
+  let start = 0;
   let state: CopilotTurnState = { state: "unknown", source: "empty", terminalAt: null };
   let toolsPending = false;
-  for (const record of records) {
+  for (const [index, record] of records.entries()) {
     const type = stringValue(record.type);
     const at = stringValue(record.timestamp);
     if (type === "user.message" || type === "assistant.turn_start") {
       state = { state: "busy", source: "lifecycle", terminalAt: null };
-      if (type === "user.message") toolsPending = false;
+      if (type === "user.message") { toolsPending = false; start = index; }
     } else if (type === "assistant.message") {
       const requests = copilotData(record).toolRequests;
       toolsPending = Array.isArray(requests) && requests.length > 0;
@@ -75,8 +81,9 @@ export function copilotTurnState(records: Record<string, unknown>[]): CopilotTur
       if (state.state !== "unknown" || type === "abort") state = { state: "terminal", source: "lifecycle", terminalAt: at };
       toolsPending = false;
     }
+    if (state.state === "terminal") start = index + 1;
   }
-  return state;
+  return { state, start };
 }
 
 export interface CopilotHead {
