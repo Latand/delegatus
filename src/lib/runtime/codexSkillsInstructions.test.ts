@@ -12,9 +12,15 @@ import { defaultStartHost } from "./structuredSpawn";
 import type { RuntimeHostClient } from "./client";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "codex-skills-"));
+const previousBinary = process.env.LLV_CODEX_BINARY;
+const inventory = path.join(sandbox, "inventory");
+fs.writeFileSync(inventory, "#!/bin/sh\nprintf '[]'\n", { mode: 0o700 });
+process.env.LLV_CODEX_BINARY = inventory;
 const restoreFeatures = setCodexFeatureReaderForTest(() => []);
 const restorePolicy = setCodexShellPolicyReaderForTest(() => ({}));
 afterAll(() => {
+  if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+  else process.env.LLV_CODEX_BINARY = previousBinary;
   restoreFeatures();
   restorePolicy();
   fs.rmSync(sandbox, { recursive: true, force: true });
