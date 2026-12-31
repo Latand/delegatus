@@ -35,13 +35,13 @@ async function until(predicate: () => boolean, timeout = 10_000) {
 function sse(type: string, data: object) {
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 }
-async function fixture() {
+async function fixture(developerInstructions?: string) {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "inj-real-"));
   const model = "fixture-model";
   const requests: Array<{ body: { input?: unknown[] } }> = [];
   let releaseFirst!: () => void;
   const held = new Promise<void>(resolve => { releaseFirst = resolve; });
-  let dropInjectAck = false;
+  let dropInjectAck = false, refuseMemoryUpdate = false;
   let processChild: ChildProcessWithoutNullStreams | undefined;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const raw = new Uint8Array(await req.arrayBuffer());
@@ -88,6 +88,7 @@ plugins = false
   const env: NodeJS.ProcessEnv = { NODE_ENV: "test", PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TMPDIR: path.join(root, "t"), LANG: "C.UTF-8" };
 
   const hostOptions: CodexAppServerHostOptions = {
+    developerInstructions,
     cwd,
     binary: codexBinary,
     codexHome,
@@ -105,13 +106,22 @@ plugins = false
       child.stdin.write = (chunk: unknown, encoding?: BufferEncoding | ((error?: Error | null) => void), callback?: (error?: Error | null) => void) => {
         for (const line of String(chunk).split("\n")) {
           if (!line.trim()) continue;
-          try { const m = JSON.parse(line); if (m.method) rpcOut.push({ at: Date.now(), method: m.method, id: m.id }); if (m.method === "account/read") accountReadIds.add(m.id); } catch {}
+          try {
+            const m = JSON.parse(line);
+            if (m.method) rpcOut.push({ at: Date.now(), method: m.method, id: m.id });
+            if (m.method === "account/read") accountReadIds.add(m.id);
+            if (refuseMemoryUpdate && m.method === "thread/inject_items") {
+              queueMicrotask(() => shimmed.write(JSON.stringify({ jsonrpc: "2.0", id: m.id,
+                error: { code: -32601, message: "fixture does not support injection" } }) + "\n"));
+              return true;
+            }
+          } catch {}
         }
         return typeof encoding === "string" ? write(chunk, encoding, callback) : write(chunk, encoding);
       };
-      /* Gate shim: ONLY the host's account/read answer is rewritten to a chatgpt
+      /* The host's account/read answer is rewritten to a chatgpt
          account (the local no-auth provider always reports account:null). Every
-         other byte, including all thread/turn/inject traffic, is the real
+         other byte, except an explicitly refused injection, is the real
          app-server's. */
       const shimmed = new PassThrough();
       let shimBuf = "";
@@ -182,6 +192,7 @@ plugins = false
       return journal.operationResult(result.operationId)!.receipt;
     },
     drift: () => { currentBinding = { ...currentBinding, writerClaim: "fixture-owner:2" }; },
+    refuseMemory: () => { refuseMemoryUpdate = true; },
     dropAck: () => { dropInjectAck = true; },
     killChild: () => processChild!.kill("SIGKILL"),
     admit(text = "injected fixture context", turnId?: string | null) {
@@ -294,3 +305,112 @@ test("real Codex: a resumed thread's next model request carries the Telegram not
     await f.stop();
   }
 }, 60_000 + 2 * STARTUP_ALLOWANCE_MS);
+
+test("real Codex supersedes old guidance with an empty directive on stop and restores it on enable", async () => {
+  const previous = process.env.LLV_ROLE_MEMORY;
+  const rule = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Check the fixture display.";
+  const stopped = "No learned rules are in force for this run.";
+  const f = await fixture(rule);
+  let host = f.host;
+  try {
+    f.releaseFirst();
+    for (let n = 0; n < 4; n++) {
+      const off = n === 1 || n === 2;
+      if (n) {
+        await host.release();
+        if (off) process.env.LLV_ROLE_MEMORY = "off";
+        else delete process.env.LLV_ROLE_MEMORY;
+        host = await f.resume({ developerInstructions: off ? undefined : rule });
+      }
+      await host.send({ id: "memory-switch-" + n, text: "fixture turn " + n });
+      await until(() => f.requests.length === n + 1 && f.notes.filter(note => note.method === "turn/completed").length >= n + 1);
+      const body = JSON.stringify(f.requests[n]!.body);
+      const marker = JSON.stringify(rule).slice(1, -1);
+      expect(body.split(marker).length - 1).toBe(n === 3 ? 2 : 1);
+      expect(body.split(stopped).length - 1).toBe(n ? 1 : 0);
+      if (off) expect(body.lastIndexOf(stopped)).toBeGreaterThan(body.lastIndexOf(marker));
+      else expect(body.lastIndexOf(marker)).toBeGreaterThan(body.lastIndexOf(stopped));
+      expect(host.roleMemoryUnconfirmed).toBe(false);
+    }
+    expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(2);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+    await host.release().catch(() => {});
+    await f.stop();
+  }
+}, 75_000 + 4 * STARTUP_ALLOWANCE_MS);
+
+for (const retained of [false, true]) test(`real Codex refuses a stale resume before dispatch when an empty directive is rejected (old option ${retained})`, async () => {
+  const previous = process.env.LLV_ROLE_MEMORY;
+  const rule = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Check the fixture display.";
+  const f = await fixture(rule);
+  try {
+    f.releaseFirst();
+    await f.host.send({ id: "known", text: "first fixture turn" });
+    await until(() => f.requests.length === 1 && f.notes.some(note => note.method === "turn/completed"));
+    expect(JSON.stringify(f.requests[0]!.body)).toContain("Check the fixture display.");
+    await f.host.release();
+    process.env.LLV_ROLE_MEMORY = "off";
+    f.refuseMemory();
+    const start = f.rpcOut.length;
+    let rejected: unknown;
+    try {
+      const resumed = await f.resume(retained ? {} : { developerInstructions: undefined });
+      try { await resumed.send({ id: "stale", text: "turn after stop" }); }
+      finally { await resumed.release(); }
+    } catch (error) { rejected = error; }
+    expect(String(rejected)).toContain("could not verify removal of previous learned rules");
+    expect(f.rpcOut.slice(start).some(row => ["turn/start", "turn/steer", "thread/queue/start"].includes(row.method))).toBe(false);
+    expect(f.requests).toHaveLength(1);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+    await f.stop();
+  }
+}, 75_000 + 2 * STARTUP_ALLOWANCE_MS);
+
+test("real Codex starts with no automatic rule or historical withdrawal when memory is off", async () => {
+  const previous = process.env.LLV_ROLE_MEMORY;
+  process.env.LLV_ROLE_MEMORY = "off";
+  try {
+    const f = await fixture();
+    try {
+      f.releaseFirst();
+      await f.host.send({ id: "memory-off", text: "fresh start" });
+      await until(() => f.requests.length === 1);
+      expect(JSON.stringify(f.requests[0]!.body)).not.toContain("Delegatus role memory");
+      expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(0);
+    } finally { await f.stop(); }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+  }
+}, 30_000 + STARTUP_ALLOWANCE_MS);
+
+for (const previous of ["absent", "shorter"] as const) test(`real Codex refreshes ${previous} role memory on the first resumed turn and keeps it once on the next launch`, async () => {
+  const heading = "Learned rules (Delegatus role memory)";
+  const earlier = heading + ": 1 role\n- [r_0000000000000001] Earlier practice.";
+  const full = heading + ": 2 role\n- [r_0000000000000001] Current practice.\n- [r_0000000000000002] " + "確認 ".repeat(20_000);
+  expect(Buffer.byteLength(full)).toBeGreaterThan(131_072);
+  const f = await fixture(previous === "absent" ? undefined : earlier);
+  let host = f.host;
+  try {
+    f.releaseFirst();
+    for (let n = 0; n < 3; n++) {
+      if (n > 0) {
+        await host.release();
+        host = await f.resume({ developerInstructions: full });
+      }
+      expect(host.roleMemoryUnconfirmed).toBe(false);
+      expect(f.requests).toHaveLength(n);
+      await host.send({ id: "read-instructions-" + n, text: "fixture turn " + n });
+      await until(() => f.requests.length === n + 1 && f.notes.filter(note => note.method === "turn/completed").length >= n + 1);
+      const body = JSON.stringify(f.requests[n]!.body);
+      const occurrences = (value: string) => body.split(JSON.stringify(value).slice(1, -1)).length - 1;
+      expect(occurrences(earlier)).toBe(previous === "absent" ? 0 : 1);
+      expect(occurrences(full)).toBe(n > 0 ? 1 : 0);
+    }
+    expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+  } finally {
+    await host.release().catch(() => {});
+    await f.stop();
+  }
+}, 60_000 + 3 * STARTUP_ALLOWANCE_MS);

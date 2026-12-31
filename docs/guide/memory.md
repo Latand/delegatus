@@ -24,10 +24,15 @@ default is none.
   another id of one task is refused, and that detail belongs in the stage
   report.
 
-At launch, Delegatus matches words in the task to rules locally. The block
-holds up to 24,000 bytes. It reserves up to 3,000 characters for principles
-and groups related practices and details under them. Review and verification
-stages get none and leave none.
+A new agent with automatic memory receives all active rules it can read.
+These include its role in the current project, its role across projects,
+the project and the machine. Sharing preferences and clean launches still
+apply. Reviewers, verifiers, issue reporters and curators stay clean.
+
+An existing stage keeps its first selection when it resumes. A deleted
+rule drops out. A new attempt gets the current set. Large sets use more
+model context. Your own root conversations and explicitly selected roles
+in clean sessions retain their bounded selection.
 
 A role can keep 20,000 characters of rules for this project and 30,000
 across projects. The project and machine each have a target of 15,000.

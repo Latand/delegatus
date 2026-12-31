@@ -77,6 +77,58 @@ test("an upgrade builds delivery indexes off-loop before the first writer", asyn
     expect(progressed).toBe(true);
   } finally { check.close(); }
 });
+test("starting a Claude process alone cannot certify the learned rules it was offered", async () => {
+  const held = lesson("Check the owner and target scope before resubmitting a delayed delivery.");
+  const input = { ...start("claude"), nativeMemoryEnabled: false, captureContext: true };
+  let receipt: MemoryDeliveryReceipt | undefined;
+  const block = await learnedRulesForLaunchProfile(profile, input, r => { receipt = r; });
+  expect(block).toContain(held.id);
+  expect(receipt).toBeDefined();
+  await confirmMemoryDelivery(receipt);
+  const delivered = memoryDeliveries().at(-1)!.delivery;
+  expect(delivered).toMatchObject({ confirmed: false, pendingObservation: "claude-input" });
+  await confirmMemoryDelivery({ sequence: receipt!.sequence, token: receipt!.token });
+  expect(receipt?.contextDelivery).toBeUndefined();
+  expect(deliveredRuleIds(input.attempt!, input.conversationId)).toEqual(new Set());
+  const offered = delivered.rules.find(rule => rule.id === held.id)!;
+  expect(deliveredRuleToConversation(input.conversationId, offered.id, offered.hash)).toBe(false);
+});
+
+test("both engines prepare and reopen all 2600 rules before a project alias joins and only observed input receives credit", async () => {
+  const project = profile.learnedRules.project, old = "earlier-ledger-project";
+  const at = new Date().toISOString();
+  const source = { project, pipelineId: "earlier", stageId: "run", attempt: 1, roleId: "builder", fixRound: false, conversationId: "prior-writer" };
+  const all = new Set<string>();
+  roleMemoryCollection(true)!.boundedPatch(3000, tx => {
+    for (const [scope, count] of [[`role:${project}:builder`, 450], [`role:${old}:builder`, 450],
+      [`project:${project}`, 340], [`project:${old}`, 340], ["role:*:builder", 680], ["machine", 340]] as const) {
+      const active: string[] = [];
+      for (let i = 0; i < count; i++) {
+        const id = "r_" + (all.size + 1).toString(16).padStart(16, "0");
+        active.push(id); all.add(id);
+        tx.put({ kind: "rule", id, rule: "Check condition " + String(all.size).padStart(4, "0"), scope, source, state: "active",
+          why: "Verify each condition in the fixture.", hints: [], createdAt: at, changedAt: at });
+      }
+      tx.put({ kind: "scope", scope, active, revision: 1, history: [] });
+    }
+  });
+  write(path.join(process.env.LLV_STATE_DIR!, "project-aliases.json"), JSON.stringify({ schemaVersion: 1, aliases: { [old]: project }, displayNames: {} }));
+  expect(learnedRulesSnapshot(project, "builder").rules).toHaveLength(2600);
+  for (const engine of ["codex", "claude"] as const) {
+    const identity = { ...start(engine), conversationId: "large-memory-" + engine, nativeMemoryEnabled: false };
+    let receipt: MemoryDeliveryReceipt | undefined;
+    const launch = () => learnedRulesForLaunchProfile(profile, identity, value => { receipt = value; });
+    const first = await launch();
+    expect(first?.match(/^- \[r_/gm)).toHaveLength(2600);
+    await confirmMemoryDelivery(receipt);
+    expect(deliveredRuleIds(identity.attempt!, identity.conversationId)).toEqual(engine === "codex" ? all : new Set<string>());
+    expect(await launch()).toBe(first);
+    await confirmMemoryDelivery(receipt);
+    expect(memoryDeliveries().at(-1)?.delivery.rules).toHaveLength(2600);
+    expect(memoryDeliveries().at(-1)?.delivery.confirmed).toBe(engine === "codex");
+  }
+}, 30_000);
+
 function lesson(rule: string, attempt = 1, rewrite?: string) {
   const source = { project: "ledger-project", pipelineId: "ledger-pipeline", stageId: "build", attempt, roleId: "builder", fixRound: false, conversationId: "conversation_ledger" };
   recordLessonRequest({ ...source, at: "2026-10-16T00:00:00.000Z" });

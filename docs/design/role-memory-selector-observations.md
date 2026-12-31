@@ -1,30 +1,27 @@
 # Role-memory selection
 
-Learned rules reach each eligible engine start through the selected block.
-The role scaffold and working principles keep their existing instruction
-channel. Operator-kept learned rules retain their reserved 3,000 code points,
-principles have 3,000 of their own, and ordinary selections use at most 9,000
-code points. Every rendered block, including whole fallback, has a hard
-24,000-byte ceiling. A block that leaves rules out says how many and how to
-read them.
+A fresh memory-enabled agent takes the entire active set from its readable
+scopes. A seat reads that set when preparing its engine instructions.
+For a pipeline attempt the first writer records a whole selection with
+version `2` and reason `all-active` in `state.sqlite`. Every competing
+start uses the winning selection. These launches perform no task scoring
+and make no selection provider requests.
 
-At launch, BM25 ranks rules locally by the words of the brief. Launches
-make no provider requests, even with a saved provider and connected keys.
-If scoring cannot finish within the three-second deadline, the renderer
-fits the available rules into the same byte limit. The selection and
-delivery retain the reason, scores, timings and cost.
+Resuming a pipeline attempt replays its original selection, including an
+older bounded start. Deletion, unresolved wording and swarm consent still
+govern withdrawals. A historical shadow row converts to its chosen ids.
+The retired version-1 whole bypass upgrades on its next start.
+`LLV_ROLE_MEMORY_SHADOW` has no effect.
 
-`LLV_ROLE_MEMORY_SHADOW` has no effect. New rows have `shadow:false`; existing
-shadow rows convert to their saved selected ids on the next engine start,
-using exact retained historical text. Rows written by the retired whole bypass
-are selected again. Other per-attempt selections remain frozen
-across engine changes and restart. Explicit deletion, unresolvable text and
-swarm consent keep their existing withdrawal rules. Historical schema names
-`jev` and `shadowIds` remain readable; `shadowIds` names the chosen ids.
+The operator's own eligible conversation and explicit role-only requests
+in a clean context keep local BM25 selection. The bounded path reserves
+up to 3,000 code points each for principles and operator-kept rules,
+selects up to 9,000 other code points and fits the result into 24,000 bytes.
+If it omits rules, a notice says how to look them up. Storage targets and
+the curator's page sizes are independent of launch size.
 
-For a launch outside a pipeline, the selector uses the role, launch title and
-goal. Its ledger records the delivered ids and fallback evidence. Pipeline
-launches use the task, specification and stage brief.
+See [delivery evidence](memory-delivery-ledger.md) and
+[rollout and downgrade](../verification/role-memory-rollout.md).
 
 ## Repeat the offline evaluation
 
@@ -32,7 +29,7 @@ launches use the task, specification and stage brief.
 ids, all candidate positions, scopes, labels, anonymized semantic paraphrases,
 captured historical BM25 selections and frozen score/usage receipts. Learned
 rule wording and private briefs stay outside this public repository. The
-captured historical selections are provenance only: replay runs production
+captured historical selections are provenance only: replay runs local
 BM25 on each same fixed brief and candidate pool passed to both Decisions
 prompts. Decisions fallback cells use that recomputed BM25 selection.
 Reassembling from later snapshots creates a different dataset.
@@ -65,8 +62,7 @@ tuned on this corpus. These figures measure its replay cases.
 
 ## Verification
 
-The provider and launch tests use real port-0 loopback HTTP servers with the
-production request builders, parser, selection, renderer, freeze and ledger.
-They cover key combinations, explicit settings, refusal, malformed responses,
-deadline cancellation, key revocation, restart, legacy shadow conversion and
-the byte ceiling. Existing spend tests retain restart and late-response guards.
+The launch tests compare the exact ids and texts with the readable set
+across roles, languages, project aliases, concurrent starts, account moves
+and clean sessions. Separate offline tests exercise the bounded selector
+and its historical provider responses.

@@ -9,6 +9,8 @@ import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity"
 import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, type HostStopDiagnostic } from "./hostExit";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { engineMemoryOff } from "@/lib/memory/source";
+import { roleMemoryEnabled } from "@/lib/memory/settings";
+import { carriesRoleMemory, CLEARED_ROLE_MEMORY, codexMemoryEvidence } from "./codexRoleMemory";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
 import type { LaunchedWorker } from "@/lib/agent/launchedWorker";
 import { codexNativeToolPolicy } from "@/lib/agent/operatorQuestionPolicy";
@@ -1326,6 +1328,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private readonly compactEvidenceTimeoutMs: number;
   private readonly shutdownGraceMs: number;
   private readonly eventStore: RuntimeEventStore;
+  /** An unverified resume must not produce a confirmed memory receipt. */
+  private unconfirmedRoleMemory = false;
+  get roleMemoryUnconfirmed(): boolean { return this.unconfirmedRoleMemory; }
   private readonly eventSync = new HostEventSync(
     seq => this.eventStore.pendingSync?.(this.identity.threadId, seq),
     error => {
@@ -1853,7 +1858,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
          the model only what changed, so there the line goes into its history
          below, where the next turn reads it. An engine too old to take a
          history item still gets the instructions. */
-      const learnedInstructions = options.cleanMemory && !clean ? undefined : options.developerInstructions;
+      // An earlier launch option can survive across a stop and a resume.
+      const stopped = carriesRoleMemory(options.developerInstructions) && !roleMemoryEnabled();
+      const learnedInstructions = (options.cleanMemory && !clean) || stopped ? undefined : options.developerInstructions;
       const noticeIntoHistory = !clean && !options.socketOwner && telegram.unavailable && Boolean(threadId) && provisional.supportsNativeHistory() && !learnedInstructions;
       /* The thread parameter replaces the account's own developer
          instructions; keep those before this run's learned rules and notice. */
@@ -1936,6 +1943,19 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       options.assertCurrent?.();
       /* Before the queue's head can start a turn, so the first turn of this
          run already reads it. */
+      // A live socket keeps its original launch and gets no new profile on
+      // reconnect. A disabled memory source still withdraws that original
+      // block. Finish verification before publishing the host or starting
+      // an idle queue head, through the same path as a resumed stdio host.
+      const withdraw = stopped || !roleMemoryEnabled();
+      if (threadId && !clean && (!options.socketOwner || withdraw || carriesRoleMemory(learnedInstructions))) {
+        // A switch or the withdrawal of the last rule can leave us with no
+        // block at all. Earlier model turns remain part of the thread.
+        const active = !withdraw && carriesRoleMemory(learnedInstructions) ? learnedInstructions : CLEARED_ROLE_MEMORY;
+        provisional.unconfirmedRoleMemory = !await provisional.refreshRoleMemory(active, !!options.socketOwner || resumedTurns(result).length > 0, withdraw);
+        if (provisional.unconfirmedRoleMemory) console.warn("[role-memory] Codex resume could not confirm the role memory block");
+        options.assertCurrent?.();
+      }
       if (noticeIntoHistory) await provisional.injectRunNotice(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       options.assertCurrent?.();
       if (threadId && !deliberatelyPaused && threadStatus(result)?.type === "idle") await provisional.recoverIdleNativeQueue();
@@ -2042,6 +2062,37 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       return;
     }
     if (this.imageInputSupport === "supported") this.setSessionStatus(this.engineStatus, this.activeFlags);
+  }
+
+  /** Acknowledging thread/resume does not put new instructions into the
+   * next model request. Refresh an idle thread before its queued work starts.
+   * A missing proof cannot earn credit. A failed withdrawal must stop
+   * adoption before queued or manual dispatch can use an earlier rule. */
+  private async refreshRoleMemory(text: string, hasTurns: boolean, disabled: boolean): Promise<boolean> {
+    const path = this.identity.path;
+    const prior = await codexMemoryEvidence(path, text, hasTurns);
+    if (prior === "current" || prior === "empty") return true;
+    const unverified = () => {
+      if (text === CLEARED_ROLE_MEMORY && (prior === "refresh" || disabled)) {
+        throw new Error("Codex resume could not verify removal of previous learned rules. No new turn was dispatched.");
+      }
+      return false;
+    };
+    if (prior !== "refresh" || this.injectCapability !== "supported" || !this.idleQueueRecoveryAllowed()) return unverified();
+    const update = "Use this current Delegatus role memory in place of earlier learned-rule blocks. Keep later operator corrections in force.\n\n" + text;
+    try {
+      await this.rpc("thread/inject_items", {
+        threadId: this.identity.threadId,
+        items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: update }] }],
+      }, this.requestTimeoutMs, true);
+    } catch {
+      // A lost reply can still mean the write reached history. Never resend.
+    }
+    for (const delay of [0, 25, 75, 150]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (await codexMemoryEvidence(path, text, true) === "current") return true;
+    }
+    return unverified();
   }
 
   /**

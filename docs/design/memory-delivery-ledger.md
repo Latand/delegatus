@@ -44,19 +44,29 @@ Each schema-version-1 row contains the conversation, optional attempt,
 engine, timestamp, physical scope revisions and their revision namespaces,
 ordered rule ids with SHA-256 hashes, exact UTF-8 instruction bytes, and native
 memory descriptors (`kind`, full-file SHA-256, file bytes, loaded-prefix bytes).
-The renderer supplies both text and ordered metadata after the byte ceiling.
-Stage attempts freeze that block in `role_memory_selection` on their first
-start; resumes, boot adoption and account migration replay it. Shadow
-selection adds its reason and ids to the ledger without changing delivered
-membership. Later starts record `frozen`; their scope keys stay fixed and
+The renderer supplies text and ordered metadata for the same set of rules.
+Stage attempts freeze their first full block in `role_memory_selection`
+with reason `all-active`. Resumes, boot adoption and account migration
+reuse that selection. Historical bounded selections also survive restarts.
+Later starts record `frozen`. Their scope keys stay fixed and
 their revision arrays are empty, since no current scope revision rendered
 that replay. Operator deletion or an unresolved exact version removes the
 corresponding line and records the removal on both records. See
-[role-memory-layers.md §5.4](role-memory-layers.md#54-where-it-runs).
+[current selection behavior](role-memory-selector-observations.md).
 To recover a rule text, match its hash against the permanent current rule and
 its version rows; timestamps cannot distinguish same-instant rewrites.
 No rule text or explanation is duplicated into the ledger. Existing rule
 egress checks and known-value sources keep their current contracts.
+
+A resumed Codex host checks the latest developer block in its saved history.
+If a nonempty refresh cannot be observed, its receipt stays unconfirmed.
+A required withdrawal that cannot be verified stops dispatch. A surviving
+Codex socket retains its original launch and honors the same off switch.
+
+Claude startup can acknowledge initialization before the model sees its
+input. A prepared Claude block with rule ids carries `pendingObservation`
+set to `claude-input`. It earns no automatic delivery or usage credit.
+See [engine limits](../verification/role-memory-rollout.md).
 
 Native inputs are captured immediately before selection: Codex
 `memories/memory_summary.md`, and the Claude repository auto-memory
@@ -74,8 +84,9 @@ the captured launch input.
 
 Keep at most 10,000 starts and 64 MiB of referenced native file content,
 evicting oldest starts until both limits hold. Collect a file version only
-when no retained row references it. A native input over 1 MiB or ledger row
-over 256 KiB refuses preparation, preventing an unbounded allocation. SQLite
+when no retained row references it. A native input or ledger row over 1 MiB
+refuses preparation. The metadata outside the rule, removal and shadow-id
+lists must still fit within 256 KiB. SQLite
 reuses freed pages; physical file size includes its reusable high-water pages.
 Sequence gaps before the oldest retained row represent expired evidence.
 Reconstruction covers every retained start after activation; analysis must

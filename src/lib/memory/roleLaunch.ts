@@ -10,10 +10,9 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { recordMemoryDelivery, type MemoryDeliveryReceipt, type MemoryEngineStart } from "./deliveryLedger";
 import { roleMemoryEnabled } from "./settings";
 import { applyOperatorMemorySelector, operatorMemoryEnabled } from "./operatorMemory";
-import { memorySelection, prepareRoleSelection, selectionCandidate, frozenSelection, selectedSnapshot, legacySelectionBypass } from "./roleSelection";
-import { MEMORY_SELECTION_DEADLINE_MS, selectRoleMemory, SHADOW_BLOCK_MAX_BYTES } from "./roleSelect";
+import { prepareRoleSelection, fullAttemptSelection, selectedSnapshot } from "./roleSelection";
+import { selectRoleMemory, SHADOW_BLOCK_MAX_BYTES } from "./roleSelect";
 import { stateLockDeferral, waitForStateLock } from "@/lib/state/lockWait";
-import { emptySelectionEvidence } from "./roleSelectionProvider";
 
 /** Rebuild the text-free selector only after durable seat membership proves
     adoption. A stage can use a seat role name and still retain its own clean
@@ -54,8 +53,7 @@ export function memoryStartIdentity(registry: AgentRegistry, conversationId: str
  * A ledger refusal stops a start: a successfully started attempt must have evidence. */
 export async function learnedRulesForLaunchProfile(profile: Pick<LaunchProfile, "cleanMemory" | "learnedRules" | "startContext"> & Partial<Pick<LaunchProfile, "title" | "goal">> | null | undefined, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void): Promise<string | undefined> {
   const guidance = profile?.learnedRules?.roleId === "legatus" && !profile.cleanMemory && roleMemoryEnabled() ? LEGATUS_GUIDANCE : undefined;
-  const maxBytes = SHADOW_BLOCK_MAX_BYTES - (guidance ? Buffer.byteLength(guidance) + 2 : 0);
-  const learned = await launchMemory(profile, start, onPrepared, maxBytes);
+  const learned = await launchMemory(profile, start, onPrepared);
   // Standing orders have a separate limit and must reach a seat in full.
   const own = start?.engine === "antigravity" ? [] : profile?.startContext?.rules ?? [];
   return [await seatOrders(profile, start), learned, guidance, ...own].filter(Boolean).join("\n\n") || undefined;
@@ -82,7 +80,7 @@ async function seatOrders(profile: Parameters<typeof learnedRulesForLaunchProfil
   }
 }
 
-async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProfile>[0], start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void, maxBytes = SHADOW_BLOCK_MAX_BYTES): Promise<string | undefined> {
+async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProfile>[0], start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void): Promise<string | undefined> {
   const marker = profile?.learnedRules;
   const clean = profile?.cleanMemory === true || profile?.startContext?.clean === true;
   const roleOnly = Boolean(clean && profile?.startContext?.clean && profile.startContext.role
@@ -102,10 +100,10 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
       return undefined;
     }
   };
-  /* The snapshot holds every rule its reader has. Whatever could not select
-     from it still delivers at most the one maximum. */
+  // Only the operator's own conversation and explicitly clean role costumes
+  // keep a bounded selection. Agent launches read their complete active scopes.
   const selected = (snapshot: ReturnType<typeof snapshotFor>, selection: Parameters<typeof selectedSnapshot>[1]) => {
-    const result = selectedSnapshot(snapshot, selection, marker?.reader, maxBytes);
+    const result = selectedSnapshot(snapshot, selection, marker?.reader, SHADOW_BLOCK_MAX_BYTES);
     // A costume contributes the selected words alone. Stage notices, role
     // instructions and the lesson footer belong to other launch types.
     if (roleOnly) {
@@ -114,21 +112,28 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
     }
     return result;
   };
-  const bounded = () => {
-    const snapshot = select();
-    return snapshot && selected(snapshot, { selector: "whole", scores: [], shadowIds: [] });
-  };
   const record = async (selection: Parameters<typeof recordMemoryDelivery>[2]) => {
     const { block, receipt } = await recordMemoryDelivery(profile?.startContext ? { ...start!, captureContext: true } : start!, clean, selection);
     onPrepared?.(receipt);
     return block;
   };
-  if (!marker || excluded || roleIsClean(marker.roleId) || !roleMemoryEnabled()) return start ? record(bounded) : bounded()?.block;
+  // A start admitted without rules stays empty even if the switch changes
+  // while its delivery receipt waits for the writer.
+  if (!marker || excluded || roleIsClean(marker.roleId) || !roleMemoryEnabled()) return start ? record(() => undefined) : undefined;
+  if (!start?.attempt && !marker.reader && !roleOnly) {
+    // Read once at ledger admission. No time spent scoring a generic seat
+    // title, and no asynchronous gap between the active set and its receipt.
+    const full = () => {
+      const snapshot = select();
+      return snapshot && { ...snapshot, reason: "all-active" };
+    };
+    return start ? record(full) : (await waitForStateLock("memory.selection-snapshot", full))?.block;
+  }
   if (!start?.attempt) {
     const snapshot = await waitForStateLock("memory.selection-snapshot", select);
-    if (!snapshot) return start ? record(bounded) : undefined;
+    if (!snapshot) return start ? record(() => undefined) : undefined;
     const selection = await selectRoleMemory(snapshot.candidates, [marker.roleId, profile?.title, profile?.goal?.objective].filter(Boolean).join("\n"), { localOnly: true });
-    const projected = selectedSnapshot(snapshot, selection, marker.reader, maxBytes);
+    const projected = selectedSnapshot(snapshot, selection, marker.reader, SHADOW_BLOCK_MAX_BYTES);
     const delivery = () => {
       if (!roleMemoryEnabled() || (marker.reader === "operator" && !operatorMemoryEnabled())) return undefined;
       // Selection can take long enough for the operator to withdraw a rule.
@@ -142,42 +147,9 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
     };
     return start ? record(delivery) : delivery()?.block;
   }
+  const attempt = start.attempt;
   await prepareRoleSelection();
-  const saved = await waitForStateLock("memory.selection-read", () => memorySelection(start.attempt!));
-  const existing = saved && !legacySelectionBypass(saved) ? saved : null;
-  const snapshot = existing ? undefined : await waitForStateLock("memory.selection-snapshot", select);
-  if (!existing && !snapshot) return record(bounded);
-  const candidate = existing ?? selectionCandidate(start.attempt, snapshot!);
-  if (!existing && snapshot) {
-    const started = performance.now();
-    const deadline = started + MEMORY_SELECTION_DEADLINE_MS;
-    try {
-      const { findPipelineRecord } = await import("@/lib/pipelines/store");
-      const pipeline = await waitForStateLock("memory.selection-brief", () => findPipelineRecord(start.attempt!.pipelineId), { waitMs: Math.max(0, deadline - performance.now()) });
-      const stage = pipeline?.stages.find(stage => stage.id === start.attempt!.stageId);
-      const brief = [pipeline?.task?.slice(0, 2000), pipeline?.spec?.slice(0, 8000), stage?.prompt?.slice(0, 3000)].filter(Boolean).join("\n");
-      const preparationMs = Math.max(0, performance.now() - started);
-      const selection = await selectRoleMemory(snapshot.candidates, brief, { localOnly: true, timeoutMs: Math.max(0, deadline - performance.now()) });
-      if (selection.evidence) {
-        selection.evidence.timings.unshift(["brief", preparationMs]);
-        selection.evidence.latencyMs += preparationMs;
-      }
-      const projected = selectedSnapshot(snapshot, selection, marker.reader, maxBytes);
-      Object.assign(candidate, selection, { block: projected.block, entries: projected.entries, scores: projected.scores, mode: selection.selector, shadow: false });
-    } catch {
-      const elapsed = Math.max(0, performance.now() - started);
-      const evidence = { ...emptySelectionEvidence("brief", elapsed), provider: "local", model: "bm25" };
-      evidence.timings.push(["brief", elapsed]);
-      const fallback = await selectRoleMemory(snapshot.candidates, marker.roleId ?? "agent", { localOnly: true, timeoutMs: Math.max(0, MEMORY_SELECTION_DEADLINE_MS - elapsed) });
-      const projected = selectedSnapshot(snapshot, fallback, marker.reader, maxBytes);
-      Object.assign(candidate, fallback, { block: projected.block, entries: projected.entries, scores: projected.scores, mode: fallback.selector, shadow: false,
-        reason: `${elapsed >= MEMORY_SELECTION_DEADLINE_MS ? "brief-timeout" : "brief-error"},${fallback.reason}`, evidence });
-    }
-  }
-  return record(() => {
-    if (!roleMemoryEnabled()) return undefined;
-    return frozenSelection(candidate, snapshot, maxBytes);
-  });
+  return record(() => roleMemoryEnabled() ? fullAttemptSelection(attempt, select) : undefined);
 }
 
 /** Retire old pointer files only at activation by the state owner. */

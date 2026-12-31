@@ -70,7 +70,7 @@ export function memorySelection(attempt: Attempt): RoleMemorySelection | null {
 }
 export function selectionCandidate(attempt: Attempt, snapshot: Snapshot): RoleMemorySelection {
   return { ...attempt, createdAt: new Date().toISOString(), release: process.env.DELEGATUS_HOT_STATE_RELEASE_REVISION ?? process.env.LLV_HOT_STATE_RELEASE_REVISION ?? metadata.version,
-    mode: "whole", shadow: false, selector: "whole", selectorVersion: "1", reason: "whole", scopes: snapshot.scopes.map(scope => scope.scope), block: snapshot.block,
+    mode: "whole", shadow: false, selector: "whole", selectorVersion: "2", reason: "all-active", scopes: snapshot.scopes.map(scope => scope.scope), block: snapshot.block,
     entries: snapshot.entries, scores: [], shadowIds: [], removed: [] };
 }
 /** Project the selected ids through the real byte-bounded renderer once. The
@@ -117,16 +117,42 @@ function withdrawn(row: RoleMemorySelection) {
     scores: row.scores.filter(([id]) => entries.some(([, retained]) => retained === id)), removed } };
 }
 
-/** Called inside ledger admission; every contender reads the row the single
- * state transaction kept. No network or asynchronous work holds this lock. */
+/** Select under the same writer that reserves the first start. On resume
+ * the original selection is authoritative, even after a policy change. */
+export function fullAttemptSelection(attempt: Attempt, read: () => Snapshot | undefined) {
+  return freeze(attempt, () => {
+    const snapshot = read();
+    return snapshot && { candidate: selectionCandidate(attempt, snapshot), snapshot, current: true };
+  }, SHADOW_BLOCK_MAX_BYTES);
+}
+
 export function frozenSelection(candidate: RoleMemorySelection, snapshot?: Snapshot, maxBytes = SHADOW_BLOCK_MAX_BYTES) {
+  return freeze(candidate, () => ({ candidate, snapshot }), maxBytes)!;
+}
+
+/** Called inside ledger admission. No network or asynchronous work holds this lock. */
+function freeze(attempt: Attempt, create: () => { candidate: RoleMemorySelection; snapshot?: Snapshot; current?: true } | undefined, maxBytes: number) {
   const store = roleSelectionCollection();
   if (!store) throw Error("memory selection is not prepared");
   try { return store.boundedPatch(2, tx => {
-    const saved = tx.get(key(candidate));
+    const saved = tx.get(key(attempt));
     const existing = saved && !legacySelectionBypass(saved) ? saved : null;
-    let { row, scopes } = withdrawn(existing ?? candidate);
-    if (row.shadow || Buffer.byteLength(row.block) > maxBytes) {
+    const created = existing ? undefined : create();
+    const candidate = existing ?? created?.candidate;
+    if (!candidate) return undefined;
+    const snapshot = created?.snapshot;
+    // The freshly read set is already current and filtered. Do not read
+    // its full history or each rule again inside the writer transaction.
+    if (created?.current && snapshot) {
+      tx.put(candidate);
+      return { block: candidate.block, scopes: snapshot.scopes, rules: snapshot.rules, entries: candidate.entries,
+        reason: candidate.reason, shadowIds: candidate.shadowIds, removed: candidate.removed };
+    }
+    let { row, scopes } = withdrawn(candidate);
+    // A new full attempt is frozen even when its block exceeds the old
+    // selection limit. A legacy selection keeps its original size policy.
+    const full = row.selector === "whole" && row.selectorVersion === "2" && row.reason === "all-active";
+    if (row.shadow || (!full && Buffer.byteLength(row.block) > maxBytes)) {
       // Retire persisted shadow rows too. Their chosen ids and exact historical
       // texts already exist; conversion needs no new decision or current rewrite.
       const selected = scopes.map(scope => ({ ...scope, rules: scope.rules.filter(rule => !row.shadow || row.selector === "whole" || row.shadowIds.includes(rule.id)) }));

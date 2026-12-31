@@ -104,6 +104,7 @@ type UnsequencedEvent = RuntimeEvent extends infer Event
   : never;
 class NativeReducerDeadlineError extends Error {}
 type PendingControl = {
+  requireSuccess?: boolean;
   resolve(value?: JsonObject): void;
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
@@ -845,14 +846,18 @@ function claudeCliProbe(
   });
 }
 
+async function claudeCliVersion(binary: string, env: NodeJS.ProcessEnv, cwd: string): Promise<string | null> {
+  const versionResult = await claudeCliProbe(binary, ["--version"], cwd, env);
+  return versionResult.status === 0 ? versionResult.stdout.match(/\b\d+\.\d+\.\d+\b/)?.[0] ?? null : null;
+}
+
 export async function claudeCliAuthStatus(binary: string, env: NodeJS.ProcessEnv, cwd: string): Promise<ClaudeAuthStatus> {
   const result = await claudeCliProbe(binary, ["auth", "status"], cwd, env);
   if (result.status !== 0) throw new Error("Claude subscription authentication check failed");
   let value: JsonObject | null = null;
   try { value = record(JSON.parse(result.stdout)); } catch { /* handled below */ }
   if (!value) throw new Error("Claude subscription authentication status was invalid");
-  const versionResult = await claudeCliProbe(binary, ["--version"], cwd, env);
-  const version = versionResult.status === 0 ? versionResult.stdout.match(/\b\d+\.\d+\.\d+\b/)?.[0] ?? null : null;
+  const version = await claudeCliVersion(binary, env, cwd);
   return {
     loggedIn: value.loggedIn === true,
     authMethod: typeof value.authMethod === "string" ? value.authMethod : null,
@@ -1702,7 +1707,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (options.effort) args.push("--effort", options.effort);
     if (options.systemPrompt) args.push("--system-prompt", options.systemPrompt);
     const appended = [options.cleanMemory && !options.startContext ? "" : options.appendSystemPrompt, telegram.unavailable && !options.startContext?.clean ? TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE : ""].filter(Boolean).join("\n\n");
-    if (appended) args.push("--append-system-prompt", appended);
+    // The existing argument is sufficient for bounded prompts. A full store
+    // can exceed the platform's command-line limit. Stream it once in the
+    // startup handshake, before a user message can be admitted.
+    const streamPrompt = Buffer.byteLength(appended) > 24_000;
+    if (appended && !streamPrompt) args.push("--append-system-prompt", appended);
     if (options.ownerRelayHandoffOnly) {
       args.push("--tools", "Read", "--allowedTools", "Read(./**),mcp__viewer__send_message_to_orchestrator");
     } else if (options.tools && !options.readOnlyRole) args.push("--tools", options.tools.join(","));
@@ -1711,6 +1720,15 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     let stalledTurn: string | undefined;
     options = { ...options, deliveryLedger: options.deliveryLedger ?? new FileClaudeDeliveryLedger() };
     try {
+      if (streamPrompt) {
+        // Older builds can acknowledge initialize while ignoring unknown
+        // fields. Provider accounts skip the subscription's version probe.
+        const version = auth.version ?? (options.providerAccount ? await claudeCliVersion(binary, env, options.cwd) : null);
+        const [major, minor, patch] = version?.split(".").map(Number) ?? [];
+        if (!(major > 2 || major === 2 && (minor > 1 || minor === 1 && patch >= 358))) {
+          throw new Error("Full role memory requires a verified Claude Code version (2.1.358 or later). No turn was dispatched.");
+        }
+      }
       const loadDeliveries = async () => options.deliveryLedger!.loadDurable
         ? await options.deliveryLedger!.loadDurable(sessionId, supportsClaudeNativeDelivery(auth.version))
         : options.deliveryLedger!.load(sessionId);
@@ -1745,7 +1763,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       // every earlier result are known before the child can speak. Only a summary
       // of the ledger crosses the wait.
       host.openPriorLedger(initialDeliveries);
-      if (options.claudeConfigDir) await host.verifyViewerMcp();
+      if (options.claudeConfigDir || streamPrompt) {
+        await host.initializeStream(streamPrompt ? appended : undefined, !!options.claudeConfigDir);
+      }
       // The reply to a control request is answered ahead of the native frames the
       // CLI wrote before it. Their reducers finish first, so the ledger the next
       // steps verify and extend already holds every event discovery caused.
@@ -1782,7 +1802,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (this.ledgerFailed) throw this.ledgerFailure ?? new Error("runtime event ledger failed");
   }
 
-  private async verifyViewerMcp(): Promise<void> {
+  private async initializeStream(appendSystemPrompt: string | undefined, verifyViewer: boolean): Promise<void> {
     const deadline = Date.now() + this.requestTimeoutMs;
     let refused: { error: Error; until: number } | null = null;
     const request = (subtype: string) => new Promise<JsonObject>((resolve, reject) => {
@@ -1792,11 +1812,19 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         this.pendingControls.delete(requestId);
         reject(refused?.error ?? new Error("Viewer MCP launch failed: Claude tool discovery timed out"));
       }, Math.max(1, deadline - Date.now()));
-      this.pendingControls.set(requestId, { resolve: value => resolve(value ?? {}), reject, timer, interruptTurnId: null });
-      this.write({ type: "control_request", request_id: requestId, request: { subtype } });
+      this.pendingControls.set(requestId, { resolve: value => resolve(value ?? {}), reject, timer, interruptTurnId: null,
+        requireSuccess: subtype === "initialize" && !!appendSystemPrompt });
+      this.write({ type: "control_request", request_id: requestId,
+        request: subtype === "initialize" && appendSystemPrompt ? { subtype, appendSystemPrompt } : { subtype } });
     });
     try {
-      await request("initialize");
+      try { await request("initialize"); }
+      catch (error) {
+        // Protocol errors may quote the entire private input.
+        if (appendSystemPrompt) throw new Error("Claude could not initialize full role memory. No turn was dispatched.");
+        throw error;
+      }
+      if (!verifyViewer) return;
       // The CLI acknowledges initialize before its MCP connections settle.
       // Wait for its own catalog under the same launch deadline.
       for (;;) {
@@ -3548,7 +3576,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (!pending) return;
       clearTimeout(pending.timer);
       this.pendingControls.delete(requestId);
-      if (response.subtype === "error") pending.reject(new Error(`Claude control request failed: ${safeError(response.error ?? "unknown error")}`));
+      if (pending.requireSuccess && response.subtype !== "success") pending.reject(new Error("Claude initialization was not acknowledged"));
+      else if (response.subtype === "error") pending.reject(new Error(`Claude control request failed: ${safeError(response.error ?? "unknown error")}`));
       else {
         if (pending.interruptTurnId) this.interruptedTurns.add(pending.interruptTurnId);
         pending.resolve(record(response.response) ?? {});

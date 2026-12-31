@@ -51,6 +51,7 @@ import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliver
 import { agentLivenessSnapshot, productionLivenessSources } from "@/lib/lifecycle/liveness";
 import { projectStartKey } from "@/lib/projects/startContract";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
+import { deliveredRuleIds, deliveredRuleToConversation, recordMemoryDelivery } from "@/lib/memory/deliveryLedger";
 
 type UnsequencedEvent = RuntimeEvent extends infer Event
   ? Event extends RuntimeEvent ? Omit<Event, "seq"> : never
@@ -2301,7 +2302,8 @@ function deferred(): { promise: Promise<void>; resolve(): void } {
   return { promise, resolve };
 }
 
-test("a concurrent structured spawn replay stays pending until durable host setup finishes", async () => {
+test.each(["confirmed", "unconfirmed"])("a concurrent structured spawn replay stays pending until durable host setup finishes with %s role memory", async delivery => {
+  const unconfirmed = delivery === "unconfirmed";
   const id = crypto.randomUUID();
   const cwd = path.join(sandbox, `pending-replay-${id}`);
   fs.mkdirSync(cwd, { recursive: true });
@@ -2328,6 +2330,18 @@ test("a concurrent structured spawn replay stays pending until durable host setu
   const host = new RoundTripHost("codex", artifactPath, id);
   const bindReached = deferred();
   const allowBind = deferred();
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(cwd, "isolated-state");
+  ownedFixtureCleanup.push(async () => {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
+  });
+  const conversationId = begun.receipt.conversationId;
+  const attempt = { pipelineId: "role-refresh", stageId: "run", attempt: 1 };
+  const rule = { id: "r_0000000000000001", hash: "a".repeat(64) };
+  const { receipt } = await recordMemoryDelivery({ engine: "codex", conversationId, cwd, attempt, nativeMemoryEnabled: false, captureContext: true },
+    false, () => ({ scopes: [], rules: [rule], block: "A newly prepared rule." }));
+  const staged = spyOn(registry, "stageStructuredSpawn");
   const spawning = spawnStructuredConversation({
     engine: "codex",
     receipt: begun.receipt,
@@ -2337,7 +2351,10 @@ test("a concurrent structured spawn replay stays pending until durable host setu
     registry,
     client,
   }, {
-    startHost: async () => host,
+    startHost: async (_input, _capability, _deadline, prepared) => {
+      prepared(receipt);
+      return Object.assign(host, { roleMemoryUnconfirmed: unconfirmed });
+    },
     bindHost: async (targetRegistry, key, runningHost, claimOwner, claimEpoch) => {
       bindReached.resolve();
       await allowBind.promise;
@@ -2366,6 +2383,9 @@ test("a concurrent structured spawn replay stays pending until durable host setu
 
   allowBind.resolve();
   await expect(spawning).resolves.toMatchObject({ launched: true, state: "settled", path: artifactPath });
+  expect(deliveredRuleIds(attempt, conversationId).has(rule.id)).toBe(!unconfirmed);
+  expect(deliveredRuleToConversation(conversationId, rule.id, rule.hash)).toBe(!unconfirmed);
+  expect(staged.mock.calls.map(args => args[2])).toEqual([unconfirmed ? undefined : receipt.contextDelivery]);
   expect(journal.snapshot().sessions.find((session) => session.conversationId === begun.receipt.conversationId))
     .toMatchObject({ parentConversationId: parent.id });
   expect(journal.snapshot().edges.filter((edge) => edge.childConversationId === begun.receipt.conversationId))

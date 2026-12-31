@@ -107,6 +107,8 @@ import { roleMemoryRevisionToken, ROLE_MEMORY_CHANGED_MESSAGE } from "@/lib/memo
 import { cleanerAttemptMayStart } from "@/lib/cleaner/store";
 
 export type SpawnedStructuredHost = EngineHost & {
+  /** A resumed thread can be usable even if its memory refresh could not be verified. */
+  readonly roleMemoryUnconfirmed?: boolean;
   /** Effective MCP transport when account config constrained the preference. */
   readonly viewerMcpTransport?: "stdio" | "http" | null;
   identity: { threadId: string; path: string | null } | { sessionId: string };
@@ -2139,7 +2141,7 @@ async function releaseAdoptionClaim(
 }
 
 export interface StructuredSpawnDependencies {
-  startHost?(input: StructuredSpawnInput, capability: string, mcpInitializeDeadline: number): Promise<SpawnedStructuredHost>;
+  startHost?(input: StructuredSpawnInput, capability: string, mcpInitializeDeadline: number, onMemoryPrepared: (receipt: MemoryDeliveryReceipt) => void): Promise<SpawnedStructuredHost>;
   bindHost?(
     registry: AgentRegistry,
     key: SessionKey,
@@ -4043,10 +4045,11 @@ export async function spawnStructuredConversation(
       if (state.pid && state.pid > 1) await writeSetupCustodyOffLoop(captureProcessIdentity(state.pid, undefined, state.processStartIdentity));
     };
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
+    const onMemoryPrepared = (receipt: MemoryDeliveryReceipt) => { memoryDelivery = receipt; };
     const mcpInitializeDeadline = Math.min(durableSetupDeadline, admissionDeadline ?? Infinity);
     const startingHost = withStructuredSetupCustody(setupCustody, () => dependencies.startHost
-      ? dependencies.startHost(input, capability, mcpInitializeDeadline)
-      : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }, mcpInitializeDeadline));
+      ? dependencies.startHost(input, capability, mcpInitializeDeadline, onMemoryPrepared)
+      : defaultStartHost(input, capability, {}, onMemoryPrepared, mcpInitializeDeadline));
     void startingHost.then(async (lateHost) => {
       if (!durableSetupTimedOut) { nativeSetupPending = false; return; }
       try {
@@ -4076,6 +4079,8 @@ export async function spawnStructuredConversation(
       }
     });
     host = await withinDurableSetup(startingHost);
+    // Drop both kinds of credit while retaining the unconfirmed ledger entry.
+    if (host.roleMemoryUnconfirmed) memoryDelivery = undefined;
     await withinDurableSetup(retainHost(host));
     assertMemberCurrent();
     if (host.viewerMcpTransport) (await input.registry.deliveryWriteOrBusy({ label: "registry.setReceiptViewerMcpTransport" }, input.registry.setReceiptViewerMcpTransport.bind(input.registry, input.receipt.launchId, host.viewerMcpTransport)));

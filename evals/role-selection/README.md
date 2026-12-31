@@ -1,5 +1,11 @@
 # Role-selection evaluation
 
+The [current launch path](../../docs/design/role-memory-selector-observations.md)
+delivers all readable rules to new agents. The bounded selector remains
+available for the readers described there. The results below compare a
+fixed historical sample. They do not measure the impact of a larger live
+context on task success.
+
 The fixed corpus has 24 historical launches: 10 from the failed-first-builder
 protocol and 14 recent labelled deliveries. It contains 64 applied labels and
 8 misled labels. Each case keeps its role, scope order, pseudonymous rule IDs,
@@ -24,7 +30,7 @@ The final prompt uses the same candidate order, a 0.02 score threshold,
 threshold was tuned against this corpus, so these are in-sample measurements.
 The whole arm delivers every candidate in this sample. Provider failures use
 the same recomputed BM25 selection as the comparison arm. Offline requests
-have a 120-second deadline; live selection retains its three-second deadline
+have a 120-second deadline; bounded selection retains its three-second deadline
 and can fall back sooner.
 
 | Arm | Decisions success | Applied recall | Misled retained / delivered | Mean bytes | Latency p50 / p95, ms | Usage-confirmed USD | Average USD per cell |

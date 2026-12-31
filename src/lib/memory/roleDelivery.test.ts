@@ -251,7 +251,8 @@ test("the activation sweep leaves files alone when startup mutation is refused",
 test("all production host start sites go through the declared option builders", () => {
   const runtime = path.resolve(import.meta.dir, "../runtime");
   const declared = new Map([
-    ["structuredSpawn.ts", 2], ["startup.ts", 2], ["../accounts/migration/provider.ts", 2],
+    // Fresh launches also pass memory to the Antigravity host.
+    ["structuredSpawn.ts", 3], ["startup.ts", 2], ["../accounts/migration/provider.ts", 2],
   ]);
   for (const [file, count] of declared) expect((fs.readFileSync(path.join(runtime, file), "utf8").match(/await learnedRulesForLaunchProfile\(/g) ?? []).length).toBe(count);
   const callers: { file: string; count: number }[] = [];
@@ -285,7 +286,11 @@ test("all production host start sites go through the declared option builders", 
   scan(path.resolve(runtime, ".."));
   expect(callers.sort((a, b) => a.file.localeCompare(b.file))).toEqual([
     { file: "accounts/migration/provider.ts", count: 2 },
+    { file: "agentState/restart.fixture.ts", count: 1 },
     { file: "runtime/registry.ts", count: 4 },
+    { file: "runtime/startupRecipient.fixture.ts", count: 1 },
+    // Reconnecting a verified live socket keeps its original delivery.
+    { file: "runtime/structuredRecovery.ts", count: 1 },
     { file: "runtime/structuredSpawn.ts", count: 4 },
   ]);
 });

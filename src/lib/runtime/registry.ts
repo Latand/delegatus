@@ -1776,7 +1776,7 @@ export async function adoptCodexRegistryHosts(
           memberCurrent?.();
           const binding = await bindCodexHostPersistence(registry, entry.key, host, claimed.claimOwner!, claimed.claimEpoch,
             "unhosted", { onCheckpoint: custody?.checkpoint });
-          if (!socketOwner) {
+          if (!socketOwner && !host.roleMemoryUnconfirmed) {
             try { await confirmMemoryDelivery(memoryDelivery); }
             catch (error) { await host.release(); await binding(); throw error; }
           }

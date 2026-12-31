@@ -1,6 +1,7 @@
 import { parseCodexFeatures, setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, appendFileSync, writeFileSync, rmSync } from "node:fs";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, appendFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -89,6 +90,8 @@ class InjectAppServer extends EventEmitter {
   /** When false, the ack is returned and nothing is written — the active path
       whose flush has not happened yet. */
   persistOnInject = true;
+  resumeIdle = false;
+  retained: { id: string; clientUserMessageId: string; input: { type: "text"; text: string }[] }[] = [];
   /** When true the request is never answered at all, which is what a lost
       answer looks like: no JSON-RPC error, so nothing proves a refusal. */
   swallowInject = false;
@@ -183,14 +186,31 @@ class InjectAppServer extends EventEmitter {
     if (method === "config/read") return this.respond(message.id, { config: { mcp_servers: {}, developer_instructions: this.accountInstructions } });
     if (method === "mcpServerStatus/list") return this.respond(message.id, { data: [{ name: "viewer", tools: { stage_report: {} } }], nextCursor: null });
     if (method === "thread/start" || method === "thread/resume") {
+      if (this.resumeIdle) return this.respond(message.id, { thread: { id: this.threadId, path: this.rolloutPath, status: { type: "idle" }, turns: [] } });
       return this.respond(message.id, { thread: { id: this.threadId, path: this.rolloutPath, turns: [] } });
     }
     if (method === "thread/read") {
       return this.respond(message.id, { thread: { id: this.threadId, path: this.rolloutPath, turns: [] } });
     }
-    if (method === "thread/queue/list") return this.respond(message.id, { items: [] });
+    if (method === "thread/queue/list") return this.respond(message.id, this.resumeIdle
+      ? { data: this.retained, nextCursor: null } : { items: [] });
+    if (method === "thread/queue/start") {
+      const entry = this.retained.shift();
+      if (!entry) return this.respondError(message.id, "queue is empty");
+      const turn = { id: "resumed-turn", status: "inProgress", items: [] };
+      this.notify("turn/started", { threadId: this.threadId, turn });
+      return this.respond(message.id, { turn });
+    }
     if (method === "thread/turns/list") return this.respond(message.id, { data: [], nextCursor: null });
-    if (method === "turn/start") return this.respond(message.id, { turn: { id: `turn-${++this.turn}` } });
+    if (method === "turn/start") {
+      const turn = { id: `turn-${++this.turn}` };
+      if (this.resumeIdle) {
+        this.notify("turn/started", { threadId: this.threadId, turn });
+        this.notify("item/completed", { threadId: this.threadId, turnId: turn.id,
+          item: { type: "userMessage", clientId: params.clientUserMessageId, content: params.input } });
+      }
+      return this.respond(message.id, { turn });
+    }
     if (method === "thread/inject_items") {
       if (this.swallowInject) return;
       if (this.injectErrorCode !== null) {
@@ -253,6 +273,144 @@ function digestOf(text: string): string {
 
 /** Every RPC that would touch the turn. None of them may appear. */
 const TURN_MUTATIONS = ["turn/start", "turn/steer", "turn/interrupt"];
+
+const memoryForResume = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Current fixture practice.";
+
+function writeTurn(server: InjectAppServer, messages: { role: string; text: string }[] = []) {
+  const rows = messages.map(({ role, text }) => ({ type: "response_item",
+    payload: { type: "message", role, content: [{ type: "input_text", text }] } }));
+  appendFileSync(server.rolloutPath, [...rows, { type: "turn_context", payload: {} }].map(row => JSON.stringify(row) + "\n").join(""));
+}
+
+// A retained process keeps its native queue across Viewer connections.
+// Simulate an acknowledged developer update that never reached the rollout,
+// followed by the next connection receiving the very same queue head.
+for (const queued of [false, true]) {
+  test.skipIf(process.platform === "win32")(`retained socket verifies withdrawal before ${queued ? "queued" : "manual"} dispatch`, async () => {
+    const root = scratchRoot();
+    chmodSync(root, 0o700);
+    const socket = join(root, "rpc.sock");
+    const server = new InjectAppServer(root, INVENTED_THREAD_ID, "0.180.0");
+    writeTurn(server, [{ role: "developer", text: memoryForResume }]);
+    server.persistOnInject = false;
+    server.resumeIdle = true;
+    if (queued) server.retained.push({ id: "head", clientUserMessageId: "same-client", input: [{ type: "text", text: "continue" }] });
+    const listener = Bun.serve({
+      unix: socket,
+      fetch(request, http) { return http.upgrade(request) ? undefined : new Response(null, { status: 400 }); },
+      websocket: {
+        open(connection) {
+          server.stdout.removeAllListeners("data");
+          server.stdout.on("data", chunk => { connection.send(String(chunk).trimEnd()); });
+        },
+        message(_connection, message) { server.stdin.write(String(message) + "\n"); },
+      },
+    });
+    chmodSync(socket, 0o600);
+    const original = process.env.LLV_ROLE_MEMORY;
+    process.env.LLV_ROLE_MEMORY = "off";
+    const signals: NodeJS.Signals[] = [];
+    const adopt = () => startHost(server, {
+      cwd: root,
+      socketOwner: { endpoint: `codex-unix:${socket}`, process: captureProcessIdentity(process.pid) },
+      signalProcess: (_pid: number, signal: NodeJS.Signals) => { signals.push(signal); },
+      // Test both a stale option and the ordinary reconnect without a new profile.
+      ...(queued ? {} : { developerInstructions: memoryForResume }),
+    }, true);
+    let host: CodexAppServerHost | undefined;
+    const starts = () => server.requests.filter(r => r.method === "turn/start" || r.method === "thread/queue/start");
+    try {
+      const failure = await adopt().then(open => { host = open; return null; }, error => error);
+      if (!queued && host) await host.send({ id: "manual", text: "continue" });
+      expect(starts().map(r => r.method)).toEqual([]);
+      expect(failure).toBeInstanceOf(Error);
+      expect(String(failure)).toContain("could not verify removal of previous learned rules");
+      expect(server.retained.map(r => r.id)).toEqual(queued ? ["head"] : []);
+      expect(signals).toEqual([]);
+      server.persistOnInject = true;
+      host = await adopt();
+      if (!queued) await host.send({ id: "manual", text: "continue" });
+      expect(starts().map(r => r.method)).toEqual([queued ? "thread/queue/start" : "turn/start"]);
+      const methods = server.requests.map(request => request.method);
+      expect(methods.filter(name => name === "thread/inject_items")).toHaveLength(2);
+      expect(methods.lastIndexOf("thread/inject_items")).toBeLessThan(methods.indexOf(starts()[0].method));
+      if (queued) expect(starts()[0].params.queuedSubmissionId).toBe("head");
+      expect(server.retained).toHaveLength(0);
+      expect(server.requests.some(r => r.method === "thread/queue/add")).toBe(false);
+      expect(signals).toEqual([]);
+    } finally {
+      if (original === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = original;
+      host?.setWriterFence(() => false);
+      host?.detachAfterStartupCustodyLoss();
+      await host?.release();
+      listener.stop(true);
+    }
+  }, 10_000);
+}
+
+test("only the latest developer role snapshot proves delivery after adoption", async () => {
+  const root = scratchRoot();
+  const server = new InjectAppServer(root);
+  writeTurn(server, [
+    { role: "developer", text: memoryForResume },
+    { role: "developer", text: memoryForResume.replace("Current", "Superseded") },
+    { role: "user", text: memoryForResume },
+  ]);
+  server.accountInstructions = "Account guidance stays separate.";
+  const options = { developerInstructions: memoryForResume, runtimeInstructions: "Launch details stay separate." };
+  const first = await startHost(server, options, true);
+  try {
+    const writes = server.requests.filter(r => r.method === "thread/inject_items");
+    expect(writes).toHaveLength(1);
+    const inserted = JSON.stringify(writes[0].params);
+    expect(inserted).toContain("Current fixture practice.");
+    expect(inserted).not.toContain("Account guidance");
+    expect(inserted).not.toContain("Launch details");
+    expect(first.roleMemoryUnconfirmed).toBe(false);
+    expect(server.requests.some(r => TURN_MUTATIONS.includes(r.method))).toBe(false);
+  } finally { await first.release(); }
+  const next = new InjectAppServer(root);
+  const second = await startHost(next, options, true);
+  try {
+    expect(second.roleMemoryUnconfirmed).toBe(false);
+    expect(next.requests.some(r => r.method === "thread/inject_items")).toBe(false);
+  } finally { await second.release(); }
+});
+
+test.each(["refused", "unflushed"] as const)("a resume refresh that is %s keeps the host available and leaves the receipt unconfirmed", async mode => {
+  const server = new InjectAppServer(scratchRoot());
+  writeTurn(server);
+  if (mode === "refused") server.injectErrorCode = -32601;
+  else server.persistOnInject = false;
+  const host = await startHost(server, { developerInstructions: memoryForResume }, true);
+  try {
+    expect(server.requests.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+    expect(host.roleMemoryUnconfirmed).toBe(true);
+    expect(server.requests.some(r => TURN_MUTATIONS.includes(r.method))).toBe(false);
+  } finally { await host.release(); }
+});
+
+test("a withdrawn final block stops admission when the empty directive cannot be verified", async () => {
+  const server = new InjectAppServer(scratchRoot());
+  writeTurn(server, [{ role: "developer", text: memoryForResume }]);
+  server.persistOnInject = false;
+  await expect(startHost(server, {}, true)).rejects.toThrow("could not verify removal of previous learned rules");
+  const injected = server.requests.filter(r => r.method === "thread/inject_items");
+  expect(injected).toHaveLength(1);
+  expect(JSON.stringify(injected)).not.toContain("Current fixture practice.");
+  expect(server.requests.some(r => TURN_MUTATIONS.includes(r.method))).toBe(false);
+});
+
+test("a clean resume never appends role memory and a new thread never gets two copies", async () => {
+  for (const clean of [false, true]) {
+    const server = new InjectAppServer(scratchRoot());
+    if (clean) writeTurn(server);
+    const host = await startHost(server, { developerInstructions: memoryForResume, cleanMemory: clean }, clean);
+    try {
+      expect(server.requests.some(r => r.method === "thread/inject_items" && JSON.stringify(r.params).includes("Current fixture practice."))).toBe(false);
+    } finally { await host.release(); }
+  }
+});
 
 test("a queued seat context policy waits for idle when Codex cannot bind live context", async () => {
   const root = scratchRoot();
