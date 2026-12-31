@@ -9173,7 +9173,8 @@ describe("the timeline feed", () => {
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-undelivered-")), FIXTURE);
     const browser = await launchEngine(engineName);
-    const phase = process.env.LLV_EVIDENCE_PHASE;
+    const requestedPhase = process.env.LLV_EVIDENCE_PHASE;
+    const phase = requestedPhase === "before" || requestedPhase === "after" ? requestedPhase : undefined;
     const faults: string[] = [], readings: Record<string, unknown> = {}, place = surface.name.replaceAll(" ", "-");
     try {
       await sideBySide(engineName, LOOKS.flatMap(([lang, theme]) => NOTICES.map((notice) => ({ lang, theme, notice }))), async ({ lang, theme, notice }) => {
@@ -9192,12 +9193,16 @@ describe("the timeline feed", () => {
           await rest(page);
           // Compare the same physical edges even on builds without an accessories region.
           if (compare && phase) {
-            const gap = await page.evaluate(() => {
+            const { gap, clip } = await page.evaluate(() => {
               const field = document.querySelector(".fld-form .fld")!;
               const border = field.hasAttribute("data-phone") ? field : field.querySelector(".fld-frame")!;
-              return border.getBoundingClientRect().top - document.querySelector("[data-payload-key]")!.getBoundingClientRect().bottom;
+              const notice = document.querySelector("[data-payload-key]")!.getBoundingClientRect();
+              // Keep the full viewport width and leave the conversation and its identities out.
+              const y = Math.max(0, Math.floor(notice.top) - 10);
+              return { gap: border.getBoundingClientRect().top - notice.bottom,
+                clip: { x: 0, y, width: innerWidth, height: innerHeight - y } };
             });
-            await page.screenshot({ path: path.join(out, `${phase}-${at}.png`) });
+            await page.screenshot({ path: path.join(out, `${phase}-${at}.png`), clip });
             readings[`${at}-gap`] = gap;
             if (phase === "before") { faults.push(...pageErrors); return; }
             if (gap < 5.5) faults.push(`${at}: only ${gap}px above the border`);
