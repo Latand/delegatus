@@ -112,6 +112,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
     committerName: "Forge Automation", committerEmail: ["noreply", "forge.example.invalid"].join("@") };
   let merged = false, mergedTip = "", reds = 0, refreshes = 0, batchBase = "main";
   let baseAtCreation: string | undefined;
+  let batchBody = "";
   let batchChecks: Record<string, unknown>[] = [];
   const commands: string[][] = [];
   /** Hosted workflow runs by id, as the Actions REST API reports them. */
@@ -169,7 +170,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
         batch: {
           number: 99, state: merged ? "MERGED" : "OPEN", isDraft: false, baseRefName: batchBase,
           baseRefOid: baseAtCreation, headRefName: state.branch, headRefOid: state.tip,
-          mergeCommit: merged ? { oid: mergedTip } : null,
+          body: batchBody, mergeCommit: merged ? { oid: mergedTip } : null,
         },
         ...Object.fromEntries([...snapshot.matchAll(/p(\d+): pullRequest\(number:(\d+)\)/g)].map(([, alias, number]) =>
           [`p${alias}`, f.views.get(Number(number))])) });
@@ -208,8 +209,9 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
       baseAtCreation = git(f.repo, ["rev-parse", "origin/main"]);
       const body = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
       for (const row of batch.rows.filter((row: { status: string }) => row.status === "clean")) {
-        for (const issue of row.view.closingIssuesReferences) expect(body).toContain(`Closes #${issue.number}`);
+        for (const issue of row.view.closingIssuesReferences) expect(body).toContain(`Closes ${issue.repository === "example/fixture" ? "" : issue.repository}#${issue.number}`);
       }
+      batchBody = body;
       return "https://github.com/example/fixture/pull/99";
     }
     if (args[0] === "pr" && args[1] === "view") {
@@ -220,7 +222,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
       const red = (mode === "attributed" || mode === "unknown" || mode === "privacy-file") && reds++ === 0;
       batchChecks = [{ name: "privacy", status: "COMPLETED", conclusion: red ? "FAILURE" : "SUCCESS", detailsUrl: "https://github.com/example/fixture/actions/runs/123" },
         { name: "optional", conclusion: "FAILURE", status: "COMPLETED" }];
-      return JSON.stringify({ state: "OPEN", baseRefName: batchBase, headRefName: batch.branch, headRefOid: batch.tip, mergeStateStatus: mode === "behind" ? "BEHIND" : "CLEAN",
+      return JSON.stringify({ state: "OPEN", body: batchBody, baseRefName: batchBase, headRefName: batch.branch, headRefOid: batch.tip, mergeStateStatus: mode === "behind" ? "BEHIND" : "CLEAN",
         statusCheckRollup: batchChecks });
     }
     if (args[0] === "run") {
@@ -265,6 +267,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
       if (mode === "lost-response") throw new Error("Merge response lost");
       return "";
     }
+    if (args[0] === "pr" && args[1] === "edit") batchBody = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
     if (args[0] === "pr" && ["edit", "close"].includes(args[1]!)) return "";
     const listed = /^repos\/example\/fixture\/actions\/runs\?branch=([^&]+)&head_sha=([a-f0-9]{40})&per_page=100$/.exec(args[1] ?? "");
     if (args[0] === "api" && listed) {
@@ -288,6 +291,8 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   git(f.repo, ["config", `url.${join(f.root, "origin.git")}.insteadOf`, "https://github.com/example/fixture.git"]);
   const batch = new MergeBatch(f.repo, stateFile, run, gh, async () => {});
   return { ...f, batch, calls, commands, forge, votes, evidence, saveLanes, workflowRuns, refusedCancels,
+    batchBody: () => batchBody, batchCloses: () => batchBody.split("\n").filter(line => line.startsWith("Closes ")),
+    setBatchBody: (body: string) => { batchBody = body; },
     setUnreadableRuns: (value: boolean) => { unreadableRuns = value; }, setBatchBase: (base: string) => { batchBase = base; } };
 }
 
@@ -344,7 +349,7 @@ export const FIXED_CARRY_TIME = "2030-01-01T00:00:00.000Z";
 export const review = (reviewer: string | null, state: string, isBot = false) => JSON.stringify({ reviewer, state, isBot });
 
 export const batchView = (f: ReturnType<typeof landingFixture>, conclusion = "SUCCESS", mergeStateStatus = "CLEAN") => JSON.stringify({
-  state: "OPEN", baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: f.batch.read().tip, mergeStateStatus,
+  state: "OPEN", body: f.batchBody(), baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: f.batch.read().tip, mergeStateStatus,
   statusCheckRollup: [{ name: "privacy", status: "COMPLETED", conclusion, detailsUrl: "https://github.com/example/fixture/actions/runs/123" }],
 });
 

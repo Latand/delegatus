@@ -308,7 +308,12 @@ make progress within the ten-issue quota.
 
 `merge-batch.ts` repeats each carried PR's closing references on the batch PR
 with the repository they name: `Closes #N` for the batch PR's own repository,
-`Closes owner/repo#N` for any other. When a forwarded reference closes a lane's
+`Closes owner/repo#N` for any other. It reads the members' references again
+until the merge and edits the batch body when they change on the same head, or
+when an open batch still has a body from an older version. A body that cannot be
+corrected stops the merge. Batch commit messages carry no closing keyword, and a
+batch built before that rule is refused when a commit closes an issue no member
+closes now. When a forwarded reference closes a lane's
 issue first, the lane records `already-closed`. When that issue is marked
 `part`, the closer check in §4.3 reopens it.
 
