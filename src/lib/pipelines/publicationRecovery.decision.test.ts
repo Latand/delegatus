@@ -1,5 +1,8 @@
 import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, savePipelines, pipelineRevision, rawPatchPipeline, entry, engineModule, finishReported } from "./engine.fixture";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { clearStoredSeatRecord, damageStoredSeatRecord } from "@/lib/orchestrator/seatStoreFixture";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
+import { mayAnswerPipelineDecision } from "./pipelineDecisionAuthority";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { current, fixture, stages, isolatePublicationGit } from "./publicationRecovery.fixture";
@@ -363,6 +366,119 @@ async function rewrittenCustodyPark(f: Awaited<ReturnType<typeof fixture>>, shap
   return { parked, head, replaced, published, remoteRef, remoteTip, laneGit, publish };
 }
 
+function designate(project: string, conversationId: string) {
+  const now = "2026-12-28T07:00:00Z";
+  const clientRequestId = `designate-${conversationId}`;
+  expect(beginOrchestratorSeatIntent({ project, clientRequestId, mode: "spawn", mandate: "Run the project", now }).kind).toBe("begun");
+  expect(completeOrchestratorSeatIntent({ project, clientRequestId, conversationId, path: null, now }).kind).toBe("activated");
+}
+
+async function rotatedCreatorPark(f: Awaited<ReturnType<typeof fixture>>, shape: string) {
+  const row = current();
+  const source = shape === "same" ? row.project : "initiating-project";
+  row.srcConversationId = "conversation_creator";
+  designate(source, row.srcConversationId);
+  savePipelines([row]);
+  designate(source, "conversation_successor");
+  if (shape === "other") designate(row.project, "conversation_target");
+  const { parked, head, published, remoteTip } = await rewrittenCustodyPark(f, "amended");
+  const request = { action: "publish" as const, acceptedSha: head };
+  const decision = { action: "resolve-decision" as const, answer: "Repair custody", expectedStageId: "build",
+    expectedAttempt: 2, expectedRevision: pipelineRevision(parked) };
+  const agent = (conversationId: string) => ({ kind: "agent" as const, role: "orchestrator", conversationId });
+  return { parked, head, published, remoteTip, request, decision, agent };
+}
+
+test("MCP refuses a retired creator and its cross-project successor without retrying an authority denial", async () => {
+  const f = await fixture();
+  try {
+    const { parked, request, decision, agent } = await rotatedCreatorPark(f, "unseated");
+    const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
+    const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
+    const call = (conversationId: string, body: typeof request | typeof decision, transient = false) => {
+      const bindings = viewerMcpBindings(undefined, undefined, {
+        readPipelineRecord: current,
+        callerAttribution: () => ({ kind: "manager", conversationId, role: "orchestrator" }),
+        patchPipeline: (id: string, req: Parameters<typeof rawPatchPipeline>[1], _: unknown, actor: ReturnType<typeof agent>) =>
+          transient ? Promise.resolve({ status: 503, error: "remote unavailable" }) : rawPatchPipeline(id, req, f.h.ports, actor),
+      } as never);
+      return createMcpToolService(bindings, new MemoryMcpReceiptStore()).callTool("pipeline_action",
+        { ...body, pipelineId: parked.id, clientRequestId: `${body.action}-${conversationId}-${transient}` });
+    };
+    // The cross-project creator still matches the engine's creator check.
+    // The external admission fence must stop it before dispatch.
+    expect(mayAnswerPipelineDecision(parked, agent("conversation_creator"), "decision")).toBe(true);
+    const retired = await call("conversation_creator", request);
+    expect(retired).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false });
+    expect(JSON.stringify(retired)).not.toContain("conversation_successor");
+    expect(await call("conversation_successor", request)).toMatchObject({ ok: false, code: "delivery_refused", retryable: false,
+      details: { status: 403 }, error: expect.stringContaining("operator") });
+    expect(await call("conversation_successor", decision)).toMatchObject({ ok: false, code: "decision_refused", retryable: false,
+      details: { status: 403 }, error: expect.stringContaining("no active seat") });
+    expect(await call("conversation_successor", request, true)).toMatchObject({ ok: false, retryable: true, details: { status: 503 } });
+    expect(current()).toEqual(parked);
+  } finally { clearStoredSeatRecord(); f.close(); }
+}, 30_000);
+
+test.each(["same", "other", "unseated", "designated later"] as const)("custody after creator rotation with %s target seat", async shape => {
+  const f = await fixture();
+  try {
+    const { parked, head, published, remoteTip, request, decision, agent } = await rotatedCreatorPark(f, shape);
+    const act = (id: string) => rawPatchPipeline(parked.id, request, f.h.ports, agent(id));
+    const owner = shape === "same" || shape === "other" ? "current designated seat" : "no active seat";
+    expect(parked.stateDetail).toContain(owner);
+    expect(parked.stateDetail).toContain("creator seat was superseded");
+    expect(parked.stateDetail).not.toContain("conversation_");
+    if (shape === "same") {
+      expect(await act("conversation_creator")).toMatchObject({ status: 403, retryable: false });
+    } else {
+      expect(parked.stateDetail).toContain("does not inherit");
+      expect(await act("conversation_successor")).toMatchObject({ status: 403, retryable: false, error: expect.stringContaining(owner) });
+      expect(await rawPatchPipeline(parked.id, { ...decision, clientRequestId: "answer-park" },
+        f.h.ports, agent("conversation_successor"))).toMatchObject({ status: 403, retryable: false, error: expect.stringContaining(owner) });
+    }
+    expect(current()).toEqual(parked);
+    expect(await remoteTip()).toBe(published);
+    if (shape === "designated later") {
+      savePipelines([{ ...parked, publicationRetryGate: { after: "prior-attempt" } }]);
+      expect(await act("conversation_successor")).toMatchObject({ status: 403, retryable: false,
+        error: expect.stringContaining("publicationRetryChallenge") });
+      expect(await rawPatchPipeline(parked.id, request, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR)).toMatchObject({ status: 409 });
+      savePipelines([parked]);
+      designate(parked.project, "conversation_replacement");
+      expect(await act("conversation_successor")).toMatchObject({ status: 403, retryable: false,
+        error: expect.stringContaining("current designated seat") });
+    }
+    if (shape === "unseated") {
+      damageStoredSeatRecord();
+      expect(await act("conversation_successor")).toMatchObject({ status: 403, retryable: true,
+        error: expect.stringContaining("status is unavailable") });
+      expect(current()).toEqual(parked);
+    }
+    if (shape === "other") {
+      const exec = f.h.ports.exec;
+      let rotated = false;
+      f.h.ports.exec = async (...args) => {
+        const result = await exec(...args);
+        if (!rotated && args[1].includes("ls-remote")) {
+          rotated = true;
+          designate(parked.project, "conversation_replacement");
+        }
+        return result;
+      };
+      expect(await act("conversation_target")).toMatchObject({ status: 403, retryable: false, error: expect.stringContaining("changed") });
+      expect(rotated).toBe(true);
+      expect(current()).toEqual(parked);
+      expect(await remoteTip()).toBe(published);
+    }
+    const accepted = shape === "unseated" ? await rawPatchPipeline(parked.id, request, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR)
+      : await act(shape === "same" ? "conversation_successor" : "conversation_replacement");
+    expect(accepted.error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(await remoteTip()).toBe(head);
+  } finally { clearStoredSeatRecord(); f.close(); }
+}, 30_000);
+
 test.each(["amended", "amended-new-branch", "rebased"] as const)(
   "a reviewed head that rewrote unpublished commits is accepted in place and published (%s)", async shape => {
     const f = await fixture();
@@ -522,7 +638,7 @@ test.each(["publication", "park", "creator", "delivery", "survivor"] as const)("
     };
     const lastPassed = current().lastPassedCommit;
     expect(await rawPatchPipeline(parked.id, { action: "publish", acceptedSha: head }, f.h.ports, creator)).toMatchObject(changed === "creator"
-      ? { status: 403, error: expect.stringContaining("can repeat publish") }
+      ? { status: 403, retryable: false, error: expect.stringContaining("changed during verification") }
       : { status: 409, error: expect.stringContaining(changed === "delivery" ? "repeat this action after that turn ends"
         : changed === "survivor" ? "repeat this action once those processes have ended" : "read it again") });
     expect(raced).toBe(true);
