@@ -5,14 +5,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { attemptTempJournalPath, readAttemptTempTrash, type ProcessScan } from "@/lib/tempSweep";
-import { plantKeepMarker } from "./keepMarker.testSupport";
+import { plantKeepMarker, removeKeepMarkers } from "./keepMarker.testSupport";
 import * as filesystem from "./attemptTempFilesystem";
 import { checkBusyUnlink, restoreDarwinScratch } from "./attemptDarwinRemoval";
 import { attemptMutationCurrent, attemptPathWatches } from "./attemptMutationFence";
 import { darwinOwners, darwinTreeIdle } from "./attemptDarwinScan";
 import { cleanDarwinFixtures, cleanup, fixture, mac, nativeScan } from "./attemptDarwin.testSupport";
 
-afterEach(cleanDarwinFixtures);
+afterEach(() => { removeKeepMarkers(); cleanDarwinFixtures(); });
 
 const record = (...fields: string[]) => fields.join("\0") + "\0\n";
 const census = new Map([[process.pid, ["program"]]]);

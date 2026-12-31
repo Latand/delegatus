@@ -7,7 +7,6 @@ import { createCleanerJournal, diskCleanerStateFile } from "@/lib/cleaner/diskJo
 import { savePipelines } from "@/lib/pipelines/store";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import type { ProcessScan } from "@/lib/tempSweep";
-import { removeKeepMarkers } from "./keepMarker.testSupport";
 import { attemptReferencesClear } from "./attemptTempFilesystem";
 import { darwinAttemptScan } from "./attemptDarwinScan";
 import { attemptScratchAuthority, recordingAttemptTempState } from "./attemptTempProduction";
@@ -17,7 +16,7 @@ import { finishedLane } from "./attemptTempRetention.testSupport";
 export const mac = process.platform === "darwin";
 const now = () => Date.UTC(2032, 1, 1);
 export const cleanup: Array<() => void> = [];
-export function cleanDarwinFixtures() { removeKeepMarkers(); for (const end of cleanup.splice(0).reverse()) end(); }
+export function cleanDarwinFixtures() { for (const end of cleanup.splice(0).reverse()) end(); }
 
 /** One finished lane with an expired 8 KiB scratch root, and both cleanup
  * routes over it. Loads no bun:test, so a plain Bun process can use it. */
