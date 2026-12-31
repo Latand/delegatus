@@ -35,7 +35,7 @@ function RowName({ row, active }: { row: RowFacts; active: boolean }) {
     <span data-rail-name="" className={`min-w-0 text-body leading-[18px] [overflow-wrap:anywhere] ${active ? "font-semibold" : tone === "quiet" || tone === "stopped" ? "text-secondary" : ""}`}>
       {row.name}
       {row.crowned ? <><Crown data-rail-pinned-mark="" className="ml-1.5 inline h-3 w-3 -translate-y-px fill-crown text-crown" aria-hidden /><span className="sr-only">, {t("rail.pinned")}</span></> : null}
-      {row.place ? <span data-rail-place="" className={`block text-label font-normal leading-[15px] ${tone === "form" ? "text-secondary" : "text-muted"}`}>{row.place}</span> : null}
+      {row.place ? <span data-rail-place="" className={`block text-label font-normal leading-[15px] ${tone === "form" ? "" : "text-muted"}`}>{row.place}</span> : null}
     </span>
   );
 }

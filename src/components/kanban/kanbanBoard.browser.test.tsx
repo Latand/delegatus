@@ -39704,12 +39704,14 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     const THREE = ["lantern-api", "slate-board", "paper-kite"];
     const PLAIN = "copper-relay";
     const ACTED = "slate-board";
-    const scenes: ReadonlyArray<{ name: string; asks: string[]; hash?: string; act?: (page: Page) => Promise<void> }> = [
+    const scenes: ReadonlyArray<{ name: string; asks: string[]; twins?: true; hash?: string; act?: (page: Page) => Promise<void> }> = [
       { name: "none", asks: [] },
       { name: "one", asks: ["paper-kite"] },
       { name: "three", asks: THREE },
       { name: "selected", asks: THREE, hash: `#p=${ACTED}` },
       { name: "hovered", asks: THREE, act: (page) => page.hover(`[data-rail-project='${ACTED}']`) },
+      { name: "namesake-selected", asks: THREE, twins: true, hash: `#p=${ACTED}` },
+      { name: "namesake-hovered", asks: THREE, twins: true, act: (page) => page.hover(`[data-rail-project='${ACTED}']`) },
       { name: "focused", asks: THREE, act: async (page) => { await page.keyboard.press("Shift"); await page.locator(`[data-rail-project='${ACTED}']`).focus(); } },
     ];
     const failures: string[] = [];
@@ -39717,9 +39719,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     const linear = (value: number) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
     const luminance = (rgb: ArrayLike<number>) => 0.2126 * linear(rgb[0]! / 255) + 0.7152 * linear(rgb[1]! / 255) + 0.0722 * linear(rgb[2]! / 255);
     try {
-      await Promise.all((["light", "dark"] as const).flatMap((scheme) => scenes.map(async ({ name, asks, hash = "", act }) => {
+      await Promise.all((["light", "dark"] as const).flatMap((scheme) => scenes.map(async ({ name, asks, twins, hash = "", act }) => {
         const frame = `asks-${name}-${scheme}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fourteen&load=calm${hash}`, { width: 1440, height: 900 }, scheme, "en", "reduce");
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fourteen&load=calm${twins ? "&railtwins" : ""}${hash}`, { width: 1440, height: 900 }, scheme, "en", "reduce");
         try {
           page.setDefaultTimeout(20_000);
           await page.waitForSelector("[data-rail-project='paper-kite']");
@@ -39733,12 +39735,14 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
           await page.locator(RAIL).screenshot({ path: path.join(OUT, `${frame}.png`) });
           const words = await page.evaluate(() => {
             const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
-            return [...document.querySelectorAll<HTMLElement>("nav [data-rail-row]")].flatMap((row) => [...row.querySelectorAll<HTMLElement>("[data-rail-name], [data-rail-place], [data-rail-live]")].filter((word) => word.checkVisibility({ opacityProperty: true })).map((word) => {
+            const edge = document.querySelector("nav [data-whole-rows]")!.getBoundingClientRect().bottom;
+            return [...document.querySelectorAll<HTMLElement>("nav [data-rail-row]")].filter((row) => row.getBoundingClientRect().bottom <= edge + 0.5).flatMap((row) => [...row.querySelectorAll<HTMLElement>("[data-rail-name], [data-rail-place], [data-rail-live]")].filter((word) => word.checkVisibility({ opacityProperty: true })).map((word) => {
               paint.fillStyle = getComputedStyle(word).color; paint.fillRect(0, 0, 1, 1);
               const box = word.getBoundingClientRect();
               return { project: row.dataset.railRow!, text: word.textContent!, ink: [...paint.getImageData(0, 0, 1, 1).data], left: Math.ceil(box.left) + 1, top: Math.ceil(box.top), width: Math.floor(box.width) - 2, height: Math.floor(box.height) - 1 };
             }));
           });
+          if (twins) expect(await page.locator(`[data-rail-row='${ACTED}'] [data-rail-place]`).count()).toBe(1);
           /* The same rows without their words: what is left is the ground each word stands on. */
           await page.addStyleTag({ content: "nav [data-rail-row] * { color: transparent !important; fill: transparent !important; }" });
           const { data, info } = await sharp(await page.screenshot()).removeAlpha().raw().toBuffer({ resolveWithObject: true });

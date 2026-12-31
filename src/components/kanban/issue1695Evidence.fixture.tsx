@@ -1078,6 +1078,8 @@ if (holdPanels) {
 }
 const RAIL_STATE = RAIL ? new URLSearchParams(location.search).get("railstate") : null;
 const railCatalog: { project: string; displayName: string; conversations: number; smt: number }[] = [];
+/* `&railtwins`: two projects of one name, so each says where it lives. */
+const RAIL_TWINS = new URLSearchParams(location.search).has("railtwins");
 const RAIL_LONG = "northwind-customer-data-platform-migration";
 const FLEET = RAIL === "fleet";
 if (RAIL && !FLEET) {
@@ -1102,7 +1104,7 @@ if (RAIL && !FLEET) {
       ["juniper-mail", "Juniper Mail", 15, 3 * 24 * 60 * MIN], ["slate-board", "Slate Board", 4, 5 * 24 * 60 * MIN], ["willow-auth", "Willow Auth", 27, 8 * 24 * 60 * MIN],
       ["onyx-queue", "Onyx Queue", 11, 12 * 24 * 60 * MIN], ["quiet-orchard", "Quiet Orchard", 3, 20 * 24 * 60 * MIN], ["birch-notes", "Birch Notes", 7, 31 * 24 * 60 * MIN],
     ];
-    for (const [project, displayName, conversations, age] of RAIL === "many" ? quiet : quiet.slice(0, 8)) named(project, displayName, conversations, age);
+    for (const [project, displayName, conversations, age] of RAIL === "many" ? quiet : quiet.slice(0, 8)) named(project, RAIL_TWINS && project === "juniper-mail" ? "Slate Board" : displayName, conversations, age);
     talk("tidal-build", "tidal-forecast", "Fitting the harbour gauge model", working({ pid: 4_514, mtime: now - 40 }));
     talk("lantern-ask", "lantern-api", L("Keep the v1 routes for another release?", "Залишити маршрути v1 ще на один випуск?"), { engine: "codex", model: "gpt-5.6", mtime: now - 95 * MIN, waitingInput: { since: now - 95 * MIN } });
     localStorage.setItem("llvArchivedProjects", JSON.stringify(["quiet-orchard", "birch-notes"]));
@@ -5493,7 +5495,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         projectCatalog: [...new Set(shown.map((file) => file.project))].filter((project) => !railCatalog.some((entry) => entry.project === project)).map((project) => {
           const own = shown.filter((file) => file.project === project);
           return { project, conversations: own.length, smt: Math.max(...own.map((file) => file.mtime)) };
-        }).concat(railCatalog.map((entry) => ({ ...entry, displayName: railNamed(entry.project, entry.displayName)!, ...(WORKSPACES ? { projectRoot: `/srv/projects/${entry.project}` } : {}) })), TELEGRAM_STEP ? [TELEGRAM_REPOSITORY] : []),
+        }).concat(railCatalog.map((entry) => ({ ...entry, displayName: railNamed(entry.project, entry.displayName)!, ...(WORKSPACES || RAIL_TWINS ? { projectRoot: `/srv/projects/${entry.project}` } : {}) })), TELEGRAM_STEP ? [TELEGRAM_REPOSITORY] : []),
         ...(RAIL ? { crownedProjects: FLEET ? ["parts", "harbor"] : [LEDGER, "harbor-docs"], archivedProjects: [...railShelf] } : {}),
         flows: OVERVIEW_QUIET ? [] : flows,
         pipelines: OVERVIEW_QUIET ? [] : pipelines,
