@@ -1,3 +1,4 @@
+import { projectNamesIn } from "@/lib/projects/projectName";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { turboActive } from "./turbo";
 import { SEAT_TICK_DELIVERY_ALARM_MS, seatTickCheckErrorAlarm, seatTickDeliveryAlarm, type SeatTickCheckErrorAlarm, type SeatTickDeliveryAlarm } from "./seatTickWatchdog";
@@ -404,6 +405,7 @@ export function seatTickSettingsAnswer(
     cardText: !isLegatusProject(project) && effective.configured && !effective.isDefault
       ? seatTickSettingsCardText({
         project,
+        nameOf: projectNamesIn([project, effective.setBy?.project], operatorLocale() ?? "uk"),
         detail: seatTickSettingsCardDetail(effective),
         reason: effective.reason,
         until: effective.until,

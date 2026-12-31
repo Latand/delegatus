@@ -4759,6 +4759,9 @@ const HEADER_ROUTES = ["/api/telemetry", "/api/subscription-api-consent", "/api/
    Workspaces tab and one workspace's page. `&member=1` signs the member in, `&ws=client|research|long|all`
    is the browser's stored choice, `&create=1` opens New workspace. The routes answer in the page. */
 const WORKSPACE_PARAMS = new URLSearchParams(location.search);
+/* `&keyed=1` adds projects whose keys are hashes, as the server names them: one by its name, two that nothing names. */
+const KEYED_PROJECTS = WORKSPACE_PARAMS.has("keyed") ? [["1", "Harbor Board"], ["2", translate(UK ? "uk" : "en", "dash.projectUnnamed")], ["3", `${translate(UK ? "uk" : "en", "dash.projectUnnamed")} (2)`]]
+  .map(([digit, displayName]) => ({ project: `repo-${digit!.repeat(32)}`, displayName: displayName!, smt: now - 20 * MIN })) : [];
 const WORKSPACES = SCENARIO?.startsWith("workspaces") ? workspacesFixture({
   uk: UK,
   member: WORKSPACE_PARAMS.has("member"),
@@ -4769,8 +4772,8 @@ const WORKSPACES = SCENARIO?.startsWith("workspaces") ? workspacesFixture({
   /* `&nopool=a,b` leaves those projects without an account list; `&poolrefused=a` refuses that project's pool read. */
   noAccountList: (WORKSPACE_PARAMS.get("nopool") ?? "").split(",").filter(Boolean),
   refuseAccountList: (WORKSPACE_PARAMS.get("poolrefused") ?? "").split(",").filter(Boolean),
-  projects: [{ project: PROJECT, displayName: "Atlas", smt: now - 20 * MIN }, ...railCatalog.map(({ project, displayName, smt }) => ({ project, displayName, smt }))],
-  placed: { client: [LEDGER, "harbor-docs"], research: [MESH], long: [RAIL_LONG] },
+  projects: [{ project: PROJECT, displayName: "Atlas", smt: now - 20 * MIN }, ...railCatalog.map(({ project, displayName, smt }) => ({ project, displayName, smt })), ...KEYED_PROJECTS],
+  placed: { client: [LEDGER, "harbor-docs", ...KEYED_PROJECTS.slice(0, 2).map(({ project }) => project)], research: [MESH], long: [RAIL_LONG] },
 }) : null;
 if (WORKSPACES) {
   const chosen = WORKSPACE_PARAMS.get("ws");

@@ -3,7 +3,7 @@
 import { useCallback, useMemo } from "react";
 
 import { useNowSeconds, BOARD_CLOCK_MS } from "@/hooks/useNowSeconds";
-import { isOpaqueProjectKey, projectTitle } from "@/lib/displayNames";
+import { projectTitle } from "@/lib/displayNames";
 import { cachedProjectName } from "@/lib/client/projectNameCache";
 import { useLocale } from "@/lib/i18n";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
@@ -94,9 +94,8 @@ export function OverviewKanban({ projects, displayNames, files, tasks, flows, pi
      falls back to the key itself for a project nobody named, and an opaque
      key is not a name. */
   const projectLabel = useCallback((project: string) => {
-    const named = displayNames[project]?.trim();
-    const live = named && named !== project && !isOpaqueProjectKey(named) ? named : undefined;
-    return projectTitle(project, live, cachedProjectName(project));
+    const named = displayNames[project];
+    return projectTitle(project, named === project ? undefined : named, cachedProjectName(project));
   }, [displayNames]);
   /* An empty column says what the Overview's narrowing left out of it; the
      whole board empty says nothing works anywhere. */

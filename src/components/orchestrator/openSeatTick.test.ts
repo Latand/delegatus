@@ -6,6 +6,7 @@ import { isSeatTickNotice, requestSeatTickPanel, resetPendingSeatTickPanel, take
 
 const input = {
   project: "atlas",
+  nameOf: (project: string) => project,
   detail: "wakes for this project are set to one every 30 minute(s)",
   reason: "a release afternoon",
   until: null,

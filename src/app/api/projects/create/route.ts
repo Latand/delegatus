@@ -12,7 +12,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { isWorkspaceId, MEMBER_REQUIRED_CODE } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { requestWorkspaceScope } from "@/lib/team/workspaceRoute";
-import { placeCreatedProject, workspaceCatalog } from "@/lib/team/workspaces";
+import { knownProjectRows, placeCreatedProject } from "@/lib/team/workspaces";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -40,7 +40,7 @@ function refused(): NextResponse {
     renames; once it lands these become `presentationName` over this catalog. */
 function visibleProjects(allowed: readonly string[] | null, resolve: (project: string) => string): VisibleProject[] {
   const scope = allowed && new Set(allowed);
-  const rows = workspaceCatalog({ resolve }).projects.filter((row) => !scope || scope.has(row.project));
+  const rows = knownProjectRows({ resolve }).filter((row) => !scope || scope.has(row.project));
   const manualRoots = new Map(projectCurationSnapshot().manualProjects.map((entry) => [resolve(entry.project), entry.root]));
   const scannedRoots = projectDirectoryFallbacks(rows.map((row) => row.project));
   return rows.map((row) => ({

@@ -195,7 +195,7 @@ import { SEAT_SECTION_IDS, type SeatSectionId } from "@/lib/bridge/reportWords";
 import { deployTaskChanges, projectSnapshots } from "@/lib/bridge/taskChanges";
 import { renderTelegram, type PullRequestLookup } from "@/lib/bridge/telegramReport";
 import { ownerPrivateReportSubject } from "@/lib/bridge/reportSubject";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectSpelling } from "@/lib/displayNames";
 import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { orchestratorRelayPayload, resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
 import { claudeMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
@@ -5197,7 +5197,7 @@ async function productionPublicDenyList(project: string | null, control: ViewerC
       if (decodedName.error) throw new Error("Privacy repository name is unreadable");
       projects.push({
         repository,
-        names: [repository?.split("/")[1] ?? "", remoteName, decodedName.text, projectDisplayName(key, aliases.displayNames[key])].filter(Boolean),
+        names: [repository?.split("/")[1] ?? "", remoteName, decodedName.text, projectSpelling(key, aliases.displayNames[key])].filter(Boolean),
       });
     }
   } catch (error) {

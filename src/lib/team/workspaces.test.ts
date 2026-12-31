@@ -4,12 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { persistProjectAliases, projectAliasResolver } from "@/lib/projects/aliases";
+import { persistProjectAliases, projectAliasResolver, recordProjectRemote } from "@/lib/projects/aliases";
+import { setProjectPresentation } from "@/lib/projects/presentation";
+import { replaceConversationCatalog, type ConversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 
 import type { Member } from "./contract";
 import { claimInstall, TeamError } from "./members";
 import { resetTeamStoreForTests, TeamStore, teamStore, teamStoreFile } from "./store";
-import { createWorkspace, deleteWorkspace, placeProject, updateWorkspace, workspaceDirectory, type WorkspaceOptions } from "./workspaces";
+import { createWorkspace, deleteWorkspace, knownProjectRows, placeProject, updateWorkspace, workspaceCatalog, workspaceDirectory, type WorkspaceOptions } from "./workspaces";
 
 /*
  * Workspaces, slice (a) (docs/design/workspaces.md §13.8 tests 1–3): the
@@ -266,5 +268,37 @@ describe("schema", () => {
     } finally {
       reopened.close();
     }
+  });
+});
+
+describe("the catalog's names", () => {
+  const keys = ["1", "2", "3", "4", "5"].map(digit => `repo-${digit.repeat(32)}`) as [string, string, string, string, string];
+  const placedOnly = `repo-${"6".repeat(32)}`;
+  beforeEach(async () => {
+    replaceConversationCatalog(keys.map((project, index): ConversationCatalogEntry => ({ path: `/fixture/${index}.jsonl`, root: "claude-projects", name: "fixture",
+      project, projectName: project, title: "Fixture", firstPrompt: "", engine: "claude", kind: "session", fmt: "claude", mtime: 100 - index, size: 0 })));
+    await setProjectPresentation(keys[0], { name: "Harbor Board" }, "operator");
+    persistProjectAliases([{ source: keys[1], target: keys[1], displayName: "Stored Widgets" }]);
+    recordProjectRemote({ project: keys[2], canonicalRemote: "github.com/example/lantern-shop" });
+  });
+  afterEach(() => replaceConversationCatalog([]));
+
+  test("follow the shared rule, and unnamed projects stay apart without a key", () => {
+    const names = (locale: "en" | "uk") => workspaceCatalog({ locale }).projects.map(row => row.displayName);
+    expect(names("en")).toEqual(["Harbor Board", "Stored Widgets", "lantern-shop", "Unnamed project", "Unnamed project (2)"]);
+    expect(names("uk").slice(3)).toEqual(["Проєкт без назви", "Проєкт без назви (2)"]);
+    expect(workspaceCatalog().projects.map(row => row.project)).toEqual(keys);
+  });
+
+  test("list a placed project the catalog has no conversation of, and count only what the reader may see", () => {
+    recordProjectRemote({ project: placedOnly, canonicalRemote: "github.com/example/quarry" });
+    const { projects } = workspaceCatalog({ locale: "en", placed: [placedOnly, keys[0]], visible: project => project !== keys[3] });
+    expect(projects.map(row => [row.project, row.displayName])).toEqual([
+      [keys[0], "Harbor Board"], [keys[1], "Stored Widgets"], [keys[2], "lantern-shop"], [keys[4], "Unnamed project"], [placedOnly, "quarry"],
+    ]);
+  });
+
+  test("a new project's name is still checked against the catalog's own spelling", () => {
+    expect(knownProjectRows().map(row => row.displayName)).toEqual(keys);
   });
 });

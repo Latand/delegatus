@@ -38,7 +38,7 @@ export function ownerSeatProjects(sources: { seats?: () => readonly Orchestrator
     for (const seat of seats) {
       const project = directory.canonical(seat.project);
       if (rows.has(project) || isLegatusProject(project)) continue;
-      rows.set(project, { project, name: directory.labels.get(project) ?? project, folder: directory.detail(project).folder,
+      rows.set(project, { project, name: directory.nameOf(project) ?? "Unnamed project", folder: directory.detail(project).folder,
         seat_conversation_id: seat.conversationId });
     }
     return [...rows.values()].sort((a, b) => a.name.localeCompare(b.name) || a.project.localeCompare(b.project)).slice(0, MAX_PROJECTS);
