@@ -51,9 +51,10 @@ export function findQuotedMessage(deliveries: readonly DeliveryOperationOwner[],
     const writtenAt = owner.createdAt;
     // A partial overlap leaves the operator's longer answer usable. If
     // every window was also in earlier relays, attribution is unsafe.
-    if (owner.retiredAgentWords === null) return true;
-    if (owner.retiredAgentWords?.length) {
-      const earlier = new Set(owner.retiredAgentWords);
+    const retired = owner.retiredAgentWords;
+    if (retired === null) return true;
+    if (retired?.length) {
+      const earlier = new Set(retired);
       if (candidates.some(candidate => [...copyWindows(candidate)].every(words => earlier.has(words)))) return true;
     }
     agentTexts ??= [...deliveries.filter(owner => owner.command.origin?.kind !== "operator").map(owner => ({ text: owner.evidenceText ?? "", at: owner.createdAt })), ...agentMessages()];

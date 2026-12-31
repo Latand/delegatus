@@ -109,6 +109,60 @@ test("a week of agent traffic preserves the operator receipt, window and decisio
   expect(await service(seat)({ quote: "Report ready 205" })).toMatchObject({ ok: false, code: "quote_agent_authored" });
 }, 60_000);
 
+test("both pastes of an agent sentence are refused across compaction and reloads", async () => {
+  const own = "Keep the search field above the list of results.";
+  const quote = "Move the navigation bar below the main search field.";
+  const tick = (second: number) => setSystemTime(Date.parse(AT) + second * 1000);
+  say(seat, "answer", own);
+  tick(1);
+  say(seat, "echo", own, { kind: "agent" });
+  tick(2);
+  say(seat, "suggestion", quote, { kind: "agent" });
+  tick(3);
+  say(seat, "first", quote);
+  for (let i = 0; i < 200; i++) {
+    tick(4 + i);
+    say(seat, "report-" + i, "The latest report is number " + i, { kind: "agent" });
+  }
+  closeAgentRegistryForTests();
+  const owners = agentRegistry().recentTerminalDeliveryOwners(seat as `conversation_${string}`);
+  expect(owners.filter(owner => owner.command.origin?.kind === "agent")).toHaveLength(200);
+  expect(owners.some(owner => ["op-suggestion", "op-echo"].includes(owner.command.operationId))).toBe(false);
+  tick(204);
+  say(seat, "second", quote);
+  tick(205);
+  say(seat, "after-echo", own);
+  closeAgentRegistryForTests();
+  const call = service(seat);
+  const first = await call({ quote, messageRef: "op-first" });
+  const second = await call({ quote, messageRef: "op-second" });
+  const repeated = { ok: false, code: "quote_repeats_agent" };
+  expect({ first, second, decisions: rows() }).toMatchObject({ first: repeated, second: repeated, decisions: [] });
+  expect(await call({ quote: own, messageRef: "op-after-echo" })).toMatchObject(repeated);
+  expect(await call({ quote: own, messageRef: "op-answer" })).toMatchObject({ ok: true, recorded: "new" });
+  expect(rows()).toMatchObject([{ quote: own, message_ref: "op-answer", answered_by: "operator" }]);
+}, 60_000);
+
+test("exhausted relay evidence refuses later attribution and preserves earlier answers", async () => {
+  const before = "Place the toolbar beside the search box.";
+  const after = "Show the results in a single column.";
+  say(seat, "before", before);
+  // Seven distinct relays supply more than 32,768 different five-word sequences.
+  for (let i = 0; i < 207; i++) {
+    setSystemTime(Date.parse(AT) + (i + 1) * 1000);
+    const text = i < 7 ? Array.from({ length: 5000 }, (_, j) => i * 5000 + j).join(" ") : "Report " + i;
+    say(seat, "report-" + i, text, { kind: "agent" });
+  }
+  closeAgentRegistryForTests();
+  setSystemTime(Date.parse(AT) + 208_000);
+  say(seat, "after", after);
+  closeAgentRegistryForTests();
+  const call = service(seat);
+  expect(await call({ quote: after })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  expect(rows()).toEqual([]);
+  expect(await call({ quote: before })).toMatchObject({ ok: true, recorded: "new" });
+}, 60_000);
+
 test("a designated seat records the operator's words with a link the server built", async () => {
   say(seat, "typed", "Fine.\nTake the  second\nlayout, then ship.");
   const call = service(seat);

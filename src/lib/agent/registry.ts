@@ -972,6 +972,8 @@ export interface RegistryConversation {
    * a conversation this build created answers for itself.
    */
   deliveryEvidenceTracked: boolean;
+  /** Earliest relay time per five-word fingerprint, independent of surviving sends. */
+  retiredAgentPhrases?: RetiredAgentPhrases;
   createdAt: string;
   updatedAt: string;
 }
@@ -3889,6 +3891,7 @@ function normalizeConversation(value: RegistryConversation, policy?: McpGrantPol
        absence is the answer rather than a gap to fill in: nothing about the
        file it came from says its notes were ever written. */
     deliveryEvidenceTracked: (value as Partial<RegistryConversation>).deliveryEvidenceTracked === true,
+    ...(value.retiredAgentPhrases === undefined ? {} : { retiredAgentPhrases: normalizeRetiredPhrases(value.retiredAgentPhrases) }),
   };
 }
 
@@ -4804,37 +4807,72 @@ function deliveryOwnerHeldByAlarm([operationId, owner]: [string, DeliveryOperati
   try { return sendFailureNoticeOpen(operationId); } catch { return true; }
 }
 
-/** Preserve only overlap with the operator's own words. Unlike retaining
- * whole relays, shared boilerplate cannot evict a different source. */
-function rememberRetiredWords(operators: DeliveryOperationOwner[], retired: DeliveryOperationOwner[]) {
-  if (!operators.length || !retired.length) return;
-  const latest = operators.reduce((at, owner) => Math.max(at, Date.parse(owner.createdAt)), 0);
-  const earliest = new Map<string, number>();
-  let incompleteFrom = Infinity;
-  for (const agent of retired) {
-    const at = Date.parse(agent.createdAt);
-    if (at > latest) continue;
-    for (const phrase of copyWindows(agent.evidenceText ?? "")) {
-      if (earliest.size >= 32_768) {
-        incompleteFrom = Math.min(incompleteFrom, at);
-        break;
+interface RetiredAgentPhrases {
+  first: Record<string, number>;
+  incompleteFrom?: number;
+}
+
+const RETIRED_PHRASE_LIMIT = 32_768;
+const phraseId = (words: string) => crypto.createHash("sha256").update(words).digest("base64url");
+
+function normalizeRetiredPhrases(value: RetiredAgentPhrases): RetiredAgentPhrases {
+  if (value?.first && typeof value.first === "object" && !Array.isArray(value.first)
+    && (value.incompleteFrom === undefined || Number.isSafeInteger(value.incompleteFrom))) {
+    const keys = Object.keys(value.first);
+    if (keys.length <= RETIRED_PHRASE_LIMIT && keys.every(id => /^[\w-]{43}$/.test(id) && Number.isSafeInteger(value.first[id]))) return value;
+  }
+  return { first: {}, incompleteFrom: Number.MIN_SAFE_INTEGER };
+}
+
+function rememberRetiredWords(history: RetiredAgentPhrases, entries: Iterable<[string | null, number]>) {
+  let size = Object.keys(history.first).length;
+  for (const [id, at] of entries) {
+    if (at >= (history.incompleteFrom ?? Infinity)) continue;
+    if (id === null || (size >= RETIRED_PHRASE_LIMIT && history.first[id] === undefined)) {
+      history.incompleteFrom = at;
+      continue;
+    }
+    if (history.first[id] === undefined) size++;
+    if (at < (history.first[id] ?? Infinity)) history.first[id] = at;
+  }
+}
+
+/** Older registries kept only the overlap on each operator message. Its
+ * timestamp is the latest possible time of the relay which supplied it. */
+function* retiredWords(owners: Iterable<DeliveryOperationOwner>): Generator<[string | null, number]> {
+  for (const owner of owners) {
+    const at = Date.parse(owner.createdAt);
+    const words = owner.command.origin?.kind === "operator"
+      ? owner.retiredAgentWords : copyWindows(owner.evidenceText ?? "");
+    if (words === null) yield [null, at];
+    else if (words) for (const phrase of words) yield [phraseId(phrase), at];
+  }
+}
+
+function withRetiredWords(owners: DeliveryOperationOwner[], history?: RetiredAgentPhrases) {
+  const legacy = owners.filter(owner => owner.retiredAgentWords !== undefined);
+  if (legacy.length) {
+    history = history ? clone(history) : { first: {} };
+    rememberRetiredWords(history, retiredWords(legacy));
+  }
+  if (!history) return owners;
+  const { first, incompleteFrom } = history;
+  // Only a quote lookup needs the overlap. Receipt readers never tokenize
+  // messages, and no operator row stores a second copy of the history.
+  for (const owner of owners) {
+    if (owner.command.origin?.kind !== "operator") continue;
+    Object.defineProperty(owner, "retiredAgentWords", { configurable: true, enumerable: true, get() {
+      const at = Date.parse(owner.createdAt);
+      if (incompleteFrom !== undefined && at >= incompleteFrom) return null;
+      const matches = new Set<string>();
+      for (const phrase of copyWindows(owner.evidenceText ?? "")) {
+        if ((first[phraseId(phrase)] ?? Infinity) <= at) matches.add(phrase);
+        if (matches.size > 1024) return null;
       }
-      earliest.set(phrase, Math.min(earliest.get(phrase) ?? Infinity, at));
-    }
+      return matches.size ? [...matches] : undefined;
+    } });
   }
-  if (!earliest.size) return;
-  for (const operator of operators) {
-    if (operator.retiredAgentWords === null) continue;
-    const at = Date.parse(operator.createdAt);
-    if (at >= incompleteFrom) { operator.retiredAgentWords = null; continue; }
-    const matches = new Set(operator.retiredAgentWords);
-    for (const phrase of copyWindows(operator.evidenceText ?? "")) {
-      if ((earliest.get(phrase) ?? Infinity) <= at) matches.add(phrase);
-      if (matches.size > 1024) break;
-    }
-    if (matches.size !== (operator.retiredAgentWords?.length ?? 0))
-      operator.retiredAgentWords = matches.size > 1024 ? null : [...matches];
-  }
+  return owners;
 }
 
 function compactDeliveryOperationOwners(
@@ -4846,7 +4884,6 @@ function compactDeliveryOperationOwners(
   let removed = 0;
   const terminalGroups = new Map<ViewerConversationId, Array<[string, DeliveryOperationOwner]>>();
   const operatorGroups = new Map<ViewerConversationId, Array<[string, DeliveryOperationOwner]>>();
-  const operatorMessages = new Map<ViewerConversationId, DeliveryOperationOwner[]>();
   const selectedOwners = onlyConversationId
     ? conversationRegistryEntries(file, "deliveryOperationOwners", onlyConversationId)
     : touchedConversations
@@ -4857,16 +4894,9 @@ function compactDeliveryOperationOwners(
     if (seen.has(operationId)) continue;
     seen.add(operationId);
     const operator = owner.command.origin?.kind === "operator";
-    if (!operator && owner.terminalState === null) continue;
+    if (owner.terminalState === null) continue;
     const canonicalId = resolveConversationAlias(file, owner.conversationId);
     if (onlyConversationId && canonicalId !== resolveConversationAlias(file, onlyConversationId)) continue;
-    // A copy may still be in flight when its source ages out.
-    if (operator) {
-      const messages = operatorMessages.get(canonicalId) ?? [];
-      messages.push(owner);
-      operatorMessages.set(canonicalId, messages);
-    }
-    if (owner.terminalState === null) continue;
     const groups = operator ? operatorGroups : terminalGroups;
     const group = groups.get(canonicalId) ?? [];
     group.push([operationId, owner]);
@@ -4888,7 +4918,11 @@ function compactDeliveryOperationOwners(
     const limit = operator ? OPERATOR_WEEK_LIMIT : TERMINAL_OWNER_LIMIT;
     const dropped = owners.filter(([, owner], index) => index >= limit
       || (index >= TERMINAL_OWNER_LIMIT && !protectedByAge(owner)));
-    if (!operator) rememberRetiredWords(operatorMessages.get(conversationId) ?? [], dropped.map(([, owner]) => owner));
+    const sources = dropped.map(([, owner]) => owner).filter(owner => !operator || owner.retiredAgentWords !== undefined);
+    if (sources.length) {
+      const conversation = file.conversations[conversationId];
+      if (conversation) rememberRetiredWords(conversation.retiredAgentPhrases ??= { first: {} }, retiredWords(sources));
+    }
     for (const [operationId, owner] of dropped) {
       // A retained reservation would reconstruct this owner on the next
       // load. A retry may share a reservation owned by another operation.
@@ -5507,6 +5541,12 @@ function adoptProvisionalOwner(
   /* The adopted identity's keys are answered under the target from here on, so
      the target inherits the weaker of the two histories. */
   if (!owner.deliveryEvidenceTracked) target.deliveryEvidenceTracked = false;
+  if (owner.retiredAgentPhrases) {
+    const history = target.retiredAgentPhrases ??= { first: {} };
+    const source = owner.retiredAgentPhrases;
+    if (source.incompleteFrom !== undefined) rememberRetiredWords(history, [[null, source.incompleteFrom]]);
+    rememberRetiredWords(history, Object.entries(source.first));
+  }
   const admissionSeq = Math.max(target.deliveryAdmissionSeq ?? 0, owner.deliveryAdmissionSeq ?? 0);
   if (admissionSeq > 0) target.deliveryAdmissionSeq = admissionSeq;
   const health = indexed ? indexed.health : mergedIncomingHealth(file, target, owner);
@@ -8325,15 +8365,18 @@ export class AgentRegistry {
   /** Terminal owners retain the admitted message and its server-stamped origin. */
   recentTerminalDeliveryOwners(conversationId: ViewerConversationId): DeliveryOperationOwner[] {
     return this.readKeyed(file => {
-      const ids = conversationIdsResolvingTo(file, resolveConversationAlias(file, conversationId));
-      return ids.flatMap(id => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
+      const canonical = resolveConversationAlias(file, conversationId);
+      const ids = conversationIdsResolvingTo(file, canonical);
+      const owners: DeliveryOperationOwner[] = ids.flatMap(id => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
         { field: "conversationId", value: id }, { field: "custodyState", value: "terminal" },
       ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => {
-        // The SQLite descriptor runs the same row admission as a property
-        // read, without wrapping every nested value for mutation tracking.
+        // SQLite already detached the descriptor's normalized row from its
+        // cache. The JSON snapshot is shared and still needs a copy.
         const row = Object.getOwnPropertyDescriptor(file.deliveryOperationOwners, key)?.value;
-        return clone(row ?? file.deliveryOperationOwners[key]!);
+        return row && (this.sqliteMode === "read" || this.sqliteMode === "sqlite") ? row : clone(row ?? file.deliveryOperationOwners[key]!);
       }));
+      const conversation = Object.getOwnPropertyDescriptor(file.conversations, canonical)?.value as RegistryConversation | undefined;
+      return withRetiredWords(owners, conversation?.retiredAgentPhrases);
     }, { skipColdKeyInitialization: true });
   }
 
