@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
+import { seatRedirectKey, seatRedirectNote } from "@/lib/orchestrator/seatChannel";
+import { initializeStateCollections } from "@/lib/state/sqliteStateStore";
 import path from "node:path";
 import { GET } from "@/app/api/runtime/delivery-progress/route";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
@@ -589,3 +591,65 @@ test("a compacted Codex add needs the original dispatch proof even with legacy d
     }
   } finally { journal.close(); }
 });
+
+for (const variant of ["caption", "image only", "reordered", "missing", "changed caption", "changed origin", "changed note", "wrong key", "source digest"] as const) {
+  test(`only an exact image redirect with destination proof confirms the old message: ${variant}`, async () => {
+    const source = registry.ensureConversation("claude", history, null).id;
+    const destination = registry.ensureConversation("claude", path.join(root, uuid(2) + ".jsonl"), null).id;
+    const images = ["a", "b"].map(hex => ({ sha256: hex.repeat(64), bytes: 42, mime: "image/png" as const }));
+    const text = variant === "image only" ? "" : "Inspect these screenshots";
+    const original = registry.holdDelivery(source, text, "submitted", "runtime-images", images,
+      structuredContentDigest({ text, images: variant === "source digest" ? [] : images }), { operationId: "source", origin, policy: "queue" });
+    registry.withdrawHeldDelivery(original.id, "source", "seat replaced", true);
+    const targetOrigin = variant === "changed origin" ? { ...origin, channel: "voice-delegatus" as const } : origin;
+    const note = seatRedirectNote(variant === "changed note" ? "2026-12-10T11:58:00Z" : at, at);
+    const forwarded = structuredContent(note + "\n" + text + (variant === "changed caption" ? "!" : ""),
+      variant === "reordered" ? images.toReversed() : variant === "missing" ? images.slice(1) : images);
+    const target = registry.holdDelivery(destination, forwarded.content.text, seatRedirectKey("source"), "runtime-images",
+      forwarded.content.images, forwarded.contentDigest, { operationId: "target", origin: targetOrigin, policy: "queue" });
+    registry.recordDeliveryOutcome(target.id, "delivered", null);
+    initializeStateCollections(path.join(root, "state.sqlite"), [{ collection: "seat-channel", schemaVersion: 1,
+      migrationId: "seat-channel-v1", key: () => "source", controllerActive: () => false, loadRecords: () => [{
+        class: "channel", outcome: "redirected", fromOperationId: "source", fromConversationId: source,
+        toConversationId: destination, toOperationId: "target", clientMessageId: variant === "wrong key" ? "other" : "submitted", project: "fixture",
+        revokedSeatEpoch: 1, at, revokedAt: at,
+      }] }]);
+    const { resolveSendReceipt } = await import("./sendSettlement");
+    const settlement = () => resolveSendReceipt("source", { registry, client: null, progress });
+    expect(await read("source")).toMatchObject([{ state: "unknown" }]);
+    expect(await settlement()).toBeNull();
+    const ledger = new FileClaudeDeliveryLedger();
+    ledger.recordQueued(uuid(2), { id: "target", origin: targetOrigin, ...forwarded }, "turn-started");
+    ledger.confirmDelivered(uuid(2), "target", uuid(3), "operation-bound");
+    expect(await read("target")).toMatchObject([{ state: "confirmed" }]);
+    expect(await operatorMessageDelivery(registry, [{ operationId: "source" }], { authorize: async id => id !== destination }))
+      .toMatchObject([{ state: "unknown" }]);
+    const expected = variant === "caption" || variant === "image only"
+      ? { state: "confirmed", redirected: true } : { state: "unknown" };
+    expect(await read("source")).toMatchObject([expected]);
+    const operation = expected.state === "confirmed" ? expect.objectContaining({
+      operationId: "source", state: "delivered", redirectedTo: { conversationId: destination, operationId: "target" },
+    }) : null;
+    expect(await settlement()).toEqual(operation);
+    const { handleRuntimeOperationQuery } = await import("./http");
+    const response = await handleRuntimeOperationQuery("source", {
+      rolledBack: () => false, client: () => null, settle: settlement,
+    });
+    const body = await response.json();
+    if (operation) expect(body.receipt).toMatchObject({ status: "delivered", idempotencyKey: "submitted",
+      redirectedTo: { conversationId: destination, operationId: "target" } });
+    else expect(body.receipt).toBeUndefined();
+    // The successor's refs can also establish both digests. With neither
+    // reservation left, even a genuine successor receipt is insufficient.
+    for (const id of [original.id, target.id]) {
+      registry.close();
+      const data = JSON.parse(fs.readFileSync(registry.filename, "utf8"));
+      delete data.heldDeliveries[id];
+      fs.writeFileSync(registry.filename, JSON.stringify(data));
+      open();
+      expect(await operatorMessageDelivery(registry, [{ conversationId: source, submissionId: "submitted" }]))
+        .toMatchObject([id === original.id ? expected : { state: "unknown" }]);
+      expect(await settlement()).toEqual(id === original.id ? operation : null);
+    }
+  });
+}

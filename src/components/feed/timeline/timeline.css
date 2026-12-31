@@ -217,6 +217,8 @@
 /* The gap belongs to the words, so a state that takes a line of its own starts at the text's edge. */
 .tl-own-body > span:has(+ .tl-own-status) { margin-right: 10px; }
 .tl .tl-own-status > button { display: inline-flex; align-items: center; gap: 6px; min-width: var(--tl-hit); margin-block: calc((20px - var(--tl-hit)) / 2); padding: calc((var(--tl-hit) - 16px) / 2) 0; border-radius: 6px; font-size: var(--text-label); line-height: 16px; text-align: left; white-space: normal; color: var(--color-secondary); }
+/* The inline retry shares the time line and keeps its full hit area. */
+.tl-own-status > span:has(> [data-send-again]) { margin-block: calc((20px - var(--tl-hit)) / 2); }
 .tl-own-status time { font-variant-numeric: tabular-nums; }
 /* The sign of a message nobody confirmed, as the composer's counter draws it. */
 .tl-own-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--color-warning); }
