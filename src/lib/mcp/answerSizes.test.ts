@@ -752,6 +752,9 @@ test("scanner candidates reach compact and full activity counts and the maintena
   }
   row = scan(604, prompt, native("assistant.message", 800, { toolRequests: [{}] }), native("assistant.turn_end", 604));
   await counts(1, 0, 0);
+  // Work before the latest prompt belongs to the previous turn.
+  row = scan(604, prompt, native("tool.execution_complete", 900), native("assistant.turn_end", 800), native("user.message", 604));
+  await checkBoundary("stalled", "busy", true, 1);
   for (const terminal of ["abort", "assistant.turn_end"]) {
     row = scan(604, prompt, native("tool.execution_complete", 900), native("assistant.message", 800), native(terminal, 604));
     await checkBoundary("gone", "idle", true);

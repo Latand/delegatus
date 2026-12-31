@@ -757,7 +757,9 @@ export function evaluateActivityLiveness(input: Parameters<typeof evaluateLivene
      certain: the open call is what keeps the boundary unverified, and it can
      no longer be answered (#3740). Past the stall window that row stays a
      stall, with its silence, so the board and the seat wake keep naming it. */
-  const goneOverOpenCall = input.host.state === "gone" && input.turnState === "busy" && !!input.activityFacts?.openCall;
+  const goneOverOpenCall = input.host.state === "gone" && input.turnState === "busy" && !!input.activityFacts?.openCall
+    // A message that both ends its turn and requests a tool proves neither.
+    && !input.activityFacts.stopContradicted;
   // The request itself proves a provider wait even when its prompt is outside
   // the tail. Known tool work and unresolved ownership still take precedence.
   const requestVisible = input.host.state === "alive" && input.apiRequestAgeMs != null && !input.activityFacts?.openCall
@@ -1414,15 +1416,6 @@ async function livenessSnapshotWithin(
   const previousPaths = new Map<string, string[]>();
   const candidatePaths = new Map<string, Set<string>>();
   const unresolvedCurrentWriters = new Set<string>();
-  const currentWriters = (paths: Set<string>) => {
-    const writers = new Set<string>();
-    for (const path of paths) {
-      if (hostEvidence(entryAtPath(path), sources.probe).state === "alive"
-        || (paths.size > 1 && registryRowsMatching(registry as RegistryFile, "receipts", "artifactPath", path)
-          .some(receipt => receiptProcessEvidence(receipt, sources.probe)?.state === "alive"))) writers.add(path);
-    }
-    return writers;
-  };
   for (const path of targeted ? requestedPaths : [...hostedPaths].slice(0, limit)) {
     const id = conversationForPath(path);
     const candidates = candidatePaths.get(id ?? path) ?? new Set<string>();
@@ -1438,15 +1431,17 @@ async function livenessSnapshotWithin(
       const descriptions = await Promise.all([...paths].map(path =>
         pendingReviewers.get(path) ?? describeWithin(path, sources.describeTranscript, answer).catch(() => null)));
       const describedPaths = new Set(descriptions.flatMap((entry, index) => entry && entry !== ANSWER_SPENT ? [[...paths][index]] : []));
-      const currentWriterPaths = currentWriters(paths);
+      const currentWriterPaths = new Set<string>();
+      for (const path of paths) {
+        const entry = entryAtPath(path);
+        if (entry && hostEvidence(entry, sources.probe).state === "alive") currentWriterPaths.add(path);
+      }
       for (const path of currentWriterPaths) {
         if (!describedPaths.has(path)) unresolvedCurrentWriters.add(conversationForPath(path) ?? path);
       }
       const entries = descriptions.filter((entry): entry is LivenessTranscript => entry !== null && entry !== ANSWER_SPENT).sort(byNewest);
       if ([...currentWriterPaths].some(path => !describedPaths.has(path))) return;
-      // Read the answering writer's own turn, even if an external generation
-      // was appended later. Its tools cannot speak for the managed process.
-      const entry = entries.find(candidate => currentWriterPaths.has(candidate.path)) ?? entries[0];
+      const entry = entries[0];
       if (!entry) return;
       for (const path of paths) hostedDescriptions.set(path, entry);
       previousPaths.set(entry.path, [...paths].filter(path => path !== entry.path));
@@ -1611,13 +1606,16 @@ async function livenessSnapshotWithin(
   await Promise.all([...unhostedGenerations.values()].map(async paths => {
     const descriptions = await Promise.all([...paths].map(path => describeWithin(path, sources.describeTranscript, answer).catch(() => null)));
     const describedPaths = new Set(descriptions.flatMap((entry, index) => entry && entry !== ANSWER_SPENT ? [[...paths][index]] : []));
-    const currentWriterPaths = currentWriters(paths);
+    const currentWriterPaths = new Set<string>();
+    for (const path of paths) {
+      const entry = entryAtPath(path);
+      if (entry && hostEvidence(entry, sources.probe).state === "alive") currentWriterPaths.add(path);
+    }
     for (const path of currentWriterPaths) {
       if (!describedPaths.has(path)) unresolvedCurrentWriters.add(conversationForPath(path) ?? path);
     }
     if ([...currentWriterPaths].some(path => !describedPaths.has(path))) return;
-    const readable = descriptions.filter((description): description is LivenessTranscript => description !== null && description !== ANSWER_SPENT).sort(byNewest);
-    const newest = readable.find(candidate => currentWriterPaths.has(candidate.path)) ?? readable[0];
+    const newest = descriptions.filter((description): description is LivenessTranscript => description !== null && description !== ANSWER_SPENT).sort(byNewest)[0];
     if (!newest) return;
     for (const path of paths) hostedDescriptions.set(path, newest);
     previousPaths.set(newest.path, [...paths].filter(path => path !== newest.path));
@@ -1700,7 +1698,12 @@ async function livenessSnapshotWithin(
     if (attempted) answered += 1;
     if (attempted && evidence === null) unreadable += 1;
     const conversationId = conversationForPath(entry.path) ?? entry.conversationId;
-    const registryEntry = entryAtPath(entry.path)
+    const ownEntry = entryAtPath(entry.path);
+    // A live host recorded on an earlier generation still owns the conversation
+    // when the newest file has only a hostless row.
+    const earlierOwner = hostEvidence(ownEntry, sources.probe).state === "alive" ? null
+      : (previousPaths.get(entry.path) ?? []).map(entryAtPath).find(candidate => hostEvidence(candidate, sources.probe).state === "alive");
+    const registryEntry = earlierOwner ?? ownEntry
       ?? (conversationId ? ownerRows().entries.find(candidate => candidate.artifactPath && conversationForPath(candidate.artifactPath) === conversationId && hostEvidence(candidate, sources.probe).state === "alive") ?? null : null);
     const reviewerHost = headlessHostEvidence(flows, entry.path, conversationId, sources.probe, registry);
     const registeredHost = hostEvidence(registryEntry, sources.probe);

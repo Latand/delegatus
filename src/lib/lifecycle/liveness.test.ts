@@ -2592,7 +2592,7 @@ test("unhosted native work survives a torn tail without granting process livenes
   }
   const clipped = JSON.stringify({ ...JSON.parse(record("function_call_output")), output: "x".repeat(300_000) });
   registry.receipts.launch = { launchId: "launch", state: "completed", conversationId: "conversation_zombie",
-    artifactPath: transcript } as SpawnReceipt;
+    artifactPath: transcript } as unknown as SpawnReceipt;
   expect(await observeExternalTurn(registry, await read(start, call))).toMatchObject({ state: "running" });
   const undated = (timestamp?: string) => JSON.stringify({ ...JSON.parse(call), timestamp });
   for (const records of [[clipped, record("token_count", 1000)], [record("session_meta"), record("token_count")],
@@ -2673,7 +2673,7 @@ test("external work written during a poll is counted without extending launch gr
     expect(projectLivenessEvents([row])).toEqual([]);
   }
   age = 360_000;
-  registry.receipts.launch = { launchId: "launch", conversationId, state: "starting", artifactPath: transcript } as SpawnReceipt;
+  registry.receipts.launch = { launchId: "launch", conversationId, state: "starting", artifactPath: transcript } as unknown as SpawnReceipt;
   expect((await agentLivenessSnapshot({}, inputs)).conversations[0]?.reason).toBe("launch_unproven_expired");
   age = 90_000;
   const launching = (await agentLivenessSnapshot({}, inputs)).conversations[0]!;
@@ -2750,7 +2750,7 @@ test("Claude tool blocks with a message-level stop reason keep the current work 
   }
 });
 
-test("an older generation owns only its own exit and a live writer keeps its own turn", async () => {
+test("an older generation owns only its own exit and its live host still owns the conversation", async () => {
   const directory = sandbox();
   const first = path.join(directory, "first.jsonl");
   const latest = path.join(directory, "latest.jsonl");
@@ -2778,7 +2778,7 @@ test("an older generation owns only its own exit and a live writer keeps its own
   });
   const receipt = { launchId: "prior", conversationId, state: "completed", key: owner.key, artifactPath: first,
     hostExit: { process: owner.structuredHost!.process, stop: null,
-      exit: { at: new Date(NOW - 4000).toISOString(), code: 1, signal: null } } } as SpawnReceipt;
+      exit: { at: new Date(NOW - 4000).toISOString(), code: 1, signal: null } } } as unknown as SpawnReceipt;
   for (const request of [{ conversationId }, { liveOnly: true }]) {
     alive = false;
     registry.entries = {};
@@ -2802,7 +2802,7 @@ test("an older generation owns only its own exit and a live writer keeps its own
         registry.entries.owner = owner;
       }
       const snapshot = await agentLivenessSnapshot(request, inputs);
-      expect(snapshot.conversations).toMatchObject([{ transcriptPath: first, turnState: "idle", host: { state: "alive", pid: 4242 } }]);
+      expect(snapshot.conversations).toMatchObject([{ transcriptPath: latest, turnState: "busy", host: { state: "alive", pid: 4242 } }]);
       expect(livenessRecordIsLive(snapshot.conversations[0]!)).toBe(true);
     }
   }

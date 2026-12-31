@@ -2100,6 +2100,8 @@ for (const cold of [true, false]) test(`busy children recheck external work befo
       engine: "claude", path: child.path, accountId: null, launchProfile: emptyLaunchProfile({ cwd: fixture.cwd, title }),
       turn: { state: "busy", source: "assistant", terminalAt: null }, observedAt: ago(fixture, 1),
     }]);
+    // New work moves the transcript past the settlement the seat was shown.
+    fs.utimesSync(child.path, new Date(fixture.now), new Date(ago(fixture, 1)));
   }
   const check = async (minutes: number, activity: Partial<AgentLivenessRecord>) => {
     const rig = childRig(fixture, { now: fixture.now + minutes * MINUTE, childActivity: { [child.id]: activity } });

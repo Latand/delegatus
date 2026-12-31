@@ -17,6 +17,7 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
   let currentRecords = records;
   let turnStartedAt: number | null = null;
   let turnBoundaryFound = false;
+  let stopContradicted = false;
   if (engine === "copilot") {
     currentRecords = records.slice(copilotTurnWindow(records).start);
     turnBoundaryFound = currentRecords[0]?.type === "user.message";
@@ -30,6 +31,8 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
       const toolBlock = facts.assistantRecord && facts.closes && (
         (typeof message?.id === "string" && tools.has(message.id))
         || recordsValue(message?.content).some(part => part.type === "tool_use"));
+      if (toolBlock) stopContradicted = true;
+      else if (facts.closes || facts.fails || facts.starts || facts.assistantRecord) stopContradicted = false;
       if (facts.fails || (facts.closes && !toolBlock)) {
         start = index + 1;
         turnBoundaryFound = false;
@@ -117,5 +120,5 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
   }
   const openCall = [...calls.values()].sort((a,b) => b.at - a.at).find(p => waitShapedCall(p.call))?.call ?? [...calls.values()].at(-1)?.call ?? null;
   const background = pendingBackgroundTasks(foldBackgroundTaskRecords(emptyBackgroundTaskLedger(), currentRecords), nowMs).filter(t => t.kind !== "wakeup").map(task => ({ id: task.id, description: taskLabels.get(task.id) ?? null }));
-  return { lastRecordAt, lastAgentWorkAt, undatedWork, turnStartedAt, turnBoundaryFound, openCall, recentWait, background };
+  return { lastRecordAt, lastAgentWorkAt, undatedWork, ...(stopContradicted ? { stopContradicted } : {}), turnStartedAt, turnBoundaryFound, openCall, recentWait, background };
 }

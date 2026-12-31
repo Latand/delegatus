@@ -3016,7 +3016,8 @@ async function childWork(
       unvisited--;
       // A cold child re-instructed since its last poll contributes immediately.
       if (child.input.status === "running" && !observedRunning.has(child.key)) {
-        children.push(await observeRunning(child.input, projected?.turn));
+        // A hosted child waits for its place in the bounded running page.
+        children.push(projected?.hosted ? child.input : await observeRunning(child.input, projected?.turn));
         observedRunning.add(child.key);
       }
     }
