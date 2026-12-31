@@ -13,8 +13,11 @@ const remote = "code.example.test/acme/widget";
 const key = projectIdentityFromRemote(`https://${remote}`, "/")!.project;
 const localKey = projectIdentityFromRemote("file:///var/fixtures/widget", "/")!.project;
 const processes: ChildProcessWithoutNullStreams[] = [];
-afterAll(() => {
-  for (const child of processes) if (child.pid && !child.killed) child.kill("SIGTERM");
+afterAll(async () => {
+  await Promise.all(processes.map(async child => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    await new Promise<void>(resolve => { child.once("exit", () => resolve()); child.kill("SIGTERM"); });
+  }));
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -48,6 +51,10 @@ test("a fresh outbound install pairs without saving its own public address", asy
   expect(fs.existsSync(selfFile)).toBe(false);
   expect((await request(a, "/api/links")).body.self).toBeNull();
   const code = String((await request(b, "/api/links/codes", "POST")).body.code);
+  const denied = await fetch(a + "/api/links/peers", { method: "POST", headers: { authorization: "Bearer key", "content-type": "application/json" },
+    body: JSON.stringify({ url: b, code }) });
+  expect(denied.status).toBe(403);
+  expect(fs.existsSync(selfFile)).toBe(false);
   expect((await request(a, "/api/links/peers", "POST", { url: b, code })).status).toBe(200);
   const self = JSON.parse(fs.readFileSync(selfFile, "utf8")) as { installId: string; publicUrl: string | null };
   expect(self.installId).toMatch(/^[0-9a-f-]{36}$/);
@@ -68,7 +75,7 @@ async function meter(target: string): Promise<Meter> {
 const withinWireBudget = (bytesPerCall: number) => expect(bytesPerCall).toBeLessThanOrEqual(WIRE_BUDGET);
 
 async function request(base: string, route: string, method = "GET", body?: object) {
-  const response = await fetch(base + route, { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
+  const response = await fetch(base + route, { method, headers: body ? { "content-type": "application/json", ...(route === "/api/links/peers" ? { cookie: "llv_auth=key" } : {}) } : undefined, body: body ? JSON.stringify(body) : undefined });
   return { status: response.status, body: await response.json() as Record<string, unknown>, raw: response };
 }
 
@@ -353,7 +360,7 @@ test("project patches preserve sharing changes made after a row loaded", async (
 
 test("a null pairing request is rejected as malformed", async () => {
   const a = await install("null-pair-A");
-  const response = await fetch(`${a}/api/links/peers`, { method: "POST", headers: { "content-type": "application/json" }, body: "null" });
+  const response = await fetch(`${a}/api/links/peers`, { method: "POST", headers: { "content-type": "application/json", cookie: "llv_auth=key" }, body: "null" });
   expect(response.status).toBe(400);
   expect(await response.json()).toEqual({ error: "malformed" });
 });

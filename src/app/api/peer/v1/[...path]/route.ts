@@ -9,7 +9,7 @@ import { sharedProjects, usedGrant } from "@/lib/links/state";
 import { unauthorizedPeer } from "@/lib/links/peerResponse";
 import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, SYNC_LIMIT_HEADER, syncCause, syncDetail } from "@/lib/links/syncFailure";
 import { claimLinkRequest, createLinkRequest } from "@/lib/links/linkRequests";
-import { rejectCrossOrigin } from "@/lib/sameOrigin";
+import { browserOriginForRequest, rejectCrossOrigin } from "@/lib/sameOrigin";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -64,7 +64,8 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
     let input: unknown;
     try { input = await json(req); } catch { return unauthorized(); }
     try {
-      const result = path === "link/request" ? createLinkRequest(input) : await claimLinkRequest(input);
+      const origin = browserOriginForRequest(req);
+      const result = path === "link/request" ? createLinkRequest(input, Date.now(), origin) : await claimLinkRequest(input, Date.now, origin);
       const response = answer(result.body, result.status);
       if (result.status === 429) response.headers.set("retry-after", "60");
       return response;
@@ -74,7 +75,7 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
     }
   }
   if (path === "pair") {
-    try { const result = pairIncoming(await json(req)); const response = answer(result.body, result.status); if (result.status === 429) response.headers.set("retry-after", "60"); return response; }
+    try { const result = pairIncoming(await json(req), browserOriginForRequest(req)); const response = answer(result.body, result.status); if (result.status === 429) response.headers.set("retry-after", "60"); return response; }
     catch { return unauthorized(); }
   }
   const grant = authorizePeer(req.headers.get("x-delegatus-peer"), path === "boards/sync" ? "board:sync" : undefined);

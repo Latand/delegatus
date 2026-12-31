@@ -4,6 +4,9 @@ import dns from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import tls from "node:tls";
+import { pageWithin } from "@/lib/externalRelay/pageUrlPolicy";
+import { isPublicAddress } from "@/lib/oauth/clients";
 
 import { ensureSelf } from "./self";
 import { findPeer, grantRows, markPeerCall, peerRows, putPeer, remoteProjects, removePeer, sharedDigest, updateRemoteProjects } from "./protocol";
@@ -44,18 +47,38 @@ type Target = { url: URL; address: string };
 const bare = (host: string) => host.replace(/^\[|\]$/g, "");
 const loopback = (host: string) => host === "::1" || net.isIP(host) === 4 && host.split(".")[0] === "127";
 
-export async function peerTarget(input: string, scope: "board:sync" = "board:sync"): Promise<Target> {
+export async function peerTarget(input: string, scope: "board:sync" = "board:sync", publicOnly = false): Promise<Target> {
   let url: URL;
   try { url = new URL(input); } catch { throw new LinkError("invalid-address"); }
   if (!(["http:", "https:"].includes(url.protocol)) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw new LinkError("invalid-address");
   let addresses: string[];
   const host = bare(url.hostname);
-  try { addresses = net.isIP(host) ? [host] : (await dns.lookup(host, { all: true })).map((entry) => entry.address); }
+  if (publicOnly && (url.protocol !== "https:" || net.isIP(host) || !host.includes(".") || host.endsWith(".localhost"))) throw new LinkError("invalid-address");
+  try { addresses = net.isIP(host) ? [host] : (await pageWithin(() => dns.lookup(host, { all: true }), AbortSignal.timeout(5000))).map((entry) => entry.address); }
   catch { throw new LinkError("unreachable"); }
   if (!addresses.length) throw new LinkError("unreachable");
+  if (publicOnly && !addresses.every(isPublicAddress)) throw new LinkError("invalid-address");
   // A board grant can write tasks, so its token travels on HTTPS or loopback only.
   if (url.protocol === "http:" && scope === "board:sync" && !addresses.every(loopback)) throw new LinkError("http-public");
   return { url, address: addresses[0]! };
+}
+
+/** Verify the certificate for the requested name on a pinned socket. No
+ * request, peer identity or HTTP headers travel during a preview. */
+export async function verifyLinkSite(origin: string): Promise<void> {
+  const { url, address } = await peerTarget(origin, "board:sync", true);
+  await new Promise<void>((resolve, reject) => {
+    const socket = tls.connect({ host: address, port: Number(url.port || 443), servername: url.hostname, rejectUnauthorized: true });
+    const timer = setTimeout(() => socket.destroy(new LinkError("unreachable")), 5000);
+    const finish = (error?: Error) => {
+      clearTimeout(timer);
+      socket.destroy();
+      if (error) reject(new LinkError("unreachable")); else resolve();
+    };
+    socket.once("secureConnect", () => finish(socket.authorized ? undefined : new Error("certificate")));
+    socket.once("error", finish);
+    socket.once("close", () => finish(new Error("closed")));
+  });
 }
 
 /** `limit` is the check a refused page failed, when the other install names it. */
@@ -88,21 +111,26 @@ export async function call(target: Target, route: string, method: "GET" | "POST"
 
 /** `keepFailedSync` answers with the link even when its first sync fails: the
     link exists once the code is redeemed, and its row says what failed. */
-export async function connectPeer(input: { url: string; code: string; name?: string }, options: { keepFailedSync?: boolean } = {}): Promise<Link> {
-  const target = await peerTarget(input.url);
+export async function connectPeer(input: { url: string; code: string; name?: string }, options: { keepFailedSync?: boolean; publicOnly?: boolean; install?: string; authorized?(): boolean } = {}): Promise<Link> {
+  const target = await peerTarget(input.url, "board:sync", options.publicOnly);
   const code = input.code.toUpperCase().replace(/[IL]/g, "1").replace(/O/g, "0").replace(/-/g, "");
   if (!/^[0-9A-HJKMNP-TV-Z]{16}$/.test(code)) throw new LinkError("invalid-code");
   const self = ensureSelf();
-  if (!self) throw new LinkError("this-install-unset");
+  if (!self || (options.install && options.install !== self.installId)) throw new LinkError("this-install-unset");
   const ownStore = await linkStoreStep("own-store", ownBoardStoreId);
   const id = code.slice(0, 6);
   const port = target.url.port || (target.url.protocol === "https:" ? "443" : "80");
+  const check = () => {
+    if (options.authorized && !options.authorized()) throw new LinkError("owner-required");
+  };
   for (const host of LOOPBACK_PROBE_HOSTS(port)) {
+    check();
     try {
       const answer = await call(target, "/api/peer/v1/pair/probe", "POST", { id }, {}, host);
       if (answer.status === 200 && answer.body.vouched === true) throw new LinkError("peer-open");
     } catch (error) { if (error instanceof LinkError && error.code === "peer-open") throw error; }
   }
+  check();
   const answer = await call(target, "/api/peer/v1/pair", "POST", { code: input.code, install: self.installId, label: self.label });
   if (answer.status !== 200) throw new LinkError(typeof answer.body.error === "string" ? answer.body.error : "not-delegatus");
   const remote = answer.body.install as { id?: unknown; label?: unknown } | undefined;
@@ -128,7 +156,7 @@ export async function connectPeer(input: { url: string; code: string; name?: str
   if (remote.id === self.installId || answer.body.storeId === ownStore || readPeers().peers.some((peer) => peer.install === remote.id || peer.store === answer.body.storeId)) {
     return rejectGrant("already-linked");
   }
-  const link: Link = { id: remote.id, url: target.url.origin, token: grant.token, grantId: grant.id, install: remote.id,
+  const link: Link = { ...(options.publicOnly ? { publicOnly: true } : {}), id: remote.id, url: target.url.origin, token: grant.token, grantId: grant.id, install: remote.id,
     label: input.name?.trim().slice(0, 100) || remote.label.slice(0, 100), store: answer.body.storeId, state: "active", lastCall: null, error: null };
   putPeer(link);
   try { await syncPeer(link.id); }
@@ -165,7 +193,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
   const self = linkedContext().self;
   let exchange: ReturnType<typeof taskExchange> | null = null;
   try {
-    const target = await peerTarget(peer.url);
+    const target = await peerTarget(peer.url, "board:sync", peer.publicOnly);
     stillLinked();
     if (recovering) {
       const info = await call(target, "/api/peer/v1/info", "GET", undefined, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` });
@@ -420,7 +448,7 @@ export async function removeConnectedPeer(id: string): Promise<{ warned: boolean
   if (!peer) throw new LinkError("not-found");
   let warned = false;
   try {
-    const target = await peerTarget(peer.url);
+    const target = await peerTarget(peer.url, "board:sync", peer.publicOnly);
     const answer = await call(target, "/api/peer/v1/grant", "DELETE", undefined, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` });
     warned = answer.status !== 200;
   } catch { warned = true; }

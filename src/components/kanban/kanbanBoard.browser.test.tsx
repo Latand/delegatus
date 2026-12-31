@@ -9073,6 +9073,64 @@ describe("one-click linking", () => {
       .map((box) => `${Math.round(box.left)},${Math.round(box.top)},${Math.round(box.right)},${Math.round(box.bottom)}`);
   }, selector);
 
+  browserTest("two owner presses cross origins in the same tab without fields", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const keyFile = path.join(os.tmpdir(), "fixture.key"), cert = path.join(os.tmpdir(), "fixture.crt");
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", keyFile, "-out", cert, "-subj", "/CN=localhost"], { stdio: "ignore" });
+    const here = "Home workstation · Design studio · Main editing desk upstairs · Personal computer";
+    const name = "Build server · Research group · Shared projects and automated checks · Europe";
+    const peer = "Project server · Engineering workspace · Release builds and integration tests";
+    const calls: string[] = [];
+    const other = await serveEvidenceFixture(out, undefined, {
+      "/api/links/authorize": async (req: Request) => {
+        const post = req.method === "POST";
+        calls.push(post ? (await req.json()).decision : new URL(req.url).searchParams.get("request")!);
+        return Response.json({ id: request, state: post ? "approved" : "pending", peer: here, requestedName: name, peerId: "5f0c2a91",
+          match: waiting.match, expiresAt: waiting.expiresAt, here: { label: peer, url: null }, projects: [], refusal: null });
+      },
+    }, { tls: { site: "projects.example.test", key: fs.readFileSync(keyFile, "utf8"), cert: fs.readFileSync(cert, "utf8") } });
+    const origin = new URL(other.base).origin, confirmUrl = other.base + "links/authorize?request=" + request;
+    const home = await serveEvidenceFixture(out, undefined, {
+      "/api/links/connect": async (req: Request) => {
+        const body = await req.json();
+        calls.push(body.action);
+        return Response.json(body.action === "preview" ? { preview: { id: "local", here, name, origin, match: waiting.match } }
+          : { proposal: { ...waiting, projects: [], url: origin, confirmUrl } });
+      },
+    });
+    const browser = await chromium.launch({ ...LAUNCH, args: [...LAUNCH.args!, "--ignore-certificate-errors", "--host-resolver-rules=MAP projects.example.test 127.0.0.1"] });
+    try {
+      for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        calls.length = 0;
+        const { context, page, pageErrors } = await openFixture(browser, home.base + "#link=" + encodeURIComponent(origin), { width, height: 844 }, theme, lang, "reduce", width === 390);
+        try {
+          const snap = async (side: string, button: string, labels: string[]) => {
+            await page.locator(button).waitFor({ timeout: 10000 });
+            const selector = side === "home" ? "[data-linked-settings]" : "[data-link-authorize]";
+            const content = page.locator(selector);
+            for (const label of labels) expect(await content.innerText()).toContain(label);
+            expect(await content.locator("input").count()).toBe(0);
+            expect(await cut(page, selector)).toEqual([]);
+            expect(context.pages()).toHaveLength(1);
+            await page.screenshot({ path: path.join(out, `${side}-${width}-${theme}-${lang}.png`) });
+            await page.locator(button).click();
+          };
+          await snap("home", "[data-link-allow]", [here, name, origin, waiting.match]);
+          await page.waitForURL(confirmUrl);
+          const compared = page.locator("[data-link-name-comparison] dd");
+          await compared.first().waitFor({ timeout: 5000 });
+          const [left, right] = await compared.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+          expect(left.right).toBeLessThanOrEqual(right.left);
+          expect(left.top).toBe(right.top);
+          await snap("server", "[data-link-authorize-link]", [peer, here, name, waiting.match]);
+          await page.locator('[data-link-authorize-state="approved"]').waitFor();
+          expect(calls).toEqual(["preview", "allow", request, "link"]);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); home.stop(); other.stop(); }
+  }, 180_000);
+
   browserTest("the dialog, its proxy fix, the wait and the confirmation read whole at three widths in both languages and themes", async () => {
     fs.mkdirSync(out, { recursive: true });
     const readings: Record<string, unknown> = {};

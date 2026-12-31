@@ -797,3 +797,18 @@ test("a pending address probe pins Host only for its one-time self-check POST", 
     expect(proxy(new NextRequest("http://localhost/api/peer/v1/self-check", { method: "POST", headers: { host: `proposed.example.test:${port}` } })).status).toBe(403);
   } finally { await close(server); }
 });
+
+test("public link targets reject mixed answers and a change to a private network", async () => {
+  const values = ["93.184.216.34"];
+  const lookup = spyOn(dns, "lookup").mockImplementation((async () => values.map(address => ({ address, family: 4 }))) as unknown as typeof dns.lookup);
+  const target = () => peerTarget("https://board.example.test:8443", "board:sync", true);
+  try {
+    expect((await target()).address).toBe(values[0]);
+    values.push("127.0.0.1");
+    await expect(target()).rejects.toMatchObject({ code: "invalid-address" });
+    values.shift();
+    await expect(target()).rejects.toMatchObject({ code: "invalid-address" });
+    values[0] = "::ffff:7f00:1";
+    await expect(target()).rejects.toMatchObject({ code: "invalid-address" });
+  } finally { lookup.mockRestore(); }
+});

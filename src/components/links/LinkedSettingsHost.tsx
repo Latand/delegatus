@@ -3,16 +3,47 @@
 import { useEffect, useState } from "react";
 
 import { LinkedSettingsDialog } from "@/components/onDemand/dialogs";
+import { viewBus } from "@/hooks/viewPresenceBus";
+import type { FileEntry } from "@/lib/types";
 
-import { OPEN_LINKED_SETTINGS_EVENT } from "./openLinkedSettings";
+import { LINK_RESULT_EVENT, OPEN_LINKED_SETTINGS_EVENT, type LinkHint } from "./openLinkedSettings";
 
-/** Mounted once in the Viewer; opens from the menus. */
-export function LinkedSettingsHost() {
-  const [open, setOpen] = useState(false);
+/** A live result is useful only while its conversation is still in front. */
+export function LinkedSettingsHost({ files }: { files: readonly FileEntry[] }) {
+  const [open, setOpen] = useState<true | LinkHint | null>(() => {
+    if (typeof window === "undefined" || window.top !== window || !window.location.hash.startsWith("#link=")) return null;
+    const origin = new URLSearchParams(window.location.hash.slice(1)).get("link");
+    return origin ? { origin } : null;
+  });
   useEffect(() => {
-    const onOpen = () => setOpen(true);
+    if (window.top !== window) return;
+    if (window.location.hash.startsWith("#link=")) {
+      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+    }
+    const onOpen = () => setOpen(current => current ?? true);
+    const onResult = (event: Event) => {
+      const { path, ticket } = (event as CustomEvent<{ path: string; ticket: string }>).detail;
+      if (document.hidden || viewBus.getSlice().focusedPath !== path) return;
+      const conversation = files.find(file => file.path === path)?.conversationId;
+      if (conversation) setOpen(current => current ?? { ticket, conversation });
+    };
     window.addEventListener(OPEN_LINKED_SETTINGS_EVENT, onOpen);
-    return () => window.removeEventListener(OPEN_LINKED_SETTINGS_EVENT, onOpen);
-  }, []);
-  return open ? <LinkedSettingsDialog onClose={() => setOpen(false)} /> : null;
+    window.addEventListener(LINK_RESULT_EVENT, onResult);
+    return () => {
+      window.removeEventListener(OPEN_LINKED_SETTINGS_EVENT, onOpen);
+      window.removeEventListener(LINK_RESULT_EVENT, onResult);
+    };
+  }, [files]);
+  useEffect(() => {
+    if (!open || open === true || !("conversation" in open)) return;
+    const check = () => {
+      const path = viewBus.getSlice().focusedPath;
+      if (document.hidden || !path || files.find(file => file.path === path)?.conversationId !== open.conversation) setOpen(null);
+    };
+    check();
+    const unsubscribe = viewBus.subscribe(check);
+    document.addEventListener("visibilitychange", check);
+    return () => { unsubscribe(); document.removeEventListener("visibilitychange", check); };
+  }, [files, open]);
+  return open ? <LinkedSettingsDialog hint={open === true ? undefined : open} onClose={() => setOpen(null)} /> : null;
 }

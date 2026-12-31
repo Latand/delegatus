@@ -8,6 +8,8 @@ import { afterAll, afterEach, expect, test } from "bun:test";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 
 import { challengeOf, matchCode } from "./handoff";
@@ -32,7 +34,7 @@ async function page(base: string, route: string, body?: object, headers: Record<
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
 const propose = async (a: string, b: string, projects: string[] = [key]) => {
-  const answer = await request(a, "/api/links/connect", "POST", { url: b, projects });
+  const answer = await page(a, "/api/links/connect", { url: b, projects });
   return { status: answer.status, error: answer.body.error as string | undefined, proposal: answer.body.proposal as ProposalView };
 };
 const requestId = (proposal: ProposalView) => new URL(proposal.confirmUrl!).searchParams.get("request")!;
@@ -64,7 +66,9 @@ async function proxy(upstream: string, fault: "none" | "host" | "vouches", state
 }
 
 test("one confirmation links two installs and shares the project on both; the code never leaves the two servers", async () => {
-  const a = await install("handoff-A"), b = await install("handoff-B");
+  // The mixed-version check lends one side a clean checkout of the previous release.
+  const a = await install("handoff-A", {}, process.env.LLV_LINK_TEST_CALLER);
+  const b = await install("handoff-B", {}, process.env.LLV_LINK_TEST_RECEIVER);
   const task = await createOn(b, "A task that crosses after one confirmation");
   const { status, proposal } = await propose(a, b);
   expect(status).toBe(200);
@@ -113,6 +117,7 @@ test("only the accepting install's signed-in operator can confirm", async () => 
     { cookie: "llv_auth=wrong", "sec-fetch-site": "same-origin" },
     { authorization: "Bearer key" },
     { ...OPERATOR, "sec-fetch-site": "cross-site" },
+    { ...OPERATOR, "sec-fetch-dest": "iframe" }, { ...OPERATOR, "x-llv-internal-service": "invalid" },
     { ...OPERATOR, origin: "https://elsewhere.example.test" },
     // A conversation's own capability names an agent, with or without a cookie beside it.
     { ...OPERATOR, [VIEWER_SPAWN_CAPABILITY_HEADER]: await agentCapability(b) },
@@ -190,7 +195,7 @@ test("a proposal nobody confirms expires on the connecting install, and waiting 
   const file = () => request(b, "/api/peer/v1/link/request", "POST", { v: 1, install: randomUUID(), label: "fixture asker", challenge: createHash("sha256").update(randomUUID()).digest("hex") });
   for (let n = 0; n < 5; n++) expect((await file()).status).toBe(200);
   expect((await file()).status).toBe(429);
-  expect((await request(a, "/api/links/connect", "POST", { url: b })).body.error).toBe("rate-limited");
+  expect((await page(a, "/api/links/connect", { url: b })).body.error).toBe("rate-limited");
 }, 60_000);
 
 test("an open-to-internet or host-rewriting proxy refuses the link at every step", async () => {
@@ -223,7 +228,7 @@ test("a waiting proposal survives a restart, a withdrawn one never links, and an
   const b = await install("restart-B"), c = await install("restart-C");
   const first = (await propose(a, b)).proposal;
   const second = (await propose(a, c)).proposal;
-  expect((await fetch(`${a}/api/links/connect?id=${second.id}`, { method: "DELETE" })).status).toBe(200);
+  expect((await fetch(`${a}/api/links/connect?id=${second.id}`, { method: "DELETE", headers: OPERATOR })).status).toBe(200);
   await stopInstall(a);
   a = await install("restart-A");
   expect((await decide(b, requestId(first), "link")).status).toBe(200);
@@ -238,4 +243,185 @@ test("a waiting proposal survives a restart, a withdrawn one never links, and an
   await new Promise<void>((resolve) => old.listen(0, "127.0.0.1", resolve));
   proxies.push(old);
   expect((await propose(a, `http://127.0.0.1:${(old.address() as { port: number }).port}`)).error).toBe("peer-old");
+}, 60_000);
+
+async function freshPair(prefix = "") {
+  const ca = path.join(root, "fixture.pem"), pem = path.join(root, "private.pem");
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", pem, "-out", ca,
+    "-subj", "/CN=board.example.test", "-addext", "subjectAltName=DNS:board.example.test"], { stdio: "ignore" });
+  let b = "";
+  const calls: string[] = [];
+  const fault = { vouch: false, hold: undefined as (() => Promise<void>) | undefined };
+  const server = https.createServer({ key: fs.readFileSync(pem), cert: fs.readFileSync(ca) }, (incoming, outgoing) => {
+    calls.push(incoming.url!);
+    const headers = { ...incoming.headers, "x-forwarded-proto": "https", ...(fault.vouch ? { authorization: "Bearer key" } : {}) };
+    const forward = http.request({ hostname: "127.0.0.1", port: new URL(b).port, path: incoming.url, method: incoming.method, headers },
+      response => { outgoing.writeHead(response.statusCode!, response.headers); response.pipe(outgoing); });
+    forward.on("error", () => outgoing.destroy());
+    if (fault.hold) void fault.hold().then(() => incoming.pipe(forward));
+    else incoming.pipe(forward);
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  proxies.push(server);
+  const origin = `https://board.example.test:${(server.address() as { port: number }).port}`;
+  const site = { origin, ca };
+  const start = (name: string) => install(prefix + name, {}, process.cwd(), site);
+  b = await start("fresh-B");
+  const a = await start("fresh-A");
+  const headers = { ...OPERATOR, host: new URL(origin).host, origin };
+  return { a, b, origin, calls, fault, headers, start };
+}
+
+test("fresh HTTPS installs verify silently, bind both presses, resume and sync without a save", async () => {
+  const { a, b, origin, headers, calls, start, fault } = await freshPair();
+  const connect = (body: object, auth: Record<string, string> = OPERATOR) => page(a, "/api/links/connect", body, auth);
+  const preview = { action: "preview", origin };
+  const seat = await request(a, "/test/seat", "POST", { project: key });
+  expect(seat.status).toBe(200);
+  const strangers: Record<string, string>[] = [{}, { authorization: "Bearer key" }, { ...OPERATOR, "sec-fetch-site": "cross-site" },
+    { ...OPERATOR, origin: "https://other.example.test" },
+    { ...OPERATOR, "sec-fetch-dest": "iframe" }, { ...OPERATOR, "x-llv-internal-service": "invalid" },
+    { ...OPERATOR, [VIEWER_SPAWN_CAPABILITY_HEADER]: await agentCapability(a) }];
+  for (const auth of strangers) {
+    for (const body of [preview, { url: origin }]) expect((await connect(body, auth)).status).toBe(403);
+    const manual = await page(a, "/api/links/peers", { url: origin, code: "A".repeat(16) }, auth);
+    expect(manual.status).toBe(403);
+  }
+  for (const invalid of [origin.replace("board.", "wrong."), "https://127.0.0.1", "http://board.example.test", origin + "/path"]) {
+    expect((await connect({ action: "preview", origin: invalid })).status).toBeGreaterThanOrEqual(400);
+  }
+  const misleading = "<b>Server</b>\u202e\n" + "X".repeat(220);
+  const prepared = await page(a, "/api/links/agent", { action: "propose", preview: true, clientRequestId: "fresh", address: origin, name: misleading },
+    { [VIEWER_SPAWN_CAPABILITY_HEADER]: await agentCapability(a) });
+  expect(prepared.status).toBe(200);
+  expect(JSON.stringify(prepared.body)).not.toMatch(/verifier|confirmUrl|challenge/);
+  const first = await connect({ action: "preview", ticket: prepared.body.linkPreview, conversation: seat.body.conversation });
+  expect(first).toMatchObject({ status: 200, body: { preview: { origin } } });
+  expect(JSON.stringify(first.body)).not.toMatch(/verifier|confirmUrl/);
+  const draft = first.body.preview as { id: string; match: string; name: string };
+  expect(draft.name).toBe(("<b>Server</b> " + "X".repeat(100)).slice(0, 100));
+  const allow = { action: "allow", id: draft.id };
+  for (const auth of strangers) expect((await connect(allow, auth)).status).toBe(403);
+  expect((await connect({ ...allow, origin, projects: [key] })).status).toBe(400);
+  expect(calls).toEqual([]);
+  const [yes, duplicate] = (await Promise.all([connect(allow), connect(allow)])).sort((x, y) => x.status - y.status);
+  expect([yes.status, duplicate.status]).toEqual([200, 409]);
+  const proposal = yes.body.proposal as ProposalView;
+  expect(proposal).toMatchObject({ url: origin, match: draft.match, projects: [] });
+  expect(calls).toEqual(["/api/peer/v1/link/request"]);
+  const reverseSeat = await request(b, "/test/seat", "POST", { project: key });
+  const available = await page(b, "/api/links/agent", { action: "check" },
+    { [VIEWER_SPAWN_CAPABILITY_HEADER]: await agentCapability(b) });
+  expect(available.body).toMatchObject({ address: origin, canAcceptLinks: true, check: "ok", state: "ok" });
+  const reverse = await page(b, "/api/links/agent", { action: "propose", preview: true, acceptHere: true, clientRequestId: "return" },
+    { [VIEWER_SPAWN_CAPABILITY_HEADER]: await agentCapability(b) });
+  const hint = await page(b, "/api/links/connect", { action: "preview", ticket: reverse.body.linkPreview, conversation: reverseSeat.body.conversation }, headers);
+  expect(hint.body).toEqual({ acceptHere: origin });
+  const id = requestId(proposal);
+  expect((await page(b, `/api/links/authorize?request=${id}`)).status).toBe(404);
+  expect((await decide(b, id, "link")).status).toBe(404);
+  const right = await page(b, `/api/links/authorize?request=${id}`, undefined, headers);
+  expect(right.body).toMatchObject({ requestedName: draft.name, match: draft.match, state: "pending", refusal: null });
+  const claim = { v: 1, request: id, verifier: JSON.parse(stored("fresh-A", "proposals.json")).proposals[0].verifier };
+  expect((await request(b, "/api/peer/v1/link/claim", "POST", claim)).status).toBe(401);
+  fault.vouch = true;
+  expect((await decide(b, id, "link", [], headers)).body.error).toBe("open-to-internet");
+  fault.vouch = false;
+  expect((await decide(b, id, "link", [], headers)).body.state).toBe("approved");
+  expect((await decide(b, id, "link", [], headers)).status).toBe(409);
+  fault.vouch = true;
+  expect((await poll(a))[0]).toMatchObject({ status: "waiting", error: "peer-not-ready" });
+  fault.vouch = false;
+  await stopInstall(a);
+  const resumed = await start("fresh-A");
+  expect(await poll(resumed)).toMatchObject([{ status: "linked" }]);
+  expect(await grants(b)).toHaveLength(1);
+  const [peer] = await peers(resumed);
+  await sync(resumed, peer.id);
+  for (const name of ["fresh-A", "fresh-B"]) expect(JSON.parse(stored(name, "self.json"))).toMatchObject({ publicUrl: null, check: null });
+  expect([await sharedKeys(resumed), await sharedKeys(b)]).toEqual([[], []]);
+  await request(b, "/test/gate?off");
+  expect((await request(resumed, `/api/links/peers/${peer.id}`, "POST")).status).not.toBe(200);
+}, 60_000);
+
+test("previews are bounded, cancelled, expired and forgotten across process restart", async () => {
+  const { a, origin, calls, start } = await freshPair("bounds-");
+  const preview = () => page(a, "/api/links/connect", { action: "preview", origin });
+  const ids: { id: string }[] = [];
+  for (let i = 0; i < 5; i++) ids.push((await preview()).body.preview as { id: string });
+  expect((await preview()).status).toBe(429);
+  const allow = (n: number) => page(a, "/api/links/connect", { action: "allow", id: ids[n].id });
+  expect((await page(a, "/api/links/connect", { action: "cancel", id: ids[0].id })).status).toBe(200);
+  expect((await allow(0)).status).toBe(409);
+  await stopInstall(a);
+  expect(await start("fresh-A")).toBe(a);
+  expect((await allow(1)).status).toBe(409);
+  ids.push((await preview()).body.preview as { id: string });
+  await request(a, "/test/clock?offset=660000");
+  expect((await allow(5)).status).toBe(409);
+  ids.push((await preview()).body.preview as { id: string });
+  expect((await request(a, "/api/links", "POST", { action: "save", label: "Changed", publicUrl: "" })).status).toBe(200);
+  expect((await allow(6)).status).toBe(409);
+  expect(calls).toEqual([]);
+}, 60_000);
+
+test("a copied name grants nothing and the admitted site follows the code through redemption", async () => {
+  const { b, headers, origin } = await freshPair("code-");
+  const verifier = "v".repeat(43);
+  const asking = { v: 1, install: "1".repeat(36), label: "Copy", requestedName: "Original", challenge: challengeOf(verifier), origin: "https://other.example.test" };
+  const filed = await page(b, "/api/peer/v1/link/request", asking, headers);
+  const id = String(filed.body.request);
+  expect(filed.status).toBe(200);
+  expect((await page(b, "/api/links/authorize", undefined, headers)).status).toBe(404);
+  expect((await page(b, "/api/peer/v1/link/request", { ...asking, install: "2".repeat(36) }, headers)).status).toBe(409);
+  expect((await page(b, "/api/peer/v1/link/request", { ...asking, requestedName: "Swapped" }, headers)).status).toBe(409);
+  const second = await page(b, "/api/peer/v1/link/request", { ...asking, challenge: challengeOf("w".repeat(43)), requestedName: "Second" }, headers);
+  expect(second.body.request).not.toBe(id);
+  expect((await page(b, `/api/links/authorize?request=${id}&requestedName=Other`, undefined, headers)).body.requestedName).toBe("Original");
+  expect((await page(b, "/api/peer/v1/link/request", asking)).status).toBe(409);
+  const claim = () => page(b, "/api/peer/v1/link/claim", { v: 1, request: id, verifier }, headers);
+  expect((await claim()).body.state).toBe("pending");
+  expect((await decide(b, id, "link", [], headers)).body.state).toBe("approved");
+  const collected = await claim();
+  expect(collected.body.state).toBe("approved");
+  const pair = { code: collected.body.code, install: asking.install, label: asking.label, origin };
+  expect((await page(b, "/api/peer/v1/pair", pair)).status).toBe(401);
+  expect(await grants(b)).toEqual([]);
+  expect((await page(b, "/api/peer/v1/pair", pair, headers)).status).toBe(200);
+  expect((await page(b, "/api/peer/v1/pair", pair, headers)).status).toBe(410);
+  expect(await grants(b)).toHaveLength(1);
+}, 60_000);
+
+test("the receiving key must still be active after a self-check and at pair", async () => {
+  const { b, headers, fault } = await freshPair("key-");
+  const verifier = "p".repeat(43), install = "3".repeat(36);
+  const input = { v: 1, install, label: "Home", challenge: challengeOf(verifier) };
+  const filed = await page(b, "/api/peer/v1/link/request", input, headers);
+  const id = String(filed.body.request);
+  const pause = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  fault.hold = () => { pause.resolve(); return resume.promise; };
+  const decision = decide(b, id, "link", [], headers);
+  try {
+    await pause.promise;
+    await request(b, "/test/gate?off");
+  } finally { fault.hold = undefined; resume.resolve(); }
+  expect((await decision).status).toBe(403);
+  await request(b, "/test/gate");
+  expect((await decide(b, id, "link", [], headers)).body.state).toBe("approved");
+  const claimed = await page(b, "/api/peer/v1/link/claim", { v: 1, request: id, verifier }, headers);
+  expect(claimed.body.state).toBe("approved");
+  await request(b, "/test/gate?off");
+  expect((await page(b, "/api/peer/v1/pair", { install, label: "Home", code: claimed.body.code }, headers)).status).not.toBe(200);
+  expect(await grants(b)).toEqual([]);
+}, 60_000);
+
+test("a stale challenge cannot create a second request after collection", async () => {
+  const b = await install("spent");
+  const verifier = "s".repeat(43), installId = "4".repeat(36);
+  const input = { v: 1, install: installId, label: "Home", challenge: challengeOf(verifier) };
+  const ask = () => request(b, "/api/peer/v1/link/request", "POST", input);
+  const id = String((await ask()).body.request);
+  expect((await decide(b, id, "link", [])).body.state).toBe("approved");
+  expect((await request(b, "/api/peer/v1/link/claim", "POST", { v: 1, request: id, verifier })).body.state).toBe("approved");
+  expect((await ask()).status).toBe(409);
 }, 60_000);

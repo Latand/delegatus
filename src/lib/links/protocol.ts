@@ -3,7 +3,7 @@ import { sharedLinkState } from "./runtimeState";
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { tokensMatch } from "@/lib/authToken";
-import { currentSelf, readSelf, checkSavedAddress, markOpenToInternet, type CheckCode } from "@/lib/links/self";
+import { currentSelf, readSelf, checkAddress, checkSavedAddress, markOpenToInternet, type CheckCode } from "@/lib/links/self";
 import { publicEntry } from "@/lib/links/publicEntry";
 import { forgetGrantCount, grantView, isSharedProject, patchShared, readGrants, readPeers, safeEqual, sha, sharedProjects, usedGrant, writeGrants, writePeers, type Grant, type Link, type PairCode, type SharedProject } from "./state";
 export { remoteProjects, updateRemoteProjects } from "./boardLinks";
@@ -35,20 +35,28 @@ const pairable = (code: CheckCode | null | undefined) => code === "ok" || (code 
 export type MintRefusal = "invalid-address" | Exclude<CheckCode, "ok">;
 
 /** What the saved state already refuses a code for, without probing. */
-export function standingRefusal(): MintRefusal | null {
+export function standingRefusal(origin?: string): MintRefusal | null {
   const state = currentSelf();
   if (!process.env.LLV_TOKEN) return "needs-access-key";
-  if (!state.self?.publicUrl) return "invalid-address";
+  if (origin !== undefined) {
+    if (!origin.startsWith("https://") || (state.self?.publicUrl && state.self.publicUrl !== origin)) return "invalid-address";
+    if (!state.entry.publishable) return "needs-remote-entry";
+  } else if (!state.self?.publicUrl) return "invalid-address";
   return state.state === "needs-remote-entry" || state.state === "http-public" || state.state === "open-to-internet" ? state.state : null;
 }
 
 /** `binding` ties a code to the one install that asked for it, with the
     projects its confirmation shares once that install redeems it. */
-export async function mintCode(binding?: { install: string; share: string[] }): Promise<{ code?: string; expiresAt?: number; error?: MintRefusal }> {
-  const refused = standingRefusal();
+export async function mintCode(binding?: { install: string; share: string[]; origin?: string }): Promise<{ code?: string; expiresAt?: number; error?: MintRefusal }> {
+  const origin = binding?.origin;
+  const refused = standingRefusal(origin);
   if (refused) return { error: refused };
-  const check = await checkSavedAddress();
-  if (check.code !== "ok" && !pairable(check.code)) return { error: check.code };
+  const self = readSelf();
+  const check = origin ? await checkAddress(new URL(origin)) : await checkSavedAddress();
+  const changed = standingRefusal(origin);
+  if (changed) return { error: changed };
+  if (!self || readSelf()?.saveRevision !== self.saveRevision) return { error: "invalid-address" };
+  if (check.code !== "ok" && (origin || !pairable(check.code))) return { error: check.code };
   const file = readGrants();
   file.codes = file.codes.filter((entry) => entry.expires > Date.now() - 86_400_000);
   for (const entry of file.codes) if (!entry.used && entry.expires > Date.now()) entry.used = true;
@@ -58,7 +66,7 @@ export async function mintCode(binding?: { install: string; share: string[] }): 
   const code = `${id}-${tail.slice(0, 5)}-${tail.slice(5)}`;
   const expiresAt = Date.now() + 600_000;
   file.codes.push({ id, hash: sha(tail), expires: expiresAt, attempts: 20, failures: [], scopes: ["board:sync"], used: false,
-    ...(binding ? { install: binding.install, share: binding.share } : {}) });
+    ...binding });
   writeGrants(file);
   return { code, expiresAt };
 }
@@ -90,7 +98,7 @@ export function probePair(id: unknown, authorization: string | null): { status: 
   return { status: 200, body: { vouched } };
 }
 
-export function pairIncoming(value: unknown): { status: number; body: object } {
+export function pairIncoming(value: unknown, origin?: string): { status: number; body: object } {
   if (!value || typeof value !== "object") return { status: 401, body: { error: "unauthorized" } };
   const input = value as Record<string, unknown>;
   const raw = typeof input.code === "string" ? normalizeCode(input.code) : "";
@@ -99,7 +107,7 @@ export function pairIncoming(value: unknown): { status: number; body: object } {
   const code = file.codes.find((item) => item.id === codeId(raw));
   // Keep the hash work identical for an unknown id.
   const matches = safeEqual(code?.hash ?? sha("dummy-code"), sha(codeSecret(raw)));
-  if (!code) return { status: 401, body: { error: "unauthorized" } };
+  if (!code || (code.origin !== undefined && code.origin !== origin)) return { status: 401, body: { error: "unauthorized" } };
   if (matches && (code.used || code.expires <= Date.now())) return { status: 410, body: { error: "code-spent" } };
   if (code.used || code.expires <= Date.now()) return { status: 401, body: { error: "unauthorized" } };
   const recent = code.failures.filter((at) => at > Date.now() - 60_000);
@@ -112,12 +120,12 @@ export function pairIncoming(value: unknown): { status: number; body: object } {
     writeGrants(file);
     return { status: 401, body: { error: "unauthorized" } };
   }
-  if (!process.env.LLV_TOKEN || !pairable(currentSelf().state)) return { status: 401, body: { error: "unauthorized" } };
+  if (code.origin ? standingRefusal(origin) : !process.env.LLV_TOKEN || !pairable(currentSelf().state)) return { status: 401, body: { error: "unauthorized" } };
   const self = readSelf();
   if (!self) return { status: 401, body: { error: "unauthorized" } };
   const storeId = ownBoardStoreId();
   const token = randomBytes(32).toString("base64url");
-  const grant: Grant = { id: randomUUID(), hash: sha(token), install: input.install, label: input.label.slice(0, 100), scopes: code.scopes,
+  const grant: Grant = { origin: code.origin, id: randomUUID(), hash: sha(token), install: input.install, label: input.label.slice(0, 100), scopes: code.scopes,
     created: Date.now(), lastUsed: null, requests: 0, movedAt: null, flushedAt: null };
   code.used = true;
   file.grants.push(grant);
@@ -137,7 +145,7 @@ export function authorizePeer(header: string | null, scope?: "board:sync"): Gran
   const file = readGrants();
   const grant = match ? file.grants.find((entry) => entry.id === match[1]) : undefined;
   const equal = safeEqual(grant?.hash ?? sha("dummy-token"), sha(match?.[2] ?? ""));
-  return equal && grant && (!scope || grant.scopes.includes(scope)) ? grant : null;
+  return equal && grant && (grant.origin === undefined || !standingRefusal(grant.origin)) && (!scope || grant.scopes.includes(scope)) ? grant : null;
 }
 
 export function revokeGrant(id: string): boolean {

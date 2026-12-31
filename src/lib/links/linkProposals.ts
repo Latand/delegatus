@@ -16,12 +16,13 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
 import { call, connectPeer, LinkError, peerTarget, syncPeer } from "./client";
 import { challengeOf, confirmPath, LINK_REQUEST_PROJECTS, LINK_REQUEST_TTL_MS, matchCode, REQUEST_ID, VERIFIER } from "./handoff";
-import { ensureSelf } from "./self";
+import { ensureSelf, readSelf } from "./self";
 import { atomicWrite, isSharedProject, knownProjects, patchShared, readPeers, shareable, type SharedProject } from "./state";
 
 export type ProposalStatus = "waiting" | "connecting" | "linked" | "refused" | "expired" | "failed" | "cancelled";
 export type ProposalSource = { kind: "operator" } | { kind: "seat"; project: string; conversationId: string };
 export type LinkProposal = {
+  publicOnly?: boolean; install?: string;
   id: string; url: string; request: string; verifier: string; name?: string; projects: SharedProject[]; source: ProposalSource;
   status: ProposalStatus;
   /** Why it failed, or why the other install cannot hand out a code yet. */
@@ -112,9 +113,11 @@ export const listProposals = (now = Date.now()) => readProposals(now).map(propos
 
 /** Asks the install at `url` for a link request. Nothing is shared and no
     grant exists until its operator confirms there. */
-export async function startLinkProposal(input: { url: string; name?: string; projects?: readonly string[]; source: ProposalSource }, ports: ProposalPorts = proposalPorts): Promise<LinkProposal> {
+export async function startLinkProposal(input: { url: string; name?: string; projects?: readonly string[]; source: ProposalSource;
+  validate?(): void; prepared?: { requestedName: string; verifier: string; publicOnly: boolean } }, ports: ProposalPorts = proposalPorts): Promise<LinkProposal> {
   if (isStagingMode()) throw new LinkError("staging");
-  const target = await peerTarget(input.url.trim().replace(/\/+$/, ""));
+  const target = await peerTarget(input.url.trim().replace(/\/+$/, ""), "board:sync", input.prepared?.publicOnly);
+  input.validate?.();
   const url = target.url.origin;
   const names = new Map(knownProjects().map((project) => [project.key, project.name]));
   const projects = [...new Set((input.projects ?? []).map(canonicalProject))].map((key) => {
@@ -131,10 +134,12 @@ export async function startLinkProposal(input: { url: string; name?: string; pro
   const asker = (source: ProposalSource) => source.kind === "seat" ? `seat:${source.project}` : source.kind;
   // Asking again for what is already waiting answers with it.
   const held = readProposals(ports.now()).find(same);
-  if (held && asker(held.source) === asker(input.source) && keys(held.projects) === keys(projects)) return held;
-  const verifier = randomBytes(32).toString("base64url");
+  if (!input.prepared && held && asker(held.source) === asker(input.source) && keys(held.projects) === keys(projects)) return held;
+  const verifier = input.prepared?.verifier ?? randomBytes(32).toString("base64url");
   const challenge = challengeOf(verifier);
-  const answer = await ports.call(target, "/api/peer/v1/link/request", "POST", { v: 1, install: self.installId, label: self.label, challenge, projects });
+  const answer = await ports.call(target, "/api/peer/v1/link/request", "POST", { v: 1, install: self.installId, label: self.label, challenge, projects,
+    ...(input.prepared ? { requestedName: input.prepared.requestedName } : {}) });
+  input.validate?.();
   // An install without this route answers a stranger's POST with 401.
   if (answer.status === 401 || answer.status === 404) throw new LinkError("peer-old");
   // 503: the other install is between releases and takes no writes just now.
@@ -144,7 +149,9 @@ export async function startLinkProposal(input: { url: string; name?: string; pro
   if (answer.status !== 200 || typeof request !== "string" || !REQUEST_ID.test(request) || answer.body.match !== matchCode(challenge)) throw new LinkError("not-delegatus");
   const now = ports.now();
   if (linked()) throw new LinkError("already-linked");
-  const row: LinkProposal = { id: randomUUID(), url, request, verifier, projects, source: input.source, status: "waiting",
+  const row: LinkProposal = {
+    ...(input.prepared ? { install: self.installId, publicOnly: input.prepared.publicOnly } : {}),
+    id: randomUUID(), url, request, verifier, projects, source: input.source, status: "waiting",
     ...(input.name?.trim() ? { name: input.name.trim().slice(0, 100) } : {}), created: now, expires: now + LINK_REQUEST_TTL_MS, updated: now };
   // A newer proposal for the same address replaces the one still waiting.
   const rows = readProposals(now).map((entry) => entry.url === url && entry.status === "waiting" ? { ...entry, status: "cancelled" as const, error: "replaced", updated: now } : entry);
@@ -181,7 +188,13 @@ async function advance(row: LinkProposal, ports: ProposalPorts): Promise<void> {
   if (seat?.held(row)) return;
   let answer: Awaited<ReturnType<typeof call>>;
   try {
-    const target = await peerTarget(row.url);
+    const target = await peerTarget(row.url, "board:sync", row.publicOnly);
+    if (ports.now() >= row.expires || seat?.held(row) || seat?.declined(row)
+      || !readProposals(ports.now()).some(current => current.id === row.id && current.status === "waiting")) return;
+    if (row.install && readSelf()?.installId !== row.install) {
+      transition(row.id, ["waiting"], { status: "failed", error: "this-install-unset" }, ports.now());
+      return;
+    }
     answer = await ports.call(target, "/api/peer/v1/link/claim", "POST", { v: 1, request: row.request, verifier: row.verifier }, {}, undefined, 30_000);
   } catch { return; /* The next poll asks again until the request expires. */ }
   if (answer.status === 410) { transition(row.id, ["waiting"], { status: "expired", error: undefined }, ports.now()); return; }
@@ -191,6 +204,7 @@ async function advance(row: LinkProposal, ports: ProposalPorts): Promise<void> {
   if (answer.body.state === "blocked") { if (row.error !== "peer-not-ready") transition(row.id, ["waiting"], { error: "peer-not-ready" }, ports.now()); return; }
   const code = answer.body.code;
   if (answer.body.state !== "approved" || typeof code !== "string") return;
+  if (ports.now() >= row.expires) { transition(row.id, ["waiting"], { status: "expired" }, ports.now()); return; }
   // The answer here is read again: it may have changed while the claim travelled.
   if (seat && (seat.declined(row) || seat.held(row))) { cancelProposal(row.id, "declined", ports.now()); return; }
   // The operator may have withdrawn it while the answer travelled.
@@ -198,7 +212,7 @@ async function advance(row: LinkProposal, ports: ProposalPorts): Promise<void> {
   connecting.add(row.id);
   try {
     // The link stands once the code is redeemed; a first sync that fails says so on the link.
-    const peer = await ports.connect({ url: row.url, code, ...(row.name ? { name: row.name } : {}) }, { keepFailedSync: true });
+    const peer = await ports.connect({ url: row.url, code, ...(row.name ? { name: row.name } : {}) }, { keepFailedSync: true, publicOnly: row.publicOnly, install: row.install });
     let unshared = false;
     for (const project of row.projects) {
       try { patchShared({ project: project.key, enabled: true }); }

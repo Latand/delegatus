@@ -2587,6 +2587,12 @@ detail holds a message, a path or row text.
 
 ### M.14 One-click linking
 
+**December 2026 update.** [Linking without typing](one-confirmation-linking.md)
+adds an owner review before sending an agent request to an unfamiliar site.
+Allow opens B’s page in the same tab. This flow proposes no projects and needs
+no separate form answer. B can use its admitted HTTPS origin without a saved
+address. The original form rules below still apply to explicit project proposals.
+
 Added 2026-11-30. Requirement: linking two installs takes one operator
 confirmation, and the pair code never passes through a person or an agent's
 browser. The code flow of §2 stays, for an install without these routes.
@@ -2647,9 +2653,8 @@ form on this machine.
 The answer is read before the claim and again when the code arrives, so one
 withdrawn in between drops the code unredeemed. The route that connects with a
 code (`POST /api/links/peers`) and the dialog's own proposal
-(`POST /api/links/connect`) are unchanged: neither separates an agent from its
-operator on a solo install. The form and Linked installs show the address, and
-removing the link ends it.
+(`POST /api/links/connect`) now require the owner’s signed-in browser too.
+The form and Linked installs show the address. Removing the link ends it.
 
 **What is new, and its bounds.** Anyone who can reach B's address can file a
 request, as anyone can already try a code: at most 5 open and 10 in ten

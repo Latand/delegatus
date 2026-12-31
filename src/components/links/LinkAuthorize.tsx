@@ -67,7 +67,7 @@ export function LinkAuthorize() {
   }, [state, read]);
 
   const decide = async (view: LinkRequestView, decision: "link" | "refuse") => {
-    if (busy) return;
+    if (busy || window.top !== window) return;
     setBusy(decision);
     setError(null);
     const share = view.projects.filter((project) => project.here && !unshared.has(project.key)).map((project) => project.key);
@@ -97,13 +97,22 @@ export function LinkAuthorize() {
 
   const view = load.view;
   const here = view.here.label, peer = view.peer;
+  const different = view.requestedName && view.requestedName !== here;
   const blocked = view.refusal ?? (error && error !== "unavailable" && error !== "already-decided" && error !== "expired" ? error : null);
   return <Page>
-    <Heading>{t("links.confirm.title", { here, peer })}</Heading>
+    <Heading>{t("links.confirm.title")}</Heading>
+    <dl className="space-y-3 text-body [overflow-wrap:anywhere]">
+      <div><dt className="text-ui text-secondary">{t("links.confirm.caller")}</dt><dd className="font-semibold"><bdi>{peer}</bdi></dd></div>
+      {different ? <div data-link-name-comparison="" className="grid grid-cols-2 gap-x-4 gap-y-1 rounded-[8px] border border-border p-3">
+        <dt className="text-ui text-secondary">{t("links.review.there")}</dt>
+        <dd className="col-start-1 row-start-2 text-secondary"><bdi>{view.requestedName}</bdi></dd>
+        <dt className="col-start-2 row-start-1 text-ui text-secondary">{t("links.confirm.reported")}</dt>
+        <dd className="col-start-2 row-start-2 font-semibold"><bdi>{here}</bdi></dd>
+      </div> : <div><dt className="text-ui text-secondary">{t("links.confirm.reported")}</dt><dd className="font-semibold"><bdi>{here}</bdi></dd></div>}
+    </dl>
     {view.state === "pending" ? <>
-      <Line>{t("links.confirm.body", { peer })}</Line>
       <div className="flex flex-col gap-1 rounded-[8px] border border-border bg-sunken px-3 py-2">
-        <p className="text-ui text-secondary">{t("links.confirm.match", { peer })}</p>
+        <p className="text-ui text-secondary">{t("links.confirm.match")}</p>
         <code data-link-authorize-match="" className="whitespace-nowrap font-mono text-title font-bold tracking-wide text-primary">{view.match}</code>
         <p className="text-ui text-muted">{t("links.confirm.own")}</p>
         <p className="text-ui text-muted">{t("links.confirm.install", { id: view.peerId, time: new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date(view.expiresAt)) })}</p>
@@ -123,6 +132,7 @@ export function LinkAuthorize() {
         <p>{t("links.confirm.fix")}</p>
       </div> : null}
       {error === "unavailable" ? <p role="alert" className="text-ui text-danger">{t("links.confirm.failed")}</p> : null}
+      <Line>{t("links.review.shared")}</Line>
       <div className="flex flex-wrap gap-2">
         <button type="button" data-link-authorize-link="" disabled={busy !== null || view.refusal !== null} aria-busy={busy === "link" || undefined} className={PRIMARY} onClick={() => void decide(view, "link")}>
           {busy === "link" ? t("links.confirm.linking") : t("links.confirm.link")}

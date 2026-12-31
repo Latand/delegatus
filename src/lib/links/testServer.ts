@@ -2,6 +2,9 @@
 import fs from "node:fs";
 import pathModule from "node:path";
 import http from "node:http";
+import https from "node:https";
+import tls from "node:tls";
+import dns from "node:dns/promises";
 import { NextRequest } from "next/server";
 
 import { saveAddress } from "./self";
@@ -18,6 +21,7 @@ import * as peerOne from "@/app/api/links/peers/[id]/route";
 import * as grants from "@/app/api/links/grants/route";
 import * as shared from "@/app/api/links/shared/route";
 import * as authorizeRoute from "@/app/api/links/authorize/route";
+import * as linkAgent from "@/app/api/links/agent/route";
 import * as connectRoute from "@/app/api/links/connect/route";
 import { listProposals, pollLinkProposals } from "./linkProposals";
 import * as filesRoute from "@/app/api/files/route";
@@ -64,6 +68,20 @@ process.env.LLV_STATE_DIR = dir;
 process.env.XDG_CONFIG_HOME = `${dir}/config`;
 process.env.LLV_STATE_OWNER = "viewer";
 process.env.LLV_TOKEN = "key";
+// Only the fixture's reserved name resolves. Simulate the public DNS answer
+// and route its pinned sockets back to the test's ephemeral TLS proxy.
+if (process.argv.includes("--fixture-site")) {
+  const address = "93.184.216.34";
+  const dial = https.request, handshake = tls.connect;
+  dns.lookup = (async (name: string) => {
+    if (!["board.example.test", "wrong.example.test"].includes(name)) throw Error("unexpected lookup");
+    return [{ address, family: 4 }];
+  }) as unknown as typeof dns.lookup;
+  https.request = ((options: https.RequestOptions, cb: (response: http.IncomingMessage) => void) =>
+    dial({ ...options, hostname: options.hostname === address ? "127.0.0.1" : options.hostname }, cb)) as typeof https.request;
+  tls.connect = ((options: tls.ConnectionOptions, cb: () => void) =>
+    handshake({ ...options, host: options.host === address ? "127.0.0.1" : options.host }, cb)) as typeof tls.connect;
+}
 fs.mkdirSync(dir, { recursive: true });
 // Mirror the Viewer boot preparation before keyed relay recovery can run.
 await agentRegistry().prepareReadOnlySnapshot(undefined, { recoveryIndexes: true });
@@ -252,7 +270,7 @@ const server = http.createServer(async (request, response) => {
       beginOrchestratorSeatIntent({ project, mandate: "Fixture mandate", clientRequestId, mode: "spawn" });
       completeOrchestratorSeatIntent({ project, clientRequestId, conversationId: receipt.conversationId, path: null });
       }
-      json(response, { designated: path === "/test/seat", seatEpoch: orchestratorSeatFor(project).active?.seatEpoch }); return;
+      json(response, { designated: path === "/test/seat", conversation: receipt.conversationId, seatEpoch: orchestratorSeatFor(project).active?.seatEpoch }); return;
     }
     if (path === "/test/seat-recover") {
       const input = body();
@@ -307,6 +325,7 @@ const server = http.createServer(async (request, response) => {
       return;
     }
     if (path === "/test/schedule") { await schedule.tick(); json(response, { open: boardOpen([query.get("project")!]), delay: schedule.nextDelay() }); return; }
+    if (path === "/test/gate") { process.env.LLV_TOKEN = query.has("off") ? "" : "key"; json(response, {}); return; }
     if (path === "/test/clock") { clockOffset = Number(query.get("offset") ?? 0); json(response, { clockOffset }); return; }
     if (path === "/test/legacy-task-wire") { legacyTaskWire = query.get("on") === "1"; json(response, { legacyTaskWire }); return; }
     if (path === "/test/capture") { capturing = query.get("on") !== "0"; captured = []; json(response, { capturing }); return; }
@@ -613,6 +632,7 @@ const server = http.createServer(async (request, response) => {
     else if (path === "/api/links/agents") result = agentsRoute.GET(req);
     else if (path === "/api/links/shared") result = method === "GET" ? shared.GET(req) : method === "PATCH" ? await shared.PATCH(req) : await shared.POST(req);
     else if (path === "/api/links/authorize") result = method === "GET" ? authorizeRoute.GET(req) : await authorizeRoute.POST(req);
+    else if (path === "/api/links/agent") result = await linkAgent.POST(req);
     else if (path === "/api/links/connect") result = method === "GET" ? connectRoute.GET(req) : method === "DELETE" ? connectRoute.DELETE(req) : await connectRoute.POST(req);
     else if (path === "/api/files") result = method === "HEAD" ? filesRoute.HEAD(req) : await filesRoute.GET(req);
     else if (path === "/api/tasks") result = method === "GET" ? await tasksRoute.GET(req) : await tasksRoute.POST(req);

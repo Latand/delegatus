@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 
 import { useNowSeconds } from "@/hooks/useNowSeconds";
@@ -13,7 +13,8 @@ import { LinkCopyButton } from "./LinkCopyButton";
 import { LinkStep } from "./LinkStep";
 import { connectErrorMessage, forwardedNamesAddress, hostSeen, isDrawnState, linkSeverity, peerErrorMessage, requestErrorMessage, SYNC_ERRORS } from "./linkSeverity";
 import { mintRefusalMessage } from "./mintRefusal";
-import { LinkProposeForm } from "./LinkProposeForm";
+import type { LinkHint } from "./openLinkedSettings";
+import { LinkProposeForm, LinkReview } from "./LinkProposeForm";
 import { LinkProxySnippet } from "./LinkProxySnippet";
 import { proxyCanFix } from "@/lib/links/proxySnippet";
 import type { ProposalView } from "@/lib/links/linkProposals";
@@ -74,7 +75,29 @@ function SyncLine({ lastCall, failing, now }: { lastCall: number | null; failing
   return <p className={`mt-1 ${SYNC_TONE[state]}`} data-linked-sync={state}>{text}</p>;
 }
 
-export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
+type DialogProps = { onClose: () => void };
+export function LinkedSettingsDialog({ onClose, hint }: DialogProps & { hint?: LinkHint }) {
+  return <Panel onClose={onClose}>{hint ? <LinkReview hint={hint} onClose={onClose} /> : <Settings />}</Panel>;
+}
+
+function Panel({ onClose, children }: DialogProps & { children: ReactNode }) {
+  const { t } = useLocale();
+  return (
+    <div className={`fixed inset-0 ${Z.modal} flex items-center justify-center bg-black/40 p-0 sm:p-8`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section role="dialog" aria-modal="true" aria-label={t("links.title")} data-linked-settings="" className="flex h-full w-full max-w-[640px] flex-col overflow-hidden bg-canvas shadow-2 sm:h-auto sm:max-h-[90vh] sm:rounded-[12px] sm:border sm:border-border">
+        <header className="flex min-h-14 items-center gap-3 border-b border-border px-4">
+          <h2 className="min-w-0 flex-1 text-title font-bold text-primary">{t("links.title")}</h2>
+          <button type="button" aria-label={t("common.close")} onClick={onClose} className="flex h-11 w-11 items-center justify-center rounded-[8px] text-muted hover:bg-sunken"><X className="h-5 w-5" /></button>
+        </header>
+        <div className="space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
+          {children}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function Settings() {
   const { t } = useLocale();
   const [value, setValue] = useState<State | null>(null);
   const [address, setAddress] = useState("");
@@ -327,13 +350,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
     </section>
   );
   return (
-    <div className={`fixed inset-0 ${Z.modal} flex items-center justify-center bg-black/40 p-0 sm:p-8`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <section role="dialog" aria-modal="true" aria-label={t("links.title")} data-linked-settings="" className="flex h-full w-full max-w-[640px] flex-col overflow-hidden bg-canvas shadow-2 sm:h-auto sm:max-h-[90vh] sm:rounded-[12px] sm:border sm:border-border">
-        <header className="flex min-h-14 items-center gap-3 border-b border-border px-4">
-          <h2 className="min-w-0 flex-1 text-title font-bold text-primary">{t("links.title")}</h2>
-          <button type="button" aria-label={t("common.close")} onClick={onClose} className="flex h-11 w-11 items-center justify-center rounded-[8px] text-muted hover:bg-sunken"><X className="h-5 w-5" /></button>
-        </header>
-        <div className="space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
+    <>
           {/* On a phone a blocker takes the introduction's place, so it reads whole on the first screen. */}
           <p className={`text-ui text-muted ${severity === "blocking" ? "max-sm:hidden" : ""}`}>{t("links.intro")}</p>
           {loadError || linkReadError ? <p role="alert" data-linked-state="unavailable" data-linked-severity="error" className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{t("links.state.unavailable")}</p> : null}
@@ -477,8 +494,6 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
             </div>)}
             {shared && !shared.known.length ? <p className="text-ui text-muted">{t("links.cannotShare")}</p> : null}
           </section>
-        </div>
-      </section>
-    </div>
+    </>
   );
 }
