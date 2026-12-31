@@ -123,7 +123,7 @@ test("removal clears an unpolled creation and its crown through an alias, then a
     await act(async () => { await mounted.curation().createProject("Garden", null); mounted.curation().toggleCrown("dir-old", true); });
     expect(mounted.curation().createdCatalog).toHaveLength(1);
     await act(async () => {
-      await deleteProjectFiles("repo-new", { paths: [], retained: [] }, async () => Response.json({ ok: true, projects: ["repo-new", "dir-old"] }));
+      await deleteProjectFiles("repo-new", { revision: "seen", paths: [], retained: [] }, async () => Response.json({ ok: true, projects: ["repo-new", "dir-old"] }));
     });
     expect(mounted.curation().createdCatalog).toEqual([]);
     expect(mounted.curation().crownedProjects.has("dir-old")).toBe(false);

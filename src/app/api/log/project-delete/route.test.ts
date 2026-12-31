@@ -235,13 +235,15 @@ for (const mode of ["replacement", "rename", "arrival", "active", "access", "reg
     };
     if (mode === "replacement") replace();
     const scope = await import("@/lib/team/workspaceRoute");
+    const { workspaceScope } = await import("@/lib/team/workspaceAccess");
+    const { teamStore } = await import("@/lib/team/store");
     const { projectRemoval } = await import("@/lib/projects/curation");
     const rename = fsp.rename;
     let staged = false;
     const processes = spyOn(procBackend, "listProcesses").mockImplementation(() =>
       staged && mode === "active" ? [{ pid: 991, argv: ["claude"], cwd: garden, tty: 0 }] : []);
     const access = spyOn(scope, "requestWorkspaceScope").mockImplementation(() =>
-      staged && mode === "access" ? { canAct: () => false } as ReturnType<typeof scope.requestWorkspaceScope> : null);
+      staged && mode === "access" ? workspaceScope(teamStore(), "") : null);
     const probe = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
       if (from === file) {
         staged = true;
