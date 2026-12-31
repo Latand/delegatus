@@ -357,7 +357,7 @@ right column (`can_send_messages`, `can_send_photos`, `can_send_documents`).
 
 1. **Private chat:** the receiving bot alone, with no check, exactly as today.
    This covers the owner's private chat (prototype reviews, review polls) and
-   every allowlisted private chat. A second bot cannot open a private chat with
+   every other private chat. A second bot cannot open a private chat with
    a user who never wrote to it, and a reply to it would never reach Delegatus.
 2. **Group, supergroup, channel:**
    - the chat's **assigned bot**, a new column `chats.preferred_bot_id`, set by
@@ -496,7 +496,8 @@ still refuse a different bot with `bot_already_connected`.
 and a top-level `bots` list (`{ name, username, receiving, tokenState }`). The
 existing `bot` object stays and still names the receiving bot. A chat's
 `member` becomes "some connected bot is in it" and `postAllowed` becomes
-"allowlisted, and some connected bot may post or is not yet checked"; the
+"agents may post there (`postingRule.ts`), and some connected bot may post or is
+not yet checked"; the
 default list hides a chat only when no connected bot is in it. The three send
 tools forward `sentBy` and `refusals`, and their refusal path passes `refusals`
 into the `McpToolRefusal` details beside `code` and `retryable`

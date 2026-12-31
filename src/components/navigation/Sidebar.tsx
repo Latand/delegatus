@@ -37,8 +37,6 @@ export function Sidebar({ files, projectCatalog, projectDisplayNames, pipelines,
   const { fleet, selected, now, onSelect } = list;
   const { summaries, places, roots } = useSidebarProjects({ files, now, workflows, projectCatalog, pipelines, projectDisplayNames, projectCwds, fleet });
   const [creating, setCreating] = useState(false);
-  /* While a window of the sidebar is open, the one filled button on the screen is the window's. */
-  const windowOpen = newAgentOpen || creating;
   const busy = useMemo(() => new Set(files.filter((file) => file.proc === "running" || file.activity === "live").map((file) => projectKey(file))), [files]);
   return (
     <aside data-project-rail="" className="flex w-[240px] shrink-0 flex-col border-r border-border bg-card">
@@ -56,20 +54,8 @@ export function Sidebar({ files, projectCatalog, projectDisplayNames, pipelines,
           </button>
         </span>
       </header>
-      <div className="shrink-0 px-2 pb-2">
-        <button
-          type="button"
-          data-rail-new-agent=""
-          aria-haspopup="dialog"
-          aria-expanded={newAgentOpen}
-          onClick={onNewAgent}
-          className={`flex h-8 w-full items-center justify-center gap-1.5 rounded-control border text-ui font-semibold ${windowOpen ? "border-border bg-canvas text-secondary" : "border-transparent bg-brand text-on-brand hover:opacity-90"} ${FOCUS}`}
-        >
-          <Plus className="h-3.5 w-3.5" aria-hidden />
-          {t("nav.newAgent")}
-        </button>
-      </div>
       <div className="flex shrink-0 flex-col px-2 pb-1">
+        <NavRow marker="data-rail-new-agent" icon={<Plus className="h-4 w-4 text-muted" aria-hidden />} label={t("nav.newAgent")} dialog active={newAgentOpen} onClick={onNewAgent} />
         <NavRow marker="data-rail-overview" icon={<LayoutGrid className="h-4 w-4 text-muted" aria-hidden />} label={t("nav.overview")} active={selected === OVERVIEW && !legatusSelected} onClick={() => onSelect(OVERVIEW)} />
         <NavRow
           marker="data-rail-legatus"
@@ -95,13 +81,16 @@ export function Sidebar({ files, projectCatalog, projectDisplayNames, pipelines,
   );
 }
 
-function NavRow({ marker, icon, label, active, onClick, end }: { marker: string; icon: ReactNode; label: string; active: boolean; onClick: () => void; end?: ReactNode }) {
+/** `dialog`: the row opens a window instead of a page, and is active while the window is open. */
+function NavRow({ marker, icon, label, active, onClick, end, dialog = false }: { marker: string; icon: ReactNode; label: string; active: boolean; onClick: () => void; end?: ReactNode; dialog?: boolean }) {
   return (
     <button
       type="button"
       {...{ [marker]: "" }}
       onClick={onClick}
-      aria-current={active ? "page" : undefined}
+      aria-current={active && !dialog ? "page" : undefined}
+      aria-haspopup={dialog ? "dialog" : undefined}
+      aria-expanded={dialog ? active : undefined}
       className={`flex h-7 items-center gap-2 rounded-control px-2 text-left text-body ${active ? "bg-canvas font-semibold" : "font-medium hover:bg-canvas"} ${FOCUS}`}
     >
       <span className="grid w-[18px] shrink-0 place-items-center">{icon}</span>

@@ -50,7 +50,8 @@ export function useTaskCreateDraft(
 
   const save = async (overrideText?: string) => {
     const text = (overrideText ?? composer.textRef.current).trim();
-    if (composer.busy || composer.voiceSending) return;
+    // The latest save sees voiceSending during the recording's own handoff.
+    if (composer.busy || (composer.voiceSending && overrideText === undefined)) return;
     if (!text) {
       composer.setStatus({ kind: "err", text: t("tasks.composerNeedsText") });
       return;

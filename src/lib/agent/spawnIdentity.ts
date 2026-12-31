@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 export type SpawnParentSelector = { conversationId: string } | { path: string } | null;
 
 export interface SpawnRequestIdentity {
+  startContext?: import("./startContext").StartContext;
   engine: string;
   cwd: string;
   model: string | null;

@@ -9,8 +9,8 @@ import { viewerReadTools, productionDomainDependencies, openPinnedTranscript, ty
 import { selectedConversationTarget } from "@/lib/mcp/selectedContextTarget";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { waitForStateLock } from "@/lib/state/lockWait";
-import { reportHeaderName } from "@/lib/projects/settings";
-import { projectHandle, voiceProjectName, voiceProjectRows } from "./projectNames";
+import { reportNameSpelling } from "@/lib/projects/settings";
+import { projectHandle, voiceProjectRows, voiceProjectSpelling } from "./projectNames";
 import { seatMessages, seatActions, newestSeatReply, type SeatActionRead } from "./seatTranscript";
 import type { MessagesPageSource } from "@/lib/session/messagesPage";
 import { boardSelection } from "@/lib/mcp/boardSelection";
@@ -128,18 +128,21 @@ export function createCompanionBoardReadPaths(dependencies: { domain?: ViewerMcp
       return selected?.project ?? null;
     },
     projects: () => directoryData().projects,
-    recipient: project => orchestratorSeatFor(project).active?.conversationId ?? null,
+    recipient(project) {
+      const seat = orchestratorSeatFor(project).active;
+      return seat?.conversationId ? { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch } : null;
+    },
     resolveProject(current, requested, seated = false) {
       if (!requested && !current) throw new Error("PROJECT_REQUIRED");
       const { directory, projects } = directoryData();
       const folded = requested?.trim().toLowerCase();
       const inView = current ? directory.canonical(current) : null;
-      if (inView && directory.labels.has(inView) && (!folded || [directory.labels.get(inView), reportHeaderName(inView, "en"), reportHeaderName(inView, "uk")].some(label => label?.trim().toLowerCase() === folded))) return inView;
+      if (inView && directory.labels.has(inView) && (!folded || [directory.labels.get(inView), reportNameSpelling(inView, "en"), reportNameSpelling(inView, "uk")].some(label => label?.trim().toLowerCase() === folded))) return inView;
       const handled = projects.filter(row => projectHandle(row.project) === requested);
       if (handled.length === 1) return handled[0].project;
-      const presented = voiceProjectRows(projects, current, true).filter(row => row.name.trim().toLowerCase() === folded && (!seated || row.orchestrator));
+      const presented = voiceProjectRows(projects, current, true, voiceProjectSpelling).filter(row => row.name.trim().toLowerCase() === folded && (!seated || row.orchestrator));
       if (presented.length === 1) return projects.find(row => projectHandle(row.project) === presented[0].handle)!.project;
-      const named = projects.filter(row => voiceProjectName(row).trim().toLowerCase() === folded);
+      const named = projects.filter(row => voiceProjectSpelling(row).trim().toLowerCase() === folded);
       const seats = named.filter(row => row.liveSeat);
       if (seats.length === 1) return seats[0].project;
       if (named.length === 1 && (!seated || named[0].liveSeat)) return named[0].project;

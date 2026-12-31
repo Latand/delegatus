@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { projectPage, seatRead, type VoiceSeat } from "./readCursors";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { canonicalProject } from "@/lib/projects/aliases";
 import type { PrototypeReviewRead } from "@/lib/prototypeReview/types";
@@ -16,7 +18,7 @@ export const VOICE_IMAGES = Symbol("voice prototype frames");
 export interface BoardReadPaths {
   call(name: string, args: Record<string, unknown>, redactText?: (text: string) => string): Promise<Record<string, unknown>>;
   projectFor(kind: "task" | "pipeline" | "conversation", id: string): Promise<string | null>;
-  recipient(project: string): string | null;
+  recipient(project: string): VoiceSeat;
   resolveProject(current: string | null, requested?: string, seated?: boolean): string;
   seatMessages?(project: string, args: Record<string, unknown>, redactText: (text: string) => string): Promise<SeatMessages>;
   seatActions?(project: string, args: Record<string, unknown>, redactText: (text: string) => string): Promise<SpeechReadResult>;
@@ -29,6 +31,7 @@ export interface BoardReadPaths {
 export interface SpeechReadResult {
   status?: string; code?: string; match?: string;
   speech: string; total?: number; shown?: number; more?: number | boolean; nextCursor?: string | null;
+  next_cursor?: string | null; read?: number;
   rows?: unknown[]; item?: unknown; truncated: boolean;
   partial?: true; omissions?: string[];
   repeated?: true; readSecondsAgo?: number;
@@ -82,13 +85,13 @@ function page(source: Record<string, unknown>, items: Record<string, unknown>[],
 /** Only this read allowlist reaches the backend. Project identities are
  * resolved by the server and every targeted record is fenced before reading. */
 export class CompanionBoardReads {
+  private readonly directSession = randomUUID();
   private readonly redactors = new WeakMap<readonly string[], (text: string) => string>();
   constructor(private readonly paths: BoardReadPaths) {}
   projects(): VoiceProject[] { return this.paths.projects?.() ?? []; }
   projectRows(current?: string | null, all = false) { return voiceProjectRows(this.projects(), current ? canonicalProject(current) : current, all); }
   resolveProject(current: string | null, requested?: string, seated = false) { return this.paths.resolveProject(current, requested, seated); }
-  async showMessage(current: string | null, requested: string | undefined, message: unknown, secrets: readonly string[] = NO_SECRETS) {
-    const project = this.resolveProject(current, requested, true);
+  async showMessage(project: string, message: unknown, secrets: readonly string[] = NO_SECRETS) {
     if (!this.paths.seatReply) throw new Error("TOOL_NOT_ALLOWED");
     return { project, ...await this.paths.seatReply(project, message, text => short(withoutCredentials(text, secrets), 1000000)) };
   }
@@ -104,23 +107,29 @@ export class CompanionBoardReads {
       ...(name === "conversation_messages" ? {roles:values.roles ?? ["user","assistant"]} : {}),
       ...(name === "search_transcripts" ? {order:values.order ?? "relevance",limit:6} : {}) };
   }
-  async call(current: string, name: string, args: Record<string, unknown>): Promise<SpeechReadResult> {
-    if (name === "list_projects") return this.read(current, name, this.normalize(current, name, args));
-    const project = this.resolveProject(current, typeof args.project === "string" ? args.project : undefined, name.startsWith("orchestrator_") || name === "get_orchestrator");
-    const normalized = this.normalize(project,name,args);
-    return this.read(project,name,normalized);
+  /** Resolve and authorize once, before either live ledger can answer. */
+  prepare(current: string | null, name: string, args: Record<string, unknown>, start: string, sessionId: string) {
+    const project = name === "list_projects" ? current ? canonicalProject(current) : "" : canonicalProject(this.resolveProject(current,
+      typeof args.project === "string" ? args.project : undefined, name.startsWith("orchestrator_") || name === "get_orchestrator"));
+    const normalized = this.normalize(project, name, args);
+    const seat = seatRead(project, canonicalProject(start), sessionId, name, normalized, () => this.paths.recipient(project));
+    const run = async (secrets: readonly string[] = NO_SECRETS) => {
+      const result = await this.read(project, name, seat?.input ?? normalized, secrets, sessionId, seat?.check);
+      return seat ? seat.output(result) : result;
+    };
+    return { normalized, seat, run };
   }
-  async read(project: string, name: string, args: Record<string, unknown>, secrets: readonly string[] = NO_SECRETS): Promise<SpeechReadResult> {
-    if (name === "list_projects") {
-      const items = cleanStrings(this.projectRows(project, args.all === true), text => clean(withoutCredentials(text, secrets)));
-      const kept: typeof items = [];
-      for (const row of items) { if (Buffer.byteLength(JSON.stringify([...kept, row])) > 3200) break; kept.push(row); }
-      return { rows: kept, total: items.length, more: kept.length < items.length, speech: short(`${items.length} projects. ${kept.map(row => row.name).join(", ")}`, 600), truncated: kept.length < items.length };
-    }
+  async call(current: string, name: string, args: Record<string, unknown>): Promise<SpeechReadResult> {
+    return this.prepare(current, name, args, current, this.directSession).run();
+  }
+  async read(project: string, name: string, args: Record<string, unknown>, secrets: readonly string[] = NO_SECRETS,
+    sessionId: string = this.directSession, checkSeat?: () => void): Promise<SpeechReadResult> {
+    if (name === "list_projects") return projectPage(sessionId, args, () => this.projects(), text => clean(withoutCredentials(text, secrets)));
     project = canonicalProject(project);
     const kind = (name === "agent_fleet" && args.pipelineId) || name === "get_pipeline" ? "pipeline" : name === "get_task" || name.includes("prototype") ? "task" : name === "conversation_messages" || (["agent_activity", "agent_fleet"].includes(name) && args.conversationId) ? "conversation" : null;
     const id = String(args[kind === "pipeline" ? "pipelineId" : kind === "task" ? "taskId" : "conversationId"] ?? "");
     if (kind && (id || !name.includes("prototype")) && canonicalProject(await this.paths.projectFor(kind,id) ?? "") !== project) throw new Error("PROJECT_REFUSED");
+    checkSeat?.();
     if (name === "read_prototype_review" || name === "view_prototype_frame") {
       if (!this.paths.prototypeTasks) throw new Error("TOOL_NOT_ALLOWED");
       const tasks = this.paths.prototypeTasks(project, id || undefined);

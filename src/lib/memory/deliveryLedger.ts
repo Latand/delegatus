@@ -31,6 +31,7 @@ export interface MemoryEngineStart {
   cwd: string;
   home?: string;
   env?: NodeJS.ProcessEnv;
+  captureContext?: boolean;
   /** Effective native-memory decision resolved by the launch policy. */
   nativeMemoryEnabled?: boolean;
   /** Fallback used by the native Claude spawn policy when home settings are absent. */
@@ -56,7 +57,11 @@ export interface MemoryDelivery {
   evidence?: import("./roleSelectionProvider").SelectionEvidence;
   engineMemory: { kind: "claude-index" | "codex-summary"; hash: string; bytes: number; loadedBytes: number }[];
 }
-export type MemoryDeliveryReceipt = { sequence: number; token: string };
+export type MemoryDeliveryReceipt = {
+  sequence: number;
+  token: string;
+  contextDelivery?: import("@/lib/agent/startContext").ContextDelivery;
+};
 const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
 async function optionalFile(file: string): Promise<Buffer | null> {
   try {
@@ -252,7 +257,9 @@ export async function recordMemoryDelivery(start: MemoryEngineStart, clean: bool
             }
             if (cutoff) { db.query("DELETE FROM deliveries WHERE sequence<=?").run(cutoff); collect(); }
             db.exec("COMMIT");
-            return { block: selection?.block, receipt: { sequence, token } };
+            return { block: selection?.block, receipt: { sequence, token,
+              ...(start.captureContext ? { contextDelivery: { rules: row.rules,
+                engineMemory: start.engine !== "antigravity" && !engineMemoryOff({ cleanMemory: clean }) && start.nativeMemoryEnabled !== false } } : {}) } };
           } catch (error) { db.exec("ROLLBACK"); throw error; }
         } finally { db.close(); }
       });

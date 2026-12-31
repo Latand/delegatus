@@ -31,7 +31,7 @@ import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
 import { loadTasksByIds, mutateTaskAppendAsync, readTaskAppendAnswer } from "@/lib/tasks/store";
 import { cleanWorkspaceName, workspaceNameKey } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
-import { workspaceCatalog } from "@/lib/team/workspaces";
+import { knownProjectRows } from "@/lib/team/workspaces";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { canonicalProject } from "./aliases";
@@ -234,7 +234,7 @@ async function planStart(input: ProjectStartCheckpoint["input"], source: Project
     const clean = cleanWorkspaceName(target.name);
     const nameKey = clean ? workspaceNameKey(clean) : "";
     if (!clean || !nameKey) throw new ProjectStartRefusal("INVALID_NAME", 400, "target.name");
-    if (workspaceCatalog().projects.some(row => {
+    if (knownProjectRows().some(row => {
       const name = cleanWorkspaceName(row.displayName);
       return name && workspaceNameKey(name) === nameKey;
     })) throw new ProjectStartRefusal("DUPLICATE_NAME");
@@ -245,7 +245,7 @@ async function planStart(input: ProjectStartCheckpoint["input"], source: Project
     if (folder.mode !== "reuse" && directory) throw new ProjectStartRefusal("DUPLICATE_PROJECT");
     originalProject = projectStartIdentity(root);
     if (canonicalProject(originalProject) !== originalProject
-      || workspaceCatalog().projects.some(row => row.project === originalProject)
+      || knownProjectRows().some(row => row.project === originalProject)
       || existingTeamStore()?.workspaceProjectRows().some(row => canonicalProject(row.project) === originalProject))
       throw new ProjectStartRefusal("DUPLICATE_PROJECT");
     if (folder.mode !== "reuse" && repositoryRootForPath(path.dirname(root))) throw new ProjectStartRefusal("PARENT_IN_REPOSITORY", 400);
@@ -534,7 +534,7 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
           }
           const displayName = cleanWorkspaceName(input.target.name);
           if (!displayName) throw new ProjectStartRefusal("INVALID_NAME", 400, "target.name");
-          const result = createManualProject(input.target.name, root, new Set(workspaceCatalog().projects.map(row => row.project)), {
+          const result = createManualProject(input.target.name, root, new Set(knownProjectRows().map(row => row.project)), {
             allowedRoots: suggestionRoots(), projectStart: { id: operationId, assertCurrent: assert,
               nameReservation: { scope: "global", key: workspaceNameKey(displayName) } },
           });

@@ -110,11 +110,12 @@ const OVERRIDES: Record<string, unknown> = {
   fetch: (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method ?? "GET").toUpperCase();
-    /* The seat status read itself, not the incumbent route below it
-       (`/api/orchestrator/seat/status`), which is somebody else's poll. */
+    // The conversation banner reads cross-project references separately.
+    // Count only requests for the project seat shared by the dock and board.
+    if (url === "/api/orchestrator/seat?scope=all") return Response.json({ all: seatBody().all });
     if (url.startsWith("/api/orchestrator/seat?")) {
       seatReads += 1;
-      return { ok: true, status: 200, json: async () => seatBody(), text: async () => "" };
+      return Response.json(seatBody());
     }
     if (url.startsWith("/api/board")) {
       if (method === "GET") {

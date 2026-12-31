@@ -12,6 +12,7 @@ import { spawnSync, type ChildProcess } from "node:child_process";
 
 import {
   buildFilesResponseInWorker,
+  runSeatSourceInWorker,
   drainFilesResponseWorker,
   FILES_PROJECTION_BUILD_TIMEOUT_MS,
   filesResponseWorkerPoolDiagnostics,
@@ -40,6 +41,10 @@ test("files response worker bundles without request-scoped spawn deferral", asyn
         build.onResolve({ filter: /(?:^|\/)spawnDeferral$/ }, () => {
           throw new Error("Request-scoped spawn deferral cannot enter the files response worker");
         });
+        // Resolve source aliases even in a stage checkout under the Git directory.
+        build.onResolve({ filter: /^@\// }, args => ({
+          path: Bun.resolveSync(path.resolve(import.meta.dir, "../..", args.path.slice(2)), import.meta.dir),
+        }));
         // Workers can use NextResponse; request-scoped after() is the boundary.
         build.onResolve({ filter: /^next\/server(?:\.js)?$/ }, args => ({ path: args.path, external: true }));
       },
@@ -758,6 +763,14 @@ test("a seat agenda that names the board the worker built needs no body, and any
   const agenda = (body: string, board?: { scope: string; etag: string }) => seatAgendaInWorker(body, "fixture", now, runtime, "conversation_fixture", undefined, board);
   try {
     const first = await build(1);
+    const phone = async (project = "fixture", boardScope = scope, lang: "en" | "uk" = "en", etag = first.etag) =>
+      JSON.parse((await runSeatSourceInWorker({ type: "phone-cards", etag, project, status: "blocked", boardScope, lang }, runtime)).body);
+    expect((await phone()).cards.map((row: { href: string }) => row.href).sort()).toEqual(["#task=task_first", "#task=task_second"]);
+    // The rows are written in the reader's language, whatever the worker's own is.
+    expect(JSON.stringify((await phone()).cards)).toContain("Wait for memory");
+    expect((await phone("fixture", scope, "uk")).cards[0].rows).not.toEqual((await phone()).cards[0].rows);
+    expect((await phone("foreign")).cards).toEqual([]);
+    expect(await phone("fixture", "e".repeat(40))).toBeNull();
     const expected = await agenda(first.body);
     expect(expected.asks.map(row => row.id).sort()).toEqual(["task_first", "task_second"]);
     // The body is unreadable here, so only the held board can have answered.
@@ -769,9 +782,12 @@ test("a seat agenda that names the board the worker built needs no body, and any
 
     const second = await build(2, first);
     expect(second.delta?.base).toBe(first.etag);
+    expect(await phone()).toBeNull();
+    expect((await phone("fixture", scope, "en", second.etag)).cards).toHaveLength(2);
     expect(await agenda("{unread", { scope, etag: second.etag })).toEqual(expected);
     // The replacement of a retired worker holds nothing: the body answers.
     await drainFilesResponseWorker("restart held board");
+    expect(await phone()).toBeNull();
     expect(await agenda(second.body, { scope, etag: second.etag })).toEqual(expected);
     // It holds the base but, without the request to, no board.
     const third = await buildFilesResponseInWorker({ ...request, url: "http://127.0.0.1/api/files?view=summary", deltaScope: scope }, runtime, second);

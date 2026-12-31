@@ -624,7 +624,7 @@ function publishFixture() {
   const requests: { request: CreatePipelineRequest; key: string }[] = [];
   const setting = { enabled: true, askBeforePublish: true, minChanges: 30, minGapHours: 12,
     updatedAt: "2026-10-12T00:00:00Z", setBy: { kind: "gateway" as const, project, conversationId: null, seatEpoch: null }, why: null };
-  const lanes: Record<string, ReturnType<ReleasePorts["pipeline"]>> = {
+  const lanes: Record<string, Awaited<ReturnType<ReleasePorts["pipeline"]>>> = {
     release: { state: "completed", merged: true, mergeBy: "auto-merge", declined: false, mergeCommit: commit, pr: 7 },
     publish: { state: "running", merged: false, declined: false },
   };

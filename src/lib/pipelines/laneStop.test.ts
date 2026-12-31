@@ -28,6 +28,7 @@ test("each producer's phrase names its class", () => {
     ["read-only stage review created a commit", "commit"],
     /* engine.ts publication park */
     ["publishing the passed stage: the pre-push hook refused the head. Fix it, then retry-stage.", "publish"],
+    ["publishing the skipped stage: the pre-push hook refused the head.", "publish"],
     /* projectBindings.ts */
     ["no allowed codex account has capacity for project project-a (allowed codex accounts: one, two); resetsAt=unknown", "capacity"],
     ["no allowed claude account is available for project project-a (project project-a allows no claude account)", "capacity"],

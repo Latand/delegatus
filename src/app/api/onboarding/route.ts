@@ -8,6 +8,7 @@ import { readOrchestratorSeatFile } from "@/lib/orchestrator/seats";
 import { loadPipelines } from "@/lib/pipelines/store";
 import { wslContext } from "@/lib/projects/wslEnvironment";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
+import { waitForStateLock } from "@/lib/state/lockWait";
 import { loadTasksForList } from "@/lib/tasks/store";
 
 export const runtime = "nodejs";
@@ -28,9 +29,12 @@ function existingInstall(): boolean {
     host's system rides along for the Accounts step, whose rows differ on Windows. */
 export async function GET(): Promise<NextResponse> {
   try {
-    const checkIntervalMs = seatTickPolicy()?.checkIntervalMs ?? DEFAULT_SEAT_TICK_POLICY.checkIntervalMs;
-    return NextResponse.json({
+    const { checkIntervalMs, marker } = await waitForStateLock("onboarding.read", () => ({
+      checkIntervalMs: seatTickPolicy()?.checkIntervalMs ?? DEFAULT_SEAT_TICK_POLICY.checkIntervalMs,
       marker: resolveOnboardingMarker(existingInstall),
+    }), { waitMs: 2_000 });
+    return NextResponse.json({
+      marker,
       legacyState: usesLinkedLegacyState(),
       seatTickCheckMinutes: Math.round(checkIntervalMs / 60_000),
       hostPlatform: process.platform,

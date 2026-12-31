@@ -5,10 +5,11 @@ import { useEffect, useRef, useState } from "react";
 import type { TelegramConnectionState } from "@/hooks/useTelegramConnection";
 import type { TelegramReportsState } from "@/hooks/useTelegramReports";
 import { type TFunction, useLocale } from "@/lib/i18n";
-import type { TelegramErrorCode, TelegramPhase, TelegramStatusPayload } from "@/lib/telegram/contracts";
+import type { TelegramErrorCode, TelegramStatusPayload } from "@/lib/telegram/contracts";
 
 import { Loader2, Trash2 } from "./icons";
 import { ActionButton, ConfirmingAction } from "./TelegramControls";
+import { phaseColor, statusKey } from "./telegramPhase";
 import { TelegramReportsSection } from "./TelegramReports";
 
 /*
@@ -16,12 +17,6 @@ import { TelegramReportsSection } from "./TelegramReports";
  * and password, sign-out. The phone draws it in the panel its accounts screen
  * opens (`TelegramConnect.tsx`), the desktop as a page of Settings → Telegram.
  */
-
-/* Every phase has a `telegram.status.<phase>` message in both dictionaries
-   (proven by the render tests), so the key is derived rather than tabulated. */
-export function statusKey(phase: TelegramPhase): Parameters<TFunction>[0] {
-  return `telegram.status.${phase}` as Parameters<TFunction>[0];
-}
 
 export function telegramErrKey(code: TelegramErrorCode): Parameters<TFunction>[0] {
   const known: Record<TelegramErrorCode, Parameters<TFunction>[0]> = {
@@ -61,13 +56,6 @@ export function telegramNeedsCredentials(status: TelegramStatusPayload | null): 
     || (status.phase === "error" && status.error?.code === "credentials_missing");
 }
 
-export function phaseColor(phase: TelegramPhase): string {
-  if (phase === "connected") return "var(--color-success)";
-  if (phase === "expired") return "var(--color-warning)";
-  if (phase === "error") return "var(--color-danger)";
-  if (phase === "disconnected") return "transparent";
-  return "var(--color-accent)";
-}
 
 /** Derived polite announcement — changes exactly on the phase transition, so
     no effect and no mount-time announcement (the ClaudeLoginRow pattern). */

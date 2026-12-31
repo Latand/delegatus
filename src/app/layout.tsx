@@ -3,6 +3,7 @@ import "./globals.css";
 import { PRODUCT_NAME } from "@/lib/brand";
 
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
+import { LanguageFailure } from "@/components/LanguageGate";
 import { TeamSessionGuard } from "@/components/team/TeamSessionGuard";
 import { ROLE_FRAME_BOOT_SCRIPT } from "@/lib/roleFrames";
 import { EARLY_READER_BOOT_SCRIPT } from "@/lib/client/earlyReader";
@@ -48,6 +49,7 @@ export default function RootLayout({
       <body className="h-dvh overflow-hidden font-sans text-[15px]">
         {children}
         <TeamSessionGuard />
+        <LanguageFailure />
       </body>
     </html>
   );

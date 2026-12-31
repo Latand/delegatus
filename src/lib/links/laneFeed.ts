@@ -7,6 +7,7 @@
  */
 import { summarizePipeline } from "@/components/kanban/pipelineSummary";
 import { pipelineMovedAtMs, stageFindings } from "@/lib/pipelines/laneReads";
+import { laneHasUnpublishedChanges } from "@/lib/pipelines/taskFinish";
 import { stageIdentity } from "@/components/kanban/stageIdentity";
 import { MAX_PIPELINE_STAGES, MAX_STAGE_REPORT_FINDINGS } from "@/lib/pipelines/limits";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -20,7 +21,7 @@ export type LaneStage = {
   f?: { to: string; max: number; u: number };
   fc?: number; e?: string; m?: string;
 };
-export type LaneRow = { k: string; p: string; tk: string[]; s: LaneState; at: number; g: LaneStage[] };
+export type LaneRow = { k: string; p: string; tk: string[]; s: LaneState; at: number; g: LaneStage[]; unpublished?: 1 };
 
 export const MAX_LANE_ROW_BYTES = 4_096;
 export const MAX_LANES_PER_TASK = 3;
@@ -70,6 +71,7 @@ function encodeLane(pipeline: Pipeline, project: string, taskIds: string[]): Lan
     };
   });
   const row: LaneRow = { k: `l:${pipeline.id}`, p: project, tk: taskIds, s: pipeline.state as LaneState, at, g };
+  if (laneHasUnpublishedChanges(pipeline)) row.unpublished = 1;
   return bytes(row) > MAX_LANE_ROW_BYTES ? null : row;
 }
 
@@ -113,6 +115,7 @@ export function decodeLaneRow(value: unknown, projects: ReadonlySet<string>): La
   if (!isLaneKey(row.k) || typeof row.p !== "string" || !PROJECT.test(row.p) || !projects.has(row.p)) return null;
   if (!Array.isArray(row.tk) || !within(row.tk.length, 1, 4) || !row.tk.every((id) => typeof id === "string" && TASK_ID.test(id))) return null;
   if (typeof row.s !== "string" || !LANE_STATES.has(row.s) || !Number.isSafeInteger(row.at) || (row.at as number) < 0) return null;
+  if (row.unpublished !== undefined && (row.unpublished !== 1 || row.s !== "completed")) return null;
   if (!Array.isArray(row.g) || !within(row.g.length, 1, MAX_PIPELINE_STAGES)) return null;
   const stages = row.g as Record<string, unknown>[];
   if (!stages.every((stage) => stage && typeof stage === "object" && !Array.isArray(stage) && typeof stage.id === "string" && STAGE_ID.test(stage.id))) return null;
@@ -140,5 +143,6 @@ export function decodeLaneRow(value: unknown, projects: ReadonlySet<string>): La
       ...(stage.e !== undefined ? { e: stage.e as string } : {}), ...(stage.m !== undefined ? { m: stage.m as string } : {}),
     });
   }
-  return { k: row.k, p: row.p, tk: [...row.tk as string[]], s: row.s as LaneState, at: row.at as number, g };
+  return { k: row.k, p: row.p, tk: [...row.tk as string[]], s: row.s as LaneState, at: row.at as number, g,
+    ...(row.unpublished === 1 ? { unpublished: 1 as const } : {}) };
 }

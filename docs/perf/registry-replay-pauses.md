@@ -100,3 +100,83 @@ reloads.
 The median longest span fell from 69.01 to 8.19 ms. Median elapsed time
 went from 70.40 to 64.89 ms, with one slower pair. The benchmark measures
 how long this path occupies the loop. Production impact remains unmeasured.
+
+## Heap growth with 60 streaming hosts
+
+On 28 December 2026 (04:59–05:11 UTC), the workload reproduced heap growth
+on both sides of #5621. On `1e563a9c9f`, which skipped fsync for plain deltas,
+four three-round intervals grew by 51.2–52.4 MB per round. With ordered
+asynchronous ledger sync (`837a28ff65`), the range was 51.5–52.4 MB. On the latter
+release one interval went from 210.2 to 367.5 MB and back to 211.8 MB at
+full GC. This growth predates the ledger change. The earlier releases
+made 60 implicit snapshot calls for host entries as well as the periodic
+read. The base for the comparison below already reads host entries by key.
+
+### Measuring the contribution of the periodic read
+
+Use the script from `1e7ab6990a` in a fresh isolated test checkout of each
+revision. Run on Bun 1.4.0 with two CPUs per job. Keep stderr for the
+collection log. The historical comparison ran twice per release in reversed
+order with the first command. The second command runs the controlled
+comparison on `98c7d11ea0` and `1e7ab6990a`.
+
+```sh
+BUN_JSC_logGC=true bun scripts/benchmark-host-heap.ts --steady --attribute
+BUN_JSC_logGC=true bun scripts/benchmark-host-heap.ts --steady --attribute --keyed-control
+```
+
+The registry starts with 39,000 conversations, 42,000 receipts, 76,000
+deliveries and 86,000 operation owners plus the fixture. Every round has
+480 events, 60 status changes and claimed host writes, one delivery and
+one check of its outcome. Rounds 1–13 sample the running heap, with full
+collections after rounds 1, 7 and 13. Bun can report the same last-collection
+size on both sides of a read even as the read allocates.
+
+Rounds 14–16 and 17–19 add young collections after host work, after
+delivery writes and after the read and its event-loop turn. Each block
+starts and ends at a full collection. Check for zero `FullCollection`
+starts between the first `begin round` and last `end round` of each block.
+For each valid block divide the last `heap` minus the first `startHeap`
+by three. Subtract the second block's rate from the first to isolate the
+incremental heap surviving young collections. The control checks the same
+delivery and operation by key and asserts zero snapshot calls. Whole-block
+subtraction includes work that finishes after the read returns.
+
+| Pair in start order | Revision | Snapshot MB/round | Keyed MB/round | Increment MB/round |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Base | 51.11 | 15.97 | 35.13 |
+| 1 | Changed | 27.55 | 16.04 | 11.50 |
+| 2 | Changed | 28.94 | 15.86 | 13.08 |
+| 2 | Base | 52.31 | 15.87 | 36.44 |
+| 3 | Base | 51.92 | 15.75 | 36.17 |
+| 3 | Changed | 27.39 | 15.84 | 11.55 |
+
+All 24 blocks across 12 processes had young collections and zero intervening
+full collections. A separate pair kept the periodic read in both blocks to
+check for drift. The two rates were 50.77 and 51.88 MB per round on the base,
+28.05 and 27.66 on the changed version. Running the second block later
+cannot by itself explain the drop to 16 MB with the keyed lookup.
+
+Across the three controlled pairs, the median increment fell from 36.17
+to 11.55 MB per round (3.13×). Median whole-round growth fell from 51.92
+to 27.55 MB. The control still produced about 16 MB per round.
+Full GC after round 16 brought the base
+back to 210.0–211.2 MB and the changed version to 200.0–202.8 MB.
+In rounds 2–13 of those six processes the median synchronous read took
+392 ms before and 151 ms after, with maxima of 651 and 251 ms. These
+are shared-runner observations. One-minute load at job start ranged
+from 14.76 to 27.48.
+
+The periodic read rebuilds the immutable view in
+`src/lib/agent/sqliteRegistryStore.ts`. On settlement, `rememberReadOnlySteps`
+copied version indexes for the delivery and its owner. `AppendedVersions`
+shares their unchanged prefix and copies up to 512 new entries. The next
+addition beyond the limit, a removal, a replacement or an earlier insertion
+rebuilds the index. `RegistryReaderViews.collectionSteps` freezes freshly
+ordered replay records in place and reuses a private row map when every
+key is still present. Previously returned views retain their own values.
+
+This measures the rate at which the isolated workload accumulates
+collectible bytes. The base also returned to a stable heap after full GC.
+Measuring the production effect requires comparing similar uptime, host
+counts and traffic after deployment.

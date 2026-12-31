@@ -19,7 +19,7 @@ import { ENGINE_MODELS, listedModels, modelDisplayName } from "@/lib/agent/model
 import type { AgentModelOption } from "@/lib/agent/models";
 import type { CopilotModelEntry } from "@/lib/agent/copilotModels";
 import { requestFilesRefresh } from "@/lib/filesEvents";
-import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
+import { useLocale, type TFunction } from "@/lib/i18n";
 import type { RuntimeSettingsCapability } from "@/lib/runtime/contracts";
 import type { FileEntry, RateLimitState } from "@/lib/types";
 
@@ -27,6 +27,7 @@ import { accountWeeklyLeft, WeeklyColumn, weeklyLeftAria, weeklyLeftHint, type W
 import type { StripSurface } from "./agentCapabilities";
 import type { SendMenuAction } from "./ComposerBar";
 import { speedRefusalText, ULTRA_TIER, ultraRowOf, useCodexTierOffer, type UltraRow } from "./codexTierOffer";
+import { reasoningTierLabel } from "./reasoningTier";
 import { EffortScale } from "./EffortPills";
 import { EngineMark } from "./EngineMark";
 import { browserPipelinePorts } from "./kanban/pipelinePorts";
@@ -93,23 +94,6 @@ function readBrowserProfileRollback(file: FileEntry): BrowserProfileRollback | n
 
 function writeBrowserProfileRollback(file: FileEntry, rollback: BrowserProfileRollback): void {
   try { localStorage.setItem(phaseRollbackKey(file), JSON.stringify(rollback)); } catch { /* best-effort browser recovery */ }
-}
-
-const REASONING_TIER_KEYS: Record<string, MessageKey> = {
-  minimal: "reasoningTier.minimal",
-  low: "reasoningTier.low",
-  medium: "reasoningTier.medium",
-  high: "reasoningTier.high",
-  xhigh: "reasoningTier.xhigh",
-  max: "reasoningTier.max",
-  ultra: "reasoningTier.ultra",
-};
-
-/** Standalone menu label for a reasoning tier (Light/Medium/…); falls back to
-    the raw CLI token for an unknown tier so it stays visible. */
-export function reasoningTierLabel(t: TFunction, tier: string): string {
-  const key = REASONING_TIER_KEYS[tier];
-  return key ? t(key) : tier;
 }
 
 /** A speed row's choice: Standard, Fast (the priority tier) or Ultra (ultrafast). */

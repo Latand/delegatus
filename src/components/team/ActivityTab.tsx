@@ -3,7 +3,7 @@
 import { Send } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { isOpaqueProjectKey, projectDisplayName } from "@/lib/displayNames";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import type { MemberSummary, TeamEvent, TeamView } from "@/lib/team/contract";
 
@@ -75,8 +75,7 @@ function subjectHref(event: TeamEvent): string | null {
 }
 
 function projectName(project: string, t: TFunction, names?: Record<string, string>): string {
-  if (names?.[project]) return names[project]!;
-  return isOpaqueProjectKey(project) ? t("activity.unnamedProject") : projectDisplayName(project);
+  return projectLabel(t, project, names?.[project]);
 }
 
 export function ActivityTab({ view }: { view: TeamView }) {

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { isImageInput } from "./docker-image-scope.cjs";
 import { workflowEntries } from "./ci-platform-scope";
+import { laneGuarded } from "./workflow-lane-guard.fixture";
 const root = path.resolve(import.meta.dir, "..");
 function read(name: string) {
   return Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows", name), "utf8")) as {
@@ -31,10 +32,10 @@ test("Docker publishing stays on main and tags; PR scope admits image inputs and
   // Admission moved from GitHub's truncated paths filter to the complete diff.
   expect(docker.on).toHaveProperty("pull_request");
   expect(docker.on.pull_request?.paths).toBeUndefined();
-  expect(docker.jobs.scope?.if).toBe("github.event_name == 'pull_request'");
+  expect(docker.jobs.scope?.if).toBe(laneGuarded("github.event_name == 'pull_request'"));
   expect(docker.jobs.scope?.steps?.[1]?.run).toBe('node scripts/docker-image-scope.cjs "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"');
   expect(docker.jobs.build?.needs).toBe("scope");
-  expect(docker.jobs.build?.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}");
+  expect(docker.jobs.build?.if).toBe(laneGuarded("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}"));
   for (const file of ["Dockerfile", ".dockerignore", "package.json", "bun.lock", "patches/dependency.patch", "src/runtime-host/main.ts", "src/app/page.tsx", "public/icon.svg", "bin/cli.mjs", "scripts/published-image-entrypoint.sh", "scripts/build-mcp.ts", "vendor/connector/index.js", "landing/site/demo/taskIcons.json", "scripts/demo-capture-browser.cjs", ".env.production", ".postcssrc.json", ".github/workflows/docker-image.yml", "scripts/local-gate.ts"]) expect(isImageInput(file), file).toBeTrue();
   for (const file of ["CONTRIBUTING.md", "docs/guide.md", ".githooks/pre-commit"]) expect(isImageInput(file), file).toBeFalse();
   const imageRecipe = readFileSync(path.join(root, "Dockerfile"), "utf8");

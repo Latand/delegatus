@@ -59,6 +59,8 @@ interface HttpHostConfig {
 }
 
 interface HttpHostControl {
+  holdClaim?: boolean;
+  recoveryClockOffset?: number;
   /** `respond`: answer normally. `hold`: run the handler, write the accepted
       marker, then wait for the release file before answering. `lose`: run the
       handler, write the accepted marker, never answer. `hold-before`: write the
@@ -113,6 +115,19 @@ async function runHttpHost(configPath: string): Promise<void> {
   const marker = (name: string): void => {
     fs.writeFileSync(path.join(config.markerDir, name), String(Date.now()));
   };
+  // Pause only after SQLite has committed and released the claim writer.
+  const claim = SqliteMcpReceiptStore.prototype.claim;
+  SqliteMcpReceiptStore.prototype.claim = function (...args) {
+    const result = claim.apply(this, args);
+    if (result.kind === "fresh" && args[3]?.toolName === "spawn_agent" && control().holdClaim) {
+      marker("claimed");
+      waitForFixtureFile(path.join(config.markerDir, "dispatch"));
+    }
+    return result;
+  };
+  // Keep the receiver's time, transport deadlines and dispatch ID intact.
+  const { productionDomainDependencies } = await import("./bindings");
+  productionDomainDependencies.spawnAdmissionNow = () => Date.now() + (control().recoveryClockOffset ?? 0);
   /* The execution barrier: an admitted request's effect waits here until the
      test releases execution. Runs off the request path so a held effect never
      blocks the response or the next request. */
@@ -250,6 +265,7 @@ async function runHttpHost(configPath: string): Promise<void> {
       if (current.admission !== "hold-effect") await Promise.all(pendingSpawnWork);
       const answerBody = await response.text();
       fs.appendFileSync(config.responsesPath, `${JSON.stringify({ pathname: url.pathname, status: response.status, body: answerBody })}\n`);
+      if (current.mode === "hold-before") marker("answered");
       if (current.replacedAnswer) {
         marker("accepted");
         return Response.json(current.replacedAnswer);

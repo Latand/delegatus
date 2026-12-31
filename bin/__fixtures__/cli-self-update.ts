@@ -1,10 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
+import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { afterAll, afterEach, expect } from "bun:test";
-import { captureProcessIdentity } from "../../src/lib/processIdentity";
+import { captureProcessIdentity, type ProcessIdentity } from "../../src/lib/processIdentity";
 import { readStartIdentity } from "../../src/lib/selfUpdate/pid";
 import { ownFixtureTree, stopFixtureIdentity, stopFixtureProcess } from "../../src/lib/testing/fixtureProcess";
 
@@ -43,6 +44,23 @@ function recordFixtureProcess(pid) {
 
 export function stopFixtureLauncher(child: ReturnType<typeof spawn>): Promise<void> {
   return stopFixtureProcess(child, 8_000, 2_000);
+}
+
+export function recordFixtureAgent(
+  state: string,
+  engine: "codex" | "claude",
+  identity: ProcessIdentity,
+  installId?: string,
+  supportProcesses?: ProcessIdentity[],
+): void {
+  const db = new Database(path.join(state, "agent-registry.sqlite"));
+  try {
+    db.exec("CREATE TABLE IF NOT EXISTS registry_rows (collection TEXT, row_key TEXT, value_json TEXT, row_order INTEGER, PRIMARY KEY(collection, row_key))");
+    const key = { engine, sessionId: `fixture-${identity.pid}` };
+    const structuredHost = { kind: engine === "codex" ? "codex-app-server" : "claude-broker", process: identity, installId, supportProcesses };
+    db.query("INSERT INTO registry_rows VALUES ('entries', ?, ?, ?)").run(`${engine}:${key.sessionId}`,
+      JSON.stringify({ key, status: "live", host: null, structuredHost }), identity.pid);
+  } finally { db.close(); }
 }
 
 async function stopRecordedFixtureProcess(pid: number, startIdentity: string): Promise<void> {
@@ -192,7 +210,7 @@ export function install(options: { oldSupervisor?: boolean; oldServerRuntime?: b
   for (const dir of [path.join(checkout, "bin"), path.join(checkout, "node_modules", ".bin"), path.join(checkout, "dist"), home, state, cache, path.join(root, "tmp")]) {
     mkdirSync(dir, { recursive: true });
   }
-  for (const name of ["cli.mjs", "install-cpu-placement.mjs", "service-priority.mjs", "service-manager.mjs", "launcher-inherited-children.mjs", "telemetry-notice.mjs", "agent-binaries.mjs", "server-runtime.mjs", "tailscale.mjs", "self-update-supervisor.mjs", "appDir.mjs", "envAlias.mjs", "legacySystemd.mjs", "internalService.mjs", "skillLinks.mjs", "oomPolicy.mjs", "launcher-relaunch.mjs", "launcher-deadline.mjs", "launcher-rollback-guard.mjs", "launcher-adoption.mjs", "launcher-lock.mjs", "telegram-connector-retire.mjs", "viewer-helpers-retire.mjs", "launcher-service-proof.mjs", "windows-process-identity.mjs", "viewerGateKey.mjs", "darwin-process-identity.mjs", "launcher-credentials.mjs"]) {
+  for (const name of ["cli.mjs", "stop-all.mjs", "install-cpu-placement.mjs", "service-priority.mjs", "service-manager.mjs", "launcher-inherited-children.mjs", "telemetry-notice.mjs", "agent-binaries.mjs", "server-runtime.mjs", "tailscale.mjs", "self-update-supervisor.mjs", "appDir.mjs", "envAlias.mjs", "legacySystemd.mjs", "internalService.mjs", "skillLinks.mjs", "oomPolicy.mjs", "launcher-relaunch.mjs", "launcher-deadline.mjs", "launcher-rollback-guard.mjs", "launcher-adoption.mjs", "launcher-lock.mjs", "telegram-connector-retire.mjs", "viewer-helpers-retire.mjs", "launcher-service-proof.mjs", "windows-process-identity.mjs", "viewerGateKey.mjs", "darwin-process-identity.mjs", "launcher-credentials.mjs", "restart-intent.mjs"]) {
     copyFileSync(path.resolve("bin", name), path.join(checkout, "bin", name));
   }
   if (options.recordRollbackGuards && process.platform === "linux") {

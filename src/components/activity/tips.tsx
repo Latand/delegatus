@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 
 import type { DayActivity, HourActivity } from "@/lib/activity/method";
 import type { ActivityResponse } from "@/lib/activity/report";
+import { projectLabel } from "@/lib/displayNames";
 import type { Locale, TFunction } from "@/lib/i18n";
 
 import { agentParts, agentText, approxAtLeast, approxText, clockText, dayLong, hostName, hoursText, minutesText, nameList } from "./format";
@@ -44,7 +45,7 @@ export function DayTip({ day, context }: { day: DayActivity; context: TipContext
   const reported = day.projects.filter((entry) => entry.humanHours > 0);
   const list: ReactNode[] = [];
   /* The day's reported hours per project: what the daily report copies. */
-  if (reported.length && !unread) list.push(<Items items={reported.map((entry) => `${names.get(entry.project) ?? entry.project ?? ""} ${hoursText(entry.humanHours, locale, t)}`)} />);
+  if (reported.length && !unread) list.push(<Items items={reported.map((entry) => `${names.get(entry.project) ?? (entry.project ? projectLabel(t, entry.project) : "")} ${hoursText(entry.humanHours, locale, t)}`)} />);
   if (flagged) list.push(t("activity.tip.missing"));
   else if (lower) list.push(t("activity.tip.lower", { host: nameList(day.coverage.missingHosts.map((host) => hostName(host, data.coverage.hosts, t)), t) }));
   /* Agent turns a host did not send: the day's agent time is a lower bound. */

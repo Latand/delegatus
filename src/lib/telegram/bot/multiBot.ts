@@ -5,6 +5,7 @@ import { TELEGRAM_BOT_ERROR_TEXT, type TelegramBotRefusal, type TelegramChatBot,
 import { scrubTelegramDiagnostic } from "./diagnostics";
 import { adaptTelegramLinks } from "./plainText";
 import { TelegramBotError, sendFailure } from "./errors";
+import { PERSON_BLOCKED_BOT, PERSON_NEVER_STARTED } from "./postingRule";
 import { outboundState, releaseUnsentClaim, type PublicationTarget } from "./outbound";
 import type { ChatRow, TelegramBotStore } from "./store";
 import type { BotCallResult, BotTransport } from "./transport";
@@ -230,6 +231,16 @@ export class BotSelector {
     });
   }
 
+  /** Whether the person is known to have blocked the bot. Only this bot's own
+      updates say so, and only they take it back once the person presses Start
+      again. While another program holds the updates the stored status can be
+      stale, so Telegram is asked instead. */
+  private blockedByPerson(chat: ChatRow): boolean {
+    if (chat.type !== "private" || (chat.botStatus !== "kicked" && chat.botStatus !== "left")) return false;
+    const receiving = this.store.bot()?.receiving;
+    return receiving !== "webhook_elsewhere" && receiving !== "another_reader";
+  }
+
   /** Snapshots use the store's existing read connection; never call Telegram. */
   view(db: Database, chat: ChatRow, bots: PostingBot[]) {
     const saved = db.query<{ assigned_bot: string | null; last_delivery: string | null }, [string]>("SELECT assigned_bot, last_delivery FROM chats WHERE chat_id=?").get(chat.chatId)!;
@@ -238,7 +249,7 @@ export class BotSelector {
     const views: TelegramChatBot[] = bots.filter(b => chat.type !== "private" || b.receiving).map(b => {
       const m = pairs.get(b.id);
       const fresh = m && Date.parse(m.expiresAt) > this.now().getTime();
-      const privateMember = chat.botStatus !== "kicked" && chat.botStatus !== "left";
+      const privateMember = chat.type === "private" ? !this.blockedByPerson(chat) : chat.botStatus !== "kicked" && chat.botStatus !== "left";
       return { ...publicBot(b), assigned: b.id === saved.assigned_bot,
         member: chat.type === "private" ? privateMember : fresh ? m.member : !m && b.receiving ? privateMember : null,
         status: m?.status ?? (b.receiving ? chat.botStatus : null),
@@ -393,7 +404,7 @@ export class BotSelector {
         if (!result.ok) {
           if (result.kind === "network_failed" || result.kind === "timed_out") await delivery("uncertain");
           else {
-            const error = sendFailure(result);
+            const error = sendFailure(result, chat.type);
             await record(selected, error, "send");
             if (!selected.clone && mayFallback(result, error.code)) await refreshRefusal(selected, result, error);
             await delivery("refused");
@@ -479,8 +490,8 @@ export class BotSelector {
         const membership = candidate.checked ? candidate.membership ?? null : bot.tokenState === "rejected" ? null
           : await this.check(bot, chat, chat.type === "private", capability);
         const dispatchChat = this.store.chat(chat.chatId) ?? chat;
-        if (dispatchChat.type === "private" && bot.receiving && (dispatchChat.botStatus === "kicked" || dispatchChat.botStatus === "left")) {
-          await record(bot, new TelegramBotError("bot_not_in_chat", "the receiving bot was removed from this private chat"), "check");
+        if (bot.receiving && this.blockedByPerson(dispatchChat)) {
+          await record(bot, new TelegramBotError("bot_not_in_chat", PERSON_BLOCKED_BOT), "check");
           continue;
         }
         if (!candidate.checked && chat.type !== "private" && bot.tokenState !== "rejected" && membership?.[capability] == null) {
@@ -523,8 +534,8 @@ export class BotSelector {
             .run(bot.id, JSON.stringify(publicBot(bot)), bot.clone ? cloneSenderIdentity(bot.clone) : null, caller, key);
         });
         const finalChat = this.store.chat(chat.chatId) ?? chat;
-        if (finalChat.type === "private" && bot.receiving && (finalChat.botStatus === "kicked" || finalChat.botStatus === "left")) {
-          const error = new TelegramBotError("bot_not_in_chat", "the receiving bot was removed from this private chat");
+        if (bot.receiving && this.blockedByPerson(finalChat)) {
+          const error = new TelegramBotError("bot_not_in_chat", PERSON_BLOCKED_BOT);
           await record(bot, error, "check");
           continue;
         }
@@ -551,7 +562,7 @@ export class BotSelector {
         if (resumeOpen && !resumeProvesUnsent(result)) throw await resumeUnsettled(resumeRefusal(result), result);
         resumeOpen = false;
         if (result.migrateToChatId) { retryBot = bot.id; return result; }
-        const error = sendFailure(result);
+        const error = sendFailure(result, chat.type);
         if (!mayFallback(result, error.code)) {
           await record(bot, error, "send");
           await delivery("refused");
@@ -572,6 +583,9 @@ export class BotSelector {
             `The paired clone "${route.name.slice(0, 128)}" ${reason}.`), "check");
       }
       let first: BotAttempt | undefined = attempts[0];
+      // In a private chat the person's side outranks a clone's refusal: it is
+      // what stops the post, and nobody but the person can change it.
+      if (chat.type === "private") first = attempts.find(a => a.reason === PERSON_NEVER_STARTED || a.reason === PERSON_BLOCKED_BOT) ?? first;
       // Surface the clone's file refusal after local file senders are exhausted.
       if (capability !== "canPost" && chat.type !== "private" && this.clones && (!authority?.senderId || authority.senderId.startsWith("clone:"))) {
         const route = await this.clones.route(chat.chatId, { discoverFileCapabilities: true });

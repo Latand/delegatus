@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { agentStartupMessage } from "../../../bin/agent-binaries.mjs";
+import { SUPPORTED_CODEX_VERSIONS } from "../accounts/codexVersions";
 import { AGENT_INSTALL_COMMANDS, AGENT_INSTALL_COMMANDS_POWERSHELL, ANTIGRAVITY_INSTALL_COMMAND, agentInstallCommand, hostPlatformOf } from "./agentInstallCommands";
 
 /* The Accounts step and `delegatus start` offer one set of commands. With no
@@ -17,7 +18,10 @@ for (const lang of ["en", "uk"] as const) {
 test("a command's break points join back to the exact command that is copied", () => {
   for (const { command, segments } of [...Object.values(AGENT_INSTALL_COMMANDS), ANTIGRAVITY_INSTALL_COMMAND]) {
     expect(segments.join("")).toBe(command);
-    /* Breaks only after the flags and after slashes: https:// and the pipe stay whole. */
+    if (command === AGENT_INSTALL_COMMANDS.codex.command) {
+      expect(segments.at(-1)).toBe(`--release ${SUPPORTED_CODEX_VERSIONS[0]}`);
+      continue;
+    }
     for (const segment of segments.slice(0, -1)) expect(segment.endsWith("/") || segment.endsWith("-fsSL ")).toBe(true);
     expect(segments.some((segment) => segment.includes("https://"))).toBe(true);
     expect(segments.at(-1)).toMatch(/^install\.sh \| (bash|sh)$/);

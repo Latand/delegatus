@@ -62,6 +62,7 @@ function applyEnding(cloud: CloudStageAttempt, unsaved: UnsavedSubmission): bool
       cloud.phase = "polling";
       cloud.nextPollAt = outcome.nextPollAt;
       cloud.deadlineAt = outcome.deadlineAt;
+      if (outcome.limitMinutes !== undefined) cloud.limitMinutes = outcome.limitMinutes;
       delete cloud.error;
     }
     return true;

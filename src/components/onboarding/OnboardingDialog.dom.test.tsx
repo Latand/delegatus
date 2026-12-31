@@ -604,9 +604,15 @@ test("#2166: the Project step offers repositories without preselecting the curre
   expect(host.querySelector("[data-onboarding-project=repo-todo]")?.getAttribute("aria-checked")).toBe("false");
   expect(host.textContent).toContain("12 conversations");
   expect(host.textContent).toContain("1 conversation");
+  const next = host.querySelector<HTMLButtonElement>("[data-onboarding-primary]")!;
+  expect(next.disabled).toBe(true);
   expect(host.querySelector("[data-create-project-form]")).toBeNull();
   flushSync(() => (host.querySelector("[data-onboarding-project-other]") as HTMLElement).click());
   expect(host.querySelector("[data-create-project-form]")).not.toBeNull();
+  flushSync(() => (rows[1] as HTMLButtonElement).click());
+  expect(next.disabled).toBe(false);
+  flushSync(() => next.click());
+  expect(currentOf(host)).toBe("orchestrator");
   flushSync(() => root.unmount());
 
   /* With no listed project the form is already open. */
@@ -652,18 +658,23 @@ test("the Project step: Continue with a name typed creates the project and moves
   host.remove();
 });
 
-test("the Project step: a refused create keeps the guide on the step, and Continue with no name still skips ahead", async () => {
+test("the Project step: an empty name or a refused create keeps the guide on the step", async () => {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
   flushSync(() => root.render(<OnboardingDialog mode="guide" initialStep="project" marker={null} projects={[]} onClose={() => {}} onCreateProject={async () => ({ ok: false, code: "NO_FREE_FOLDER" })} />));
+  const next = host.querySelector<HTMLButtonElement>("[data-onboarding-primary]")!;
+  expect(next.disabled).toBe(true);
+  await typeName(host, "   ");
+  expect(next.disabled).toBe(true);
   await typeName(host, "PR GRAM");
   flushSync(() => (host.querySelector("[data-onboarding-primary]") as HTMLElement).click());
   await until(() => Boolean(host.querySelector("[data-create-project-form] [role=alert]")));
   expect(onProjectStep(host)).toBe(true);
   await typeName(host, "");
-  flushSync(() => (host.querySelector("[data-onboarding-primary]") as HTMLElement).click());
-  expect(onProjectStep(host)).toBe(false);
+  expect(next.disabled).toBe(true);
+  flushSync(() => next.click());
+  expect(onProjectStep(host)).toBe(true);
   flushSync(() => root.unmount());
   host.remove();
 });
@@ -839,7 +850,7 @@ test("the orchestrator step with no engine claims no runtime: the Runs on row na
   const named = () => host.querySelector("[data-onboarding-orchestrator-no-engine]");
   const occurrences = (text: string) => (step().textContent ?? "").split(text).length - 1;
 
-  /* Nothing installed, nothing chosen: the walk a newcomer makes by pressing Continue three times. With nobody signed
+  /* Nothing installed, nothing chosen: the step list still opens Orchestrator directly. With nobody signed
      in the Roles step has nothing to write, and its Continue waits only for the mapping to be read. */
   answerAccounts({ claude: { active: "", cli: "missing", accounts: [] }, codex: { active: "", cli: "missing", accounts: [] } });
   let root = createRoot(host);
@@ -852,7 +863,8 @@ test("the orchestrator step with no engine claims no runtime: the Runs on row na
   flushSync(() => (host.querySelector("[data-onboarding-primary]") as HTMLElement).click());
   await until(() => host.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current") === "project");
   expect(requests.filter((request) => request.method === "PUT" && request.url.includes("/api/roles"))).toEqual([]);
-  flushSync(() => (host.querySelector("[data-onboarding-primary]") as HTMLElement).click());
+  expect(host.querySelector<HTMLButtonElement>("[data-onboarding-primary]")!.disabled).toBe(true);
+  flushSync(() => (host.querySelector("[data-onboarding-step=orchestrator]") as HTMLElement).click());
   expect(host.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current")).toBe("orchestrator");
   await until(() => Boolean(named()));
   expect(named()!.textContent).toBe("Connect Claude or Codex first.");
@@ -1314,6 +1326,21 @@ test("allowing the only chat in the step offers it without choosing it", async (
   }
 });
 
+test("a private chat already open to agents is neither offered nor listed as a chat the bot may not post to", async () => {
+  botStatus = connectedBot([chatView({}), chatView({ chatId: "700000303", title: "Person A", type: "private", alias: null }),
+    chatView({ chatId: "-100303", title: "Quiet group", alias: null, postAllowed: false, postable: false })]);
+  reportSettings = { reportTelegram: null, reportDestination: null, postableChats: 1 };
+  try {
+    const { host, done } = renderTelegramStep();
+    await until(() => Boolean(host.querySelector("[data-onboarding-report-not-reporting]")));
+    expect([...host.querySelectorAll("[role=switch]")].map((node) => node.getAttribute("aria-label"))).toEqual([expect.stringContaining("Quiet group")]);
+    expect(host.textContent).not.toContain("Person A");
+    done();
+  } finally {
+    reportSettings = { reportTelegram: null, reportDestination: null, postableChats: 0 };
+  }
+});
+
 test("a stored Log only starts on Log only, in use, even with one allowed chat", async () => {
   botStatus = connectedBot([chatView({})]);
   reportSettings = { reportTelegram: { chat: null, changedAt: "2026-09-26T10:00:00.000Z", changedBy: "operator" }, reportDestination: null, postableChats: 1 };
@@ -1734,7 +1761,7 @@ async function openHostOnOrchestrator(read: () => Promise<Response>, status: "pe
   rolesBody = { roles: [] };
   answerAccounts({ claude: { active: "default", cli: "found", accounts: [signedIn("default", "Main")] }, codex: { active: "default", cli: "found", accounts: [signedIn("default", "Main")] }, copilot: { active: "", accounts: [] } });
   onboardingRead = read;
-  const { OnboardingHost } = await import("./OnboardingDialog");
+  const { OnboardingHost } = await import("./OnboardingHost");
   const { openOnboarding } = await import("./useOnboarding");
   const host = document.createElement("div");
   document.body.appendChild(host);
@@ -2444,6 +2471,38 @@ test("with programs installed and nobody signed in the welcome leads into the si
   }
 });
 
+test("the orchestrator starts on a compatible Codex account when the active login uses an API key", async () => {
+  answerAccounts({ claude: { active: "", cli: "missing", accounts: [] }, codex: { active: "default", cli: "found", accounts: [
+    { ...signedIn("default", "Main"), codexApiKey: true }, signedIn("second", "Second"),
+  ] } });
+  const projects = [{ project: "repo-todo", name: "todo-cli", cwd: "projects/todo-cli", conversations: 0 }];
+  const { host, done } = openGuide({ initialStep: "orchestrator", projects });
+  try {
+    chooseProject(host, "orchestrator");
+    const selected = () => host.querySelector("[data-onboarding-orchestrator-runs-on]")?.textContent;
+    const create = () => host.querySelector<HTMLButtonElement>("[data-onboarding-orchestrator-create]");
+    await until(() => Boolean(selected()?.includes("account Second")) && create()?.disabled === false);
+    expect(selected()).toContain("account Second");
+    expect(create()?.disabled).toBe(false);
+  } finally { done(); }
+});
+
+test("an API-key login sends the newcomer to Codex sign-in even with a previous authenticated reading", async () => {
+  answerAccounts({ claude: { active: "", cli: "missing", accounts: [] },
+    codex: { active: "default", cli: "found", accounts: [{ ...signedIn("default", "Main"), codexApiKey: true }] } });
+  agyBody = AGY_MISSING;
+  const { host, done } = openGuide({ selfOpened: true });
+  try {
+    await until(() => welcomeOf(host) === "signed-out");
+    expect(host.querySelector("[data-onboarding-welcome-continue]")).toBeNull();
+    flushSync(() => host.querySelector<HTMLButtonElement>("[data-onboarding-welcome-accounts]")!.click());
+    const row = host.querySelector("[data-onboarding-engine=codex]")!;
+    expect(row.textContent).toContain("ChatGPT subscription");
+    expect(row.querySelector<HTMLButtonElement>("[data-onboarding-sign-in]")?.disabled).toBe(false);
+    expect(host.querySelector("[data-onboarding-primary]")?.textContent).toBe("Continue without an agent");
+  } finally { done(); }
+});
+
 test("an Antigravity sign-in alone is an account found: the welcome offers Continue with these", async () => {
   nobodySignedIn();
   agyBody = AGY_SIGNED_IN;
@@ -2552,7 +2611,7 @@ test("while the accounts are still being read the Accounts footer claims neither
 test("host: a first run opens the guide on its welcome, and the same guide opened by hand starts on Accounts", async () => {
   claudeSignedIn();
   onboardingRead = () => json({ marker: null, hostPlatform: "linux" });
-  const { OnboardingHost } = await import("./OnboardingDialog");
+  const { OnboardingHost } = await import("./OnboardingHost");
   const { openOnboarding } = await import("./useOnboarding");
   const host = document.createElement("div");
   document.body.appendChild(host);
@@ -2575,7 +2634,7 @@ test("host: a first run opens the guide on its welcome, and the same guide opene
 test("host: on a Windows host the Accounts rows read the system from the marker read", async () => {
   answerAccounts({ claude: { active: "", cli: "missing", accounts: [] }, codex: { active: "", cli: "missing", accounts: [] }, copilot: { active: "", accounts: [] } });
   onboardingRead = () => json({ marker: null, hostPlatform: "win32" });
-  const { OnboardingHost } = await import("./OnboardingDialog");
+  const { OnboardingHost } = await import("./OnboardingHost");
   const { openOnboarding } = await import("./useOnboarding");
   const host = document.createElement("div");
   document.body.appendChild(host);
@@ -2599,7 +2658,7 @@ test("host: on a Windows host the Accounts rows read the system from the marker 
 test("host: the WSL welcome and Accounts explain where to install and sign in in both languages", async () => {
   answerAccounts({ claude: { active: "", cli: "missing", accounts: [] }, codex: { active: "", cli: "missing", accounts: [] }, copilot: { active: "", accounts: [] } });
   onboardingRead = () => json({ marker: null, hostPlatform: "linux", hostWsl: true });
-  const { OnboardingHost } = await import("./OnboardingDialog");
+  const { OnboardingHost } = await import("./OnboardingHost");
   const { setLocale } = await import("@/lib/i18n");
   const { openOnboarding } = await import("./useOnboarding");
   const host = document.createElement("div");

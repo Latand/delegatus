@@ -1,3 +1,4 @@
+import { openTaskWaits, PR_TITLE_LIMIT as PULL_REQUEST_TITLE_LIMIT, type ListLane } from "@/lib/pipelines/archiveList";
 import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -50,7 +51,7 @@ import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
-import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
+import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, missingLedgerWarning, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
 import { OUTCOME_LIMIT, readChildLedger } from "./seatTickChildLedger";
 
 import {
@@ -88,7 +89,7 @@ import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSea
 import type { RotationRecord } from "@/lib/orchestrator/authority";
 import { activeSeatsByCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { pipelineCompletedUnreviewed, pipelineReviewSummary } from "@/lib/pipelines/failEdgeBudget";
-import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadPipelinesForList, loadPipelinesForListAsync } from "@/lib/pipelines/store";
+import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadBoardPipelines, loadPipelinesForListAsync } from "@/lib/pipelines/store";
 import { pipelineTreeContainsWork } from "@/lib/pipelines/git";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
@@ -189,8 +190,6 @@ const PULL_REQUEST_ENRICHMENT_BUDGET_MS = 5_000;
 const LOCAL_FINISHED_LANE_LIMIT = 60;
 const LOCAL_GIT_BATCH_SIZE = 8;
 const LOCAL_GIT_TIMEOUT_MS = 250;
-/** Bounded pull request title carried into a wake item. */
-const PULL_REQUEST_TITLE_LIMIT = 120;
 /** Liveness rows one project's check asks for. */
 const LIVENESS_LIMIT = 60;
 /** Bounded child title carried into a wake item. */
@@ -604,8 +603,8 @@ export interface SeatTickSources extends SeatOrderPorts {
       so it is read only once a check has decided it would pay for a `gh`
       subprocess anyway — and it has to be read at all because the obligation a
       finished lane leaves behind outlives the lane's three days of residence. */
-  archivedPipelines: () => readonly Pipeline[];
-  archivedPipelinesAsync?: () => Promise<readonly Pipeline[]>;
+  archivedPipelines: () => readonly ListLane[];
+  archivedPipelinesAsync?: () => Promise<readonly ListLane[]>;
   tasks: () => readonly BoardTask[];
   overdueTasks?: (project: string, now: number, shown: readonly string[], cursor: OverdueTaskCursor | null, known: readonly string[]) => readonly OverdueBoardTask[];
   registry: () => ReturnType<typeof agentRegistry>;
@@ -896,7 +895,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     activeSeats: () => activeSeatsByCurrentProject().map((seat) => seat.project),
     capacityGovernor: checkCapacity,
     workerCounts: projectWorkerCounts,
-    pipelines: () => deepFreeze(loadPipelinesForList()),
+    pipelines: () => deepFreeze(loadBoardPipelines()),
     archivedPipelines: () => loadArchivedPipelinesForList(),
     archivedPipelinesAsync: () => withViewerOperation("seat-tick.prepare", loadArchivedPipelinesForListAsync),
     tasks: () => loadTasksForList(),
@@ -1098,12 +1097,12 @@ function isOpen(pipeline: Pipeline): boolean {
  * discarded draft never ran, so nothing it names was ever published and there
  * is nothing for it to have left behind.
  */
-function isFinished(pipeline: Pipeline): boolean {
+function isFinished(pipeline: ListLane): boolean {
   return !pipeline.hiddenAt && (!!pipeline.closedAt || pipeline.state === "completed" || pipeline.state === "closed");
 }
 
-function showsLocalFinishedWork(pipeline: Pipeline): boolean {
-  return isFinished(pipeline) && pipeline.state !== "closed" && !finishedLaneWorkDismissed(pipeline);
+function showsLocalFinishedWork(pipeline: ListLane): boolean {
+  return isFinished(pipeline) && pipeline.state !== "closed" && !("archiveFacts" in pipeline ? pipeline.archiveFacts.dismissed : finishedLaneWorkDismissed(pipeline));
 }
 
 /** The projection `evidence.ts` correlates on, built in-process rather than
@@ -1223,8 +1222,8 @@ function laneMovedAt(pipeline: Pipeline): string | null {
  */
 /** How many other open pipelines a finished marked lane's task waits on
     (#2187 §5.3), the most over its tasks; absent when none waits. */
-export function taskWaitField(pipeline: Pipeline): { taskWaits?: number } {
-  const open = Math.max(0, ...(pipeline.taskFinishWaits ?? []).map((wait) => wait.open.length));
+export function taskWaitField(pipeline: ListLane): { taskWaits?: number } {
+  const open = "archiveFacts" in pipeline ? pipeline.archiveFacts.taskWaits : openTaskWaits(pipeline);
   return open > 0 ? { taskWaits: open } : {};
 }
 
@@ -1957,7 +1956,7 @@ export function repoDirForProject(
       nothing because the hot store happens to be empty is the same silence
       read off a different shelf (#1289). Never read here on its own: the
       caller pays for the archive when it has already decided to. */
-  archived: readonly Pipeline[] = [],
+  archived: readonly ListLane[] = [],
 ): string | null {
   const canonicalProject = seatProjectResolver();
   const canonical = canonicalProject(project);
@@ -2045,7 +2044,7 @@ function digest(parts: readonly string[]): string {
 /** Projects worth checking: everyone with a seat, plus everyone with work and
     nobody to do it. A project with neither is not a project the tick has an
     opinion about. */
-export function seatTickProjects(sources: SeatTickSources): string[] {
+export function seatTickProjects(sources: SeatTickSources, visitTask?: (task: BoardTask) => void): string[] {
   const canonicalProject = seatProjectResolver();
   const projects = new Set(sources.activeSeats().map(canonicalOrchestratorProject));
   for (const pipeline of sources.pipelines()) {
@@ -2055,6 +2054,7 @@ export function seatTickProjects(sources: SeatTickSources): string[] {
   const linked = tasks.some((task) => task.machine) ? linkedContext() : null;
   for (const task of tasks) {
     if (linked && !runsHere(task, linked)) continue;
+    visitTask?.(task);
     if ((task.status === "inbox" || task.status === "assigned") && task.project) projects.add(canonicalProject(task.project));
   }
   return [...projects].sort();
@@ -2179,7 +2179,7 @@ const execFileAsync = promisify(execFile);
 /** Internal output and comparison lanes owe no main-branch delivery. Legacy
  * local code lanes still work without a forge or a delivery remote. A linked
  * PR is an explicit delivery even when the lane otherwise stays internal. */
-function localLaneDelivery(pipeline: Pipeline, cache: ForgeCacheView): "none" | "merged" | "pending" {
+function localLaneDelivery(pipeline: ListLane, cache: ForgeCacheView): "none" | "merged" | "pending" {
   if (pipeline.delivery?.disposition === "comparison") return "none";
   if (pipeline.merge?.state === "merged") return "merged";
   // Only the explicitly recorded delivery PR proves the lane's delivery.
@@ -2225,7 +2225,7 @@ export async function localLaneContentMissing(base: string, sha: string, ref: st
  * forge account, remote, or `gh` response. The lane row and its accepted SHA
  * identify the exact work; the signal version includes that SHA so a later
  * accepted revision is a new item. */
-async function localFinishedLaneSignals(project: string, pipelines: readonly Pipeline[], cursor: string | null): Promise<{ signals: SeatTickSignalInput[]; cursor: string | null }> {
+async function localFinishedLaneSignals(project: string, pipelines: readonly ListLane[], cursor: string | null): Promise<{ signals: SeatTickSignalInput[]; cursor: string | null }> {
   const canonicalProject = seatProjectResolver();
   const cache = forgeCacheView();
   const finished = [...new Map(pipelines
@@ -2233,7 +2233,7 @@ async function localFinishedLaneSignals(project: string, pipelines: readonly Pip
       && !(pipeline.merge && (PIPELINE_MERGE_LIVE_STATES.has(pipeline.merge.state) || pipeline.merge.state === "refreshing")))
     .map((pipeline) => [pipeline.id, pipeline] as const)).values()]
     .sort((left, right) => {
-      const stamp = (pipeline: Pipeline) => {
+      const stamp = (pipeline: ListLane) => {
         const value = Date.parse(pipeline.closedAt ?? pipeline.createdAt);
         return Number.isFinite(value) ? value : 0;
       };
@@ -2405,7 +2405,7 @@ async function unmergedPullRequests(context: {
     return { pullRequests: [], localPending: [], observed: false, unavailable: standing.gap as SeatTickPullRequestGap, gap: standing };
   }
 
-  let archived: readonly Pipeline[];
+  let archived: readonly ListLane[];
   try {
     archived = await (context.sources.archivedPipelinesAsync ?? context.sources.archivedPipelines)();
   } catch {
@@ -2455,7 +2455,7 @@ async function unmergedPullRequests(context: {
   if (!result.ok) return failed(result.unavailable, localPending);
   const open = result.pullRequests;
   canonicalProject = seatProjectResolver();
-  const byBranch = new Map<string, Pipeline[]>();
+  const byBranch = new Map<string, ListLane[]>();
   for (const pipeline of projectLanes) {
     const delivery = pipeline.delivery?.target;
     const heads = [pipeline.branch];
@@ -2472,7 +2472,7 @@ async function unmergedPullRequests(context: {
   const found: SeatTickPullRequestInput[] = [];
   for (const pullRequest of open) {
     const lanes = byBranch.get(pullRequest.headRefName) ?? [];
-    const named = (lane: Pipeline) => (lane.delivery?.target.pr === pullRequest.number
+    const named = (lane: ListLane) => (lane.delivery?.target.pr === pullRequest.number
       && canonicalProject(lane.delivery.target.repository) === context.project)
       || lane.runs.some((run) => run.attempts.some((attempt) => attempt.report?.provenance?.pullRequest?.number === pullRequest.number));
     const openedAt = Date.parse(pullRequest.createdAt);
@@ -2492,9 +2492,9 @@ async function unmergedPullRequests(context: {
       number: pullRequest.number,
       title: redactBounded(pullRequest.title, PULL_REQUEST_TITLE_LIMIT),
       pipelineId: lane.id,
-      pipelineTitle: redactBounded(lane.task.split("\n")[0] ?? "", PULL_REQUEST_TITLE_LIMIT),
+      pipelineTitle: "archiveFacts" in lane ? lane.archiveFacts.seatTitle : redactBounded(lane.task.split("\n")[0] ?? "", PULL_REQUEST_TITLE_LIMIT),
       updatedAt: pullRequest.updatedAt,
-      ...(pipelineCompletedUnreviewed(lane) ? { lastFixUnreviewed: true as const } : {}),
+      ...(("archiveFacts" in lane ? lane.archiveFacts.unreviewed : pipelineCompletedUnreviewed(lane)) ? { lastFixUnreviewed: true as const } : {}),
       ...(lane.merge?.state === "blocked" && lane.merge.reason ? { mergeBlocked: redactBounded(lane.merge.reason, PULL_REQUEST_TITLE_LIMIT) } : {}),
       ...taskWaitField(lane),
     });
@@ -2919,11 +2919,13 @@ async function childWork(
     if (ledgerGap && !read.cursor.atEnd && read.outcomes.length >= OUTCOME_LIMIT) readablePageLimited = true;
     if (ledgerGap) {
       if (child.input.status === "unknown") children.push(child.input);
-      const id = `child-ledger:${child.input.conversationId}:${generation.id}`;
-      ledgerWarnings.set(id, {
-        id, episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
+      const missing = source.cursor.gap === "ledger-missing" && child.owner !== seat.conversationId;
+      const warning = missing ? missingLedgerWarning(source, child.input.title) : {
+        id: `child-ledger:${child.input.conversationId}:${generation.id}`,
+        episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
         label: `${child.input.title} — spawned child's event ledger has incomplete evidence (${source.cursor.gap})`,
-      });
+      };
+      if (!missing || source.missingShown !== seatTickSignalVersion(warning, seat)) ledgerWarnings.set(warning.id, warning);
     } else unplaced();
     child.generationIndex = (child.generationIndex + 1) % generations.length;
     /* Resume budget-limited healthy reads first. A damaged ledger keeps its
@@ -3513,10 +3515,11 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
   let fresh = await refreshSeatTickInputCooperatively(input, sources);
   const key = await pullRequestEvidenceKey(fresh, sources);
   fresh = await refreshSeatTickInputCooperatively(fresh, sources);
-  const currentlyOwned = (ids: ReadonlySet<string>) => {
+  const currentlyOwned = async (ids: ReadonlySet<string>) => {
+    const archived = await (sources.archivedPipelinesAsync ?? sources.archivedPipelines)();
     const canonicalProject = seatProjectResolver();
     const cache = forgeCacheView();
-    const currentLanes = [...sources.archivedPipelines(), ...sources.pipelines()]
+    const currentLanes = [...archived, ...sources.pipelines()]
       .filter(lane => (ids.has(lane.id) || lane.mergeHeldBy) && canonicalProject(lane.project) === fresh.project);
     const heldBy = indexMergeHolds(currentLanes);
     return new Map(currentLanes.filter(lane => ids.has(lane.id)).map(lane => {
@@ -3526,9 +3529,9 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
       return [lane.id, { delivery, local: delivery === "pending" && showsLocalFinishedWork(lane) }] as const;
     }));
   };
-  const excludeCurrentlyOwned = (value: SeatTickCheckInput): SeatTickCheckInput => {
+  const excludeCurrentlyOwned = async (value: SeatTickCheckInput): Promise<SeatTickCheckInput> => {
     if (!value.pullRequests.length && !value.signals.some(signal => signal.id.startsWith("local-unmerged-lane:"))) return value;
-    const owners = currentlyOwned(new Set([...value.pullRequests.map(pr => pr.pipelineId), ...value.signals
+    const owners = await currentlyOwned(new Set([...value.pullRequests.map(pr => pr.pipelineId), ...value.signals
       .filter(signal => signal.id.startsWith("local-unmerged-lane:"))
       .map(signal => signal.id.slice("local-unmerged-lane:".length))]));
     return {

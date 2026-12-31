@@ -81,6 +81,7 @@ mock.module("@/hooks/useRuntime", () => ({
   useRuntime: () => ({ enabled: false, connection: "off", resyncedAt: null, store: emptyStore() }),
   useRuntimeEnabled: () => runtimePlaneOn,
   useRuntimeSession: () => runtimeSession,
+  useRuntimeSessionFact: ((_id, read) => read(runtimeSession, runtimePlaneOn)) as typeof actualRuntimeHooks.useRuntimeSessionFact,
   useRuntimeSessionForConversation: () => null,
   useRuntimeSessionByArtifact: () => null,
   useRuntimeReceiptsForArtifact: () => [],

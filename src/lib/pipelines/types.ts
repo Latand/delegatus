@@ -120,6 +120,9 @@ export type PipelineStageInput = {
       fall back through the allowed pool's currently available catalog tiers. */
   preferredServiceTier?: string;
   agentMemoryMaxBytes?: number | null;
+  /** How long a submitted cloud turn of this stage is observed, in minutes.
+      Omitted or null takes the default; a local run ignores it. */
+  cloudLimitMinutes?: number | null;
   /** Repository mutation policy, enforced when the stage settles. It does not
       select the engine's tool/network sandbox. */
   access?: PipelineAccess;
@@ -268,6 +271,7 @@ export type PipelineBoundedWait = {
     stage: an edit accepted after it is bound applies from the next attempt. */
 export type PipelineAttemptDefinition = {
   agentMemoryMaxBytes?: number | null;
+  cloudLimitMinutes?: number | null;
   boundAt: string;
   runtime?: PipelineStageRuntime;
   /** `stageDigest` of the stage as it was bound. */
@@ -474,7 +478,7 @@ export type PipelineStageAttempt = {
   cloudTaskSync?: { state: "started" | "returned"; taskIds: string[] };
   executionRuntime?: "local" | "cloud" | "cloud-then-local";
   /** Stop custody for pause or account evacuation. A replacement keeps this checkout. */
-  suspension?: { reason: "pause" | "account"; detail: string; requestedAt: string; stoppedAt?: string; stopRevision?: number; operatorStoppedAt?: string;
+  suspension?: { reason: "pause" | "account"; detail: string; requestedAt: string; stoppedAt?: string; resumeRequestedAt?: string; stopRevision?: number; operatorStoppedAt?: string;
     /** The host was up when the pause asked for its stop, so its exit is the
         pause's own and resume continues the stage. */
     hostResident?: true;
@@ -628,6 +632,8 @@ export type PipelineStageAttempt = {
     requestedAt: string;
     delivered?: boolean;
     answeredAt?: string;
+    producerUnavailable?: true;
+    replacement?: { epoch: number; summary: string };
   };
   /** A legacy terminal report remains local after an ordinary PR forge
       refusal; retry the PR against the published head without publishing this
@@ -1238,7 +1244,7 @@ export type PipelineDelivery = {
   pullRequestRefusal?: { epoch: number; sha: string; number: number | null; head: string | null; reason: string };
   /** Body refresh deferred while Git proved publication. A review pass can
       replace only an existing marked result for an older head. */
-  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass" | "fix-review"; nextAttemptAt?: string };
+  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; summarySource?: "stage-summary"; kind?: "review-pass" | "fix-review"; nextAttemptAt?: string };
   /** A Git-verified pass handed off to review while the forge could not list
       its first PR. The controller retries discovery/creation from this pass. */
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
@@ -1543,6 +1549,11 @@ export type Pipeline = {
   /** Board summary only: the stored lane's revision, the value
       `GET /api/pipelines/:id` answers as `revision`. Never stored. */
   boardRevision?: string;
+  /** Presentation only. Accepted head verified before omitting the publication
+      result or by a linked merged PR in the forge cache. */
+  boardPublishedHead?: string;
+  /** Presentation only. A linked machine sends the wait without commit ids. */
+  remoteUnpublished?: true;
   /** Board summary only, on a lane that names no task: the tasks its own
       conversations link to it that the summary did not carry, by the task's
       project. The lane's menu reads them by id. Never stored. */
@@ -1596,7 +1607,15 @@ export type PipelineRefresh = {
   pipelineId: string | null;
 };
 
+export type MergeAdmissionAudit = {
+  actor: { kind: "operator" } | { kind: "seat"; conversationId: string };
+  at: string;
+  beforeSetting: boolean;
+  review?: { conversationId: string; buildConversationId: string; head: string; at: string; epoch: number };
+};
+
 export type PipelineMerge = {
+  explicitAdmission?: MergeAdmissionAudit;
   /** No PR was created; landing is a guarded Git fast-forward of the exact
       reviewed publication and is confirmed from the remote base ref. */
   gitOnly?: true;
@@ -1740,6 +1759,8 @@ export const PIPELINE_ACTIONS = [
 export type PipelineAction = (typeof PIPELINE_ACTIONS)[number];
 
 export type PatchPipelineRequest = {
+  admitBeforeSetting?: boolean;
+  reviewConversationId?: string;
   repeatReason?: import("./accounting").RepeatReason;
   /** Required for resolve-decision, continue-review and accept-head, preserved as its durable receipt key. */
   clientRequestId?: string;
@@ -1759,9 +1780,13 @@ export type PatchPipelineRequest = {
   expectedEpoch?: number;
   publicationRetryChallenge?: string;
   acceptedSha?: string;
+  /** publish: public replacement for a parked PR body, guarded by expectedRevision. */
+  prSummary?: string;
   /** set-delivery-remote: configured Git remote name, default origin; fills an empty target only. */
   remote?: string;
   reason?: string;
+  /** Pause immediately stops the running turn only when explicitly requested. */
+  stopNow?: boolean;
   /** pause only: a date or a cached account usage window below a percentage. */
   resumeCondition?: import("./pauseMetadata").PipelineResumeCondition;
   action: PipelineAction;
@@ -1789,6 +1814,8 @@ export type PatchPipelineRequest = {
   /** Explicit authorization to replace existing creator lineage. */
   overwrite?: boolean;
   agentMemoryMaxBytes?: number | null;
+  /** for override-stage: the stage's cloud observation limit; null returns to the default. */
+  cloudLimitMinutes?: number | null;
   /** for override-stage: the not-yet-started stage to re-configure (issue #118
       on-canvas stage controls). Only fields present are changed; a stage that
       already ran an attempt is rejected so the override always targets the future.
@@ -1806,8 +1833,7 @@ export type PatchPipelineRequest = {
       and `get_pipeline` answer both. A plan that no longer has it answers 409
       `STAGE_CHANGED` and is left unchanged. */
   expectedStageDigest?: string;
-  /** for retry-stage, skip-stage and resolve-decision: the stage the caller saw the pipeline
-      waiting on. A pipeline no longer waiting on it answers 409 `STAGE_CHANGED`
+  /** For retry-stage, skip-stage, resolve-decision and immediate pause, the stage the caller saw. A pipeline no longer waiting on it answers 409 `STAGE_CHANGED`
       before anything is closed, reset or started. Deliberately not `stageId`,
       which on retry-stage names a launch-receipt retry. */
   expectedStageId?: string;

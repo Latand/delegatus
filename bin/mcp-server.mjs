@@ -5,7 +5,7 @@
 import "./envAlias.mjs";
 
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, fstatSync, readFileSync, mkdirSync, renameSync, statSync, writeFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -202,6 +202,11 @@ const PROTOCOL_PROBE_TIMEOUT_MS = 10_000;
 const CHILD_SHUTDOWN_GRACE_MS = 1_000;
 const CALL_DRAIN_GRACE_MS = 35_000;
 let drainTimer = null;
+const stageReportRetries = new Map();
+const STAGE_REPORT_RETRY_LIMIT = 16;
+const STAGE_REPORT_RETRY_BUDGET_MS = 15_000;
+const STAGE_REPORT_RETRY_PREFIX = `llv-stage-report-${randomUUID()}-`;
+let stageReportDispatchId = 0;
 // Keep ownership until exit, including children displaced by a release change.
 const ownedChildren = new Map();
 
@@ -244,6 +249,9 @@ function shutdown(signal = null) {
   if (restartTimer) clearTimeout(restartTimer);
   if (initializationTimer) clearTimeout(initializationTimer);
   if (protocolProbe) clearTimeout(protocolProbe.timer);
+  for (const retry of stageReportRetries.values()) {
+    if (retry.childId === null) finishStageReportRetry(retry, retry.detail);
+  }
   // Let admitted calls answer before EOF reaches the child. Its own deadlines
   // bound work; owner death still enforces containment through the preload.
   if (!pending.size) for (const current of ownedChildren.keys()) stopChild(current, signal);
@@ -309,6 +317,65 @@ function unavailable(request, detail = "Viewer MCP is reconnecting after a relea
     reply({ jsonrpc: "2.0", id: request.id, error: { code: -32002, message: `${detail}; retry shortly.` } });
   }
 }
+
+function removeStageReportRetry(retry) {
+  clearTimeout(retry.timer);
+  clearTimeout(retry.deadline);
+  stageReportRetries.delete(JSON.stringify(retry.request.id));
+  if (retry.childId !== null) pending.delete(JSON.stringify(retry.childId));
+  if (closing && !pending.size) for (const owned of ownedChildren.keys()) stopChild(owned);
+}
+
+function finishStageReportRetry(retry, detail, response) {
+  removeStageReportRetry(retry);
+  if (response) reply({ ...response, id: retry.request.id });
+  else if (retry.sent) {
+    const verdict = { ok: false, code: "outcome_unknown", toolName: "stage_report",
+      clientRequestId: retry.request.params.arguments.clientRequestId, retryable: false, replayed: false,
+      details: { outcome: "unknown", nextAction: "original-key-lookup" },
+      error: "Viewer MCP report acknowledgement was interrupted. Check or retry the original clientRequestId." };
+    reply({ jsonrpc: "2.0", id: retry.request.id, result: { isError: true,
+      structuredContent: verdict, content: [{ type: "text", text: JSON.stringify(verdict) }] } });
+  } else unavailable(retry.request, detail);
+}
+
+/** Reuse the Viewer's durable receipt key. Child or HTTP transport loss
+ * cannot determine whether the Viewer already accepted this report. */
+function retryStageReport(request, detail, sent = true) {
+  const key = JSON.stringify(request.id);
+  const clientKey = request.params?.arguments?.clientRequestId;
+  if (request.method !== "tools/call" || request.params?.name !== "stage_report"
+    || typeof clientKey !== "string" || !clientKey.trim() || request.id == null) return false;
+  let retry = stageReportRetries.get(key);
+  // An unmanaged Claude hook proof is consumed by one admission. It can
+  // wait for startup, but only a fresh hook can prove a second invocation.
+  if (closing || (sent && request.params.arguments.nativeCallerProof !== undefined)
+    || (!retry && stageReportRetries.size >= STAGE_REPORT_RETRY_LIMIT)) {
+    finishStageReportRetry(retry ?? { request, sent, childId: null }, detail);
+    return true;
+  }
+  if (!retry) {
+    retry = { request, detail, sent, delay: 200, childId: null, timer: null, deadline: null };
+    stageReportRetries.set(key, retry);
+    retry.deadline = setTimeout(() => finishStageReportRetry(retry, retry.detail), STAGE_REPORT_RETRY_BUDGET_MS);
+  }
+  retry.childId = null;
+  retry.detail = detail;
+  const dispatch = () => {
+    if (closing || stageReportRetries.get(key) !== retry) return;
+    if (ensureChild() || !child || !ready) { arm(); return; }
+    retry.sent = true;
+    retry.childId = `${STAGE_REPORT_RETRY_PREFIX}${++stageReportDispatchId}`;
+    pending.set(JSON.stringify(retry.childId), request);
+    writeChild(child, `${JSON.stringify({ ...request, id: retry.childId })}\n`);
+  };
+  const arm = () => {
+    retry.timer = setTimeout(dispatch, retry.delay);
+    retry.delay = Math.min(retry.delay * 2, 2_000);
+  };
+  arm();
+  return true;
+}
 function scheduleRestart() {
   if (closing) return;
   if (restartTimer) clearTimeout(restartTimer);
@@ -362,7 +429,10 @@ function disconnect(current, detail, planned = false) {
   pending.clear();
   scheduleRestart();
   heartbeat();
-  for (const request of interrupted) if (request.method !== "initialize") unavailable(request, detail);
+  for (const request of interrupted) {
+    if (request.method === "initialize" || retryStageReport(request, detail)) continue;
+    unavailable(request, detail);
+  }
   finishShutdown();
 }
 function sendInitialization(current) {
@@ -451,6 +521,8 @@ function start(selected) {
     const request = pending.get(JSON.stringify(message.id));
     if (request) {
       pending.delete(JSON.stringify(message.id));
+      const retry = stageReportRetries.get(JSON.stringify(request.id));
+      let reportInterrupted = false;
       if (request.method === "tools/list" && message.result) {
         if (!Array.isArray(message.result.tools) || (message.result.tools.length === 0 && !request.params?.cursor)) {
           transportUnverified = true;
@@ -461,7 +533,14 @@ function start(selected) {
         } else if (!request.params?.cursor) toolsList = message.result;
       }
       if (request.method === "tools/call") {
-        if (transportFailure(message.result, message.error)) failedCalls += 1;
+        const verdict = toolVerdict(message.result);
+        if (transportFailure(message.result, message.error)) {
+          failedCalls += 1;
+          reportInterrupted = true;
+        }
+        // A same-key lookup can reach the Viewer before the original call
+        // settles. Permanent uncertainty is surfaced at the retry deadline.
+        else if (request.params?.name === "stage_report" && verdict?.code === "outcome_unknown" && verdict.details?.evidence === "mcp-receipt") reportInterrupted = true;
         else if (message.result && !message.result.isError) {
           lastSuccessfulCallAt = new Date().toISOString();
           failedCalls = 0;
@@ -474,7 +553,13 @@ function start(selected) {
         }
         heartbeat();
       }
+      if (reportInterrupted && retryStageReport(request, "Viewer MCP report interrupted")) return;
+      if (retry) {
+        finishStageReportRetry(retry, retry.detail, message);
+        return;
+      }
     }
+    if (typeof message.id === "string" && message.id.startsWith(STAGE_REPORT_RETRY_PREFIX)) return;
     process.stdout.write(`${line}\n`);
     if (closing && !pending.size) for (const owned of ownedChildren.keys()) stopChild(owned);
   });
@@ -533,8 +618,17 @@ const input = createInterface({ input: process.stdin }).on("line", (line) => {
   if (closing) return;
   let request;
   try { request = JSON.parse(line); } catch { request = null; }
+  if (request?.id != null && stageReportRetries.has(JSON.stringify(request.id))) return;
   if (request?.method === "initialize") initialization = request;
   if (request?.method === "notifications/initialized") initialized = request;
+  if (request?.method === "notifications/cancelled") {
+    const retry = stageReportRetries.get(JSON.stringify(request.params?.requestId));
+    if (retry) {
+      if (retry.childId !== null && child) writeChild(child, `${JSON.stringify({ ...request, params: { ...request.params, requestId: retry.childId } })}\n`);
+      removeStageReportRetry(retry);
+      return;
+    }
+  }
   const error = ensureChild();
   if (request?.method === "initialize") {
     if (error && !error.recoverable) unavailable(request, startupError(error.message));
@@ -554,7 +648,8 @@ const input = createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   if (error || !child || !ready) {
-    if (request) unavailable(request, error ? startupError(error.message) : "Viewer MCP child is starting");
+    const detail = error ? startupError(error.message) : "Viewer MCP child is starting";
+    if (request && ((error && !error.recoverable) || !retryStageReport(request, detail, false))) unavailable(request, detail);
     return;
   }
   if (request?.id !== undefined && request?.id !== null) pending.set(JSON.stringify(request.id), request);

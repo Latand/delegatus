@@ -7,8 +7,8 @@ import crypto from "node:crypto";
  *
  * Two settings, read from the environment the Viewer starts with (each also
  * under its `DELEGATUS_` name, which wins):
- * - `LLV_ALERT_CHAT`: the alias (or id) of the only chat alerts may go to. The
- *   chat must also be allowlisted for posting in the Telegram panel.
+ * - `LLV_ALERT_CHAT`: the alias (or id) of the only chat alerts may go to. Agents
+ *   must also be allowed to post there (`postingRule.ts`).
  * - `LLV_ALERT_KEY_SHA256`: comma-separated hex SHA-256 digests of the alert
  *   keys, one per sending host. The Viewer never holds a key in plain text.
  *

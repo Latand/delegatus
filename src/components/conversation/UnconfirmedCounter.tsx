@@ -2,22 +2,22 @@
 
 import { useLocale } from "@/lib/i18n";
 
-import { requestMessageMenu, useUnconfirmedRows } from "./unconfirmedDeliveries";
+import { requestMessageMenu, useDeliveryIssues } from "./unconfirmedDeliveries";
 
-/**
- * The composer row's count of the operator's messages whose own bubble reads
- * «delivery not confirmed» (kept by the operator's answer of 2026-12-19),
- * beside the own-message navigator: the amber dot and the number. Pressing it
- * brings the oldest such message into view with its menu open. Nothing is
- * drawn at zero.
- */
+/** A shortcut to the oldest message of each kind, including off-screen rows. */
 export function UnconfirmedCounter({ cardId }: { cardId: string }) {
   const { t } = useLocale();
-  const rows = useUnconfirmedRows(cardId);
-  if (!rows.length) return null;
+  const issues = useDeliveryIssues(cardId);
+  if (!issues.length) return null;
+  const rows = issues.filter(row => !row.lost);
+  const failed = issues.filter(row => row.lost);
   const label = t("composer.unconfirmed.counterAria", { count: rows.length });
-  return (
-    <button
+  return <>
+    {failed.length > 0 && <button type="button" className="fld-unconfirmed" data-lost-counter={failed.length}
+      onClick={() => requestMessageMenu(cardId, failed[0]!.key)}>
+      <span className="text-danger">{t("runtime.receipt.chip", { count: failed.length })}</span>
+    </button>}
+    {rows.length > 0 && <button
       type="button"
       data-unconfirmed-counter={rows.length}
       aria-label={label}
@@ -27,6 +27,6 @@ export function UnconfirmedCounter({ cardId }: { cardId: string }) {
     >
       <i aria-hidden />
       <span aria-hidden>{rows.length}</span>
-    </button>
-  );
+    </button>}
+  </>;
 }

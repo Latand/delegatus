@@ -1,6 +1,7 @@
 import type { HoldReason, ProfileLanguage } from "./contract";
 import { createHash } from "node:crypto";
 import type { RoleMemoryRule } from "../roleTypes";
+import { readableProjectName } from "@/lib/displayNames";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { projectStoreSignature } from "@/lib/projects/persistence";
 import { WORKTREE_RECOVERY_COLLECTION } from "@/lib/projects/worktreeRecoveryStore";
@@ -91,7 +92,8 @@ export function manifestText(name: string, language: ProfileLanguage, projectCou
   for (const entry of catalog ?? []) {
     const target = resolve(entry.project);
     if (!targets.has(target)) continue;
-    if (entry.displayName?.trim()) catalogLabels.set(target, entry.displayName.trim());
+    const named = readableProjectName(entry.displayName);
+    if (named) catalogLabels.set(target, named);
     if (entry.projectRoot) roots.set(target, entry.projectRoot);
   }
   const projects: ProjectNames = {};

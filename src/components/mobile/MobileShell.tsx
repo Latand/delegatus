@@ -10,7 +10,7 @@ import { useRuntimeSelector } from "@/hooks/useRuntime";
 import { useLocale } from "@/lib/i18n";
 
 import { BAR_PRESSED } from "@/components/ProjectBar";
-import { MobileAccountsPanel } from "../AccountsPanel";
+import { MobileAccountsPanel } from "../onDemand/dialogs";
 import { useWalkStop } from "../onboarding/walkStop";
 import { TelegramFooterRow } from "../TelegramConnect";
 import { ReportLog } from "../orchestrator/reportLog/ReportLog";
@@ -278,7 +278,7 @@ export function MobileShell({
   const attention = attentionCount > 0;
   const filterActive = effectiveHost?.filterActive === true && attentionCount > 0;
   const barWidth = useSyncExternalStore(subscribeWidth, viewportWidth, serverWidth);
-  const foldAttention = screen === "chat" && !!barAction && attention && titleCellWidth(barWidth, { back, attention: true, search: !!onOpenSearch, menu, actions: notices ? 2 : 1 }) < TITLE_MIN_PX;
+  const foldAttention = (screen === "chat" || screen === "new-agent") && !!barAction && attention && titleCellWidth(barWidth, { back, attention: true, search: !!onOpenSearch, menu, actions: notices ? 2 : 1 }) < TITLE_MIN_PX;
   /* The interface walk's third stop points at the badge, which is hidden at
      zero: while it shows, the slot is drawn empty-outlined (#2166 §3.8). */
   const walkSlot = useWalkStop() === 3 && !attention && screen === "board";

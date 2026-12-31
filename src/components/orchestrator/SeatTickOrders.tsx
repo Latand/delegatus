@@ -16,9 +16,9 @@ const quoted = (text: string, locale: string) => locale === "uk" ? `«${text}»`
 const same = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 /**
- * The operator's orders in force: their words, the date, how far each order
- * reaches and how long it holds. Striking one out waits for the panel's Save,
- * like every other field here (docs/design/operator-decisions-table.md §3.9).
+ * The page of the operator's orders in force: their words, the date, how far
+ * each order reaches and how long it holds. Striking one out waits for the
+ * panel's Save, like every other field here (docs/design/operator-decisions-table.md §3.9).
  */
 export function SeatTickOrders({ project, orders, struck, phone, disabled, now, onStrike }: {
   project: string;
@@ -34,9 +34,7 @@ export function SeatTickOrders({ project, orders, struck, phone, disabled, now, 
   const [open, setOpen] = useState(false);
   if (!orders) return null;
   if (!orders.items) return (
-    <div className="border-t border-border pt-2.5">
-      <p role="status" data-seat-tick-orders-unreadable className="text-caption leading-4 text-warning">{t("seatTick.orders.unreadable")}</p>
-    </div>
+    <p role="status" data-seat-tick-orders-unreadable className="text-caption leading-4 text-warning">{t("seatTick.orders.unreadable")}</p>
   );
   if (!orders.items.length) return null;
   const reach = (order: OrderView) => order.scope === "machine" ? t("seatTick.orders.machine") : order.scope === "project" ? t("seatTick.orders.project")
@@ -49,12 +47,7 @@ export function SeatTickOrders({ project, orders, struck, phone, disabled, now, 
   const folded = orders.items.length - items.length;
   const button = `inline-flex ${phone ? "min-h-11 min-w-11" : "h-7"} shrink-0 items-center justify-center rounded-control px-1 text-ui font-semibold text-secondary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50`;
   return (
-    <div data-seat-tick-orders className="flex min-w-0 flex-col gap-1.5 border-t border-border pt-2.5">
-      <p className="text-label font-semibold uppercase tracking-wide text-muted">
-        {t("seatTick.orders.head")}
-        {"\u00A0· "}
-        <span data-seat-tick-orders-count>{orders.items.length}</span>
-      </p>
+    <div data-seat-tick-orders className="flex min-w-0 flex-col gap-1.5">
       <p className="text-caption leading-4 text-muted">{t("seatTick.orders.hint")}</p>
       <ul className="flex min-w-0 flex-col gap-2 text-ui">
         {items.map(order => {

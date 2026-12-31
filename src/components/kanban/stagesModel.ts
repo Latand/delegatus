@@ -103,8 +103,9 @@ export function neverLaunched(attempt: PipelineStageAttempt): boolean {
  *   - `included`: the stage holds the edit's words.
  *   - `ended-before-start`: the pipeline ended before the stage ever launched.
  *   - `undelivered`: the stage started with other words.
+ *   - `unread`: the row carries no prompt (`omitted`), so only the full lane tells.
  */
-export type DraftOutcome = "waiting" | "untouched" | "included" | "ended-before-start" | "undelivered";
+export type DraftOutcome = "waiting" | "untouched" | "included" | "ended-before-start" | "undelivered" | "unread";
 
 export function draftOutcome(pipeline: Pipeline, stageId: string, draft: { text: string; base: string }): DraftOutcome {
   const stage = pipeline.stages.find((entry) => entry.id === stageId);
@@ -112,9 +113,20 @@ export function draftOutcome(pipeline: Pipeline, stageId: string, draft: { text:
   const text = stagePromptExtra(draft.text);
   if (text === stagePromptExtra(draft.base)) return attempts.length || pipelineEnded(pipeline) ? "untouched" : "waiting";
   if (!attempts.length) return pipelineEnded(pipeline) ? "ended-before-start" : "waiting";
+  if (pipeline.omitted) return "unread";
   if (stage && stagePromptExtra(stage.prompt) === text) return "included";
   if (pipelineEnded(pipeline) && attempts.every(neverLaunched)) return "ended-before-start";
   return "undelivered";
+}
+
+/** A stop from a menu targets only the running attempt that menu showed. */
+export function runningPauseTarget(pipeline: Pipeline) {
+  const stageId = pipeline.cursor?.stageId;
+  if (!stageId || pipeline.state !== "running" || pipeline.cursor?.state !== "running"
+    || !pipeline.stages.some(stage => stage.id === stageId && stage.kind === "run")) return null;
+  const attempt = latestAttempt(pipeline, stageId);
+  return attempt?.state === "running" && !attempt.suspension && (!attempt.cloud || attempt.cloud.fallback)
+    ? { expectedStageId: stageId, expectedAttempt: attempt.n } : null;
 }
 
 export type PipelineActionKind = "pause" | "resume" | "retry-stage" | "skip-stage" | "close" | "continue-review" | "accept-head" | "retry-merge" | "dismiss";
