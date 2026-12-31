@@ -8,6 +8,7 @@ import {
   type ReportTelegramChoice,
 } from "@/lib/projects/settings";
 import type { TelegramBotStatusPayload } from "@/lib/telegram/bot/contracts";
+import { reportsMayGoTo } from "@/lib/telegram/bot/postingRule";
 import { telegramBotService } from "@/lib/telegram/bot/service";
 
 /*
@@ -17,10 +18,10 @@ import { telegramBotService } from "@/lib/telegram/bot/service";
  * panel says about the projects whose reports go to each chat.
  */
 
-/** The aliases of the chats an agent may post in: the bot is a member, and
-    the operator switched "Agents may post" on. Empty with no bot. */
-export function postableReportChats(chats: readonly { chat?: unknown; postAllowed?: unknown }[]): string[] {
-  return chats.filter((entry) => entry.postAllowed === true && typeof entry.chat === "string").map((entry) => entry.chat as string);
+/** The aliases of the chats reports may go to: the bot is a member, and the
+    operator set the chat up for posts (`reportsMayGoTo`). Empty with no bot. */
+export function postableReportChats(chats: readonly { chat?: unknown; type?: unknown; alias?: unknown; postAllowed?: unknown }[]): string[] {
+  return chats.filter((entry) => reportsMayGoTo(entry) && typeof entry.chat === "string").map((entry) => entry.chat as string);
 }
 
 export function viewerPostableReportChats(): string[] {
