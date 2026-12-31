@@ -21,16 +21,17 @@ import { appConnectOpen, AppConnectStore } from "./appConnectStore";
 import { APP_CONNECT_QUESTION, appConnectForm } from "./appConnectForm";
 import type { AppConnectContext, AppConnectDiscovery, AppConnectResponse, AppConnectRow, AppPermissions } from "./appConnectTypes";
 import type { PrototypeReviewRound, PublishPrototypeInput } from "@/lib/prototypeReview/types";
-import { connectPermissions, connectRepository, FORGE_AUDIT_ENV, FORGE_REPOSITORIES_ENV } from "../../../bin/forge-app-token.mjs";
+import { CREDENTIAL_ERRORS, connectPermissions, connectRepository, FORGE_AUDIT_ENV, FORGE_REPOSITORIES_ENV } from "../../../bin/forge-app-token.mjs";
 
 const exec = promisify(execFile);
 export const APP_CONNECT_WINDOW_MS = 24 * 60 * 60_000;
 export const APP_CONNECT_MAX_CHECKS = 315;
 const ERRORS: Record<string, string> = {
+  ...CREDENTIAL_ERRORS,
   not_permitted: "Only a project's designated seat or the operator's own session asks to connect a repository.",
   invalid_repository: "Pass a github.com repository as owner/name, or give owner and repository separately.",
   invalid_permissions: "Pass up to twenty GitHub permission keys with read or write levels.",
-  app_credential_unavailable: "No declared repository holds a readable GitHub App credential. Unlock the credential store or register the App first.",
+  app_credential_unavailable: "The stored GitHub App credential is incomplete or cannot sign. Register it again; see docs/guide/accounts-and-roles.md#register-the-first-github-app.",
   github_unreachable: "GitHub could not be read. Nothing was sent to the operator; call again.",
   form_refused: "The decision form could not be published; call again after resolving its refusal.",
   repository_id_unavailable: "GitHub did not provide a verified repository id, so no installation link was sent.",
@@ -71,7 +72,7 @@ export function appConnectHelperRefusal(stderr: unknown, permissions: AppPermiss
 /** No stdout from a failed child crosses this boundary. */
 export async function discoverAppConnection(repository: string, options: { permissions: AppPermissions; context?: AppConnectContext; store?: number; expectedRepositoryId?: number }, source = process.env): Promise<AppConnectDiscovery> {
   const declared = forgeAppRepositories();
-  if (!declared.length) throw new AppConnectError("app_credential_unavailable", 503);
+  if (!declared.length) throw new AppConnectError("app_not_registered", 503);
   const helper = path.join(agentForgeDir(source), "forge-app-token.mjs");
   try {
     const { stdout } = await exec("bun", [helper, "app-connect", "--repository", repository, "--from", declared.join(","),

@@ -74,7 +74,7 @@ test.skipIf(process.platform === "win32")("production credential lookup falls ba
   const script = path.join(bin, "secret-tool.ts");
   fs.writeFileSync(native, `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' '${script.replaceAll("'", "'\\''")}' "$@"\n`, { mode: 0o700 });
   fs.writeFileSync(script, `import fs from 'node:fs'; const name=process.argv.at(-1); fs.appendFileSync(${JSON.stringify(log)}, name+'\\n'); if(name==='Example-Owner/Example-Repo') process.stdout.write(fs.readFileSync(${JSON.stringify(credential)},'utf8'));`);
-  const p = productionPorts({ ...env, PATH: `${bin}${path.delimiter}${env.PATH}`, [FORGE_REPOSITORIES_ENV]: "Example-Owner/Example-Repo" }, env.HOME);
+  const p = productionPorts({ ...env, PATH: `${bin}${path.delimiter}${env.PATH}`, [FORGE_REPOSITORIES_ENV]: "Example-Owner/Example-Repo" }, env.HOME, { platform: "linux" });
   const raw = await p.readCredential(CONNECT_SOURCE);
   expect(raw).toBe(fake.items.get(CONNECT_SOURCE));
   const issued = await mintInstallationToken(CONNECT_SOURCE, { ...fake.ports, readCredential: p.readCredential });
@@ -89,6 +89,7 @@ test.skipIf(process.platform === "win32")("real helper child writes the secret o
   const fixtureModule = fileURLToPath(new URL("../src/lib/forge/appConnect.fixture.ts", import.meta.url));
   const preload = path.join(env.HOME!, "preload.ts");
   fs.writeFileSync(preload, `import fs from 'node:fs'; import {fakeAppConnection,CONNECT_SOURCE,CONNECT_TARGET} from ${JSON.stringify(fixtureModule)};
+    Object.defineProperty(process,'platform',{value:'linux'});
     const fake=fakeAppConnection(); const granted={contents:'write',pull_requests:'write',metadata:'read',...(process.env.CONNECT_FAKE_GRANT_ISSUES==='1'?{issues:'write'}:{})};
     fake.set({installed:true,covered:true,broadToken:process.env.CONNECT_FAKE_BROAD==='1',permissions:granted,registrationPermissions:granted}); const raw=JSON.stringify([...fake.items]); fs.writeFileSync(${JSON.stringify(items)},raw); fs.writeFileSync(${JSON.stringify(initial)},raw);
     if(process.env.CONNECT_FAKE_DROP_ISSUES==='1'){const request=fake.ports.request;let reads=0;fake.ports.request=async(method,target,options)=>{if(method==='GET'&&target==='repos/'+CONNECT_TARGET+'/installation'&&++reads===3)fake.set({permissions:{contents:'write',pull_requests:'write',metadata:'read'}});return request(method,target,options);};}

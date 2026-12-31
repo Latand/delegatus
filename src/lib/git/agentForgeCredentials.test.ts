@@ -2,16 +2,12 @@ import { afterAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-
 import { applyClaudeSpawnPolicy } from "@/lib/agent/spawnPolicy";
 import { withAgentConfigSandbox } from "@/lib/runtime/agentConfigSandbox";
-
 import { statePath } from "@/lib/configDir";
-
 import { FORGE_APP_REPOSITORIES_FILE, agentForgeWriteEnv, engineForgeWriteEnv, forgeAppRepositories, isForgeAppRepository } from "./agentForgeCredentials";
 import { agentCodexPublicationPolicy, agentPublicationIdentityEnv } from "./agentPublicationIdentity";
 import { productionPorts } from "../../../bin/forge-app-token.mjs";
-
 const posix = process.platform !== "win32";
 /* Address-shaped fixtures are joined, never written out. */
 const at = (user: string, host: string) => [user, host].join("@");
@@ -39,6 +35,10 @@ const script = (name: string, body: string) => fs.writeFileSync(path.join(bin, n
 script("gh", `printf '%s|config=%s|token=%s\\n' "$*" "$GH_CONFIG_DIR" "\${GH_TOKEN:+set}" >> ${JSON.stringify(ghLog)}`);
 /* The credential store has no item: `secret-tool lookup` prints nothing and fails. */
 script("secret-tool", "exit 1");
+const linuxBackend = path.join(root, "linux-backend.mjs");
+fs.writeFileSync(linuxBackend, 'Object.defineProperty(process, "platform", { value: "linux" });\n');
+const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+script("bun", `exec ${shellQuote(process.execPath)} --preload ${shellQuote(linuxBackend)} "$@"`);
 script("operator-helper", `echo "$1" >> ${JSON.stringify(operatorHelperLog)}\nif [ "$1" = get ]; then echo username=operator; echo ${["password", "operator-fixture"].join("=")}; fi`);
 fs.writeFileSync(globalConfig, `[credential]\n\thelper = ${path.join(bin, "operator-helper")}\n`);
 
@@ -494,7 +494,7 @@ if [ -f ${quote(count)} ]; then read -r n < ${quote(count)}; fi
 n=$((n + 1))
 printf '%s\\n' "$n" > ${quote(count)}
 if [ "$n" -ge ${route === "gh changing args" ? 12 : 4} ]; then echo fixture-launch-cap >&2; exit 92; fi
-exec ${quote(process.execPath)} "$@"
+exec ${quote(process.execPath)} --preload ${quote(linuxBackend)} "$@"
 `, { mode: 0o700 });
   const inherited = { ...source, HOME: fixture, PATH: `${tools}:${source.PATH}` };
   const launch: NodeJS.ProcessEnv = { ...inherited, ...agentForgeWriteEnv(inherited, ["acme/widgets"], false) };

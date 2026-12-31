@@ -49,3 +49,18 @@ if (!result.success) {
   }
   console.log(`Built ${path.relative(process.cwd(), output.path)} (${Buffer.byteLength(nodeEsmSource)} bytes)`);
 }
+
+// npm ships bin/ and dist/, without TypeScript sources. Keep first App
+// registration on the same state resolver and declaration writer as the server.
+const registration = await Bun.build({
+  entrypoints: [path.join(process.cwd(), "src/lib/forge/appRegistration.ts")],
+  outdir: process.argv[2] ?? path.join(process.cwd(), "dist"),
+  naming: "app-registration.mjs",
+  target: "bun",
+  format: "esm",
+  external: ["react", "next/*", "zod"],
+});
+if (!registration.success) {
+  for (const log of registration.logs) console.error(log);
+  process.exitCode = 1;
+}

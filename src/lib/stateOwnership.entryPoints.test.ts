@@ -151,6 +151,16 @@ for (const appDir of APP_DIRS) describe(`an entry point that owns the operator's
     expect(fs.existsSync(OTHER_APP_DIR)).toBe(false);
   });
 
+  for (const entry of [path.resolve("src/lib/forge/appRegistration.ts"), path.join(MCP_BUNDLE_DIRECTORY, "app-registration.mjs")]) {
+    test(`App registration resolves operator state before importing its writer (${path.extname(entry)})`, () => {
+      const result = runEntryPoint(["--eval", `const { registrationAuditPath } = await import(${JSON.stringify(entry)}); console.log(registrationAuditPath());`]);
+      expectNoRefusal(result);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toBe(path.join(STATE_DIRECTORY, "forge-app-tokens.ndjson"));
+      expect(fs.readdirSync(STATE_DIRECTORY)).toEqual([]);
+    });
+  }
+
   test("the standalone App token command records its mint in the installation's state", () => {
     const root = temporaryRoot();
     const credential = path.join(root, "credential.json");
@@ -162,6 +172,7 @@ for (const appDir of APP_DIRS) describe(`an entry point that owns the operator's
     fs.writeFileSync(path.join(bin, "secret-tool"), '#!/bin/sh\nexec cat "$FORGE_FIXTURE_CREDENTIAL"\n', { mode: 0o700 });
     const api = path.join(root, "api.ts");
     fs.writeFileSync(api, `
+      Object.defineProperty(process, "platform", { value: "linux" });
       const permissions = { contents: "write", pull_requests: "write", metadata: "read" };
       globalThis.fetch = async target => {
         const route = new URL(target).pathname;

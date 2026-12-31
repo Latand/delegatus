@@ -8,6 +8,7 @@
    Entries:
      token [--repository owner/name] [--json]   one installation token on stdout
      app-connect <options…>                    discovery or confirmed credential proof
+     app-register --repository owner/name --app-id number < private-key.pem
      gh <args…>                                 `gh`, with covered writes sent as the App
      git <args…>                                `git`, with a push sent to the App's URL
      git-credential <get|store|erase>           git's helper for push URLs
@@ -25,8 +26,22 @@ import { createHash, createSign } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+/* global ObjC, $, Ref -- macOS JavaScript bridge; never evaluated by Node. */
 
 export const FORGE_APP_SECRET_SERVICE = "delegatus-github-app";
+export const CREDENTIAL_ERRORS = Object.freeze({
+  credential_backend_unavailable: "Enable a macOS default keychain and the system security/osascript tools, or install secret-tool and enable a Linux Secret Service session; other platforms are unsupported",
+  credential_store_locked: "Unlock the credential store in its password manager, then retry",
+  credential_access_denied: "Credential access was denied or cancelled; allow access from the Delegatus runtime in the password manager, then retry",
+  credential_store_inaccessible: "The store is locked or access is denied; unlock it and allow runtime access in the password manager, then retry. No dialog was requested",
+  credential_store_unresponsive: "The credential backend did not answer within its deadline; check the password manager and retry",
+  credential_exists: "A registration already exists. Remove its service/account item manually in Keychain Access before registering again; see docs/guide/accounts-and-roles.md#register-the-first-github-app",
+  registration_macos_only: "Automatic App registration is available on macOS only; on Linux, follow docs/guide/accounts-and-roles.md#manual-registration-on-linux",
+  app_not_registered: "On macOS, run bun bin/forge-app-token.mjs app-register in the installation terminal; on Linux, follow docs/guide/accounts-and-roles.md#manual-registration-on-linux",
+  credential_store_refused: "Check credential store access and runtime permissions, then retry",
+  credential_too_large: "Use a credential smaller than 64 KiB; no credential was stored",
+});
+const credentialErrorCode = error => Object.hasOwn(CREDENTIAL_ERRORS, error?.message ?? "") ? error.message : null;
 export const FORGE_APP_PERMISSIONS = Object.freeze({ contents: "write", pull_requests: "write", metadata: "read" });
 /** What filing an issue needs, asked for on its own (#2518): the token that
     files one approved report can do nothing else, and a push token never
@@ -174,9 +189,12 @@ export async function mintInstallationToken(repository, ports, permissions = FOR
   let app;
   try {
     const raw = await ports.readCredential(slug);
+    if (!raw && ports.platform === "darwin") throw new Error("app_not_registered");
     app = raw ? JSON.parse(raw) : null;
   } catch (error) {
     if (error instanceof ForgeAppRefusal) throw error;
+    const code = credentialErrorCode(error);
+    if (code) throw refuse(`${code}: ${CREDENTIAL_ERRORS[code]}`);
     app = null;
   }
   if (!app || typeof app !== "object") throw refuse("no GitHub App credential is available for it");
@@ -284,9 +302,12 @@ export async function appConnect(repository, sources, ports, options = {}) {
       if (Number.isSafeInteger(item?.id) && typeof item.pem === "string" && item.pem.includes("PRIVATE KEY")) {
         app = item; break;
       }
-    } catch { /* A locked, absent or incomplete item is not a source. */ }
+    } catch (error) {
+      if (credentialErrorCode(error)) throw error;
+      // An incomplete item is not a source; provider output stays private.
+    }
   }
-  if (!app) throw new Error("app_credential_unavailable");
+  if (!app) throw new Error("app_not_registered");
   let bearer;
   try { bearer = appJwt(app, Math.floor(ports.now() / 1000)); }
   catch { throw new Error("app_credential_unavailable"); }
@@ -350,13 +371,34 @@ export async function appConnect(repository, sources, ports, options = {}) {
     const credential = JSON.stringify({ ...app, installation_id: installation.id });
     const preflight = await mintInstallationToken(slug, { ...ports, readCredential: async repository => sameRepository(repository, slug) ? credential : null }, permissions, false, "repository connection proof", options.expectedRepositoryId);
     await revokeInstallationToken(preflight, ports, "repository connection proof");
-    // Prove the stored item too; no declaration precedes this proof.
-    await ports.storeCredential(slug, credential);
+    if (ports.platform === "darwin") {
+      const existing = await ports.readCredential(slug);
+      if (existing && existing !== credential) throw new Error("credential_exists");
+      if (!existing) await ports.storeCredential(slug, credential);
+    } else await ports.storeCredential(slug, credential);
     const issued = await mintInstallationToken(slug, ports, permissions, false, "repository connection proof", options.expectedRepositoryId);
     await revokeInstallationToken(issued, ports, "repository connection proof");
     result.proved = true;
   }
   return result;
+}
+
+/** Operator-only first registration. All network proof precedes the create-only
+ * store; declaration follows the readback in the state-owning command. */
+export async function registerApp(repository, id, pem, ports) {
+  if (ports.platform !== "darwin") throw new Error("registration_macos_only");
+  const slug = connectRepository(repository)?.toLowerCase();
+  if (!slug) throw new Error("invalid_repository");
+  if (!Number.isSafeInteger(id) || id <= 0 || typeof pem !== "string" || !pem.includes("PRIVATE KEY")) throw new Error("invalid_app_registration");
+  if (await ports.readCredential(slug)) throw new Error("credential_exists");
+  const discovery = await appConnect(slug, [slug], { ...ports, readCredential: async () => JSON.stringify({ id, pem }) });
+  if (!discovery.covered || !Number.isSafeInteger(discovery.installationId)) throw new Error("installation_mismatch");
+  const raw = JSON.stringify({ id, pem, installation_id: discovery.installationId });
+  const issued = await mintInstallationToken(slug, { ...ports, readCredential: async () => raw }, FORGE_APP_PERMISSIONS, false, "App registration proof");
+  await revokeInstallationToken(issued, ports, "App registration proof");
+  await ports.storeCredential(slug, raw);
+  if (await ports.readCredential(slug) !== raw) throw new Error("credential_store_refused");
+  return { proved: true };
 }
 
 export function safeGitHubLink(value) {
@@ -741,8 +783,130 @@ function sessionBusEnv(env) {
   return { ...env, DBUS_SESSION_BUS_ADDRESS: `unix:path=/run/user/${process.getuid()}/bus` };
 }
 
-export function productionPorts(env = process.env, cwd = process.cwd()) {
+/** Bounded asynchronous Keychain access. Never forward child diagnostics or
+ * an execFile error: both can contain the input supplied to the store. */
+function runKeychainCommand(command, args, { input, ...options }) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(command, args, { killSignal: "SIGKILL", maxBuffer: 1024 * 1024, ...options }, (error, stdout, stderr) => {
+      if (String(stderr).includes(GH_REENTRY_REASON)) { reject(new ForgeAppRefusal(null, GH_REENTRY_REASON)); return; }
+      resolve({ status: error ? typeof error.code === "number" ? error.code : null : 0, code: typeof error?.code === "string" ? error.code : undefined, stdout: String(stdout), stderr: String(stderr) });
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(input);
+  });
+}
+
+/** Also executed by the system JavaScript bridge. Keep this function pure so
+ * empty paths, empty handles and every status can be exercised without macOS. */
+export function keychainRequest(request, api) {
+  if (typeof request.keychain !== "string" || !request.keychain.startsWith("/") || request.keychain.includes("\0")) return { error: "credential_backend_unavailable" };
+  try {
+    if (!api.exists(request.keychain) || api.disableInteraction() !== 0) return { error: "credential_backend_unavailable" };
+    const opened = api.open(request.keychain);
+    if (opened.status === -128) return { error: "credential_access_denied" };
+    if ([-25293, -25308, -25315].includes(opened.status)) return { error: "credential_store_inaccessible" };
+    if (opened.status !== 0 || !opened.handle) return { error: "credential_backend_unavailable" };
+    const handle = opened.handle;
+    const state = api.status(handle);
+    if (state.status !== 0) return { error: "credential_store_inaccessible" };
+    if (!state.unlocked) return { error: "credential_store_locked" };
+    function checked(result) {
+      if (result.status === 0) return result.value;
+      if (result.status === -25300 && request.operation === "read") return null;
+      if (result.status === -25299) throw new Error("credential_exists");
+      if (result.status === -128) throw new Error("credential_access_denied");
+      if ([-25293, -25308, -25315].includes(result.status)) throw new Error("credential_store_inaccessible");
+      throw new Error("credential_store_refused");
+    }
+    const read = (service, account) => checked(api.read(handle, service, account));
+    if (request.operation === "read") return { value: read(request.service, request.account) };
+    if (request.operation === "write") { checked(api.create(handle, request.service, request.account, request.value)); return { value: null }; }
+    return { error: "credential_store_refused" };
+  } catch (error) {
+    const code = error?.message;
+    return { error: ["credential_access_denied", "credential_store_inaccessible", "credential_exists"].includes(code) ? code : "credential_store_refused" };
+  }
+}
+
+/** Runs only inside osascript. No default-handle calls, unlocks, locks, deletes,
+ * creation or search-list changes. Secrets and script travel only on stdin. */
+function keychainAPI() {
+  ObjC.import("Foundation"); ObjC.import("Security");
+  const cf = value => ObjC.castRefToObject(value);
+  function query(handle, service, account) {
+    const q = $.NSMutableDictionary.alloc.init;
+    q.setObjectForKey(cf($.kSecClassGenericPassword), cf($.kSecClass));
+    q.setObjectForKey($(service), cf($.kSecAttrService));
+    q.setObjectForKey($(account), cf($.kSecAttrAccount));
+    q.setObjectForKey($.NSArray.arrayWithObject(cf(handle)), cf($.kSecMatchSearchList));
+    return q;
+  }
+  return {
+    exists: filename => {
+      const attributes = $.NSFileManager.defaultManager.attributesOfItemAtPathError($(filename), null);
+      return Boolean(attributes && ObjC.unwrap(attributes.objectForKey($.NSFileType)) === ObjC.unwrap($.NSFileTypeRegular));
+    },
+    disableInteraction: () => $.SecKeychainSetUserInteractionAllowed(false),
+    open: filename => { const ref = Ref(); const status = $.SecKeychainOpen(filename, ref); return { status, handle: ref[0] }; },
+    status: handle => { const flags = Ref(); const status = $.SecKeychainGetStatus(handle, flags); return { status, unlocked: Boolean(flags[0] & 1) }; },
+    read: (handle, service, account) => {
+      const q = query(handle, service, account), found = Ref();
+      q.setObjectForKey(cf($.kCFBooleanTrue), cf($.kSecReturnData));
+      const status = $.SecItemCopyMatching(q, found);
+      return { status, value: status === 0 ? ObjC.unwrap($.NSString.alloc.initWithDataEncoding(cf(found[0]), $.NSUTF8StringEncoding)) : null };
+    },
+    create: (handle, service, account, value) => {
+      const q = query(handle, service, account);
+      q.removeObjectForKey(cf($.kSecMatchSearchList));
+      q.setObjectForKey(cf(handle), cf($.kSecUseKeychain));
+      q.setObjectForKey($(value).dataUsingEncoding($.NSUTF8StringEncoding), cf($.kSecValueData));
+      return { status: $.SecItemAdd(q, null), value: null };
+    },
+  };
+}
+
+/** @param {NodeJS.ProcessEnv} [env]
+ * @param {string} [cwd]
+ * @param {{platform?: string, credentialCommand?: typeof runKeychainCommand, keychainFile?: string}} [backend] */
+export function productionPorts(env = process.env, cwd = process.cwd(), backend = {}) {
+  const { platform = process.platform, credentialCommand = runKeychainCommand } = backend;
   const discoveryEnv = { ...env, LLV_FORGE_GH_DELEGATED: "1" };
+  const keychainCall = async request => {
+    const deadline = performance.now() + 2_000;
+    const remaining = () => {
+      const ms = Math.ceil(deadline - performance.now());
+      if (ms <= 0) throw new Error("credential_store_unresponsive");
+      return ms;
+    };
+    let selected = backend.keychainFile;
+    const validPath = value => typeof value === "string" && value.trim() === value && path.isAbsolute(value) && !value.includes("\0");
+    if (Object.hasOwn(backend, "keychainFile")) {
+      if (!validPath(selected)) throw new Error("credential_backend_unavailable");
+    } else {
+      const result = await credentialCommand("/usr/bin/security", ["default-keychain", "-d", "user"], { env: discoveryEnv, input: undefined, timeout: remaining() });
+      if (result.status === null && !["ENOENT", "ENOTDIR"].includes(result.code)) throw new Error("credential_store_unresponsive");
+      if (result.status !== 0) throw new Error("credential_backend_unavailable");
+      selected = result.stdout.trim().replace(/^"(.*)"$/, "$1");
+    }
+    if (!validPath(selected)) throw new Error("credential_backend_unavailable");
+    const payload = { ...request, keychain: selected };
+    const input = `const request = ${JSON.stringify(payload)};\nJSON.stringify((${keychainRequest.toString()})(request, (${keychainAPI.toString()})()));\n`;
+    const result = await credentialCommand("/usr/bin/osascript", ["-l", "JavaScript", "-"], { env: discoveryEnv, input, timeout: remaining() });
+    if (["ENOENT", "ENOTDIR"].includes(result.code)) throw new Error("credential_backend_unavailable");
+    if (result.status === null) throw new Error("credential_store_unresponsive");
+    if (result.status !== 0) throw new Error("credential_store_refused");
+    let decoded;
+    try { decoded = JSON.parse(result.stdout); } catch { throw new Error("credential_store_refused"); }
+    if (decoded.error) throw new Error(credentialErrorCode({ message: decoded.error }) ?? "credential_store_refused");
+    return decoded.value;
+  };
+  const credential = async (repository, value) => {
+    if (platform !== "darwin") throw new Error("credential_backend_unavailable");
+    validate(repository);
+    if (value !== undefined && Buffer.byteLength(value) > 64 * 1024) throw new Error("credential_too_large");
+    return keychainCall({ operation: value === undefined ? "read" : "write", service: FORGE_APP_SECRET_SERVICE,
+      account: value === undefined ? repository : repository.toLowerCase(), value });
+  };
   const originRepository = async () => parseRepository((await run("git", ["remote", "get-url", "origin"], { cwd, env: discoveryEnv }))?.trim() ?? "");
   /* The checkout's GitHub repositories in the order `gh` prefers them as the
      base: one marked by `gh repo set-default`, then upstream, github, origin. */
@@ -776,8 +940,11 @@ export function productionPorts(env = process.env, cwd = process.cwd()) {
     }
     return null;
   };
+  const validate = repository => {
+    if (!REPOSITORY.test(repository) || connectRepository(repository) !== repository) throw new Error("invalid_repository");
+  };
   return {
-    env,
+    env, platform,
     now: Date.now,
     audit: async (record) => {
       // The copied helper has no application imports. Launched commands get
@@ -794,9 +961,15 @@ export function productionPorts(env = process.env, cwd = process.cwd()) {
     /* The item is keyed by the repository as the origin spells it, which a
        caller's own spelling may differ from by case only. */
     readCredential: async (repository) => {
-      const lookup = (name) => run("secret-tool", ["lookup", "service", FORGE_APP_SECRET_SERVICE, "repository", name], { env: sessionBusEnv(discoveryEnv) });
+      const lookup = (name) => platform === "linux"
+        ? run("secret-tool", ["lookup", "service", FORGE_APP_SECRET_SERVICE, "repository", name], { env: sessionBusEnv(discoveryEnv) })
+        : credential(name);
       const direct = await lookup(repository);
       if (direct?.trim()) return direct;
+      if (platform === "darwin" && repository !== repository.toLowerCase()) {
+        const canonical = await lookup(repository.toLowerCase());
+        if (canonical?.trim()) return canonical;
+      }
       const origin = await originRepository();
       if (origin && origin !== repository && sameRepository(origin, repository)) {
         const found = await lookup(origin);
@@ -805,13 +978,13 @@ export function productionPorts(env = process.env, cwd = process.cwd()) {
       const declared = (env[FORGE_REPOSITORIES_ENV] ?? "").split(",").find(name => sameRepository(name, repository));
       return declared && declared !== repository && declared !== origin ? lookup(declared) : null;
     },
-    storeCredential: (repository, value) => new Promise((resolve, reject) => {
+    storeCredential: (repository, value) => platform === "linux" ? new Promise((resolve, reject) => {
       const child = execFile("secret-tool", ["store", "--label=Delegatus GitHub App", "service", FORGE_APP_SECRET_SERVICE, "repository", repository],
         { env: sessionBusEnv(discoveryEnv), timeout: 15_000, killSignal: "SIGKILL", maxBuffer: 1024 },
         error => error ? reject(new Error("credential_store_refused")) : resolve());
       child.stdin.on("error", () => {});
       child.stdin.end(value);
-    }),
+    }) : credential(repository, value),
     request: async (method, target, { token, body } = {}) => {
       const response = await fetch(API + target, {
         method,
@@ -856,9 +1029,12 @@ export function productionPorts(env = process.env, cwd = process.cwd()) {
       child.on("error", () => resolve(127));
       child.on("exit", (code, signal) => resolve(signal ? 1 : code ?? 1));
     }),
-    readStdin: async () => {
+    readStdin: async (limit = Infinity) => {
       let text = "";
-      for await (const chunk of process.stdin) text += chunk;
+      for await (const chunk of process.stdin) {
+        text += chunk;
+        if (Buffer.byteLength(text) > limit) throw new Error("credential_too_large");
+      }
       return text;
     },
     stdout: (text) => process.stdout.write(text),
@@ -878,6 +1054,27 @@ async function main(argv) {
     } catch { /* A missing state path refuses a mint without exposing a token. */ }
   }
   const ports = productionPorts();
+  if (mode === "app-register") {
+    try {
+      if (ports.platform !== "darwin") throw new Error("registration_macos_only");
+      const flag = name => rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined;
+      const repository = flag("--repository"), id = Number(flag("--app-id"));
+      if (!repository || !connectRepository(repository) || !Number.isSafeInteger(id) || id <= 0 || process.stdin.isTTY || rest.length !== 4) throw new Error("invalid_app_registration");
+      const { declareForgeAppRepository, forgeAppRepositories, registrationAuditPath } = fs.existsSync(new URL("../src/lib/forge/appRegistration.ts", import.meta.url))
+        ? await import("../src/lib/forge/appRegistration.ts") : await import("../dist/app-registration.mjs");
+      process.env[FORGE_AUDIT_ENV] = registrationAuditPath();
+      process.env[FORGE_REPOSITORIES_ENV] = forgeAppRepositories().join(",");
+      await registerApp(repository, id, await ports.readStdin(64 * 1024), ports);
+      await declareForgeAppRepository(repository);
+      ports.stdout("Delegatus: App credential verified, stored and repository declared. Start a new agent launch.\n");
+      return 0;
+    } catch (error) {
+      const code = credentialErrorCode(error);
+      const reason = code ? `${code}: ${CREDENTIAL_ERRORS[code]}` : "App registration failed. Check the App ID, PEM, installation permissions and state directory; see docs/guide/accounts-and-roles.md#register-the-first-github-app";
+      ports.stderr(`Delegatus: ${reason}\n`);
+      return 1;
+    }
+  }
   if (mode === "app-connect") {
     const flag = (name) => rest[rest.indexOf(name) + 1];
     try {
@@ -897,8 +1094,8 @@ async function main(argv) {
       }
       const reason = error?.message;
       // Never forward provider error text or child output.
-    const safe = /^(?:invalid_repository|invalid_permissions|app_credential_unavailable|github_unreachable|app_credential_changed|installation_mismatch|repository_identity_changed|credential_store_refused|missing_permissions: [a-z_, ]+)$/.test(reason ?? "")
-        ? reason : "verification_failed";
+      const safe = credentialErrorCode(error) ?? (/^(?:invalid_repository|invalid_permissions|app_credential_unavailable|github_unreachable|app_credential_changed|installation_mismatch|repository_identity_changed|missing_permissions: [a-z_, ]+)$/.test(reason ?? "")
+        ? reason : "verification_failed");
       ports.stderr(`Delegatus: ${safe}\n`);
       return 1;
     }
@@ -926,7 +1123,7 @@ async function main(argv) {
       return 1;
     }
   }
-  ports.stderr(`usage: ${HELPER_FILE} token|gh|git|git-credential\n`);
+  ports.stderr(`usage: ${HELPER_FILE} token|app-connect|app-register|gh|git|git-credential\n`);
   return 2;
 }
 

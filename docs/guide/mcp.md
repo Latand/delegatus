@@ -45,6 +45,20 @@ agent's MCP server returns the same answers without keeping its own copy of
 the data. These reads need Delegatus running. See
 [the memory replay](../investigations/mcp-memory-retention.md).
 
+Before connecting the first GitHub repository, the operator must
+[register a GitHub App](accounts-and-roles.md#register-the-first-github-app)
+from the installation's terminal on macOS, or follow the
+[manual Linux setup](accounts-and-roles.md#manual-registration-on-linux). The
+macOS command verifies and stores a Keychain credential and declares the first repository. The
+`github_app_connect` tool then reuses that registration for later repositories.
+It distinguishes `credential_backend_unavailable` (install or enable the
+platform store), `credential_store_locked` (unlock and allow access), and
+`app_not_registered` (complete first registration). An ambiguous macOS denial
+reports `credential_store_inaccessible` and asks the operator to check both lock
+and access settings without requesting a dialog. Automatic macOS registration refuses
+existing credentials; replacement requires manual removal in the password
+manager. Private keys are never tool arguments.
+
 ## The tools
 
 One line per area:

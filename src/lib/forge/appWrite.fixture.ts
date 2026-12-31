@@ -26,6 +26,7 @@ process.stdout.write(fs.readFileSync(process.env.FIXTURE_CREDENTIAL));
 `, { mode: 0o700 });
   fs.writeFileSync(preload, `
 import fs from "node:fs";
+Object.defineProperty(process, "platform", { value: "linux" });
 Date.now = () => Date.parse("2030-01-01T00:00:00Z");
 globalThis.fetch = async (url, options) => {
   const target = new URL(url).pathname;
