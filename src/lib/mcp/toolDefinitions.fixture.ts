@@ -3,13 +3,15 @@
  * once every description is removed. `toolDefinitions.test.ts` reads both.
  */
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
-import { ACTIONS } from "./observer/actions";
+import { registerActionTools } from "./observer/http";
 import {
   createMcpToolService,
   createViewerMcpServer,
@@ -30,19 +32,30 @@ async function listed(server: McpServer) {
   finally { await client.close(); await server.close(); }
 }
 
-/** `tools/list` as stdio, `/api/mcp` and the OAuth management scope serve it. */
-export async function budgetedDefinitions() {
+export function stubbedViewerServer(): McpServer {
   const bindings = Object.fromEntries(MCP_TOOL_NAMES.map(name => [name, async () => ({})])) as unknown as McpToolBindings;
-  const tools = await listed(createViewerMcpServer(createMcpToolService(bindings, new MemoryMcpReceiptStore())));
-  return BUDGETED_TOOLS.map(name => tools.find(tool => tool.name === name)!);
+  return createViewerMcpServer(createMcpToolService(bindings, new MemoryMcpReceiptStore()));
+}
+
+const budgeted = <T extends { name: string }>(tools: T[]) => BUDGETED_TOOLS.map(name => tools.find(tool => tool.name === name)!);
+
+/** Bytes per definition as a client reads them from a server in its own
+    process. `padding` adds that many bytes to one text, for the control case. */
+export async function emittedSizes(padding = 0): Promise<Record<string, number>> {
+  const client = new Client({ name: "tool-definitions", version: "1.0.0" });
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, args: [fileURLToPath(new URL("./toolDefinitions.serve.ts", import.meta.url)), String(padding)],
+    env: process.env as Record<string, string>,
+  }));
+  try {
+    return Object.fromEntries(budgeted((await client.listTools()).tools).map(tool => [tool.name, Buffer.byteLength(JSON.stringify(tool))]));
+  } finally { await client.close(); }
 }
 
 /** The OAuth act scope registers closed schemas that reuse some of these fields. */
 async function actDefinitions() {
   const server = new McpServer({ name: "tool-definitions", version: "1.0.0" });
-  for (const [name, action] of Object.entries(ACTIONS)) {
-    server.registerTool(name, { description: action.description, inputSchema: action.input }, async () => ({ content: [] }));
-  }
+  registerActionTools(server, async () => ({ isError: false, content: [] }));
   return listed(server);
 }
 
@@ -78,7 +91,7 @@ const REFUSED: ReadonlyArray<readonly [keyof typeof TOOL_INPUT_SCHEMAS, Record<s
 
 /** Everything about these tools that is not prose, reduced to digests. */
 export async function machineContract() {
-  const emitted = await budgetedDefinitions();
+  const emitted = budgeted(await listed(stubbedViewerServer()));
   const act = await actDefinitions();
   const jsonSchema = (schema: z.ZodType) => z.toJSONSchema(schema, { io: "input", unrepresentable: "any" });
   return {

@@ -64,12 +64,14 @@ import {
   MAX_FAIL_EDGE_ROUNDS,
   MAX_PIPELINE_STAGES,
   MAX_STAGE_FINDING_CHARS,
+  MAX_SPEC_LENGTH,
   MAX_STAGE_OUTPUTS,
   MAX_STAGE_OUTPUT_PATH_LENGTH,
   MAX_STAGE_PROMPT_LENGTH,
   MAX_STAGE_REPORT_FINDINGS,
   MAX_STAGE_REPORT_SUMMARY_CHARS,
   MAX_STAGE_RESULT_CHARS,
+  MAX_TASK_LENGTH,
   MIN_STARTED_PIPELINE_STAGES,
   PIPELINE_LIST_DEFAULT_LIMIT,
   PIPELINE_LIST_MAX_LIMIT,
@@ -4675,6 +4677,9 @@ export const RECOVERY_CONTRACT_DESCRIPTION = [
 
 const telegramPlainFormat = 'Plain renders [name](tg://user?id=123) and [label](URL) for HTTP(S), other Markdown stays literal, and HTML mentions use <a href="tg://user?id=123">name</a>.';
 
+/** Both task tools carry it, so either one can be read alone. */
+const TASK_HOLD_RULE = "When work stops, set hold with its kind and a one-line reason, plus a ref or until date when relevant; clear or update it when work resumes. Kind operator moves the task to Waiting, only for an action the operator alone can take, such as answering a published decision form or giving access or a setting they control. Other kinds keep the task in its column. Delegatus brings the wait back to the seat when it clears or nobody carries it.";
+
 const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   link_check_address: "Check this install's public address, the one another Delegatus install links to. Only the designated seat itself or the operator's own session may ask. Runs the same check as Linked installs and answers the saved address, the result, whether this install can accept a link now, the corrected Caddy and nginx configuration when a proxy fails the check, the linked machines with this project's sharing state, and link proposals. It saves no address and changes no setting; the operator saves an address in Linked installs.",
   link_propose: "Propose linking this install to another one at its https address. Only the designated seat itself or the operator's own session may ask. Pass address, optionally name for the other machine, and project (this project) to share it on both machines with the same confirmation. Delegatus asks the other install for a request and publishes one decision form whose link opens the confirmation there; after the operator presses Link on that page (and, for an address this install has no link record of, the operator allows it on the form here; on a team install an owner chooses the link on the form), this install collects the code and links by itself and tells the project's seat. No code is ever shown, typed or returned, and you do not open the link. The same address while a proposal waits answers with that proposal and its form. A proposal expires after 10 minutes. No wait parameter.",
@@ -4708,29 +4713,32 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "The `operationId` a `conversation_action` returned (interrupt, kill, compact, answer) answers here too, with `control: true`, its journal `status` and `reason`, and `state` `settled` or `in-flight`.",
   ].join(" "),
   create_task: [
-    "Create a durable board task. First look for the task that already owns the outcome: a promise within it is an open step there. Answers ids, revision, changedFields; full:true the record.",
-    "Give every promise a future dueAt, with dueTz. A task's dueAt is no later than its earliest open promise.",
-    "A hold follows the rules in update_task's description.",
-    "`text` is for the human on the board; what only an agent needs goes in `details`. A role name, stage id, prompt excerpt or state dump is not a title. get_orchestrator gives operatorLocale. Pass `icon` and `color` on every task.",
+    "Create a durable board task. First look for the task that already owns the outcome: a promise within it is an open step on that task.",
+    "The answer has ids, revision and changedFields; full:true adds the complete record. After the write, read the task with get_task and check the complete record.",
+    "Give every promise a future dueAt with dueTz. A task is due no later than its earliest open promise.",
+    TASK_HOLD_RULE,
+    "`text` is for the human on the board; what only an agent needs goes in `details`. A role name, stage id, prompt excerpt or state dump is not a title. get_orchestrator gives operatorLocale, the operator's interface language. Pass `icon` and `color` on every task.",
     renderTaskColorRule(),
     renderTaskPriorityRule(),
   ].join(" "),
   update_task: [
-    "Update a durable board task. Answers ids, revision, changedFields; full:true the record.",
-    "Give an undated open task a dueAt when you touch it, and keep it no later than the earliest open promise. Moving a passed date later needs a future dueAt and dueReason: a slip. Earlier moves count nothing, nor do moves before the date on a task slipped less than twice. After two slips any later date counts and needs dueStep. From the fifth move a later date is refused: finish (status done) or close (done with a note). Only the operator clears a date, and is not bound by these limits.",
-    "When work stops, set hold with its kind and a one-line reason, plus a ref or until date when relevant; clear or update it when work resumes. Kind operator moves the task to Waiting, only for an action the operator alone can take, such as answering a published decision form or giving access or a setting they control; other kinds keep the column. A cleared or uncarried wait returns to the seat.",
+    "Update a durable board task. The answer has ids, revision and changedFields; full:true adds the complete record. After the write, read the task with get_task and check the complete record. get_orchestrator gives operatorLocale, the operator's interface language.",
+    "Give an undated open task a dueAt when you touch it, and keep it due no later than its earliest open promise. Moving a passed date later needs a future dueAt and dueReason, and records a slip. A move to an earlier instant counts nothing, nor does a move made before the date on a task that slipped less than twice. After two slips every later date counts and needs dueStep. From the fifth move a later date is refused: finish the task (status done) or close it (status done with a note). Only the operator may clear a date, and these limits do not bind the operator.",
+    TASK_HOLD_RULE,
+    renderTaskPriorityRule(),
   ].join(" "),
   create_pipeline: [
     "Create a pipeline: a graph of agent stages in one worktree.",
-    "A review is a run stage with role reviewer (read-only) whose onFail names a fix stage (builder, mode=apply-fixes) whose next is the reviewer while budget remains. The fixer's role scaffold says what it fixes. Its self-fail with a new head and no blocked:true still goes to review, findings as notes, within budget; with no new head it parks. After the last budgeted fix, finish the lane and propose no further review by form, question or successor lane. The seat merges under the project setting, then files retained findings as board tasks.",
-    "A Cloud stage takes an omitted model from its role; a role without a concrete model needs an explicit one. list_pipelines and get_pipeline show each attempt's requestedRuntime, executionRuntime, reason (local-after-cloud-failure: an old fallback).",
-    "Answers pipelineId, state, stateDetail, cursor, taskIds, branch, stages' id, engine, model, effort, stageDigests, graphDigest. An invalid call lists every violation with field and expected shape.",
+    "A review is a run stage with role reviewer (read-only) whose onFail names a fix stage; the fix stage's next is the reviewer while budget remains. The fixer is a builder with mode=apply-fixes. It fixes every handed finding and, at once, everything it discovers inside the specification, adds focused checks and leaves grading to the reviewer. Latency or long-task findings under 2× base that no user would feel become PR notes, and observations outside the specification go under Notes. It never fails for its own discovery.",
+    "A fixer's own fail with a new committed head and no blocked:true still goes to review within budget, its findings as notes; with no new head it parks. After the last budgeted fix, finish the lane and propose no further review by form, question or successor lane. The seat merges under the project setting, then files retained findings as board tasks.",
+    "A Cloud stage takes an omitted model from its role; a role without a concrete model needs an explicit one. list_pipelines and get_pipeline show each attempt's requestedRuntime, executionRuntime and reason; local-after-cloud-failure marks an old fallback.",
+    "The answer has pipelineId, state, stateDetail, cursor, taskIds, branch, each stage's id, engine, model and effort, stageDigests and graphDigest. It never repeats the spec, prompts or scaffolds you sent; get_pipeline reads the full record. An invalid call lists every violation with its field and expected shape.",
   ].join(" "),
   pipeline_action: [
-    "Apply one action to a pipeline; read its field texts first.",
-    "retry-stage and override-stage have different guards; graph edits use expectedStageDigest. Refresh stale guards before a corrected call.",
-    "Graph edits work while running, paused or parked, never once completed or closed; remove-stage is draft-only. An attempt binds prompt, role, runtime and account at start, so edits apply next attempt. Edges set run order. graphEdits records each edit and its caller.",
-    "Answers pipelineId, state, cursor, closedAt, revision (not a graph-edit guard), changedFields; graph edits add stageDigests, graphDigest, graphEdit; close adds close; full:true adds the record and digests.",
+    "Apply one action to a pipeline. Read the action's entry and its fields first.",
+    "Guards refuse a write when the lane moved since you read it. retry-stage, skip-stage and pause with stopNow take expectedStageId and expectedAttempt; graph edits take expectedStageDigest. They are optional there and strongly recommended. resolve-decision and actions that take expectedRevision require theirs. Refresh a stale guard before a corrected call.",
+    "Graph edits work while the lane runs, is paused or parked, and are refused once it is completed or closed; remove-stage works on a draft only. An attempt binds its prompt, role, runtime and account when it starts, so edits apply from the next attempt. Pass edges set the run order. graphEdits records every accepted edit with its caller.",
+    "The answer has pipelineId, state, cursor, closedAt, revision (not a graph-edit guard) and changedFields. Graph edits add stageDigests, graphDigest and graphEdit; close adds close; full:true adds the complete record and digests.",
   ].join(" "),
   recorded_check: "Hand off an existing manifest-bound local recorded Codex check once, read its durable receipt, or acknowledge the current retained evidence revision. Handoff accepts a ticket, never a command. Only custody-accepted permits a survival claim across a checkpoint. Without verified custody preserve partial source and evidence, report interrupted or unknown, and await reconciliation. No repeated model waits. Read with receiptId; acknowledge requires its current resultRevision, resultDigest, evidenceDigest and disposition adopt-retained. Caller, attempt, roots, deadline and native owner are verified by the server.",
   stage_report: [
@@ -4830,8 +4838,8 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   ].join(" "),
   ask_orchestrator_in_parallel: "While the project's orchestrator seat is busy with a turn, start its parallel self for one side ask: a fork of the seat's conversation that answers this one message with the seat's authority (no deploy, no rotation), shows live in the seat's own feed, and queues a note to the seat when it ends. For the voice gateway (the operator's root session) relaying the operator; any other agent is refused with asker_refused and sends to the orchestrator instead. Claude seats only; refused with seat_not_busy when the seat is idle (send to it directly then) and with deputy_limit while another parallel self is running. Idempotent by clientRequestId.",
   seat_tick_settings: [
-    "Read or change a project's seat tick (wakes and their text) and standing switches. No change fields: a read. project defaults to yours; another is allowed, said in the answer and recorded with who did it. Unconfigured projects run on defaults.",
-    "Writes answer changed, revision, changedFields (project, scope for another's); every answer has monitorPromptLength. Reads: reason under effective (also settings if expiry split them), a fence as fence; verbose:true adds settings, defaults, fenceDetail.",
+    "Read or change a project's seat tick, which wakes its seat, and the project's standing switches. A call with no change field is a read. project defaults to yours; another is allowed, named as such in the answer and recorded with who changed it. A project nobody configured runs on the defaults.",
+    "A write answers changed, revision and changedFields, plus project and scope for another project's. Every answer has monitorPromptLength. A read gives the reason under effective (and under settings when an expiry set them apart) and a standing fence as fence; verbose:true adds settings, defaults and fenceDetail.",
   ].join(" "),
   account_project_binding: [
     "List and change the bindings that decide which accounts a project's work may run on. `action` is list (the default), add, remove or set-fallback; mutations need `engine`, `accountId` and `project`. Add accepts `fallback:true`; set-fallback requires a boolean `fallback` and an existing binding. At launch, fallback accounts are selected only after primary allowed accounts lose capacity. Named pins retain their choice.",
@@ -4933,14 +4941,8 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
 
 const clientRequestIdSchema = z.string().min(1).describe("Stable idempotency key for this logical call. Copy it unchanged for uncertain execution and retry with identical arguments or the tool's recovery read. To correct a refused call, change its payload under a new key only after proving no effect. Use a distinct key for each distinct new operation.");
 /** The request-key text of the five tools with the longest definitions (#5763). */
-const briefRequestIdSchema = clientRequestIdSchema.describe("Idempotency key per operation. Unknown outcome: same key and arguments, or the recovery read. New key only after proving no effect.");
-/** The same checks under other field texts, for a second place a schema is
-    used that must not repeat the first one's explanations (#5763). An empty
-    text leaves the field without one. */
-function retold<T extends z.ZodObject>(schema: T, texts: Partial<Record<keyof T["shape"] & string, string>>): T {
-  return schema.safeExtend(Object.fromEntries(Object.entries(texts).map(([field, text]) =>
-    [field, (schema.shape[field] as z.ZodType).meta({ description: text || undefined })]))) as unknown as T;
-}
+const BRIEF_REQUEST_ID = "Idempotency key of this operation. After an unknown outcome, repeat the same key and arguments or use the recovery read. Use a new key only after proving the call had no effect.";
+const briefRequestIdSchema = clientRequestIdSchema.describe(BRIEF_REQUEST_ID);
 /** Lesson text limits count code points, as the role memory store does; a
     UTF-16 bound would refuse valid text in supplementary scripts. */
 const lessonTextSchema = (min: number, max: number) => z.string()
@@ -4999,65 +5001,55 @@ const agentMemoryMaxSchema = z.number().int().min(2 ** 30).max(2 ** 40).nullable
   .describe("Agent memory cap in bytes, 1 GiB through 1 TiB; null inherits. Launch clamps to the shared machine budget.");
 
 const cloudLimitMinutesSchema = z.number().int().min(CLOUD_LIMIT_MIN_MINUTES).max(CLOUD_LIMIT_MAX_MINUTES).nullable().optional()
-  .describe(`Observed minutes of a submitted cloud turn from its receipt, ${CLOUD_LIMIT_MIN_MINUTES}–${CLOUD_LIMIT_MAX_MINUTES}; null or omitted: ${CLOUD_TURN_LIMIT_MS / 3_600_000} hours. Preparation and submission have their own 30 minutes. Local ignores it.`);
+  .describe(`How long a submitted cloud turn is observed, in minutes from its task receipt, ${CLOUD_LIMIT_MIN_MINUTES}–${CLOUD_LIMIT_MAX_MINUTES}. null or omitted: ${CLOUD_TURN_LIMIT_MS / 3_600_000} hours. Preparation and submission have their own 30 minutes. Local runs ignore it.`);
 
 const pipelineStageSchema = z.object({
   runtime: z.enum(["local", "codex-cloud", "claude-cloud"]).optional()
-    .describe("Omitted: project default. codex-cloud: Codex reviewer, verifier, builder, fix; claude-cloud: Claude ones and architect; both on the published lane branch. A Codex Cloud failure stops the stage (local needs an override); Claude Cloud falls back locally, showing why."),
+    .describe("Where the stage runs; omitted takes the project default. codex-cloud runs Codex reviewer, verifier, builder and fix stages. claude-cloud runs Claude reviewer, verifier, architect, builder and fix stages. Both work on the published lane branch. A Codex Cloud failure stops the stage with its reason, and a local run then needs an explicit override. Claude Cloud falls back to a visible local run with its cause."),
   agentMemoryMaxBytes: agentMemoryMaxSchema,
   cloudLimitMinutes: cloudLimitMinutesSchema,
   /* Bounds here stay exactly as wide as the engine's: it trims before it
      checks, so a padded id it accepts must not be refused at the door. */
   id: z.string().regex(/^\s*[A-Za-z0-9_-]{1,64}\s*$/u)
-    .describe("Unique, 1–64 of A–Z a–z 0–9 _ - (trimmed); next and onFail use it."),
+    .describe("Unique in the pipeline: 1–64 characters of A–Z a–z 0–9 _ - after trimming. next and onFail name it."),
   kind: z.enum(["run", "review-loop"])
-    .describe("run does agent work. review-loop is retired (new writes, add-stage too: STAGE_KIND_RETIRED); preview and convert a stored one before start."),
+    .describe("run: an agent does the work. review-loop is retired: every new one, add-stage included, is refused with STAGE_KIND_RETIRED. Preview and convert a stored one before starting it."),
   "prompt": z.string().min(1)
-    .describe(`Added to the role scaffold, up to ${MAX_STAGE_PROMPT_LENGTH} characters after trimming. {{task}} is the pipeline task, {{prev.output}} the previous final prose (appended as a labelled section if neither is used).`),
+    .describe(`Instruction added to the role scaffold, up to ${MAX_STAGE_PROMPT_LENGTH} characters after trimming. {{task}} is the pipeline task and {{prev.output}} the previous stage's final prose; if neither is used, that prose follows as a labelled section.`),
   next: z.string().nullable().optional()
-    .describe("Pass successor id; DEFAULTS TO null, which ends the chain. An unreferenced review-loop is rejected."),
+    .describe("Id of the stage that follows a pass. null, the default, ends the chain, so stages that never set it are not connected. A review-loop nothing points at is refused."),
   onFail: z.object({
-    to: z.string().describe("Stage a fail returns to."),
+    to: z.string().describe("Id of the stage a fail goes to."),
     maxRounds: z.number().int().min(1).max(MAX_FAIL_EDGE_ROUNDS).optional()
-      .describe(`Review budget, default ${DEFAULT_FAIL_EDGE_ROUNDS}; above 3 must be explicit.`),
+      .describe(`How many times this stage may review, default ${DEFAULT_FAIL_EDGE_ROUNDS}. More than 3 needs an explicit value. Rounds accumulate even when another gate hands off again.`),
     onExhausted: z.enum(PIPELINE_FAIL_EDGE_EXHAUSTIONS).optional()
-      .describe("Last-round fail. advance (default): fix, then this stage's pass edge (next:null completes); findings stay recorded. stop-after-fix: a changed head waits in needs_review; use when the operator asked to look before merge. park: stop before that fix (one more review after maxRounds fail loops). Another gate may hand off again; rounds accumulate. Merge setting and required checks govern merging."),
+      .describe("What a fail on the last round does. advance (default): the fix stage takes the last findings; once that fix passes, the lane follows the review stage's pass edge, or completes when that edge is null. The findings stay in the lane record. stop-after-fix: after that fix the lane waits for the operator in needs_review if the head changed; use it when the operator asked to look before merge. park: stop before that fix, which allows one more review after maxRounds fail loops."),
   }).nullable().optional()
-    .describe("Run stages only; a legacy review-loop has none and cannot run."),
+    .describe("Where a run stage goes on fail; null or omitted: no fail edge. A stored review-loop has none and cannot run. The project merge setting and required checks govern merging."),
   role: z.object({
     roleId: z.enum(ROLE_IDS)
-      .describe(`Sets the scaffold and default engine, model, effort. ${PIPELINE_DISALLOWED_ROLE_IDS.join(", ")} is refused (needs interactive deploy confirmation).`),
+      .describe(`Gives the prompt scaffold and the default engine, model and effort. ${PIPELINE_DISALLOWED_ROLE_IDS.join(", ")} is refused in a pipeline, because it needs an interactive deploy confirmation.`),
     params: z.record(z.string(), z.union([z.string(), z.number()])).optional()
-      .describe("The role's declared parameters, filled into its scaffold."),
+      .describe("Only the role's own declared parameters; they fill its scaffold."),
   }).strict().optional()
-    .describe("roleId and params only; runtime overrides go on the stage."),
+    .describe("roleId and params only. Put engine, model, effort and access beside role."),
   engine: z.enum(["claude", "codex", "antigravity"]).optional()
-    .describe("Default: the role's."),
+    .describe("Omitted: the role's engine."),
   model: z.string().nullable().optional()
-    .describe("null inherits the role's; must suit the engine."),
+    .describe("A model the engine supports; null inherits the role's."),
   effort: z.string().nullable().optional()
-    .describe("null inherits the role's; must suit the engine."),
+    .describe("An effort the engine supports; null inherits the role's."),
   serviceTier: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/).nullable().optional()
-    .describe("Codex tier id; null inherits the role's, default or standard opts out."),
+    .describe("Codex service tier id. null inherits the role's tier; default or standard opts out of it."),
   access: z.enum(["read-only", "read-write"]).optional()
-    .describe("Repository mutation policy, enforced at settlement (review-loop: read-only). Not the sandbox; network, SSH, gh and read tools stay."),
+    .describe("What the stage may change in the repository, enforced at settlement. It is not the sandbox: network, SSH, gh and read tools stay available. A review-loop is always read-only."),
   sandbox: z.enum(["full", "restricted"]).optional()
-    .describe("Tool and network boundary, independent of access; default full host access. restricted enables the engine sandbox; the mutation policy is unchanged."),
+    .describe("Tool and network boundary, independent of access. Default full: full host access. restricted turns on the engine sandbox and leaves the repository policy unchanged."),
   outputs: z.array(z.string().min(1).max(MAX_STAGE_OUTPUT_PATH_LENGTH)).min(1).max(MAX_STAGE_OUTPUTS).optional()
-    .describe("Repository-relative paths a run stage may produce; a read-only one writes only these (other changes or agent commits are refused). Not for review-loop."),
+    .describe("Repository-relative files or directories a run stage may produce. A read-only stage writes only these: the controller records only the declared outputs and refuses any other worktree change and any commit by the agent. Not for a review-loop."),
   account: z.string().nullable().optional()
-    .describe("Account; null: project's selection. Must be allowed by the project (refusal names allowed; unbound allows all)."),
+    .describe("Account to run on; null lets the project's selection choose. An account the project does not allow is refused with the allowed ones named; a project with no binding allows every account."),
 }).passthrough();
-
-/* The same stage checks with no field texts, for pipeline_action add-stage,
-   whose stage is described on create_pipeline (#5763). */
-const bareStageSchema = retold(pipelineStageSchema, {
-  runtime: "", agentMemoryMaxBytes: "", cloudLimitMinutes: "", id: "", kind: "", "prompt": `Up to ${MAX_STAGE_PROMPT_LENGTH} characters after trimming.`,
-  next: "", onFail: "", role: "", engine: "", model: "", effort: "", serviceTier: "", access: "", sandbox: "", outputs: "", account: "",
-}).safeExtend({
-  role: retold(pipelineStageSchema.shape.role.unwrap(), { roleId: "", params: "" }).meta({ description: undefined }).optional(),
-  onFail: retold(pipelineStageSchema.shape.onFail.unwrap().unwrap(), { to: "", maxRounds: "", onExhausted: "" }).nullable().optional(),
-});
 
 /* #1016: the typed target contract, published rather than guessed. `target` was
    declared as a free-form record with a prose list of kind names, so the
@@ -5125,31 +5117,19 @@ function boundedNumericInput(toolName: McpToolName, fieldPath: string): z.ZodTyp
 }
 
 const taskHoldInputSchema = z.object({
-  kind: z.string().describe(`${TASK_HOLD_KINDS.join(", ")} (trimmed, any case; unknown becomes unstated with a warning). worker: any wait for a free worker slot (cap, unadmitted launch, capacity another lane frees). resource: short memory or disk, named in note. limit: account usage limit, with until.`),
-  ref: z.union([utf16Text(500, 0, false, null), z.number().int().positive()]).optional().describe("operator: a decision round or this task's step id; task, pr, issue: its id or reference; external: URL. Other kinds store none. Exact value, at most 500 UTF-16 code units."),
-  note: normalizedUtf16Text(200, value => value.replace(/\s+/g, " ").trim()).optional().describe("One sentence: what ends the wait. At most 200 UTF-16 code units (target 150) after whitespace collapse; longer is refused. Omit if unknown."),
-  until: z.string().optional().describe("ISO date for limit or postponed waits."),
-}).describe("Why it waits; the server sets since and provenance.");
+  kind: z.string().describe(`${TASK_HOLD_KINDS.join(", ")}. Trimmed, any case; an unknown kind becomes unstated with a warning. worker: any wait for a free worker slot (a cap, a launch not admitted yet, capacity another lane frees). resource: short memory or disk; name it in note. limit: an account usage limit, with until.`),
+  ref: z.union([utf16Text(500, 0, false, null), z.number().int().positive()]).optional().describe("What it waits for, exact, at most 500 UTF-16 code units: for operator a decision round id or this task's step id, for task its id, for pr or issue its reference, for external a URL. Other kinds store none."),
+  note: normalizedUtf16Text(200, value => value.replace(/\s+/g, " ").trim()).optional().describe("One sentence saying what ends the wait. At most 200 UTF-16 code units (target 150) after whitespace collapse; longer is refused. Omit if unknown."),
+  until: z.string().optional().describe("ISO date, for a limit or postponed wait."),
+}).describe("Why it waits. The server sets since and provenance.");
 
-/** The bound and its refusal, stated once for every copy of the step list. */
-const boundedTaskSteps = <T extends z.ZodType>(step: T) => z.array(step)
-  .max(TASK_STEPS_LIMIT, { error: issue => `steps must contain at most ${TASK_STEPS_LIMIT} items; actual count is ${Array.isArray(issue.input) ? issue.input.length : 0}` });
-
-const taskStepsInputSchema = boundedTaskSteps(z.object({
-  id: utf16Text(40, 1, false, null).regex(/^[a-zA-Z0-9_-]{1,40}$/).describe("Stable, 1–40 ASCII letters, digits, _ or -. Copy exactly."),
+const taskStepsInputSchema = z.array(z.object({
+  id: utf16Text(40, 1, false, null).regex(/^[a-zA-Z0-9_-]{1,40}$/).describe("Stable step id, 1–40 ASCII letters, digits, _ or -. Copy it exactly."),
   text: utf16Text(120, 1, true),
   state: z.enum(["done", "open", "dropped"]),
-  ref: z.union([normalizedUtf16Text(200, value => value.trim()), z.number()]).optional().describe("At most 200 UTF-16 code units after trimming; copy exactly."),
-  hold: retold(taskHoldInputSchema, { kind: "", ref: "", note: "", until: "" }).meta({ description: undefined }).nullable().optional()
-    .describe("Why this open step waits, with the task hold's fields and limits; null clears it."),
-})).describe("Up to 20 steps for partial outcomes. A pipeline ref shows live motion; other refs are links. Put a hold on an open step that waits.");
-
-/* create_task takes update_task's hold and steps: the same checks, their field
-   texts stated once, on update_task (#5763). */
-const bareTaskHoldSchema = retold(taskHoldInputSchema, { kind: "", ref: "", note: "", until: "" });
-const bareTaskStepsSchema = boundedTaskSteps(retold(taskStepsInputSchema.element as z.ZodObject<z.ZodRawShape>, { id: "", ref: "" }).safeExtend({
-  hold: bareTaskHoldSchema.meta({ description: undefined }).nullable().optional(),
-}));
+  ref: z.union([normalizedUtf16Text(200, value => value.trim()), z.number()]).optional().describe("Pipeline id, or an issue or pull request as #123, owner/repo#123 or its URL. Copy it exactly, at most 200 UTF-16 code units after trimming."),
+  hold: taskHoldInputSchema.nullable().optional().describe("Why this open step waits. null clears it; on update_task, omitting it keeps the hold stored under the same step id."),
+})).max(TASK_STEPS_LIMIT, { error: issue => `steps must contain at most ${TASK_STEPS_LIMIT} items; actual count is ${Array.isArray(issue.input) ? issue.input.length : 0}` }).describe("Checklist of partial outcomes, at most 20 steps. A step whose ref is a pipeline linked to this task shows its live motion; an issue or pull request ref is a link. Put a hold on an open step that waits.");
 
 const taskSummaryInputSchema = z.object({
   headline: storedUtf16Text(TASK_SUMMARY_HEADLINE_LIMIT, 1, collapseSpaces, "whitespace collapse and trimming"),
@@ -5309,97 +5289,106 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     accounting: taskDeclarationSchema.optional().describe("Freezes acceptance criteria, task class, original-task membership and the defect correction link at creation; unknown stays null."),
     progress: z.number().int().min(0).max(100).nullable().optional()
       .describe("0–100 estimate; omitted or null leaves none (on a finding match omitted keeps, null clears). Time and reporter are server-derived. Keep it current."),
-    includeHints: z.boolean().optional().describe("true/full:true adds readMore."),
+    includeHints: z.boolean().optional().describe("true (or full:true) adds the readMore hint."),
     clientRequestId: briefRequestIdSchema,
-    full: z.unknown().optional(),
+    full: z.unknown().optional().describe("true: the answer carries the complete record."),
     findingKey: codePointText(200, 0, false, null).optional()
-      .describe("Finding identity, at most 200 Unicode code points (raw), unique in this project's open tasks. Re-creating raises count and lastSeenAt, replaces note (omitted clears), keeps text, answers that id with matched:true. After Done, finding.previousTaskId links. Never synced."),
+      .describe("Identity of a finding, at most 200 Unicode code points as sent, unique among this project's open tasks. Creating it again raises count and lastSeenAt, replaces note (omitted clears it), keeps text and answers the existing id with matched:true. After Done, a new task links back through finding.previousTaskId. Local to this install, never synced."),
     note: normalizedUtf16Text(TASK_NOTE_LIMIT, value => value.replace(/\s+/g, " ").trim()).nullable().optional().describe("Situation of a keyed finding, at most 280 UTF-16 code units after whitespace collapse (target 220); omitted clears the old one on a match. Author and time are server-derived."),
-    project: z.string().min(1).describe("Project key, display name or repository name, any case; an unknown or ambiguous one refuses at once."),
+    project: z.string().min(1)
+      .describe("Project key, display name or repository name; case and surrounding whitespace are ignored. An unknown or ambiguous one is refused at once."),
     crossProjectRequest: z.string().optional()
-      .describe("Designated seats only. Another project's board is refused (use send_message_to_orchestrator) unless you quote the operator's explicit request to act there."),
-    text: z.string().min(1).describe("For the human: a 3–10 word title line, then a few plain sentences on the outcome, in the operator's interface language (another language is stored with a warning). At most 6000 UTF-16 code units after normalization (target 4500)."),
-    status: z.unknown().optional().describe("Legacy \"blocked\" parks; prefer an operator hold naming the next action. Other holds stay in Inbox."),
-    hold: bareTaskHoldSchema.optional().describe("Why the task waits: the fields, limits and rules of update_task's hold."),
-    steps: bareTaskStepsSchema.optional().describe("The checklist: the fields, limits and rules of update_task's steps."),
+      .describe("For a designated seat writing to another project's board. That is refused by default: hand the work over with send_message_to_orchestrator. If the operator explicitly asked you to act there, quote the request here."),
+    text: z.string().min(1)
+      .describe("For the human: a title of 3–10 words on the first line, then a few plain sentences on the outcome, in the operator's interface language (another language is stored with a warning). At most 6000 UTF-16 code units after normalization (target 4500)."),
+    status: z.unknown().optional().describe("Legacy \"blocked\" parks the task; prefer an operator hold that names the next action."),
+    hold: taskHoldInputSchema.optional(),
+    steps: taskStepsInputSchema.optional(),
     details: normalizedUtf16Text(TASK_DETAILS_LIMIT, value => value.trim()).optional()
-      .describe("Agent context (prompt, notes, ids, rules, file fences, state card), condensed, any language; shown collapsed, no markdown. At most 20000 UTF-16 code units after trimming (target 15000); blank stores none."),
+      .describe("What only an agent needs, condensed, in any language: prompt, notes, ids, rules, file fences, state card. Shown collapsed, as plain text. At most 20000 UTF-16 code units after trimming (target 15000); blank stores none."),
     placement: z.enum(["pinned", "unplaced"]).optional().describe("Omitted: unplaced. pinned requires pos; unplaced forbids it."),
     pos: z.object({ x: z.number().finite(), y: z.number().finite() }).optional(),
-    dueAt: z.string(),
-    dueTz: z.string().optional(),
+    dueAt: z.string().describe("Required: a future ISO instant."),
+    dueTz: z.string().optional().describe("IANA time zone of dueAt; send it with dueAt. Omitted: the server's zone."),
     attachments: z.array(z.unknown()).optional(),
     board: z.enum(["shown", "hidden"]).optional()
-      .describe("Omitted: shown, which counts toward the project limit. hidden keeps it off the board (use when full); update_task moves it."),
+      .describe("Omitted: shown, which counts toward the project's limit. hidden keeps the task off the board, for a full board; it stays in the task list. update_task moves it."),
     /* Unknown, so the command clamps what the schema would refuse (#2102). */
     icon: z.unknown().optional()
-      .describe("Lucide name, kebab-case (bug, rocket, shield); lucide: prefix allowed. Unknown stores none, with a note."),
+      .describe("Lucide icon name such as bug or rocket, in kebab-case; Bug and lucide:bug mean the same. An unknown name stores no icon, with a note."),
     /* Unknown too, so an unknown colour is clamped with a note like an icon. */
     color: z.unknown().optional()
-      .describe(`none, ${TASK_COLORS.join(", ")}, by this tool's rule; invalid stores none, with a note.`),
+      .describe(`none, ${TASK_COLORS.join(", ")}, picked by the rule in this tool's description. An invalid value stores no colour, with a note.`),
     priority: z.unknown().optional()
-      .describe(`${TASK_PRIORITIES.join(", ")}; omitted is normal, by this tool's rule; invalid is normal, with a note.`),
-    machine: z.literal("here").optional()
-      .describe("New tasks run where created: only \"here\"."),
+      .describe(`${TASK_PRIORITIES.join(", ")}, picked by the rule in this tool's description. Omitted is normal; an invalid value is normal, with a note.`),
+    machine: z.literal("here").optional().describe("A new task runs on the machine that creates it, so the only value is \"here\"."),
   }).passthrough(),
   update_task: z.object({
-    accept: acceptTaskSchema.optional().describe("Records acceptance against the creation criteria, with evidence; needs current expectedProject and expectedRevision. Status done alone records none."),
-    summary: retold(taskSummaryInputSchema, { headline: "1–120: code points raw, UTF-16 units once whitespace is collapsed (target 90).", text: "1–600, counted alike (target 450).", left: "0–200, counted alike (target 150)." }).nullable().optional().describe("Summary panel (headline, 2–3 sentences, what is left), which the orchestrator may set or correct. Replaces; null clears. Author and time are server-derived."),
+    accept: acceptTaskSchema.optional()
+      .describe("Records acceptance against the creation criteria, with evidence. Needs the current expectedProject and expectedRevision. Status done alone records no acceptance."),
+    summary: taskSummaryInputSchema.nullable().optional()
+      .describe("The Summary panel: headline, two or three sentences, what is left. The orchestrator may set or correct it. A write replaces it; null clears it. Author and time are server-derived."),
     progress: z.number().int().min(0).max(100).nullable().optional()
-      .describe("0–100 estimate; null clears, omitted keeps. Needs taskId, not with refine. Time and reporter are server-derived. Keep it current."),
-    includeHints: z.boolean().optional().describe("true/full:true adds readMore."),
+      .describe("Estimate, 0–100. null clears it; omitted keeps it. Needs taskId and cannot go with refine. Time and reporter are server-derived. Keep it current."),
+    includeHints: z.boolean().optional().describe("true (or full:true) adds the readMore hint."),
     clientRequestId: briefRequestIdSchema,
     findingKey: codePointText(200, 0, false, null).nullable().optional()
-      .describe("Finding identity, at most 200 Unicode code points (raw); null clears it and its occurrence data. Refused, reopening included, if another open task of this project holds it. A new one starts at count one. Local, never synced."),
-    note: normalizedUtf16Text(TASK_NOTE_LIMIT, value => value.replace(/\s+/g, " ").trim()).nullable().optional().describe("Orchestrators, stage agents: set on each change (why parked, awaited, running), 1–2 plain sentences in the operator's language, at most 280 UTF-16 code units after whitespace collapse (target 220). Replaces; null clears. Author and updatedAt are server-derived."),
-    full: z.unknown().optional(),
+      .describe("Identity of a finding, at most 200 Unicode code points as sent. null clears it and its occurrence data. Refused, reopening included, while another open task of this project holds it. A new key starts at count one. Local, never synced."),
+    note: normalizedUtf16Text(TASK_NOTE_LIMIT, value => value.replace(/\s+/g, " ").trim()).nullable().optional()
+      .describe("Orchestrators and stage agents: set it whenever the situation changes. Say why the task is parked, what or whom it waits for, or what runs now, in one or two plain sentences in the operator's language, at most 280 UTF-16 code units after whitespace collapse (target 220). A write replaces it; null clears it. Author and updatedAt are server-derived."),
+    full: z.unknown().optional().describe("true: the answer carries the complete record."),
     taskId: entityIdSchema.optional().describe("Required except with refine (default: every pending task your conversation is linked to)."),
-    refine: z.object({ text: z.string().trim().min(1).max(600).describe("3–10 word title line, then up to two sentences, in the operator's language (else a warning).") }).optional()
-      .describe("Optional, once: names a legacy placeholder task your conversation is linked to, writing only the human part. The same text replays; a named task answers already-named and keeps its title."),
-    expectedProject: z.string().min(1).optional().describe("Required with expectedRevision if either is sent, and for hide, restoreHold, pos, placement. Copy the current project; refresh both from get_task after mismatch or reassignment."),
+    refine: z.object({ text: z.string().trim().min(1).max(600).describe("A title of 3–10 words on the first line, then up to two sentences, in the operator's interface language (another language is stored with a warning).") }).optional()
+      .describe("Optional, once: names a legacy placeholder task your conversation is linked to, writing only the human part. The same text replays; a task already named answers already-named and keeps its title."),
+    expectedProject: z.string().min(1).optional()
+      .describe("Copy the task's current project from get_task. Send it together with expectedRevision whenever either is present, and for hide, restoreHold, pos and placement. Refresh both after a mismatch or a reassignment."),
     expectedRevision: z.string().min(1).optional().describe("Copy revision from get_task; required and refreshed together with expectedProject."),
-    text: z.string().optional().describe("For the human: a 3–10 word title line, then a few plain sentences on the outcome, in the operator's interface language (else stored with a warning). Agent context goes in details. At most 6000 UTF-16 code units after normalization (target 4500)."),
-    hold: taskHoldInputSchema.nullable().optional(),
-    steps: taskStepsInputSchema.nullable().optional(),
+    text: z.string().optional()
+      .describe("For the human: a title of 3–10 words on the first line, then a few plain sentences on the outcome, in the operator's interface language (another language is stored with a warning). Agent context goes in details. At most 6000 UTF-16 code units after normalization (target 4500)."),
+    hold: taskHoldInputSchema.nullable().optional().describe("Why the task waits. A write replaces the hold, null clears it, omitted keeps it."),
+    steps: taskStepsInputSchema.nullable().optional()
+      .describe("A write replaces the whole list, so send every step; null clears it, omitted keeps it. A step sent without hold keeps the hold stored under its id; hold null clears that one."),
     details: normalizedUtf16Text(TASK_DETAILS_LIMIT, value => value.trim()).nullable().optional()
-      .describe("Agent context; replaces the whole field (null or \"\" clears), text untouched and vice versa. get_task first (list_tasks truncates). At most 20000 UTF-16 code units after trimming (target 15000). One line: replaceLine, removeLine, appendLine (answers detailsLength, not the field)."),
+      .describe("What only an agent needs. A write replaces the whole field, so read it first with get_task (list_tasks truncates it); null or an empty string clears it. text and details never change each other. At most 20000 UTF-16 code units after trimming (target 15000). To change one line use replaceLine, removeLine or appendLine; the answer then carries detailsLength, not the field."),
     replaceLine: z.object({
-      prefix: z.string().min(1).optional().describe("The one line starting with this (leading spaces ignored); zero or several matches refuse, storing nothing."),
-      index: z.number().int().min(0).optional().describe("Or zero-based line number; must match prefix if both."),
+      prefix: z.string().min(1).optional().describe("The one line that starts with this, leading spaces ignored. No match or several are refused and nothing is stored."),
+      index: z.number().int().min(0).optional().describe("Or the zero-based line number; with prefix, that line must start with it."),
       text: z.string(),
     }).optional().describe("Replaces one details line."),
     removeLine: z.object({
-      prefix: z.string().min(1).optional().describe("The one line starting with this (leading spaces ignored)."),
-      index: z.number().int().min(0).optional().describe("Or zero-based line number; must match prefix if both."),
+      prefix: z.string().min(1).optional().describe("The one line that starts with this, leading spaces ignored. No match or several are refused."),
+      index: z.number().int().min(0).optional().describe("Or the zero-based line number; with prefix, that line must start with it."),
     }).optional().describe("Removes one details line."),
     appendLine: z.string().min(1).optional()
-      .describe("Appends one line; the whole field, whitespace included, must fit 20000 UTF-16 code units (target 15000). Order: replaceLine, removeLine, appendLine, atomically; not with details."),
+      .describe("Appends one line; the whole field, whitespace included, must fit 20000 UTF-16 code units (target 15000). Edits apply in the order replaceLine, removeLine, appendLine, atomically. Not with details."),
     status: z.enum(["inbox", "assigned", "blocked", "done"]).optional(),
-    placement: z.enum(["pinned", "unplaced"]).optional().describe("pinned needs pos {x, y} unless one is stored, which is then kept; unplaced removes it. Needs expectedProject and expectedRevision."),
+    placement: z.enum(["pinned", "unplaced"]).optional()
+      .describe("pinned needs pos {x, y} unless a position is stored, which is then kept; unplaced removes it. Needs expectedProject and expectedRevision."),
     pos: z.object({ x: z.number().finite(), y: z.number().finite() }).optional().describe("Needed for a first pin; omitted keeps the stored one."),
-    dueAt: z.string().nullable().optional(),
-    dueTz: z.string().nullable().optional(),
-    dueReason: utf16Text(200, 0, true).optional().describe("Why a passed date moves later: 1–200 UTF-16 code units after trimming; checked against the task before admission."),
+    dueAt: z.string().nullable().optional().describe("Future ISO instant; omitted keeps the date. Only the operator may clear it with null."),
+    dueTz: z.string().nullable().optional()
+      .describe("IANA time zone; send it only with dueAt. Omitted or null keeps the stored zone, or the server's when none is stored."),
+    dueReason: utf16Text(200, 0, true).optional()
+      .describe("Why a passed date moves later, 1–200 UTF-16 code units after trimming. Checked against the task before admission."),
     dueStep: z.object({
       action: z.enum(TASK_DUE_STEP_ACTIONS),
-      pipelineId: z.string().optional().describe("Launched, or the one that will merge."),
-      pr: z.union([z.string(), z.number()]).optional().describe("#123, owner/repo#123 or URL."),
-    }).optional().describe("What a later date buys, required from the third move: launch (pipelineId of a live lane here), merge (pr or pipelineId) or close (you intend to close it). Checked before admission."),
+      pipelineId: z.string().optional().describe("For launch, the pipeline you launched; for merge, the one that will merge."),
+      pr: z.union([z.string(), z.number()]).optional().describe("For merge: #123, owner/repo#123 or its URL."),
+    }).optional().describe("The concrete step a later date buys, required from the third move. launch needs pipelineId of a lane that is neither closed nor completed. merge needs pr, or pipelineId of a lane that is not closed. close says you intend to close the task. The lane must belong to this task or its project. Checked before admission."),
     board: z.enum(["shown", "hidden"]).optional()
-      .describe("hidden takes the band off the board, shown returns it; the task and assignments stay. Only EMPTY tasks: one with a durable agent association is drawn anyway."),
+      .describe("hidden takes the task's band off the board, shown puts it back. The task keeps its row in the task list and its assignments. It governs empty tasks only: one with a durable agent association is drawn anyway."),
     color: z.enum(["none", ...TASK_COLORS]).optional()
-      .describe("none clears. Give icon and colour to a touched task lacking them, by create_task's rule."),
+      .describe("none clears it. Give icon and color to a task you touch that lacks them, by the rule in create_task's description."),
     priority: z.enum(TASK_PRIORITIES).optional()
-      .describe("Inbox order: high first, low last; normal (default) clears either. Pick by create_task's rule. updatedAt unchanged."),
-    icon: z.unknown().optional()
-      .describe("Lucide name; none, null or \"\" clears. updatedAt unchanged."),
+      .describe("Omitted keeps the stored level; normal clears high or low. Picked by the rule in this tool's description. Leaves updatedAt unchanged."),
+    icon: z.unknown().optional().describe("Lucide icon name; none, null or an empty string clears it. Leaves updatedAt unchanged."),
     attachLinks: z.union([z.string(), z.number(), z.array(z.union([z.string(), z.number()]))]).optional()
-      .describe("Attach by hand: \"#123\", \"123\", \"PR 123\", \"owner/repo#123\" or github.com URL, or a list; bare numbers mean the task's repository. Idempotent. Only what pipelines do not already show. updatedAt unchanged."),
+      .describe("Pull requests or issues to attach by hand: \"#123\", \"123\", \"PR 123\", \"owner/repo#123\" or a github.com URL, one or a list. A bare number means the task's repository. Repeating is harmless. The card already shows links its pipelines discover, so attach only what discovery cannot see. Leaves updatedAt unchanged."),
     detachLinks: z.union([z.string(), z.number(), z.array(z.union([z.string(), z.number()]))]).optional()
-      .describe("Same forms; only hand-attached ones (a discovered one answers WORK_LINK_AUTO)."),
-    linkKind: z.enum(["pr", "issue"]).optional().describe("pr or issue, for a bare number."),
+      .describe("The same forms. Only links attached by hand are removed; a discovered one answers WORK_LINK_AUTO."),
+    linkKind: z.enum(["pr", "issue"]).optional().describe("Whether a bare number in attachLinks is a pull request or an issue."),
     hide: z.boolean().optional()
-      .describe("true hides the kanban group, false shows it; needs expectedProject and expectedRevision. Stops and sends nothing; returns when something newer needs the operator (a decision request, a newly linked conversation, a pipeline newly waiting). The orchestrator seat's task: TASK_HIDE_PROTECTED."),
+      .describe("true hides the task's group on the kanban board, false shows it. Needs expectedProject and expectedRevision. It stops and sends nothing. The group returns by itself when something newer needs the operator: a decision request, a newly linked conversation or a pipeline newly waiting. The task of the orchestrator seat cannot be hidden (TASK_HIDE_PROTECTED)."),
   }).passthrough().superRefine((args, ctx) => {
     if (args.expectedProject !== undefined || args.expectedRevision !== undefined || args.hide !== undefined || args.restoreHold !== undefined || args.pos !== undefined || args.placement !== undefined) {
       for (const field of ["expectedProject", "expectedRevision"] as const) {
@@ -5408,104 +5397,171 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     }
   }).meta({ dependentRequired: { expectedProject: ["expectedRevision"], expectedRevision: ["expectedProject"], hide: ["expectedProject", "expectedRevision"], restoreHold: ["expectedProject", "expectedRevision"], pos: ["expectedProject", "expectedRevision"], placement: ["expectedProject", "expectedRevision"] } }),
   create_pipeline: z.object({
-    taskClass: declaredClassSchema.optional().describe("Size and money, access, dataMigration flags; unknown stays null; project is server-derived."),
-    clientRequestId: clientRequestIdSchema.describe("Idempotency key per operation. Unknown outcome: same key and arguments, or the recovery read. New key only after proving no effect. A pre-admission refusal (retryable, not-executed, retry-same-key) frees the key: repeat the call. Other refusals replay."),
-    recoveryOnly: recoveryOnlySchema.describe("true only reads this key's outcome: claims, starts, writes, discloses nothing; unclaimed is unknown (may still arrive). Default false: dispatch a new key once, else recover. Not in the digest."),
+    taskClass: declaredClassSchema.optional()
+      .describe("Size and the money, access and dataMigration flags; unknown stays null. The project is server-derived."),
+    clientRequestId: clientRequestIdSchema
+      .describe(`${BRIEF_REQUEST_ID} A refusal before admission (retryable, outcome not-executed, nextAction retry-same-key) leaves the key free: repeat the identical call under it. Any other refusal is replayed.`),
+    recoveryOnly: recoveryOnlySchema
+      .describe("true only reads what became of an earlier call: repeat its key and identical arguments, plus this flag. It claims no key, starts no work and writes nothing. Changed arguments conflict. A matching claim may answer the pipeline id and delivery facts. An absent claim answers unknown, because the original may still arrive, and discloses nothing. Default false: a new key dispatches once and a used one is recovered. Not part of the argument digest."),
     delivery: z.object({
       branch: z.string().startsWith("refs/heads/"),
       remote: z.string().optional(),
       pr: z.number().int().positive().optional(),
-      prRepository: z.string().optional().describe("Fork PRs: <owner>/<repo> of the PR, equal to the checkout's GitHub origin; remote names the fork."),
-      rejectedHead: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe("SHA or unique prefix, 7+ hex."),
+      prRepository: z.string().optional().describe("Only for a PR from a fork: the <owner>/<repo> it was opened in, which must be the checkout's GitHub origin. remote then names the fork."),
+      rejectedHead: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe("Commit SHA or unique local prefix, at least 7 hex digits."),
       comparison: z.boolean().optional(),
-    }).optional().describe("PR head remote and full branch ref, with one Delegatus publisher; a competitor becomes a comparison lane naming the owner. Host git and gh unaffected."),
-    task: z.string().min(1).describe("Board title for the pipeline, in the operator's language."),
+    }).optional().describe("Delivery target: the remote of the PR head repository and the full branch ref. One Delegatus lane publishes each canonical repository plus branch; a competing creation becomes a local-only comparison lane and names the owner. Host git and gh tools are unaffected."),
+    task: z.string().min(1)
+      .describe(`Board title of the pipeline, in the operator's language, at most ${MAX_TASK_LENGTH} characters after trimming.`),
     mergeHold: z.boolean().optional().describe("Keep the lane PR in draft and hold automatic merge until pipeline_action set-merge-hold releases it. Defaults to false."),
     prTitle: z.string().trim().min(1).max(120).regex(/^[^\r\n]+$/).optional().describe("English public PR title, separate from the board title. When omitted, derives an English title from the task or stage report."),
     taskIds: z.array(z.string()).optional()
-      .describe("Existing project tasks; every stage launch (run, retry, fail) joins them: pass them here. Omitted: a placeholder. link-task adds later, for unstarted stages."),
+      .describe("Existing tasks of the pipeline's project. Every stage launch, retries and fail branches included, joins them, so pass them here. Omitted: the pipeline gets a placeholder task. link-task adds one later, for stages not started yet."),
     finishesTask: z.union([z.boolean(), z.array(z.string())]).optional()
-      .describe("true: finishes all taskIds; a list: those (others named in finishesTaskDropped). Default off: only if this lane's PR delivers the whole task. Done then waits for it, linked PRs to merge (even with automatic merging off) and other started pipelines to end."),
-    spec: z.string().optional().describe("Acceptance criteria for all stages. Bound latency and long tasks against base: block at ≥2× or user-felt; smaller misses of absolute targets are PR notes."),
+      .describe("true: this pipeline finishes every task in taskIds; a list names those it finishes (others are dropped and named in finishesTaskDropped). Default off: set it only when this lane's PR delivers the whole task. Done then waits for completion, for every linked PR to merge even with automatic merging off, and for every other started pipeline on the task to end."),
+    spec: z.string().optional()
+      .describe(`Acceptance criteria shared by all stages, at most ${MAX_SPEC_LENGTH} characters after trimming. Bound latency and long tasks against base: block at 2× or more, or when users would feel it; smaller misses of absolute targets are PR notes.`),
     inputContext: z.object({ taskDetails: z.string().optional(), handoffDigest: z.string().optional(),
-      skillPaths: z.array(z.string()).optional() }).strict().optional()
-      .describe("Handoff summary (never a raw transcript) and repository-relative tracked skill paths. A Cloud stage with a source conversation needs a non-empty handoffDigest, else not-executed."),
+      skillPaths: z.array(z.string()).optional() }).strict().optional().describe("A summary of the source conversation (never a raw transcript) and repository-relative paths of tracked skills, for every stage. A Cloud stage with a source conversation needs a non-empty handoffDigest; without it the call is refused as not-executed."),
     crossProjectRequest: z.string().optional()
-      .describe("Designated seats only. Another project's board is refused (use send_message_to_orchestrator) unless you quote the operator's explicit request to act there."),
-    repoDir: z.string().min(1).describe("Absolute project folder. A safe new one gets a local repository and first commit; existing ones keep remotes."),
-    project: z.string().optional().describe("Project key or name, any case; unknown, ambiguous or unlike repoDir refuses before dispatch."),
-    baseBranch: z.string().optional().describe("Base branch. Without baseRef: answers provisioning, fetches origin/<baseBranch> in time bounds (no origin: local); failure parks with its reason. A draft then follows the branch, resolved again at Start."),
-    baseRef: z.string().optional().describe("Commit to pin to, a SHA you resolve; never touches the network. A draft pinned to a commit must pass it and stays pinned at Start."),
-    stages: z.array(pipelineStageSchema).describe(`0–${MAX_PIPELINE_STAGES} stages (start needs ${MIN_STARTED_PIPELINE_STAGES}); edges, not array order, set run order; each review-loop must be pass-reachable from a run stage.`),
-    src: z.string().optional().describe("Creator transcript .jsonl (shared Claude store or Codex sessions root; native ~/.claude/projects paths map to an existing mirror). Optional for an authenticated exact caller generation, else required."),
-    autoStart: z.boolean().optional().describe("false: a draft the operator starts from the board."),
-    requirePublicationRetryGrant: z.boolean().optional().describe("Each publication retry after a failure needs a fresh owner decision."),
-    publication: z.enum(["internal", "remote-branch"]).optional().describe("Omitted: publish if the delivery target has a remote, else local-only. internal: never push; settles on its attempts, verdicts and exact clean local revisions. remote-branch: needs a remote, publishes each accepted revision, fences reviews on it. Answers delivery.publishes; set-delivery-remote adopts a later remote."),
+      .describe("For a designated seat writing to another project's board. That is refused by default: hand the work over with send_message_to_orchestrator. If the operator explicitly asked you to act there, quote the request here."),
+    repoDir: z.string().min(1)
+      .describe("Absolute path of the project folder. A safe new folder gets a local repository on branch main and a first commit; an existing repository keeps its remotes."),
+    project: z.string().optional()
+      .describe("Project key, display name or repository name; case and surrounding whitespace are ignored. It must agree with repoDir: an unknown, ambiguous or contradictory value is refused before anything is claimed or dispatched."),
+    baseBranch: z.string().optional()
+      .describe("Branch the worktree starts from. Without baseRef the call answers provisioning while the controller fetches origin/<baseBranch> within a time limit, or uses the local branch when there is no origin; a failed read parks the lane with its reason. A draft is stored at the checkout's current origin/<baseBranch> and resolves the branch again at Start."),
+    baseRef: z.string().optional()
+      .describe("Commit to pin to, a SHA you resolve yourself; it never touches the network. A draft meant for one commit must pass it and stays pinned at Start."),
+    stages: z.array(pipelineStageSchema)
+      .describe(`Stage graph, 0–${MAX_PIPELINE_STAGES} stages; a started pipeline needs at least ${MIN_STARTED_PIPELINE_STAGES}. The next edges set the run order, not the array order. Every review-loop must be reachable by pass edges from a run stage.`),
+    src: z.string().optional()
+      .describe("Path of the creator's transcript (.jsonl) in the shared Claude store or a Codex sessions root; a native ~/.claude/projects path maps to its mirror when that exists. Optional for an authenticated exact caller generation, otherwise required."),
+    autoStart: z.boolean().optional().describe("false creates a draft that the operator starts from the board."),
+    requirePublicationRetryGrant: z.boolean().optional().describe("true: after a failed publication, each retry waits for a fresh owner decision."),
+    publication: z.enum(["internal", "remote-branch"]).optional()
+      .describe("Omitted: the lane that owns the delivery target publishes when it has a remote and stays local-only when it has none; a comparison lane is always local-only. internal: nothing is pushed while the pipeline runs, and reviews settle on its own attempts, verdicts and exact clean local revisions. remote-branch: needs a delivery remote, publishes each accepted revision and fences reviews on the published head. Read the stored target and delivery.publishes in the answer. pipeline_action set-delivery-remote adopts a remote added later."),
   }).passthrough(),
   pipeline_action: z.object({
-    mergeHold: z.boolean().optional().describe("Required for set-merge-hold (creator, seat or operator): true holds readiness and merge, false resumes checks and merge queue. GitHub ready-for-review does not release it."),
-    repeatReason: repeatReasonSchema.optional().describe("retry-stage, resolve-decision: why repeated; omitted stays unknown."),
-    src: z.string().optional().describe("set-src, required: creator transcript path."),
-    overwrite: z.boolean().optional().describe("set-src: true replaces existing lineage; default false."),
-    stopNow: z.boolean().optional().describe("pause: true stops the turn now; default false lets it finish and holds the next stage."),
-    resumeCondition: pipelineResumeConditionSchema.optional().describe("pause: remind at this date or when the account window's fresh cached usage drops below belowPercent; omitted: 24 hours. Never auto-resumes."),
-    remote: z.string().optional().describe("set-delivery-remote: Git remote (default origin) for an open owner lane's empty target; never redirects. Refused with a publisher in flight, another owner or a live legacy review flow. A publication-parked passed stage then resumes."),
-    includeHints: z.boolean().optional().describe("true/full:true adds readMore."),
-    clientRequestId: clientRequestIdSchema.describe("Idempotency key per operation. Unknown outcome: same key and arguments, or the recovery read. New key only after proving no effect. resolve-decision: 1–200 UTF-16 code units, never shortened. Refused before admission, the key is unused: repeat the call."),
-    full: z.unknown().optional(),
+    mergeHold: z.boolean().optional()
+      .describe("set-merge-hold, required. The lane's creator, the current project seat or the operator may hold readiness and merge (true) or resume the normal checks and merge queue (false). Marking the PR ready on GitHub leaves the hold in place."),
+    repeatReason: repeatReasonSchema.optional()
+      .describe("retry-stage and resolve-decision: why the stage repeats. Omitted stays unknown unless the controller knows the cause."),
+    src: z.string().optional().describe("set-src, required: path of the creator's transcript."),
+    overwrite: z.boolean().optional().describe("set-src: true allows replacing an existing creator lineage. Default false."),
+    stopNow: z.boolean().optional()
+      .describe("pause: true stops the current turn immediately. Default false lets the turn finish and holds the next stage."),
+    resumeCondition: pipelineResumeConditionSchema.optional()
+      .describe("pause: remind on this date, or when fresh cached usage of the named account window falls below belowPercent. Omitted: a reminder after 24 hours. A reminder never resumes the lane."),
+    remote: z.string().optional()
+      .describe("set-delivery-remote: a configured Git remote, default origin, for an open owner lane whose delivery target is empty. It never redirects an existing target. Refused while a publisher is in flight, another lane owns the target or a legacy review flow is live. A passed stage parked for publication then resumes on the next tick."),
+    includeHints: z.boolean().optional().describe("true (or full:true) adds the readMore hint."),
+    clientRequestId: clientRequestIdSchema
+      .describe(`${BRIEF_REQUEST_ID} resolve-decision takes 1–200 UTF-16 code units; never shorten a used key. A refusal before admission leaves the key unused: repeat the identical call under it.`),
+    full: z.unknown().optional().describe("true: the answer carries the complete record."),
     pipelineId: entityIdSchema,
     /* #774: was `z.string().min(1)` while the route admitted a fixed set. */
-    action: z.enum(PIPELINE_ACTIONS).describe("resolve-decision: the creator answers a settled needs_decision in a new attempt (a stage with no verdict is answered in its conversation). Needs answer, expectedStageId, expectedAttempt, expectedRevision; the same key only for the same answer. On an interrupted Claude Cloud submission still unknown it releases custody without starting work (creator, seat or operator; answer says why), then retry-stage. The orphan may still run and be duplicated, its result ignored. override-stage runtime=local then retry-stage also releases it, and abandons a Codex Cloud task with an id: ignored, attempt N+1 on the new runtime.\noverride-stage: changes stageId's runtime, role or prompt fields; needs expectedStageDigest.\nset-edge: stageId, edge, to, maxRounds, onExhausted. reorder-stage: stageIds in the new display order, or stageId with toIndex.\ncontinue-review: new addRounds refused (the budget is fixed once work starts); accepted requests only replay.\naccept-head: creator or operator takes the unreviewed head; the lane follows the review pass edge or completes. From needs_review or a parked legacy re-check; needs expectedRevision.\nretry-merge: requeues a completed lane with merge.state blocked or cancelled; refused while project merging is off.\npreview-legacy-review: read-only; how a review-loop converts to reviewer plus fix stage (recommended reviewLimit), or why not.\nconvert-legacy-review: creator or operator applies it; needs expectedRevision, and stageId, reviewLimit, implementerStageId if the preview asks; key replays only.\nrevert-legacy-review: restores while nothing ran under it; needs stageId, expectedRevision.\nskip-stage: agents cannot skip a visual-critic gate (retry the critic or leave it to the operator; an operator skip publishes the prototype with a skipped-critic statement).\nclose: immediate; close.pending lists unfinished teardown, get_pipeline closeReport each host's outcome."),
-    stageId: z.string().min(1).optional().describe("Stage for a graph edit, conversion or retry-stage, which retries the waiting stage however it ended; without launchId a moved one answers STAGE_CHANGED."),
-    /* The stage's field texts stand once, on create_pipeline. Only the prompt
-       keeps its limit here, because the schema does not state it. */
-    stage: bareStageSchema.optional()
-      .describe("add-stage: the complete stage; its fields, limits, defaults and rules are those of create_pipeline stages. next and onFail are kept unless after splices."),
-    after: z.string().min(1).optional().describe("add-stage: splice into this stage's pass edge; the new stage inherits its former next, nothing else changes."),
-    index: z.number().int().optional().describe("add-stage: display position only; not 0 in a nonempty draft, nor before a started or cursor stage."),
-    stageIds: z.array(z.string()).optional(),
-    toIndex: z.number().int().optional(),
-    expectedStageDigest: z.string().regex(/^[0-9a-f]{7,64}$/i).optional().describe("get_pipeline's stageDigests[stageId] (override-stage, set-edge) or graphDigest (add, remove, reorder). Stale: STAGE_CHANGED."),
-    edge: z.enum(["pass", "fail"]).optional(),
-    to: z.string().nullable().optional().describe("set-edge: successor id; null clears."),
-    maxRounds: z.number().int().min(1).max(MAX_FAIL_EDGE_ROUNDS).optional().describe("set-edge, fail edge: default 3, more is explicit. A traversed fail edge is frozen."),
-    onExhausted: z.enum(PIPELINE_FAIL_EDGE_EXHAUSTIONS).optional().describe("set-edge, fail edge: advance (default) fixes, then follows the pass edge; stop-after-fix then waits in needs_review; park stops before the fix."),
-    role: retold(pipelineStageSchema.shape.role.unwrap(), { roleId: "", params: "" }).meta({ description: undefined }).optional().nullable()
-      .describe("override-stage: roleId and params, or null to clear."),
-    applyNow: z.boolean().optional().describe("override-stage: stops the running turn; the SAME attempt, worktree, branch and receipts continue on the new runtime (same engine resumes; else bounded handoff). Only engine, model, effort, serviceTier, account may go with it. Progress: get_pipeline runtimeSwitch."),
-    runtime: pipelineStageSchema.shape.runtime.describe("override-stage: next attempt."),
-    engine: pipelineStageSchema.shape.engine.meta({ description: undefined }),
-    model: pipelineStageSchema.shape.model.describe("null inherits."),
-    effort: pipelineStageSchema.shape.effort.describe("null inherits."),
+    action: z.enum(PIPELINE_ACTIONS)
+      .describe([
+      "start: starts a draft that has at least one stage. resume: continues a paused lane. pause: see stopNow and resumeCondition; reason is optional.",
+      "update-draft: changes task (at most 4000 characters), spec (at most 16000; blank clears it) or repoDir of a draft; send at least one. A new repoDir resets the base, which Start resolves again.",
+      "set-position: stores pos {x, y}, finite numbers, as the board position only.",
+      "delete: discards a draft; no action restores it. Any other lane is ended with close.",
+      "dismiss: takes the lane's row off the board and changes nothing in the lane. undismiss brings it back. Both are refused for a draft or closed lane.",
+      "takeover: this lane becomes the publisher of its delivery target in place of the lane that owns it. Needs expectedOwner, expectedEpoch and reason. The old owner stops publishing and its queued merge is withdrawn. Refused when owner or epoch changed, or while the owner's publication is in flight or uncertain. The acknowledgement only admits it: read remoteAction and delivery with get_pipeline full:true.",
+      "publish: retries or authorizes publication; see acceptedSha, prSummary and publicationRetryChallenge.",
+      "retry-stage: a new attempt of the stage the lane waits on; see stageId.",
+      "resolve-decision: the pipeline's creator answers a settled needs_decision question, which reserves a fresh attempt of the same stage; a stage parked before it gave a verdict takes the answer in its own conversation. Needs answer, expectedStageId, expectedAttempt and expectedRevision; reuse the key only for the identical answer. For an interrupted Claude Cloud submission that remains unknown, it releases remote custody and starts no work: the creator, current project seat or operator says in answer why proceeding is acceptable, then uses retry-stage. The orphan may still execute, a cloud retry may duplicate it, and its old result is ignored. override-stage with runtime local and then retry-stage also releases that custody. The same sequence abandons a Codex Cloud task that already has an id: its result is ignored and attempt N+1 starts on the new runtime.",
+      "override-stage: changes the role, runtime, account, access, limits or prompt of stageId.",
+      "set-edge: needs stageId, edge and to; maxRounds and onExhausted for a fail edge. reorder-stage: stageIds, or stageId with toIndex; display order only. remove-stage: stageId, drafts only.",
+      "continue-review: new addRounds are refused, because the review budget is fixed once work starts; an accepted request only replays.",
+      "accept-head: the creator or operator takes the unreviewed head as it is, and the lane follows the review stage's pass edge or completes. From needs_review or a parked legacy re-check. Needs expectedRevision.",
+      "retry-merge: puts a completed lane whose merge.state is blocked or cancelled back in the merge queue. Refused while the project's merge setting is off.",
+      "preview-legacy-review: read-only; how a stored review-loop converts to a reviewer plus one fix stage, with a recommended reviewLimit, or every reason it cannot.",
+      "convert-legacy-review: the creator or operator applies it. Needs expectedRevision, and stageId, reviewLimit and implementerStageId when the preview asks. Reuse the key only to replay.",
+      "revert-legacy-review: restores the original while nothing has run under the conversion. Needs stageId and expectedRevision.",
+      "skip-stage: passes over the current stage; see acceptedSha. Agents cannot skip a visual-critic gate: retry the critic stage or leave the skip to the operator. An operator's skip permits a later prototype publication, with a skipped-critic statement; it publishes nothing itself.",
+      "close: ends the lane at once. close.status pending means teardown is unfinished, and the answer only counts hosts; get_pipeline full:true lists each host's outcome in closeReport.",
+    ].join("\n")),
+    stageId: z.string().min(1).optional()
+      .describe("The stage that a graph edit, legacy conversion or retry-stage names. retry-stage retries the stage the lane waits on, whatever ended its attempt. Without launchId the server sends stageId as expectedStageId and binds the attempt that is current when your call arrives. An attempt that started after you last looked can therefore be the one retried: send expectedAttempt to refuse that with STAGE_CHANGED."),
+    stage: pipelineStageSchema.optional().describe("add-stage: the complete stage. Its next and onFail are kept as sent unless after splices it in."),
+    after: z.string().min(1).optional()
+      .describe("add-stage: insert after this stage on its pass edge. That stage then points to the new one, which inherits its former next; no other edge changes. Independent of index."),
+    index: z.number().int().optional()
+      .describe("add-stage: position in the displayed order only. Not 0 in a nonempty draft, and not before a stage that has started or holds the cursor."),
+    stageIds: z.array(z.string()).optional().describe("reorder-stage: every stage id exactly once, in the new displayed order."),
+    toIndex: z.number().int().optional().describe("reorder-stage: new zero-based position of stageId."),
+    expectedStageDigest: z.string().regex(/^[0-9a-f]{7,64}$/i).optional()
+      .describe("Recommended guard for a graph edit, from get_pipeline: stageDigests[stageId] for override-stage and set-edge; graphDigest for add-stage, remove-stage and reorder-stage. A stale one is refused with STAGE_CHANGED. Omitted, nothing stops the edit from overwriting a newer one."),
+    edge: z.enum(["pass", "fail"]).optional().describe("set-edge: which successor to change."),
+    to: z.string().nullable().optional().describe("set-edge: id of the successor stage; null clears the edge."),
+    maxRounds: z.number().int().min(1).max(MAX_FAIL_EDGE_ROUNDS).optional()
+      .describe("set-edge, fail edge: review budget, default 3; more needs an explicit value. A fail edge freezes once traversed."),
+    onExhausted: z.enum(PIPELINE_FAIL_EDGE_EXHAUSTIONS).optional().describe("set-edge, fail edge, with the meanings of stage.onFail.onExhausted. Default advance: once the last fix passes, a lane whose review stage has no successor completes, and the findings stay in its record."),
+    role: pipelineStageSchema.shape.role.nullable().describe("override-stage: roleId and params only; null clears the role."),
+    applyNow: z.boolean().optional()
+      .describe("override-stage: true interrupts the running turn and continues the same attempt, worktree, branch and receipts on the new runtime: by native resume on the same engine, by a bounded handoff on another. Only engine, model, effort, serviceTier and account may go with it. Read progress in runtimeSwitch from get_pipeline with stageId."),
+    runtime: pipelineStageSchema.shape.runtime.describe("override-stage, from the next attempt: where the stage runs, as in stage.runtime."),
+    engine: pipelineStageSchema.shape.engine.describe("override-stage: the engine to run on."),
+    model: pipelineStageSchema.shape.model.describe("override-stage: a model the engine supports; null inherits the role's."),
+    effort: pipelineStageSchema.shape.effort.describe("override-stage: an effort the engine supports; null inherits the role's."),
     agentMemoryMaxBytes: agentMemoryMaxSchema,
-    cloudLimitMinutes: cloudLimitMinutesSchema.describe("override-stage: from the next attempt; null is default. retry-stage of a held task grants the current limit."),
-    serviceTier: pipelineStageSchema.shape.serviceTier.describe("null inherits; default or standard opts out."),
-    access: pipelineStageSchema.shape.access.meta({ description: undefined }),
-    account: pipelineStageSchema.shape.account.describe("null clears."),
-    "prompt": z.string().optional().describe("override-stage: replaces it."),
-    launchId: z.string().min(1).optional().describe("retry-stage after a failed or conflicted launch only: that launchId (get_pipeline stageId), with stageId. Omit if the agent started. A non-current one is refused."),
-    answer: utf16Text(12_000, 1).optional().describe("resolve-decision: complete answer, 1–12000 UTF-16 code units (target 9000)."),
-    addRounds: z.number().int().min(1).max(MAX_FAIL_EDGE_ROUNDS).optional().describe("continue-review: only replays accepted requests."),
-    reviewLimit: z.number().int().optional().describe("legacy preview and convert: reviews if all fail, final included, 1–9; default the flow's recorded limit, else 3; more than 3 is explicit."),
-    implementerStageId: z.string().min(1).optional().describe("legacy preview and convert: run stage whose role the fix stage copies, if several pass into review."),
-    admitBeforeSetting: z.boolean().optional().describe("retry-merge: seat or operator admits a PR completed before merging was enabled; setting still on, reviews still apply."),
-    reviewConversationId: z.string().min(1).optional().describe("retry-merge (seat, operator): a separate reviewer of the passed build, ending Reviewed head: <full SHA> then Verdict: pass on its own line."),
-    expectedRevision: z.string().regex(/^[0-9a-f]{7,64}$/i).optional().describe("revision from get_pipeline, 7–64 hex: for resolve-decision, accept-head, legacy convert and revert, and publish with prSummary."),
-    expectedStageId: z.string().min(1).optional().describe("resolve-decision: current stage id from get_pipeline."),
-    expectedAttempt: z.number().int().nonnegative().optional().describe("With expectedStageId or applyNow: the attempt you saw; resolve-decision needs a positive integer, never guessed."),
-    expectedConversationId: z.string().min(1).optional().describe("applyNow: conversation you saw; another answers STAGE_CHANGED."),
-    expectedOwner: z.string().optional(),
-    expectedEpoch: z.number().int().positive().optional(),
-    reason: z.string().optional(),
-    prSummary: z.string().trim().min(1).max(2000).optional().describe("publish (creator, seat, operator): new PR summary for a privacy-parked passed stage; needs expectedRevision, no acceptedSha. Privacy gate runs before any PR write."),
-    publicationRetryChallenge: z.string().regex(/^[0-9a-f]{64}$/).optional().describe("publish: from get_pipeline; with full acceptedSha authorizes one gated retry."),
-    acceptedSha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe("skip-stage: full 40-character SHA, only on the clean lane checkout there or by fast-forward (fetches the delivery branch); poll get_pipeline remoteCheck. Omitted: current checkout.\npublish: the exact SHA; needs a delivery remote (set-delivery-remote). Omitted retries the accepted commit, settled failures too, without takeover. Result: publicationCheck.\n- Passed stage parked in committing: a moved head needs a clean worktree at this SHA, the passed commit as ancestor and only clean integration of origin's main; else fresh review.\n- Running merge stage (itself, creator, seat, operator): a clean HEAD adding only conflict-free merges of the remote's main to the published head goes through pre-push; the stage keeps running.\n- Parked read-write attempt that did not pass, such as a partial Cloud build (creator, seat, operator): publishes its clean HEAD for the next Cloud retry, never as passed or reviewed; accepted head and verdict stay; retry-stage only after publication settles (refused earlier). 409, naming the way on, while it holds a Cloud task or unknown submission: retry-stage first collects a known task (restore its runtime if overridden, else it is abandoned); a Codex Cloud submission without task id: check Codex Cloud, then skip-stage or close.\n- Refused commit custody (stateDetail «settling the stage push:» or «stage push refused:»), turn ended (creator, seat, operator): the reviewed clean HEAD needs no integration proof; it may rewrite unpublished commits, keeping all published ones. Provenance stays and the lane advances (lastPassedCommit).\nA controller that cannot handle deferred skip-stage, review retry-stage or takeover refuses them."),
+    cloudLimitMinutes: cloudLimitMinutesSchema
+      .describe("override-stage: observation limit of a submitted cloud turn in minutes, from the next attempt; null returns to the default. retry-stage of a held task grants the stage's current limit."),
+    serviceTier: pipelineStageSchema.shape.serviceTier
+      .describe("override-stage: Codex service tier id. null inherits the role's tier; default or standard opts out of it."),
+    access: pipelineStageSchema.shape.access
+      .describe("override-stage: what the stage may change in the repository. It does not change the sandbox, network, SSH, gh or read tools."),
+    account: pipelineStageSchema.shape.account.describe("override-stage: account to run on; null clears the pin. The project must allow it."),
+    "prompt": z.string().optional().describe(`override-stage: replacement prompt, up to ${MAX_STAGE_PROMPT_LENGTH} characters after trimming.`),
+    launchId: z.string().min(1).optional()
+      .describe("retry-stage, only after a launch that failed or conflicted: the launchId that get_pipeline with stageId shows, sent with stageId. Omit it when the agent started and then failed or parked. A launchId that is no longer the current attempt's is refused."),
+    answer: utf16Text(12_000, 1).optional().describe("resolve-decision, required: the complete answer, 1–12000 UTF-16 code units (target 9000)."),
+    addRounds: z.number().int().min(1).max(MAX_FAIL_EDGE_ROUNDS).optional().describe("continue-review: only replays an already accepted request."),
+    reviewLimit: z.number().int().optional()
+      .describe("preview and convert-legacy-review: how many times the converted reviewer runs if every review fails, the final one included, 1–9. Default: the limit recorded on the stage's review flow, else 3. More than 3 needs an explicit value."),
+    implementerStageId: z.string().min(1).optional()
+      .describe("preview and convert-legacy-review: the run stage whose role the fix stage copies, when several pass into the review."),
+    admitBeforeSetting: z.boolean().optional()
+      .describe("retry-merge: the project seat or operator admits a PR completed before merging was enabled. The setting must be on now, and review requirements still apply."),
+    reviewConversationId: z.string().min(1).optional()
+      .describe("retry-merge, by the project seat or operator on a completed lane: a separate reviewer's conversation. It must have reviewed the passed build conversation and end with Reviewed head: <full SHA>, then Verdict: pass on its own line."),
+    expectedRevision: z.string().regex(/^[0-9a-f]{7,64}$/i).optional()
+      .describe("revision from get_pipeline, 7–64 hex digits. Required for resolve-decision, accept-head, legacy convert and revert, and publish with prSummary. Graph edits use expectedStageDigest instead."),
+    expectedStageId: z.string().min(1).optional()
+      .describe("The stage you saw in get_pipeline. Required for resolve-decision. Recommended for retry-stage, skip-stage and pause with stopNow: without it they act on whatever stage is current. Another stage is refused with STAGE_CHANGED."),
+    expectedAttempt: z.number().int().nonnegative().optional()
+      .describe("The attempt number you saw, sent with expectedStageId, with stageId on retry-stage, or with applyNow. Without it, an attempt that started in between can be affected. 0 says the stage has no attempt of its own yet. resolve-decision requires a positive number. Never guess it."),
+    expectedConversationId: z.string().min(1).optional()
+      .describe("applyNow: the conversation you saw running the attempt; another one is refused with STAGE_CHANGED."),
+    expectedOwner: z.string().optional()
+      .describe("takeover, required: pipeline id of the current delivery owner, as get_pipeline full:true shows it."),
+    expectedEpoch: z.number().int().positive().optional().describe("takeover, required: that owner's delivery epoch, a positive integer."),
+    reason: z.string().optional()
+      .describe("takeover, required: why, 1–2000 UTF-16 code units and not blank. pause, optional: why the lane waits, at most 2000."),
+    prSummary: z.string().trim().min(1).max(2000).optional()
+      .describe("publish: the lane's creator, the current project seat or the operator replaces the PR body summary of a passed stage parked by the privacy gate. The stage's exact head must already be published and still be the published head; a different one is refused. Needs expectedRevision; omit acceptedSha. The privacy gate runs before any PR write."),
+    publicationRetryChallenge: z.string().regex(/^[0-9a-f]{64}$/).optional()
+      .describe("publish: the current value from get_pipeline. Together with the full acceptedSha it authorizes one gated retry."),
+    acceptedSha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional()
+      .describe([
+      "skip-stage: the full 40-character SHA. It is accepted only on the clean lane checkout, at that commit or by fast-forward, fetching the owned delivery branch if needed; read the result in get_pipeline remoteCheck. Omitted: the current checkout.",
+      "publish: the exact SHA to publish. It needs a delivery remote; with none, run set-delivery-remote first. Omitted: retries the already accepted commit, a settled failure included, without takeover. Read the result in publicationCheck.",
+      "- A passed stage parked in committing accepts a moved head only when the worktree is clean at this SHA, the passed commit is its ancestor and all added work is clean integration of origin's configured main branch. Anything else needs a fresh review.",
+      "- A running merge stage (its own conversation, the lane's creator, project seat or operator) publishes a clean HEAD that descends from the published head and adds only conflict-free merges of the delivery remote's main, read fresh from the remote. It goes through pre-push and the stage keeps running.",
+      "- A lane parked on a read-write attempt that did not pass, such as a partial Cloud build, publishes its clean committed HEAD (creator, project seat or operator) so the next Cloud retry can start from it. That never counts as passed or reviewed; the accepted head and the verdict stay. Run retry-stage only after the publication settles; earlier it is refused. The call answers 409 and names the way on while the attempt holds a Cloud task or an unknown submission. For a known task, run retry-stage first to collect it; if its runtime was overridden, restore the runtime, or that retry abandons the task. A Codex Cloud submission without a task id cannot be collected or retried: look for it in Codex Cloud, then use skip-stage or close.",
+      "- A stage whose commit custody was refused (stateDetail starts «settling the stage push:» or «stage push refused:») accepts its reviewed clean HEAD once its turn has ended (creator, project seat or operator), with no integration proof. It may replace commits that were never published and must keep every published one. Pass and review provenance stay, lastPassedCommit is updated and the lane advances.",
+      "A serving controller that cannot handle a deferred skip-stage, review retry-stage or takeover refuses it.",
+    ].join("\n")),
     link: z.union([z.string(), z.number(), z.array(z.union([z.string(), z.number()]))]).optional()
-      .describe("attach-link, detach-link (any state): \"#123\", \"123\", \"PR 123\", \"owner/repo#123\" or github.com URL, or a list; bare numbers: the delivery repository. Lane and stage PRs are already found. detach removes only hand-attached. Answers workLinks."),
-    part: z.boolean().optional().describe("attach-link: true is partial delivery, false closes the issue on landing, omitted keeps."),
-    kind: z.enum(["pr", "issue"]).optional().describe("attach-link: pr or issue, for a bare number."),
-    taskId: z.string().min(1).optional().describe("link-task, unlink-task (also clears finishes)."),
-    finishes: z.boolean().optional().describe("link-task: this pipeline finishes the task (set or clear on a linked one; omitted keeps). Done then waits for completion, linked PRs to merge (even with automatic merging off) and other started pipelines to end."),
+      .describe("attach-link and detach-link, in any state: a pull request or issue as \"#123\", \"123\", \"PR 123\", \"owner/repo#123\" or a github.com URL, or a list. A bare number means the delivery repository. Attach only what discovery cannot see: the lane and delivery branches, delivery.pr and the PR its stages reported are found without it. detach-link removes only links attached by hand. The answer has workLinks."),
+    part: z.boolean().optional()
+      .describe("attach-link: true marks partial delivery of the issue. false permits closing it when the lane lands; that happens later and can be deferred or skipped, so read the issue before reporting it closed. Omitted keeps the stored intent."),
+    kind: z.enum(["pr", "issue"]).optional().describe("attach-link: whether a bare number is a pull request or an issue."),
+    taskId: z.string().min(1).optional().describe("link-task and unlink-task: the board task. unlink-task also clears finishes for it."),
+    finishes: z.boolean().optional()
+      .describe("link-task: whether this pipeline finishes the task; on a linked task it only sets or clears the flag, and omitted keeps it. Done then waits for completion, for every linked PR to merge even with automatic merging off, and for every other started pipeline on the task to end."),
   }).passthrough().superRefine((args, ctx) => {
     if (args.action === "set-merge-hold" && args.mergeHold === undefined) {
       ctx.addIssue({ code: "custom", path: ["mergeHold"], message: "set-merge-hold requires mergeHold" });
@@ -5992,49 +6048,49 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       .describe("Project whose allowed set to read or change. Defaults to your own on a list; required for mutations."),
   }).passthrough(),
   seat_tick_settings: z.object({
-    pipelineStageRuntime: z.enum(["local", "codex-cloud"]).nullable().optional().describe("Default runtime for new eligible Codex stages: null reads; local or codex-cloud sets, apart from tick changes. Only the operator or this project's seat; existing pipelines keep theirs."),
+    pipelineStageRuntime: z.enum(["local", "codex-cloud"]).nullable().optional()
+      .describe("Default runtime for new eligible Codex stages: null reads it, local or codex-cloud sets it, in a call apart from tick changes. Only the operator or this project's designated seat may read or set it. Existing pipelines keep theirs."),
     turbo: z.object({ enabled: z.boolean().optional(), hours: z.union([z.number(), z.literal("episode")]).nullable().optional(), credits: z.boolean().optional(), creditAccounts: z.array(z.string()).optional(), why: z.string().max(500).nullable().optional() }).optional()
-      .describe("Off by default. While active, Delegatus moves live Codex conversations to each account's fastest tier and back when it ends; set serviceTier on new stages and launches. Operator enables or extends: 1, 2, 4, 8 hours, null until off, 'episode' with full autonomy; omitted: that episode, else 2. The seat only shortens, turns off or sets credits:false, with why. credits:true (paid) is operator-only, from the panel. turbo.progress counts switches; verbose lists old tiers."),
+      .describe("Off by default. While active, Delegatus moves the project's live Codex conversations to each account's fastest tier and back when it ends; you choose serviceTier for new stages and launches. Only the operator enables or extends it: hours 1, 2, 4 or 8, null until turned off, or 'episode' for active full autonomy; omitted follows that episode, else 2 hours. The seat may only shorten it, turn it off or send credits:false, with why. credits:true approves paid credits and is for the operator only, from the panel. turbo.progress counts switches; verbose:true lists each conversation's previous tier."),
     autonomy: z.object({ enabled: z.boolean().optional(), hours: z.number().nullable().optional(), why: z.string().max(500).nullable().optional(), proactive: z.object({ enabled: z.boolean() }).strict().optional() }).optional()
-      .describe("Off by default. Operator only enables or extends (default 8 hours, null unlimited); the seat only shortens or turns off, with why; others refused. Needs wakes on. proactive.enabled: operator-enabled per episode, off by default, seat may turn off; starts nothing alone. Read autonomy.active and release.effectiveAskBeforePublish right before acting. An ended episode owes one status report (outcome autonomy, episode key), even with wakes or bridge reports off."),
+      .describe("Full autonomy, off by default. Only the operator enables or extends it. hours is clamped to 1–8760, default 8; null is unlimited, and omitted keeps an active deadline. This project's seat may only shorten it or turn it off, with why; an edit without why is refused, and so are other agents. Enabling needs wakes on. proactive.enabled is a permission for one episode, off by default: only the operator turns it on, the seat may turn it off with why, and it starts nothing by itself. Read autonomy.active and release.effectiveAskBeforePublish immediately before acting. An ended episode owes one status report with outcome autonomy and its episode key, even when wakes or bridge reports are off."),
     autonomyDecision: z.object({ startedAt: z.string(), id: z.string().min(1).max(2000), decision: z.string().min(1).max(2000), why: z.string().min(1).max(2000), undo: z.string().min(1).max(2000), taskId: z.string().optional(), review: z.object({ reviewId: z.string(), chosen: z.array(z.number()), comment: z.string(), skip: z.literal(true).optional(), reject: z.literal(true).optional(), answers: z.array(z.object({ questionId: z.string(), options: z.array(z.number()), other: z.boolean().optional(), customText: z.string().optional(), skipped: z.literal(true).optional() })).optional() }).optional() }).optional()
-      .describe("The project's seat logs every autonomous decision with reason and concrete undo. startedAt binds the episode; id is idempotent. review may settle an open form (no taskId for a seat form); native caller approvals are operator-only. verbose:true reads rules, episodes and the log."),
+      .describe("The project's seat records every autonomous decision with its reason and a concrete way to undo it. startedAt binds the episode; id makes a retry idempotent. review may settle an open form (omit taskId for a seat form); native caller approvals stay with the operator. verbose:true reads the rules, episodes and log."),
     release: z.object({ enabled: z.boolean().optional(), askBeforePublish: z.boolean().optional(), minChanges: z.union([z.number(), z.string()]).nullable().optional(), minGapHours: z.union([z.number(), z.string()]).nullable().optional(), why: z.string().nullable().optional(), requestNow: z.boolean().optional(), taskId: z.string().optional(), hold: z.string().nullable().optional() }).optional()
-      .describe("Off until enabled; 30 visible changes, 12-hour gap, 6-hour soak, screenshots. Agents give why. requestNow skips amount and gap, not blockers; hold names an incident (null clears). Only the seat or operator turns askBeforePublish off, quoting the operator's request. Read release status here."),
-    problemId: z.string().trim().min(1).max(128).optional().describe("The problem report a wake named; null once undone or replaced."),
+      .describe("Automatic releases, off until enabled. By default a release waits for 30 visible changes and a 12-hour gap; null restores either default. Every release needs a six-hour production soak and screenshots. Agents must give why. requestNow skips the amount and the gap, never another blocker. hold names an incident; null clears it. Only the project seat or operator may turn askBeforePublish off, quoting the operator's request. Read release status here."),
+    problemId: z.string().trim().min(1).max(128).optional()
+      .describe("Reads the full problem report a wake named, also after delivery; null once it was undone or replaced."),
     autoRotate: z.object({ enabled: z.boolean().optional(), thresholdPercent: z.union([z.number(), z.string(), z.null()]).optional(), maxAgeHours: z.union([z.number(), z.string(), z.null()]).optional(), why: z.string().nullable().optional() }).optional()
-      .describe("Off by default; rotates when idle, with handoff. thresholdPercent 50–90 (default 50). A seat Claude compacts on its own rotates and the trigger moves under that point, until a same-model seat passes it uncompacted. maxAgeHours 0–168 (default 6, 0 off). null restores. Non-gateway changes need why, naming the request."),
+      .describe("Automatic seat rotation, off by default, always at an idle moment with a handoff. thresholdPercent is 50–90, default 50. Once Claude compacts a seat on its own, the seat rotates and the trigger moves below that point, until a seat of the same model passes it without compacting. maxAgeHours rotates a seat conversation older than that, 0–168, default 6; 0 turns this off. null restores either default. Every change not made by the operator needs why, naming the request."),
     curation: z.object({ enabled: z.boolean().optional(), intervalHours: z.union([z.number(), z.string()]).nullable().optional() }).optional()
-      .describe("Role memory curator, on by default: minimum gap 1–168 hours for every trigger, default 6 (null). No reason needed. Shows the latest conversation and counts; verbose adds untouched defaults."),
+      .describe("Role memory curator, on by default. intervalHours is the minimum gap for every trigger, 1–168, default 6; null restores it. Needs no reason. Shows the latest conversation and its counts; verbose:true adds the untouched defaults."),
     maintenance: z.object({ enabled: z.boolean().optional(), intervalHours: z.union([z.number(), z.string()]).nullable().optional(), window: z.object({ timeZone: z.string(), weekdays: z.array(z.number()), startHour: z.number(), endHour: z.number() }).nullable().optional() }).optional()
-      .describe("Board maintenance, on by default (enabled:false off). Each run closes stopped lanes landed on base or idle 14 days (branches, worktrees kept); the rest goes to the seat. Reads show runs (verbose: last log). intervalHours 1–168, default 3 (null). window (null removes): IANA timeZone, ISO weekdays 1–7, startHour to exclusive endHour, 0–24, same day; missed runs coalesce. No reason needed."),
+      .describe("Board maintenance agent, on by default; enabled:false turns it off. Each run closes stopped lanes whose work is on the base branch or that stood 14 days with nothing moving, keeping branches and worktrees, and hands the rest to the seat. intervalHours is the minimum gap between runs, 1–168, default 3; null restores it. Optional window: IANA timeZone, ISO weekdays 1–7, startHour inclusive to endHour exclusive, 0–24 on the same day; null removes it. Closed windows are skipped, never made up; intervals overdue in an open window become one run. Needs no reason. verbose:true adds the previous run's log."),
     clientRequestId: briefRequestIdSchema,
-    full: z.unknown().optional().describe("true: the whole record."),
-    project: z.string().trim().min(1).optional()
-      .describe("Default yours; another's is allowed and recorded."),
+    full: z.unknown().optional().describe("true: the answer carries the complete record."),
+    project: z.string().trim().min(1).optional().describe("Whose tick to read or change; default yours. Another project's is allowed and recorded."),
     enabled: z.boolean().optional()
-      .describe("false stops work wakes until turned on, or until untilMinutes ends; an ended autonomy episode still owes its report."),
+      .describe("false stops work wakes until someone turns them on or untilMinutes runs out. An ended autonomy episode still owes its report."),
     wakeIntervalMinutes: z.number().positive().nullable().optional()
-      .describe("Minutes; null restores one hour. Cannot outpace checks."),
+      .describe("Minutes between wakes; null restores one hour. The tick cannot wake more often than it checks, so a smaller value means every check. Legatus needs at least 5."),
     untilMinutes: z.number().positive().nullable().optional()
-      .describe("Minutes from now until on/off and cadence revert to the default; reason and monitorPrompt stay. Omit to keep the setting."),
+      .describe("Minutes from now until the on/off and cadence setting lapses to the default. null removes a stored expiry; omitted keeps it. Without one the setting stands until changed. reason and monitorPrompt survive the expiry."),
     reason: z.string().trim().min(1).nullable().optional()
-      .describe("Sent on every wake: next steps and when to stop; shown on the card. Required off the default schedule, not to restore it; optional on it. At most 500 UTF-16 code units in all (target 375), else refused. The seat's write replaces its own, author-unknown and earlier-seat lines; operator lines stay. Others (UI or gateway as operator, seat sessions as notes) replace only their own; other lines keep text and dates. null clears your block. Expiry and reset keep it. Authors and dates are server-set (instructionLines with verbose:true). Seat writes answer replacedInherited, stamp instructionsReviewedAt. Wakes label operator, seat, legacy text."),
+      .describe("Instructions sent in full on every wake: what to do next and when to stop. Also shown on the board card. Required while the tick is off or off its default cadence; restoring the default needs none. The combined text is at most 500 UTF-16 code units (target 375); longer is refused, never cut. Only the current designated conversation and seat epoch of the project being changed replaces inherited lines: its own, author-unknown ones and those of that project's earlier seats. The answer then has replacedInherited if such lines were replaced, and instructionsReviewedAt is stamped. Everyone else, a seat of another project included, replaces only their own lines: the operator, from the UI or verified gateway, the operator lines; an agent session its own notes. All other lines keep their text and date. null clears exactly the lines a write would replace. Expiry and schedule reset keep them. The server sets authors and dates; verbose:true lists them as instructionLines. Wakes show operator, seat and legacy lines apart."),
     monitorPrompt: utf16Text(16000, 1).refine(value => !!value.trim(), "monitorPrompt must contain non-whitespace text or be null").nullable().optional()
-      .describe("Your standing prompt, added to later scheduled wakes, never replacing their items or contract; null clears. Redacted before storing; over the limit, raw or redacted, refused, never cut. Shown when changed since the seat's last wake (long: preview). Never affects whether or when wakes fire; no reason, no expiry."),
+      .describe("Your standing prompt for this project's monitor, added to every later scheduled wake beside its items and never replacing them or the contract. A write replaces the whole note; null clears it; line edits change one line. The resulting note is at most 16000 UTF-16 code units (target 12000), checked as sent and again after redaction and trimming; longer is refused, never cut. A wake shows it only when it changed since the seat's last wake, a long one as a preview. It never decides whether or when a wake is sent, needs no reason and does not expire."),
     replaceLine: z.object({
-      prefix: z.string().min(1).optional().describe("The one line starting with this (leading spaces ignored); zero or several matches refuse."),
-      index: z.number().int().min(0).optional().describe("Or zero-based line number; must match prefix if both."),
+      prefix: z.string().min(1).optional().describe("The one line that starts with this, leading spaces ignored. No match or several are refused."),
+      index: z.number().int().min(0).optional().describe("Or the zero-based line number; with prefix, that line must start with it."),
       text: z.string(),
     }).optional().describe("Replaces one note line."),
     removeLine: z.object({
-      prefix: z.string().min(1).optional().describe("The one line starting with this (leading spaces ignored)."),
-      index: z.number().int().min(0).optional().describe("Or zero-based line number; must match prefix if both."),
+      prefix: z.string().min(1).optional().describe("The one line that starts with this, leading spaces ignored. No match or several are refused."),
+      index: z.number().int().min(0).optional().describe("Or the zero-based line number; with prefix, that line must start with it."),
     }).optional().describe("Removes one note line."),
     appendLine: z.string().min(1).optional()
-      .describe("Appends; order replaceLine, removeLine, appendLine; same limit and redaction; not with monitorPrompt."),
-    verbose: z.boolean().optional()
-      .describe("true: full settings and the note once, as monitorPrompt."),
+      .describe("Appends one line. Edits apply in the order replaceLine, removeLine, appendLine, and the resulting note must meet monitorPrompt's limit and redaction. Not with monitorPrompt."),
+    verbose: z.boolean().optional().describe("true: the full settings, and the stored note once, as monitorPrompt."),
   }).passthrough(),
   role_presets: z.object({
     clientRequestId: clientRequestIdSchema,

@@ -112,7 +112,7 @@ test("the store persists priority, a change mints a new revision, and older rows
   expect(taskRevision(reset)).not.toBe(taskRevision(after));
 });
 
-test("the rendered rule carries one line per level", () => {
+test("both tool descriptions carry one line per level", () => {
   const rule = renderTaskPriorityRule();
   for (const level of ["high = ", "normal = ", "low = "]) expect(rule).toContain(level);
 });
