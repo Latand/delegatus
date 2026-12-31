@@ -1,5 +1,6 @@
 import type { PrototypeCriticPass } from "./criticGate";
 import type { OwnerDestinationDetail } from "@/lib/externalRelay/ownerDestination";
+import type { PublicationReference } from "@/lib/forge/publicationReference";
 
 /** Client-safe contract shared by the task card, review and orchestrator pane. */
 export interface PrototypeFrameInput {
@@ -159,6 +160,9 @@ export interface PrototypeTelegramPost {
   destinationDetail?: OwnerDestinationDetail;
   /** Fixed diagnostic for a thrown failure. */
   reasonDetail?: string;
+  /** What the first attempt under this key named in its message, null when it
+      named nothing. A same-key retry must send the same message. */
+  subject?: Pick<PublicationReference, "pr" | "revision"> | null;
   /** Identifies a wake-eligible failure occurrence across same-key retries. */
   failureId?: string;
   /** The seat wake that carried this failure occurrence to the project seat. */

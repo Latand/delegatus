@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, test } from "bun:test";
 import { Window } from "happy-dom";
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
@@ -223,8 +224,20 @@ test("the bar carries the title on one line and a meta line under it, with `stag
   const { host } = browser();
   const nav = createMobileNav(host);
   detach = nav.attach();
-  mount(nav, [stageConversation], stageConversation.path, [pipeline]);
-  await settle();
+  const pane = () => dom.document.querySelector('[data-testid="mobile-focused-pane"]');
+  const previous = G.IS_REACT_ACT_ENVIRONMENT;
+  G.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    await act(async () => {
+      mount(nav, [stageConversation], stageConversation.path, [pipeline]);
+      // The title is in the first commit, before the reader and composer.
+      expect(barTitle()).toBe("Rebuild the board status projection");
+      expect(pane()).toBeNull();
+    });
+  } finally {
+    G.IS_REACT_ACT_ENVIRONMENT = previous;
+  }
+  expect(pane()).not.toBeNull();
 
   expect(barTitle()).toBe("Rebuild the board status projection");
   /* The state phrase leads the meta line and is the one thing on it that survives any width, its
@@ -1001,4 +1014,58 @@ test("a tasks or pinned sheet with nothing behind it closes instead of standing 
   flushSync(() => nav.openSheet("pinned"));
   await settle();
   expect(nav.getState().sheet).toBeNull();
+});
+
+test("two taps from the chat open the first request, read from the start of the transcript", async () => {
+  const words = "Rebuild the board status projection.\nKeep the old one until the new one is proven.";
+  const data = `${JSON.stringify({ type: "user", uuid: "first", timestamp: "2026-12-20T09:00:00Z", message: { role: "user", content: words } })}\n`;
+  const answered = globalThis.fetch;
+  const read: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!String(input).startsWith("/api/log?")) return answered(input, init);
+    const query = new URL(String(input), "http://localhost").searchParams;
+    if (query.has("lineage")) return Response.json({ paths: ["/repo/archived-predecessor.jsonl", query.get("path")], complete: true });
+    read.push(query.get("path")!);
+    return Response.json({ start: 0, offset: 0, size: Buffer.byteLength(data), data });
+  }) as typeof fetch;
+  try {
+    const { host } = browser();
+    const nav = createMobileNav(host);
+    detach = nav.attach();
+    mount(nav, [stageConversation], stageConversation.path);
+    await settle();
+    expect(read).toEqual([]);
+    flushSync(() => (dom.document.querySelector('[data-mobile2-open="menu"]') as unknown as HTMLButtonElement).click());
+    await settle();
+    flushSync(() => (dom.document.querySelector('[data-mobile2-menu-row="first-request"]') as unknown as HTMLButtonElement).click());
+    await settle();
+    await settle();
+    expect(nav.getState().sheet).toBe("first-request");
+    expect(dom.document.querySelector("[data-mobile2-first-request] p")?.textContent).toBe(words);
+    /* The file an account switch left behind, which the loaded feed does not hold. */
+    expect(read).toEqual(["/repo/archived-predecessor.jsonl"]);
+  } finally {
+    globalThis.fetch = answered;
+  }
+});
+
+test("a conversation with no transcript of its own offers no first request, and a sheet left open closes", async () => {
+  for (const file of [
+    entry({ path: "spawn:launch-1", title: "Starting" }),
+    { ...stageConversation, cloudAttempt: { pipelineId: "p1", stageId: "implement", attempt: 1, runtime: "claude-cloud" as const, accountId: null, taskUrl: null } },
+  ]) {
+    dom.document.body.replaceChildren();
+    const { host } = browser();
+    const nav = createMobileNav(host);
+    detach?.();
+    detach = nav.attach();
+    mount(nav, [file], file.path);
+    await settle();
+    flushSync(() => (dom.document.querySelector('[data-mobile2-open="menu"]') as unknown as HTMLButtonElement).click());
+    await settle();
+    expect(menuRows()).not.toContain("first-request");
+    flushSync(() => nav.openSheet("first-request"));
+    await settle();
+    expect(nav.getState().sheet).toBeNull();
+  }
 });

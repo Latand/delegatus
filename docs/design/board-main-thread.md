@@ -239,6 +239,40 @@ The base missed two of nine streaming openings and two of three stopped openings
 
 The base missed the 150 ms proxy on all nine streaming hovers in this repeat. A change to first placement has to be tested alongside a reduction in queued page work. Neither full rehearsal exercised real speech.
 
+### Step 0 on main, 27 December
+
+Measured on main at `377a6e53fe`, after #2447, #3714, #4545 and #4692, with the kanban driver's case “the large board's main thread under live updates”. The board drew 457 cards (about 19,300 elements) at 1440×900 with the orchestrator panel open, from a 1.19 MB catalog. One card's title changed every second as a catalog delta, and the orchestrator streamed 40 text events a second. Each reading takes two idle windows of 60 s, 32 hovers, 32 clicks, 40 keys and 32 bubble openings. Idle tasks are the renderer's outer tasks of 50 ms or more in a browser trace, collections included. Every opening counts, and one that is late or shows nothing is a miss. Both builds ran in one browser on one shared test server, in swapped order, with a one-minute load of 3–24 on its 16 cores. “×2” is the browser's own processor throttle, which stands in for a busy work machine. Each cell gives the five complete pairs in order.
+
+| | Main ×1 | Candidate ×1 | Main ×2 | Candidate ×2 |
+| --- | --- | --- | --- | --- |
+| Hover p95, ms | 79, 37, 45, 28, 43 | 24, 26, 26, 28, 23 | 198, 81, 125, 93, 88 | 37, 34, 54, 48, 41 |
+| Click p95, ms | 88, 34, 65, 34, 47 | 44, 33, 44, 31, 31 | 194, 96, 201, 91, 117 | 78, 81, 100.4, 71, 59 |
+| Key p95, ms | 48, 25, 35, 26, 29 | 20, 20, 22, 20, 19 | 117, 53, 88, 50, 70 | 24, 23, 34, 23, 22 |
+| Cost bubble p95, ms | 108, 83, 88, 75, 76 | 55, 53, 66, 58, 56 | 280, 142, 292, 161, 146 | 102, 105, 168, 113, 106 |
+| Slowest bubble, ms | 117, 87, 90, 88, 87 | 60, 65, 67, 70, 58 | 291, 157, 329, 177, 160 | 109, 123, 223, 122, 115 |
+| Bubbles over 150 ms, of 32 | 0, 0, 0, 0, 0 | 0, 0, 0, 0, 0 | 25, 1, 29, 5, 1 | 0, 0, 2, 0, 0 |
+| Long tasks in each idle minute | 10+5, 0+0, 6+2, 0+0, 1+1 | 2+1, 0+0, 0+0, 1+0, 0+0 | 248+234, 5+2, 138+115, 2+2, 42+43 | 3+2, 2+2, 5+3, 2+2, 2+2 |
+| Longest idle task, ms | 118, 0, 74, 0, 79 | 54, 0, 0, 50, 0 | 229, 75, 125, 75, 120 | 104, 86, 111, 111, 87 |
+| Most in any three seconds | 3, 0, 2, 0, 1 | 1, 0, 0, 1, 0 | 22, 2, 16, 1, 9 | 1, 1, 3, 1, 1 |
+
+At ×1 the candidate meets the hover, click, key and bubble limits in every pair, with no opening later than 70 ms. Nine of its ten idle minutes hold at most one long task. The tenth holds two, of 51 and 54 ms and 30 s apart, which is over the limit of one a minute. At ×2 it answers faster than main in every pair and is still outside the acceptance: two openings of 160 were late (main: 61), one click reading was 0.4 ms over, and every idle minute held two to five long tasks.
+
+**What is left at rest** is the board's 30 s clock. Its tick falls at the same two seconds of nearly every ×2 minute on both builds, costs 50–54 ms at ×1 when it shows at all, and 65–111 ms at ×2. That is the “Clock, model and rows” slice below, still to be built. The candidate's other tasks at ×2, up to 65 ms, fell in the first and third pairs.
+
+An earlier set of 32 s windows, read through the browser's long-task observer and a bubble p95, had reported one late bubble reading at ×2 and no idle miss. The table above replaces it. Shorter diagnostic runs at ×4 showed 26 and 27 long tasks of up to 174 ms in three seconds on main, the count the operator reported. At ×4, and at ×2 with a load of 34–51, neither build meets the limits.
+
+**Largest cause.** In a 15 s profile at ×4, layout took 5.8 s of the 11.1 s that main spent in long tasks (52%). The page is a column of the seat and `.board-frame`, and every layout that began in the seat's feed also asked the frame for its content's height, which reached every card. The frame has a height of its own, so it now declares `contain: size`. Containing the seat, its feed or the board inside the frame changed nothing. Layout, paint or style containment on the frame changed nothing either. The timeline sizes the frame by its rows and opts out.
+
+| ×4, 15 s at rest | Main | `contain: size` | and the seat subscription |
+| --- | --- | --- | --- |
+| Main thread busy | 99% | 96% | 77% |
+| Long tasks, total | 98, 11.1 s | 39, 2.8 s | 17, 1.4 s |
+| Layout | 5.8 s | 1.5 s | 1.3 s |
+
+**Second cause.** The board subscribed to the orchestrator's whole session record and rendered for every piece of text. `useSeatSurface` now subscribes to the one word the board and the panel head read from it.
+
+**Where it stopped.** Caching the viewport size, checking the scroll target before gathering the columns' scrollers, and ignoring unrelated scrolls in the bubble's placement were built and measured on top. None moved busy time or the bubble beyond the spread between runs, so they were left out. What remains is the clock tick above and one board render per catalog edit, about 80 ms at ×4. Dictation and the real board on the work machine were not measured.
+
 ## Decision and implementation order
 
 **Step 0 is the base recording in the incident tab.** Keep the existing authorized catalog, ordered board model and per-session runtime store. The reported stall is still unattributed. On the work machine, record two idle minutes across clock crossings, then gestures and dictation while data flows. Start before reloading the long-lived tab. Take the fresh-profile control below on the same release. Record file, flow and task counts, decoded summary size, mounted/visible cards, feed length, session age, text batches/s by recipient, catalog revisions/s, full/conditional/delta reads and competing load. Classify the long tasks in the worst three seconds and the work between input and presentation. Historical catalog size alone cannot predict derivation time.

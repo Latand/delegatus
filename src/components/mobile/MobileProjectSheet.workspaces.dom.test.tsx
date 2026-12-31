@@ -184,8 +184,14 @@ test("the system group follows Overview: Legatus with its tick dot and one quest
   expect([mark.getAttribute("data-role-avatar"), mark.getAttribute("width")]).toEqual(["legatus", "18"]);
   expect(legatus.querySelector("[data-seat-tick-dot]")!.getAttribute("data-seat-tick-dot")).toBe("ok");
   expect(legatus.querySelector("[data-rail-needs]")!.getAttribute("aria-label")).toBe("Needs you 9");
+  /* New agent is drawn as Overview's row is: one label, one icon, neither with a colour of its own. */
+  const agent = host.querySelector("[data-mobile2-new-agent]")!;
+  const overview = host.querySelector('[data-mobile2-project="__overview__"]')!;
+  expect(agent.className).toBe(overview.className);
+  expect([...agent.children].map((part) => part.className)).toEqual([...overview.children].slice(0, 2).map((part) => part.className));
+  expect([agent.querySelectorAll("[class*='text-accent']").length, agent.children[1]!.childElementCount]).toEqual([0, 0]);
   await click(legatus);
-  await click(host.querySelector("[data-mobile2-new-agent]"));
+  await click(agent);
   expect(acts).toEqual(["legatus", "close", "new-agent", "close"]);
 });
 

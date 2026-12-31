@@ -9,8 +9,8 @@ explained in [Core concepts](concepts.md).
 Delegatus runs on your own machine and drives the agent command-line tools
 you already use.
 
-- Bun 1.4 or newer. On Linux the installer needs `unzip`; install it with
-  your package manager first if it is missing. Then install Bun:
+- Bun 1.4 or newer. On Ubuntu or Debian, run
+  `sudo apt install git curl unzip` first. Then install Bun:
 
   ```bash
   curl -fsSL https://bun.com/install | bash
@@ -32,7 +32,7 @@ you already use.
 - Claude Code or Codex. The orchestrator runs on one of them, so install
   at least one:
   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
-  - Codex: `curl -fsSL https://chatgpt.com/codex/install.sh | sh`
+  - Codex: `curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0`
 
   GitHub Copilot is optional: `bun add -g @github/copilot`. It runs single
   agents only and cannot run the orchestrator. When Delegatus reports Copilot
@@ -243,8 +243,9 @@ Run the command for your install path. Delegatus listens on
   install commands above. Install one, restart Delegatus and open the setup
   guide.
 
-The command starts two processes: the web app, and the runtime host that
-launches and supervises agents. Ctrl+C stops both.
+The command starts the web app and the runtime host. Ctrl+C stops them and
+the agents launched by this installation. The terminal prints how many
+agents stopped.
 
 Delegatus reads the transcripts already on your machine, from
 `~/.claude/projects`, `~/.codex/sessions` and `~/.copilot/session-state`, so
@@ -330,7 +331,8 @@ orchestrator.
    GitHub Copilot, reading **Connected**, **Installed, signed out** or **Not
    installed**; the dot before each state says more when pressed. **Sign in**
    on a Claude Code or Codex row starts the sign-in under that row, and **Add
-   an account** adds another one. Antigravity and Copilot sign in from their
+   an account** adds another one. For Codex, enter the displayed code on the
+   sign-in page that opens. Antigravity and Copilot sign in from their
    own terminal, and the row says how. On Linux a Claude Code, Codex or
    Antigravity row that reads **Not installed** holds **Install**, with one
    line saying where the program comes from and where it goes; it runs under

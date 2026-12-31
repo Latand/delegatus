@@ -1,10 +1,10 @@
-import type { Pipeline } from "@/lib/pipelines/types";
+import type { ListLane } from "@/lib/pipelines/archiveList";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
 /** Terminal containers settle only work raised before their recorded ending.
  * A resumed conversation or a live approval still has someone to answer it. */
-export function laneFinishedAt(lane: Pipeline): number | null {
+export function laneFinishedAt(lane: ListLane): number | null {
   if (lane.state !== "completed" && lane.state !== "closed") return null;
   const times = [lane.closedAt, lane.merge?.mergedAt,
     ...lane.runs.flatMap(run => run.attempts.map(attempt => attempt.completedAt))]
@@ -19,7 +19,7 @@ export function conversationHasHost(file: FileEntry): boolean {
 export type ConversationFinishState = { kind: "finished"; at: number } | { kind: "active" } | { kind: "unknown" };
 
 /** Build once per changed board input, with lookups bounded by its memberships. */
-export function finishedWorkIndex(tasks: readonly BoardTask[], pipelines: readonly Pipeline[], canonical = (id: string) => id, files: readonly FileEntry[] = [], ownershipFactsComplete = true) {
+export function finishedWorkIndex(tasks: readonly BoardTask[], pipelines: readonly ListLane[], canonical = (id: string) => id, files: readonly FileEntry[] = [], ownershipFactsComplete = true) {
   const filesByKey = new Map<string, FileEntry>();
   for (const file of files) {
     filesByKey.set(file.path, file);
@@ -28,9 +28,9 @@ export function finishedWorkIndex(tasks: readonly BoardTask[], pipelines: readon
   const laneTimes = new Map(pipelines.map(lane => [lane.id, laneFinishedAt(lane)]));
   const taskStatuses = new WeakMap<BoardTask, TaskStatus>();
   const lanes = new Map(pipelines.map(lane => [lane.id, lane]));
-  const taskLanes = new Map<string, Pipeline[]>();
+  const taskLanes = new Map<string, ListLane[]>();
   const owners = new Map<string, BoardTask[]>();
-  const conversations = new Map<string, Pipeline[]>();
+  const conversations = new Map<string, ListLane[]>();
   const add = <T>(map: Map<string, T[]>, key: string | null | undefined, value: T) => {
     if (!key) return;
     const held = map.get(key) ?? []; held.push(value); map.set(key, held);

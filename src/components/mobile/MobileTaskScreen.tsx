@@ -42,6 +42,7 @@ import { WorkLinkRow, WorkLinksPanel } from "@/components/workLinks/WorkLinkChip
 import { useWorkLinks, type WorkLinkTarget } from "@/components/workLinks/workLinksContext";
 import { formatConversationHash } from "@/lib/accounts/identity";
 import { workLinkUrl, type ResolvedWorkLinks } from "@/lib/forge/workLinks";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { TASK_COLORS, TASK_PRIORITIES, taskHasOwner, taskPriority, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus, type TaskHold } from "@/lib/tasks/types";
@@ -49,8 +50,8 @@ import { taskChipTitle } from "@/lib/selection/selectedContext";
 import { cleanTitle } from "@/lib/title";
 import type { FileEntry } from "@/lib/types";
 
-import { BADGE_LABEL, ConversationRow } from "./MobileBoard";
-import { launchedAt, mobileRowState, nowFragment, type MobileBoardConversation } from "./mobileBoardModel";
+import { ConversationRow } from "./MobileBoard";
+import { BADGE_LABEL, launchedAt, mobileRowState, nowFragment, type MobileBoardConversation } from "./mobileBoardModel";
 import { attentionReason } from "../attention";
 import { takeRequestedLane } from "./taskLaneRequest";
 import { requestPipelineStage } from "./pipelineStageRequest";
@@ -1020,7 +1021,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
       const currentFile = current ? stageFile(pipeline, current) : null;
       const stageName = current ? stageNames(t, pipeline).get(current) ?? current : "";
       const acting = lane.acting(pipeline);
-      const icons = { pause: Pause, resume: Play, archive: CircleX } as const;
+      const icons = { pause: Pause, stopNow: CircleX, resume: Play, archive: CircleX } as const;
       const laneTitle = cleanTitle(pipelineTitle(t, pipeline), 90);
       const finish = finishesTaskOffer(pipeline, taskId, lanes.map((summary) => summary.pipeline));
       return (
@@ -1081,12 +1082,12 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                   key={spec.key}
                   icon={<Icon className="h-[18px] w-[18px]" aria-hidden />}
                   label={t(`mobile2.pipeline.${spec.key}`)}
-                  danger={spec.key === "archive"}
+                  danger={spec.key === "archive" || spec.key === "stopNow"}
                   disabled={Boolean(acting)}
                   onSelect={() => {
                     close();
                     if (spec.key === "archive") lane.closeLane(pipeline);
-                    else lane.start(pipeline, spec.action);
+                    else lane.start(pipeline, spec.action, spec.key === "stopNow");
                   }}
                   attrs={{ "data-phone-task-lane-action": spec.key, "data-mobile2-pipeline-patch": spec.action }}
                 />
@@ -1100,7 +1101,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
     /* The tick notice's own sheet: the project's seat tick panel, over this
        screen, through the same sheet the seat card opens from its seat sheet. */
     if (name === "tick" && tickNotice) {
-      return <MobileSeatTickSheet project={props.project} projectName={props.projectName ?? props.project} onClose={close} />;
+      return <MobileSeatTickSheet project={props.project} projectName={projectLabel(t, props.project, props.projectName)} onClose={close} />;
     }
     if (name === "links" && linksFor) {
       return (

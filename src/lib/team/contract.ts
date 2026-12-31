@@ -329,6 +329,7 @@ export interface Workspace {
 /** One project the Team page can place: one row per canonical key. */
 export interface WorkspaceCatalogProject {
   project: string;
+  /** The name to show, no two alike in one answer; never a key. */
   displayName: string;
   /** Unix seconds of the newest conversation, or of the manual project's creation. */
   smt: number;

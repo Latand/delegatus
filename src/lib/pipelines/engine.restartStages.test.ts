@@ -243,12 +243,18 @@ test("an engine that outlived the Viewer and went idle is stopped, and its conve
     s.ports.conversationRestartSurvivor = () => orphaned;
     s.ports.stopOrphanedStageHost = async id => {
       stops.push(id);
+      if (stops.length === 1) return { state: "grace", until: null, detail: "background work cannot be read" };
       if (grace !== null) return { state: "grace", until: grace, detail: "background work" };
       orphaned = false;
       return { state: "stopped" };
     };
     s.state.active = false;
     s.state.interrupted = "dead";
+    await s.tick();
+    expect(s.now().lane).toMatchObject({ state: "running", stateDetail: expect.stringContaining("background work cannot be read") });
+    expect(s.now().lane.stateDetail).not.toContain("1970-");
+    expect(s.sends).toEqual([]);
+    s.advance(1_000);
     await s.tick();
     expect(s.now().lane).toMatchObject({ state: "running", stateDetail: expect.stringContaining(new Date(grace).toISOString()) });
     expect(s.sends).toEqual([]);
@@ -723,7 +729,7 @@ test("background work that ran to its end renews the continuations", async () =>
 // Shape 9: the lane was paused right after the refusal, and the pause stopped the host.
 async function pauseAndResume(s: Stage) {
   s.ports.resolveProjectSpawn = (() => ({ kind: "available", account: { accountId: "account-a" } })) as unknown as PipelinePorts["resolveProjectSpawn"];
-  const act = (action: "pause" | "resume") => patchPipeline(loadPipelines()[0]!.id, { action }, s.ports, { kind: "operator" });
+  const act = (action: "pause" | "resume") => patchPipeline(loadPipelines()[0]!.id, { action, ...(action === "pause" ? { stopNow: true } : {}) }, s.ports, { kind: "operator" });
   s.advance(1_000);
   expect((await act("pause")).error).toBeUndefined();
   await loseHost(s);

@@ -129,6 +129,11 @@ export const seatTickRetryGuardRef = (kind: string): string => `seat-tick-stuck-
     settings are a standing state rather than a stream of events. */
 export const SEAT_TICK_SETTINGS_REF = "seat-tick-settings";
 
+/** Read the marker against the timestamp of the row that carried the close. */
+export function monitorResolutionTime(task: { details?: string; updatedAt: string }): string | null {
+  return task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`) ? task.updatedAt : null;
+}
+
 /** The ref of the card that says one of the tick's evidence sources cannot be
     read at all (#1298). One per source, so an outage of the pull-request read
     is one card however long it lasts, and a different source would be its own. */
@@ -146,13 +151,13 @@ export const seatTickProposalRef = (slot: string): string => `seat-tick-proposal
  * re-ran one failing deployment four times in a session, and two of those
  * rollbacks killed every lane on the machine.
  */
-export function seatTickRetryGuardCardText(project: string, detail: string, ref: string, at: string): string {
+export function seatTickRetryGuardCardText(projectName: string, detail: string, ref: string, at: string): string {
   return redactBounded(
     [
       "Seat tick stopped re-sending a wake reason",
       "",
       `${detail}.`,
-      `Project ${project}. Observed ${at.slice(0, 16).replace("T", " ")} UTC.`,
+      `Project ${projectName}. Observed ${at.slice(0, 16).replace("T", " ")} UTC.`,
       "The tick resumes this reason on its own once the board or a pipeline moves.",
       "",
       `${MONITOR_REF_PREFIX} ${ref}`,
@@ -173,7 +178,7 @@ export function seatTickRetryGuardCardText(project: string, detail: string, ref:
  * Raised once per outage, so it says how the tick behaves for as long as it
  * stands rather than being re-stated every five minutes.
  */
-export function seatTickSourceGapCardText(project: string, detail: string, ref: string, at: string): string {
+export function seatTickSourceGapCardText(projectName: string, detail: string, ref: string, at: string): string {
   return redactBounded(
     [
       "Seat tick cannot read one of its evidence sources",
@@ -183,7 +188,7 @@ export function seatTickSourceGapCardText(project: string, detail: string, ref: 
         + " an unmerged pull request left by a finished lane is what cannot be seen while this stands.",
       "The tick keeps asking, at this project's wake interval, and reports nothing further until the source answers"
         + " — this card is raised once per outage.",
-      `Project ${project}. Observed ${at.slice(0, 16).replace("T", " ")} UTC.`,
+      `Project ${projectName}. Observed ${at.slice(0, 16).replace("T", " ")} UTC.`,
       "",
       `${MONITOR_REF_PREFIX} ${ref}`,
     ].join("\n"),
@@ -216,6 +221,8 @@ function cardIntervalWord(locale: "en" | "uk", minutes: number): string {
  */
 export function seatTickSettingsCardText(input: {
   project: string;
+  /** The name the card prints for a project, never its key. */
+  nameOf: (project: string) => string;
   /** The English clause of the setting, quoted by the English body. The
       Ukrainian body composes its own words from `schedule`. */
   detail: string;
@@ -260,11 +267,11 @@ export function seatTickSettingsCardText(input: {
   const actor = (kind: string): string => uk
     ? kind === "legatus" ? "Легат" : kind === "manager" ? "призначений оркестратор" : kind === "gateway" ? "власна сесія оператора" : kind === "agent" ? "сесія агента" : "виклик, якого ніщо не ідентифікувало"
     : kind === "legatus" ? "Legatus" : kind === "manager" ? "the designated seat" : kind === "gateway" ? "the operator's own session" : kind === "agent" ? "an agent session" : "a caller nothing identified";
-  const foreign = input.setBy?.project && input.setBy.project !== input.project;
+  const foreign = input.setBy?.project && input.setBy.project !== input.project ? input.setBy.project : null;
   const who = input.setBy
     ? uk
-      ? `Змінив(ла): ${actor(input.setBy.kind)}${input.setBy.conversationId ? ` (${input.setBy.conversationId})` : ""}${foreign ? `, чий власний проєкт — ${input.setBy.project}` : ""}.`
-      : `Set by ${actor(input.setBy.kind)}${input.setBy.conversationId ? ` (${input.setBy.conversationId})` : ""}${foreign ? `, whose own project is ${input.setBy.project}` : ""}.`
+      ? `Змінив(ла): ${actor(input.setBy.kind)}${input.setBy.conversationId ? ` (${input.setBy.conversationId})` : ""}${foreign ? `, чий власний проєкт — ${input.nameOf(foreign)}` : ""}.`
+      : `Set by ${actor(input.setBy.kind)}${input.setBy.conversationId ? ` (${input.setBy.conversationId})` : ""}${foreign ? `, whose own project is ${input.nameOf(foreign)}` : ""}.`
     : uk ? "Запис не називає, хто це змінив." : "Set by nobody the record names.";
   const recorded = input.updatedAt && !Number.isNaN(Date.parse(input.updatedAt)) ? clock(input.updatedAt, true) : null;
   const lines = uk
@@ -278,7 +285,7 @@ export function seatTickSettingsCardText(input: {
       `Вказівки на кожне пробудження: ${input.reason ?? "не записані"}.`,
       validUntil ? `Повернеться до типових налаштувань ${clock(validUntil, true)}.` : "Діє, доки хтось не поверне типові налаштування.",
       who,
-      `Проєкт ${input.project}. Записано ${recorded ?? "в невідомий час"}.`,
+      `Проєкт ${input.nameOf(input.project)}. Записано ${recorded ?? "в невідомий час"}.`,
       "Змінити можна в налаштуваннях тікера; ця картка зникне, щойно проєкт повернеться до типових налаштувань.",
     ]
     : [
@@ -289,7 +296,7 @@ export function seatTickSettingsCardText(input: {
       `Instructions for every wake: ${input.reason ?? "none recorded"}.`,
       validUntil ? `It returns to the default at ${clock(validUntil, true)}.` : "It stands until someone changes it back.",
       who,
-      `Project ${input.project}. Recorded ${recorded ?? "at an unrecorded time"}.`,
+      `Project ${input.nameOf(input.project)}. Recorded ${recorded ?? "at an unrecorded time"}.`,
       "Change it in the seat tick settings; this card clears itself once the project is back on the defaults.",
     ];
   return redactBounded([...lines, "", `${MONITOR_REF_PREFIX} ${SEAT_TICK_SETTINGS_REF}`].join("\n"), CARD_TEXT_LIMIT);

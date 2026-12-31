@@ -523,7 +523,8 @@ for (const scenario of ["closed-hour", "open-62h", "open-76h", "passed-stage-ope
         if (scenario === "oversized-uncertain-image") writer.recordDeliveryOutcome(delivery.id, "delivery-uncertain", "fixture unknown outcome");
       } finally { writer.close(); }
     }
-    const hours = ["closed-hour", "unflushed-dead-owner", "unflushed-live-owner", "unflushed-capture-owner", "unflushed-measurement-exit", "unflushed-already-gone",  "legacy-owner", "legacy-dead-closed", "legacy-live-closed", "foreign-owner-closed", "oversized-closed", "oversized-stale-terminal", "oversized-stale-terminal-unheld", "oversized-unanchored-terminal"].includes(scenario) ? 1
+    const closedOrphan = ["closed-hour", "oversized-closed", "unflushed-dead-owner", "unflushed-capture-owner", "unflushed-measurement-exit"].includes(scenario);
+    const hours = closedOrphan || ["unflushed-live-owner", "unflushed-already-gone", "legacy-owner", "legacy-dead-closed", "legacy-live-closed", "foreign-owner-closed", "oversized-stale-terminal", "oversized-stale-terminal-unheld", "oversized-unanchored-terminal"].includes(scenario) ? 1
       : ["recent", "oversized-unknown-recent"].includes(scenario) ? 6 - 1 / 60
       : scenario === "six-hours" || pipelineOwnsHost ? 6 : scenario === "open-76h" ? 76 : 62;
     const now = FIXTURE_NOW + hours * 3_600_000;
@@ -612,6 +613,17 @@ for (const scenario of ["closed-hour", "open-62h", "open-76h", "passed-stage-ope
         expect(kept.retired).toEqual([]);
         expect(captures).toBe(0);
         expect(signalTargets).toEqual([]);
+      }
+      if (closedOrphan) {
+        // The successor finds the orphan at one hour. No capture or signal
+        // is allowed until the transcript has been idle for two hours.
+        const early = await runStructuredHostRetirementSweep(sweepDependencies);
+        expect(early.refused).toMatchObject([{ clause: "transcript-idle" }]);
+        expect(early.retired).toEqual([]);
+        expect(captures).toBe(0);
+        expect(signalTargets).toEqual([]);
+        expect(processIdentityStatus(identity)).toBe("alive");
+        sweepDependencies.now = () => FIXTURE_NOW + 2 * 3_600_000;
       }
       const report = await runStructuredHostRetirementSweep(sweepDependencies);
       if (["hidden-live-owner", "preload-tool", "legacy-dead-closed", "legacy-dead-open"].includes(scenario)) {

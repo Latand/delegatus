@@ -2,10 +2,14 @@ import { expect, test } from "bun:test";
 
 import { translate, type Locale } from "@/lib/i18n/core";
 import type { Pipeline, PipelineStage, PipelineStageAttempt, PipelineStageReport, StageVerdict } from "@/lib/pipelines/types";
+import { projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
+import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
+import { recordProjectRemote } from "@/lib/projects/aliases";
 import { buildPipeline } from "@/lib/pipelines/store";
 import type { FileEntry } from "@/lib/types";
 
 import { attentionReason } from "../attention";
+import { taskChronology } from "../kanban/taskChronologyModel";
 import { conversationOperatorAsk, laneOperatorAsk } from "./operatorAsk";
 
 /*
@@ -132,3 +136,25 @@ for (const locale of ["en", "uk"] as const) {
     expect(new Set(sentences.map((ask) => ask.sentence)).size).toBe(sentences.length);
   });
 }
+
+test("Needs you and the chronology name the project of a new and of a stored account refusal", () => {
+  const project = `repo-${"1".repeat(32)}`;
+  recordProjectRemote({ project, canonicalRemote: "github.com/example/lantern-shop" });
+  const fresh = projectAccountRefusalDetail({ kind: "exhausted", resetsAt: null, allowedAccountIds: ["main"] }, "codex", project);
+  const stored = `no allowed codex account has capacity for project ${project} (allowed codex accounts: main); resetsAt=unknown`;
+  for (const refusal of [fresh, stored]) {
+    const parked = diagnose(null, { project, stateDetail: refusal, cursor: { stageId: "diagnose", state: "pending" } as Pipeline["cursor"] });
+    parked.runs[0]!.attempts.push({ ...attempt(role, "needs_decision", null), error: refusal });
+    // What every browser read and the seat's own read of Needs you receive.
+    const lane = publicProvisioningPipeline(parked);
+    expect(parked.stateDetail).toBe(refusal);
+    const ask = laneOperatorAsk(t("uk"), lane).sentence;
+    const detail = taskChronology({ taskCreatedAt: at, pipelines: [lane], past: [], cleared: [], seatConversationIds: [] }).find((entry) => entry.stop)?.detail;
+    for (const text of [ask, detail]) {
+      expect(text).toContain("for project lantern-shop (repo-11111111) (");
+      expect(text).not.toContain(project);
+    }
+  }
+  const quiet = diagnose(null, { project });
+  expect(publicProvisioningPipeline(quiet)).toBe(quiet);
+});

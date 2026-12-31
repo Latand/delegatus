@@ -681,7 +681,7 @@ test("history evidence keeps 48 validated rows when one row changes before fresh
   }) as typeof originalRead);
   try {
     await expect(pipelineRegistryHealthAsync()).rejects.toThrow("pipeline evidence changed during preparation");
-    expect(decodes.rows()).toBe(49);
+    expect(decodes.rows()).toBe(1);
     decodes.reset();
     const start = performance.now();
     const result = await pipelineRegistryHealthAsync();
@@ -712,7 +712,7 @@ test("history evidence keeps warming through consecutive freshness rejections", 
   }) as typeof originalRead);
   try {
     await expect(pipelineRegistryHealthAsync()).rejects.toThrow("pipeline evidence changed during preparation");
-    expect(decodes.rows()).toBe(49);
+    expect(decodes.rows()).toBe(1);
     decodes.reset();
     await expect(pipelineRegistryHealthAsync()).rejects.toThrow("pipeline evidence changed during preparation");
     expect(decodes.rows(), "the first refused snapshot remains valid read progress").toBe(1);
@@ -747,7 +747,7 @@ test("history evidence callers across revisions hydrate once and both refuse sta
     const results = await Promise.all([settledFirst, second]);
     console.info(JSON.stringify({ case: "history-evidence-overlap", retained: 48, changed: 1, callers: 2,
       decodes: decodes.rows(), elapsedMs: performance.now() - start, load: os.loadavg() }));
-    expect(decodes.rows(), "overlapping health and ownership reads must hydrate history once").toBe(49);
+    expect(decodes.rows(), "only the active lane is decoded here").toBe(1);
     expect(results).toEqual(["pipeline evidence changed during preparation", "pipeline evidence changed during preparation"]);
     decodes.reset();
     expect(await pipelineRegistryHealthAsync()).toMatchObject([{ id: row.id, reason: "unknown-but-preserved" }]);

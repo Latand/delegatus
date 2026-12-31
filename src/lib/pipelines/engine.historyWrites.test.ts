@@ -15,7 +15,7 @@ async function pausedLane() {
   finally { ids.mockRestore(); }
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  expect((await patchPipeline(loadPipelines()[0]!.id, { action: "pause" }, h.ports)).error).toBeUndefined();
+  expect((await patchPipeline(loadPipelines()[0]!.id, { action: "pause", stopNow: true }, h.ports)).error).toBeUndefined();
   h.setPaneAlive(false);
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.suspension?.stoppedAt).toBeDefined();
   return { h, id: loadPipelines()[0]!.id, advance: () => { now += 31_000; } };
@@ -208,7 +208,12 @@ test.each(["resume", "close"] as const)("retaining a stopped receipt still allow
     expect((await patchPipeline(f.id, { action }, f.h.ports)).error).toBeUndefined();
     expect(observation.row().row_revision).toBeGreaterThan(before.row_revision);
     expect(observation.arrivals()).toBe(1);
-    expect(loadPipelines()[0]!.state).toBe(action === "resume" ? "running" : "closed");
+    const lane = loadPipelines()[0]!;
+    expect(lane.state).toBe(action === "resume" ? "paused" : "closed");
+    if (action === "resume") {
+      expect(lane.resumedAt).toBeString();
+      expect(lane.resumedAt).toBe(lane.runs[0]!.attempts[0]!.suspension?.resumeRequestedAt);
+    }
   } finally { observation.db.close(); }
 });
 

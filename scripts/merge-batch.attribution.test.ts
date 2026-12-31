@@ -2,12 +2,52 @@ import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { report, git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
-import { cleanupBatchFixtures, extendPr, isBatchMerge, isolateBatchGateLocks, fixture, landingFixture, realTests, successfulCommand } from "./merge-batch.fixture";
+import { cleanupBatchFixtures, extendPr, isBatchMerge, isolateBatchGateLocks, fixture, landingFixture, realTests, reorderedNamesakes, successfulCommand } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
 beforeAll(() => { restoreGateLocks = isolateBatchGateLocks(); });
 afterAll(() => restoreGateLocks());
+
+test.each([false, true])("a reordered failure names PR 12 when removal clears its registration (cross-file namesake: %s)", async namesake => {
+  const f = landingFixture("green", realTests);
+  const { file, source } = reorderedNamesakes(f);
+  const other = "original.test.ts";
+  const otherSource = "import { test, expect } from 'bun:test';\ntest('shared invariant', () => expect(false).toBe(true));\n";
+  if (namesake) f.seed(other, otherSource);
+  const bad = f.addPr(12, "order.js", "exports.reversed = true;\n");
+  const healthy = f.addPr(13, file, source + "// Reviewed detector.\n");
+  const detector = namesake ? extendPr(f, 13, { [other]: otherSource + "// Reviewed namesake.\n" }) : healthy;
+  await f.batch.build(`12@${bad},13@${detector}`);
+  const state = await f.batch.gate();
+  expect(state.rows.map(row => [row.number, row.status])).toEqual([[12, "clean"], [13, "clean"]]);
+  expect(state.gated).toBeNull();
+  expect(state.testInventories![0]!.baseline.failures.some(test => test.file === other)).toBe(namesake);
+  expect(state.attributionLog.map(entry => [entry.test.file, entry.test.sourceLine, entry.test.occurrence, entry.prs, entry.removals])).toEqual([
+    [file, 28, 0, [12], [{ removed: [12], outcome: "pass" }, { removed: [13], outcome: "fail" }]],
+  ]);
+}, 60_000);
+
+test("a cross-file failure cannot exempt a held regression with a same-file namesake", async () => {
+  const f = landingFixture("green", realTests);
+  const { file, source } = reorderedNamesakes(f);
+  const other = "original.test.ts";
+  const otherSource = "import { test, expect } from 'bun:test';\ntest('shared invariant', () => expect(false).toBe(true));\n";
+  f.seed(other, otherSource);
+  const reviewed = source.replace("if (require('./order.js').reversed)", "if (true)");
+  const bad = f.addPr(12, file, reviewed);
+  const healthy = f.addPr(13, other, otherSource + "// Reviewed namesake.\n");
+  const built = await f.batch.build(`12@${bad},13@${healthy}`);
+  const removed = await f.batch["testSubject"](built, [file], [12, 13], { [file]: Buffer.from(reviewed).toString("base64") });
+  expect(removed.failures.map(site => [site.sourceLine, site.occurrence])).toEqual([[28, 0]]);
+  expect(removed.passed.map(site => [site.sourceLine, site.occurrence])).toEqual([[11, 1]]);
+  await expect(f.batch.gate()).rejects.toThrow(/Cannot establish attribution for namesakes\.test\.ts > .*shared invariant/);
+  const state = f.batch.read();
+  expect(state.gated).toBeNull();
+  const decision = state.testInventories![0]!.decisions[0]!;
+  expect(decision.preExisting.map(test => test.file)).toEqual([other]);
+  expect(decision.unattributed?.map(entry => [entry.test.file, entry.test.sourceLine])).toEqual([[file, 28]]);
+}, 60_000);
 
 test("PR removal keeps the reviewed regression test when its author is healthy", async () => {
   const f = fixture();

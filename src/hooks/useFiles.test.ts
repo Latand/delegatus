@@ -1371,7 +1371,7 @@ test("a full lane record replaces its summary row while its revision matches the
     const shown = cache.read().pipelines[0]!;
     expect(shown.spec).toBe("Full specification");
     expect(shown.omitted).toBeUndefined();
-    expect(shown.boardRevision).toBeUndefined();
+    expect(shown.boardRevision).toBe("rev-1");
     expect(shown.project).toBe("project-a");
     expect(shown.stateDetail).toBe("Projected detail");
   } finally { cache.dispose(); }

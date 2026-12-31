@@ -402,7 +402,13 @@ for (const length of [60 * 1024, 74_999]) test(`F5: internal output of ${length}
     // The writer's real output must always be accepted by its durable reader.
     expect(() => savePipelines([lane])).not.toThrow();
     expect(result).toEqual({ ok: true });
-    expect(loadPipelines().find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh?.summary).toBe("Fix stage passed.");
+    const saved = loadPipelines().find(row => row.id === lane.id)!;
+    expect(saved.delivery!.pendingPullRequestRefresh).toMatchObject({ summary: "Fix stage passed.", summarySource: "stage-summary" });
+    // A pre-upgrade writer could persist the shorter transcript verbatim.
+    const pending = saved.delivery!.pendingPullRequestRefresh!;
+    delete pending.summarySource;
+    pending.summary = producer.output.slice(0, 60 * 1024);
+    savePipelines([saved]);
     expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
     const restarted = await fixtureCommand(["-e", `
       const { loadPipelines, savePipelines } = await import("@/lib/pipelines/store");

@@ -1293,6 +1293,15 @@ async function captureShots(
           element.style.setProperty("contain", "layout style paint", "important");
         }
       });
+      /* An account's open row hangs over its neighbours by negative margins,
+         which the print drops: the row grew 9 px and the panel's list, now
+         too tall for its fixed height, took a scrollbar. The row keeps the
+         height the screen gave it. */
+      await page.evaluate(() => {
+        for (const element of document.querySelectorAll<HTMLElement>("[data-account-opening]")) {
+          element.style.setProperty("height", `${element.getBoundingClientRect().height}px`, "important");
+        }
+      });
       const halos = await pinGlyphHalosForPrint(page);
       const unmasked = await unmaskRingsForPrint(page);
       if (unmasked.otherMasks.length) process.stdout.write(`${shot.id}: masks left to the render-back check: ${unmasked.otherMasks.join("; ")}\n`);

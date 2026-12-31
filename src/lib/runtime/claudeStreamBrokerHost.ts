@@ -1,3 +1,4 @@
+import { claudeSettingSourceArgs } from "@/lib/agent/spawnPolicy";
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
@@ -16,12 +17,14 @@ import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { statePath } from "@/lib/configDir";
 import { isClaudePrompt } from "@/lib/claudeProtocolUser";
-import { effectiveClaudePermissionMode } from "@/lib/agent/cli";
+import { effectiveClaudePermissionMode, resolveBinary } from "@/lib/agent/cli";
+import { CLAUDE_READ_ONLY_ROLE_ENV, claudeReadOnlyRoleArgs } from "@/lib/agent/readOnlyRole";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import type { ProcessIdentity } from "@/lib/agent/registry";
 import { applyClaudeSpawnPolicy, NATIVE_MULTI_AGENT_TOOLS, viewerMcpTransportForLaunch } from "@/lib/agent/spawnPolicy";
@@ -61,7 +64,7 @@ import {
   StructuredDispatchDeferredError,
   StructuredHostAdoptionCleanupError,
 } from "./engineHost";
-import { attachRuntimeEvents, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
+import { attachRuntimeEvents, HostEventSync, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
 import {
   FileRuntimeEventStore,
   nextRuntimeEventSequence,
@@ -540,6 +543,7 @@ export interface ClaudeStreamBrokerHostOptions {
   operatorDecisionForms?: boolean;
   /** No automatic memory: no shared-memory hook and Claude's auto memory off. */
   cleanMemory?: boolean;
+  startContext?: import("@/lib/agent/startContext").StartContext;
   appendSystemPrompt?: string;
   mcpServers?: string[];
   validateTelegramGrant?: TelegramGrantCheck;
@@ -555,6 +559,8 @@ export interface ClaudeStreamBrokerHostOptions {
   tools?: string[];
   /** Durable guest owner grant. Viewer rechecks live authority on every send. */
   ownerRelayHandoffOnly?: boolean;
+  /** A read-only role held by Claude's permission rules, and where it may write. */
+  readOnlyRole?: { writable: string[] };
   env?: NodeJS.ProcessEnv;
   /** Only the resolved provider account may forward its Anthropic endpoint. */
   providerAccount?: boolean;
@@ -1236,6 +1242,18 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private readonly memoryQueuePath?: string;
   private readonly eventTranscriptPath: string;
   private readonly eventStore: RuntimeEventStore;
+  private readonly eventSync = new HostEventSync(
+    seq => this.eventStore.pendingSync?.(this.identity.sessionId, seq),
+    error => {
+      this.ledgerFailed = true;
+      this.ledgerFailure = error;
+      this.failWithoutLedger(error);
+    },
+    paused => {
+      if (paused) this.child.stdout.pause();
+      else if (!this.stdoutPaused && !this.heldStdoutPaused) this.child.stdout.resume();
+    },
+  );
   private readonly projectLedgerEvent = createEngineHostLedgerProjection();
   private readonly turnSilence: TurnSilence;
   private readonly deliveryLedger: ClaudeDeliveryLedger;
@@ -1572,7 +1590,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         options = { ...options, memoryQueuePath };
       } catch { /* hook installation remains optional */ }
     }
-    const binary = options.binary ?? process.env.LLV_CLAUDE_BINARY ?? "claude";
+    const binary = options.binary ?? process.env.LLV_CLAUDE_BINARY ?? resolveBinary("claude");
     let env: NodeJS.ProcessEnv;
     let auth: ClaudeAuthStatus;
     try {
@@ -1583,6 +1601,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         options.forwardGitHubConfig === true,
         options.providerAccount === true,
       );
+      if (options.readOnlyRole) Object.assign(env, CLAUDE_READ_ONLY_ROLE_ENV);
       auth = options.providerAccount
         ? { loggedIn: true, authMethod: "provider", subscriptionType: null }
         : await (options.readAuthStatus?.() ?? claudeCliAuthStatus(binary, env, options.cwd));
@@ -1629,15 +1648,25 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       "--include-partial-messages", "--replay-user-messages",
       "--permission-prompt-tool", "stdio",
-      "--permission-mode", options.ownerRelayHandoffOnly ? "dontAsk" : effectiveClaudePermissionMode(options),
+      ...(options.readOnlyRole
+        ? claudeReadOnlyRoleArgs({ cwd: options.cwd, writable: options.readOnlyRole.writable, mcpServers: telegram.mcpServers ?? ["viewer"],
+            // Without a named account the CLI uses the default home.
+            accountHome: options.claudeConfigDir ?? path.join(env.HOME || os.homedir(), ".claude") })
+        : ["--permission-mode", options.ownerRelayHandoffOnly ? "dontAsk" : effectiveClaudePermissionMode(options)]),
       ...(options.restricted ? ["--restricted"] : []),
     ];
     const disallowedTools = [
       ...(!options.allowSubagents ? NATIVE_MULTI_AGENT_TOOLS : []),
-      ...(options.readOnly ? ["Edit", "Write", "NotebookEdit"] : []),
+      ...(options.readOnly && !options.readOnlyRole ? ["Edit", "Write", "NotebookEdit"] : []),
       ...(options.operatorDecisionForms ? ["AskUserQuestion", "ExitPlanMode"] : []),
     ];
     if (disallowedTools.length > 0) args.push("--disallowedTools", disallowedTools.join(","));
+    const cleanRepository = options.startContext?.clean ? options.startContext.repository : undefined;
+    if (cleanRepository !== undefined && !options.claudeConfigDir) {
+      relay?.close();
+      options.releaseCleanup?.();
+      throw Error("A clean Claude launch requires the account settings directory");
+    }
     if (options.claudeConfigDir) {
       const profileId = `structured-${crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}`;
       let settings: ReturnType<typeof applyClaudeSpawnPolicy>;
@@ -1645,6 +1674,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         settings = applyClaudeSpawnPolicy(options.claudeConfigDir, {
           allowSubagents: options.allowSubagents,
           cleanMemory: options.cleanMemory,
+          cleanRepository,
           baseSettingsPath: options.spawnPolicyBaseSettingsPath,
           providerAccount: options.providerAccount,
           publicationEnv: options.env ?? process.env,
@@ -1654,6 +1684,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           mcpServers: telegram.mcpServers,
           mcpStatePath: options.mcpStatePath,
           viewerTransport: viewerMcpTransportForLaunch(env),
+          readOnlyRole: options.readOnlyRole,
         });
       } catch (error) { relay?.close(); options.releaseCleanup?.(); throw error; }
       args.push(
@@ -1664,17 +1695,17 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       ...(engineMemoryOff(options) ? { autoMemoryEnabled: false } : {}),
       env: { ...agentPublicationIdentityEnv(options.env ?? process.env), ...(engineMemoryOff(options) ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
     }), "--strict-mcp-config");
-    if (options.providerAccount) args.push("--setting-sources", "");
+    if (!options.readOnlyRole) args.push(...claudeSettingSourceArgs(cleanRepository, options.providerAccount));
     if (resume) args.push("--resume", sessionId);
     else args.push("--session-id", sessionId);
     if (options.model) args.push("--model", options.model);
     if (options.effort) args.push("--effort", options.effort);
     if (options.systemPrompt) args.push("--system-prompt", options.systemPrompt);
-    const appended = [options.cleanMemory ? "" : options.appendSystemPrompt, telegram.unavailable ? TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE : ""].filter(Boolean).join("\n\n");
+    const appended = [options.cleanMemory && !options.startContext ? "" : options.appendSystemPrompt, telegram.unavailable && !options.startContext?.clean ? TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE : ""].filter(Boolean).join("\n\n");
     if (appended) args.push("--append-system-prompt", appended);
     if (options.ownerRelayHandoffOnly) {
       args.push("--tools", "Read", "--allowedTools", "Read(./**),mcp__viewer__send_message_to_orchestrator");
-    } else if (options.tools) args.push("--tools", options.tools.join(","));
+    } else if (options.tools && !options.readOnlyRole) args.push("--tools", options.tools.join(","));
     let child: ChildProcessWithoutNullStreams;
     let initialDeliveries: ClaudeDeliveryState[];
     let stalledTurn: string | undefined;
@@ -1721,6 +1752,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       await host.joinNativePersistence("Claude native startup events could not be persisted before discovery ended");
       host.assertLedgerWritable();
       if (stalledTurn) options.assertCurrent?.();
+      if (host.startup) host.flushStartupEvents(host.startup);
+      await host.eventSync.through();
+      options.assertCurrent?.();
       host.restore(stalledTurn);
       host.reconcileTranscript(options.readTranscript
         ? options.readTranscript(options.cwd, sessionId)
@@ -1728,6 +1762,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       // A turn the current child started during discovery is still running.
       host.emit({ kind: "session-status", status: host.activeTurnId ? "active" : "idle" });
       host.assertLedgerWritable();
+      await host.eventSync.through();
+      options.assertCurrent?.();
       return host;
     } catch (error) {
       try {
@@ -1795,11 +1831,18 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return attachRuntimeEvents(afterSeq, {
       window: () => this.events,
       ledger: () => this.eventStore.load(this.identity.sessionId),
+      sync: this.eventSync,
       subscribers: this.subscribers,
     }, () => this.refillEventWindow());
   }
 
   async send(entry: QueueEntry, _firstDispatch?: import("./engineHost").FirstDispatchEvidence, authorizeDispatch?: () => void,
+    observeTiming?: DeliveryTimingObserver): Promise<DeliveryReceipt> {
+    const receipt = await this.sendInput(entry, authorizeDispatch, observeTiming);
+    return this.eventSync.acknowledge(receipt);
+  }
+
+  private async sendInput(entry: QueueEntry, authorizeDispatch?: () => void,
     observeTiming?: DeliveryTimingObserver): Promise<DeliveryReceipt> {
     const refill = this.dead || this.releasing || this.released ? undefined : this.refillEventWindow();
     if (refill) await refillBeforeSend(refill, "claude");
@@ -2545,6 +2588,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.pendingControls.set(requestId, { resolve: () => resolve(), reject, timer, interruptTurnId: turnRef });
       this.write({ type: "control_request", request_id: requestId, request: { subtype: "interrupt" } });
     });
+    await this.eventSync.through();
   }
 
   /**
@@ -2641,7 +2685,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (compaction.timer) clearTimeout(compaction.timer);
     compaction.timer = null;
     if (outcome instanceof StructuredCompactError) compaction.reject(outcome);
-    else compaction.resolve(outcome);
+    else void this.eventSync.acknowledge(outcome).then(compaction.resolve, compaction.reject);
   }
 
   /** Every compaction still awaiting evidence, settled with one verdict. A
@@ -2676,18 +2720,21 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         response: { subtype: "success", request_id: attentionRef, response: answer },
       });
     });
+    await this.eventSync.through();
   }
 
-  async health(): Promise<HostState> { return this.currentState(); }
+  async health(): Promise<HostState> { return this.eventSync.acknowledge(this.currentState()); }
 
   /** The canonical phrase of the terminal CLI exit this child reported, when
       it reported one (#1071). Callers use it as the failure reason a launch
       receipt carries, so the operator sees why a resubmit is needed. */
   terminalExitReason(): string | null { return this.terminalExit; }
 
+  pendingEventSync(): Promise<void> | undefined { return this.eventSync.through(); }
+
   onStateChange(listener: (state: HostState) => void): () => void {
     this.stateListeners.add(listener);
-    listener(this.currentState());
+    this.eventSync.publishState(this.stateListeners, this.currentState(), listener);
     return () => this.stateListeners.delete(listener);
   }
 
@@ -2704,7 +2751,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   async release(): Promise<void> {
     this.turnSilence.stop();
-    if (this.released) { await this.joinNativePersistence(); return; }
+    if (this.released) { await this.joinNativePersistence(); return this.eventSync.through(); }
     if (!this.releasePromise) {
       const attempt = this.releaseAndReap();
       this.releasePromise = attempt;
@@ -2714,6 +2761,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     await this.releasePromise;
     await this.joinNativePersistence();
+    await this.eventSync.through();
   }
 
   private async joinNativePersistence(timeout = "Claude native persistence cleanup could not be confirmed"): Promise<void> {
@@ -2771,7 +2819,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return { activeTurnRef: this.activeTurnId, pendingAttention: [...this.attentions.keys()], eventCursor: this.cursor,
       nativeTurnId: this.activeTurnId ? this.agentStateNativePromptId : null, startedAt: this.agentStateTurnStartedAt,
       lastActivityAt: this.turnSilence?.activityAtFor(this.activeTurnId),
-      terminalPending: this.nativeBoundaryPending > 0,
+      terminalPending: this.nativeBoundaryPending > 0 || this.eventSync.waiting,
       deliveredNativeTurnId: this.agentStateDeliveredNativePromptId,
       attentionUnverified: [...this.attentions.values()].some(request => !this.agentStateLiveAttentions.has(request)) };
   }
@@ -3145,6 +3193,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private publishEvent(event: RuntimeEvent, persisted: RuntimeEvent): void {
+    this.eventSync.appended(persisted.seq);
     this.cursor = persisted.seq;
     this.observeStartupWrite(persisted);
     if (event.kind === "turn-ended") this.durableWindowTurns.delete(event.turnId);
@@ -3260,7 +3309,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (Buffer.byteLength(this.stdoutBuffer) > MAX_LINE_BYTES) this.fail(new Error("Claude emitted an oversized JSONL frame"));
     if (this.stdoutPaused && !this.dead && !this.released) {
       this.stdoutPaused = false;
-      this.child.stdout.resume();
+      if (!this.eventSync.inputPaused) this.child.stdout.resume();
     }
   }
 
@@ -3948,7 +3997,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private resumeHeldStdout(): void {
     if (!this.heldStdoutPaused || this.dead || this.released || this.releasing) return;
     this.heldStdoutPaused = false;
-    this.child.stdout.resume();
+    if (!this.eventSync.inputPaused) this.child.stdout.resume();
     this.acceptStdout("");
   }
 
@@ -4417,8 +4466,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private notifyStateListeners(): void {
-    const state = this.currentState();
-    for (const listener of this.stateListeners) listener(state);
+    this.eventSync.publishState(this.stateListeners, this.currentState());
   }
 }
 

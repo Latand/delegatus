@@ -154,8 +154,8 @@ export function accountProjectRows(
   engine: BindingEngine,
   accountId: string,
   bindings: readonly AccountProjectBinding[],
-  displayNames: Readonly<Record<string, string>> = {},
+  label: (project: string) => string,
 ): { project: string; displayName: string }[] {
   return projectsForAccount(engine, accountId, bindings)
-    .map((project) => ({ project, displayName: displayNames[project] ?? project }));
+    .map((project) => ({ project, displayName: label(project) }));
 }

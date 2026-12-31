@@ -160,6 +160,8 @@ test("a journal written before this column migrates on open and keeps its receip
   before.close();
   /* The shape a runtime host released before this repair leaves behind. */
   const legacy = new Database(filename);
+  // That release had no index over the column, and SQLite keeps an indexed one.
+  legacy.exec("DROP INDEX operations_projection_pending");
   legacy.exec("ALTER TABLE operations DROP COLUMN projection_pending");
   legacy.close();
 

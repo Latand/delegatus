@@ -531,6 +531,39 @@ function messageRows(host: HTMLElement) {
   });
 }
 
+test("unsettled and failed sends precede newer transcript rows without a local submission to join", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const { publishUnconfirmedDeliveries } = await import("./conversation/unconfirmedDeliveries");
+  const at = Date.parse("2026-12-25T08:19:55Z");
+  publishUnconfirmedDeliveries(CARD, [{
+    operationId: "restored", key: "missing-local", text: "Restored request", at: new Date(at + 1500).toISOString(),
+    status: "Checking", retry: null, discard: null, failure: null,
+  }]);
+  serveProvenance({});
+  lines = [
+    codexAgentLine(new Date(at - 1000).toISOString(), "Before restart"),
+    codexAgentLine(new Date(at + 1000).toISOString(), "After restart"),
+    codexUserLine(new Date(at + 3000).toISOString(), "Later question"),
+  ];
+  enqueueOutbox(CARD, { id: "waiting", text: "First request", images: 0, at });
+  updateOutbox(CARD, "waiting", { state: "delivering", operationId: "pending-send" });
+  enqueueOutbox(CARD, { id: "failed", text: "Second request", images: 0, at: at + 2000 });
+  updateOutbox(CARD, "failed", { state: "failed", error: "refused" });
+  try {
+    await settle(() => root.render(surface()));
+    const words = host.textContent!;
+    const positions = ["Before restart", "First request", "After restart", "Restored request", "Second request", "Later question"]
+      .map(text => words.indexOf(text));
+    expect(positions).not.toContain(-1);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+  } finally {
+    await settle(() => root.unmount());
+    publishUnconfirmedDeliveries(CARD, []);
+  }
+});
+
 test("a lost acknowledgement keeps its one row, and the transcript's record lands in it", async () => {
   /* Round-4 P1. The submission whose acknowledgement never came back was
      excluded from echo binding, so when the transcript's own record of the

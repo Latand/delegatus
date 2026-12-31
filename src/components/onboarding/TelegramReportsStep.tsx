@@ -111,7 +111,9 @@ function TelegramReportsBody({ project, bot, numbered, actionRef, onSaved }: Ste
   const connected = status?.connected === true;
   const members = status?.chats.filter((chat) => chat.member) ?? [];
   const postable = members.filter((chat) => chat.postable && chat.alias);
-  const notYet = members.filter((chat) => !(chat.postable && chat.alias));
+  /* A private chat agents may write to by default needs no switching on; it
+     becomes a destination by its id, in the field above. */
+  const notYet = members.filter((chat) => !(chat.postable && (chat.alias || chat.type === "private")));
   const inUse = settings && status ? destinationInUse(settings) : null;
   /* Settings read and nothing chosen: no chat receives reports yet. */
   const notReporting = settings !== null && status !== null && inUse === null;

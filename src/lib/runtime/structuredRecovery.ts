@@ -325,7 +325,7 @@ export class StructuredRecoverySynchronizingError extends Error {
     The caller holds its message and retries. */
 export class StructuredOrphanGraceError extends Error {
   /** When the wait is asked again: its end where it is bounded. */
-  constructor(detail: string, readonly until: number | null = null) {
+  constructor(detail: string, readonly until: number | null = null, readonly protectedSeat = false) {
     super(detail);
     this.name = "StructuredOrphanGraceError";
   }
@@ -339,7 +339,7 @@ export class StructuredOrphanGraceError extends Error {
 export class StructuredOrphanStopRefusedError extends Error {
   readonly until: number;
   readonly holding: boolean;
-  constructor(detail: string, until: number, holding: boolean) {
+  constructor(detail: string, until: number, holding: boolean, readonly protectedSeat = false) {
     super(holding
       ? `the orphaned host could not be stopped (${detail}); the send is held until ${new Date(until).toISOString()} and the seat is alerted`
       : `the orphaned host could not be stopped (${detail}); its seat is alerted to stop or rotate it`);
@@ -347,6 +347,12 @@ export class StructuredOrphanStopRefusedError extends Error {
     this.until = until;
     this.holding = holding;
   }
+}
+
+/** Only recovery can attest to the seat guard and its retry window. */
+export function waitingForOrchestrator(error: unknown): boolean {
+  return (error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError && error.holding)
+    && error.protectedSeat && error.until !== null && Date.now() < error.until;
 }
 
 class StructuredRecoverySupersededError extends Error {
@@ -727,7 +733,7 @@ async function recoverCandidate(
           if (claim?.structuredHost && claim.claimOwner) {
             let host: CodexAppServerHost | undefined;
             const releaseConnection = async () => {
-              host?.detachForViewerRestart();
+              await host?.detachForViewerRestart();
               await registry.deliveryWriteOrBusy({ label: "registry.release-startup-reconnect" },
                 () => registry.releaseStructuredHostClaim(current!.key, claim.claimOwner!, claim.claimEpoch));
             };
@@ -740,6 +746,7 @@ async function recoverCandidate(
               authorize();
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
+                startContext: current.spec.launchProfile?.startContext,
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",
                 ...(current.spec.launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
@@ -814,7 +821,7 @@ async function recoverCandidate(
           assertRestartCutEvidenceDecided(orphanKey);
         },
       }, dependencies.orphanStop);
-      if (stop.state === "grace") throw new StructuredOrphanGraceError(stop.detail, stop.until);
+      if (stop.state === "grace") throw new StructuredOrphanGraceError(stop.detail, stop.until, stop.protectedSeat);
       if (stop.state === "refused") {
         const holding = now() < stop.until;
         /* The seat hears of it once, when the refusal is first seen, and again
@@ -827,7 +834,7 @@ async function recoverCandidate(
             console.error("[structured recovery] orphaned host alarm publication deferred", { key: sessionKeyId(orphanKey), error: String(error) });
           }
         }
-        throw new StructuredOrphanStopRefusedError(stop.detail, stop.until, holding);
+        throw new StructuredOrphanStopRefusedError(stop.detail, stop.until, holding, stop.protectedSeat);
       }
       await assertOwnership();
       current = candidateFor(registry, request, Boolean(ownership), park);

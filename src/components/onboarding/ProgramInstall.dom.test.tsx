@@ -285,7 +285,7 @@ test.each([
   expect(starts(host)).toEqual([]);
   expect(host.querySelector("[data-onboarding-install-source]")).toBeNull();
   expect(Array.from(host.querySelectorAll("[data-onboarding-install-command]")).map(said)).toEqual([
-    "curl -fsSL https://claude.ai/install.sh | bash", "curl -fsSL https://chatgpt.com/codex/install.sh | sh", "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+    "curl -fsSL https://claude.ai/install.sh | bash", "curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0", "curl -fsSL https://antigravity.google/cli/install.sh | bash",
   ]);
   expect(said(host.querySelector("[data-onboarding-recheck-hint]"))).toBe(`Paste a program's command into Terminal on ${machine}, then press Check again.`);
   expect(said(host.querySelector("[data-onboarding-accounts-lead]"))).toBe("Agents run through the programs below, on your own subscriptions. One signed-in account is enough to start.");

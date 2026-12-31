@@ -1,0 +1,426 @@
+{
+  "design": "docs/design/board-cold-load-summary.md",
+  "base": "0001db4080",
+  "input": "Synthetic snapshot with prepared registry indexes, 7000 tasks, 250 lanes and 1000 conversations. SHA-256 prefixes of state and registry are 6a6817eec430 and b53f7d852b76.",
+  "conditions": "Two cores shared by server and browser. Ukrainian. Empty browser cache for each open. Each pair alternates which build opens first. Only the measured server runs. Phone 390x844 with CPU throttled fourfold. Wi-Fi 5 MB/s and 20 ms, slow 200 kB/s and 150 ms. Desktop 1440x900 unthrottled.",
+  "unit": "Milliseconds unless specified. Each triple gives minimum, median and maximum.",
+  "initialBytes": {
+    "base": {
+      "js": 6545141,
+      "css": 453646,
+      "gz": 1927404
+    },
+    "en": {
+      "js": 1191294,
+      "css": 454556,
+      "gz": 420226
+    },
+    "uk": {
+      "js": 1465486,
+      "css": 454556,
+      "gz": 458909
+    }
+  },
+  "load1": [
+    7.88,
+    12.3,
+    14.61
+  ],
+  "wifi": {
+    "main": {
+      "n": 5,
+      "page": [
+        579,
+        627,
+        714
+      ],
+      "start": [
+        1119,
+        1221,
+        1779
+      ],
+      "wait": [
+        19,
+        24,
+        103
+      ],
+      "transfer": [
+        512,
+        527,
+        562
+      ],
+      "parse": [
+        74,
+        83,
+        90
+      ],
+      "draw": [
+        1205,
+        1308,
+        1623
+      ],
+      "paintMs": [
+        3519,
+        3843,
+        4574
+      ],
+      "dashboard": [
+        3463,
+        3794,
+        4512
+      ],
+      "fullMs": [
+        3463,
+        3794,
+        4512
+      ],
+      "wireBytes": [
+        2339983,
+        2339983,
+        2339983
+      ],
+      "decodedBytes": [
+        9458250,
+        9458250,
+        9458250
+      ],
+      "summaryBytes": [
+        2339983,
+        2339983,
+        2339983
+      ],
+      "summaryRaw": [
+        9458250,
+        9458250,
+        9458250
+      ],
+      "staticBytes": [
+        1887740,
+        1887740,
+        1887740
+      ],
+      "cards": [
+        65,
+        65,
+        65
+      ],
+      "scrollX": [
+        390,
+        390,
+        390
+      ]
+    },
+    "branch": {
+      "n": 5,
+      "page": [
+        403,
+        437,
+        497
+      ],
+      "start": [
+        22,
+        102,
+        166
+      ],
+      "wait": [
+        309,
+        313,
+        377
+      ],
+      "transfer": [
+        1,
+        2,
+        4
+      ],
+      "parse": [
+        0,
+        0,
+        0.5
+      ],
+      "draw": [
+        749,
+        904.5,
+        1026
+      ],
+      "paintMs": [
+        1558,
+        1663,
+        2027
+      ],
+      "dashboard": [
+        2759,
+        3274,
+        4106
+      ],
+      "fullMs": [
+        3143,
+        3879,
+        5054
+      ],
+      "wireBytes": [
+        873,
+        873,
+        873
+      ],
+      "decodedBytes": [
+        2178,
+        2178,
+        2178
+      ],
+      "summaryBytes": [
+        1456378,
+        1456378,
+        1456380
+      ],
+      "summaryRaw": [
+        7426348,
+        7426348,
+        7426348
+      ],
+      "staticBytes": [
+        1324647,
+        1324647,
+        1324647
+      ],
+      "cards": [
+        65,
+        65,
+        65
+      ],
+      "scrollX": [
+        390,
+        390,
+        390
+      ],
+      "sameFirstNine": 5
+    }
+  },
+  "slow": {
+    "main": {
+      "n": 5,
+      "page": [
+        9890,
+        9905,
+        9935
+      ],
+      "start": [
+        981,
+        1154,
+        1298
+      ],
+      "wait": [
+        128,
+        263,
+        348
+      ],
+      "transfer": [
+        11797,
+        11819,
+        12014
+      ],
+      "parse": [
+        55,
+        58,
+        88
+      ],
+      "draw": [
+        1265,
+        1308,
+        1529
+      ],
+      "paintMs": [
+        24349,
+        24665,
+        24711
+      ],
+      "dashboard": [
+        24282,
+        24606,
+        24661
+      ],
+      "fullMs": [
+        24282,
+        24606,
+        24661
+      ],
+      "wireBytes": [
+        2339832,
+        2339983,
+        2340004
+      ],
+      "decodedBytes": [
+        9457495,
+        9458250,
+        9458250
+      ],
+      "summaryBytes": [
+        2339832,
+        2339983,
+        2340004
+      ],
+      "summaryRaw": [
+        9457495,
+        9458250,
+        9458250
+      ],
+      "staticBytes": [
+        1887740,
+        1887740,
+        1887740
+      ],
+      "cards": [
+        65,
+        65,
+        65
+      ],
+      "scrollX": [
+        390,
+        390,
+        390
+      ]
+    },
+    "branch": {
+      "n": 5,
+      "page": [
+        1549,
+        1564,
+        1708
+      ],
+      "start": [
+        212,
+        261,
+        293
+      ],
+      "wait": [
+        120,
+        397,
+        506
+      ],
+      "transfer": [
+        38,
+        46,
+        167
+      ],
+      "parse": [
+        0,
+        0,
+        0.1
+      ],
+      "draw": [
+        31,
+        44,
+        80
+      ],
+      "paintMs": [
+        1957,
+        2448,
+        2599
+      ],
+      "dashboard": [
+        16831,
+        16884,
+        17452
+      ],
+      "fullMs": [
+        17545,
+        17852,
+        18585
+      ],
+      "wireBytes": [
+        873,
+        873,
+        873
+      ],
+      "decodedBytes": [
+        2178,
+        2178,
+        2178
+      ],
+      "summaryBytes": [
+        1456377,
+        1456379,
+        1456452
+      ],
+      "summaryRaw": [
+        7426348,
+        7426348,
+        7426348
+      ],
+      "staticBytes": [
+        1324647,
+        1324647,
+        1324647
+      ],
+      "cards": [
+        65,
+        65,
+        65
+      ],
+      "scrollX": [
+        390,
+        390,
+        390
+      ],
+      "sameFirstNine": 5
+    }
+  },
+  "desk": {
+    "main": {
+      "n": 13,
+      "paintMs": [
+        1651,
+        1921,
+        5379
+      ],
+      "talkMs": [
+        213,
+        261,
+        961
+      ]
+    },
+    "branch": {
+      "n": 13,
+      "paintMs": [
+        1435,
+        1965,
+        3732
+      ],
+      "talkMs": [
+        232,
+        359,
+        728
+      ]
+    }
+  },
+  "immediate": {
+    "main": {
+      "n": 15,
+      "paintMs": [
+        1703,
+        1935,
+        2685
+      ],
+      "talkMs": [
+        307,
+        754,
+        1953
+      ]
+    },
+    "branch": {
+      "n": 15,
+      "paintMs": [
+        1438,
+        1864,
+        5263
+      ],
+      "talkMs": [
+        320,
+        819,
+        1813
+      ]
+    }
+  },
+  "measuredUTC": "2026-12-25 09:33:31 to 09:49:50",
+  "scope": "Cold browser with warm server. Branch figures include on-demand conversation code and the owner phone read. Paint is estimated after a frame and a task. Initial gzip includes styles and the selected language. JS and CSS are unpacked bytes.",
+  "desktopOpensWithViewScriptsBeforeOpen": 0
+}

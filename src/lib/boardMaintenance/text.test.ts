@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { resolveSpawnRole, roleSpawnPrompt, SPAWN_COMPLETION } from "@/lib/roles/registry";
 import { claim, sandbox, NOW } from "./testFixture";
 import { maintenanceBrief, maintenanceCardText, parseMaintenanceReport, maintenanceItemLabel } from "./text";
 let held: ReturnType<typeof sandbox>;
@@ -11,9 +12,14 @@ test("brief reads previous card summary, changes, questions and left-alone evide
   for (const phrase of ["Earlier summary", "assigned → inbox", "Choose | keep | split", "open lane"]) expect(brief).toContain(phrase);
   expect(maintenanceBrief({ ...params, previous: null })).toContain("No earlier run");
 });
-for (const mergeOnReview of [true, false]) test(`production brief preserves Done with mergeOnReview ${mergeOnReview ? "on" : "off"}`, () => {
+for (const mergeOnReview of [true, false]) test(`maintainer spawn delivers the project brief with mergeOnReview ${mergeOnReview ? "on" : "off"}`, () => {
   held = sandbox();
   const brief = maintenanceBrief({ run: claim(), previous: null, previousCardText: null, seatTaskIds: [], productionLine: "deployment unread", mergeOnReview, evidence: [], openCount: 0, now: NOW });
+  const role = resolveSpawnRole({ role: "maintainer" });
+  if (!role.ok) throw new Error(role.error);
+  if (!role.value) throw new Error("Missing maintainer role");
+  const prompt = roleSpawnPrompt(role.value, brief);
+  expect(prompt).toBe([role.value.scaffold, brief, SPAWN_COMPLETION].join("\n\n"));
   const production = brief.split("\n").find(line => line.startsWith("Production:"))!;
   expect(production).toContain(`Project mergeOnReview: ${mergeOnReview ? "on" : "off"}`);
   expect(production).toContain(mergeOnReview ? "all pull requests merged means Done" : "an open task in a project that ships by deploy stays open");
@@ -37,6 +43,8 @@ test("card texts for both locales and states, item label bounded", () => {
   held = sandbox(); const run = claim();
   expect(maintenanceCardText("uk", run, "UTC")).toContain("30.09 12:00 · Обслуговування дошки");
   expect(maintenanceCardText("en", run, "UTC")).toContain("Board maintenance");
+  expect(maintenanceCardText("uk", run, "UTC")).toContain("фіксує прогрес і встановлює дати для решти роботи");
+  expect(maintenanceCardText("en", run, "UTC")).toContain("records progress and sets dates for remaining work");
   const done = { ...run, state: "succeeded" as const, endedAt: run.claimedAt };
   expect(maintenanceCardText("uk", done)).toContain("Нічого не потребує"); expect(maintenanceCardText("en", done)).toContain("Done");
   const failed = { ...run, state: "failed" as const, failure: { kind: "no-account" as const, detail: "fixture" } };
