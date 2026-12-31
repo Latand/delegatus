@@ -122,10 +122,8 @@ export function createWorkspaceFilesResponder(
       vary: "cookie, authorization, accept-encoding",
       etag: entry.etag,
     });
-    for (const name of ["x-llv-files-generation", "x-llv-files-target-generation", "x-llv-files-built"]) {
-      const value = source.headers.get(name);
-      if (value) responseHeaders.set(name, value);
-    }
+    // Only the projected ETag validates this board. Installation generation
+    // and build counters can advance for changes outside the workspace.
     // Only the two known cap names and cache states pass; nothing else from the
     // scanner's diagnostics reaches a member's response.
     const reported = source.headers.get("x-llv-files-warning");

@@ -8,7 +8,7 @@ import { PIPELINES_CHANGED_EVENT, PIPELINES_PATCHED_EVENT } from "@/components/p
 import { SESSION_TITLES_CHANGED_EVENT } from "@/components/session/sessionTitleApi";
 import { TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
-import { readTeamAuthority, refreshTeamView, sameReader, subscribeTeamAuthority } from "@/components/team/teamClient";
+import { ownerReadsWithheld, readTeamAuthority, refreshTeamView, sameReader, subscribeTeamAuthority, useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { readConfirmedWorkspaces, readWorkspacesAsked, refreshWorkspaces, subscribeConfirmedWorkspaces, workspacesOvertaken } from "@/components/team/workspacesClient";
 import { noteServedReader } from "@/lib/client/readerEvidence";
 import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
@@ -36,6 +36,13 @@ import { getRuntimeBus, isRuntimeUiEnabled, type RuntimeFrame } from "./runtimeB
 
 /** The universal fallback cadence — also the only source for legacy sessions. */
 const POLL_MS = 10_000;
+// A member's session stream excludes installation-wide files.revision events.
+// Two conditional reads fit inside five seconds even if one sees a stale build.
+const MEMBER_POLL_MS = 1_500;
+function memberBoard() {
+  const { view, signInRequired } = readTeamAuthority();
+  return !signInRequired && view?.mode === "team" && view.me?.role === "member";
+}
 /** How many full task records, and separately lanes, an opened card keeps. */
 export const HYDRATED_LIMIT = 32;
 
@@ -2614,10 +2621,11 @@ export function boardPresenceUrl(project: string): string {
 }
 
 export function useFiles(project?: string | null, pinnedPath?: string | null): FilesData {
+  const withheld = useOwnerReadsWithheld();
   // Catalog requests remain global. Presence has its own cheap HEAD heartbeat
   // because a quiet live runtime stream performs no recurring catalog GET.
   useEffect(() => {
-    if (!project) return;
+    if (!project || withheld) return;
     const controller = new AbortController();
     const heartbeat = () => {
       if (documentHidden()) return;
@@ -2631,7 +2639,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       clearInterval(timer);
       document.removeEventListener("visibilitychange", heartbeat);
     };
-  }, [project]);
+  }, [project, withheld]);
   const [data, setData] = useState<FilesData>(() => filesClientCache.readScope(pinnedPath));
   const requestScope = filesApiUrl(undefined, pinnedPath);
   // A pin changes the subscription scope, while runtime turn settlements
@@ -2718,7 +2726,8 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
            was restored; after that this has long settled. */
         await snapshotRestore;
         if (!alive) return true;
-        await cache.revalidate(pinnedPath, revision, inflight.signal);
+        const signal = memberBoard() ? AbortSignal.any([inflight.signal, AbortSignal.timeout(4_000)]) : inflight.signal;
+        await cache.revalidate(pinnedPath, revision, signal);
         persistAfterFirstLoad();
         return true;
       } catch {
@@ -2767,7 +2776,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
        durable events, so live views separately read write-free health every 10s.
        Degraded connections keep the existing full-catalog fallback poll. */
     let timer: ReturnType<typeof setInterval> | null = null;
-    let mode: "poll" | "live" | null = null;
+    let mode: "poll" | "live" | "member" | null = null;
     let lastPollAt = 0;
     let healthController: AbortController | null = null;
     const healthTick = async () => {
@@ -2775,6 +2784,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       // Queue settlement can leave the catalog revision unchanged. Reuse the
       // existing health cadence for bounded ID readback on quiet live boards.
       void cache.reconcileCreations(true);
+      if (ownerReadsWithheld()) return;
       const controller = new AbortController();
       healthController = controller;
       const timeout = setTimeout(() => controller.abort(), POLL_MS);
@@ -2785,18 +2795,26 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
         if (healthController === controller) healthController = null;
       }
     };
+    let memberReading = false;
+    const pollMember = () => {
+      if (!alive || !memberBoard() || memberReading || documentHidden()) return;
+      memberReading = true;
+      void load().finally(() => { memberReading = false; });
+    };
     const pollTick = () => {
       const now = Date.now();
       if (documentHidden() && now - lastPollAt < HIDDEN_POLL_MS) return;
       lastPollAt = now;
       void load();
     };
-    const setCadence = (next: "poll" | "live") => {
+    const setCadence = (connection = bus?.getState().connection) => {
+      const next = memberBoard() ? "member" : connection ? filesPollCadence(connection) : "poll";
       if (next === mode) return;
       mode = next;
       if (timer) clearInterval(timer);
       healthController?.abort();
-      timer = setInterval(next === "poll" ? pollTick : () => { void healthTick(); }, POLL_MS);
+      timer = next === "member" ? setInterval(pollMember, MEMBER_POLL_MS)
+        : setInterval(next === "poll" ? pollTick : () => { void healthTick(); }, POLL_MS);
     };
 
     /* Flow, workflow and task mutations refresh out of band: strips and
@@ -2819,6 +2837,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
     // read, even when the runtime is live and emits no new files revision.
     let authoritySignature = browserCreationAuthority()?.signature;
     const onAuthorityChanged = () => {
+      setCadence();
       const next = browserCreationAuthority()?.signature;
       if (next === authoritySignature) return;
       authoritySignature = next;
@@ -2860,7 +2879,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
     if (bus) {
       const applyConnection = (frame?: RuntimeFrame) => {
         const runtime = bus.getState();
-        setCadence(filesPollCadence(runtime.connection));
+        setCadence(runtime.connection);
         // Session turn events carry status independently of files.revision and
         // its coalesced inventory scan. Every useFiles surface sees this frame.
         if (projectStatus.updateRuntime(runtime, frame)) publishBackgroundData(cache.readScope(pinnedPath));
@@ -2869,6 +2888,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       unsubBus = bus.subscribe(applyConnection);
       scheduleExpiry();
       unsubFiles = bus.subscribeFilesRevision((revision) => {
+        if (memberBoard()) return;
         pendingRevision = pendingRevision === null ? revision : Math.max(pendingRevision, revision);
         /* Hidden desktop: a throttle, not a debounce — a busy board must not
            postpone the read forever, and the first revision's read carries
@@ -2877,7 +2897,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
         else if (!revisionTimer && !revisionHydrating) scheduleRevisionHydration(HIDDEN_REVISION_COALESCE_MS);
       });
     } else {
-      setCadence("poll");
+      setCadence();
     }
 
     const onVisibility = () => {
@@ -2907,8 +2927,9 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       if (owedWhileHidden) {
         owedWhileHidden = false;
         void load();
-      }
+      } else pollMember();
     };
+    window.addEventListener("online", pollMember);
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
@@ -2916,6 +2937,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       if (expiryTimer !== undefined) clearTimeout(expiryTimer);
       publisher.dispose();
       if (publisherRef.current === publisher) publisherRef.current = null;
+      window.removeEventListener("online", pollMember);
       document.removeEventListener("visibilitychange", onVisibility);
       inflight.abort();
       healthController?.abort();

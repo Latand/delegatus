@@ -39,7 +39,8 @@ test("scoped validators avoid decoding unchanged operator JSON and leave the enc
     expect(request.headers.has("x-llv-board-protocol")).toBe(false);
     expect(request.headers.has("accept-encoding")).toBe(false);
     if (validator === sourceEtag) return new Response(null, { status: 304, headers: { etag: sourceEtag } });
-    const response = Response.json(board, { headers: { etag: sourceEtag } });
+    const response = Response.json(board, { headers: { etag: sourceEtag,
+      "x-llv-files-built": "epoch.7.9", "x-llv-files-generation": "7", "x-llv-files-target-generation": "8" } });
     const decode = response.json.bind(response);
     response.json = () => { parses++; return decode(); };
     return response;
@@ -66,6 +67,10 @@ test("scoped validators avoid decoding unchanged operator JSON and leave the enc
   const third = await respond(request(etag), scope, after);
   // Changes outside this member's projection still validate as unchanged.
   expect(third.status).toBe(304);
+  for (const response of [first, third]) {
+    expect(response.headers.get("etag")).toBe(etag);
+    for (const header of ["built", "generation", "target-generation"]) expect(response.headers.has("x-llv-files-" + header)).toBe(false);
+  }
   expect(parses).toBe(2);
 });
 

@@ -44,6 +44,16 @@ function subscribe(listener: () => void): () => void {
 export const subscribeTeamAuthority = subscribe;
 export const readTeamAuthority = () => state;
 
+/** Installation reads wait until this page knows its reader. */
+export function ownerReadsWithheld(): boolean {
+  const { view, signInRequired } = state;
+  return signInRequired || !(view?.mode === "solo" || view?.me?.role === "owner");
+}
+
+export function useOwnerReadsWithheld(): boolean {
+  return useSyncExternalStore(subscribe, ownerReadsWithheld, () => true);
+}
+
 /** Whether a 200 is an answer: solo, or a team that names its caller. */
 function usableTeamView(value: unknown): value is TeamView {
   const view = value as Partial<TeamView> | null;

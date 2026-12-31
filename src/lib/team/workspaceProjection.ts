@@ -59,6 +59,8 @@ export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, 
   scope = latest ?? { ...scope, access: () => "none" };
   return {
     ...snapshot,
+    // A reconnect must not reveal changes to boards outside this scope.
+    filesRevision: 0,
     sessions: snapshot.sessions.filter(row => admitted.has(row.conversationId)),
     attentions: snapshot.attentions.filter(row => admitted.has(row.conversationId)),
     recentOperations: snapshot.recentOperations.filter(row => admitted.has(row.conversationId)),

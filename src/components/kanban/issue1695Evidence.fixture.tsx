@@ -93,7 +93,7 @@ import { diffBoard } from "@/lib/boardDelta";
 import { RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import { prototypeReviewSummary, prototypeRoundsSuperseded } from "@/lib/prototypeReview/model";
 import type { PrototypeAnswer, PrototypeQuestion, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeMediaView, PrototypeReviewSummary, PrototypeRoundView } from "@/lib/prototypeReview/types";
-import { fireTasksChanged } from "@/components/tasks/taskApi";
+import { createTask, fireTasksChanged, updateTask } from "@/components/tasks/taskApi";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import { TaskSpendMarks } from "./TaskSpend";
 import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
@@ -135,6 +135,14 @@ import { readObstacles } from "@/components/soundCaptionPlacement";
  */
 
 const SCENARIO = new URLSearchParams(location.search).get("scenario");
+const liveBoard = SCENARIO === "workspace-live" ? { requests: [] as string[], createTask, updateTask,
+  connection: () => getRuntimeBus().getState().connection } : null;
+if (liveBoard) {
+  Object.assign(window, { liveBoard });
+  if (new URLSearchParams(location.search).has("mux")) {
+    document.head.append(Object.assign(document.createElement("meta"), { name: "llv-stream-mux", content: "1" }));
+  }
+}
 const COMPOSER_ISOLATION = SCENARIO === "composer-isolation";
 const PROJECT_DERIVATION = SCENARIO === "project-derivation" || COMPOSER_ISOLATION;
 const OVERVIEW_PERFORMANCE = SCENARIO === "overview-performance";
@@ -3770,6 +3778,7 @@ if (PROJECT_DERIVATION) Object.assign(window, {
 class QuietEventSource {
   onerror: ((event: Event) => void) | null = null;
   constructor(url: string | URL) {
+    liveBoard?.requests.push(String(url));
     if (String(url).startsWith("/api/logs/stream")) setTimeout(() => this.onerror?.(new Event("error")), 0);
   }
   addEventListener() {}
@@ -5081,6 +5090,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (answer) return answer;
   }
   const url = new URL(String(input), location.origin);
+  if (liveBoard) {
+    liveBoard.requests.push(url.pathname + url.search);
+    if (["/api/files", "/api/team", "/api/team/workspaces"].includes(url.pathname)
+      || (url.pathname.startsWith("/api/tasks") && ["POST", "PATCH"].includes(init?.method ?? ""))) return serverFetch(input, init);
+  }
   if (url.pathname === "/api/activity/year") return serverFetch(input, init);
   if (CLOUD_PAIR && (url.pathname === "/api/logs" || url.pathname.endsWith("/transcript"))) return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")
@@ -6372,6 +6386,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       staleSince: null,
     });
   }
+  if (url.pathname === "/api/team") return json({ mode: "solo", me: null, members: [] });
   return json({}, 404);
 }) as typeof fetch;
 

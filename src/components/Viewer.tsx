@@ -108,7 +108,7 @@ import { SidebarRestoreContext } from "./navigation/SidebarRestore";
 import { SIDEBAR_HIDDEN_STORAGE_KEY, useStoredChoice } from "./navigation/storedChoice";
 import { writeProjectPresentation } from "./projectActions/presentationClient";
 import type { ProjectRowActions } from "./projectActions/rights";
-import { useTeamView } from "./team/teamClient";
+import { useOwnerReadsWithheld, useTeamView } from "./team/teamClient";
 import { WorkspaceDot, type WorkspaceRailState } from "./team/WorkspaceSwitch";
 import { ALL_WORKSPACES, desktopWorkspace, effectiveWorkspace, followSelection, workspaceScope } from "./team/workspaceFilter";
 import { placeProject, useStoredWorkspace, useWorkspaces } from "./team/workspacesClient";
@@ -298,7 +298,8 @@ function ViewerApp() {
   /* The one presence publisher for the whole app: it reads the shared view bus
      that the board/scheme/mobile components report into and ships an ephemeral
      per-tab snapshot to the server. Renders nothing. */
-  const reloadTo = useViewPresence();
+  const ownerReads = !useOwnerReadsWithheld();
+  const reloadTo = useViewPresence(ownerReads);
   /* The interface language is the operator's, and agents write reports and
      board task text in it, so the server learns it from here once per load
      (docs/design/orchestrator-reports.md §4.2). */
@@ -927,7 +928,7 @@ function ViewerApp() {
      least one, the rail, the phone's project sheet and the Overview show the
      chosen workspace's projects. Nothing else is filtered. Without one, none
      of them receives anything and each draws what it always drew. */
-  const teamView = useTeamView({ load: false });
+  const teamView = useTeamView();
   const workspacesView = useWorkspaces({ enabled: teamView?.mode === "team" });
   const teamWorkspaces = workspacesView?.mode === "team" && workspacesView.workspaces.length ? workspacesView : null;
   const [storedWorkspace, setStoredWorkspace] = useStoredWorkspace();
@@ -1276,7 +1277,7 @@ function ViewerApp() {
      close is answered (#1671), so the badge stops counting it on the same tap
      that took the row away. */
   const closingPipelines = useClosingPipelines();
-  const updateFeed = useSelfUpdateFeed(true, false);
+  const updateFeed = useSelfUpdateFeed(true, false, ownerReads);
   /* A «Keep waiting» on its way has already left every list and count. */
   const drainLeaving = useDrainDecisionsLeaving();
   const servedDecision = updateFeed.snapshot?.auto?.decision;
@@ -2260,7 +2261,7 @@ function ViewerApp() {
       {/* #688: polls the attention record for this device and renders the
           root agent's focus handoff when there is one to answer. Renders
           nothing at all the rest of the time. */}
-      <AttentionHost mobile={isMobile} />
+      {ownerReads && <AttentionHost mobile={isMobile} />}
       <ReviewHistoryHost files={allFiles} />
       {/* A short toast for each event sound that plays, beside the needs-you
           chip. Fixed at the toast layer so an opened task does not cover it;
@@ -2292,7 +2293,7 @@ function ViewerApp() {
       {/* #2166 §3.8: the interface walk, once when the first seat turns live and from the menu's "Interface walk", which names what it lacks instead of opening the guide. */}
       <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />
       {/* #2007: the Update surface, opened from the menus' "Update" row. */}
-      <SelfUpdateHost />
+      {ownerReads && <SelfUpdateHost />}
       <LinkedSettingsHost />
       <TelemetrySettingsHost />
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}

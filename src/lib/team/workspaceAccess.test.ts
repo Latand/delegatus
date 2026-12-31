@@ -775,7 +775,10 @@ describe("workspace authority", () => {
     });
     const source: RuntimeSnapshot = { schemaVersion: 1, snapshotSeq: 1, retentionFloorSeq: 0, serverTime: new Date(now).toISOString(), runtime: { hostEpoch: 1, health: "healthy" }, filesRevision: 1, sessions: ids.map(conversationId => ({ conversationId })) as RuntimeSnapshot["sessions"], attentions: [], recentOperations: [], edges: [], tasks: [], flows: [], workflows: [], deployments: [] };
     const scope = workspaceScope(store, member.id);
-    expect((await workspaceRuntime(scope, source)).sessions.map(row => row.conversationId)).toEqual([ids[0]!]);
+    const visible = await workspaceRuntime(scope, source);
+    expect(visible.sessions.map(row => row.conversationId)).toEqual([ids[0]!]);
+    expect(visible.filesRevision).toBe(0);
+    expect(await workspaceRuntime(scope, { ...source, filesRevision: 42 })).toEqual(visible);
     const revoked = await workspaceRuntime(scope, source, () => { store.removeWorkspaceMember(W1, member.id); return workspaceScope(store, member.id); });
     expect(revoked.sessions).toEqual([]);
     expect(await workspaceRuntime(workspaceScope(store, owner.id), source)).toBe(source);

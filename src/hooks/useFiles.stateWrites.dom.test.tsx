@@ -27,6 +27,7 @@ Object.defineProperty(dom, "matchMedia", { configurable: true, value: (query: st
 const originalFetch = globalThis.fetch;
 let root: Root | null = null;
 let tick: (() => void) | undefined;
+let period = 0;
 let healthReads = 0;
 let catalogReads = 0;
 let interval: ReturnType<typeof spyOn>;
@@ -39,7 +40,11 @@ const options = { collection: "health-probe", schemaVersion: 1, busyMessage: "pr
 initializeStateCollections(filename, [{ ...options, migrationId: "probe", loadRecords: () => [] }]);
 const store = new SqliteStateCollection(filename, options);
 
-beforeEach(() => {
+beforeEach(async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  setTeamViewForTests({ mode: "solo", me: null, members: [], methods: {
+    approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+  } });
   noteStateCommit();
   setStateFreeBytesProbeForTests(() => 1024 ** 3);
   resetFilesClientCacheForTests();
@@ -50,7 +55,7 @@ beforeEach(() => {
   serveCatalog = undefined;
   // Drive the installed cadence deterministically, without waiting ten seconds.
   interval = spyOn(globalThis, "setInterval").mockImplementation(((handler: () => void, delay: number) => {
-    expect(delay).toBe(10_000);
+    period = delay;
     tick = handler;
     return 123;
   }) as typeof setInterval);
@@ -94,6 +99,7 @@ function failCommit() {
 test.each([false, true])("idle live view discovers commit failure and recovery (phone=%s)", async (isPhone) => {
   phone = isPhone;
   const host = await mount();
+  expect(period).toBe(10_000);
   expect(host.querySelector('[role="alert"]')).toBeNull();
   failCommit();
   expect(stateWriteHealth(directory).state).toBe("disk-full");
@@ -179,4 +185,39 @@ test("health timeout frees polling when fetch ignores abort", async () => {
     await settle();
     expect(host.querySelector('[role="alert"]')).not.toBeNull();
   } finally { timeout.mockRestore(); }
+});
+
+test("the live timer follows the reader, coalesces slow member reads and restores owner traffic", async () => {
+  const { readTeamAuthority, setTeamViewForTests } = await import("@/components/team/teamClient");
+  const solo = readTeamAuthority().view!;
+  const reader = (role: "owner" | "member") => setTeamViewForTests({ ...solo, mode: "team", me: {
+    id: role, name: role, role, initials: "A", status: "active", color: "teal", telegram: null,
+  } });
+  reader("owner");
+  await mount();
+  const ownerTick = tick!;
+  expect(period).toBe(10_000);
+  ownerTick();
+  await settle();
+  expect([catalogReads, healthReads]).toEqual([1, 1]);
+
+  reader("member");
+  expect(period).toBe(1500);
+  const memberTick = tick!;
+  const pending = Promise.withResolvers<Response>();
+  const started = Promise.withResolvers<void>();
+  serveCatalog = () => { started.resolve(); return pending.promise; };
+  memberTick();
+  await started.promise;
+  memberTick();
+  ownerTick();
+  pending.resolve(new Response(null, { status: 304 }));
+  await settle();
+  expect([catalogReads, healthReads]).toEqual([2, 1]);
+  reader("owner");
+  expect(period).toBe(10_000);
+  memberTick();
+  tick!();
+  await settle();
+  expect([catalogReads, healthReads]).toEqual([2, 2]);
 });
