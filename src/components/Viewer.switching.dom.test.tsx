@@ -210,6 +210,7 @@ const delayed = <T,>(value: T): Promise<T> => new Promise((resolve) => setTimeou
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   const url = String(input);
   const method = (init?.method ?? "GET").toUpperCase();
+  if (url === "/api/team") return Response.json({ mode: "solo", me: null, members: [] });
   if (url.startsWith("/api/files") && method === "HEAD") {
     presenceRequests.push(url);
     return delayed(new Response(null, { status: 200 }));
