@@ -662,7 +662,8 @@ test("a prepared link shows two plain names and the whole address, cancels and n
   await act(async () => { root!.render(<LinkedSettingsDialog hint={hint} onClose={() => closed.push(true)} />); });
   await settle();
   for (const text of [preview.here, preview.name, preview.origin, preview.match]) expect(host.textContent).toContain(text);
-  expect(host.querySelector("input,b")).toBeNull();
+  expect(host.querySelector('input:not([type="checkbox"]),b')).toBeNull();
+  expect(host.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true);
   await click(host.querySelector("[data-link-cancel]")!);
   expect(closed).toEqual([true]);
   expect(calls).toEqual([{ action: "preview", ...hint }, { action: "cancel", id: "local" }]);
@@ -797,4 +798,51 @@ test("terminal sign-in clears the fragment before sending its proof, and cannot 
   expect(calls).toEqual(["/api/links/owner", ""]);
   expect(host.textContent).toBe(en("links.confirm.signedIn"));
   expect(host.querySelector("button")).toBeNull();
+});
+
+test("Allow reviews a changed list again and keeps the unchecked Legatus choice", async () => {
+  const hint = { origin: "https://work.example.test" };
+  const draft = { ...hint, here: "Home", name: "Server", match: "ABCD-EFGH" };
+  const calls: object[] = [];
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    calls.push(JSON.parse(String(init?.body)));
+    if (calls.length > 2) return Response.json({ error: "expired" });
+    return Response.json({ preview: calls.length === 1 ? { ...draft, id: "first", visible: [] }
+      : { ...draft, id: "second", visible: ["Harbor Web", "Studio Notes"] } });
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  await act(async () => { root!.render(<LinkedSettingsDialog hint={hint} onClose={() => {}} />); });
+  await settle();
+  expect(host.textContent).toContain(en("links.review.none"));
+  await click(host.querySelector("input")!);
+  await click(host.querySelector("[data-link-allow]")!);
+  expect(host.querySelector("input")?.checked).toBe(false);
+  expect(host.textContent).toContain(en("links.review.changed"));
+  expect(host.textContent).toContain("Studio Notes");
+  expect(calls).toHaveLength(2);
+  await click(host.querySelector("[data-link-allow]")!);
+  expect(calls.slice(1)).toEqual(["first", "second"].map(id => ({ action: "allow", id, legatus: false })));
+});
+
+test("per-machine project controls keep new projects off and leave ordinary links alone", async () => {
+  const known = [{ key: "widgets", name: "Widgets" }, { key: "notes", name: "Notes" }];
+  const fx = serve({ status: 200, body: {} }, { known, peers: [peer({ allowedProjects: ["widgets"] }), peer({ id: "ordinary" })],
+    grants: [grant({ allowedProjects: [] })] });
+  const fallback = globalThis.fetch;
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    const response = await fallback(input, init);
+    if (input !== "/api/links/shared") return response;
+    return Response.json({ shared: { v: 1, all: true, projects: [] }, known, effective: known, states: [] });
+  }) as typeof fetch;
+  await mount();
+  const inputs = () => [...document.querySelectorAll<HTMLInputElement>("fieldset input")];
+  expect(inputs().map(box => box.checked)).toEqual([true, false, false, false]);
+  await click(inputs()[1]!);
+  await click(inputs()[3]!);
+  expect(fx.requests.filter(call => call.method === "PATCH").map(call => call.body)).toEqual([
+    { side: "peer", id: "peer-1", project: "notes", enabled: true },
+    { side: "grant", id: "grant-1", project: "notes", enabled: true },
+  ]);
 });

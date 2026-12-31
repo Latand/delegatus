@@ -5,7 +5,7 @@ import { authorizePeer, currentGrant, incomingSync, markGrantSync, pairIncoming,
 import { drainSeatMessages, seatMessagesPart, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { linkedPeer } from "@/lib/links/linked";
 import { readSelf } from "@/lib/links/self";
-import { sharedProjects, usedGrant } from "@/lib/links/state";
+import { projectsFor, usedGrant } from "@/lib/links/state";
 import { unauthorizedPeer } from "@/lib/links/peerResponse";
 import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, SYNC_LIMIT_HEADER, syncCause, syncDetail } from "@/lib/links/syncFailure";
 import { claimLinkRequest, createLinkRequest } from "@/lib/links/linkRequests";
@@ -100,7 +100,9 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
         if (currentGrant(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
         const freshLink = linkedPeer("grant", current.id);
         if (!freshLink || freshLink.install !== link.install) return unauthorized();
-        const local = sharedProjects();
+        const liveGrant = currentGrant(header, "board:sync");
+        if (!liveGrant) return unauthorized();
+        const local = projectsFor(liveGrant);
         const digest = sharedDigest(local);
         const body = result.body as Record<string, unknown>;
         if (body.s !== digest || link.projects.size !== freshLink.projects.size || [...link.projects].some(project => !freshLink.projects.has(project))) {
@@ -119,17 +121,18 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
           if (!finalLink || finalLink.install !== freshLink.install || finalLink.projects.size !== freshLink.projects.size
             || [...freshLink.projects].some(project => !finalLink.projects.has(project))) return unauthorized();
         }
-        let waited = false;
         const seatExchange = result.agreed ? await linkStoreStep("seat-part", () => {
           const live = linkedPeer("grant", current.id);
           return seatMessagesPart(live?.install === freshLink.install ? live : null);
-        }, () => { waited = true; }) : { sm: { v: 1 } };
+        }) : { sm: { v: 1 } };
         Object.assign(result.body, seatExchange);
         // A wait for the store yields: the answer leaves only while the grant
         // and the sharing it was built under still hold.
-        if (waited) {
-          if (currentGrant(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
-          if ((result.body as { s?: unknown }).s !== sharedDigest(sharedProjects())) { served(current, "sharing-changed"); return answer({ error: "sharing-changed" }, 409); }
+        const finalGrant = currentGrant(header, "board:sync");
+        if (!finalGrant) return unauthorized();
+        if ((result.body as { s?: unknown }).s !== sharedDigest(projectsFor(finalGrant))) {
+          served(finalGrant, "sharing-changed");
+          return answer({ error: "sharing-changed" }, 409);
         }
       }
       if (result.status === 200) served(current, null);

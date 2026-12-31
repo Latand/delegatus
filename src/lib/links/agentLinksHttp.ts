@@ -140,6 +140,8 @@ export async function agentLinksPOST(request: NextRequest, source: AgentLinksWor
       const states = machines(project).filter((row) => target.some((entry) => entry.id === row.id));
       return respond({ project: { key: project, name: sharedProjects().find((row) => row.key === project)?.name ?? project }, shared: true, machines: states,
         nextStep: !states.length ? "No machine is linked yet: call link_propose with the other install's address."
+          : target.some(row => row.allowedProjects && !row.allowedProjects.includes(project))
+            ? "The owner can enable this project for the selected machine in Linked installs."
           : states.every((row) => row.project === "linked") ? "Linked on both sides: seat messages and the board cross now."
             : "The other machine shares it too before it is linked: turn it on there (link_share_project from its seat, or Linked installs). A machine that accepted this one shows here after its next sync." });
     }

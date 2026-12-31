@@ -54,7 +54,18 @@ export function LinkProposeForm({ busy, error, proposals, onPropose, onCancel }:
   </div>;
 }
 
-type Preview = { id: string; origin: string; here: string; name: string; project?: string; match: string };
+export function VisibleProjects({ names }: { names: string[] }) {
+  const { t } = useLocale();
+  if (!names.length) return <p className="text-body text-secondary">{t("links.review.none")}</p>;
+  return <section className="space-y-1">
+    <h3 className="text-ui font-semibold">{t("links.review.visible")}</h3>
+    <ul className="flex flex-wrap gap-1.5 text-ui" data-link-visible="">
+      {names.map((name, i) => <li key={i} className="min-w-0 rounded-md bg-sunken px-2 py-1 [overflow-wrap:anywhere]"><bdi>{name}</bdi></li>)}
+    </ul>
+  </section>;
+}
+
+type Preview = { visible: string[]; known: boolean; id: string; origin: string; here: string; name: string; project?: string; match: string };
 async function command(body: object) {
   const response = await fetch("/api/links/connect", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   return await response.json() as { preview?: Preview; acceptHere?: string; proposal?: ProposalView; error?: string };
@@ -62,6 +73,8 @@ async function command(body: object) {
 
 export function LinkReview({ hint, onClose }: { hint: LinkHint; onClose(): void }) {
   const { t } = useLocale();
+  const [legatus, setLegatus] = useState(true);
+  const [changed, setChanged] = useState(false);
   const [preview, show] = useState<Preview>();
   const [error, fail] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -108,8 +121,15 @@ export function LinkReview({ hint, onClose }: { hint: LinkHint; onClose(): void 
     setBusy(true);
     let proposal: ProposalView | undefined;
     try {
-      const result = await command({ action: "allow", id: preview.id });
+      const result = await command({ action: "allow", id: preview.id, legatus });
       if (!live.current) return;
+      if (result.preview) {
+        pending.current = result.preview.id;
+        show(result.preview);
+        setChanged(true);
+        setBusy(false);
+        return;
+      }
       if (result.error) { fail(result.error); return; }
       proposal = result.proposal;
     } catch {
@@ -129,7 +149,7 @@ export function LinkReview({ hint, onClose }: { hint: LinkHint; onClose(): void 
   if (error) return <p role="alert" className="text-body text-primary">{error === "home" ? t("links.review.home")
     : error === "expired" ? t("links.review.expired") : proposalErrorMessage(t, error)}</p>;
   if (!preview) return <p role="status" className="text-body text-secondary">{t("links.review.checking")}</p>;
-  return <div className="space-y-4 text-body text-primary [overflow-wrap:anywhere]">
+  return <div className="space-y-3 text-body text-primary [overflow-wrap:anywhere]">
     <h3 className="text-title font-bold">{t("links.review.title")}</h3>
     <dl className="space-y-3">
       <div><dt className="text-ui text-secondary">{t("links.review.here")}</dt><dd className="font-semibold"><bdi>{preview.here}</bdi></dd></div>
@@ -138,12 +158,19 @@ export function LinkReview({ hint, onClose }: { hint: LinkHint; onClose(): void 
         <dd><bdi dir="ltr" className="font-mono text-title font-bold text-primary">{preview.origin}</bdi></dd>
       </div>
     </dl>
+    <p className="text-ui font-medium">{t(preview.known ? "links.review.known" : "links.review.new")}</p>
     <div className="space-y-1 rounded-[8px] border border-border bg-sunken px-3 py-2">
       <p className="text-ui text-secondary">{t("links.review.compare")}</p>
       <code className="font-mono text-title font-bold tracking-wide">{preview.match}</code>
     </div>
     {preview.project && <p>{t("links.review.project", { project: preview.project })}</p>}
-    <p className="text-secondary">{t("links.review.shared")}</p>
+    {changed && <p role="alert" className="text-ui text-warning">{t("links.review.changed")}</p>}
+    <VisibleProjects names={preview.visible ?? []} />
+    <label className="flex min-h-11 items-center gap-2 text-ui">
+      <input type="checkbox" className="size-4 shrink-0 accent-brand" checked={legatus} disabled={busy}
+        onChange={event => setLegatus(event.target.checked)} />
+      {t("links.review.legatus")}
+    </label>
     <div className="flex flex-wrap gap-2 text-ui font-semibold">
       <button type="button" data-link-allow="" disabled={busy} onClick={() => void allow()} className="min-h-11 rounded-[8px] bg-brand px-4 text-on-brand disabled:opacity-55 max-sm:w-full">{t("links.review.allow")}</button>
       <button type="button" data-link-cancel="" disabled={busy} onClick={() => { cancel(); onClose(); }} className="min-h-11 rounded-[8px] border border-border px-4 max-sm:w-full">{t("common.cancel")}</button>

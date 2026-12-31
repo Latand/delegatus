@@ -31,13 +31,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const owner = linkOwner(req);
   if (!owner) return answer({ error: "owner-required" }, 403);
   if (isStagingMode()) return answer({ error: "staging" }, 409);
-  let body: { request?: unknown; decision?: unknown; share?: unknown };
+  let body: { request?: unknown; decision?: unknown; share?: unknown; review?: unknown };
   try { body = await req.json(); } catch { return answer({ error: "malformed" }, 400); }
   const share = body?.share ?? [];
   if (!body || typeof body.request !== "string" || (body.decision !== "link" && body.decision !== "refuse")
     || !Array.isArray(share) || !share.every((key) => typeof key === "string")) return answer({ error: "malformed" }, 400);
   // The body arrived after the check above; the session is read again.
   if (linkOwner(req) !== owner) return answer({ error: "owner-required" }, 403);
-  const result = await decideLinkRequest(body.request, body.decision, share as string[], Date.now, browserOriginForRequest(req), () => linkOwner(req) === owner);
+  const result = await decideLinkRequest(body.request, body.decision, share as string[], Date.now, browserOriginForRequest(req), () => linkOwner(req) === owner, body.review);
   return result.ok ? answer(result.view) : answer({ error: result.error }, result.status);
 }

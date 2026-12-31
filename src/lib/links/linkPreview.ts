@@ -9,11 +9,11 @@ import { cancelProposal, proposalView, startLinkProposal, type ProposalSource } 
 import { publishLinkProposalForm } from "./linkProposalSeat";
 import { sharedLinkState } from "./runtimeState";
 import { ensureSelf, readSelf } from "./self";
-import { knownProjects, readPeers } from "./state";
+import { knownProjects, previouslyLinked, readPeers, sharedProjects, type SharedProject } from "./state";
 
 type Hint = { origin: string; name: string; project?: string; seat?: ProposalSource };
 type Ticket = { conversation: string; hint: Hint | null; expires: number };
-type Preview = Hint & { owner: string; install: string; here: string; verifier: string; expires: number; ready: boolean };
+type Preview = Hint & { owner: string; install: string; here: string; verifier: string; expires: number; ready: boolean; shared: SharedProject[]; known: boolean };
 const slots = sharedLinkState("link.preview", () => new Map<string, Ticket | Preview>());
 const fresh = () => randomBytes(16).toString("hex");
 function prune() {
@@ -60,7 +60,7 @@ export async function previewLink(input: { ticket: string; conversation: string 
   if (readPeers().peers.some(peer => peer.url === hint.origin && peer.state !== "revoked")) throw new LinkError("already-linked");
   const self = ensureSelf();
   if (!self) throw new LinkError("this-install-unset");
-  const row: Preview = { ...hint, owner, install: self.installId, here: self.label, ready: false,
+  const row: Preview = { ...hint, owner, install: self.installId, here: self.label, ready: false, shared: [], known: false,
     verifier: randomBytes(32).toString("base64url"), expires: Date.now() + LINK_REQUEST_TTL_MS };
   const id = reserve(row);
   try {
@@ -68,9 +68,19 @@ export async function previewLink(input: { ticket: string; conversation: string 
     validate(row, authorized);
     if (slots.get(id) !== row) throw new LinkError("expired");
     row.ready = true;
-    const project = row.project && (knownProjects().find(p => p.key === row.project)?.name ?? row.project);
-    return { preview: { id, origin: row.origin, here: peerLabel(row.here), name: row.name, project, match: matchCode(challengeOf(row.verifier)) } };
+    return review(row, id);
   } catch (error) { slots.delete(id); throw error; }
+}
+
+function review(row: Preview, id: string) {
+  row.shared = sharedProjects(false);
+  row.known = previouslyLinked(row.origin);
+  const project = row.project && knownProjects().find(p => p.key === row.project)?.name;
+  if (row.project && !project) throw new LinkError("cannot-share");
+  const visible = row.shared.map(p => p.name);
+  if (project && !row.shared.some(p => p.key === row.project)) visible.push(project);
+  return { preview: { id, origin: row.origin, here: peerLabel(row.here), name: row.name, project,
+    known: row.known, visible, match: matchCode(challengeOf(row.verifier)) } };
 }
 
 function validate(row: Preview, authorized: () => boolean) {
@@ -78,7 +88,7 @@ function validate(row: Preview, authorized: () => boolean) {
   if (!authorized() || isStagingMode() || row.expires <= Date.now() || self?.installId !== row.install || self.label !== row.here) throw new LinkError("expired");
 }
 
-export async function consumePreview(id: string, owner: string, cancel: boolean, authorized: () => boolean) {
+export async function consumePreview(id: string, owner: string, cancel: boolean, authorized: () => boolean, legatus = false) {
   prune();
   const row = slots.get(id);
   if (!row || !("owner" in row) || owner !== row.owner || !row.ready) throw new LinkError("expired");
@@ -86,8 +96,16 @@ export async function consumePreview(id: string, owner: string, cancel: boolean,
   if (cancel) return { removed: true };
   const check = () => validate(row, authorized);
   check();
-  const proposal = await startLinkProposal({ url: row.origin, source: row.seat ?? { kind: "operator" },
-    projects: row.project ? [row.project] : [], prepared: { requestedName: row.name, verifier: row.verifier, publicOnly: row.origin.startsWith("https:") }, validate: check });
+  let proposal;
+  try {
+    proposal = await startLinkProposal({ url: row.origin, source: row.seat ?? { kind: "operator" },
+      projects: row.project ? [row.project] : [], prepared: { requestedName: row.name, verifier: row.verifier,
+        publicOnly: row.origin.startsWith("https:"), shared: row.shared, known: row.known, legatus }, validate: check });
+  } catch (error) {
+    if (!(error instanceof LinkError && error.code === "sharing-changed")) throw error;
+    check();
+    return review(row, reserve(row));
+  }
   if (row.seat) {
     try {
       proposal.reviewId = await publishLinkProposalForm(proposal, check);

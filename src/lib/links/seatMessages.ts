@@ -244,7 +244,7 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
     }
     const malformed = !validMessage(message, link.projects);
     const code = malformed ? "malformed" : Date.now() - message.at > 30 * DAY ? "expired" : message.at > Date.now() + 3_600_000 ? "malformed" : null;
-    const display = sharedProjects().find(project => project.key === message.p)?.name ?? "";
+    const display = malformed ? "" : sharedProjects().find(project => project.key === message.p)?.name ?? "";
     const sender = OBJECT(authors) && Object.hasOwn(authors, message.id) ? readSeatMessageAuthor(authors[message.id]) : undefined;
     const installationLabel = linkedSeatMessageLabel(link.label, "Linked machine");
     const linkedSeat: LinkedSeatOrigin = {

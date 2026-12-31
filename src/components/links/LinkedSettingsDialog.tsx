@@ -26,9 +26,9 @@ type State = {
   keyOn: boolean;
   tailnetUrl?: string | null;
 };
-type SharedState = { shared: { v: 1; all: boolean; projects: string[] }; known: { key: string; name: string }[]; states: { id: string; label: string; projects: { key: string; name: string; state: string }[] }[] };
-type PeerState = { peers: { id: string; label: string; url: string; state: string; error: string | null; detail?: string | null; lastCall: number | null }[] };
-type GrantState = { grants: { id: string; label: string; created: number; requests: number; today: number; sevenDays: number; lastUsed: number | null; lastCall?: number | null; state?: string; error?: string | null; detail?: string | null }[] };
+type SharedState = { effective: { key: string; name: string }[]; shared: { v: 1; all: boolean; projects: string[] }; known: { key: string; name: string }[]; states: { id: string; label: string; projects: { key: string; name: string; state: string }[] }[] };
+type PeerState = { peers: { allowedProjects?: string[]; id: string; label: string; url: string; state: string; error: string | null; detail?: string | null; lastCall: number | null }[] };
+type GrantState = { grants: { allowedProjects?: string[]; id: string; label: string; created: number; requests: number; today: number; sevenDays: number; lastUsed: number | null; lastCall?: number | null; state?: string; error?: string | null; detail?: string | null }[] };
 type Role = "accept" | "connect";
 type CodeState = { id: string; expiresAt: number; wrongAttempts: number; used: boolean; burned: boolean };
 
@@ -350,6 +350,19 @@ function Settings() {
   const snippetAddress = savedAddress ?? address;
   const noGrantsOrPeers = peers !== null && grants !== null && !peers.peers.length && !grants.grants.length;
   const hasLinks = Boolean(peers?.peers.length || grants?.grants.length);
+  const projectAccess = (side: "peer" | "grant", row: { id: string; allowedProjects?: string[] }) => {
+    if (!shared?.effective || !row.allowedProjects) return null;
+    const allowed = new Set(row.allowedProjects);
+    return <fieldset className="mt-2 border-t border-border pt-2">
+      <legend className="text-secondary">{t("links.review.access")}</legend>
+      {!shared.effective.length && <p>{t("links.review.none")}</p>}
+      {shared.effective.map(project => <label key={project.key} className="flex min-h-11 items-center gap-2">
+        <input type="checkbox" disabled={busy} checked={allowed.has(project.key)}
+          onChange={event => void linkedAction("/api/links/shared", "PATCH", { side, id: row.id, project: project.key, enabled: event.target.checked })} />
+        <bdi className="min-w-0 [overflow-wrap:anywhere]">{project.name}</bdi>
+      </label>)}
+    </fieldset>;
+  };
   const connectedMachines = (
     <section className={`space-y-3 ${hasLinks ? "border-b pb-5" : "border-t pt-5"} border-border`} aria-label={t("links.connectedMachines")}>
       <h3 className="text-body font-semibold text-primary">{t("links.connectedMachines")}</h3>
@@ -359,11 +372,12 @@ function Settings() {
       {peers?.peers.map((peer) => <div key={peer.id} className="rounded-[8px] border border-border p-3 text-ui" data-linked-peer={peer.state}>
         <p className="font-semibold text-primary">{t("links.peerRow", { name: peer.label })}</p>
         <p className="text-muted">{peer.state === "revoked" ? t("links.revoked") : peer.url}</p>
+        {peer.state !== "revoked" && projectAccess("peer", peer)}
         <SyncLine lastCall={peer.lastCall} failing={peer.state !== "active"} now={syncNow} />
         {peer.error ? <p className="mt-1 text-danger" data-linked-peer-error={peer.error}>{peerErrorMessage(t, peer.error, peer.label, peer.detail)}</p> : null}
         <div className="mt-2 flex gap-2"><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/peers/${encodeURIComponent(peer.id)}`, "POST")} className="min-h-11 rounded-[8px] border border-border px-3 text-primary disabled:opacity-50">{t("links.syncNow")}</button><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/peers/${encodeURIComponent(peer.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3 text-primary">{t("links.remove")}</button></div>
       </div>)}
-      {grants?.grants.map((grant) => <div key={grant.id} data-linked-grant="" className="flex items-center justify-between gap-2 rounded-[8px] border border-border p-3 text-ui"><div><p>{t("links.grantRow", { name: grant.label })} · {t("links.counts", { today: grant.today, seven: grant.sevenDays })}</p><SyncLine lastCall={grant.lastCall ?? null} failing={Boolean(grant.error)} now={syncNow} />{grant.error ? <p className="mt-1 text-danger" data-linked-grant-error={grant.error}>{peerErrorMessage(t, grant.error, grant.label, grant.detail, "grant")}</p> : null}</div><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/grants?id=${encodeURIComponent(grant.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3">{t("links.revoke")}</button></div>)}
+      {grants?.grants.map((grant) => <div key={grant.id} data-linked-grant="" className="rounded-[8px] border border-border p-3 text-ui"><div className="flex items-center justify-between gap-2"><div><p>{t("links.grantRow", { name: grant.label })} · {t("links.counts", { today: grant.today, seven: grant.sevenDays })}</p><SyncLine lastCall={grant.lastCall ?? null} failing={Boolean(grant.error)} now={syncNow} />{grant.error ? <p className="mt-1 text-danger" data-linked-grant-error={grant.error}>{peerErrorMessage(t, grant.error, grant.label, grant.detail, "grant")}</p> : null}</div><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/grants?id=${encodeURIComponent(grant.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3">{t("links.revoke")}</button></div>{projectAccess("grant", grant)}</div>)}
     </section>
   );
   return (

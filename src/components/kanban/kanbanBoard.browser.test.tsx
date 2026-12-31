@@ -9077,7 +9077,7 @@ describe("one-click linking", () => {
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/links/connect": (req: Request) => Response.json(reverse ? { acceptHere: new URL(req.url).origin }
-        : { preview: { id: "local", here: "Home", name: "Work", origin: waiting.url, match: waiting.match } }),
+        : { preview: { id: "local", here: "Home", name: "Work", origin: waiting.url, match: waiting.match, known: true, visible: Array.from({ length: 240 }, (_, n) => "Studio project " + n) } }),
     });
     const browser = await chromium.launch(LAUNCH);
     try {
@@ -9108,6 +9108,10 @@ describe("one-click linking", () => {
           await page.locator("[data-link-allow]").waitFor({ timeout: 5000 });
           const inside = () => page.evaluate(() => !!document.activeElement?.closest("[data-linked-settings]"));
           expect(await inside()).toBe(true);
+          const list = page.locator("[data-link-visible] li");
+          expect(await list.count()).toBe(240);
+          await list.last().scrollIntoViewIfNeeded();
+          expect(await cut(page, "[data-link-visible] li:last-child")).toEqual([]);
           await page.keyboard.type("review");
           await field.evaluate(node => node.focus());
           for (const key of ["Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
@@ -9128,6 +9132,8 @@ describe("one-click linking", () => {
     const keyFile = path.join(os.tmpdir(), "fixture.key"), cert = path.join(os.tmpdir(), "fixture.crt");
     execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", keyFile, "-out", cert, "-subj", "/CN=localhost"], { stdio: "ignore" });
     const here = "Home workstation · Design studio · Main editing desk upstairs · Personal computer";
+    const hereProjects = ["Harbor Web", "Studio Notes", "Design System", "Release Tools"];
+    const thereProjects = ["Harbor Web", "Release Tools", "Analytics"];
     const name = "Build server · Research group · Shared projects and automated checks · Europe";
     const peer = "Project server · Engineering workspace · Release builds and integration tests";
     const calls: string[] = [];
@@ -9136,15 +9142,15 @@ describe("one-click linking", () => {
         const post = req.method === "POST";
         calls.push(post ? (await req.json()).decision : new URL(req.url).searchParams.get("request")!);
         return Response.json({ id: request, state: post ? "approved" : "pending", peer: here, requestedName: name, peerId: "5f0c2a91",
-          match: waiting.match, expiresAt: waiting.expiresAt, here: { label: peer, url: null }, projects: [], refusal: null });
+          match: waiting.match, expiresAt: waiting.expiresAt, here: { label: peer, url: null }, projects: [], visible: thereProjects, legatus: true, refusal: null });
       },
     }, { tls: { site: "projects.example.test", key: fs.readFileSync(keyFile, "utf8"), cert: fs.readFileSync(cert, "utf8") } });
     const origin = new URL(other.base).origin, confirmUrl = other.base + "links/authorize?request=" + request;
     const home = await serveEvidenceFixture(out, undefined, {
       "/api/links/connect": async (req: Request) => {
         const body = await req.json();
-        calls.push(body.action);
-        return Response.json(body.action === "preview" ? { preview: { id: "local", here, name, origin, match: waiting.match } }
+        calls.push(body.action === "allow" && body.legatus !== true ? "missing-choice" : body.action);
+        return Response.json(body.action === "preview" ? { preview: { id: "local", here, name, origin, match: waiting.match, visible: hereProjects, known: false } }
           : { proposal: { ...waiting, projects: [], url: origin, confirmUrl } });
       },
     });
@@ -9159,7 +9165,9 @@ describe("one-click linking", () => {
             const selector = side === "home" ? "[data-linked-settings]" : "[data-link-authorize]";
             const content = page.locator(selector);
             for (const label of labels) expect(await content.innerText()).toContain(label);
-            expect(await content.locator("input").count()).toBe(0);
+            expect(await content.locator('input:not([type="checkbox"])').count()).toBe(0);
+            expect(await content.locator("[data-link-visible] li").allTextContents()).toEqual(side === "home" ? hereProjects : thereProjects);
+            if (side === "home") expect(await content.locator('input[type="checkbox"]').isChecked()).toBe(true);
             expect(await cut(page, selector)).toEqual([]);
             expect(context.pages()).toHaveLength(1);
             await page.screenshot({ path: path.join(out, `${side}-${width}-${theme}-${lang}.png`) });

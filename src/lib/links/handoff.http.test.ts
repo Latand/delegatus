@@ -40,7 +40,8 @@ const propose = async (a: string, b: string, projects: string[] = [key]) => {
 const requestId = (proposal: ProposalView) => new URL(proposal.confirmUrl!).searchParams.get("request")!;
 const poll = async (a: string) => (await request(a, "/test/poll-links")).body as unknown as ProposalView[];
 const decide = (b: string, id: string, decision: "link" | "refuse", share: string[] = [key], headers?: Record<string, string>) =>
-  page(b, "/api/links/authorize", { request: id, decision, share }, headers);
+  page(b, "/api/links/authorize?request=" + id, undefined, headers).then(shown =>
+    page(b, "/api/links/authorize", { request: id, decision, share, review: shown.body.review }, headers));
 const view = async (b: string, id: string) => (await page(b, `/api/links/authorize?request=${id}`)).body as unknown as LinkRequestView;
 const peers = async (base: string) => (await request(base, "/api/links/peers")).body.peers as { id: string; url: string; state: string; error: string | null }[];
 const grants = async (base: string) => (await request(base, "/api/links/grants")).body.grants as { id: string; label: string }[];
@@ -95,7 +96,8 @@ test("one confirmation links two installs and shares the project on both; the co
   expect((await taskOn(a, task.id))?.text).toBe(task.text);
 
   // The code was spent by the connecting server and is nowhere to be read: B keeps its digest, A keeps neither.
-  const codes = JSON.parse(stored("handoff-B", "grants.json")).codes as { used: boolean; install?: string }[];
+  const file = JSON.parse(stored("handoff-B", "grants.json"));
+  const codes = (file.limitedCodes ?? file.codes) as { used: boolean; install?: string }[];
   expect(codes).toHaveLength(1);
   expect(codes[0]).toMatchObject({ used: true });
   const aFiles = ["proposals.json", "peers.json", "self.json"].map((file) => stored("handoff-A", file)).join("\n");
@@ -246,7 +248,7 @@ test("a waiting proposal survives a restart, a withdrawn one never links, and an
   expect((await propose(a, `http://127.0.0.1:${(old.address() as { port: number }).port}`)).error).toBe("peer-old");
 }, 60_000);
 
-async function freshPair(prefix = "") {
+async function freshPair(prefix = "", remotes: Record<string, string> = {}) {
   const ca = path.join(root, "fixture.pem"), pem = path.join(root, "private.pem");
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", pem, "-out", ca,
     "-subj", "/CN=board.example.test", "-addext", "subjectAltName=DNS:board.example.test"], { stdio: "ignore" });
@@ -276,7 +278,7 @@ async function freshPair(prefix = "") {
   proxies.push(server);
   const origin = `https://board.example.test:${(server.address() as { port: number }).port}`;
   const site = { origin, ca };
-  const start = (name: string) => install(prefix + name, {}, process.cwd(), site);
+  const start = (name: string) => install(prefix + name, remotes, process.cwd(), site);
   b = await start("fresh-B");
   const a = await start("fresh-A");
   const headers = { ...operator(b), host: new URL(origin).host, origin };
@@ -334,7 +336,7 @@ test("fresh HTTPS installs verify silently, bind both presses, resume and sync w
   expect((await decide(b, id, "link")).status).toBe(404);
   const right = await page(b, `/api/links/authorize?request=${id}`, undefined, headers);
   expect(right.body).toMatchObject({ requestedName: draft.name, match: draft.match, state: "pending", refusal: null });
-  const claim = { v: 1, request: id, verifier: JSON.parse(stored("fresh-A", "proposals.json")).proposals[0].verifier };
+  const claim = { v: 1, request: id, verifier: JSON.parse(stored("fresh-A", "proposals.json")).limitedProposals[0].verifier };
   expect((await request(b, "/api/peer/v1/link/claim", "POST", claim)).status).toBe(401);
   fault.vouch = true;
   expect((await decide(b, id, "link", [], headers)).body.error).toBe("open-to-internet");
@@ -387,6 +389,8 @@ test("a copied name grants nothing and the admitted site follows the code throug
   expect((await page(b, "/api/links/authorize", undefined, headers)).status).toBe(404);
   expect((await page(b, "/api/peer/v1/link/request", { ...asking, install: "2".repeat(36) }, headers)).status).toBe(409);
   expect((await page(b, "/api/peer/v1/link/request", { ...asking, requestedName: "Swapped" }, headers)).status).toBe(409);
+  expect((await page(b, "/api/peer/v1/link/request", { ...asking, legatus: true }, headers)).status).toBe(409);
+  expect((await page(b, "/api/peer/v1/link/request", { ...asking, legatus: "yes" }, headers)).status).toBe(400);
   const second = await page(b, "/api/peer/v1/link/request", { ...asking, challenge: challengeOf("w".repeat(43)), requestedName: "Second" }, headers);
   expect(second.body.request).not.toBe(id);
   expect((await page(b, `/api/links/authorize?request=${id}&requestedName=Other`, undefined, headers)).body.requestedName).toBe("Original");
@@ -446,7 +450,7 @@ test("the perimeter cookie alone cannot start, answer or mint on either install"
   const { proposal } = await propose(a, b, []);
   const answer = await decide(b, requestId(proposal), "link", [], perimeter);
   expect([filed.status, mint.status, answer.status]).toEqual([403, 403, 403]);
-  expect(JSON.parse(stored("cookie-B", "requests.json")).requests).toHaveLength(1);
+  expect(JSON.parse(stored("cookie-B", "requests.json")).limitedRequests).toHaveLength(1);
   expect((await view(b, requestId(proposal))).state).toBe("pending");
   expect((await request(b, "/api/links/codes")).body.codes).toEqual([]);
   expect(await grants(b)).toEqual([]);
@@ -489,7 +493,7 @@ test("peer diagnostics cannot echo the verifier to storage, operator or agent", 
   await request(a, "/test/seat", "POST", { project: key });
   const { proposal } = await propose(a, origin, []);
   await decide(b, requestId(proposal), "link", [], headers);
-  const echoedValue = JSON.parse(stored("echo-fresh-A", "proposals.json")).proposals[0].verifier;
+  const echoedValue = JSON.parse(stored("echo-fresh-A", "proposals.json")).limitedProposals[0].verifier;
   fault.diagnostic = "unexpected " + echoedValue;
   await poll(a);
   const owner = await page(a, "/api/links/connect");
@@ -499,7 +503,7 @@ test("peer diagnostics cannot echo the verifier to storage, operator or agent", 
     expect(JSON.stringify(data).includes(echoedValue)).toBe(false);
     expect(data.proposals).toMatchObject([{ status: "failed", error: "not-delegatus" }]);
   }
-  expect(JSON.parse(stored("echo-fresh-A", "proposals.json")).proposals[0].error === "not-delegatus").toBe(true);
+  expect(JSON.parse(stored("echo-fresh-A", "proposals.json")).limitedProposals[0].error === "not-delegatus").toBe(true);
 }, 60_000);
 
 for (const cut of ["link/claim", "pair"]) test("restarting the caller after " + cut + " recovers the original grant", async () => {
@@ -579,4 +583,153 @@ test("a second approved request cannot redeem into an existing grant, and abando
   await request(b, "/test/clock?offset=660000");
   expect(await grants(b)).toEqual([]);
   expect((await redeem({ ...first, resume: "a".repeat(43) })).status).toBe(410);
+}, 60_000);
+
+const laterRemote = "code.example.test/studio/storyboard";
+const laterKey = "repo-" + createHash("sha256").update(laterRemote).digest("hex").slice(0, 32);
+const shareAll = (base: string, all: boolean) => request(base, "/api/links/shared", "POST", { v: 1, all, projects: all ? [] : [key] });
+const review = async (a: string, origin: string) =>
+  (await page(a, "/api/links/connect", { action: "preview", origin })).body.preview as { id: string; visible: string[]; known: boolean };
+const press = (a: string, id: string, legatus = true) => page(a, "/api/links/connect", { action: "allow", id, legatus });
+
+test("a foreign server claiming approval and every key gets only reviewed projects until local disconnect", async () => {
+  const { a, b, origin, calls, fault, start } = await freshPair("foreign-", { [laterKey]: laterRemote });
+  await shareAll(a, false);
+  await shareAll(b, true);
+  const draft = await review(a, origin);
+  expect(calls).toEqual([]);
+  expect(draft).toMatchObject({ visible: ["widget"], known: false });
+  expect((await press(a, draft.id, false)).status).toBe(200);
+  // B controls its own records. Simulate an approval without a second press,
+  // with an invented permission and an offer of every project on A.
+  const file = path.join(root, "foreign-fresh-B", "links", "requests.json");
+  const receiver = JSON.parse(fs.readFileSync(file, "utf8"));
+  const row = receiver.limitedRequests[0];
+  expect(row.status).toBe("pending");
+  Object.assign(row, { status: "approved", allowedProjects: [key, laterKey], legatus: true });
+  fs.writeFileSync(file, JSON.stringify(receiver));
+  await shareAll(a, true);
+  const visible = await createOn(a, "Reviewed task");
+  const hidden = await createOn(a, "Later task", { project: laterKey });
+  await request(b, "/test/capture");
+  await stopInstall(a);
+  const home = await start("fresh-A");
+  const [linked] = await poll(home);
+  expect(linked.status).toBe("linked");
+  const id = linked.peer!;
+  await sync(home, id);
+  const sent = (await fixtures.captured(b)).map(pair => pair.request).join("\n");
+  expect(sent).toContain(key);
+  expect(sent).not.toContain(laterKey);
+  expect(sent).not.toContain("storyboard");
+  expect(sent).not.toContain(hidden.text);
+  expect((await taskOn(b, visible.id))?.text).toBe(visible.text);
+  expect(await taskOn(b, hidden.id)).toBeUndefined();
+  const saved = JSON.parse(stored("foreign-fresh-A", "peers.json"));
+  expect(saved.peers).toEqual([]);
+  expect(saved.limitedPeers).toMatchObject([{ allowedProjects: [key], legatus: false }]);
+  await request(home, "/test/seat", "POST", { project: laterKey });
+  const denied = await request(home, "/test/seat-send", "POST", { project: laterKey, machine: saved.limitedPeers[0].install,
+    text: "Later project message", clientMessageId: "later-project" });
+  expect(denied.body.code).toBe("project_not_linked");
+  const change = { side: "peer", id, project: laterKey, enabled: true };
+  const permit = (headers: Record<string, string>) => fetch(home + "/api/links/shared", {
+    method: "PATCH", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(change) });
+  expect((await permit({ cookie: "llv_auth=key" })).status).toBe(403);
+  expect((await permit(operator(home))).status).toBe(200);
+  await sync(home, id);
+  expect((await taskOn(b, hidden.id))?.text).toBe(hidden.text);
+  const arrived = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  await request(b, "/test/fail-grant-delete?on=503");
+  fault.reply = route => {
+    if (route.endsWith("/grant")) { arrived.resolve(); return resume.promise; }
+    if (route.endsWith("/sync")) { held.resolve(); return finish.promise; }
+  };
+  const late = await createOn(b, "Sync response held across disconnect");
+  const syncing = request(home, "/api/links/peers/" + id, "POST");
+  await held.promise;
+  const removal = request(home, "/api/links/peers/" + id, "DELETE");
+  try {
+    await arrived.promise;
+    expect(await peers(home)).toEqual([]);
+    expect((await request(home, "/api/links/peers/" + id, "POST")).status).toBe(409);
+    const count = calls.length;
+    finish.resolve();
+    expect((await syncing).status).toBe(409);
+    expect(await taskOn(home, late.id)).toBeUndefined();
+    expect(calls.length).toBe(count);
+  } finally { finish.resolve(); resume.resolve(); }
+  expect((await removal).body.warned).toBe(true);
+  expect(await grants(b)).toHaveLength(1);
+  expect((await review(home, origin)).known).toBe(true);
+}, 60_000);
+
+test("both presses refresh stale lists and the receiver binds its own list and Legatus choice", async () => {
+  const { a, b, origin, headers, calls } = await freshPair("list-", { [laterKey]: laterRemote });
+  const first = await review(a, origin);
+  expect(first.visible).toEqual([]);
+  await shareAll(a, true);
+  const stale = await press(a, first.id);
+  expect(calls).toEqual([]);
+  const updated = stale.body.preview as typeof first;
+  expect(updated.id).not.toBe(first.id);
+  expect(updated.visible.sort()).toEqual(["storyboard", "widget"]);
+  const id = requestId((await press(a, updated.id)).body.proposal as ProposalView);
+  const read = async () => (await page(b, "/api/links/authorize?request=" + id, undefined, headers)).body;
+  const before = await read();
+  expect(before).toMatchObject({ visible: [], legatus: true });
+  await shareAll(b, false);
+  const approve = (review: unknown) => page(b, "/api/links/authorize", { request: id, decision: "link", review, share: [laterKey] }, headers);
+  expect((await approve(before.review)).body.error).toBe("sharing-changed");
+  expect((await approve(undefined)).status).toBe(409);
+  const refreshed = await read();
+  expect(refreshed.visible).toEqual(["widget"]);
+  expect((await approve(refreshed.review)).status).toBe(200);
+  await shareAll(b, true);
+  await request(b, "/test/capture");
+  const [linked] = await poll(a);
+  expect(linked.status).toBe("linked");
+  const saved = JSON.parse(stored("list-fresh-B", "grants.json"));
+  expect(saved.grants).toEqual([]);
+  expect(saved.codes).toEqual([]);
+  expect(saved.limitedGrants).toMatchObject([{ allowedProjects: [key], legatus: true }]);
+  expect(JSON.parse(stored("list-fresh-A", "peers.json")).limitedPeers[0].legatus).toBe(true);
+  const replies = (await fixtures.captured(b)).map(pair => pair.response).join("\n");
+  expect(replies).toContain(key);
+  expect(replies).not.toContain(laterKey);
+  const grant = saved.limitedGrants[0];
+  const options = { method: "PATCH", headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ side: "grant", id: grant.id, project: laterKey, enabled: true }) };
+  expect((await fetch(b + "/api/links/shared", options)).status).toBe(200);
+  const task = await createOn(b, "Now approved", { project: laterKey });
+  await sync(a, linked.peer!);
+  expect((await taskOn(a, task.id))?.text).toBe(task.text);
+  expect((await request(b, "/api/links/grants?id=" + grant.id, "DELETE")).status).toBe(200);
+  for (let i = 0; i < 2; i++) expect((await request(a, "/api/links/peers/" + linked.peer, "POST")).status).toBe(409);
+  expect(await grants(b)).toEqual([]);
+}, 60_000);
+
+test("disconnect during the first sync prevents recovery after restart even if remote removal fails", async () => {
+  const { a, b, origin, headers, calls, fault, start } = await freshPair("detach-");
+  const proposal = (await press(a, (await review(a, origin)).id)).body.proposal as ProposalView;
+  expect((await decide(b, requestId(proposal), "link", [], headers)).status).toBe(200);
+  const seen = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  await request(b, "/test/fail-grant-delete?on=503");
+  fault.reply = route => {
+    if (route.endsWith("/sync")) { seen.resolve(); return finish.promise; }
+  };
+  const pending = poll(a).catch(() => null);
+  try {
+    await seen.promise;
+    const [active] = await peers(a);
+    expect((await request(a, "/api/links/peers/" + active.id, "DELETE")).body.warned).toBe(true);
+    await stopInstall(a);
+    await pending;
+  } finally { finish.resolve(); fault.reply = undefined; }
+  const count = calls.length;
+  const restarted = await start("fresh-A");
+  expect(await poll(restarted)).toMatchObject([{ status: "cancelled" }]);
+  expect(await peers(restarted)).toEqual([]);
+  expect(calls).toHaveLength(count);
 }, 60_000);

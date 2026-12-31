@@ -17,7 +17,7 @@ import { isStagingMode } from "@/lib/staging";
 const command = z.union([
   z.object({ action: z.literal("preview"), origin: z.string().max(2048) }).strict(),
   z.object({ action: z.literal("preview"), ticket: z.string(), conversation: z.string() }).strict(),
-  z.object({ action: z.enum(["allow", "cancel"]), id: z.string() }).strict(),
+  z.object({ action: z.enum(["allow", "cancel"]), id: z.string(), legatus: z.boolean().optional() }).strict(),
 ]);
 
 export const runtime = "nodejs";
@@ -47,7 +47,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const data = input.data;
     try {
       return answer(data.action === "preview" ? await previewLink(data, owner, browserOriginForRequest(req), authorized)
-        : await consumePreview(data.id, owner, data.action === "cancel", authorized));
+        : await consumePreview(data.id, owner, data.action === "cancel", authorized, data.legatus));
     } catch (error) {
       const code = error instanceof LinkError ? error.code : "unreachable";
       return answer({ error: code }, code === "rate-limited" ? 429 : 409);

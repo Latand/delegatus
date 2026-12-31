@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useLocale, type MessageKey } from "@/lib/i18n";
+import { VisibleProjects } from "./LinkProposeForm";
 import type { LinkRequestView } from "@/lib/links/linkRequests";
 
 const BUTTON = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[8px] border px-3.5 text-ui font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-55 pointer-coarse:h-11 max-sm:h-11 max-sm:w-full";
@@ -83,7 +84,7 @@ export function LinkAuthorize() {
     setError(null);
     const share = view.projects.filter((project) => project.here && !unshared.has(project.key)).map((project) => project.key);
     try {
-      const response = await fetch("/api/links/authorize", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: view.id, decision, ...(decision === "link" ? { share } : {}) }) });
+      const response = await fetch("/api/links/authorize", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: view.id, decision, ...(decision === "link" ? { share, review: view.review } : {}) }) });
       const result = await response.json().catch(() => ({})) as LinkRequestView & { error?: string };
       if (response.ok) { setLoad({ kind: "view", view: result }); return; }
       setError(result.error ?? "unavailable");
@@ -110,7 +111,7 @@ export function LinkAuthorize() {
   const view = load.view;
   const here = view.here.label, peer = view.peer;
   const different = view.requestedName && view.requestedName !== here;
-  const blocked = view.refusal ?? (error && error !== "unavailable" && error !== "already-decided" && error !== "expired" ? error : null);
+  const blocked = view.refusal ?? (error && error !== "unavailable" && error !== "already-decided" && error !== "expired" && error !== "sharing-changed" ? error : null);
   return <Page>
     <Heading>{t("links.confirm.title")}</Heading>
     <dl className="space-y-3 text-body [overflow-wrap:anywhere]">
@@ -144,7 +145,9 @@ export function LinkAuthorize() {
         <p>{t("links.confirm.fix")}</p>
       </div> : null}
       {error === "unavailable" ? <p role="alert" className="text-ui text-danger">{t("links.confirm.failed")}</p> : null}
-      <Line>{t("links.review.shared")}</Line>
+      {error === "sharing-changed" && <p role="alert" className="text-ui text-warning">{t("links.review.changed")}</p>}
+      <VisibleProjects names={[...(view.visible ?? []), ...view.projects.filter(p => p.here && !p.shared && !unshared.has(p.key)).map(p => p.name)]} />
+      <p className="text-ui">{t(view.legatus ? "links.review.legatus" : "links.review.noLegatus")}</p>
       <div className="flex flex-wrap gap-2">
         <button type="button" data-link-authorize-link="" disabled={busy !== null || view.refusal !== null} aria-busy={busy === "link" || undefined} className={PRIMARY} onClick={() => void decide(view, "link")}>
           {busy === "link" ? t("links.confirm.linking") : t("links.confirm.link")}

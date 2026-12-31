@@ -85,8 +85,10 @@ async function propose(address: string): Promise<Proposed> {
 }
 /** The operator of the accepting install presses Link on its page. */
 async function confirmThere(there: string, proposal: Proposed): Promise<void> {
+  const request = new URL(proposal.confirmUrl).searchParams.get("request");
+  const { review } = await fetch(there + "/api/links/authorize?request=" + request, { headers: { ...OPERATOR, cookie: installs.ownerCookie(there) } }).then(r => r.json());
   const answer = await fetch(`${there}/api/links/authorize`, { method: "POST", headers: { ...OPERATOR, cookie: installs.ownerCookie(there) },
-    body: JSON.stringify({ request: new URL(proposal.confirmUrl).searchParams.get("request"), decision: "link", share: [project] }) });
+    body: JSON.stringify({ request, review, decision: "link", share: [project] }) });
   expect([answer.status, (await answer.json() as { state: string }).state]).toEqual([200, "approved"]);
 }
 /** This install's operator answers the form in the decisions column. */

@@ -81,11 +81,33 @@ units. Normalize controls and whitespace and display at most 100 UTF-16 units.
 > Цей код збігається з попереднім? З’єднуйте, лише якщо коди збігаються й запит
 > надіслали ви. **З’єднати** · **Відхилити**
 
-Both screens explain the existing sharing policy above the buttons.
+## What Allow trusts
 
-> Both computers see shared project names. They can edit boards shared on both.
->
-> Обидва комп’ютери бачать назви спільних проєктів. Вони можуть змінювати спільні дошки.
+Allow trusts the exact HTTPS address on the home screen. Delegatus checks the
+certificate and shows whether this address has been linked before. A first
+meeting gives it no independent way to identify the person at that site.
+A site can claim that its owner pressed Link and supply the matching code.
+**If you allow a wrong address, that site gets the projects listed on your
+screen until you disconnect it.** Disconnecting cannot recall copies it received.
+
+Each screen lists the projects visible from that computer by name, including any
+explicit project choice. A changed list requires another review. Each computer
+stores its own list. It sends names only for projects still shared locally and
+on that list. Boards, tasks, agents and project seat messages require the project
+on both computers. Telegram history receipts have no project key in v1, so a
+limited link leaves them with the sender. A project shared later stays off until
+the owner selects it for this machine in Linked installs. Removing the connection
+ends local access before any attempt to contact the other computer.
+
+The home owner can turn off direct messages between Legatus seats on the first
+screen. The receiving page shows the choice. Allow records it on the proposal
+and Link accepts it for the grant. The optional `legatus` flag defaults to off
+when absent. Seat messaging enforces this flag separately.
+
+Existing links and manual codes keep the install-wide policy. Limited records
+use separate arrays in the same version-one files. On rollback an older reader
+skips these links and credentials. It can still use ordinary links. Upgrade both
+computers for both limits. An older endpoint applies its own sharing policy.
 
 ## Signing in on a solo install
 
@@ -122,7 +144,7 @@ issued on navigation cannot authorize a link or a manual code on their own.
    target and verifier without projects. Never reuse another match. Explicit project
    proposals still need their existing sharing decision. Even the older agent command
    must wait for Allow before contacting an unfamiliar address. Open the returned
-   confirmation URL in this tab. Sharing stays as set. Shared boards can sync after redemption.
+   confirmation URL in this tab. The review sets the limit for this link. Shared boards can sync after redemption.
 6. Carry the optional `requestedName` in M.14’s request. B stores it on the request
    alongside the challenge and A’s label. A repeat cannot change the name or install.
    B’s page reads the selected request only. A URL parameter cannot replace the name.
@@ -145,18 +167,13 @@ issued on navigation cannot authorize a link or a manual code on their own.
 | Wrong or changed site | Show full origin. Recheck TLS each call. Stop on mismatch. |
 | Replay or swap | Expiry, verifier, install binding and single-use code allow one grant at most. |
 | Forged press | Refuse framed, cross-site, agent, service, key-only and non-owner actions. |
-
-HTTPS verifies the address. The owner must recognize it. Trust the sites and signed-in sessions.
-A foreign server at an address accepted by mistake can report approval and supply
-all subsequent pairing responses itself. The match code is derived from the request
-that the server received. Independent verification of the intended owner's approval
-requires a trusted binding to that owner established outside this exchange.
-Removing a mistaken link stops further sync. It cannot recall data already shared.
+| Wrong site claims approval | It sees only reviewed projects, even if it advertises every key. |
+| A later project becomes shared | Each owner must enable it separately for this link. |
 
 ## Deferred
 
 Keep [§5.2](linked-installs.md#52-direct-peers-and-the-separate-install-ping). No Delegatus
-relay, rendezvous, automatic network changes, new sharing policy or sync format.
+relay, rendezvous, automatic network changes or new board sync format.
 
 ## Build order
 

@@ -166,8 +166,10 @@ test("a seat checks the address, proposes the link, the operator allows it here 
 
   // The operator's press, on the accepting install's page.
   const request = new URL(confirmUrl).searchParams.get("request")!;
+  const { review } = await fetch(work + "/api/links/authorize?request=" + request, {
+    headers: { cookie: installs.ownerCookie(work), "sec-fetch-site": "same-origin" } }).then(r => r.json());
   const pressed = await fetch(`${work}/api/links/authorize`, { method: "POST", headers: { cookie: installs.ownerCookie(work), "sec-fetch-site": "same-origin", "content-type": "application/json" },
-    body: JSON.stringify({ request, decision: "link", share: [project] }) });
+    body: JSON.stringify({ request, review, decision: "link", share: [project] }) });
   expect([pressed.status, (await pressed.json() as { state: string }).state]).toEqual([200, "approved"]);
   // This install has no link record of that address, so it waits for the answer here.
   await pollLinkProposals();

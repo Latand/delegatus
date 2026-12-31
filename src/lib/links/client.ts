@@ -10,7 +10,7 @@ import { isPublicAddress } from "@/lib/oauth/clients";
 
 import { ensureSelf, readSelf } from "./self";
 import { findPeer, grantRows, markPeerCall, peerRows, putPeer, remoteProjects, removePeer, sharedDigest, updateRemoteProjects } from "./protocol";
-import { isSharedProject, readPeers, sharedProjects, type Link, type SharedProject } from "./state";
+import { isSharedProject, projectsFor, readPeers, sharedProjects, type LinkAccess, type Link, type SharedProject } from "./state";
 import { LOOPBACK_PROBE_HOSTS } from "@/runtime-host/deploymentProxy";
 import { ownBoardStoreId, recordSeatMessages } from "./boardLinks";
 import { linkedContext, linkedPeer } from "./linked";
@@ -42,7 +42,8 @@ const remoteAgentEpoch = sharedLinkState("client.remoteAgentEpoch", () => new Ma
 const syncQueues = sharedLinkState("client.syncQueues", () => new Map<string, Promise<void>>());
 const sameLink = (current: Link | undefined, expected: Link): current is Link => !!current &&
   current.id === expected.id && current.grantId === expected.grantId && current.token === expected.token &&
-  current.store === expected.store && current.url === expected.url;
+  current.store === expected.store && current.url === expected.url &&
+  JSON.stringify(current.allowedProjects) === JSON.stringify(expected.allowedProjects);
 type Target = { url: URL; address: string };
 const bare = (host: string) => host.replace(/^\[|\]$/g, "");
 const loopback = (host: string) => host === "::1" || net.isIP(host) === 4 && host.split(".")[0] === "127";
@@ -111,7 +112,7 @@ export async function call(target: Target, route: string, method: "GET" | "POST"
 
 /** `keepFailedSync` answers with the link even when its first sync fails: the
     link exists once the code is redeemed, and its row says what failed. */
-export async function connectPeer(input: { url: string; code: string; name?: string }, options: { resume?: string; keepFailedSync?: boolean; publicOnly?: boolean; install?: string; authorized?(): boolean } = {}): Promise<Link> {
+export async function connectPeer(input: { url: string; code: string; name?: string }, options: LinkAccess & { proposalId?: string; resume?: string; keepFailedSync?: boolean; publicOnly?: boolean; install?: string; authorized?(): boolean } = {}): Promise<Link> {
   const target = await peerTarget(input.url, "board:sync", options.publicOnly);
   const code = input.code.toUpperCase().replace(/[IL]/g, "1").replace(/O/g, "0").replace(/-/g, "");
   if (!/^[0-9A-HJKMNP-TV-Z]{16}$/.test(code)) throw new LinkError("invalid-code");
@@ -159,19 +160,24 @@ export async function connectPeer(input: { url: string; code: string; name?: str
     return rejectGrant("not-delegatus");
   }
   try { check(); } catch { return rejectGrant("owner-required"); }
-  if (remote.id === self.installId || answer.body.storeId === ownStore || readPeers().peers.some((peer) => peer.install === remote.id || peer.store === answer.body.storeId)) {
+  if (remote.id === self.installId || answer.body.storeId === ownStore || readPeers().peers.some((peer) => peer.install === remote.id || peer.id === remote.id || peer.store === answer.body.storeId)) {
     return rejectGrant("already-linked");
   }
-  const link: Link = { ...(options.publicOnly ? { publicOnly: true } : {}), id: remote.id, url: target.url.origin, token: grant.token, grantId: grant.id, install: remote.id,
+  const link: Link = { ...(options.publicOnly ? { publicOnly: true } : {}),
+    allowedProjects: options.allowedProjects, legatus: options.legatus,
+    id: options.proposalId ?? remote.id, url: target.url.origin, token: grant.token, grantId: grant.id, install: remote.id,
     label: input.name?.trim().slice(0, 100) || remote.label.slice(0, 100), store: answer.body.storeId, state: "active", lastCall: null, error: null };
   putPeer(link);
   try { await syncPeer(link.id); }
   catch (error) { if (!options.keepFailedSync) throw error; }
-  return findPeer(link.id)!;
+  const saved = findPeer(link.id);
+  if (!saved) throw new LinkError("not-found");
+  return saved;
 }
 
 export async function syncPeer(id: string, options: { recover?: boolean } = {}): Promise<{ peer: Link; remote: SharedProject[] }> {
   const previous = syncQueues.get(id);
+  if (previous && !findPeer(id)) throw new LinkError("not-found");
   let release = () => {};
   const current = new Promise<void>((resolve) => { release = resolve; });
   syncQueues.set(id, current);
@@ -213,7 +219,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
     }
     exchange = self ? taskExchange({ id, install: peer.install, store: peer.store }, self) : null;
     exchange?.begin();
-    let local = sharedProjects();
+    let local = projectsFor(peer);
     let localHash = sharedDigest(local);
     const sentKey = `${peer.url}:${id}`;
     let send = recovering || lastSent.get(sentKey) !== localHash;
@@ -238,7 +244,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       stillLinked();
       // A prior delivery can wait for the runtime host. Build every wire part
       // after checking the live authorization and sharing boundary again.
-      const currentLocal = sharedProjects();
+      const currentLocal = projectsFor(peer);
       const currentHash = sharedDigest(currentLocal);
       // Recovery negotiates from an empty wire digest. Check for changes
       // across the awaits against the sharing list actually stored locally.
@@ -262,7 +268,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       }
       const taskParts = await exchange?.request(linked) ?? {};
       stillLinked();
-      if (sharedDigest(sharedProjects()) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
+      if (sharedDigest(projectsFor(peer)) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
       const outboundAgents = linked.size && agentCapable.has(id) ? await agentPart(`peer:${id}`, agentState.pushed, linked, agentState.pushOffset) : null;
       const ownStore = await linkStoreStep("own-store", ownBoardStoreId);
       const seatExchange: ReturnType<typeof seatMessagesPart> = messagesAgreed && !send && remoteTotal === null
@@ -270,7 +276,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
         : { sm: { v: 1 } };
       const { sm } = seatExchange;
       stillLinked();
-      if (sharedDigest(sharedProjects()) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
+      if (sharedDigest(projectsFor(peer)) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
       const pushAgents = outboundAgents && ("rows" in outboundAgents || "reset" in outboundAgents) ? outboundAgents : null;
       const push = pushAgents ? { ...(taskParts.push ?? {}), agents: pushAgents } : taskParts.push;
       const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, ...seatExchange, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
@@ -278,6 +284,12 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
         ...(remoteTotal !== null ? { want: received.length } : {}), ...taskParts,
         ...(linked.size ? { agents: encodeCursor(agentState.pull), ...(agentState.pullOffset ? { agentPage: agentState.pullOffset } : {}) } : {}), ...(push ? { push } : {}) }, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` }, undefined, SYNC_CALL_TIMEOUT_MS);
       const live = stillLinked();
+      // Discard a stale page and restart with the current local list. A
+      // disconnect or per-link change has already failed stillLinked().
+      if (answer.status === 200 && sharedDigest(projectsFor(live)) !== currentHash) {
+        if (calls === MAX_SYNC_CALLS - 1) throw new LinkError("sharing-changed");
+        continue;
+      }
       if (answer.status === 401) {
         putPeer({ ...live, state: "revoked", error: "revoked", detail: undefined });
         dropAgents(`peer:${id}`);
@@ -452,33 +464,33 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
 export async function removeConnectedPeer(id: string): Promise<{ warned: boolean }> {
   const peer = findPeer(id);
   if (!peer) throw new LinkError("not-found");
+  // Cut off pending calls before DNS or the best-effort remote revocation.
+  removePeer(id);
+  forgetTaskExchange(id);
+  agentCapable.delete(id);
+  remoteAgentEpoch.delete(id);
+  lastSent.delete(`${peer.url}:${id}`);
   let warned = false;
   try {
     const target = await peerTarget(peer.url, "board:sync", peer.publicOnly);
     const answer = await call(target, "/api/peer/v1/grant", "DELETE", undefined, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` });
     warned = answer.status !== 200;
   } catch { warned = true; }
-  const live = findPeer(id);
-  if (sameLink(live, peer)) {
-    removePeer(id);
-    agentCapable.delete(id);
-    remoteAgentEpoch.delete(id);
-    lastSent.delete(`${peer.url}:${id}`);
-  }
   return { warned };
 }
 
 export function projectLinkStates() {
-  const local = new Set(sharedProjects().map((project) => project.key));
+  const shared = sharedProjects();
   const linked = [
-    ...peerRows().map((peer) => ({ id: peer.id, label: peer.label, state: peer.state })),
-    ...grantRows().map((grant) => ({ id: grant.id, label: grant.label, state: "active" })),
+    ...peerRows().map((peer) => ({ id: peer.id, label: peer.label, allowedProjects: peer.allowedProjects, state: peer.state })),
+    ...grantRows().map((grant) => ({ id: grant.id, label: grant.label, allowedProjects: grant.allowedProjects, state: "active" })),
   ];
   return linked.map((peer) => {
-    if (peer.state === "revoked") return { ...peer, projects: [] };
+    const local = new Set(projectsFor(peer, shared).map(p => p.key));
+    if (peer.state === "revoked") return { id: peer.id, label: peer.label, state: peer.state, projects: [] };
     const remoteRows = remoteProjects(peer.id);
     const remote = new Set(remoteRows.map((project) => project.key));
-    const names = new Map([...sharedProjects(), ...remoteRows].map((project) => [project.key, project.name]));
+    const names = new Map([...remoteRows, ...shared].map((project) => [project.key, project.name]));
     return { id: peer.id, label: peer.label, state: peer.state, projects: [...new Set([...local, ...remote])].sort().map((key) => ({ key,
       name: names.get(key) ?? key, state: local.has(key) && remote.has(key) ? "linked" : local.has(key) ? "only-here" : "only-there" })) };
   });

@@ -36,6 +36,17 @@ const state = (filename: string) => {
   finally { db.close(); }
 };
 
+test("a limited link with a mutual project cannot carry receipts without a project", async () => {
+  const f = fixture();
+  try {
+    await recordOutbound(f.ports.filename, message);
+    const limited = { ...link, limited: true };
+    const ports = { ...f.ports, current: () => limited };
+    expect(await exchangeTelegramPublications(limited, { v: 1, destination }, ports)).toEqual({ v: 1 });
+    expect(state(f.ports.filename)[0]).toMatchObject({ state: "unrouted", attempts: 0 });
+  } finally { f.cleanup(); }
+});
+
 test("handoff pins the authenticated install; only a service acknowledgement settles custody", async () => {
   const f = fixture();
   try {
