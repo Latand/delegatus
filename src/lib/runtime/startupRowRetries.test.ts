@@ -9,6 +9,7 @@ import { orphanedHostNotice, StartupRowRetries, startupRowNotice, startupRowReas
 import { AgentRegistry } from "@/lib/agent/registry";
 import { countBoardTasks } from "@/lib/tasks/boardVisibility";
 import { loadTasks, loadTasksForList, mutateTasks } from "@/lib/tasks/store";
+import { projectInfoFromCwd } from "@/lib/scanner/describe";
 import { statePath } from "@/lib/configDir";
 
 const KEY = "codex:25300000-0000-0000-0000-000000000071";
@@ -324,7 +325,7 @@ test.each([false, true])("a surviving pipeline reserves a deleted unlinked notic
     const removed = cards()[0]!;
     expect(removed.machine).toBeUndefined();
     const lane = buildPipeline({ id: "alarm-binding", task: "Investigate startup", project: removed.project,
-      taskIds: [removed.id], repoDir: directory, stages: [], srcPath: null, srcConversationId: null, now });
+      taskIds: [removed.id], repoDir: directory, state: "draft", stages: [], srcPath: null, srcConversationId: null, now });
     savePipelines([lane]);
     const saved = findPipelineRecord(lane.id)!;
     expect(saved.taskIds).toEqual([removed.id]);
@@ -535,6 +536,28 @@ test("a full board keeps one assigned orphan alarm off the board through retries
     expect(alarms()).toMatchObject([{ board: "hidden", status: "assigned", text: expect.stringContaining("stop refused") }]);
     await startupRowNotice(entry, null);
     expect(alarms()).toMatchObject([{ board: "hidden", status: "done" }]);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("a full board keeps one inbox quarantine notice off the board through retries and closure", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "full-board-inbox-"));
+  const project = projectInfoFromCwd(cwd)!.project;
+  const key = "codex:25300000-0000-0000-0000-000000000095";
+  const entry = { key: { engine: "codex" as const, sessionId: key.slice(6) }, cwd };
+  const row = { key, attempts: 3, reason: "adoption-failed" as const, nextAt: 60000, quarantined: true };
+  const file = statePath("tasks.json");
+  const at = "2026-12-01T00:00:00Z";
+  try {
+    mutateTasks(tasks => ({ tasks: [...tasks, ...Array.from({ length: BOARD_TASKS_PER_PROJECT_LIMIT }, (_, i) => ({
+      id: `inbox-band-${i}`, project, text: `Task ${i}`, status: "assigned" as const, placement: "unplaced" as const,
+      assignments: [], createdAt: at, updatedAt: at,
+    }))], result: undefined }), file);
+    const notices = () => loadTasks(file).filter(task => task.text.includes(key));
+    await startupRowNotice(entry, row);
+    await startupRowNotice(entry, { ...row, reason: "incumbent-owned" });
+    expect(notices()).toMatchObject([{ board: "hidden", status: "inbox", text: expect.stringContaining("incumbent-owned") }]);
+    await startupRowNotice(entry, null);
+    expect(notices()).toMatchObject([{ board: "hidden", status: "done" }]);
   } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 });
 

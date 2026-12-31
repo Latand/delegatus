@@ -125,7 +125,7 @@ test("a link-only pipeline commit during admission leaves a separate assigned al
   expect(initial.assignments).toEqual([]);
   expect(initial.workLinks ?? []).toEqual([]);
   const lane = buildPipeline({ id: "alarm-link", task: "Investigate startup", project: key, repoDir: entry.cwd,
-    stages: [], srcPath: null, srcConversationId: null, now: new Date().toISOString() });
+    state: "draft", stages: [], srcPath: null, srcConversationId: null, now: new Date().toISOString() });
   savePipelines([lane]);
   const writer = new Database(db);
   writer.exec("BEGIN IMMEDIATE");
@@ -227,6 +227,37 @@ test.each([false, true])("linked startup reuses pre-installation UUIDs (replacem
   expect(find(file, oldId)?.text).toContain("incumbent-owned");
   await startupRowNotice(entry, null);
   expect(find(file, oldId)?.status).toBe("done");
+});
+
+test("notices of another machine under older ids are neither rewritten nor hide the local one", async () => {
+  const { startupRowNotice } = await import("@/lib/runtime/startupRowRetries");
+  const { state, file } = linkedInstall();
+  const entry = alarmEntry(state);
+  const session = `codex:${entry.key.sessionId}`;
+  const row = { key: session, attempts: 3, nextAt: 60000, quarantined: true, reason: "incumbent-owned" as const };
+  const text = `Structured host startup quarantine\n\n${session}\nReason: adoption-failed. Only this row retries with bounded backoff.`;
+  const olderId = (value: string, tail?: string) => {
+    const digest = createHash("sha256").update(value).digest("hex");
+    return [digest.slice(0, 8), digest.slice(8, 12), `8${digest.slice(13, 16)}`, `8${digest.slice(17, 20)}`,
+      tail ? digest.slice(20, 24) + tail : digest.slice(20, 32)].join("-");
+  };
+  const plant = (id: string, machine: string) => {
+    create(file, text, key, false, () => id);
+    mutateTasks(tasks => ({ tasks: tasks.map(task => task.id === id ? { ...task, machine } : task), result: null }), file);
+    return find(file, id)!;
+  };
+  const original = plant(olderId(session), PEER);
+  await startupRowNotice(entry, null);
+  expect(loadTasks(file)).toEqual([original]);
+  const local = plant(olderId(`startup-quarantine:${session}`, "00000001"), SELF);
+  const later = plant(olderId(`startup-quarantine:${session}`, "00000002"), PEER);
+  await startupRowNotice(entry, row);
+  expect(loadTasks(file)).toHaveLength(3);
+  expect(find(file, local.id)?.text).toContain("incumbent-owned");
+  await startupRowNotice(entry, null);
+  expect(find(file, local.id)?.status).toBe("done");
+  expect(find(file, original.id)).toEqual(original);
+  expect(find(file, later.id)).toEqual(later);
 });
 
 test.each([false, true])("independent linked alarms survive delayed exchange and restart (replacement %p)", async replacement => {
