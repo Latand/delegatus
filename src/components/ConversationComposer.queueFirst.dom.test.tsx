@@ -9,7 +9,7 @@ import { setLocale, translate } from "@/lib/i18n";
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 
-import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
+import { composerSubmissionPayloads, composerSubmissionSaving } from "@/lib/composerSubmissionPayloads";
 import { appendComposerDraft, ConversationComposer, writePendingDeliveries } from "./ConversationComposer";
 import { readOutbox, resetOutboxForTests, retryOutbox } from "./conversation/outbox";
 import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
@@ -390,23 +390,29 @@ for (const away of [false, true]) test(`words neither the message nor the draft 
 });
 
 test("a reload while a message of plain words is still being prepared sends it once", async () => {
+  const waitFor = async (ready: () => boolean) => {
+    const deadline = performance.now() + 2_000;
+    while (!ready() && performance.now() < deadline) await turns(1);
+    expect(ready()).toBe(true);
+  };
   await sendTheLongWay("plain and unfinished", async ({ root, requests, answerReads }) => {
     await act(async () => root.unmount());
     /* The page is gone, and with it the preparation: only what it stored is left. */
     const stored = sessionStorage.getItem("llvOutbox:" + LONG_WAY)!;
     answerReads();
-    await turns(24);
+    await waitFor(() => !composerSubmissionSaving(LONG_WAY));
     for (const ref of await composerSubmissionPayloads.list(LONG_WAY)) await composerSubmissionPayloads.settle(ref);
     const key = "cut-short", row = JSON.parse(stored)[0];
     sessionStorage.setItem("llvOutbox:" + LONG_WAY, JSON.stringify([{ ...row, id: key }]));
     resetOutboxForTests();
     await composerSubmissionPayloads.retain({ conversationId: LONG_WAY, key }, { text: "plain and unfinished", images: [], files: [] });
-    requests.length = 0;
+    expect(requests).toEqual([]);
     const again = await renderInto(<ConversationComposer file={{ ...file, conversationId: LONG_WAY, project: `long-way-${longWays += 1}` }} />);
-    await turns(32);
+    try {
+      await waitFor(() => requests.length > 0);
+      expect(await composerSubmissionPayloads.list(LONG_WAY)).toEqual([]);
+    } finally { await act(async () => again.root.unmount()); }
     expect(requests).toEqual(["/api/conversation-host"]);
-    expect(await composerSubmissionPayloads.list(LONG_WAY)).toEqual([]);
-    await act(async () => again.root.unmount());
   });
 });
 
