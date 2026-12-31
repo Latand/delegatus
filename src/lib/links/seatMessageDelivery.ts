@@ -64,10 +64,10 @@ export async function deliverLinkedSeatMessage(project: string, text: string, au
   const selected = await dispatchConversationMessage(request, { ...request, pid: null }, {
     structured: enqueue, legacy: deliverConversationMessage,
   });
-  // A rotation while the host was being read leaves the inbox row for
-  // the next sync. A durable reservation always wins over a fresh dispatch.
-  if (legatus && !selected.result.ok && !selected.result.operationId
-    && (selected.result.code === "legatus_not_designated" || selected.result.code === "orchestrator-recipient-revoked"))
+  // The host can report a replacement without a code after reading the
+  // session. Only a proven refusal before reservation can change recipients.
+  if (legatus && !selected.result.ok && !selected.result.operationId && selected.result.admission === "refused"
+    && (selected.result.successorConversationId || !mainLegatusSeat(admitted.recipient)))
     return { st: "retry" };
   if (selected.transport === "structured") {
     const structured = selected.result;

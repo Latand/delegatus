@@ -737,23 +737,35 @@ test("direct Legatus refuses project and restricted seats, reserved text and mis
   expect((await send(a, "member")).body.code).toBe("linked_legatus_unreachable");
 }, 30_000);
 
-test("direct Legatus rechecks a revoked grant while waiting for the host", async () => {
-  const { a, b, id, designate, send } = await legatusPair("revoke");
+for (const change of ["revoke", "rotate"] as const) test("direct Legatus rechecks delivery while waiting for the host, " + change, async () => {
+  const { a, b, id, designate, send } = await legatusPair(change);
   await designate(a);
-  await designate(b);
+  const original = await designate(b);
   const grant = ((await request(b, "/api/links/grants")).body.grants as { id: string }[])[0]!;
   await request(b, "/test/seat-delivery?mode=hold");
-  expect((await send(a, "revoke")).status).toBe(200);
+  const sent = await send(a, change);
+  expect(sent.status).toBe(200);
   const pending = request(a, "/api/links/peers/" + id, "POST");
+  let successor;
   try {
     for (let i = 0; i < 200 && !(await request(b, "/test/seat-delivery")).body.held; i++) await Bun.sleep(10);
     expect((await request(b, "/test/seat-delivery")).body.held).toBe(true);
-    expect((await request(b, "/api/links/grants?id=" + grant.id, "DELETE")).status).toBe(200);
+    if (change === "revoke") expect((await request(b, "/api/links/grants?id=" + grant.id, "DELETE")).status).toBe(200);
+    else successor = await designate(b);
   } finally { await request(b, "/test/seat-delivery?mode=release"); }
-  expect((await pending).status).toBe(409);
-  expect(await linkedDeliveries(b)).toHaveLength(0);
-  expect((await request(b, "/test/seat-delivery")).body.commands).toBe(0);
-  expect((await send(a, "after-revocation")).body.code).toBe("link_revoked");
+  if (successor) {
+    expect(successor.status).toBe(200);
+    expect(successor.body.conversationId).not.toBe(original.body.conversationId);
+    expect((await pending).status).toBe(200);
+    await sync(a, id);
+    expect(await linkedDeliveries(b)).toMatchObject([{ conversationId: successor.body.conversationId }]);
+    expect(await receiptFor(a, sent)).toMatchObject({ state: "accepted" });
+  } else {
+    expect((await pending).status).toBe(409);
+    expect(await linkedDeliveries(b)).toHaveLength(0);
+    expect((await request(b, "/test/seat-delivery")).body.commands).toBe(0);
+    expect((await send(a, "after-revocation")).body.code).toBe("link_revoked");
+  }
 }, 30_000);
 
 for (const old of ["client", "server"] as const) test("direct Legatus negotiates with a d4f39325 " + old, async () => {
