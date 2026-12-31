@@ -840,6 +840,7 @@ test("projectless grants suspend on routing, resume on clearing and revoke indiv
     const anonymous = request("anonymous");
     anonymous.input.requester.is_anonymous_admin = true;
     const guest = request("guest");
+    guest.answer.progress = "none";
     guest.input.requester.can_restrict_members = false;
     for (const raw of [stranger, anonymous, { ...guest, delivery: "guest" as const },
       { ...first, input: { ...first.input, requester: undefined } }]) expect(evaluate(requestSchema.parse(raw))).toBeUndefined();
