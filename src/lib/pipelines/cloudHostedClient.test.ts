@@ -936,6 +936,49 @@ test.each(["resumes", "is superseded while queued"] as const)("four starting con
   after.open(); await settlePipelineControllerJobs();
 }, 8_000);
 
+test("a job that gives up its outside wait stops queueing for a slot, and one that ended takes none back", async () => {
+  const { startPipelineControllerJob, settlePipelineControllerJobs, PIPELINE_CONTROLLER_MAX_JOBS } = await import("./controllerJobs");
+  const gate = () => { let open!: () => void; const held = new Promise<void>(resolve => { open = resolve; }); return { held, open }; };
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const wait = gate(), peers = gate(), left = gate(), after = gate(), waiting = gate(), leftEnded = gate(), abort = new AbortController();
+  let resumed = false;
+  try {
+    expect(startPipelineControllerJob("outside-abandoned", async outside => {
+      const held = outside(wait.held, abort.signal); waiting.open(); await held; resumed = true;
+    }, async () => "unchanged")).toBe(true);
+    await waiting.held;
+    for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) expect(startPipelineControllerJob(`outside-peer-${n}`, () => peers.held, async () => "unchanged")).toBe(true);
+    wait.open(); await settle();
+    expect(resumed).toBe(false);
+    abort.abort(); await settle();
+    expect(resumed).toBe(true);
+    peers.open(); await settlePipelineControllerJobs();
+
+    // This job ends while its outside wait is still running.
+    expect(startPipelineControllerJob("outside-left", async outside => { void outside(left.held).finally(leftEnded.open); }, async () => "unchanged")).toBe(true);
+    await settlePipelineControllerJobs();
+    left.open(); await settle(); await leftEnded.held;
+    for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) expect(startPipelineControllerJob(`outside-after-${n}`, () => after.held, async () => "unchanged")).toBe(true);
+  } finally { wait.open(); peers.open(); left.open(); after.open(); abort.abort(); await settlePipelineControllerJobs(); }
+}, 8_000);
+
+test("cancellation ends a connect wait at once, without the periodic authority check", async () => {
+  const real = globalThis.setInterval;
+  const interval = spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms?: number, ...rest: unknown[]) =>
+    real(ms === 1_000 ? () => {} : run, ms, ...rest)) as typeof setInterval);
+  try {
+    const f = fixture({ waitForEnvironment: () => { queueMicrotask(() => f.abort.abort()); return new Promise<void>(() => {}); } });
+    f.respond((frame, socket) => {
+      if (frame.method !== "command/exec") return f.original(frame, socket);
+      socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } });
+    });
+    const error = await f.client.submit(f.input).catch(error => error);
+    expect(error).toBeInstanceOf(CloudSubmissionNotStartedError);
+    expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(1);
+    expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
+  } finally { interval.mockRestore(); }
+}, 4_000);
+
 test.each(["exhausted", "cancelled", "superseded"] as const)("deferred registry connect %s never starts a turn", async outcome => {
   let waits = 0;
   const f = fixture({ waitForEnvironment: async signal => {
