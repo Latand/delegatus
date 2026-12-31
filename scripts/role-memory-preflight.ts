@@ -47,7 +47,8 @@ export function inspectMemoryCopy(filename: string) {
       const state = states.get(pipelineId, stageId, attempt);
       oversized.push({ pipelineId, stageId, attempt, bytes, pipeline: state?.lane ?? "unknown", stage: state?.stage ?? "unknown" });
     }
-    return { legacyBytes: LEGACY_BLOCK_BYTES, active, selections, oversized, needsReview: oversized.length > 0 };
+    return { legacyBytes: LEGACY_BLOCK_BYTES, active, selections, oversized, needsReview: oversized.length > 0,
+      claudeResume: "A resumed Claude conversation can keep its original rules, including a limited selection from before the update, even when memory is switched off. Start a new conversation to use the current rules. The effect of compaction is unverified." };
   } finally { db.close(); }
 }
 

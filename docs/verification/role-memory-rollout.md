@@ -52,11 +52,14 @@ requires a version that supports this field. The tested minimum is
 2.1.358. A failed handshake stops startup. Delegatus creates no prompt
 file for this transport.
 
-The engine can retain its own prompt snapshot. In an isolated test with
-Claude Code 2.1.358, ordinary resumes kept the original prompt after a
-change and after the new launch supplied no rules. Start a fresh
-conversation when the new wording or a withdrawal must apply immediately.
-An initialization reply alone leaves the Claude receipt unconfirmed.
+A resumed Claude conversation can keep its original rules, including a limited selection from before the update, even when memory is switched off.
+Start a new conversation to use the current rules.
+The effect of compaction is unverified.
+An isolated test with Claude Code 2.1.358 observed the original block
+on the first turn and both ordinary resumes. The same test in bare mode
+observed the initial block, changed block and empty set in order. The
+engine owns its prompt snapshots. An initialization reply alone leaves
+the Claude receipt unconfirmed, including a requested withdrawal.
 
 ## Stop and downgrade
 

@@ -1,5 +1,6 @@
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { engineMemoryOff } from "@/lib/memory/source";
+import { roleMemoryEnabled } from "./settings";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -245,9 +246,12 @@ export async function recordMemoryDelivery(start: MemoryEngineStart, clean: bool
             const token = randomUUID();
             const row: MemoryDelivery = { schemaVersion: 1, confirmed: false, receiptToken: token, conversationId: start.conversationId, ...(start.attempt ? { attempt: start.attempt } : {}), engine: start.engine, at: new Date().toISOString(), scopes: selection?.scopes ?? [], rules: selection?.rules ?? [], bytes: Buffer.byteLength(selection?.block ?? ""), ...(selection?.reason ? { reason: selection.reason, shadowIds: selection.shadowIds, removed: selection.removed } : {}), engineMemory: files.map(({ kind, hash, bytes, loadedBytes }) => ({ kind, hash, bytes, loadedBytes })) };
             if (selection?.evidence) row.evidence = selection.evidence;
-            // The broker observes startup and MCP discovery. It cannot tell
-            // which instructions the model received on a fresh or resumed turn.
-            if (start.engine === "claude" && row.rules.length) row.pendingObservation = "claude-input";
+            // Claude may reuse its original prompt even after the current
+            // set becomes empty. Startup cannot confirm either a new block
+            // or withdrawal of the previous one.
+            if (start.engine === "claude" && (selection || (!clean && !roleMemoryEnabled()))) {
+              row.pendingObservation = "claude-input";
+            }
             const body = JSON.stringify(row);
             const bodyBytes = Buffer.byteLength(body);
             if (bodyBytes > MAX_DELIVERY_BYTES || (bodyBytes > METADATA_BYTES

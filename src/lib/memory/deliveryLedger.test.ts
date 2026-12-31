@@ -94,6 +94,37 @@ test("starting a Claude process alone cannot certify the learned rules it was of
   expect(deliveredRuleToConversation(input.conversationId, offered.id, offered.hash)).toBe(false);
 });
 
+test("resuming Claude cannot confirm a changed rule set or a withdrawal by acknowledging startup", async () => {
+  const input = { ...start("claude"), attempt: undefined, captureContext: true, nativeMemoryEnabled: false };
+  const previous = process.env.LLV_ROLE_MEMORY;
+  const resume = async () => {
+    let receipt: MemoryDeliveryReceipt | undefined;
+    const prompt = await learnedRulesForLaunchProfile(profile, input, value => { receipt = value; });
+    expect(receipt).toBeDefined();
+    await confirmMemoryDelivery(receipt);
+    await confirmMemoryDelivery({ sequence: receipt!.sequence, token: receipt!.token });
+    expect(receipt?.contextDelivery).toBeUndefined();
+    return prompt;
+  };
+  try {
+    delete process.env.LLV_ROLE_MEMORY;
+    const a = lesson("Verify the receipt before resuming pending work.");
+    expect(await resume()).toContain(a.id);
+    const b = lesson("Check each dependency before resuming pending work.", 2);
+    expect(await resume()).toContain(b.id);
+    process.env.LLV_ROLE_MEMORY = "off";
+    expect(await resume()).toBeUndefined();
+    const rows = memoryDeliveries().map(row => row.delivery);
+    expect(rows.map(row => row.rules.length)).toEqual([1, 2, 0]);
+    for (const row of rows) {
+      expect(row).toMatchObject({ confirmed: false, pendingObservation: "claude-input" });
+      for (const rule of row.rules) expect(deliveredRuleToConversation(input.conversationId, rule.id, rule.hash)).toBe(false);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+  }
+});
+
 test("both engines prepare and reopen all 2600 rules before a project alias joins and only observed input receives credit", async () => {
   const project = profile.learnedRules.project, old = "earlier-ledger-project";
   const at = new Date().toISOString();

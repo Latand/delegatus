@@ -64,8 +64,9 @@ A required withdrawal that cannot be verified stops dispatch. A surviving
 Codex socket retains its original launch and honors the same off switch.
 
 Claude startup can acknowledge initialization before the model sees its
-input. A prepared Claude block with rule ids carries `pendingObservation`
-set to `claude-input`. It earns no automatic delivery or usage credit.
+input. A prepared Claude selection or a request to turn learned memory
+off for an ordinary conversation carries `pendingObservation` set to
+`claude-input`. Neither receives automatic delivery or usage credit.
 See [engine limits](../verification/role-memory-rollout.md).
 
 Native inputs are captured immediately before selection: Codex
