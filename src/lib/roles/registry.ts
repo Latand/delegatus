@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 
-import { effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, effortScale, persistentModelRefusal } from "@/lib/agent/efforts";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { validateLaunchModel } from "@/lib/agent/models";
@@ -217,8 +217,8 @@ function resolveConfig(definition: RoleDefinition, params: RoleParamValues, expl
   const model = validateLaunchModel(config.engine, config.model);
   if ("error" in model) return { ok: false, error: model.error };
   config.model = model.model;
-  const scale = effortScale(config.engine, config.model)!;
-  if (!scale.includes(config.effort)) return { ok: false, error: `effort for ${config.engine} must be one of: ${scale.join(", ")}` };
+  if (!acceptsEffort(config.engine, config.model, config.effort)) return { ok: false, error: persistentModelRefusal(config.engine, config.model, config.effort)
+    ?? `effort for ${config.engine} must be one of: ${effortScale(config.engine, config.model)!.join(", ")}` };
   return { ok: true, value: config };
 }
 

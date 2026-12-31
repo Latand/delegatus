@@ -5,6 +5,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type Dispatch, typ
 
 import { replaceRoleCatalog } from "@/components/DraftAgentPane";
 import { EngineMark } from "@/components/EngineMark";
+import { effortToken } from "@/components/reasoningTier";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
@@ -185,7 +186,7 @@ function Runtime({ config }: { config: RoleConfig }) {
   return (
     <span data-roles-runtime="" className="inline-flex items-center gap-1 whitespace-nowrap text-ui text-primary">
       <EngineMark engine={config.engine} size={12} />
-      <span><span data-roles-runtime-model="">{modelLabel(config)}</span> · {config.effort}{config.serviceTier ? ` · ${config.serviceTier}` : ""}</span>
+      <span><span data-roles-runtime-model="">{modelLabel(config)}</span> · {effortToken(config.effort)}{config.serviceTier ? ` · ${config.serviceTier}` : ""}</span>
     </span>
   );
 }

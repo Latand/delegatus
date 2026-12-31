@@ -8,7 +8,7 @@ import { isPublicationRecovery } from "./publicationHistory";
 import { pipelinePauseInputSchema } from "./pauseMetadata";
 import path from "node:path";
 import { isDismissedBy } from "@/lib/attention/dismissalTypes";
-import { effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort } from "@/lib/agent/efforts";
 import { validAgentMemoryMax, normalizeAgentMemoryCap } from "@/lib/runtime/agentMemoryConfig";
 import { normalizeClaudeLaunchModel, validateLaunchModel } from "@/lib/agent/models";
 import { MAX_SCAFFOLD_LENGTH } from "@/lib/roles/limits";
@@ -33,7 +33,7 @@ export function isEffectiveRole(value: unknown): value is EffectivePipelineRole 
   if (role.model && role.engine === "claude" && !normalizeClaudeLaunchModel(role.model)) return false;
   if (role.model && role.engine === "codex" && (role.model.length > 128 || !role.model.startsWith("gpt-") || /[\u0000-\u001f\u007f]/.test(role.model))) return false;
   if (role.model && role.engine === "antigravity" && "error" in validateLaunchModel("antigravity", role.model)) return false;
-  if (role.effort !== null && (typeof role.effort !== "string" || !effortScale(role.engine, role.model)!.includes(role.effort))) return false;
+  if (role.effort !== null && (typeof role.effort !== "string" || !acceptsEffort(role.engine, role.model, role.effort))) return false;
   return (
     (role.roleId === null || PIPELINE_ROLE_IDS.includes(role.roleId as typeof PIPELINE_ROLE_IDS[number])) &&
     (role.access === "read-only" || role.access === "read-write") &&

@@ -5231,3 +5231,26 @@ test.each(["gone", "window-wait", "window-requeue", "unknown", "unreadable", "pu
     journal.close(); registry.close(); fs.rmSync(directory, { recursive: true, force: true }); setSystemTime();
   }
 });
+
+test("a settings switch made during a turn of many hours waits for it and then applies; without a host it still settles", async () => {
+  let turn: "running" | "ended" = "running", hosted = true, retries = 0;
+  const actions: string[] = [], terminal = new Set<string>();
+  const live = host(async () => ({ outcome: "turn-started", turnId: "unexpected" }));
+  live.health = async () => ({ ...idleState(), status: turn === "running" ? "active" : "idle", activeTurnRef: turn === "running" ? "turn-long" : null });
+  const effect = { id: "effect:leave-persistent", kind: "runtime.reconfigure", eventSeq: 1,
+    payload: { operationId: "leave-persistent", conversationId: "conversation-long", model: "gpt-6.3-astra", effort: "high", fast: false } };
+  const queue = () => new StructuredDeliveryQueue({
+    effects: async () => terminal.has("leave-persistent") ? [] : [effect],
+    status: async () => ({ status: "queued", admittedAt: new Date(Date.now() - 20 * 3_600_000).toISOString() }),
+    transition: async (operationId, status) => { actions.push(status); if (status === "applied" || status === "failed") terminal.add(operationId); },
+  }, () => hosted ? live : null, undefined, () => { retries += 1; }, undefined, async (change) => { actions.push(`effort ${change.effort}`); });
+  await queue().drain();
+  expect(actions).toEqual([]);
+  expect(retries).toBe(0);
+  turn = "ended";
+  await queue().drain();
+  expect(actions).toEqual(["applying", "effort high", "applied"]);
+  actions.length = 0; terminal.clear(); hosted = false;
+  await queue().drain();
+  expect(actions).toEqual(["failed"]);
+});

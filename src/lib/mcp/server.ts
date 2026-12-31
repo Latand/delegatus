@@ -5054,7 +5054,7 @@ const pipelineStageSchema = z.object({
   model: z.string().nullable().optional()
     .describe("Stage-level model override, or null to inherit the role default. Must be a model the stage engine supports."),
   effort: z.string().nullable().optional()
-    .describe("Stage-level effort override, or null to inherit the role default. Must be an effort the stage engine supports."),
+    .describe("Stage-level effort override, or null to inherit the role default. Must be an effort the stage engine supports. `persistent` turns on Codex's persistent mode (hours of work, much of the limit) where the model and account list it; name it only when the user asked for it."),
   serviceTier: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/).nullable().optional()
     .describe("Codex service tier: a catalog id, or null to inherit the role tier. Explicit default or standard opts out of a role tier."),
   access: z.enum(["read-only", "read-write"]).optional()
@@ -5265,7 +5265,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     account: z.string().nullable().optional()
       .describe("Account this agent runs on, including role-preset spawns, or null to let the project's own selection choose. Honored only when the target project allows that account; an account outside the project's allowed set is refused with the allowed ones named. A project with no binding allows every account. The launch receipt records the account used."),
     model: z.string().optional(),
-    effort: z.string().optional(),
+    effort: z.string().optional().describe("Reasoning effort the model supports. `persistent` turns on Codex's persistent mode (hours of work, much of the limit) where the model and account list it; name it only when the user asked for it."),
     serviceTier: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/).optional()
       .describe("Codex only: catalog tier id such as priority or ultrafast; refused if the model/account does not offer it. default or standard opts out of a role tier."),
     fast: z.boolean().optional().describe("Codex speed: true means priority; must agree with serviceTier when both are present."),

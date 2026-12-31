@@ -430,6 +430,12 @@ async function listFilesInternal(
       entry.agentActivity.workProcesses = await activityProcesses(entry.pid);
       entry.agentActivity.turnStartedAt = entry.lastTurn?.endedAt === null ? entry.lastTurn.startedAt : entry.agentActivity.turnStartedAt;
     }
+    /* The transcript clock alone calls an open turn stalled after three minutes. A persistent
+       turn sleeps for hours; without its process it still reads stalled. */
+    if (entry.agentActivity?.persistent && entry.proc === "running" && entry.activityReason === "jsonl_turn_stalled") {
+      entry.activity = "live";
+      entry.activityReason = "jsonl_turn_open";
+    }
     entry.effort = entryEffort(entry);
     entry.serviceTier = entryServiceTier(entry, durableTiers);
     entry.fast = entry.serviceTier === null ? null : entry.serviceTier !== "default";

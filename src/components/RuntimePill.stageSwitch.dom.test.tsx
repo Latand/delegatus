@@ -466,3 +466,56 @@ for (const launchModel of [null, "gpt-6-luna"] as const) {
     }
   });
 }
+
+const astraCatalog = (...efforts: string[]) => ({ accounts: [{ id: "acct-a", label: "Account A", models: [{ slug: "gpt-6.3-astra", tiers: [], efforts }] }] });
+const astraFile = (change: Partial<FileEntry> = {}) => ({ ...file, engine: "codex", root: "codex-sessions", fmt: "codex", model: "gpt-6.3-astra", effort: "xhigh", durableLineage: undefined,
+  path: "/state/accounts/codex/acct-a/sessions/astra.jsonl", conversationId: "conversation_astra", ...change }) as unknown as FileEntry;
+const modeRow = () => document.querySelector<HTMLButtonElement>('[data-runtime-value="persistent"], [data-runtime-persistent] button');
+const reconfigured = () => calls.filter((call) => call.url === "/api/conversation-host").map((call) => call.body?.effort);
+
+for (const mobile of [true, false]) test(`persistent mode is a switch beside the levels that returns to the earlier effort (${mobile ? "phone" : "desktop"})`, async () => {
+  codexCatalog = astraCatalog("xhigh", "persistent");
+  const { host, root } = await openSheet(astraFile(), mobile);
+  await settle();
+  expect(modeRow()?.getAttribute("aria-checked")).toBe("false");
+  expect(document.body.textContent).toContain(translate("en", "reasoningTier.persistentHint"));
+  expect(modeRow()!.closest('[role="radiogroup"], [role="group"]')).toBeNull();
+  await act(async () => { modeRow()!.click(); });
+  await settle();
+  expect(reconfigured()).toEqual(["persistent"]);
+  const face = host.querySelector<HTMLElement>("[data-runtime-pill]")!;
+  expect(face.textContent).toContain("Persistent");
+  expect(face.querySelector("[data-effort-persistent]")).not.toBeNull();
+  expect(face.querySelector("[data-effort-pills]")).toBeNull();
+  if (!mobile) await act(async () => { face.click(); });
+  expect(modeRow()?.getAttribute("aria-checked")).toBe("true");
+  await act(async () => { modeRow()!.click(); });
+  await settle();
+  expect(reconfigured()).toEqual(["persistent", "xhigh"]);
+  await act(async () => { root.unmount(); });
+});
+
+test("persistent mode turned on elsewhere is left with the effort the server remembered", async () => {
+  const { root } = await openSheet(astraFile({ effort: "persistent", effortBeforePersistent: "max" }));
+  await act(async () => { modeRow()!.click(); });
+  await settle();
+  expect(reconfigured()).toEqual(["max"]);
+  await act(async () => { root.unmount(); });
+});
+
+test("a model change out of persistent mode carries the remembered effort", async () => {
+  const { root } = await openSheet(astraFile({ effort: "persistent", effortBeforePersistent: "max" }));
+  const sol = [...document.querySelectorAll<HTMLButtonElement>("[data-runtime-sheet-row]")].find((row) => row.textContent === "GPT-6.2-Sol")!;
+  await act(async () => { sol.click(); });
+  await settle();
+  expect(calls.findLast((call) => call.url === "/api/conversation-host")?.body).toMatchObject({ model: "gpt-6.2-sol", effort: "max" });
+  await act(async () => { root.unmount(); });
+});
+
+test.each([["an older catalog", astraCatalog("xhigh", "ultra"), "gpt-6.3-astra"], ["no catalog", null, "gpt-6.3-astra"], ["another model", astraCatalog("persistent"), "gpt-6.2-sol"]] as const)("persistent mode is not offered with %s", async (_name, catalog, model) => {
+  codexCatalog = catalog;
+  const { root } = await openSheet(astraFile({ model }));
+  await settle();
+  expect(modeRow()).toBeNull();
+  await act(async () => { root.unmount(); });
+});

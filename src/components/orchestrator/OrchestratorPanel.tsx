@@ -22,6 +22,7 @@ import {
   ORCHESTRATOR_SPAWN_CONFIG,
   ORCHESTRATOR_SYSTEM_PROMPT,
 } from "@/lib/orchestrator/prompt";
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { seatRole, seatTitleKey } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -1043,7 +1044,8 @@ function RotateDraft({
   const inherited: Record<string, string> = {
     engine: incumbent?.engine ?? (file?.engine === "codex" ? "codex" : file?.engine === "claude" ? "claude" : ""),
     model: incumbent?.model ?? file?.model ?? "",
-    effort: incumbent?.effort ?? "",
+    /* Persistent mode is chosen anew each time: a successor never inherits it. */
+    effort: incumbent?.effort === PERSISTENT_EFFORT ? "" : incumbent?.effort ?? "",
     accountId: incumbent?.accountId ?? "",
   };
   const launch = useAgentLaunchDraft({

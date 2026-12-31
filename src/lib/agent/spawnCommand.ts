@@ -42,7 +42,8 @@ import { antigravityBinaryGap, copilotBinaryGap, freshSpecFor, type AgentEngine 
 import { NoAntigravityAccountError, UnknownAntigravityAccountError } from "@/lib/accounts/antigravity";
 import { NoCopilotAccountError, UnknownCopilotAccountError } from "@/lib/accounts/copilot";
 import { agentRegistry, prepareAgentRegistry, identityMaterializationFence, SpawnChildLimitError, type SpawnLauncher, type SpawnRequest } from "@/lib/agent/registry";
-import { reasoningFromBody } from "@/lib/agent/efforts";
+import { PERSISTENT_EFFORT, persistentModelRefusal, reasoningFromBody } from "@/lib/agent/efforts";
+import { PersistentModeUnavailableError } from "@/lib/accounts/codexPersistent";
 import { guardedDiskCleanerProfile } from "./cleanerLaunchPolicy";
 import { ownerRelayHandoffSpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import { scheduledCleanerRunProvenance } from "@/lib/cleaner/store";
@@ -563,6 +564,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   if (reasoning.error) return NextResponse.json({ error: reasoning.error }, { status: 400 });
   const selectedModel = modelFromBody({ model: body.model === undefined ? role.value?.config.model : body.model });
   if (selectedModel.error) return NextResponse.json({ error: selectedModel.error }, { status: 400 });
+  // The account's own default model is known only after launch, so the mode needs a named one.
+  const persistentRefused = persistentModelRefusal(engine, selectedModel.model, reasoning.effort);
+  if (persistentRefused) return NextResponse.json({ error: persistentRefused }, { status: 400 });
   if (body.model !== undefined && body.model !== null && selectedModel.model) {
     const validation = validateLaunchModel(engine, selectedModel.model);
     if ("error" in validation) return NextResponse.json({ error: validation.error }, { status: 400 });
@@ -1184,7 +1188,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
         : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
-          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking, incumbentId());
+          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking, incumbentId(),
+          ...(reasoning.effort === PERSISTENT_EFFORT ? [reasoning.effort] : []));
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch
@@ -1197,6 +1202,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
            among accounts they are not shown, so the refusal names none. */
         const hidden = workspacePrincipal && engine !== "copilot" && engine !== "antigravity" && selectedModel.model && launchTier && accountsHiddenFromMember(spawnProject, engine);
         return NextResponse.json({ error: hidden ? hiddenAccountsTierRefusal(selectedModel.model!, launchTier!) : error.message, code: error.code }, { status: 409 });
+      }
+      if (error instanceof PersistentModeUnavailableError) {
+        return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
       }
       if (error instanceof AccountProjectBindingsUnreadableError) {
         return NextResponse.json({ error: error.message }, { status: 409 });

@@ -2008,6 +2008,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "effortTier.xhigh": "дуже високі",
   "effortTier.max": "максимальні",
   "effortTier.ultra": "ультра",
+  "effortTier.persistent": "постійний",
 
   // Окремі назви рівнів міркувань для меню композера (issue #390)
   "reasoningTier.minimal": "Мінімальні",
@@ -2017,6 +2018,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "reasoningTier.xhigh": "Дуже високі",
   "reasoningTier.max": "Максимальні",
   "reasoningTier.ultra": "Ультра",
+  "reasoningTier.persistent": "Постійний",
+  "reasoningTier.persistentHint": "Працює самостійно годинами й може витратити багато ліміту",
 
   // Локалізація каталогу ролей (issue #221 §1). Реєстр лишається англійським —
   // це лише підписи в UI; промпти агентам не змінюються.

@@ -2167,7 +2167,9 @@ export class StructuredDeliveryQueue {
       const expired = isRuntimeControlEffect(effect) && !isParkableSwitch(effect, durable.value)
         ? expiredControlSettlement(effect, durable.value, this.timing.now())
         : null;
-      if (expired) {
+      /* A settings switch waits for the running turn to end, and a turn can run for
+         hours. While its host answers, the switch is waiting or is applied in this pass. */
+      if (expired && !(expired.status === "failed" && isReconfigureEffect(effect) && await this.hostAnswers(effect.conversationId))) {
         if (isReconfigureEffect(effect)) {
           await this.transitionReconfigure(effect, expired.status, { reason: expired.reason }, latestSwitch ?? effect);
         } else {
@@ -3879,6 +3881,13 @@ export class StructuredDeliveryQueue {
     throw new StructuredSendRefusedError("stale-turn");
   }
 
+  private async hostAnswers(conversationId: string): Promise<boolean> {
+    try {
+      const host = this.resolveHost(conversationId);
+      return !!host && (await this.readHealth(host)).readable;
+    } catch { return false; }
+  }
+
   /** Keep a synchronous registry decision in the same turn as settlement. */
   private readSeveredHostReason(conversationId: string): Evidence<string | null> | Promise<Evidence<string | null>> {
     const unavailable = "structured host liveness evidence is unavailable";
@@ -3894,7 +3903,9 @@ export class StructuredDeliveryQueue {
       one bounded retry alive so a later pass observes its settlement deadline;
       a control settled in this pass never reaches this helper. */
   private scheduleControlSettlementCheck(receipt: StructuredOperationStatus | null): void {
-    if (controlSettlementDeadlineAt(receipt) !== null) this.retrySoon();
+    // Past the deadline only a settings switch behind a running turn is left; the turn's end wakes it.
+    const deadlineAt = controlSettlementDeadlineAt(receipt);
+    if (deadlineAt !== null && this.timing.now() < deadlineAt) this.retrySoon();
   }
 
   /** A control held by startup deferral keeps its settlement ceiling. Answers

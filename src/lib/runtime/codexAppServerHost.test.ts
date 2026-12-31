@@ -8374,3 +8374,78 @@ test.each(["reasoning", "agentMessage", "commandExecution"])("meaningful native 
     } finally { await host.release(); }
   });
 }
+
+describe("persistent mode", () => {
+  const ASTRA = { id: "gpt-6.3-astra", isDefault: true, inputModalities: ["text"],
+    supportedReasoningEfforts: ["high", "persistent"].map(reasoningEffort => ({ reasoningEffort, description: "" })) };
+  const HOUR = 3_600_000;
+  async function persistentHost(threadId: string, options: { adopt?: boolean; ignored?: string[] } = {}) {
+    const clock = { now: Date.parse("2026-11-01T00:00:00Z"), check: undefined as (() => Promise<void>) | undefined };
+    const server = options.adopt
+      ? new FakeAppServer(threadId, threadId, false, [{ id: "turn-1", status: "inProgress", items: [] }], { type: "active", activeFlags: [] }, null, options.ignored)
+      : new FakeAppServer(threadId, threadId, false, [], undefined, null, options.ignored);
+    server.modelList = [ASTRA];
+    server.readStatus = { type: "active", activeFlags: [] };
+    const settings = { cwd: metadataState, eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server), requestTimeoutMs: 50,
+      model: "gpt-6.3-astra", effort: "persistent",
+      turnSilence: { now: () => clock.now, schedule: (callback: () => Promise<void>) => { clock.check = callback; return () => {}; } } };
+    const host = options.adopt ? await CodexAppServerHost.adopt(threadId, settings) : await CodexAppServerHost.start(settings);
+    const pass = async (ms: number) => {
+      for (const end = clock.now + ms; clock.now < end;) { clock.now += 15 * 60_000; await clock.check!(); }
+    };
+    return { host, server, clock, pass };
+  }
+
+  test("the turn starts with the effort, sleeps and thinks for a day, and takes steer and stop throughout", async () => {
+    const threadId = "persistent-day";
+    const { host, server, clock, pass } = await persistentHost(threadId);
+    try {
+      await host.send({ id: "go", text: "keep going" });
+      expect(server.requests.find(request => request.method === "turn/start")?.params).toMatchObject({ effort: "persistent" });
+      server.notify("item/started", { threadId, turnId: "turn-1", startedAtMs: clock.now, item: { type: "sleep", id: "long-sleep", durationMs: 10 * HOUR } });
+      await pass(24 * HOUR);
+      expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: "turn-1" });
+      expect(await host.send({ id: "steer", text: "look there too", expectedTurnId: "turn-1" } as never)).toMatchObject({ outcome: "steered", turnId: "turn-1" });
+      await host.interrupt("turn-1");
+      expect(server.requests.some(request => request.method === "turn/interrupt")).toBeTrue();
+    } finally { await host.release(); }
+  });
+
+  test("a Viewer that adopts the running thread keeps the turn", async () => {
+    const { host, pass } = await persistentHost("persistent-adopted", { adopt: true });
+    try {
+      await pass(24 * HOUR);
+      expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: "turn-1" });
+    } finally { await host.release(); }
+  });
+
+  test("a thread that is no longer active, an app-server that answers nothing and an exited process each end the turn", async () => {
+    const idle = await persistentHost("persistent-idle-thread");
+    const ignored: string[] = [];
+    const wedged = await persistentHost("persistent-wedged", { ignored });
+    const exited = await persistentHost("persistent-exited");
+    try {
+      for (const { host } of [idle, wedged, exited]) await host.send({ id: "go", text: "keep going" });
+      idle.server.readStatus = { type: "idle" };
+      ignored.push("thread/read");
+      await idle.pass(HOUR / 4);
+      await wedged.pass(HOUR / 4);
+      exited.server.emit("exit", 1, null);
+      exited.server.emit("close", 1, null);
+      for (const { host } of [idle, wedged, exited]) expect(await host.health()).toMatchObject({ status: "dead", activeTurnRef: null });
+    } finally { for (const { host } of [idle, wedged, exited]) await host.release(); }
+  });
+
+  test("another effort keeps the fifteen-minute rule, and a switch out of the mode applies to the next turn", async () => {
+    const { host, server, pass } = await persistentHost("persistent-switched");
+    try {
+      await host.send({ id: "go", text: "keep going" });
+      server.notify("turn/completed", { threadId: "persistent-switched", turn: { id: "turn-1", status: "completed", items: [] } });
+      await waitForCondition(async () => (await host.health()).activeTurnRef === null, "first turn end");
+      await host.send({ id: "next", text: "one more", runtime: { effort: "high" } });
+      expect(server.requests.findLast(request => request.method === "turn/start")?.params).toMatchObject({ effort: "high" });
+      await pass(HOUR / 4);
+      expect(await host.health()).toMatchObject({ status: "dead" });
+    } finally { await host.release(); }
+  });
+});

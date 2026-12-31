@@ -4174,3 +4174,23 @@ for (const proof of [true, false]) test(`failed setup cleanup ${proof ? "with a 
     store.close();
   }
 });
+
+test("a conversation remembers the effort it had before persistent mode until it leaves the mode", () => {
+  const store = registry();
+  const conversation = store.ensureConversation("codex", `/sessions/${crypto.randomUUID()}.jsonl`, null);
+  const model = "gpt-6.3-astra";
+  const profile = () => new AgentRegistry(store.filename).conversation(conversation.id)!.generations.at(-1)!.launchProfile;
+  const set = (effort: string, fast = false) => store.updateConversationLaunchProfile(conversation.id, { model, effort, fast });
+  set("xhigh");
+  expect(profile().effortBeforePersistent).toBeUndefined();
+  set("persistent");
+  expect(profile()).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+  // A speed change inside the mode keeps the memory, and so does a resume.
+  set("persistent", true);
+  expect(profile()).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh", fast: true });
+  expect(store.beginSpawnRequest({ engine: "codex", cwd: "/repo", accountId: null, conversationId: conversation.id, purpose: "resume-successor" })
+    .receipt.launchProfile).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+  set("low");
+  expect(profile().effort).toBe("low");
+  expect(profile().effortBeforePersistent).toBeUndefined();
+});

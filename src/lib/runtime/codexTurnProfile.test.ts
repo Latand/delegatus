@@ -58,3 +58,17 @@ for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
     expect(() => codexTurnProfile({ model, effort: "ultra" }, {}, { data: [{ id: model, supportedReasoningEfforts: [] }] })).toThrow("unavailable for this model");
   });
 }
+
+test("a turn runs in persistent mode only while the live catalog lists it, chosen for the turn or at launch", () => {
+  const listed = { data: [{ id: "gpt-6.3-astra", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "persistent" }] }] };
+  const older = { data: [{ id: "gpt-6.3-astra", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }] };
+  const model = "gpt-6.3-astra";
+  expect(codexTurnProfile({ effort: "persistent" }, { model }, listed)).toEqual({ effort: "persistent" });
+  expect(codexTurnProfile(undefined, { model, effort: "persistent" }, listed)).toEqual({ effort: "persistent" });
+  // An explicit effort for the next turn leaves the mode.
+  expect(codexTurnProfile({ effort: "high" }, { model, effort: "persistent" }, listed)).toEqual({ effort: "high" });
+  for (const catalog of [older, null]) {
+    expect(() => codexTurnProfile(undefined, { model, effort: "persistent" }, catalog)).toThrow("persistent mode is not available for gpt-6.3-astra");
+    expect(() => codexTurnProfile({ effort: "persistent" }, { model }, catalog)).toThrow(/gpt-6\.3-astra|unavailable for this model/);
+  }
+});

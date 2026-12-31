@@ -6,7 +6,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { replaceRoleCatalog, type RoleCatalogItem } from "@/components/DraftAgentPane";
 import { EngineMark } from "@/components/EngineMark";
 import type { AccountOption } from "@/hooks/useEngineAccounts";
-import { clampEffortToScale, effortScale } from "@/lib/agent/efforts";
+import { PersistentOption } from "@/components/PersistentOption";
+import { effortToken } from "@/components/reasoningTier";
+import { clampEffortToScale, effortScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, listedModels } from "@/lib/agent/models";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { costClass, effortRank, tightestHeadroom, type CostClass } from "@/lib/roles/costHints";
@@ -438,7 +440,7 @@ export function modelLabel(config: Pick<RoleConfig, "engine" | "model">): string
 
 /** "Opus 5.5 · xhigh": a runtime as the model select names it. */
 export function runtimeName(config: RoleConfig): string {
-  return `${modelLabel(config)} · ${config.effort}${config.serviceTier ? ` · ${config.serviceTier}` : ""}`;
+  return `${modelLabel(config)} · ${effortToken(config.effort)}${config.serviceTier ? ` · ${config.serviceTier}` : ""}`;
 }
 
 /* The server refuses the light models a row may not run (docs/design/model-sizing-tiers.md
@@ -492,8 +494,9 @@ export function runtimeControls({ row, config, label, statuses, compact, t, onCh
       onChange={(event) => onChange({ ...config, effort: event.target.value })}
       className={selectClass}
     >
-      {scale.includes(config.effort) ? null : <option value={config.effort}>{config.effort}</option>}
+      {scale.includes(config.effort) || config.effort === PERSISTENT_EFFORT ? null : <option value={config.effort}>{config.effort}</option>}
       {scale.map((tier) => <option key={tier} value={tier}>{tier}</option>)}
+      <PersistentOption engine={config.engine} model={config.model} effort={config.effort} />
     </select>
   );
   const engineControl = <EngineSegments value={config.engine} label={label} locked={lockedEngine(row.roleId)} statuses={statuses} compact={compact} onChange={(engine) => onChange(equivalentConfig(config, engine, row))} />;

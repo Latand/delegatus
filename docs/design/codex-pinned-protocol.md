@@ -382,8 +382,34 @@ identical. Additions that the adapter does not use:
 The 0.177.1 `model/list` adds `gpt-6.3-astra` (display name GPT-6.3-Astra,
 default effort medium, efforts low through ultra plus `persistent`, Fast
 `priority` tier only, text, image and audio input). Delegatus offers the
-low…ultra scale. The `persistent` effort is not in its effort vocabulary yet,
-and that change is deferred.
+low…ultra scale and, beside it, the persistent mode described next.
+
+### Persistent mode
+
+`persistent` is a reasoning effort on the wire (`model_reasoning_effort`,
+`turn/start.effort`) and a mode in Delegatus: `effortScale` never carries it, so
+no default, clamp, account move or fallback can reach it, and only
+`acceptsEffort` admits a value somebody chose. It is offered on a model Codex
+lists it for (`PERSISTENT_MODELS` in `src/lib/agent/efforts.ts`) when the
+account's own `models_cache.json` lists it too
+(`src/lib/accounts/codexPersistent.ts`). A launch, a stage, a live switch and
+the turn itself each check that catalog and refuse with a sentence that names
+the model. Codex gives a root turn a 24-hour budget that refreshes every 12
+hours, and the model may wait on `clock.sleep`. Codex keeps side chats out of the
+mode, and Delegatus passes it to no conversation that did not ask for it.
+
+A silent or sleeping persistent turn is ordinary work. At the silence deadline
+the host asks Codex for the thread's status (`thread/read`): an active thread
+gets another window, and no answer, or a thread that is not active, ends the
+turn as for any other effort. Liveness, the card's activity and the central
+agent state call the turn working while its process lives. Turns are still ended
+by an exited process, a stop, a limit the user set and the usage guard.
+
+A role row is stored with an ordinary effort plus a mark, because a release that
+predates the mode refuses the whole role table over an effort it does not know;
+that release runs the row at `high`. It cannot run a pipeline whose stage is in
+the mode: it keeps the record untouched and leaves it out of the list until a
+newer release reads it.
 
 ## Codex 0.178.0 compatibility review
 

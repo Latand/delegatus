@@ -2,8 +2,9 @@
 
 import { effortTierLabel } from "@/components/builderCopy";
 import type { UltraRow } from "@/components/codexTierOffer";
+import { PersistentOption } from "@/components/PersistentOption";
 import { Select } from "@/components/ui/Select";
-import { effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, effortScale } from "@/lib/agent/efforts";
 import { listedModels } from "@/lib/agent/models";
 import { useLocale } from "@/lib/i18n";
 import type { CopilotModelEntry } from "@/lib/agent/copilotModels";
@@ -38,6 +39,7 @@ export function ReasoningControls({
   copilotModels,
   ultra = null,
   inheritSpeed = false,
+  account = "",
 }: {
   engine: "claude" | "codex" | "copilot" | "antigravity";
   model: string;
@@ -55,6 +57,8 @@ export function ReasoningControls({
   ultra?: UltraRow | null;
   /** A rotation: no choice continues the incumbent's own tier, which the server resolves, so the empty option says so. */
   inheritSpeed?: boolean;
+  /** The account the launch goes to, "" for the engine's active one. */
+  account?: string;
 }) {
   const { t } = useLocale();
   const availableModels = engine === "copilot" && copilotModels
@@ -75,7 +79,7 @@ export function ReasoningControls({
           const nextModel = event.target.value;
           onModel(nextModel);
           // An unsupported tier returns to the CLI default; supported choices survive.
-          if (effort && !effortsFor(nextModel).includes(effort)) onEffort("");
+          if (effort && !acceptsEffort(engine, nextModel, effort, effortsFor(nextModel))) onEffort("");
         }}
       >
         {engine !== "copilot" ? <option value="">{t("draft.modelDefault")}</option> : null}
@@ -99,6 +103,7 @@ export function ReasoningControls({
             {effortTierLabel(t, tier)}
           </option>
         ))}
+        <PersistentOption engine={engine} model={model} effort={effort} account={account} />
       </Select>
       {engine === "codex" ? (
         <Select

@@ -58,6 +58,7 @@ import { readRetiredAccountIds, retiredAccountIds } from "@/lib/accounts/account
 import { noteWriterAdmitted } from "@/lib/state/admissionWitness";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { accountProjectBindings, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
 import { admitAutomaticAccountTarget, placedAccountHolds } from "@/lib/accounts/projectSelection";
 import {
@@ -1631,6 +1632,7 @@ function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfi
     cwd: requested.cwd || current.cwd,
     model: requested.model ?? current.model,
     effort: requested.effort ?? current.effort,
+    ...((requested.effort ?? current.effort) === PERSISTENT_EFFORT && current.effortBeforePersistent ? { effortBeforePersistent: current.effortBeforePersistent } : {}),
     fast: requested.fast ?? current.fast,
     serviceTier: requested.fast == null ? tier : serviceTierForSpeed(tier, requested.fast),
     permissionMode: requested.permissionMode ?? current.permissionMode,
@@ -3909,7 +3911,9 @@ function writeConversationLaunchProfile(
   // Explicit tier snapshots restore rollback exactly; speed-only edits clear a changed tier.
   const tier = generation.launchProfile.serviceTier ?? null;
   const serviceTier = patch.serviceTier !== undefined ? patch.serviceTier : serviceTierForSpeed(tier, patch.fast);
-  const resolvedPatch = { ...patch, serviceTier };
+  const held = generation.launchProfile;
+  const resolvedPatch = { ...patch, serviceTier, effortBeforePersistent: patch.effort !== PERSISTENT_EFFORT ? undefined
+    : held.effort === PERSISTENT_EFFORT ? held.effortBeforePersistent : held.effort };
   generation.launchProfile = emptyLaunchProfile({ ...generation.launchProfile, ...resolvedPatch });
   const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
   if (entry) {

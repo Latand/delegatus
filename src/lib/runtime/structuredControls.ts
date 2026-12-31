@@ -5,6 +5,8 @@ import { ownsItsSettlement, registryReceiptsForConversation } from "@/lib/agent/
 import { cancelSeatQuotaOnControl } from "@/lib/monitor/seatQuotaRecovery";
 import { structuredHostsEnabled } from "./flags";
 import { agentRegistry, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type StructuredHostColumns } from "@/lib/agent/registry";
+import { persistentRefusal } from "@/lib/accounts/codexPersistent";
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { reconfigurationFromBody, type AgentReconfiguration } from "@/lib/agent/reconfigure";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
@@ -562,6 +564,12 @@ export async function dispatchStructuredControl(
       : null;
     if (reconfiguration && !reconfiguration.value) {
       return { status: 400, body: { error: reconfiguration.error ?? "invalid configuration" } };
+    }
+    if (reconfiguration?.value?.effort === PERSISTENT_EFFORT) {
+      const accountId = reconfiguration.value.accountId ?? generation.accountId;
+      const refusal = persistentRefusal(listCodexAccounts().filter(account => account.id === accountId),
+        conversation.engine, reconfiguration.value.model, PERSISTENT_EFFORT);
+      if (refusal) return { status: 409, body: { error: refusal } };
     }
     /* #1846: an account pick is the conversation's intended account, and the queue moves the conversation at
        its next engagement. Three consequences are settled here, where every caller's pick arrives. */

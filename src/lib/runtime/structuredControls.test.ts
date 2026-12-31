@@ -2200,3 +2200,39 @@ for (const mode of ["dispatch", "lost-reply", "recovery"] as const) {
     },
   );
 }
+
+test("a live switch to persistent mode needs the conversation's account to list it, and an account move keeps the check", async () => {
+  const previous = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CODEX_HOME: process.env.LLV_CODEX_HOME };
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-persistent-switch-"));
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  process.env.LLV_CODEX_HOME = path.join(root, "codex");
+  fs.mkdirSync(process.env.LLV_CODEX_HOME, { recursive: true });
+  try {
+    const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
+    const catalog = (home: string, ...efforts: string[]) => fs.writeFileSync(path.join(home, "models_cache.json"),
+      JSON.stringify({ models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: efforts.map(effort => ({ effort })) }] }));
+    const older = createManagedCodexAccount("older");
+    catalog(older.home, "high");
+    catalog(process.env.LLV_CODEX_HOME, "high", "persistent");
+    const fixture = structuredConversation({ accountId: "default" });
+    const commands: { effort?: string }[] = [];
+    const client = { command: async (command: { effort?: string }) => {
+      commands.push(command);
+      return { operationId: "persistent-switch", receipt: { operationId: "persistent-switch", status: "queued" }, replayed: false };
+    } } as unknown as RuntimeHostClient;
+    const change = (reconfiguration: Record<string, unknown>) => dispatchStructuredControl({ path: fixture.path, conversationId: "", action: "reconfigure",
+      reconfiguration: { model: "gpt-6.3-astra", fast: false, ...reconfiguration } }, { registry: fixture.registry, client, operationId: () => "persistent-switch", accountExists: () => true, enabled: () => true });
+    expect(await change({ effort: "persistent" })).toMatchObject({ status: 202 });
+    expect(commands).toEqual([expect.objectContaining({ kind: "reconfigure", effort: "persistent" })]);
+    for (const refused of [{ effort: "persistent", accountId: older.id }, { effort: "persistent", model: "gpt-6.2-sol" }]) {
+      const result = await change(refused);
+      expect(result?.status).toBe("model" in refused ? 400 : 409);
+      expect((result?.body as { error: string }).error).toContain(refused.model ?? "gpt-6.3-astra");
+    }
+    expect(commands).toHaveLength(1);
+    expect(await change({ effort: "high" })).toMatchObject({ status: 202 });
+  } finally {
+    for (const [name, value] of Object.entries(previous)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

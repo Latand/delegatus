@@ -1,5 +1,6 @@
 "use client";
 
+import { PersistentMark } from "@/components/EffortPills";
 import { AgentMemoryCapNote } from "@/components/AgentMemoryCapNote";
 import { Flag, Link2, Settings } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -162,6 +163,7 @@ function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen
   const body = (
     <>
       <StageGlyph state={chip.state} model={identity} live={chip.rework} motion={chip.motion} fallback="mark" />
+      <PersistentMark effort={identity?.effort} color="var(--color-codex-mark)" />
       <span className="pb-name">
         {branchWord && label.startsWith(branchWord) ? <><span className="pb-branch-word">{branchWord}</span>{label.slice(branchWord.length)}</> : label}
       </span>

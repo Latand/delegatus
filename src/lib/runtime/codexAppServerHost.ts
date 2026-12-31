@@ -1,5 +1,6 @@
 import { cleanCodexArgs, openCleanCodexHome, type CleanCodexHome } from "@/lib/agent/cleanCodexHome";
 import { hostControlFacts } from "@/lib/agentState/control";
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { meaningfulModelProgress, TurnSilence, TURN_SILENCE_REASON, type CodexSilenceReceipt, type TurnSilenceOptions } from "./turnSilence";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
@@ -1338,6 +1339,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private readonly turnSilence: TurnSilence;
   private silenceStop?: HostStopDiagnostic;
   private readonly effort: string | undefined;
+  /** The effort the last turn was started with, which Codex keeps for the thread. */
+  private turnEffort: string | undefined;
   private readonly signalProcess: ProcessSignal;
   private readonly processIdentity: (pid: number) => string | null;
   private readonly pidAlive: (pid: number) => boolean;
@@ -1567,6 +1570,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         this.fail(new Error(TURN_SILENCE_REASON));
       },
       hold: (turnId, reason) => this.emit({ kind: "item", turnId, phase: "completed", item: { type: "system", reason: "turn-silence-held", wait: reason, text: `Turn silence recovery is held: ${reason}.`, nextCheckAt: new Date(Date.now() + 30_000).toISOString() } }),
+      /* A persistent turn thinks and sleeps for hours. Codex answering that the
+         thread is active keeps it; a wedged app-server answers nothing and the
+         turn ends as before. */
+      stillWorking: async () => (this.turnEffort ?? this.effort) === PERSISTENT_EFFORT
+        && threadStatus(await this.rpc("thread/read", { threadId: this.identity.threadId }).catch(() => null))?.type === "active",
     }, options.turnSilence);
     this.effort = options.effort;
     this.signalProcess = options.signalProcess ?? process.kill;
@@ -2557,6 +2565,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     mark("codex-rpc-end");
     const turnId = turnIdFromResult(result, "turn/start");
     if (typeof profile.model === "string") this.requestedModel = profile.model;
+    if (typeof profile.effort === "string") this.turnEffort = profile.effort;
     this.activeTurnId = turnId;
     this.selectModel(this.currentImageModel());
     this.notifyStateListeners();

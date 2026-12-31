@@ -1,4 +1,4 @@
-import { clampEffortToScale, effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, clampEffortToScale } from "@/lib/agent/efforts";
 import { variantForParams } from "@/lib/roles/paramConfig";
 
 import { cloudStageConfigurationError, isCloudRuntime } from "./cloudStage";
@@ -64,7 +64,7 @@ export function takeTableRuntime(stage: PipelineStage, lookup: PipelineRoleLooku
   const model = named.model || engine !== row.engine ? current.model : row.model;
   const wanted = named.effort ? current.effort : row.effort;
   /* An effort the model does not have becomes the nearest one it has. */
-  const effort = wanted && !effortScale(engine, model)?.includes(wanted) ? clampEffortToScale(engine, model, wanted) : wanted;
+  const effort = wanted && !acceptsEffort(engine, model, wanted) ? clampEffortToScale(engine, model, wanted) : wanted;
   const preferredServiceTier = engine === "codex" ? stage.preferredServiceTier : undefined;
   const resolved = resolvePipelineRole({ role: stage.role, engine, model, effort, serviceTier: stage.serviceTier, preferredServiceTier, access: stage.access },
     stage.kind, lookup, project).role;

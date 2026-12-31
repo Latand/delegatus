@@ -21,7 +21,7 @@ import { useComposer } from "@/hooks/useComposer";
 import { seedLaunchOutbox } from "@/components/conversation/outbox";
 import { awaitReply } from "@/hooks/useRuntime";
 import { playCue } from "@/lib/audio/app";
-import { effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort } from "@/lib/agent/efforts";
 import { codexModelSupportsImages } from "@/lib/agent/models";
 import { useLocale } from "@/lib/i18n";
 import { requestFilesRefresh } from "@/lib/filesEvents";
@@ -819,7 +819,7 @@ export function useDraftLaunch({
     : folder !== undefined ? (project ? folder : home === null ? "" : "~")
     : seededCwd && seededCwd !== "/" ? seededCwd : draftWorkingDirectory(files, project);
   /* The level the launch carries is one the chosen model has; a stored level from another model is not sent. */
-  const launchEffort = effort && (effortScale(engine, model) ?? []).includes(effort) ? effort : "";
+  const launchEffort = effort && acceptsEffort(engine, model, effort) ? effort : "";
 
   const send = async (overrideText?: string) => {
     const payloadText = overrideText ?? textRef.current;

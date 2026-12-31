@@ -43,6 +43,7 @@ import { AgentMappingTable } from "@/components/onboarding/AgentMappingTable";
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { ROLE_VARIANT_DEFAULTS } from "@/lib/roles/paramConfig";
 import { RuntimePill } from "@/components/RuntimePill";
+import { RuntimeControlsView } from "@/components/AgentRuntimeControls";
 import { AgentLaunchControls, useAgentLaunchDraft } from "@/components/draft/AgentLaunchControls";
 import { DraftRuntimePill } from "@/components/draft/DraftRuntimePill";
 import { RunsOnRow } from "@/components/orchestrator/RunsOnRow";
@@ -135,6 +136,7 @@ import { readObstacles } from "@/components/soundCaptionPlacement";
  */
 
 const SCENARIO = new URLSearchParams(location.search).get("scenario");
+const PERSISTENT_PARAM = new URLSearchParams(location.search).get("persistent");
 const COMPOSER_ISOLATION = SCENARIO === "composer-isolation";
 const PROJECT_DERIVATION = SCENARIO === "project-derivation" || COMPOSER_ISOLATION;
 const OVERVIEW_PERFORMANCE = SCENARIO === "overview-performance";
@@ -5198,11 +5200,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
      Account B listing ultrafast for GPT-6.1-Sol and Account D only priority, and the in-place speed action. */
   if (SCENARIO === "service-tier" && (SPEED_PARAMS_FETCH.has("speed") || SPEED_PARAMS_FETCH.has("draft")) && url.pathname === "/api/accounts" && method === "GET") return json(accountsBody);
   if (SCENARIO === "service-tier" && url.pathname === "/api/accounts/codex/models") {
-    const id = url.searchParams.get("account") || accountsBody.codex.active;
+    const id = (url.searchParams.get("account") ?? "").replace("*", "") || accountsBody.codex.active;
     const row = accountsBody.codex.accounts.find((account) => account.id === id);
     if (!row) return json({ error: "Codex account was not found in the requested pool" }, 404);
     const tiers = id === "default" ? [{ id: "priority", name: "Fast" }, { id: "ultrafast", name: "Ultrafast" }] : [{ id: "priority", name: "Fast" }];
-    return json({ accounts: [{ id, label: row.label, models: [{ slug: "gpt-6.1-sol", tiers }] }] });
+    return json({ accounts: [{ id, label: row.label, models: [{ slug: "gpt-6.1-sol", tiers }, { slug: "gpt-6.3-astra", tiers, efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] }] }] });
   }
   if (SCENARIO === "service-tier" && url.pathname === "/api/conversation-host" && method === "POST") {
     const body = JSON.parse(String(init?.body ?? "{}")) as { action?: string; serviceTier?: string };
@@ -5214,7 +5216,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       return json({ ok: true, operationId: "speed-fixture", requestedTier: body.serviceTier, appliedTier: body.serviceTier, echoed: true });
     }
   }
-  if (SCENARIO === "service-tier" && url.pathname === "/api/roles") return json({ roles: ROLE_DEFAULTS.map(role => ({ ...role, promptPreview: role.promptScaffold, config: { ...role.config, ...(role.id === "reviewer" ? { serviceTier: "ultrafast" } : {}) }, shipped: { config: role.config } })) });
+  if (SCENARIO === "service-tier" && url.pathname === "/api/roles") return json({ roles: ROLE_DEFAULTS.map(role => ({ ...role, promptPreview: role.promptScaffold, config: { ...role.config, ...(role.id === "reviewer" ? { serviceTier: "ultrafast" } : {}), ...(role.id === "builder" && PERSISTENT_PARAM ? { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" } : {}) }, shipped: { config: role.config } })) });
   if (SCENARIO === "memory-settings" && ["/api/telemetry", "/api/memory/settings"].includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
   if (HEADER_MENU && HEADER_ROUTES.includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
   /* The installation's memory source (memory-source-switch.md §3.4): not chosen, unless the driver answers it under `&header=1`. */
@@ -6587,6 +6589,11 @@ const retainedBuilder = { ...searchImpl2, projectRoot: "/repo", cwd: "/repo", re
 const retainedArchive = reviewFlow("retained-review", retainedBuilder, searchRev, ["REQUEST_CHANGES", "APPROVE"], 60 * MIN) as unknown as ArchivedReview;
 retainedArchive.state = "paused";
 const directBuilder = { ...searchImpl1, conversationId: "direct-subject", path: "/direct-subject.jsonl" };
+if (PERSISTENT_PARAM && SCENARIO === null) {
+  const astra = { model: "gpt-6.3-astra", effort: "persistent" };
+  for (const file of files) if (file.engine === "codex") Object.assign(file, astra);
+  for (const lane of pipelines) for (const role of [...lane.stages.map((item) => item.effectiveRole), ...lane.runs.flatMap((run) => run.attempts.map((item) => item.effectiveRole))]) if (role?.engine === "codex") Object.assign(role, astra);
+}
 const directFiles = [directBuilder, ...[1, 2].map(n => ({ ...searchRev, path: `/direct-review-${n}.jsonl`,
   conversationId: `direct-review-${n}`, mtime: now - (3 - n) * 60,
   durableLineage: { ...searchRev.durableLineage, role: "reviewer", reviewsConversationId: "old-direct-subject", memberships: [] },
@@ -6654,6 +6661,25 @@ function SpeedSeatScene() {
     model: "gpt-6.1-sol", effort: "high", fast: tier === "ultrafast", serviceTier: tier,
   };
   return <RuntimePill file={file} surface="structured" runtimeSettings={{ perTurnEffort: true, perTurnModel: false }} />;
+}
+/* Persistent mode (`service-tier&persistent=on|off`): the conversation's pill on Astra, and with
+   `&surface=controls` the launch, stage and draft controls. On the board, `?persistent=1` puts
+   every Codex conversation and stage in the mode (`PERSISTENT_BOARD`). */
+function PersistentScene({ on }: { on: boolean }) {
+  const effort = on ? "persistent" : "xhigh";
+  const launch = useAgentLaunchDraft({ storage: { read: (name) => ({ engine: "codex", model: "gpt-6.3-astra", effort, accountId: "default" } as Record<string, string>)[name] ?? "", write: () => {} } });
+  const [stageDraft, setStageDraft] = useState({ model: "gpt-6.3-astra", effort, fast: false });
+  if (SPEED_PARAMS.get("surface") !== "controls") {
+    const file: FileEntry = { ...searchVer2, engine: "codex", root: "codex-sessions", durableLineage: undefined, model: "gpt-6.3-astra", effort, effortBeforePersistent: on ? "xhigh" : undefined, fast: false, serviceTier: null };
+    return <RuntimePill file={file} surface="structured" runtimeSettings={{ perTurnEffort: true, perTurnModel: false }} />;
+  }
+  return (
+    <div className="flex max-w-[640px] flex-col gap-3" data-persistent-controls>
+      <AgentLaunchControls draft={launch} stacked />
+      <RuntimeControlsView engine="codex" draft={stageDraft} state="idle" error="" showSpeed={false} withDefaults account="default" onEdit={setStageDraft} onApply={() => {}} />
+      <div><DraftRuntimePill launch={launch} /></div>
+    </div>
+  );
 }
 function SpeedDraftScene({ mode }: { mode: string }) {
   /* `&inherit=1`: a rotation the operator left untouched, so no speed is chosen and the incumbent's tier carries over. */
@@ -6733,7 +6759,7 @@ createRoot(document.getElementById("root")!).render(location.pathname === "/year
     </article>)}
   </div>
 ) : SCENARIO === "task-queue-preview" ? queueTaskPreview : SCENARIO === "native-queue-proof" ? queueProofPreview : SCENARIO === "service-tier" || SCENARIO === "role-defaults" ? (
-  SPEED_PARAMS.has("draft") ? <div className="p-6"><SpeedDraftScene mode={SPEED_PARAMS.get("draft")!} /></div>
+  SPEED_PARAMS.has("persistent") && !SPEED_PARAMS.has("mapping") ? <div className="p-6" style={{ paddingTop: SPEED_PARAMS.has("surface") ? 24 : 480 }}><PersistentScene on={SPEED_PARAMS.get("persistent") === "on"} /></div> : SPEED_PARAMS.has("draft") ? <div className="p-6"><SpeedDraftScene mode={SPEED_PARAMS.get("draft")!} /></div>
   : SPEED_PARAMS.has("speed") ? <div className="p-6" style={{ paddingTop: 400 }}><SpeedSeatScene /></div>
   : new URLSearchParams(location.search).has("mapping") ? <div className="p-6"><AgentMappingTable statuses={{ claude: { connected: true, account: null }, codex: { connected: true, account: null } }} layout={innerWidth < 640 ? "card" : "table"} onConnect={() => {}} /></div> : <div className="p-6" style={{ paddingTop: 400 }}>
     <RuntimePill file={{ ...searchVer2, engine: "codex", root: "codex-sessions", model: "gpt-6-astra", effort: "high", fast: true, serviceTier: "ultrafast" }} surface="structured" runtimeSettings={{ perTurnEffort: true, perTurnModel: false }} />

@@ -10,7 +10,8 @@ export async function GET(request: NextRequest) {
   const named = request.nextUrl.searchParams.get("account")?.trim();
   const project = request.nextUrl.searchParams.get("project")?.trim();
   const allowed = project ? allowedAccountIdsForProject(project, "codex") : null;
-  const requested = named || (project ? null : activeCodexAccountId());
+  /* `*` is every account the caller may read, for a setting that names none. */
+  const requested = named === "*" ? null : named || (project ? null : activeCodexAccountId());
   const accounts = listCodexAccounts().filter(account => (!requested || account.id === requested)
     && (allowed === null || allowed.includes(account.id)));
   if (requested && !accounts.length) return NextResponse.json({ error: "Codex account was not found in the requested pool" }, { status: 404 });

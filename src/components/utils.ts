@@ -1,4 +1,5 @@
-import { effortMeter as meterOf } from "@/lib/agent/efforts";
+import { effortMeter as meterOf, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
+import { effortToken } from "./reasoningTier";
 import { modelDisplayName } from "@/lib/agent/models";
 import { getLocale, translate, type Locale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
@@ -200,7 +201,8 @@ export function effortTint(file: FileEntry): ModelTint {
 
 /** Chip tooltip carrying the raw effort value; empty keeps the chip as-is. */
 export function effortTitle(file: FileEntry): string | undefined {
-  return file.effort ? translate(getLocale(), "util.effortTitle", { effort: file.effort }) : undefined;
+  return !file.effort ? undefined : file.effort === PERSISTENT_EFFORT ? effortToken(file.effort)
+    : translate(getLocale(), "util.effortTitle", { effort: file.effort });
 }
 
 /** Meter reading of the entry's reasoning tier within its own engine+model

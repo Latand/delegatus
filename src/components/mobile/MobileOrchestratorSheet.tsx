@@ -24,6 +24,7 @@ import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import { seatDraftReadiness, useOrchestratorDraftPrefill, usePendingSeatConfirm } from "@/components/orchestrator/draftPrefill";
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SPAWN_CONFIG, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { seatRole } from "@/lib/roleFrames";
@@ -770,7 +771,8 @@ function RotateDraft({
   const inherited: Record<string, string> = {
     engine: incumbent?.engine ?? (file?.engine === "codex" ? "codex" : file?.engine === "claude" ? "claude" : ""),
     model: incumbent?.model ?? file?.model ?? "",
-    effort: incumbent?.effort ?? "",
+    /* Persistent mode is chosen anew each time: a successor never inherits it. */
+    effort: incumbent?.effort === PERSISTENT_EFFORT ? "" : incumbent?.effort ?? "",
     accountId: incumbent?.accountId ?? "",
   };
   const launch = useAgentLaunchDraft({

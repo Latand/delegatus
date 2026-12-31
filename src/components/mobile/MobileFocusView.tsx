@@ -35,6 +35,8 @@ import { ChatEngineMark } from "./chatEngineMark";
 import { paneState, type PaneState } from "@/components/paneState";
 import type { BranchGroup } from "@/components/projectModel";
 import { draftWorkingDirectory } from "@/components/projectModel";
+import { PersistentMark } from "@/components/EffortPills";
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { cleanTitle, engineBadge, effortTitle, conversationModelLabel } from "@/components/utils";
 
 import { compactPipelineLayoutFlows } from "@/components/pipelines/pipelineModel";
@@ -944,7 +946,7 @@ function ChatIdentity({ file, working = false, besideGlyph = false }: { file: Fi
   const badge = engineBadge(file);
   const modelName = conversationModelLabel(file);
   const model = modelName
-    ? file.effort ? t("mobile2.chat.identity", { model: modelName, effort: file.effort }) : modelName
+    ? file.effort && file.effort !== PERSISTENT_EFFORT ? t("mobile2.chat.identity", { model: modelName, effort: file.effort }) : modelName
     : badge.label;
   /* The cell ends in an ellipsis when the line has no room, so its title carries the full text, then the effort's own word. */
   const tier = effortTitle(file);
@@ -953,6 +955,8 @@ function ChatIdentity({ file, working = false, besideGlyph = false }: { file: Fi
       <span aria-hidden className="shrink-0 text-muted">·</span>
       <ChatEngineMark file={file} working={working} />
       <span data-mobile2-chat-model className="min-w-0 truncate" title={tier ? `${model} — ${tier}` : model}>{model}</span>
+      {/* Outside the ellipsis, so a narrow header never drops the mode. */}
+      <PersistentMark effort={file.effort} color="var(--color-codex-mark)" />
     </span>
   );
 }

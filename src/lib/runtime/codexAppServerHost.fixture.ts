@@ -90,6 +90,8 @@ export class FakeAppServer extends EventEmitter {
   modelList: unknown[] = [{ id: "gpt-5.3-codex-spark", isDefault: true, inputModalities: ["text"] }];
   modelListFailuresRemaining = 0;
   threadModel: string | null = null;
+  /** The live status a metadata thread/read answers with; absent until a test sets it. */
+  readStatus: { type: string; activeFlags?: string[] } | null = null;
   threadResponseExtra: Record<string, unknown> = {};
   beforeTurnStartReply: ((turnId: string) => void) | null = null;
   realtimeStartError: string | null = null;
@@ -263,6 +265,7 @@ export class FakeAppServer extends EventEmitter {
           id: this.threadId,
           ...(!this.omitThreadReadPath ? { path: this.threadPath ?? `/sessions/${this.threadId}.jsonl` } : {}),
           ...(hydrated ? { turns: this.readTurns ?? this.turns } : {}),
+          ...(this.readStatus ? { status: this.readStatus } : {}),
         },
       });
     }

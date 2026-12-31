@@ -83,6 +83,7 @@ import path from "node:path";
 
 import { activeDrain, type DrainLease } from "@/lib/selfUpdate/drain";
 import { tryConversationActuation, withConversationActuation } from "@/lib/deliveryActuation";
+import { accountsWithoutPersistent, PersistentModeUnavailableError, persistentRefusal } from "@/lib/accounts/codexPersistent";
 import { codexServiceTierRefusal, hiddenAccountsTierRefusal, tierOffers, CodexServiceTierUnavailableError } from "@/lib/accounts/codexServiceTiers";
 import { codexSessionRoots, listCodexAccounts } from "@/lib/accounts/codex";
 import { listAntigravityAccounts } from "@/lib/accounts/antigravity";
@@ -191,7 +192,7 @@ import { loadPipelinesForTasks } from "./store";
 import { preparePipelineRepository, readRepositoryInitialization } from "./initializeRepository";
 import { classifyProviderCondition, CODEX_CYBERSECURITY_REFUSAL, CODEX_WORKSPACE_REQUIREMENTS_FAILURE, type ProviderCondition } from "./providerConditions";
 import { equivalentConfig } from "@/lib/roles/equivalents";
-import { clampEffortToScale } from "@/lib/agent/efforts";
+import { clampEffortToScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { isStagePromptContext, keptReportText, renderCutRetryInput, renderKeptReportInput, renderDecisionInput, renderOutOfMemoryRetryInput } from "./prompts";
 import { composeStageInput, composeStageMessage } from "./stageInput";
 import { publicationDecisionQuestion, publicationRefusalHandoff, publicationRefusalText, publicationRepairInput, withoutPublicationRefusals } from "./publicationRefusal";
@@ -873,6 +874,13 @@ function stageAccountRefusal(
         message: memberBound && read.pool === null ? hiddenAccountsTierRefusal(stage.effectiveRole.model!, tier) : codexServiceTierRefusal(accounts, stage.effectiveRole.model!, tier, requested),
         expected: "tier offered by the stage model/account" });
     }
+    if (engine === "codex" && stage.effectiveRole.effort === PERSISTENT_EFFORT && !isCloudRuntime(stage.runtime)) {
+      const read = stageAccountPool(ports, project, engine);
+      if ("refusal" in read) return read.refusal;
+      const refusal = persistentRefusal(listCodexAccounts().filter(account => (read.pool === null || read.pool.includes(account.id)) && (!requested || account.id === requested)),
+        engine, stage.effectiveRole.model, PERSISTENT_EFFORT);
+      if (refusal) violations.push({ field: `stages[${index}].effort`, message: refusal, expected: "an effort the stage's model and account list" });
+    }
     if (!requested || !ports.allowedAccountIds) continue;
     const read = stageAccountPool(ports, project, engine);
     if ("refusal" in read) return read.refusal;
@@ -990,11 +998,15 @@ async function spawnPipelineAgent(
       : codexServiceTierRefusal(candidates, input.role.model!, desiredTier!, input.requestedAccountId));
     serviceTier = null;
   }
+  const persistentUnavailable = persistentRefusal(candidates, input.role.engine, input.role.model, input.role.effort);
+  if (persistentUnavailable) throw new PersistentModeUnavailableError(persistentUnavailable);
+  const unavailableAccountIds = [...input.unavailableAccountIds ?? [],
+    ...(input.role.effort === PERSISTENT_EFFORT ? accountsWithoutPersistent(candidates, input.role.model!) : [])];
   const request = {
     project: input.project, requestedId: input.requestedAccountId, model: input.role.model,
     requireCapacity: input.requireAccountCapacity,
-    ...((input.unavailableAccountIds?.length || (serviceTier && offers?.lacking.length))
-      ? { unavailableIds: [...input.unavailableAccountIds ?? [], ...(serviceTier ? offers?.lacking ?? [] : [])] } : {}),
+    ...((unavailableAccountIds.length || (serviceTier && offers?.lacking.length))
+      ? { unavailableIds: [...unavailableAccountIds, ...(serviceTier ? offers?.lacking ?? [] : [])] } : {}),
   };
   let resolution;
   if (automaticTierPreference && input.role.engine === "codex" && input.role.model) {
@@ -1009,7 +1021,7 @@ async function spawnPipelineAgent(
       serviceTier = choice.tier;
       offers = choice.offers;
       const attemptRequest = { ...request,
-        unavailableIds: [...input.unavailableAccountIds ?? [], ...choice.offers.lacking],
+        unavailableIds: [...unavailableAccountIds, ...choice.offers.lacking],
       };
       resolution = await resolveProjectSpawnAfterLiveRead(input.role.engine, attemptRequest);
       if (resolution.kind === "available") break;
@@ -1020,7 +1032,7 @@ async function spawnPipelineAgent(
     resolution = await resolveProjectSpawnAfterLiveRead(input.role.engine, request);
     if (resolution.kind !== "available" && serviceTier && !required) {
       serviceTier = null;
-      resolution = await resolveProjectSpawnAfterLiveRead(input.role.engine, { ...request, unavailableIds: input.unavailableAccountIds ?? [] });
+      resolution = await resolveProjectSpawnAfterLiveRead(input.role.engine, { ...request, unavailableIds: unavailableAccountIds });
     }
   }
   if (resolution.kind !== "available") {
@@ -11847,7 +11859,7 @@ async function spawnCorrelatedRunStage(
       const accountFailure = error instanceof ProjectAccountRefusedError
         || error instanceof AccountAuthenticationRequiredError && error.accountId === wait.switchedAccountId
         || classifyProviderCondition(attempt.effectiveRole.engine, null, detail).kind === "auth_required";
-      if (!accountFailure && !(error instanceof CodexServiceTierUnavailableError)) {
+      if (!accountFailure && !(error instanceof CodexServiceTierUnavailableError) && !(error instanceof PersistentModeUnavailableError)) {
         await parkProviderUsageLimit(pipeline, attempt, `stage cut by ${wait.condition.label}; target preflight failed: ${detail}`, ports);
         return;
       }
@@ -23565,6 +23577,7 @@ async function applyPipelinePatch(
         const unavailableIds = [
           ...usageLimitsOn(live, engine).filter(item => !providerAccountRecovered(pipeline, { ...live, effectiveRole: { ...live.effectiveRole, engine, model } }, item.accountId, item.limitedAt ?? null, item.resetsAt, ports)).map(item => item.accountId),
           ...(offers?.lacking ?? []),
+          ...(engine === "codex" && effort === PERSISTENT_EFFORT ? accountsWithoutPersistent(listCodexAccounts(), model) : []),
         ];
         let migrationTarget: AccountContext | undefined;
         let accountId = turboTierOnly && req.applyNowCut === "none"

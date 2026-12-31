@@ -13,6 +13,8 @@ export interface AgentActivityFacts {
   turnBoundaryFound?: boolean;
   /** False when the bounded tail cannot prove which turn owns its activity. */
   turnBoundaryVerified?: boolean;
+  /** The newest turn runs in Codex's persistent mode, where hours of silence are ordinary work. */
+  persistent?: true;
 }
 export interface AgentActivity {
   state: "working" | "checking" | "idle";
@@ -60,7 +62,7 @@ export function classifyAgentActivity(facts: AgentActivityFacts, nowMs: number, 
     return { state: "checking", check, idleForMs: null };
   }
   const silent = facts.lastRecordAt === null ? null : Math.max(0, nowMs - facts.lastRecordAt);
-  return facts.backgroundVerified !== false && facts.turnBoundaryVerified !== false && silent !== null && silent >= idleAfterMs
+  return facts.backgroundVerified !== false && facts.turnBoundaryVerified !== false && silent !== null && silent >= idleAfterMs && !facts.persistent
     ? { state: "idle", check: null, idleForMs: silent }
     : { state: "working", check: null, idleForMs: null };
 }

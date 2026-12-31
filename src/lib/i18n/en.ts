@@ -2026,6 +2026,7 @@ export const en = {
   "effortTier.xhigh": "extra high",
   "effortTier.max": "max",
   "effortTier.ultra": "ultra",
+  "effortTier.persistent": "persistent",
 
   // Standalone reasoning-tier labels for the composer runtime menu (issue #390)
   "reasoningTier.minimal": "Minimal",
@@ -2035,6 +2036,8 @@ export const en = {
   "reasoningTier.xhigh": "Extra High",
   "reasoningTier.max": "Max",
   "reasoningTier.ultra": "Ultra",
+  "reasoningTier.persistent": "Persistent",
+  "reasoningTier.persistentHint": "Keeps working on its own for hours and can use much of the limit",
 
   // Role catalog display copy (issue #221 §1). The registry stays English —
   // these are UI labels only; prompts sent to agents are untouched.

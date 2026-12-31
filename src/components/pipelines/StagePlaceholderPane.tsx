@@ -408,6 +408,8 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
         {interactive && configOpen ? (
           <>
             <RuntimeControlsView
+              account={stage.account ?? ""}
+              project={pipeline.project}
               engine={engine as "claude" | "codex"}
               draft={runtime}
               state={applyState}

@@ -28016,6 +28016,101 @@ describe("Codex service tier rendered evidence", () => {
   }, 1_500_000);
 });
 
+/* Persistent mode is a switch beside the reasoning levels with its one line, and a mark of its own on
+   the card, in the conversation's header and on the pill. Measured as whole text inside the window. */
+describe("Codex persistent mode rendered evidence", () => {
+  browserTest("the switch, its line and the marks are whole in both languages and themes", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "codex-persistent");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    const cases: Record<string, unknown>[] = [];
+    const run = async (width: number, theme: "light" | "dark", locale: "en" | "uk") => {
+      const phone = width === 390;
+      const open = (query: string) => openFixture(browser, `${server.base}${query}`, { width, height: 844 }, theme, locale, "reduce", phone, 2);
+      const name = translate(locale, "reasoningTier.persistent"), hint = translate(locale, "reasoningTier.persistentHint");
+      const shot = async (page: Page, state: string, selectors: string[], texts: string[]) => {
+        const read = await page.evaluate((list) => list.map((selector) => {
+          const element = [...document.querySelectorAll<HTMLElement>(selector)].find((item) => item.getClientRects().length > 0);
+          if (!element) return { selector, whole: false, text: null };
+          const range = document.createRange(); range.selectNodeContents(element);
+          const box = element.closest("[data-runtime-sheet], [data-runtime-popover]")?.getBoundingClientRect();
+          const inside = [...range.getClientRects()].filter((rect) => rect.width > 0).every((rect) => rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth + 0.5 && rect.bottom <= innerHeight + 0.5
+            && (!box || rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5));
+          const clipped = [element, ...element.querySelectorAll("*")].some((node) => getComputedStyle(node).textOverflow === "ellipsis" && node.scrollWidth > node.clientWidth + 0.5);
+          return { selector, whole: inside && !clipped, text: element.textContent };
+        }), selectors);
+        const frame = `persistent-${state}-${locale}-${theme}-${width}.png`;
+        await page.screenshot({ path: path.join(out, frame) });
+        for (const item of read) expect(item, frame).toMatchObject({ whole: true });
+        for (const text of texts) expect(read.map((item) => item.text).join("\n"), frame).toContain(text);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), frame).toBeFalse();
+        cases.push({ state, locale, theme, width, frame, measured: read });
+      };
+      const row = phone ? "[data-runtime-persistent]" : '[data-runtime-value="persistent"]';
+      const note = phone ? "[data-runtime-persistent] [data-runtime-row-note]" : "[data-runtime-row-note]";
+      for (const state of ["off", "on"] as const) {
+        const { context, page, pageErrors } = await open(`?scenario=service-tier&persistent=${state}`);
+        try {
+          const pill = page.locator("[data-runtime-pill]");
+          await pill.waitFor();
+          expect(await pill.locator("[data-effort-persistent]").count()).toBe(state === "on" ? 1 : 0);
+          if (state === "on") await shot(page, "pill", ["[data-runtime-pill]"], [name]);
+          await pill.click();
+          await page.locator(row).waitFor();
+          await page.locator(note).scrollIntoViewIfNeeded();
+          await shot(page, state, [row, note], [name, hint]);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      {
+        const { context, page, pageErrors } = await open("?scenario=service-tier&persistent=on&surface=controls");
+        try {
+          await page.locator("optgroup").first().waitFor({ state: "attached" });
+          expect(await page.locator("optgroup").evaluateAll((groups) => groups.map((group) => [(group as HTMLOptGroupElement).label, group.textContent]))).toEqual([[hint, name], [hint, name]]);
+          const chosen = await page.locator('select:has(optgroup)').evaluateAll((selects) => selects.map((select) => (select as HTMLSelectElement).selectedOptions[0]?.textContent));
+          expect(chosen).toEqual([name, name]);
+          await shot(page, "controls", ["[data-runtime-pill]"], [name]);
+          await page.goto(`${server.base}?scenario=service-tier&persistent=on&mapping=1`);
+          const select = page.locator('[data-mapping-row="builder"] select:has(optgroup)');
+          await select.waitFor(); await select.scrollIntoViewIfNeeded();
+          expect(await select.evaluate((element) => (element as HTMLSelectElement).selectedOptions[0]?.textContent)).toBe(name);
+          await shot(page, "roles", [], []);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      {
+        const { context, page, pageErrors } = await open("?persistent=1");
+        try {
+          await page.locator("[data-effort-persistent]").first().waitFor({ state: "attached", timeout: 15_000 });
+          await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".tile [data-effort-persistent], [data-phone-kanban-card] [data-effort-persistent], [data-effort-persistent]")]
+            .find((mark) => mark.getClientRects().length > 0)?.scrollIntoView({ block: "center" }));
+          await page.waitForTimeout(400);
+          await shot(page, "board", [], []);
+          /* The conversation's own header, with a pill under it on the desktop. */
+          await page.goto(`${server.base}?persistent=1&runtime=structured#c=conversation_links-impl`);
+          await page.reload();
+          const header = phone ? "[data-mobile2-chat-identity] [data-effort-persistent]" : '[data-kanban-reader="conversation_links-impl"] .ch-model';
+          await page.locator(header).first().waitFor({ timeout: 15_000 });
+          await page.waitForTimeout(400);
+          await shot(page, "header", phone ? [] : [header], phone ? [] : [name]);
+          const mark = await page.locator(header).first().boundingBox();
+          expect(mark!.x >= 0 && mark!.x + mark!.width <= width && mark!.width >= 14).toBeTrue();
+          cases.push({ state: "board-marks", locale, theme, width, marks: await page.locator("[data-effort-persistent]").evaluateAll((marks) => marks.filter((mark) => mark.getClientRects().length > 0).slice(0, 5).map((mark) => [mark.getAttribute("aria-label"), mark.parentElement?.textContent])) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    };
+    try {
+      for (const width of [1280, 768, 390]) for (const theme of ["light", "dark"] as const) {
+        await Promise.all((["en", "uk"] as const).map((locale) => run(width, theme, locale)));
+      }
+      fs.mkdirSync("evidence/codex-persistent", { recursive: true });
+      fs.writeFileSync("evidence/codex-persistent/rendered.json", JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", cases }, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+  }, 600_000);
+});
+
 describe("linked board sync health", () => {
   browserTest("open links show waiting, successful sync and honest failure in both directions", async () => {
     const out = path.resolve(".artifacts/linked-board-sync-health");

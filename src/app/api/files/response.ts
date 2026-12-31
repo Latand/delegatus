@@ -600,6 +600,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
         file.ctx = ctxFor(file);
       }
       file.effort = profile.effort ?? file.effort;
+      if (profile.effortBeforePersistent) file.effortBeforePersistent = profile.effortBeforePersistent;
       file.goal = profile.goal ?? file.goal;
       file.plan = profile.plan ?? file.plan;
       const durableEdge = registrySnapshot.lineageEdges[conversation.id];

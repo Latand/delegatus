@@ -8,7 +8,7 @@ import type { HostState, RuntimeEvent } from "./engineHost";
 
 const CLOCK_START = Date.parse("2026-11-01T00:00:00Z");
 
-function fixture(session: string, engine = "fixture", artifact: string | null = null) {
+function fixture(session: string, engine = "fixture", artifact: string | null = null, stillWorking?: () => Promise<boolean>) {
   let now = CLOCK_START;
   let scheduled: (() => Promise<void>) | undefined;
   let dueAt = Infinity;
@@ -18,7 +18,7 @@ function fixture(session: string, engine = "fixture", artifact: string | null = 
   const state = { sessionKey: session, activeTurnRef: "turn", status: "active", pendingAttention: [] } as unknown as HostState;
   const watchdog = new TurnSilence({ engine, artifactPath: () => artifact, state: () => state, current: () => current,
     expire: (turn, lastItemKind) => { expired.push(turn); expiredWith.push({ at: now - CLOCK_START, lastItemKind }); },
-    hold: (_turn, reason) => holds.push(reason) }, {
+    hold: (_turn, reason) => holds.push(reason), stillWorking }, {
     now: () => now, schedule: (callback, delay) => {
       scheduled = callback;
       dueAt = now + delay;
@@ -406,4 +406,30 @@ test("a checkpoint torn by a power loss before this boot does not hold a new tur
   fs.utimesSync(file, beforeBoot, beforeBoot);
   const f = fixture(session); f.start(); f.advance(TURN_SILENCE_MS); await f.expire();
   expect(f.expired).toEqual(["turn"]); expect(f.holds).toEqual([]);
+});
+
+test("a silent turn the engine vouches for lives for a day, through a sleep past the cap, and ends once it stops answering", async () => {
+  let alive = true;
+  const DAY = 24 * 3_600_000;
+  const f = fixture("codex-vouched", "codex", null, async () => alive);
+  f.start();
+  f.emit({ kind: "item", turnId: "turn", phase: "started", item: sleepItem("long", 0, 10 * 3_600_000) });
+  await f.runUntil(DAY);
+  expect(f.expired).toEqual([]);
+  expect(f.holds).toEqual([]);
+  alive = false;
+  await f.runUntil(DAY + TURN_SILENCE_MS);
+  expect(f.expired).toEqual(["turn"]);
+});
+
+for (const change of ["turn ended", "output arrived"] as const) test(`a turn is not ended when ${change} while the engine was asked`, async () => {
+  const f = fixture(`codex-asked-${change}`, "codex", null, async () => {
+    if (change === "turn ended") f.watchdog.observe({ kind: "turn-ended", turnId: "turn", status: "completed" });
+    else f.emit({ kind: "item", turnId: "turn", phase: "completed", item: { type: "agentMessage", id: "late", text: "still here" } });
+    return false;
+  });
+  f.start();
+  f.advance(TURN_SILENCE_MS);
+  await f.expire();
+  expect(f.expired).toEqual([]);
 });

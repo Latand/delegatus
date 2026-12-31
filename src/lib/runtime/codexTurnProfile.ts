@@ -2,11 +2,12 @@ import { serviceTierRefusal } from "@/lib/accounts/codexServiceTiers";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { StructuredSendRefusedError } from "./engineHost";
 import type { RuntimeSendSettings } from "./contracts";
-import { isKnownEffortTier } from "@/lib/agent/efforts";
+import { isKnownEffortTier, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 
 /** Validated fields for turn/start. Steering and native queued entries inherit. */
 export function codexTurnProfile(settings: RuntimeSendSettings | undefined, defaults: { model?: string; effort?: string }, catalog: unknown): Record<string, unknown> {
-  if (!settings) return defaults.effort ? { effort: defaults.effort } : {};
+  if (!settings && defaults.effort !== PERSISTENT_EFFORT) return defaults.effort ? { effort: defaults.effort } : {};
+  settings ??= {};
   const rows = catalog && typeof catalog === "object" && "data" in catalog && Array.isArray(catalog.data) ? catalog.data : [];
   const model = settings.model ?? defaults.model;
   const selected = rows.find(row => row && typeof row === "object" && (model ? row.id === model || row.model === model : row.isDefault === true));
@@ -15,6 +16,12 @@ export function codexTurnProfile(settings: RuntimeSendSettings | undefined, defa
   if (settings.effort && !isKnownEffortTier(settings.effort)) throw new StructuredSendRefusedError("requested Codex effort is invalid");
   if (settings.effort && Array.isArray(selected?.supportedReasoningEfforts)
     && !selected.supportedReasoningEfforts.some((row: { reasoningEffort?: string }) => row.reasoningEffort === effort)) throw new StructuredSendRefusedError("requested Codex effort is unavailable for this model");
+  /* The launch effort is checked here too: an account move can put the thread
+     on a catalog without the mode. */
+  if (effort === PERSISTENT_EFFORT && !(Array.isArray(selected?.supportedReasoningEfforts)
+    && selected.supportedReasoningEfforts.some((row: { reasoningEffort?: string }) => row.reasoningEffort === effort))) {
+    throw new StructuredSendRefusedError(`persistent mode is not available for ${model ?? "this model"} on this account; choose another reasoning effort`);
+  }
   const result: Record<string, unknown> = { ...(settings.model ? { model: settings.model } : {}), ...(effort ? { effort } : {}) };
   for (const field of ["serviceTier", "serviceTierForTurn"] as const) {
     const tier = settings[field];

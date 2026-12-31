@@ -3,7 +3,7 @@ import type { FileEntry } from "../types";
 import { agentRegistry, RegistryReadError } from "../agent/registry";
 import { headRecordsResult, tailRecordsResult } from "./activity";
 import { globalCache } from "./caches";
-import { recordValue, recordsValue, stringValue } from "./json";
+import { codexTurnEffort, recordValue, recordsValue, stringValue } from "./json";
 import { readArgv } from "./process";
 
 const effortCache = globalCache<[number, number, string | null]>("effort");
@@ -11,8 +11,8 @@ const effortCache = globalCache<[number, number, string | null]>("effort");
 /** Union of all three CLI scales: codex minimal…ultra, claude low…max, and
     OpenClaw's `--thinking`, which adds `off` at the bottom and `adaptive` —
     a request to let the model choose, which is a recorded setting rather than
-    a rung on the ladder. Copilot adds `none` at the bottom of its own ladder. */
-const TIERS = new Set(["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "adaptive"]);
+    a rung on the ladder. Codex's persistent mode is recorded the same way. Copilot adds `none` at the bottom of its own ladder. */
+const TIERS = new Set(["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "adaptive", "persistent"]);
 
 function normalizeEffort(value: string | null | undefined): string | null {
   const tier = value?.trim().toLowerCase() ?? "";
@@ -21,11 +21,7 @@ function normalizeEffort(value: string | null | undefined): string | null {
 
 function pickEffort(entry: FileEntry, obj: Record<string, unknown>): string | null {
   if (entry.root === "codex-sessions" && obj.type === "turn_context") {
-    const payload = recordValue(obj.payload);
-    const direct = stringValue(payload?.effort);
-    if (direct) return direct;
-    const settings = recordValue(recordValue(payload?.collaboration_mode)?.settings);
-    return stringValue(settings?.reasoning_effort);
+    return codexTurnEffort(obj);
   }
   if (entry.root === "copilot-sessions" && (obj.type === "session.start" || obj.type === "session.model_change")) {
     return stringValue(recordValue(obj.data)?.reasoningEffort);

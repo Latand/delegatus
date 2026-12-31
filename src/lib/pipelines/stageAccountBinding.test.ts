@@ -987,3 +987,50 @@ test("automatic ultrafast launch falls back to available priority inside the all
     expect(standardReceipt.launchProfile.serviceTier).toBe("standard");
   } finally { resolve.mockRestore(); clearAccountFixture(BINDINGS_SOURCE); }
 });
+
+async function persistentStageFixture() {
+  const fixture = await tierOverrideFixture();
+  const catalog = (home: string, ...efforts: string[]) => fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [
+    { slug: "gpt-6.1-sol", service_tiers: [{ id: "priority" }] },
+    { slug: "gpt-6.3-astra", service_tiers: [{ id: "priority" }], supported_reasoning_levels: efforts.map(effort => ({ effort })) }] }));
+  catalog(fixture.accountA.home, "high");
+  catalog(fixture.accountB.home, "high", "persistent");
+  return fixture;
+}
+
+test("a stage is created in persistent mode only by name and only where an allowed account lists it", async () => {
+  const { ports, accountA, accountB } = await persistentStageFixture();
+  const create = (stage: Record<string, unknown>, options = ports) => createPipelineFromRequest({ ...draft(), stages: [{ ...draft().stages[0]!, engine: "codex" as const, ...stage }] },
+    options, { allowOperatorDraftWithoutLineage: true });
+  const astra = { model: "gpt-6.3-astra", effort: "persistent" };
+  const created = await create(astra);
+  expect(created.error).toBeUndefined();
+  expect(loadPipelines().find(pipeline => pipeline.id === created.pipeline!.id)?.stages[0]).toMatchObject({ effort: "persistent", effectiveRole: { model: "gpt-6.3-astra", effort: "persistent" } });
+  expect((await create({ ...astra, account: accountB.id })).error).toBeUndefined();
+  for (const [stage, named] of [[{ ...astra, account: accountA.id }, "gpt-6.3-astra"], [{ ...astra, model: "gpt-6.1-sol" }, "gpt-6.1-sol"], [{ ...astra, model: null }, "default codex model"]] as const) {
+    const refused = await create(stage);
+    expect(refused.status).toBe(400);
+    expect(refused.error).toContain(named);
+    expect(refused.pipeline).toBeUndefined();
+  }
+  // Nobody named an effort: the role's own row answers, and it is never the mode.
+  expect((await create({ model: "gpt-6.3-astra" })).pipeline?.stages[0]?.effectiveRole.effort).not.toBe("persistent");
+});
+
+test.each([["next attempt", undefined], ["apply now", true]] as const)("override-stage switches a stage to persistent mode and back (%s)", async (_mode, applyNow) => {
+  const { id, ports, accountA, accountB } = await persistentStageFixture();
+  const override = (change: Record<string, unknown>) => patchPipeline(id, { action: "override-stage", stageId: "build", applyNow, ...change }, ports);
+  const refused = await override({ model: "gpt-6.3-astra", effort: "persistent" });
+  expect(refused.error).toContain("persistent mode is not available for gpt-6.3-astra");
+  expect(loadPipelines()[0]!.stages[0]).toMatchObject({ account: accountA.id, effectiveRole: { effort: "high" } });
+  const on = await override({ model: "gpt-6.3-astra", effort: "persistent", account: accountB.id });
+  expect(on.error).toBeUndefined();
+  if (applyNow) {
+    expect(on.runtimeSwitch).toMatchObject({ phase: "requested", from: { effort: "high" }, to: { accountId: accountB.id, effort: "persistent" } });
+    return;
+  }
+  expect(loadPipelines()[0]!.stages[0]).toMatchObject({ account: accountB.id, effectiveRole: { model: "gpt-6.3-astra", effort: "persistent" } });
+  const off = await override({ effort: "high" });
+  expect(off.error).toBeUndefined();
+  expect(loadPipelines()[0]!.stages[0]).toMatchObject({ effort: "high", effectiveRole: { effort: "high" } });
+});

@@ -1,5 +1,5 @@
 import { conversationIdentity } from "@/lib/accounts/identity";
-import { clampEffortToScale, effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, clampEffortToScale, effortScale } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, claudeCatalogModelId, modelDisplayName } from "@/lib/agent/models";
 import type { TFunction } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
@@ -156,7 +156,7 @@ export function defaults(file: FileEntry): RuntimeDraft {
   const engine = file.engine as RuntimeProfileEngine;
   const model = listedModelId(file);
   const efforts = effortScale(engine, model) ?? [];
-  return { model, effort: efforts.includes(file.effort ?? "") ? file.effort! : efforts[0]!, fast: file.serviceTier ? !["default", "standard"].includes(file.serviceTier) : file.fast ?? false, ...tierField(file.serviceTier) };
+  return { model, effort: acceptsEffort(engine, model, file.effort ?? "") ? file.effort! : efforts[0]!, fast: file.serviceTier ? !["default", "standard"].includes(file.serviceTier) : file.fast ?? false, ...tierField(file.serviceTier) };
 }
 
 /** The live-tmux persisted draft (full), or the conversation's defaults. */
@@ -166,10 +166,9 @@ export function readDraft(file: FileEntry): RuntimeDraft {
     const value = JSON.parse(localStorage.getItem(storageKey(file)) ?? "null") as Partial<RuntimeDraft> | null;
     const engine = file.engine as RuntimeProfileEngine;
     const model = isSelectableDraftModel(engine, value?.model) ? value!.model : fallback.model;
-    const efforts = effortScale(engine, model) ?? [];
     return {
       model,
-      effort: efforts.includes(value?.effort ?? "") ? value!.effort! : fallback.effort,
+      effort: acceptsEffort(engine, model, value?.effort ?? "") ? value!.effort! : fallback.effort,
       fast: engine === "codex" && typeof value?.fast === "boolean" ? value.fast : fallback.fast,
       ...tierField(storedServiceTier(engine, value, fallback)),
     };
@@ -209,10 +208,9 @@ function readConcreteProfile(file: FileEntry, key: string): RuntimeDraft | null 
     if (!value) return null;
     const engine = file.engine as RuntimeProfileEngine;
     const model = isSelectableDraftModel(engine, value.model) ? value.model : fallback.model;
-    const efforts = effortScale(engine, model) ?? [];
     return {
       model,
-      effort: efforts.includes(value.effort ?? "") ? value.effort! : fallback.effort,
+      effort: acceptsEffort(engine, model, value.effort ?? "") ? value.effort! : fallback.effort,
       fast: engine === "codex" && typeof value.fast === "boolean" ? value.fast : fallback.fast,
       ...tierField(storedServiceTier(engine, value, fallback)),
     };
@@ -229,8 +227,7 @@ export function readProfile(file: FileEntry): RuntimeProfile | null {
     const engine = file.engine as RuntimeProfileEngine;
     const profile: RuntimeProfile = {};
     if (isSelectableDraftModel(engine, value.model)) profile.model = value.model;
-    const scale = effortScale(engine, profile.model ?? readModelFor(file, value)) ?? [];
-    if (typeof value.effort === "string" && scale.includes(value.effort)) profile.effort = value.effort;
+    if (typeof value.effort === "string" && acceptsEffort(engine, profile.model ?? readModelFor(file, value), value.effort)) profile.effort = value.effort;
     if (engine === "codex" && typeof value.fast === "boolean") profile.fast = value.fast;
     return Object.keys(profile).length ? profile : null;
   } catch {
@@ -301,8 +298,7 @@ export function effectiveProfile(file: FileEntry): RuntimeDraft {
   if (!profile) return base;
   const engine = file.engine as RuntimeProfileEngine;
   const model = profile.model ?? base.model;
-  const efforts = effortScale(engine, model) ?? [];
-  const effort = profile.effort && efforts.includes(profile.effort)
+  const effort = profile.effort && acceptsEffort(engine, model, profile.effort)
     ? profile.effort
     : clampEffortToScale(engine, model, profile.effort ?? base.effort) ?? base.effort;
   const fast = engine === "codex" ? profile.fast ?? base.fast : false;

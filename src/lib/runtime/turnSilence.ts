@@ -106,6 +106,9 @@ export class TurnSilence {
     current: () => boolean;
     expire: (turn: string, lastItemKind: string | null) => void;
     hold: (turn: string, reason: string) => void;
+    /** Asked before a silent turn is ended. True: the engine proved the turn is
+        still its own work, and the turn gets another window. */
+    stillWorking?: (turn: string) => Promise<boolean>;
   }, options: TurnSilenceOptions = {}) {
     this.now = options.now ?? Date.now;
     const bootEpoch = ports.engine === "codex" ? options.elapsedClock?.bootEpoch ?? (!options.now ? systemBootEpoch() : null) : null;
@@ -421,6 +424,11 @@ export class TurnSilence {
     }
     const remaining = this.deadline() - this.elapsedNow();
     if (remaining > 0) { this.arm(remaining); return; }
+    if (await this.ports.stillWorking?.(turn)) {
+      if (!this.current() || this.turn !== turn || revision !== this.revision) return;
+      this.resetProgress(); this.persist(); this.arm(); return;
+    }
+    if (!this.current() || this.turn !== turn || revision !== this.revision) return;
     // All checks and the terminal transition are synchronous: no await can
     // replace the turn or writer between the fence and termination.
     if (this.current() && this.ports.state().activeTurnRef === turn) this.ports.expire(turn, this.lastItemKind);

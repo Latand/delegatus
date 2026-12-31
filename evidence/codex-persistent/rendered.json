@@ -1,0 +1,1373 @@
+{
+  "driver": "src/components/kanban/kanbanBoard.browser.test.tsx",
+  "cases": [
+    {
+      "state": "off",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-off-uk-light-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "en",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-off-en-light-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-pill-uk-light-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "en",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-pill-en-light-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-on-uk-light-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "en",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-on-en-light-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-controls-uk-light-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний→ default"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "en",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-controls-en-light-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent→ default"
+        }
+      ]
+    },
+    {
+      "state": "roles",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-roles-uk-light-1280.png",
+      "measured": []
+    },
+    {
+      "state": "roles",
+      "locale": "en",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-roles-en-light-1280.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-board-uk-light-1280.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "en",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-board-en-light-1280.png",
+      "measured": []
+    },
+    {
+      "state": "header",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-header-uk-light-1280.png",
+      "measured": [
+        {
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
+          "whole": true,
+          "text": "gpt-6.3-astraПостійний"
+        }
+      ]
+    },
+    {
+      "state": "board-marks",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1280,
+      "marks": [
+        [
+          "Постійний",
+          "Explorer: list every export toggleготово"
+        ],
+        [
+          "Постійний",
+          "Implementer: passkey sign-inготово"
+        ],
+        [
+          "Постійний",
+          "gpt-6.3-astraПостійний"
+        ],
+        [
+          "Постійний",
+          "6.3-Astra · Постійний"
+        ]
+      ]
+    },
+    {
+      "state": "header",
+      "locale": "en",
+      "theme": "light",
+      "width": 1280,
+      "frame": "persistent-header-en-light-1280.png",
+      "measured": [
+        {
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
+          "whole": true,
+          "text": "gpt-6.3-astraPersistent"
+        }
+      ]
+    },
+    {
+      "state": "board-marks",
+      "locale": "en",
+      "theme": "light",
+      "width": 1280,
+      "marks": [
+        [
+          "Persistent",
+          "Explorer: list every export toggledone"
+        ],
+        [
+          "Persistent",
+          "Implementer: passkey sign-indone"
+        ],
+        [
+          "Persistent",
+          "gpt-6.3-astraPersistent"
+        ],
+        [
+          "Persistent",
+          "6.3-Astra · Persistent"
+        ]
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-off-uk-dark-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-off-en-dark-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-pill-uk-dark-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-pill-en-dark-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-on-uk-dark-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-on-en-dark-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-controls-uk-dark-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний→ default"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-controls-en-dark-1280.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent→ default"
+        }
+      ]
+    },
+    {
+      "state": "roles",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-roles-uk-dark-1280.png",
+      "measured": []
+    },
+    {
+      "state": "roles",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-roles-en-dark-1280.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-board-uk-dark-1280.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-board-en-dark-1280.png",
+      "measured": []
+    },
+    {
+      "state": "header",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-header-uk-dark-1280.png",
+      "measured": [
+        {
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
+          "whole": true,
+          "text": "gpt-6.3-astraПостійний"
+        }
+      ]
+    },
+    {
+      "state": "board-marks",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1280,
+      "marks": [
+        [
+          "Постійний",
+          "Explorer: list every export toggleготово"
+        ],
+        [
+          "Постійний",
+          "Implementer: passkey sign-inготово"
+        ],
+        [
+          "Постійний",
+          "gpt-6.3-astraПостійний"
+        ],
+        [
+          "Постійний",
+          "6.3-Astra · Постійний"
+        ]
+      ]
+    },
+    {
+      "state": "header",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1280,
+      "frame": "persistent-header-en-dark-1280.png",
+      "measured": [
+        {
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
+          "whole": true,
+          "text": "gpt-6.3-astraPersistent"
+        }
+      ]
+    },
+    {
+      "state": "board-marks",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1280,
+      "marks": [
+        [
+          "Persistent",
+          "Explorer: list every export toggledone"
+        ],
+        [
+          "Persistent",
+          "Implementer: passkey sign-indone"
+        ],
+        [
+          "Persistent",
+          "gpt-6.3-astraPersistent"
+        ],
+        [
+          "Persistent",
+          "6.3-Astra · Persistent"
+        ]
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-off-uk-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-off-en-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-pill-en-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-pill-uk-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-on-uk-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-on-en-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-controls-uk-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний→ default"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-controls-en-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent→ default"
+        }
+      ]
+    },
+    {
+      "state": "roles",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-roles-en-light-768.png",
+      "measured": []
+    },
+    {
+      "state": "roles",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-roles-uk-light-768.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-board-uk-light-768.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-board-en-light-768.png",
+      "measured": []
+    },
+    {
+      "state": "header",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-header-uk-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
+          "whole": true,
+          "text": "gpt-6.3-astraПостійний"
+        }
+      ]
+    },
+    {
+      "state": "board-marks",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "marks": [
+        [
+          "Постійний",
+          "Explorer: list every export toggleготово"
+        ],
+        [
+          "Постійний",
+          "gpt-6.3-astraПостійний"
+        ],
+        [
+          "Постійний",
+          "6.3-Astra · Постійний"
+        ]
+      ]
+    },
+    {
+      "state": "header",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-header-en-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
+          "whole": true,
+          "text": "gpt-6.3-astraPersistent"
+        }
+      ]
+    },
+    {
+      "state": "board-marks",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "marks": [
+        [
+          "Persistent",
+          "Explorer: list every export toggledone"
+        ],
+        [
+          "Persistent",
+          "gpt-6.3-astraPersistent"
+        ],
+        [
+          "Persistent",
+          "6.3-Astra · Persistent"
+        ]
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-off-uk-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-off-en-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-pill-uk-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-pill-en-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-on-uk-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-on-en-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-controls-uk-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний→ default"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-controls-en-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent→ default"
+        }
+      ]
+    },
+    {
+      "state": "roles",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-roles-uk-dark-768.png",
+      "measured": []
+    },
+    {
+      "state": "roles",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-roles-en-dark-768.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-board-uk-dark-768.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-board-en-dark-768.png",
+      "measured": []
+    },
+    {
+      "state": "header",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-header-uk-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
+          "whole": true,
+          "text": "gpt-6.3-astraПостійний"
+        }
+      ]
+    },
+    {
+      "state": "board-marks",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "marks": [
+        [
+          "Постійний",
+          "Explorer: list every export toggleготово"
+        ],
+        [
+          "Постійний",
+          "gpt-6.3-astraПостійний"
+        ],
+        [
+          "Постійний",
+          "6.3-Astra · Постійний"
+        ]
+      ]
+    },
+    {
+      "state": "header",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-header-en-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
+          "whole": true,
+          "text": "gpt-6.3-astraPersistent"
+        }
+      ]
+    },
+    {
+      "state": "board-marks",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "marks": [
+        [
+          "Persistent",
+          "Explorer: list every export toggledone"
+        ],
+        [
+          "Persistent",
+          "gpt-6.3-astraPersistent"
+        ],
+        [
+          "Persistent",
+          "6.3-Astra · Persistent"
+        ]
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-off-en-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-persistent]",
+          "whole": true,
+          "text": "PersistentKeeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-off-uk-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-persistent]",
+          "whole": true,
+          "text": "ПостійнийПрацює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-pill-en-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-pill-uk-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-on-en-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-persistent]",
+          "whole": true,
+          "text": "PersistentKeeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-on-uk-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-persistent]",
+          "whole": true,
+          "text": "ПостійнийПрацює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-controls-en-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-controls-uk-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний"
+        }
+      ]
+    },
+    {
+      "state": "roles",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-roles-en-light-390.png",
+      "measured": []
+    },
+    {
+      "state": "roles",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-roles-uk-light-390.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-board-en-light-390.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-board-uk-light-390.png",
+      "measured": []
+    },
+    {
+      "state": "header",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-header-en-light-390.png",
+      "measured": []
+    },
+    {
+      "state": "board-marks",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "marks": [
+        [
+          "Persistent",
+          "·gpt-6.3-astra"
+        ],
+        [
+          "Persistent",
+          "6.3-Astra · Persistent"
+        ]
+      ]
+    },
+    {
+      "state": "header",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-header-uk-light-390.png",
+      "measured": []
+    },
+    {
+      "state": "board-marks",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "marks": [
+        [
+          "Постійний",
+          "·gpt-6.3-astra"
+        ],
+        [
+          "Постійний",
+          "6.3-Astra · Постійний"
+        ]
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-off-uk-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-persistent]",
+          "whole": true,
+          "text": "ПостійнийПрацює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-off-en-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-persistent]",
+          "whole": true,
+          "text": "PersistentKeeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-pill-uk-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний"
+        }
+      ]
+    },
+    {
+      "state": "pill",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-pill-en-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-on-en-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-persistent]",
+          "whole": true,
+          "text": "PersistentKeeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "on",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-on-uk-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-persistent]",
+          "whole": true,
+          "text": "ПостійнийПрацює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-controls-en-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-controls-uk-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний"
+        }
+      ]
+    },
+    {
+      "state": "roles",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-roles-en-dark-390.png",
+      "measured": []
+    },
+    {
+      "state": "roles",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-roles-uk-dark-390.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-board-en-dark-390.png",
+      "measured": []
+    },
+    {
+      "state": "board",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-board-uk-dark-390.png",
+      "measured": []
+    },
+    {
+      "state": "header",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-header-en-dark-390.png",
+      "measured": []
+    },
+    {
+      "state": "board-marks",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "marks": [
+        [
+          "Persistent",
+          "·gpt-6.3-astra"
+        ],
+        [
+          "Persistent",
+          "6.3-Astra · Persistent"
+        ]
+      ]
+    },
+    {
+      "state": "header",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-header-uk-dark-390.png",
+      "measured": []
+    },
+    {
+      "state": "board-marks",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "marks": [
+        [
+          "Постійний",
+          "·gpt-6.3-astra"
+        ],
+        [
+          "Постійний",
+          "6.3-Astra · Постійний"
+        ]
+      ]
+    }
+  ]
+}

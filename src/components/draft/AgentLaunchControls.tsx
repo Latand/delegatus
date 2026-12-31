@@ -631,6 +631,7 @@ export function AgentLaunchControls({
           copilotModels={draft.engine === "copilot" ? copilotModels : undefined}
           ultra={ultra}
           inheritSpeed={inheritSpeed}
+          account={draft.launchAccountId}
         />
       </div>
     );
@@ -660,6 +661,7 @@ export function AgentLaunchControls({
             copilotModels={draft.engine === "copilot" ? copilotModels : undefined}
             ultra={ultra}
             inheritSpeed={inheritSpeed}
+            account={draft.launchAccountId}
           />
         </div>
       </Field>

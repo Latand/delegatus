@@ -229,3 +229,13 @@ test("the scanner reads recorded tiers for generation, alias and receipt paths a
     expect(refreshed.get(alias)).toBe("default");
   } finally { registry.close(); }
 });
+
+test("a Codex transcript in persistent mode is read, beside records of every earlier effort", () => {
+  const context = (payload: Record<string, unknown>) => ({ type: "turn_context", payload });
+  const read = (name: string, ...rows: unknown[]) => entryEffort(entry(writeJsonl(`.codex/${name}.jsonl`, rows)));
+  expect(read("persistent", context({ effort: "high" }), context({ effort: "persistent" }))).toBe("persistent");
+  expect(read("persistent-collaboration", context({ collaboration_mode: { settings: { reasoning_effort: "persistent" } } }))).toBe("persistent");
+  expect(read("left-persistent", context({ effort: "persistent" }), context({ effort: "xhigh" }))).toBe("xhigh");
+  for (const effort of ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) expect(read(`old-${effort}`, context({ effort }))).toBe(effort);
+  expect(read("unknown-effort", context({ effort: "warp" }))).toBeNull();
+});
