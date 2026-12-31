@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { RuntimeHostClient } from "./client";
 import { runtimeScope, type RuntimeEvent } from "./contracts";
+import { filesRevisionEvent } from "./filesRevision";
 import { runtimeCursor, runtimeEventStream } from "./sse";
 
 function event(seq: number): RuntimeEvent {
@@ -155,6 +156,24 @@ test("SSE omits refused events while advancing the replay cursor past them", asy
 });
 
 
+test("a hidden board revision and foreign session produce the same heartbeat as an idle workspace", async () => {
+  const waits: number[] = [];
+  const client = {
+    waitEvents: async (cursor: number) => {
+      waits.push(cursor);
+      const events = cursor === 0 ? [{ ...event(1), ...filesRevisionEvent(8) }]
+        : cursor === 1 ? [event(2)] : [];
+      return { reset: false, floorSeq: 0, events };
+    },
+  } as unknown as RuntimeHostClient;
+  const reader = runtimeEventStream(client, 0, new AbortController().signal, () => () => false).getReader();
+  try {
+    const heartbeat = new TextDecoder().decode((await reader.read()).value);
+    expect(waits.slice(0, 3)).toEqual([0, 1, 2]);
+    expect(heartbeat).toBe(': heartbeat published=0\nevent: heartbeat\ndata: {"publishedSeq":0}\n\n');
+  } finally { await reader.cancel(); }
+});
+
 test("SSE verifies authority once per replay batch after the host wait", async () => {
   let scopes = 0;
   let live = true;
@@ -164,6 +183,7 @@ test("SSE verifies authority once per replay batch after the host wait", async (
     waits++;
     await Promise.resolve();
     if (waits === 2) live = false;
+    if (waits > 2) return { reset: false, floorSeq: 0, events: [] };
     return { reset: false, floorSeq: 0, events: [event(waits * 2 - 1), event(waits * 2)] };
   } } as unknown as RuntimeHostClient;
   const reader = runtimeEventStream(client, 0, abort.signal, () => { scopes++; const admitted = live; return () => admitted; }).getReader();
@@ -172,7 +192,8 @@ test("SSE verifies authority once per replay batch after the host wait", async (
     const second = new TextDecoder().decode((await reader.read()).value);
     expect(first).toContain("id: 1");
     expect(first).toContain("id: 2");
-    expect(second).not.toContain("data:");
+    expect(second).toContain('"publishedSeq":2');
+    expect(second).not.toContain("id:");
     expect(scopes).toBe(2);
   } finally { abort.abort(); await reader.cancel(); }
 });
