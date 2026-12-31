@@ -357,6 +357,21 @@ describe("creating a project by name in a team", () => {
     expect(placedIn(body.project)).toBe(W1);
   });
 
+  test("the owner can register the same folder after project removal in its workspace", async () => {
+    const { POST: remove } = await import("../log/project-delete/route");
+    const folder = path.join(parent, "garden");
+    const input = { name: "Garden", root: folder, workspaceId: W1, createRoot: true };
+    const first = await post(ownerCookie, input);
+    expect(first.status).toBe(200);
+    const { project } = await first.json() as { project: string };
+    fs.writeFileSync(path.join(folder, "notes"), "keep");
+    expect((await remove(call("/api/log/project-delete", { cookie: ownerCookie, body: { project, paths: [] } }))).status).toBe(200);
+    expect(placedIn(project)).toBe(W1);
+    expect((await post(ownerCookie, input)).status).toBe(200);
+    expect(placedIn(project)).toBe(W1);
+    expect(fs.readFileSync(path.join(folder, "notes"), "utf8")).toBe("keep");
+  });
+
   test("the owner naming a workspace that does not exist creates nothing", async () => {
     expect((await post(ownerCookie, { name: "Nowhere", workspaceId: `w_${"c".repeat(32)}` })).status).toBe(403);
     nothingCreated();

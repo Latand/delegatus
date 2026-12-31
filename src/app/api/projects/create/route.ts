@@ -12,7 +12,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { isWorkspaceId, MEMBER_REQUIRED_CODE } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { requestWorkspaceScope } from "@/lib/team/workspaceRoute";
-import { knownProjectRows, placeCreatedProject } from "@/lib/team/workspaces";
+import { knownProjectRows, placeCreatedProject, workspaceDirectory } from "@/lib/team/workspaces";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -143,7 +143,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const actor = scope ? store?.member(scope.memberId) : null;
     try {
       if (!store || !actor) return refused();
-      placeCreatedProject(store, actor, result.entry.project, workspaceId, { resolve });
+      // Removing a registration preserves workspace access. An owner binding
+      // the same folder again can keep its existing placement without a move.
+      const alreadyPlaced = actor.status === "active" && actor.role === "owner" && root.trim()
+        && workspaceDirectory(store, { resolve }).workspaceOf(result.entry.project) === workspaceId;
+      if (!alreadyPlaced) placeCreatedProject(store, actor, result.entry.project, workspaceId, { resolve });
     } catch {
       return refused();
     }
