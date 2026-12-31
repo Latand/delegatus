@@ -53,6 +53,7 @@ import { cpuPriorityEnv } from "./cpuPriority";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { CodexAppServerHost } from "./codexAppServerHost";
+import { priorCodexRules } from "@/lib/memory/deliveryLedger";
 import { claudeApiRequestHasTerminalReceipt } from "./claudeStreamBrokerHost";
 import { hostProviderRetryAt } from "@/lib/limitsThrottle";
 import { processLaunchedAt } from "./liveness";
@@ -746,6 +747,7 @@ async function recoverCandidate(
               authorize();
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
+                priorCodexRules: priorCodexRules(registry, current.conversationId),
                 startContext: current.spec.launchProfile?.startContext,
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",

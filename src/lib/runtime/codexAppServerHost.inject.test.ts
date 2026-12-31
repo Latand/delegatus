@@ -285,8 +285,10 @@ function writeTurn(server: InjectAppServer, messages: { role: string; text: stri
 // A retained process keeps its native queue across Viewer connections.
 // Simulate an acknowledged developer update that never reached the rollout,
 // followed by the next connection receiving the very same queue head.
-for (const queued of [false, true]) {
-  test.skipIf(process.platform === "win32")(`retained socket verifies withdrawal before ${queued ? "queued" : "manual"} dispatch`, async () => {
+for (const retry of ["manual", "queued", "queued after re-enable"]) {
+  test.skipIf(process.platform === "win32")(`retained socket verifies withdrawal before ${retry} dispatch`, async () => {
+    const queued = retry !== "manual";
+    const reenable = retry === "queued after re-enable";
     const root = scratchRoot();
     chmodSync(root, 0o700);
     const socket = join(root, "rpc.sock");
@@ -310,7 +312,9 @@ for (const queued of [false, true]) {
     const original = process.env.LLV_ROLE_MEMORY;
     process.env.LLV_ROLE_MEMORY = "off";
     const signals: NodeJS.Signals[] = [];
+    let receiptReads = 0;
     const adopt = () => startHost(server, {
+      priorCodexRules: () => { receiptReads++; return true; },
       cwd: root,
       socketOwner: { endpoint: `codex-unix:${socket}`, process: captureProcessIdentity(process.pid) },
       signalProcess: (_pid: number, signal: NodeJS.Signals) => { signals.push(signal); },
@@ -328,11 +332,13 @@ for (const queued of [false, true]) {
       expect(server.retained.map(r => r.id)).toEqual(queued ? ["head"] : []);
       expect(signals).toEqual([]);
       server.persistOnInject = true;
+      if (reenable) delete process.env.LLV_ROLE_MEMORY;
       host = await adopt();
       if (!queued) await host.send({ id: "manual", text: "continue" });
       expect(starts().map(r => r.method)).toEqual([queued ? "thread/queue/start" : "turn/start"]);
       const methods = server.requests.map(request => request.method);
-      expect(methods.filter(name => name === "thread/inject_items")).toHaveLength(2);
+      expect(receiptReads).toBe(0);
+      expect(methods.filter(name => name === "thread/inject_items")).toHaveLength(reenable ? 1 : 2);
       expect(methods.lastIndexOf("thread/inject_items")).toBeLessThan(methods.indexOf(starts()[0].method));
       if (queued) expect(starts()[0].params.queuedSubmissionId).toBe("head");
       expect(server.retained).toHaveLength(0);

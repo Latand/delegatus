@@ -109,6 +109,52 @@ test("memory source table reaches fresh and adopted Codex argv and thread overri
   }
 });
 
+for (const scenario of ["new thread", "no confirmed delivery", "prior delivery", "previous account", "locked ledger", "unreadable ledger", "available history"] as const) {
+  test(`Codex withdrawal with engine memory selected: ${scenario}`, async () => {
+    const { recordMemoryDelivery, confirmMemoryDelivery, priorCodexRules } = await import("@/lib/memory/deliveryLedger");
+    const id = "current-recipient", previous = "earlier-recipient";
+    const prepare = async (conversationId: string) => (await recordMemoryDelivery(
+      { engine: "codex", conversationId, cwd: metadataState, nativeMemoryEnabled: false }, false,
+      () => ({ block: "Synthetic history.", scopes: [], rules: [{ id: "r_0000000000000001", hash: "a".repeat(64) }] }),
+    )).receipt;
+    await confirmMemoryDelivery(await prepare("different-conversation"));
+    const receipt = await prepare(scenario === "previous account" ? previous : id);
+    if (scenario !== "no confirmed delivery" && scenario !== "new thread") await confirmMemoryDelivery(receipt);
+    chooseSource("engines");
+    let reads = 0;
+    const probe = priorCodexRules({ workerConversationAliases(ids) {
+      reads++;
+      expect(ids).toEqual([id]);
+      return new Map([[id, id], [previous, id]]);
+    } }, id);
+    const server = new FakeAppServer("memory-source-thread");
+    server.threadPath = path.join(metadataState, "prior.jsonl");
+    if (scenario === "available history") fs.writeFileSync(server.threadPath, "");
+    server.injectItemsError = "The fixture cannot persist new history.";
+    const file = path.join(metadataState, "role-memory", "delivery.sqlite");
+    const writer = scenario === "locked ledger" ? new Database(file) : undefined;
+    if (scenario === "unreadable ledger") fs.writeFileSync(file, "unreadable fixture");
+    const options = { cwd: "/repo", eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server), priorCodexRules: probe };
+    try {
+      writer?.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+      const fresh = scenario === "new thread";
+      const launch = fresh ? CodexAppServerHost.start(options) : CodexAppServerHost.adopt("memory-source-thread", options);
+      if (scenario === "prior delivery" || scenario === "previous account") {
+        await expect(launch).rejects.toThrow("could not verify removal of previous learned rules");
+        expect(server.requests.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+      } else {
+        const host = await launch;
+        try {
+          expect(server.requests.some(r => r.method === "thread/inject_items")).toBe(false);
+          expect(host.roleMemoryUnconfirmed).toBe(!fresh && scenario !== "available history");
+        } finally { await host.release(); }
+      }
+      expect(reads).toBe(fresh || scenario === "available history" ? 0 : 1);
+      expect(server.requests.some(r => ["turn/start", "turn/steer", "thread/queue/start"].includes(r.method))).toBe(false);
+    } finally { writer?.close(); }
+  });
+}
+
 let metadataState: string;
 installCodexHostFixture(directory => { metadataState = directory; });
 const DENIED_FEATURE_ARGS = ["-c", "agents.enabled=false", "-c", 'approvals_reviewer="user"', "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false", "-c", "features.collab=false", "-c", "features.plugins=false"];

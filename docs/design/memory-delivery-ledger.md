@@ -60,8 +60,12 @@ egress checks and known-value sources keep their current contracts.
 
 A resumed Codex host checks the latest developer block in its saved history.
 If a nonempty refresh cannot be observed, its receipt stays unconfirmed.
-A required withdrawal that cannot be verified stops dispatch. A surviving
-Codex socket retains its original launch and honors the same off switch.
+A surviving Codex socket retains its original launch and honors the same
+off switch. The ordinary path needs no lookup of prior receipts. When
+history is unavailable, the latest confirmed Codex delivery for the
+conversation and its aliases can establish that earlier rules exist.
+No evidence leaves the host usable and the new input unconfirmed. A
+known withdrawal must be verified before dispatch.
 
 Claude startup can acknowledge initialization before the model sees its
 input. A prepared Claude selection or a request to turn learned memory

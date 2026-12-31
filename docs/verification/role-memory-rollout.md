@@ -41,9 +41,13 @@ journal, lock file or rollout settings file.
 Codex can receive a current developer instruction when it resumes. This
 supersedes earlier learned-rule blocks. Previous messages remain part of
 the conversation. A socket reconnection keeps the existing process and
-its queue. If removal cannot be verified, the host reports the problem
-before taking another turn. A nonempty refresh without evidence earns
-no confirmation.
+its queue. When history is unavailable, the host checks prior confirmed
+Codex delivery for this conversation and its aliases. A missing or locked
+ledger cannot establish delivery. The host can start without confirming
+the new input. When earlier delivery is established, an idle host tries
+to supersede it. If verification fails, no new turn starts. Restore
+history access or enable memory and retry the connection. A fresh
+conversation is also possible. Check the retained queue before resending.
 
 Claude Code accepts small additions through its existing argument. Over
 24,000 UTF-8 bytes the broker sends the complete text on standard input

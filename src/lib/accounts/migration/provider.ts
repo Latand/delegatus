@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline";
 import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
-import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
+import { confirmMemoryDelivery, priorCodexRules, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { stageGitEnvironment } from "@/lib/runtime/stageGitEnvironment";
 import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import crypto from "node:crypto";
@@ -533,7 +533,8 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
     assertAdoptionCurrent();
     const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.target.home, false, input.profile.cleanMemory === true);
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
-    const developerInstructions = await learnedRulesForLaunchProfile(input.profile, { engine: "codex", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, home: input.target.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; });
+    const memoryIdentity = memoryStartIdentity(input.registry, input.conversationId, input.receipt.path);
+    const developerInstructions = await learnedRulesForLaunchProfile(input.profile, { engine: "codex", ...memoryIdentity, cwd: input.profile.cwd, home: input.target.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; });
     if (input.ownsOperation && !await input.ownsOperation()
       || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during memory preparation");
     assertAdoptionCurrent();
@@ -542,6 +543,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
       assertCurrent: assertAdoptionCurrent,
       cwd: input.profile.cwd,
       codexHome: input.target.home,
+      priorCodexRules: priorCodexRules(input.registry, memoryIdentity.conversationId),
       startContext: input.profile.startContext,
       cleanMemory: input.profile.cleanMemory === true,
       nativeMemoryEnabled,

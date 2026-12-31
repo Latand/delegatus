@@ -22,7 +22,7 @@ import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { readOnlyRoleProfile } from "@/lib/agent/readOnlyRole";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
-import type { MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
+import { priorCodexRules, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import fs from "node:fs";
@@ -4411,6 +4411,7 @@ async function adoptStructuredHostsPass(
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
+            priorCodexRules: priorCodexRules(registry, conversation.id),
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }
@@ -4439,6 +4440,7 @@ async function adoptStructuredHostsPass(
           omitSkillsInstructions,
           nativeMemoryEnabled,
           ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
+          priorCodexRules: priorCodexRules(registry, conversation.id),
           developerInstructions: await learnedRulesForLaunchProfile(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }),
           memoryDelivery,
           mcpServers: launchProfile?.mcpServers ?? ["viewer"],

@@ -271,6 +271,8 @@ export interface CodexAppServerHostOptions {
   ownerRelayHandoffOnly?: boolean;
   /** Effective native-memory decision shared with the delivery ledger. */
   nativeMemoryEnabled?: boolean;
+  /** Optional proof for a resume whose saved history cannot be read. */
+  priorCodexRules?: () => boolean;
   developerInstructions?: string;
   /** Launch observations must reach the report even when memory is disabled. */
   runtimeInstructions?: string;
@@ -1952,7 +1954,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         // A switch or the withdrawal of the last rule can leave us with no
         // block at all. Earlier model turns remain part of the thread.
         const active = !withdraw && carriesRoleMemory(learnedInstructions) ? learnedInstructions : CLEARED_ROLE_MEMORY;
-        provisional.unconfirmedRoleMemory = !await provisional.refreshRoleMemory(active, !!options.socketOwner || resumedTurns(result).length > 0, withdraw);
+        provisional.unconfirmedRoleMemory = !await provisional.refreshRoleMemory(active, resumedTurns(result).length > 0,
+          options.priorCodexRules);
         if (provisional.unconfirmedRoleMemory) console.warn("[role-memory] Codex resume could not confirm the role memory block");
         options.assertCurrent?.();
       }
@@ -2068,17 +2071,21 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
    * next model request. Refresh an idle thread before its queued work starts.
    * A missing proof cannot earn credit. A failed withdrawal must stop
    * adoption before queued or manual dispatch can use an earlier rule. */
-  private async refreshRoleMemory(text: string, hasTurns: boolean, disabled: boolean): Promise<boolean> {
+  private async refreshRoleMemory(text: string, hasTurns: boolean, priorRules?: () => boolean): Promise<boolean> {
     const path = this.identity.path;
-    const prior = await codexMemoryEvidence(path, text, hasTurns);
+    const withdrawal = text === CLEARED_ROLE_MEMORY;
+    const prior = await codexMemoryEvidence(path, text, hasTurns || (withdrawal && !path));
     if (prior === "current" || prior === "empty") return true;
+    // Native-only and imported threads can have no readable transcript.
+    // A missing rollout cannot authorize blocking these threads on its own.
+    if (prior === "unavailable" && (!withdrawal || !priorRules?.())) return false;
     const unverified = () => {
-      if (text === CLEARED_ROLE_MEMORY && (prior === "refresh" || disabled)) {
-        throw new Error("Codex resume could not verify removal of previous learned rules. No new turn was dispatched.");
+      if (withdrawal) {
+        throw new Error("Codex resume could not verify removal of previous learned rules. No new turn was dispatched. Restore history access or re-enable memory and retry the connection, or open a fresh conversation.");
       }
       return false;
     };
-    if (prior !== "refresh" || this.injectCapability !== "supported" || !this.idleQueueRecoveryAllowed()) return unverified();
+    if (this.injectCapability !== "supported" || !this.idleQueueRecoveryAllowed()) return unverified();
     const update = "Use this current Delegatus role memory in place of earlier learned-rule blocks. Keep later operator corrections in force.\n\n" + text;
     try {
       await this.rpc("thread/inject_items", {

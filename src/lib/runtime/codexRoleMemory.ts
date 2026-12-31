@@ -74,7 +74,7 @@ export async function codexMemoryEvidence(path: string | null | undefined, expec
       }
       // An empty start needs no historical message unless a previous block
       // was found or an older part of this history is outside the window.
-      if (expected === CLEARED_ROLE_MEMORY && !start) return "empty";
+      if (expected === CLEARED_ROLE_MEMORY) return start ? "unavailable" : "empty";
       return materialized ? "refresh" : "empty";
     } finally { await file.close(); }
   } catch {
