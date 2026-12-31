@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { measureTempBytes, processPathWithinLimits, resolvePhysicalPath, type ProcessScan, isUvCacheMarker } from "@/lib/tempSweep";
 import { reportMediaIndex } from "@/lib/reportMedia/lookup";
 import { recordedRootHeld } from "@/lib/recordedChecks/store";
-import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
+import { AttemptTempBudgetDeferred, attemptTempFailureDetail, namespaceHeld, namespaceHold } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
 import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
@@ -960,10 +960,6 @@ async function attemptReferenceHold(original: string, current: string, scan: Pro
   return [...repositories].every(repository => inventory.unchanged(repository)) ? null : "checkout_changed";
 }
 
-async function containerMountsClear(roots: readonly string[], remaining?: () => number): Promise<boolean> {
-  return await containerReferenceHold(roots, remaining) === null;
-}
-
 /** One mount of a running container: where it comes from on the host and
  * where the container sees it. `destination` is `null` when the runtime did
  * not report it, which proves nothing about the path the container uses. */
@@ -1067,7 +1063,7 @@ function markerHolds(file: string, directory: string, original: string): boolean
 // find supplies file names as argv, so whitespace and newlines stay literal.
 const containerClassifier = `
   for file do
-    test "$(basename "$file")" != .delegatus-keep || exit 75
+    test "$(basename "$file")" != .delegatus-keep || { echo DELEGATUS_HOLD:keep_marker >&2; exit 75; }
     test -f "$file" && test ! -L "$file" || exit 75
     size=$(stat -c %s "$file") || exit
     test "$size" -le 4096 || exit 75
@@ -1131,12 +1127,25 @@ export const privilegedCleanupUnavailable = (error: unknown) => String((error as
 // directory timestamps, modes and identities without parsing file names.
 // Each command writes separately so a failed find/stat/sort cannot be hidden
 // by a successful last command in a pipeline.
+const NAMESPACE_DIRECTORY_LIMIT = 100_000;
 const namespaceSnapshot = "find /attempt -xdev -type d -exec stat -c '%d:%i:%f:%y:%z' {} + > /tmp/directories || exit; "
-  + 'test "$(wc -l < /tmp/directories)" -le 10000 || exit 75; '
+  + `test "$(wc -l < /tmp/directories)" -le ${NAMESPACE_DIRECTORY_LIMIT} || refuse namespace_directory_limit; `
   + 'LC_ALL=C sort /tmp/directories > /tmp/sorted || exit; '
   + 'sha256sum /tmp/sorted > /tmp/digest || exit; read digest rest < /tmp/digest; ';
 export type AttemptNamespaceProtection = { digest: string };
-type NamespaceBudget = { budgetMs?: number; bytes?: number; recordedOnly?: boolean; expectedIdentity?: string; accountCpuSeconds?: (seconds: number) => void; beforeRemoval?: () => void };
+/** Freshness of data only the namespace can read: nothing in it changed at or
+ * after `cutoffMs`. `git` also holds a bare repository, as the Cleaner's own
+ * walk does for what this user can read. */
+type NamespaceIdle = { cutoffMs: number; git: boolean };
+const namespaceIdleProof = ({ cutoffMs, git }: NamespaceIdle) => {
+  const cutoff = Math.floor(cutoffMs / 1000);
+  return `{ find /attempt -xdev -mindepth 1 -exec stat -c '%Y %Z %h %F' {} + || echo unread; } | awk '$1=="unread"{bad=1} `
+    + `$1>=${cutoff} || $2>=${cutoff} && ($4=="directory" || $3==1 && $4=="regular"){recent=1} END{exit bad ? 1 : recent ? 3 : 0}'; `
+    + 'case $? in 0) ;; 3) refuse recently_touched ;; *) exit 1 ;; esac; '
+    + (git ? `find /attempt -xdev -type d -name objects -exec sh -c 'for file do for name in HEAD config refs; do `
+      + `test ! -e "\${file%/*}/$name" || exit 1; done; done' sh {} + || refuse git_boundary; ` : "");
+};
+type NamespaceBudget = { idle?: NamespaceIdle; budgetMs?: number; bytes?: number; recordedOnly?: boolean; expectedIdentity?: string; accountCpuSeconds?: (seconds: number) => void; beforeRemoval?: () => void };
 type AttemptRemovalSettings = NamespaceBudget & {
   closedRoot?: boolean;
   /** Called when native deletion starts or the cleanup namespace reaches its delete command. */
@@ -1170,9 +1179,12 @@ async function containerCommand(directory: string, operation: "inspect" | "remov
   const identity = `${initial.dev}:${initial.ino}`;
   // Running containers may hold files through mount aliases that an ordinary
   // proc observer cannot read. Never stop or exec into one for reclamation.
-  if (!await containerMountsClear([directory, original], remaining)) throw new Error("container ownership could not be cleared for the attempt tree");
-  let image: string;
-  try { image = await attemptTempUtilityImage(remaining); }
+  let image: string, mounted: string | null;
+  try {
+    mounted = await containerReferenceHold([directory, original], remaining);
+    if (mounted) throw namespaceHeld(mounted);
+    image = await attemptTempUtilityImage(remaining);
+  }
   catch (error) {
     if (error instanceof AttemptTempBudgetDeferred) throw error;
     throw unavailable(attemptTempFailureDetail(error));
@@ -1185,10 +1197,13 @@ async function containerCommand(directory: string, operation: "inspect" | "remov
     : operation === "measure" ? 'exec du -skx /attempt'
     : operation === "evidence" ? noEvidence
       : inspection + (requireNoEvidence ? noEvidence : "")
-        + (operation === "remove" ? 'printf "%s\\n" "DELEGATUS_REMOVAL_STARTED"; { time -p find /attempt -xdev -depth -mindepth 1 -delete; } 2>/tmp/usage; status=$?; awk \'$1=="user"{u=$2}$1=="sys"{s=$2}END{print "DELEGATUS_RM_CPU:"(u+s)}\' /tmp/usage; exit "$status"' : 'exit 0');
+        + (settings.idle ? namespaceIdleProof(settings.idle) : "")
+        // `times` is the shell's own; `time` is a program Debian images lack.
+        + (operation === "remove" ? 'printf "%s\\n" "DELEGATUS_REMOVAL_STARTED"; find /attempt -xdev -depth -mindepth 1 -delete; status=$?; times > /tmp/usage; '
+          + 'awk \'NR==2{for(i=1;i<=2;i++){split($i,t,"m");c+=t[1]*60+t[2]}}END{printf "DELEGATUS_RM_CPU:%.3f\\n",c}\' /tmp/usage; exit "$status"' : 'exit 0');
   if (protection && !/^[a-f0-9]{64}$/.test(protection.digest)) throw new Error("invalid attempt namespace snapshot");
   const verify = protection ? namespaceSnapshot + `test "$digest" = '${protection.digest}' || exit 75; ` : "";
-  const script = 'identity=$1; shift; test "$(stat -c %d:%i /attempt)" = "$identity" || exit 75; ' + linkedEvidence + verify + body;
+  const script = 'refuse() { echo "DELEGATUS_HOLD:$1" >&2; exit 75; }; identity=$1; shift; test "$(stat -c %d:%i /attempt)" = "$identity" || exit 75; ' + linkedEvidence + verify + body;
   if (guard && !await guard()) throw new Error("attempt authority changed before namespace removal");
   // Read after the guard's awaits, so a picture named meanwhile still counts.
   const linked = operation === "evidence" || requireNoEvidence ? ledgerLinkedEvidence(original) : [];
@@ -1224,7 +1239,7 @@ async function containerCommand(directory: string, operation: "inspect" | "remov
   // if its source pathname is replaced after dispatch.
   if (operation === "remove") settings.beforeRemoval?.();
   try {
-    result = await run("docker", ["run", "--rm", "--name", name, "--pull=never", "--network=none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=4m",
+    result = await run("docker", ["run", "--rm", "--name", name, "--pull=never", "--network=none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
     "--cap-drop=ALL", "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER", "--security-opt=no-new-privileges", "--pids-limit=32", "--memory=128m", "--cpus=1", "--user=0",
       "--mount", `type=bind,source=${directory},target=/attempt${operation !== "remove" ? ",readonly" : ""}`,
       "--entrypoint", "/bin/sh", image, "-c", deadlineScript, "sh", String(cutoff), "-c", script, "sh", identity,
@@ -1249,6 +1264,8 @@ async function containerCommand(directory: string, operation: "inspect" | "remov
   }
   if (failure) {
     const output = String((failure as { stdout?: unknown }).stdout ?? "");
+    const held = /DELEGATUS_HOLD:([a-z_]+)/.exec(String((failure as { stderr?: unknown }).stderr ?? ""))?.[1];
+    if (held && !output.includes("DELEGATUS_REMOVAL_STARTED")) throw namespaceHeld(held);
     if (operation === "remove" && !(Number((failure as { code?: unknown }).code) === 75
       && !output.includes("DELEGATUS_REMOVAL_STARTED"))) mutationStarted?.();
     if (failure instanceof AttemptTempBudgetDeferred) throw failure;
@@ -1298,13 +1315,19 @@ export async function attemptTreeHold(directory: string, original = directory, s
     const found = (await run("find", [directory, "-xdev", ...markers, "-print0"], Math.max(1, Math.min(15_000, Math.floor(attemptTempRemaining(until - performance.now())))))).stdout.split("\0").filter(Boolean);
     if (found.length > MARKER_LIMIT) return "protection_marker_limit";
     const held = found.find(file => markerHolds(file, directory, original));
-    return held ? markerCode(held) : null;
+    if (held) return markerCode(held);
+    if (!settings.idle) return null;
   }
   catch (error) {
     if (error instanceof AttemptTempBudgetDeferred || process.platform !== "linux") throw error;
-    try { await containerCommand(directory, "inspect", original, undefined, false, undefined,
-      { ...settings, budgetMs: attemptTempRemaining(until - performance.now()) }); return null; }
-    catch (fallbackError) { if (fallbackError instanceof AttemptTempBudgetDeferred) throw fallbackError; return "namespace_tree_hold"; }
+  }
+  try { await containerCommand(directory, "inspect", original, undefined, false, undefined,
+    { ...settings, budgetMs: attemptTempRemaining(until - performance.now()) }); return null; }
+  catch (error) {
+    const held = namespaceHold(String(error));
+    if (held) return held;
+    if (error instanceof AttemptTempBudgetDeferred || settings.idle && privilegedCleanupUnavailable(error)) throw error;
+    return "namespace_tree_hold";
   }
 }
 
@@ -1402,11 +1425,15 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
         continue;
       }
       let entries: fs.Dir | undefined;
-      let readable = false;
+      let readable = false, occupied = false;
+      const foreign = process.platform === "linux" && stat.uid !== BigInt(process.getuid!());
       try {
+        // Another user's listable directory without search permission hides its entries.
+        if (foreign) fs.accessSync(current, fs.constants.X_OK);
         entries = fs.opendirSync(current);
         for (let entry; (entry = entries.readSync());) {
           budget();
+          occupied = true;
           if (entry.isDirectory()) children.push(path.join(current, entry.name));
           const file = path.join(current, entry.name);
           if (protectionMarker(file, entry.isDirectory())) {
@@ -1418,6 +1445,9 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
         }
         // Some runtimes open the directory on the first read. Only a completed
         // iteration proves this directory can also be watched from the host.
+        // One this user cannot empty needs the namespace; knowing it here keeps
+        // native removal from deleting half of the tree before it is refused.
+        if (foreign && occupied) fs.accessSync(current, fs.constants.W_OK);
         readable = true;
       } catch (error) {
         if (process.platform !== "linux" || !["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;

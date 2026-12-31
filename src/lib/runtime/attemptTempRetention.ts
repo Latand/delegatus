@@ -15,7 +15,7 @@ import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 import { checkoutMemoryCheckpoint, allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
   privilegedCleanupUnavailable, snapshotAttemptProtection, closedAttemptProtection, removeAttemptTree, RepositoryLinkInventory, repositoryReferencesAttemptTemp, ledgerLinkedEvidence,
   type BlockedSubtree, type CheckoutLinkProgress, type RetainedCheckoutReads, type AttemptNamespaceProtection, type AttemptProtection } from "./attemptTempFilesystem";
-import { AttemptTempBudgetDeferred, attemptTempDeferralCode, attemptTempFailureDetail, attemptTempPermissionRefused } from "./attemptTempDiagnostics";
+import { AttemptTempBudgetDeferred, attemptTempDeferralCode, attemptTempFailureDetail, attemptTempPermissionRefused, namespaceHeld, namespaceHold } from "./attemptTempDiagnostics";
 import * as attemptTempFilesystem from "./attemptTempFilesystem";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 import { preserveAttemptEvidence, type AttemptEvidenceSelection } from "./attemptTempEvidence";
@@ -129,6 +129,9 @@ export function scheduledRootWindow(owner: { directory: string; bytes: number; f
 }
 /** How long a root waits for the operator to remove what this user cannot. */
 export const BLOCKED_SUBTREE_RETRY_MS = 60 * 60_000;
+/** Data only the cleanup namespace can read stays this long after its last
+ * change, whichever pass visits it. */
+export const NAMESPACE_IDLE_MS = 3 * 60 * 60_000;
 /** An unchanged leaf inode cannot authorize a rebound parent, evidence or
  * backups. Under the state directory or the config cache a root's physical
  * path must equal its lexical path below the physical namespace, so a symlink
@@ -148,7 +151,7 @@ function attemptTempPathAdmitted(directory: string): boolean {
 }
 /** Roots whose blocked subtrees one report lists in full. */
 const BLOCKED_REPORT_ROOTS = 32;
-export type BlockedRoot = { directory: string; bytes: number; count: number; entries: BlockedSubtree[]; at: number; reasonCode: "operator_permissions" };
+export type BlockedRoot = { directory: string; bytes: number; count: number; entries: BlockedSubtree[]; at: number; reason: string | null; reasonCode: "operator_permissions" };
 
 const attemptTempIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS trash_recovery_due ON trash_recovery(checkedAt,turn,directory) WHERE restored=0",
@@ -559,6 +562,14 @@ export class AttemptTempStore implements CheckoutLinkProgress {
   cleanerRoots(after: string): Row[] {
     return this.db.query<Row, [string]>("SELECT * FROM roots WHERE directory>? ORDER BY directory LIMIT 16").all(after);
   }
+  /** Why the last visit failed, while the root waits for its next one. A spent
+   * budget is no failure. The bound leaves out waits set for other reasons. */
+  retryWait(directory: string, now: number): string | null {
+    const failure = this.db.query<{ failure: string | null }, [string, number, number]>(`SELECT t.failure FROM root_retention t
+      JOIN roots r ON r.directory=t.directory WHERE t.directory=? AND r.checkedAt>? AND r.checkedAt<=?`)
+      .get(directory, now, now + BLOCKED_SUBTREE_RETRY_MS)?.failure ?? null;
+    return failure && !extendedWindowReasons.has(failure) ? failure : null;
+  }
   /** Indexed, durable rotation independent of expensive filesystem visits.
    * Revisit open lanes too: a later close must supply their missing clock. */
   retentionPage(limit = 128): Row[] {
@@ -750,8 +761,8 @@ export class AttemptTempStore implements CheckoutLinkProgress {
   blockedRoots(limit = BLOCKED_REPORT_ROOTS): { roots: number; bytes: number; listed: BlockedRoot[] } {
     const totals = this.db.query<{ roots: number; bytes: number | null }, []>(`SELECT count(*) AS roots, sum(r.bytes) AS bytes
       FROM root_blocked b JOIN roots r ON r.directory=b.directory`).get()!;
-    const listed = this.db.query<{ directory: string; bytes: number; count: number; entries: string; at: number }, [number]>(`SELECT b.directory,r.bytes,b.count,b.entries,b.at
-      FROM root_blocked b JOIN roots r ON r.directory=b.directory ORDER BY r.bytes DESC,b.directory LIMIT ?`).all(limit)
+    const listed = this.db.query<{ directory: string; bytes: number; count: number; entries: string; at: number; reason: string | null }, [number]>(`SELECT b.directory,r.bytes,b.count,b.entries,b.at,t.failure AS reason
+      FROM root_blocked b JOIN roots r ON r.directory=b.directory LEFT JOIN root_retention t ON t.directory=b.directory ORDER BY r.bytes DESC,b.directory LIMIT ?`).all(limit)
       .map(row => ({ ...row, entries: JSON.parse(row.entries) as BlockedSubtree[], reasonCode: "operator_permissions" as const }));
     return { roots: totals.roots, bytes: totals.bytes ?? 0, listed };
   }
@@ -1185,7 +1196,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
     let reasonCode = "root_identity_changed";
     // Persist fairness before the first await; a killed helper resumes elsewhere.
     const retirement: { release?: () => void } = {};
-    let recoveredTrash = false;
+    let recoveredTrash = false, usedNamespace = false, opaqueTree = false;
     let currentDirectory = owner.directory;
     let requiredExpiry: number | null = null;
     const finished = (state: AttemptTempState) => (!!options.cleaner || owner.pipelineId !== null) && (state === "closed" || state === "expired");
@@ -1216,12 +1227,14 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         catch { /* No quarantine to read; the original path stands. */ }
       }
       const blocked = await blockedSubtrees(target).catch(() => ({ count: 0, entries: [] }));
+      const text = (`${blocked.count} director${blocked.count === 1 ? "y" : "ies"} this user cannot remove; operator action: `
+        + "start Docker with access for this user and one of the busybox, alpine, debian, ubuntu, postgres or redis images present "
+        + `(docker pull busybox), or remove the directory by hand (${detail})`).slice(0, 512);
       try {
         store.recordBlocked(owner.directory, blocked, now());
         store.defer(owner.directory, Math.max(store.owner(owner.directory)?.checkedAt ?? 0, now() + BLOCKED_SUBTREE_RETRY_MS));
-        if (noteFailure(detail)) console.error("[attempt temp] root held for the operator", detail);
-        outcome(owner.directory, "operator", bytes, (`${blocked.count} director${blocked.count === 1 ? "y" : "ies"} this user cannot remove; `
-          + `operator action (${detail})`).slice(0, 512), "operator_permissions");
+        if (noteFailure(text)) console.error("[attempt temp] root held for the operator", text);
+        outcome(owner.directory, "operator", bytes, text, "operator_permissions");
       } catch (error) {
         if (!stateDatabaseBusy(error) && !(error instanceof FileTransactionBusyError)) throw error;
         outcome(owner.directory, "deferred", bytes, `operator hold bookkeeping is busy; retry next pass: ${detail}`.slice(0, 512), "ledger_busy");
@@ -1248,7 +1261,10 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         if (!idleMs) return null;
         if (cleaner && !cleaner.allowed()) return "cleaner lost traffic ownership";
         const cutoff = now() - idleMs;
-        const tree = inspectTree(directory, { threshold: cutoff, ignoreRootCtime: true, git: true,
+        opaqueTree = false;
+        // What this user cannot read is proven idle inside the namespace,
+        // with the tree proof and again right before its removal.
+        const tree = inspectTree(directory, { threshold: cutoff, ignoreRootCtime: true, git: true, opaque: () => { opaqueTree = true; },
           stat: file => { checkBudget(); return fs.lstatSync(file); } });
         checkBudget();
         return tree.hold ?? (tree.newestMs > cutoff ? "touched within three hours" : null);
@@ -1370,6 +1386,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
           partiallyRead.add(owner.directory);
           store.recordAllocation(owner, null, Date.now(), false);
           if (attemptTempRemaining() <= 0 || remaining() <= 0) throw new AttemptTempBudgetDeferred("attempt measurement time budget exhausted");
+          const mounted = namespaceHold(measured.reason ?? "");
+          if (mounted) throw namespaceHeld(mounted);
           const blocked = await blockedSubtrees(owner.directory).catch(() => ({ count: 0, entries: [] }));
           if (blocked.count > 0) {
             await holdForOperator(bytes, measured.reason ?? "cleanup namespace could not complete an allocation sample");
@@ -1577,6 +1595,12 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       // they do not enumerate the tree again. Only this root is retained,
       // and a renamed quarantine or an aged snapshot needs a fresh proof.
       let treeProof: { directory: string; at: number; protection: AttemptProtection; hold: Awaited<ReturnType<typeof attemptTreeHold>> } | undefined;
+      // A removal already begun changed the tree's times itself, so replay
+      // keeps only the idle time its journal recorded.
+      const namespaceIdle = () => {
+        const idleMs = Math.max(requiredIdleMs(), stat ? NAMESPACE_IDLE_MS : 0);
+        return idleMs ? { cutoffMs: now() - idleMs, git: !!cleaner } : undefined;
+      };
       const protectedTree = async (directory: string) => {
         if (treeProof?.directory === directory && now() >= treeProof.at
           && now() - treeProof.at < ATTEMPT_TEMP_PROTECTION_MAX_AGE_MS
@@ -1586,7 +1610,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const snapshot = await snapshotAttemptProtection(directory, remaining(), true, bytes, owner.directory);
         const protection: AttemptProtection = { ...snapshot, current: () => now() >= at
           && now() - at < ATTEMPT_TEMP_PROTECTION_MAX_AGE_MS && snapshot.current() };
-        const hold = await attemptTreeHold(directory, owner.directory, { budgetMs: remaining(), bytes });
+        const hold = await attemptTreeHold(directory, owner.directory, { budgetMs: remaining(), bytes,
+          ...(snapshot.namespace ? { idle: namespaceIdle() } : {}) });
         treeProof = { directory, at, protection, hold };
         return treeProof;
       };
@@ -1663,9 +1688,12 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const proof = process.platform === "darwin" || pressure || state === "expired" || options.mode === "dry-run" ? await protectedTree(directory) : null;
         const protection: AttemptProtection = proof?.protection ?? { current: () => true };
         namespaceProtection = protection.namespace;
+        usedNamespace ||= !!namespaceProtection;
+        if (opaqueTree && !namespaceProtection) { reason = "unreadable-tree"; reasonCode = "idle_tree_unreadable_tree"; return false; }
         const treeHold = proof ? proof.hold : await attemptTreeHold(directory, owner.directory, { budgetMs: remaining(), bytes });
         store.rootEligible(owner.directory, treeHold === null);
-        if (treeHold) { disposition = "evidence"; reason = "tree evidence, mount or Git boundary"; reasonCode = treeHold; return false; }
+        if (treeHold) { disposition = "evidence"; reason = treeHold === "recently_touched" ? "container-owned data changed within three hours"
+          : "tree evidence, mount or Git boundary"; reasonCode = treeHold; return false; }
         checkBudget();
         if (!await observeReferences(directory)) return false;
         checkBudget();
@@ -1766,7 +1794,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
           stat ? "admitted" : "missing-unexplained", stat ? "acknowledged owned-root retirement admitted" : "missing-unexplained; no removal outcome observed", remaining);
       }
       const free = () => {
-        if (!(options.scheduledOnly || options.cleaner?.overCap) || options.mode === "dry-run") return null;
+        if (!(options.scheduledOnly || options.cleaner) || options.mode === "dry-run") return null;
         try {
           if (fs.statSync(parent).dev !== parentStat?.dev) return null;
           const stat = fs.statfsSync(parent);
@@ -1792,7 +1820,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
           const permissionProof = closedRoot && !namespaceProtection ? closedAttemptProtection(directory) : dispatchEvidence;
           return removeAttemptTree(directory, owner.directory, () => eligible(directory), namespaceOnly,
             () => dispatchEligible(directory), () => emptyRootEligible(directory), pressure || dispatchState === "expired", namespaceProtection,
-            { budgetMs: remaining(), bytes,
+            { budgetMs: remaining(), bytes, ...(namespaceProtection ? { idle: namespaceIdle() } : {}),
               closedRoot,
               permissionAuthority: () => retirementAuthorityCurrent(directory, false),
               // Permission repair adds owner bits to pinned directory inodes.
@@ -1944,7 +1972,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       const last = report.outcomes.at(-1), ended = store.retentionExpiry(owner.directory);
       if (last?.directory === owner.directory && (last.reasonCode === "permission_budget"
         || (routinePage || options.cleaner?.overCap) && extendedWindowReasons.has(last.reasonCode))) noteFailure(last.reasonCode);
-      if (last?.directory === owner.directory && last.reasonCode === "retirement_permissions" && (routinePage || options.cleaner?.overCap)) {
+      if (last?.directory === owner.directory && last.disposition === "failed" && (routinePage || options.cleaner)
+        // An over-cap removal that was only interrupted resumes next tick.
+        && (!options.cleaner?.overCap || usedNamespace || last.reasonCode === "retirement_permissions")) {
         // The native trash journal keeps a started removal for replay. Both
         // ordinary selectors leave this root off the next page while it waits.
         const current = store.owner(owner.directory);

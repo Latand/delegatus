@@ -132,6 +132,11 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
     const permitted = (project: string) => pass.scratchScope === "installation"
       || projectAliasResolver()(pass.project.trim()) === project;
     const selected = new Map(page.filter(row => {
+      const waiting = store.retryWait(row.directory, (ports.now ?? Date.now)());
+      if (waiting) {
+        kept.push({ path: row.directory, bytes: row.bytes, reason: `waiting to retry: ${waiting}` });
+        return false;
+      }
       const project = scratchOwnerProject(row);
       if (!project || !permitted(project)) {
         kept.push({ path: row.directory, bytes: row.bytes, reason: "scratch owner project unproven or outside Cleaner pass" });

@@ -3,10 +3,16 @@ export class AttemptTempBudgetDeferred extends Error {
   constructor(reason = "checkout link inventory exceeded its tick budget") { super(`attempt temp deferred: ${reason}`); }
 }
 
+/** The cleanup namespace refused before it changed anything, for this reason. */
+export const namespaceHeld = (code: string) => new AttemptTempBudgetDeferred(`namespace held: ${code}`);
+export const namespaceHold = (detail: string) => /namespace held: ([a-z_]+)/.exec(detail)?.[1] ?? null;
+
 /** The generic trash sweeper returns error strings. Decode our diagnostic prefix
  * here so its callers and direct root visits report the same stable codes. */
 export function attemptTempDeferralCode(detail: string, deadline: "tick_budget" | "root_budget") {
   const reason = detail.split("attempt temp deferred: ").at(-1) ?? detail;
+  const held = namespaceHold(reason);
+  if (held) return held;
   if (reason.startsWith("attempt protection inventory checkpointed")) return "protection_checkpoint";
   if (reason.startsWith("attempt protection marker budget")) return "protection_marker_limit";
   if (/^attempt protection (snapshot budget|inventory (changed|invalidated))/.test(reason))

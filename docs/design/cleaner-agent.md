@@ -503,6 +503,14 @@ When the container cannot run (no `docker`, no installed utility image), the tar
 as `container-unavailable` with its owner uid, mode and readable size, the way #3945 lists
 `root_blocked`. The operator runs no sudo; the cleaner never pulls an image.
 
+Since #4985 every scratch pass takes a tree with another user's data straight to that
+container. A directory this user cannot read no longer ends the pass's own idle check:
+the container proves that nothing inside changed for three hours, with the tree proof and
+again before the first deletion. Its refusals name their cause (`keep_marker`,
+`recently_touched`, `git_boundary`, `namespace_directory_limit`, `container_mount_reference`),
+a root held for the operator says what to start or install, and a failed container removal
+waits before the next attempt. The script uses only tools a Debian image has.
+
 ## 8. Role, tools and sandbox
 
 ### 8.1 The role

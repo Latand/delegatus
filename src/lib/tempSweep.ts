@@ -818,9 +818,17 @@ export function inspectTree(directory: string, options: {
    * tree as evidence for retention or deletion. */
   checkpoint?: () => boolean;
   stat?: (file: string) => fs.Stats;
+  /** Told of a directory whose contents this user cannot read, which the walk
+   * then skips. The caller must prove its contents another way. Without this
+   * such a directory holds the tree. */
+  opaque?: () => void;
 } = {}): TreeInspection {
   const result: TreeInspection = { newestMs: 0, entries: 0, hold: null };
   const stat = options.stat ?? (file => fs.lstatSync(file));
+  const skipped = (error: unknown) => {
+    if (!options.opaque || !["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    options.opaque();
+  };
   try {
     const root = stat(directory);
     if (!root.isDirectory() || root.dev !== stat(path.dirname(directory)).dev
@@ -828,7 +836,8 @@ export function inspectTree(directory: string, options: {
     const pending = new PendingTree();
     for (let current: string | undefined = directory; current !== undefined; current = pending.next()) {
       if (options.checkpoint?.()) return { ...result, interrupted: true };
-      const own = stat(current);
+      let own: fs.Stats;
+      try { own = stat(current); } catch (error) { skipped(error); continue; }
       if (++result.entries > (options.limit ?? TREE_INSPECTION_ENTRY_LIMIT)) return { ...result, hold: "entry-limit" };
       if (own.dev !== root.dev) return { ...result, hold: "mount-boundary" };
       if (options.sockets && own.isSocket()) return { ...result, hold: "socket" };
@@ -836,7 +845,8 @@ export function inspectTree(directory: string, options: {
         !(options.ignoreRootCtime && current === directory) && (own.isDirectory() || own.isFile() && own.nlink === 1) ? own.ctimeMs : 0);
       if (result.newestMs > (options.threshold ?? Infinity)) return result;
       if (!own.isDirectory()) continue;
-      const names = fs.readdirSync(current);
+      let names: string[];
+      try { names = fs.readdirSync(current); } catch (error) { skipped(error); continue; }
       if (options.preserveKeep && names.includes(".delegatus-keep")) return { ...result, hold: "evidence" };
       if (options.preserveEvidence && names.some(name => name === ".artifacts" || isPreservedMedia(name)))
         return { ...result, hold: "evidence" };
