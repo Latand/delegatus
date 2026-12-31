@@ -39530,7 +39530,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
   const LIST = "aside[data-project-rail] nav [data-whole-rows]";
   const LOWEST = "paper-kite";
   interface AskList { page: Page; ask: (...projects: string[]) => Promise<void>; at: () => Promise<number>; scroll: () => Promise<number>; away: () => Promise<void>; over: () => Promise<void>; glide: () => Promise<void>; whole: (project: string) => Promise<boolean> }
-  const askCases: ReadonlyArray<[name: string, run: (list: AskList) => Promise<void>, motion?: "reduce"]> = [
+  const askCases: ReadonlyArray<[name: string, run: (list: AskList) => Promise<void>, motion?: "no-preference" | "reduce"]> = [
     ...(["no-preference", "reduce"] as const).map((motion): (typeof askCases)[number] => [`at the top, ${motion}`, async ({ ask, at, glide, whole, page }) => {
       await ask(LOWEST);
       await glide();
@@ -39540,7 +39540,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
       await page.evaluate((project) => (window as unknown as { railWork(project: string): void }).railWork(project), LOWEST);
       await glide();
       expect(await at(), "new work").toBe(0);
-    }, ...(motion === "reduce" ? [motion] as const : [])]),
+    }, motion]),
     ["at the top, a pin and a row put away", async ({ at, glide, page }) => {
       for (const steps of [["crown"], ["archive"]]) {
         const before = await rows(page);
