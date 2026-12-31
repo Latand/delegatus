@@ -4,11 +4,17 @@ import { attentionId, buildAttentionQueue } from "@/components/attention";
 import { buildNeedsYouQueue } from "@/components/attention/attentionQueue";
 import { conversationNeed, laneNeed } from "@/components/attention/needReason";
 import { pipelineAsks } from "@/components/mobile/mobileBoardModel";
+import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
+import { lastTurnFromRecords } from "@/lib/scanner/turnDuration";
+import { activityFactsFromRecords } from "@/lib/lifecycle/agentActivityEvidence";
+import { filterPipelinesForFileScan } from "@/lib/pipelines/visibility";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
 import type { AttentionEscalationMark } from "./routeTypes";
+import { needsYouAnswer, routedToSeat } from "./needsYouProjection";
+import { attentionSystemClears } from "./reconcile";
 import { seatAgendaAsks } from "./seatAgenda";
 import { stampAttentionRoutes, waitingRoundIds, type AttentionRoutingInputs } from "./routing";
 
@@ -104,6 +110,224 @@ test("a stage's memory kill and permission request are the seat's", () => {
   stampAttentionRoutes([killed, asking], [], now, inputs());
   expect(killed.attentionRoute?.owner).toBe("seat");
   expect(asking.attentionRoute).toEqual({ key: "reason:/t/asking.jsonl:permission:perm-1", owner: "seat", seat: "conversation_seat" });
+});
+
+test("a delegated worker needs a fresh live turn after a confirmed exit", () => {
+  const event = (now - 3600) * 1000;
+  const memoryKill = { at: new Date(event).toISOString(), limit: "agent" as const, limitBytes: 4 * 2 ** 30, fatal: true };
+  for (const [proc, activity, startedAt, resumed] of [
+    [null, "recent", event + 1000, false],
+    [null, "idle", now * 1000 - 1000, false],
+    [null, "live", now * 1000 - 1000, false],
+    ["running", "live", event + 1000, false],
+    ["running", "live", now * 1000 - 1000, true],
+  ] as const) {
+    const worker = file("child", { durableLineage: delegated, proc, activity, memoryKill, lastTurn: { startedAt, endedAt: null } });
+    const body = { files: [worker], pipelines: [], tasks: [] };
+    const ports = { ...body, dismissals: [], reports: null, admissions: [], unavailable: [] };
+    const row = needsYouAnswer(body, null, now, worker.project, ports, { full: true }).rows[0]!;
+    expect(row.stale).toBe(resumed);
+    expect(row.line.includes("The agent continued working.")).toBe(resumed);
+    stampAttentionRoutes(body.files, [], now, inputs());
+    expect(seatAgendaAsks(body, now, worker.project)).toHaveLength(resumed ? 0 : 1);
+    expect(needsYouAnswer(body, null, now, worker.project, ports).routedToSeat ?? 0).toBe(resumed ? 0 : 1);
+    expect(attentionSystemClears(body.files, now, { currentMemoryWorker: () => true, pipeline: () => null,
+      canonicalConversationId: id => id, retiredSeats: new Set(), operatorWroteAt: new Map() })).toHaveLength(resumed ? 1 : 0);
+  }
+});
+
+test("only fresh work on the same live attempt retires the memory ask, including before reconciliation writes", () => {
+  const event = now - 84;
+  const stamp = (offset: number) => new Date((event + offset) * 1000).toISOString();
+  const memoryKill = { at: stamp(0), limit: "shared" as const, limitBytes: 4 * 2 ** 30, fatal: false };
+  const worker = file("builder", { root: "codex-sessions", engine: "codex", activity: "live", proc: "running", memoryKill, mtime: now,
+    lastTurn: { startedAt: (event - 90) * 1000, endedAt: null },
+    durableLineage: { ...delegated, memberships: [{ kind: "pipeline", containerId: "lane", role: "builder",
+      slot: "s", stageId: "diagnose", stageOrder: 0, round: null, parentConversationId: null }] } });
+  const attempt = { n: 2, state: "running", startedAt: stamp(-100), conversationId: worker.conversationId, agentPath: worker.path };
+  const running = (patch = {}) => lane("lane", "running", {
+    runs: [{ stageId: "diagnose", attempts: [{ ...attempt, ...patch }] }] as unknown as Pipeline["runs"],
+  });
+  const body = { files: [worker], pipelines: [running()], tasks: [] };
+  const agenda = (time = now) => {
+    stampAttentionRoutes(body.files, body.pipelines, time, inputs());
+    const asks = seatAgendaAsks(body, time, "project-a");
+    expect(routedToSeat(body, time, "project-a")).toBe(asks.length);
+    return asks.map(ask => ask.key);
+  };
+  const clears = () => attentionSystemClears(body.files, now, { currentMemoryWorker: () => true, pipeline: () => body.pipelines[0] ?? null,
+    canonicalConversationId: id => id, retiredSeats: new Set(), operatorWroteAt: new Map() });
+  const reasonId = worker.path + ":memory:" + memoryKill.at;
+  const call = (offset: number) => ({ type: "response_item", timestamp: stamp(offset),
+    payload: { type: "function_call", call_id: String(offset), name: "exec_command", arguments: "{}" } });
+  const result = (id: number, offset: number) => ({ type: "response_item", timestamp: stamp(offset),
+    payload: { type: "function_call_output", call_id: String(id), output: "finished" } });
+  const records = [call(-47), result(-47, 53), { type: "event_msg", timestamp: stamp(54), payload: { type: "token_count" } },
+    { ...call(55), payload: { ...call(55).payload, name: "write_stdin", arguments: '{"chars":""}' } }];
+  worker.lastAgentWorkAt = (event + 53) * 1000;
+  worker.agentActivity = activityFactsFromRecords(records, now * 1000);
+  expect(agenda()).toEqual(["reason:" + reasonId]);
+  expect(clears()).toEqual([]);
+
+  const poll = { type: "response_item", timestamp: stamp(55), payload: { type: "custom_tool_call", name: "functions.exec",
+    call_id: "check", input: "await tools.wait_for_check({})" } };
+  const polled = { type: "response_item", timestamp: stamp(56), payload: { type: "custom_tool_call_output", call_id: "check", output: "done" } };
+  const wrapped = (input: string) => ({ ...poll, payload: { ...poll.payload, input } });
+  const checkRead = { ...call(56), payload: { ...call(56).payload, name: "mcp__viewer__recorded_check", arguments: '{"action":"read"}' } };
+  const claude = (offset: number, part: object, type = "assistant") => ({ type, timestamp: stamp(offset), message: { content: [part] } });
+  const background = [
+    claude(-47, { type: "tool_use", id: "bg", name: "Bash", input: { command: "make", run_in_background: true } }),
+    { ...claude(-46, { type: "tool_result", tool_use_id: "bg" }, "user"), toolUseResult: { backgroundTaskId: "job" } },
+    claude(55, { type: "tool_use", id: "poll", name: "TaskOutput", input: { task_id: "job", block: false } }),
+    claude(56, { type: "tool_result", tool_use_id: "poll", content: "done" }, "user"),
+  ];
+  const plan = (at: number) => ({ ...call(at), payload: { ...call(at).payload, name: "update_plan",
+    arguments: JSON.stringify({ plan: [{ step: "Check", status: "in_progress" }] }) } });
+  const todo = (at: number) => claude(at, { type: "tool_use", id: String(at), name: "TodoWrite",
+    input: { todos: [{ content: "Check", status: "in_progress" }] } });
+  for (const [history, work] of [
+    [[plan(-50), result(-50, -49), ...records, plan(56), result(56, 56)], call(57)],
+    [[...records, wrapped("await tools.update_plan({plan: []})"), polled], call(57)],
+    [[...records, wrapped("await tools.TodoWrite({todos: []})"), polled], call(57)],
+    [[todo(-50), claude(-49, { type: "tool_result", tool_use_id: "-50" }, "user"), ...background,
+      todo(56), claude(56, { type: "tool_result", tool_use_id: "56" }, "user")],
+      claude(57, { type: "tool_use", id: "work", name: "Read" })],
+    [[...records, poll, polled], call(57)],
+    [[...records, wrapped("const pending = tools.write_stdin({session_id:42, chars:''}); text(await pending)"), polled], call(57)],
+    [[...records, wrapped("text(await tools.mcp__viewer__recorded_check({action:'read'}))"), polled], call(57)],
+    [[...records, checkRead, result(56, 56)], call(57)],
+    [background, claude(57, { type: "tool_use", id: "read", name: "Read", input: { file_path: "README.md" } })],
+  ] as const) {
+    for (const tail of [history.slice(0, -1), history]) {
+      worker.agentActivity = activityFactsFromRecords([...tail], now * 1000);
+      expect(worker.agentActivity.lastToolCallAt).toBe((event - 47) * 1000);
+      expect(agenda()).toEqual(["reason:" + reasonId]);
+      expect(clears()).toEqual([]);
+    }
+    worker.agentActivity = activityFactsFromRecords([...history, work], now * 1000);
+    expect(agenda()).toEqual([]);
+    expect(clears()).toMatchObject([{ reasonId, rule: "resumed" }]);
+  }
+
+  for (const wait of ["await tools.write_stdin({chars:''})", "const old = tools.write_stdin({chars:''}); await old"]) {
+    for (const fresh of [false, true]) {
+      const wrapper = { ...wrapped(wait + (fresh ? "; await tools.exec_command({cmd:'make check'})" : "")), timestamp: stamp(57) };
+      for (const tail of [[], [{ ...polled, timestamp: stamp(58) }]]) {
+        worker.agentActivity = activityFactsFromRecords([...records, wrapper, ...tail], now * 1000);
+        expect(worker.agentActivity.lastToolCallAt).toBe((event + (fresh ? 57 : -47)) * 1000);
+        expect(agenda()).toEqual(fresh ? [] : ["reason:" + reasonId]);
+        expect(clears()).toMatchObject(fresh ? [{ reasonId, rule: "resumed" }] : []);
+      }
+    }
+  }
+
+  const prompt = claude(-90, { type: "text", text: "Check the build" }, "user");
+  const read = { type: "assistant", timestamp: stamp(57), message: { stop_reason: "end_turn",
+    content: [{ type: "tool_use", id: "read", name: "Read", input: { file_path: "README.md" } }] } };
+  const output = claude(58, { type: "tool_result", tool_use_id: "read", content: "done" }, "user");
+  const terminal = { type: "assistant", timestamp: stamp(59), message: { stop_reason: "end_turn", content: "Finished" } };
+  const original = { engine: worker.engine, root: worker.root, lastTurn: worker.lastTurn };
+  worker.engine = "claude";
+  worker.root = "claude-projects";
+  for (const tail of [[], [output], [output, terminal]]) {
+    const history = [prompt, read, ...tail];
+    const done = tail.length === 2;
+    worker.authoritativeTurn = turnStateFromRecords(history, "claude", true);
+    worker.lastTurn = lastTurnFromRecords(history, false);
+    worker.agentActivity = activityFactsFromRecords(history, now * 1000);
+    expect(worker.authoritativeTurn.state).toBe(done ? "terminal" : "busy");
+    expect(worker.lastTurn?.endedAt).toBe(done ? (event + 59) * 1000 : null);
+    expect(worker.agentActivity.lastToolCallAt).toBe(done ? undefined : (event + 57) * 1000);
+    expect(agenda()).toEqual(done ? ["reason:" + reasonId] : []);
+    expect(clears()).toMatchObject(done ? [] : [{ reasonId, rule: "resumed" }]);
+  }
+  Object.assign(worker, original);
+  delete worker.authoritativeTurn;
+
+  worker.agentActivity = activityFactsFromRecords([...records, call(57)], now * 1000);
+  expect(agenda(event + 56)).toHaveLength(1);
+  expect(agenda()).toEqual([]);
+  worker.agentActivity = activityFactsFromRecords([...records, call(57), result(57, 58)], now * 1000);
+  expect(agenda()).toEqual([]);
+  expect(agenda(event + 93)).toEqual([]);
+  const routed = (pipelines: Pipeline[]) => needsYouAnswer(body, null, now, worker.project,
+    { tasks: [], pipelines, dismissals: [], reports: null, admissions: [], unavailable: [] }).routedToSeat;
+  expect(routed([running()])).toBeUndefined();
+  const member = worker.durableLineage!.memberships[0]!;
+  for (const [slot, round, conflict] of [
+    ["diagnose:1", 1, true], ["diagnose:2", 1, true], ["diagnose:1", 2, true],
+    ["diagnose:2", 2, false], ["adopt:diagnose:prior", null, false], ["s", null, false],
+  ] as const) {
+    Object.assign(member, { slot, round });
+    for (const pipelines of [[running()], filterPipelinesForFileScan([running()], body.files)]) {
+      body.pipelines = pipelines;
+      expect(agenda()).toEqual(conflict ? ["reason:" + reasonId] : []);
+      expect(routed(pipelines)).toBe(conflict ? 1 : undefined);
+      expect(clears()).toHaveLength(conflict ? 0 : 1);
+    }
+  }
+  expect(routed([running({ state: "failed", completedAt: stamp(60) })])).toBe(1);
+  expect(clears()).toMatchObject([{ reasonId, rule: "resumed" }]);
+  expect(worker.memoryKill).toEqual(memoryKill);
+  stampAttentionRoutes(body.files, body.pipelines, now, inputs({ seat: null }));
+  for (const [locale, continued, recover] of [
+    ["en", "The agent continued working.", "resume the agent"],
+    ["uk", "Агент продовжив роботу.", "відновіть агента"],
+  ] as const) {
+    const row = () => needsYouAnswer(body, null, now, "project-a",
+      { ...body, dismissals: [], reports: null, admissions: [], unavailable: [] }, { full: true, locale }).rows[0]!;
+    expect(row().evidence).toContainEqual(expect.objectContaining({ code: "resumed", stale: true }));
+    expect(row().line).toContain(continued);
+    expect(row().line).not.toContain(recover);
+    worker.memoryKill = { ...memoryKill, fatal: true };
+    worker.proc = "killed";
+    expect(row().line).toContain(recover);
+    expect(row().line).not.toContain(continued);
+    expect(row().evidence).not.toContainEqual(expect.objectContaining({ code: "resumed" }));
+    worker.memoryKill = memoryKill;
+    worker.proc = "running";
+  }
+
+  for (const agentPath of ["/t/other.jsonl", null, worker.path]) {
+    const stored = running({ agentPath });
+    const projected = filterPipelinesForFileScan([stored], body.files);
+    expect(projected[0]?.runs[0]?.attempts[0]?.agentPath).toBe(worker.path);
+    for (const lanes of [[stored], projected]) {
+      body.pipelines = lanes;
+      expect(agenda()).toHaveLength(agentPath === worker.path ? 0 : 1);
+      expect(clears()).toHaveLength(agentPath === worker.path ? 1 : 0);
+    }
+  }
+  worker.attentionDismissal = { at: stamp(60), by: { kind: "system", rule: "resumed" }, reasonId, restoredAt: stamp(61) };
+  expect(agenda()).toEqual(["reason:" + reasonId]);
+  delete worker.attentionDismissal;
+  expect(agenda(event + 700)).toHaveLength(1);
+  for (const patch of [{ conversationId: "conversation_other" }, { agentPath: "/t/other.jsonl" }, { startedAt: stamp(1) },
+    { state: "failed" }, { completedAt: stamp(60) }, { error: "stopped" }]) {
+    body.pipelines = [running(patch)];
+    expect(agenda()).toHaveLength(1);
+    expect(clears()).toEqual([]);
+  }
+  body.pipelines = [];
+  expect(agenda()).toHaveLength(1);
+  body.pipelines = [running()];
+  for (const proc of ["done", "killed", null] as const) {
+    worker.proc = proc;
+    expect(agenda()).toHaveLength(1);
+    expect(clears()).toEqual([]);
+  }
+  worker.proc = "running";
+  worker.memoryKill = { ...memoryKill, at: stamp(57), fatal: true };
+  expect(agenda()).toHaveLength(1);
+  worker.memoryKill = { ...memoryKill, at: stamp(59), fatal: true };
+  expect(agenda()).toEqual(["reason:" + worker.path + ":memory:" + stamp(59) + "@fatal"]);
+  worker.lastAssistantMessageAt = (event + 60) * 1000;
+  expect(agenda()).toHaveLength(1);
+  worker.memoryKill = { ...memoryKill, at: stamp(59) };
+  expect(agenda()).toEqual([]);
+  worker.pendingPermission = { id: "perm-2", since: stamp(61), tool: "Read", command: "read" } as FileEntry["pendingPermission"];
+  expect(agenda()).toEqual(["reason:" + worker.path + ":permission:perm-2"]);
+  expect(clears()).toEqual([]);
 });
 
 /** A task whose newest decision round is `reviewId`, waiting or decided. */

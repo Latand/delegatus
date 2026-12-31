@@ -11,7 +11,7 @@ import { attentionEntryProject, type MobileAttentionEntry } from "./attentionQue
 import { cleanTitle } from "../utils";
 import { reasonLine, needLabel } from "./decision";
 import { laneNeed, laneStageId } from "./needReason";
-import { conversationOperatorAsk, laneOperatorAsk, type OperatorAsk } from "./operatorAsk";
+import { conversationOperatorAsk, laneOperatorAsk, type MemoryOutcome, type OperatorAsk } from "./operatorAsk";
 
 /*
  * The needs-you panel's pure half (docs/design/needs-you-options.md, option B):
@@ -158,12 +158,12 @@ export function prototypeNoticeAsk(t: TFunction, notice: PrototypeReviewNotice):
 /** What a row asks of the operator (docs/design/attention-auto-resolve.md):
     the question in its author's words, the choices, and one plain sentence
     saying what to choose or do and what happens next. */
-export function needsYouEntryAsk(t: TFunction, entry: MobileAttentionEntry): OperatorAsk {
+export function needsYouEntryAsk(t: TFunction, entry: MobileAttentionEntry, outcome?: MemoryOutcome): OperatorAsk {
   if (entry.kind === "prototype") return prototypeNoticeAsk(t, entry.notice);
   if (entry.kind === "secret-request") return { question: null, options: [], recommended: null, sentence: t("secretRequest.attention") };
   if (entry.kind === "update") return { question: null, options: [], recommended: null, sentence: t("selfUpdate.auto.decision.body") };
   return entry.kind === "conversation"
-    ? conversationOperatorAsk(seatTranslator(t, entry.item.project), entry.item.reason, entry.item.file)
+    ? conversationOperatorAsk(seatTranslator(t, entry.item.project), entry.item.reason, entry.item.file, outcome)
     : laneOperatorAsk(t, entry.row.pipeline);
 }
 
@@ -177,8 +177,8 @@ export interface NeedsYouRowText extends Omit<OperatorAsk, "sentence"> {
 
 /** The words of one row, on the desktop panel, the phone sheet and the
     project read alike. */
-export function needsYouRowText(t: TFunction, entry: MobileAttentionEntry): NeedsYouRowText {
-  const { sentence, ...ask } = needsYouEntryAsk(t, entry);
+export function needsYouRowText(t: TFunction, entry: MobileAttentionEntry, outcome?: MemoryOutcome): NeedsYouRowText {
+  const { sentence, ...ask } = needsYouEntryAsk(t, entry, outcome);
   if (entry.kind === "prototype") return { title: entry.notice.title, line: entry.notice.undelivered ? t("proto.notice.undelivered") : sentence, label: t("proto.notice.open"), ...ask };
   if (entry.kind === "secret-request") return { title: entry.notice.target, line: sentence, label: t("secretRequest.kind"), ...ask };
   if (entry.kind === "update") return { title: t("selfUpdate.auto.decision.title"), line: sentence, label: t("selfUpdate.auto.decision.title"), ...ask };

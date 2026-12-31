@@ -1080,6 +1080,52 @@ test("an absent refused alarm refreshes its agenda and note under its original k
   expect(readSeatTickState(PROJECT, stateFile).noteShown).toBe(seatTickNoteRevisionForTest(REPLACEMENT_PROMPT));
 });
 
+test("the delivered memory warning leaves a fresh wake for confirmation of the same event", async () => {
+  const { seatAgendaAsks } = await import("@/lib/attention/seatAgenda");
+  const at = new Date(NOW - MINUTE).toISOString();
+  const reasonId = `/t/builder.jsonl:memory:${at}`;
+  const worker = { path: "/t/builder.jsonl", conversationId: "conversation_builder", project: PROJECT, title: "Build",
+    mtime: NOW / 1000, proc: "running", activity: "live",
+    memoryKill: { at, limit: "shared", limitBytes: 4 * 2 ** 30, fatal: false },
+    attentionRoute: { key: "reason:" + reasonId, owner: "seat", seat: CONVERSATION } } as import("@/lib/types").FileEntry;
+  const rig = harness({ state: { ...OVERDUE, lastProposalAt: new Date(NOW).toISOString() } });
+  let now = NOW;
+  rig.deps.sources!.now = () => now;
+  rig.deps.sources!.workerAsks = async () => seatAgendaAsks({ files: [worker], pipelines: [] }, now / 1000, PROJECT);
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.sent[0]!.text).toContain(at);
+  worker.attentionDismissal = { reasonId, at: new Date(NOW + 4000).toISOString(), by: { kind: "system", rule: "resumed" } };
+  worker.memoryKill = { ...worker.memoryKill!, fatal: true };
+  worker.proc = "killed";
+  now += 5 * MINUTE;
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.sent).toHaveLength(2);
+  expect(rig.sent[1]!.text).toContain(at);
+  now += 5 * MINUTE;
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.sent).toHaveLength(2);
+});
+
+test("a refused memory wake drops the resolved ask on replay and still delivers the other wait", async () => {
+  const stateFile = path.join(fs.mkdtempSync(path.join(SANDBOX, "memory-replay-")), "state.json");
+  writeSeatTickState(PROJECT, { ...emptySeatTickState(), seatEpoch: 7, ...OVERDUE }, stateFile);
+  const first = harness({ stateFile, wakeState: "absent", delivery: { ok: false, outcome: "failed", error: "unavailable", status: 503 } });
+  const memory = { id: "builder", key: "reason:builder:memory:1", label: "memory-event-one", sinceMs: NOW - MINUTE };
+  const other = { id: "reviewer", key: "reason:reviewer:permission:1", label: "permission-event-two", sinceMs: NOW - MINUTE };
+  first.deps.sources!.workerAsks = async () => [memory, other];
+  await runSeatTickCheck(PROJECT, first.deps);
+  const original = readSeatTickState(PROJECT, stateFile).outstandingWake!;
+  expect(original.text).toContain(memory.label);
+  const retry = harness({ stateFile, wakeState: "absent", now: NOW + 5 * MINUTE });
+  retry.deps.sources!.workerAsks = async () => [other];
+  await runSeatTickCheck(PROJECT, retry.deps);
+  expect(retry.sent).toHaveLength(1);
+  expect(retry.sent[0]!.clientMessageId).toBe(original.clientMessageId);
+  expect(retry.sent[0]!.text).toContain(other.label);
+  expect(retry.sent[0]!.text).not.toContain(memory.label);
+});
+
 test("a refused alarm whose only lane settled is cleared unsent and credits nothing", async () => {
   const stateFile = path.join(fs.mkdtempSync(path.join(SANDBOX, "settled-alarm-")), "state.json");
   const initial = { ...emptySeatTickState(), seatEpoch: 7, ...OVERDUE, lastProposalAt: new Date(NOW).toISOString() };

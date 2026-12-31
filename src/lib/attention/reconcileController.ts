@@ -1,3 +1,4 @@
+import type { RegistryFile, RegistryConversation } from "@/lib/agent/registry";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -42,6 +43,25 @@ export function pipelineOwnershipIds(
   return [...ids];
 }
 
+/** The board can predate a host exit or migration already present in the
+ * snapshot. The admission identity check below fences later replacements. */
+export function currentMemoryWorker(file: FileEntry, conversation: RegistryConversation | null, snapshot: RegistryFile): boolean {
+  if (!file.memoryKill || !conversation || conversation.id !== file.conversationId || conversation.engine !== file.engine
+    || conversation.supersededBy || conversation.generations.length !== file.generation) return false;
+  const generation = conversation.generations.at(-1);
+  if (!generation || generation.archivedAt || generation.path !== file.path) return false;
+  const entry = snapshot.entries[`${conversation.engine}:${generation.id}`];
+  const host = entry?.structuredHost;
+  if (!entry || entry.status !== "live" || entry.structuredWriterRetired || !entry.claimOwner
+    || entry.artifactPath !== file.path || entry.key.sessionId !== generation.id || entry.key.engine !== file.engine
+    || !host || host.writerClaimEpoch !== entry.claimEpoch || !host.memory?.lastKill
+    || host.memory.lastKill.at !== file.memoryKill.at || host.memory.lastKill.fatal !== file.memoryKill.fatal) return false;
+  const owner = snapshot.memberships[conversation.id]?.findLast(row => row.kind === "pipeline");
+  const member = file.durableLineage?.memberships.findLast(row => row.kind === "pipeline");
+  return owner?.containerId === member?.containerId && owner?.stageId === member?.stageId
+    && owner?.slot === member?.slot && owner?.round === member?.round;
+}
+
 export interface AttentionReconcilePorts {
   now(): Date;
   board(): Promise<Pick<NeedsYouBody, "files" | "pipelines"> & Partial<Pick<NeedsYouBody, "tasks">>>;
@@ -74,7 +94,8 @@ async function productionPorts(assertActive: () => void): Promise<AttentionRecon
     now: () => new Date(),
     board: operatorBoardRepresentation,
     facts: body => {
-      observedRegistry = registry.agentRegistry().readOnlySnapshot();
+      const snapshot = registry.agentRegistry().readOnlySnapshot();
+      observedRegistry = snapshot;
       const lookup = registry.readOnlyConversationLookupFromSnapshot(observedRegistry);
       const canonical = (id: string) => (id.startsWith("conversation_") ? lookup.canonicalConversationId(id as `conversation_${string}`) : id);
       const operatorWroteAt = new Map<string, number>();
@@ -92,6 +113,8 @@ async function productionPorts(assertActive: () => void): Promise<AttentionRecon
       const lanes = new Map(authoritativeLanes.map(lane => [lane.id, lane]));
       return {
         canonicalConversationId: canonical,
+        currentMemoryWorker: file => !!file.conversationId?.startsWith("conversation_")
+          && currentMemoryWorker(file, lookup.conversation(file.conversationId as `conversation_${string}`), snapshot),
         retiredSeats: retiredSeatConversations(seats.readOrchestratorSeatFileOrNull(), canonical),
         operatorWroteAt,
         pipeline: (id) => lanes.get(id) ?? null,

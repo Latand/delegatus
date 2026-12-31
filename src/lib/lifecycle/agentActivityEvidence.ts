@@ -4,6 +4,38 @@ import { lastTurnFromRecords } from "@/lib/scanner/turnDuration";
 import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
 import { checkCommand, waitShapedCall, type AgentActivityFacts } from "./agentActivity";
 
+const bookkeeping = new Set(["update_plan", "TodoWrite", "TaskOutput", "wait_for_check", "sleep", "wait", "Monitor"]);
+
+/** A wrapper may poll one call and start another, including via a saved
+ * promise. Inspect each invocation separately, skipping quoted examples. */
+function substantiveWrapper(code: string): boolean {
+  const calls = code.matchAll(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|\/\/[^\n]*|\/\*[\s\S]*?\*\/|\btools\.(\w+)\s*\(/g);
+  let invoked = false;
+  for (const match of calls) {
+    if (!match[1]) continue;
+    invoked = true;
+    const name = match[1].split("__").at(-1)!;
+    if (bookkeeping.has(name)) continue;
+    if (name !== "write_stdin" && name !== "recorded_check" && name !== "exec_command") return true;
+    const start = match.index! + match[0].length;
+    const end = code.indexOf(")", start);
+    const args = code.slice(start, end < 0 ? undefined : end);
+    if (name === "write_stdin" && !/\bchars["']?\s*:\s*["'][^"']/.test(args)) continue;
+    if (name === "recorded_check" && /\baction["']?\s*:\s*["']read["']/.test(args)) continue;
+    if (name === "exec_command" && waitShapedCall({ name, input: { cmd: args } })) continue;
+    return true;
+  }
+  // The wrapper can itself do work without dispatching another tool.
+  return !invoked;
+}
+
+function substantiveCall(call: NonNullable<AgentActivityFacts["openCall"]>): boolean {
+  const name = call.name.split(/__|\./).at(-1)!;
+  if (name === "exec" && typeof call.input.code === "string") return substantiveWrapper(call.input.code);
+  if (waitShapedCall(call) || bookkeeping.has(name)) return false;
+  return name !== "recorded_check" || call.input.action !== "read";
+}
+
 /** Native tool identities keep concurrent calls and their results separate. */
 export function activityFactsFromRecords(records: Record<string, unknown>[], nowMs = Date.now()): AgentActivityFacts {
   const calls = new Map<string, { call: NonNullable<AgentActivityFacts["openCall"]>; at: number }>();
@@ -49,6 +81,13 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
       turnStartedAt = Number.isFinite(startedAt) ? startedAt : null;
     }
   }
+  let lastToolCallAt: number | undefined;
+  const start = (id: string, call: NonNullable<AgentActivityFacts["openCall"]>, at: number, authored: boolean) => {
+    calls.set(id, { call, at });
+    if (authored && Number.isFinite(at) && substantiveCall(call)) {
+      lastToolCallAt = Math.max(lastToolCallAt ?? at, at);
+    }
+  };
   let recentWait: AgentActivityFacts["recentWait"] = null;
   const complete = (id: unknown, at: number) => {
     if (typeof id !== "string") return;
@@ -66,10 +105,11 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
     if (payload?.type === "function_call" || payload?.type === "custom_tool_call") {
       let input: Record<string, unknown> = {};
       try { input = recordValue(JSON.parse(String(payload.arguments ?? payload.input ?? "{}"))) ?? {}; } catch { input = { code: String(payload.arguments ?? payload.input ?? "") }; }
-      if (typeof payload.call_id === "string" && typeof payload.name === "string") calls.set(payload.call_id, { call: { name: payload.name, input, startedAt: at }, at });
+      if (typeof payload.call_id === "string" && typeof payload.name === "string") start(payload.call_id, { name: payload.name, input, startedAt: at }, at, record.type === "response_item");
     } else if (payload?.type === "function_call_output" || payload?.type === "custom_tool_call_output") complete(payload.call_id, at);
     for (const part of recordsValue(recordValue(record.message)?.content)) {
-      if (part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string") calls.set(part.id, { call: { name: part.name, input: recordValue(part.input) ?? {}, startedAt: at }, at });
+      if (part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string") start(part.id, { name: part.name, input: recordValue(part.input) ?? {}, startedAt: at }, at,
+        record.type === "assistant" && !record.isApiErrorMessage && recordValue(record.message)?.model !== "<synthetic>");
       if (part.type === "tool_result") {
         const taskId = recordValue(record.toolUseResult)?.backgroundTaskId;
         const call = typeof part.tool_use_id === "string" ? calls.get(part.tool_use_id)?.call : null;
@@ -81,5 +121,5 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
   }
   const openCall = [...calls.values()].sort((a,b) => b.at - a.at).find(p => waitShapedCall(p.call))?.call ?? [...calls.values()].at(-1)?.call ?? null;
   const background = pendingBackgroundTasks(foldBackgroundTaskRecords(emptyBackgroundTaskLedger(), currentRecords), nowMs).filter(t => t.kind !== "wakeup").map(task => ({ id: task.id, description: taskLabels.get(task.id) ?? null }));
-  return { lastRecordAt, turnStartedAt, turnBoundaryFound, openCall, recentWait, background };
+  return { lastRecordAt, turnStartedAt, turnBoundaryFound, lastToolCallAt, openCall, recentWait, background };
 }

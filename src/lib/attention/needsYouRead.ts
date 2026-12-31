@@ -1,4 +1,5 @@
 import type { BridgeReportLogV1 } from "@/lib/bridge/types";
+import type { AgentHostState, AgentLivenessRecord } from "@/lib/lifecycle/liveness";
 import type { Locale } from "@/lib/i18n/core";
 import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -8,6 +9,21 @@ import type { AttentionDismissalV1 } from "./dismissals";
 import { needsYouAnswer, needsYouEntries, type NeedsYouAnswer, type NeedsYouBody, type NeedsYouReadOptions, type NeedsYouRowKind } from "./needsYouProjection";
 
 export * from "./needsYouProjection";
+
+export function attentionLiveness(rows: readonly Pick<AgentLivenessRecord, "conversationId" | "transcriptPath" | "lifecycle" | "host" | "verified" | "turnState">[], complete: boolean) {
+  const ids = new Set<string>();
+  const hosts = new Map<string, { conversationId: string; state: AgentHostState }>();
+  for (const row of rows) {
+    if (!row.conversationId) continue;
+    if (row.lifecycle === "gone") ids.add(row.conversationId);
+    // A missing host can leave a busy turn stalled. A timed-out launch
+    // can look gone even though nobody established that its host exited.
+    const state = row.host.state === "alive" && (row.verified === false || row.turnState !== "busy")
+      ? "unknown" : row.host.state;
+    hosts.set(row.transcriptPath, { conversationId: row.conversationId, state });
+  }
+  return { ids, hosts, complete };
+}
 
 /** Sources are selected before imports or reads. Each wait shares the route's cutoff. */
 export interface NeedsYouReadSources {
@@ -19,7 +35,7 @@ export interface NeedsYouReadSources {
   reports(signal: AbortSignal): Promise<BridgeReportLogV1 | null>;
   admissions(signal: AbortSignal): Promise<{ conversationId: string; at: string }[]>;
   identity(signal: AbortSignal): Promise<(id: string) => string>;
-  ended(project: string, signal: AbortSignal, remainingMs: number): Promise<{ ids: Set<string>; complete: boolean }>;
+  ended(project: string, signal: AbortSignal, remainingMs: number): Promise<{ ids: Set<string>; hosts?: ReturnType<typeof attentionLiveness>["hosts"]; complete: boolean }>;
   decision(signal: AbortSignal): Promise<AutoView["decision"]>;
   locale(signal: AbortSignal): Promise<Locale>;
 }
@@ -43,7 +59,7 @@ const productionSources: NeedsYouReadSources = {
     const liveness = await import("@/lib/lifecycle/liveness");
     signal.throwIfAborted();
     const snapshot = await liveness.agentLivenessSnapshot({ project, signal, limit: 200, evidenceDeadlineMs: Math.min(1000, remainingMs) }, liveness.productionLivenessSources());
-    return { ids: new Set(snapshot.conversations.filter(row => row.lifecycle === "gone" && row.conversationId).map(row => row.conversationId!)), complete: snapshot.selection.budget === "complete" };
+    return attentionLiveness(snapshot.conversations, snapshot.selection.budget === "complete");
   },
   decision: async signal => { const store = await import("@/lib/selfUpdate/instance"); signal.throwIfAborted(); return (await store.selfUpdateService().snapshot()).auto?.decision ?? null; },
   locale: async signal => { const store = await import("@/lib/operator/settings"); signal.throwIfAborted(); return store.operatorLocale() ?? "en"; },
@@ -84,13 +100,13 @@ export async function readNeedsYou(project: string, options: NeedsYouReadOptions
     const reports = wants(["decision"]) ? await source("bridge", sources.reports, null) : null;
     const admissions = conversations ? await source("reply-suggestions", sources.admissions, []) : [];
     const canonicalConversationId = conversations ? await source("identity", sources.identity, (id: string) => id) : (id: string) => id;
-    const liveness = conversations ? await source("liveness", () => sources.ended(project, signal, Math.max(0, deadlineAt - Date.now())), { ids: new Set<string>(), complete: false }) : { ids: new Set<string>(), complete: true };
+    const liveness: Awaited<ReturnType<NeedsYouReadSources["ended"]>> = conversations ? await source("liveness", () => sources.ended(project, signal, Math.max(0, deadlineAt - Date.now())), { ids: new Set<string>(), complete: false }) : { ids: new Set<string>(), complete: true };
     if (!liveness.complete) { unavailable.push("liveness"); omissions.push("liveness"); }
     const decision = wants(["update"]) ? await source("self-update", sources.decision, null) : null;
     const locale = options.locale ?? await source("locale", sources.locale, "en");
     if (needsYouEntries(body, null, Date.now() / 1000, project).some(entry => entry.kind === "pipeline" && (!body.workLinks?.pipelines[entry.row.pipeline.id] || body.workLinks.pipelines[entry.row.pipeline.id].links.some(link => link.kind === "pr" && link.state === null)))) unavailable.push("forge");
     // A partial collection cannot validate a cursor into missing data.
-    const answer = needsYouAnswer(body, decision, Date.now() / 1000, project, { tasks, pipelines, dismissals, reports, admissions, seatConversationId, ended: liveness.ids, canonicalConversationId, workLinks: body.workLinks, unavailable }, { ...options, signal, deadlineAt, ...(omissions.length ? { cursor: undefined } : {}), locale }, order);
+    const answer = needsYouAnswer(body, decision, Date.now() / 1000, project, { tasks, pipelines, dismissals, reports, admissions, seatConversationId, ended: liveness.ids, hosts: liveness.hosts, canonicalConversationId, workLinks: body.workLinks, unavailable }, { ...options, signal, deadlineAt, ...(omissions.length ? { cursor: undefined } : {}), locale }, order);
     if (omissions.length) Object.assign(answer, { partial: true, omissions: [...new Set([...omissions, ...(answer.omissions ?? [])])], countIsLowerBound: true });
     while (Buffer.byteLength(JSON.stringify(answer)) > 24_000 && answer.rows.length) { answer.rows.pop(); answer.omittedCount++; }
     if (answer.partial) delete answer.nextCursor;

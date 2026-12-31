@@ -7,9 +7,10 @@ import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { prototypeReviewNotices, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
 import type { BoardTask } from "@/lib/tasks/types";
+import { evaluateLiveness } from "@/lib/lifecycle/liveness";
 import { translate } from "@/lib/i18n/core";
 import { DismissalError } from "./dismissals";
-import { needsYouEntries, needsYouAnswer, needsYouEvidence, readNeedsYou, type NeedsYouReadSources, type NeedsYouEvidencePorts } from "./needsYouRead";
+import { attentionLiveness, needsYouEntries, needsYouAnswer, needsYouEvidence, readNeedsYou, type NeedsYouReadSources, type NeedsYouEvidencePorts } from "./needsYouRead";
 
 const now = Date.parse("2026-10-09T00:00:00Z") / 1000;
 const at = new Date((now - 100) * 1000).toISOString();
@@ -60,6 +61,44 @@ function sources(overrides: Partial<NeedsYouReadSources> = {}) {
   };
   return { readers, calls };
 }
+
+test("the current transcript host distinguishes an interrupted turn from an unproven launch and live work", async () => {
+  setSystemTime(new Date(now * 1000));
+  try {
+    const worker = file("builder", { generation: 2, proc: "running", activity: "live",
+      memoryKill: { at, limit: "shared", limitBytes: 4 * 2 ** 30, fatal: false },
+      lastTurn: { startedAt: Date.parse(at) - 1000, endedAt: null },
+      agentActivity: { lastRecordAt: now * 1000, lastToolCallAt: now * 1000 - 1000 },
+      durableLineage: { memberships: [{ kind: "pipeline", containerId: "lane", stageId: "build", slot: "build:1", round: 1 }] } });
+    const pipeline = { ...lane("lane", "running"), cursor: { stageId: "build" }, runs: [{ stageId: "build", attempts: [
+      { n: 1, conversationId: worker.conversationId, agentPath: worker.path, state: "running", startedAt: at },
+    ] }] } as unknown as Pipeline;
+    const body = { files: [worker], pipelines: [pipeline], tasks: [] };
+    for (const [state, path, expected] of [
+      ["gone", worker.path, "interrupted"], ["unknown", worker.path, "unverified"],
+      ["alive", worker.path, "resumed"], ["gone", "previous", "resumed"],
+    ] as const) {
+      const host = { state, kind: "structured" as const, pid: null };
+      const turnState = "busy" as const;
+      const verified = state !== "unknown";
+      const verdict = evaluateLiveness({ host, turnState, turnVerified: verified, silentForMs: 1000,
+        launchAgeMs: 100000, startingGraceMs: 10000, stallAfterMs: 180000 });
+      if (state === "gone") expect(verdict).toMatchObject({ lifecycle: "stalled", reason: "host_gone_turn_open" });
+      if (!verified) expect(verdict.lifecycle).toBe("gone");
+      const { readers } = sources({ board: async () => body, pipelines: async () => body.pipelines, tasks: async () => [],
+        ended: async () => attentionLiveness([{ ...verdict, host, turnState, verified,
+          conversationId: worker.conversationId!, transcriptPath: path }], true) });
+      const read = () => readNeedsYou(worker.project, { kinds: ["memory"], full: true }, "panel", readers);
+      worker.attentionRoute = { key: "reason:" + worker.path + ":memory:" + at, owner: "seat", seat: "conversation_seat" };
+      expect((await read()).routedToSeat).toBe(expected === "resumed" ? undefined : 1);
+      delete worker.attentionRoute;
+      const row = (await read()).rows[0]!;
+      expect(row.evidence).toContainEqual(expect.objectContaining({ code: expected }));
+      expect(row.line.includes("resume the agent")).toBe(expected === "interrupted");
+      expect(row.line.includes("continued working")).toBe(expected === "resumed");
+    }
+  } finally { setSystemTime(); }
+});
 
 test("read selects update sources before board preparation and memory omits update reads", async () => {
   setSystemTime(new Date(now * 1000));

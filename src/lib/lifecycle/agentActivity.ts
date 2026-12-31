@@ -2,6 +2,8 @@
 export interface AgentActivityFacts {
   lastRecordAt: number | null;
   turnStartedAt?: number | null;
+  /** Latest substantive tool invocation in the current turn, even after its result. */
+  lastToolCallAt?: number;
   openCall?: { name: string; input: Record<string, unknown>; startedAt?: number } | null;
   recentWait?: { finishedAt: number; command: string | null } | null;
   backgroundVerified?: boolean;

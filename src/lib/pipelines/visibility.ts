@@ -36,7 +36,7 @@ export function filterPipelinesForFileScan(
         ...run,
         attempts: run.attempts.map((attempt) => {
           const currentPath = attempt.conversationId ? currentPathByConversationId.get(attempt.conversationId) : undefined;
-          return currentPath && currentPath !== attempt.agentPath ? { ...attempt, agentPath: currentPath } : attempt;
+          return currentPath && currentPath !== attempt.agentPath ? { ...attempt, agentPath: currentPath, agentPathRedirected: true as const } : attempt;
         }),
       })),
     };

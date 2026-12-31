@@ -5163,6 +5163,7 @@ export const en = {
   "needs.ask.delivery": "Your message has had no confirmation for over half an hour: open the conversation to retry or discard it; nothing is resent on its own.",
   "needs.ask.launchReason": "The launch failed ({reason}): sign in or pick another allowed account, then retry; the task starts on that account.",
   "needs.ask.launch": "The launch failed before anything ran: sign in or pick another allowed account, then retry; the task starts on that account.",
+  "needs.memoryContinued": "{memory}. The agent continued working.",
   "needs.ask.memory": "{memory}: resume the agent or close its work; resuming continues its turn under the same memory limit.",
   "needs.ask.askNamed": "The agent asks «{ask}»; reply in its conversation and it continues with your answer.",
   "needs.ask.ask": "The agent's last message asks you something; reply in its conversation and it continues with your answer.",

@@ -81,6 +81,8 @@ export interface AttentionDismissalMark {
 /** What an automatic clear hid, kept on its record: the reason's kind, when
     it began to ask, and the title the row drew for it. */
 export interface SystemClearSnapshot {
+  /** The reason was cleared with the fatal exit already confirmed. */
+  afterFatalExit?: true;
   reason: ConversationReasonKind;
   /** Epoch seconds. */
   raisedAt: number;

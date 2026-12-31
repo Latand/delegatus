@@ -39,6 +39,30 @@ function startsTurn(entry: RecordLike, codex: boolean): boolean {
   );
 }
 
+/** Whether an assistant record asked for a tool.
+ *
+ * A stop reason is a statement about the MESSAGE, not about outstanding tool
+ * work, and the two come apart: when the provider asks for several tools at
+ * once the CLI writes one record per content block — same `message.id`, rising
+ * `apiBlockIndex` — and every one of those records carries the whole message's
+ * `end_turn` stop reason while its own tool call is still pending. So the block
+ * the record actually carries outranks its stop reason; reading the stop reason
+ * there would release the turn with tool calls outstanding and hand a queued
+ * message to an agent in the middle of one. */
+function assistantRequestsTool(entry: RecordLike): boolean {
+  const content = record(entry.message).content;
+  return records(content).some((part) => part.type === "tool_use");
+}
+
+/** The stop reasons on an assistant record that END the provider turn, as
+    opposed to `tool_use`, which continues it, and a partial record, which
+    carries none at all (issue #1792). */
+export function assistantStopReasonEndsTurn(entry: RecordLike): boolean {
+  if (assistantRequestsTool(entry)) return false;
+  const stop = record(entry.message).stop_reason;
+  return stop === "end_turn" || stop === "stop_sequence";
+}
+
 function closesTurn(entry: RecordLike, codex: boolean): boolean {
   if (codex) {
     const type = text(record(entry.payload).type);
@@ -46,8 +70,7 @@ function closesTurn(entry: RecordLike, codex: boolean): boolean {
   }
   if (entry.type === "result") return true;
   if (entry.type !== "assistant") return false;
-  const stop = text(record(entry.message).stop_reason);
-  return stop === "end_turn" || stop === "stop_sequence";
+  return assistantStopReasonEndsTurn(entry);
 }
 
 function failsTurn(entry: RecordLike, codex: boolean): boolean {

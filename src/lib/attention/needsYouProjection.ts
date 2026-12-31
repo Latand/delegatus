@@ -1,5 +1,5 @@
 import { buildNeedsYouQueue, needsYouHolds, type MobileAttentionEntry } from "@/components/attention/attentionQueue";
-import { attentionReason, dismissalCovers } from "@/components/attention";
+import { attentionReason, dismissalCovers, memoryReason } from "@/components/attention";
 import { needsYouEntrySince, needsYouRowText, needsYouSections, needsYouSubject } from "@/components/attention/needsYouPanel";
 import { withoutArchivedPredecessors } from "@/lib/accounts/identity";
 import { bridgeQuestions, openBridgeAsks } from "@/lib/bridge/asks";
@@ -8,12 +8,14 @@ import { translate, type Locale } from "@/lib/i18n/core";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { laneMovedAt } from "@/lib/pipelines/laneMovement";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline } from "@/lib/pipelines/types";
+import type { AgentHostState } from "@/lib/lifecycle/liveness";
 import type { AutoView } from "@/lib/selfUpdate/auto";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 import type { AttentionDismissalV1 } from "./dismissals";
 import { DismissalError } from "./dismissalTypes";
 import type { DismissalTarget, DismissedBy } from "./dismissalTypes";
+import { memoryAskSettled, memoryProgress } from "./memoryProgress";
 import { laneRouteNow } from "./routeTypes";
 
 export const NEEDS_YOU_ROW_KINDS = ["decision", "question", "plan", "permission", "delivery", "launch", "memory", "ask", "lane-decision", "lane-review", "prototype", "secret-request", "update"] as const;
@@ -55,6 +57,7 @@ export interface NeedsYouEvidencePorts {
   workLinks?: import("@/lib/forge/workLinks").FilesWorkLinks;
   canonicalConversationId?(id: string): string;
   seatConversationId?: string | null;
+  hosts?: ReadonlyMap<string, { conversationId: string; state: AgentHostState }>;
   ended?: ReadonlySet<string>; unavailable: readonly string[];
 }
 export interface NeedsYouReadOptions { kinds?: readonly NeedsYouRowKind[]; full?: boolean; cursor?: string; locale?: Locale; signal?: AbortSignal; deadlineAt?: number }
@@ -79,8 +82,13 @@ function taskOf(entry: MobileAttentionEntry, ports: NeedsYouEvidencePorts): Boar
   return ports.tasks.find(task => task.assignments.some(a => a.path === entry.item.file.path || !!a.conversationId && !!entry.item.file.conversationId && canonical(a.conversationId) === canonical(entry.item.file.conversationId) || entry.item.file.path.startsWith("spawn:") && a.launchId === entry.item.file.path.slice(6)));
 }
 
+function memoryHost(file: FileEntry, ports: Pick<NeedsYouEvidencePorts, "hosts">) {
+  const host = ports.hosts?.get(file.path);
+  return host && host.conversationId === file.conversationId ? host.state : undefined;
+}
+
 /** Facts only. The seat decides what each fact means for this question. */
-export function needsYouEvidence(entry: MobileAttentionEntry, ports: NeedsYouEvidencePorts): NeedsYouEvidence[] {
+export function needsYouEvidence(entry: MobileAttentionEntry, ports: NeedsYouEvidencePorts, now = Date.now() / 1000): NeedsYouEvidence[] {
   if (entry.kind === "secret-request") return [];
   const facts: NeedsYouEvidence[] = [];
   const add = (code: string, stale: boolean, detail: string, source: string, at: string | null = null) => {
@@ -94,15 +102,21 @@ export function needsYouEvidence(entry: MobileAttentionEntry, ports: NeedsYouEvi
     const { file, reason } = entry.item;
     const admission = ports.admissions.filter(a => !!file.conversationId && canonical(a.conversationId) === canonical(file.conversationId) && after(a.at, since)).sort((a,b) => b.at.localeCompare(a.at))[0];
     if (admission) add("operator-wrote", true, "A later operator message was admitted", "reply-suggestions", admission.at);
-    if (file.lastTurn && after(file.lastTurn.startedAt, since)) add("later-turn", true, "A later turn started", "files", new Date(file.lastTurn.startedAt).toISOString());
-    if (file.proc === "done" || file.proc === "killed" || file.conversationId && ports.ended?.has(file.conversationId)) add("ended", true, "The conversation ended", "liveness");
+    if (file.lastTurn && after(file.lastTurn.startedAt, since)) add("later-turn", reason.kind !== "memory", "A later turn started", "files", new Date(file.lastTurn.startedAt).toISOString());
+    const host = reason.kind === "memory" ? memoryHost(file, ports) : undefined;
+    if (host === "unknown") add("unverified", false, "Current work could not be verified", "liveness");
+    else if (host === "gone") add("interrupted", false, "The worker host exited", "liveness");
+    else if (file.proc === "done" || file.proc === "killed" || reason.kind !== "memory" && file.conversationId && ports.ended?.has(file.conversationId)) add("ended", true, "The conversation ended", "liveness");
     for (const member of file.durableLineage?.memberships ?? []) {
       if (member.kind !== "pipeline") continue;
       const lane = ports.pipelines.find(p => p.id === member.containerId);
       if (lane && (["completed", "closed"].includes(lane.state) || laneMovedAt(lane) > since)) add("lane-moved", true, "The conversation's lane moved or ended", "pipelines", iso(laneMovedAt(lane) / 1000));
     }
     if (reason.kind === "launch" && task?.assignments.some(a => after(a.at, since))) add("relaunched", true, "The task gained a later assignment", "tasks");
-    if (reason.kind === "memory" && file.lastTurn && after(file.lastTurn.startedAt, Date.parse(file.memoryKill?.at ?? ""))) add("resumed", true, "A turn started after the memory kill", "files");
+    if (reason.kind === "memory" && (!host || host === "alive")) {
+      const progress = memoryProgress(file, now, id => ports.pipelines.find(lane => lane.id === id));
+      if (progress) add("resumed", true, progress === "turn" ? "A turn started after the memory event" : "Work continued in the same turn after the memory event", "files");
+    }
     if (reason.report) {
       const later = ports.reports?.reports.filter(r => !!r.targetSeatConversationId && !!file.conversationId && canonical(r.targetSeatConversationId) === canonical(file.conversationId) && r.seq > reason.report!.seq) ?? [];
       const newest = later.at(-1);
@@ -159,15 +173,18 @@ export function needsYouEvidence(entry: MobileAttentionEntry, ports: NeedsYouEvi
   return facts;
 }
 
-function rowOf(entry: MobileAttentionEntry, ports: NeedsYouEvidencePorts, options: NeedsYouReadOptions): NeedsYouRow {
-  const text = needsYouRowText((key, params) => translate(options.locale ?? "en", key, params), entry);
+function rowOf(entry: MobileAttentionEntry, ports: NeedsYouEvidencePorts, options: NeedsYouReadOptions, now: number): NeedsYouRow {
+  const facts = needsYouEvidence(entry, ports, now);
+  const outcome = facts.some(fact => fact.code === "resumed") ? "continued"
+    : facts.some(fact => fact.code === "unverified") ? "unknown"
+    : facts.some(fact => fact.code === "ended" || fact.code === "interrupted") ? "stopped" : undefined;
+  const text = needsYouRowText((key, params) => translate(options.locale ?? "en", key, params), entry, outcome);
   const task = taskOf(entry, ports);
   const subject: NeedsYouRow["subject"] = entry.kind === "conversation" ? { ...(entry.item.file.conversationId ? { conversationId: entry.item.file.conversationId } : {}), ...(entry.item.reason.report ? { reportSeq: entry.item.reason.report.seq } : {}) }
     : entry.kind === "pipeline" ? { pipelineId: entry.row.pipeline.id, ...(entry.row.pipeline.cursor?.stageId ? { stageId: entry.row.pipeline.cursor.stageId } : {}) }
     : entry.kind === "prototype" ? { reviewId: entry.notice.reviewId }
     : entry.kind === "secret-request" ? { secretRequestId: entry.notice.id }
     : { decisionId: entry.decision.id };
-  const facts = needsYouEvidence(entry, ports);
   /* Every round has the same exact-round withdrawal target, including saved answers. */
   const target: DismissalTarget | null = entry.kind === "update" || entry.kind === "secret-request" ? null : entry.kind === "prototype" ? { kind: "prototype", taskId: entry.notice.taskId, reviewId: entry.notice.reviewId }
     : needsYouSubject(entry) as DismissalTarget;
@@ -190,7 +207,7 @@ function clearedRows(body: NeedsYouBody, decision: AutoView["decision"], now: nu
   const visible = new Set(needsYouEntries(body, decision, now, project).map(e => e.id));
   const live = needsYouEntries(raw, decision, now, project).flatMap((entry): ClearedRow[] => {
     if (readEnded(options) || visible.has(entry.id) || entry.kind === "update" || entry.kind === "secret-request") return [];
-    const row = rowOf(entry, ports, options);
+    const row = rowOf(entry, ports, options, now);
     if (options.kinds && !options.kinds.includes(row.kind)) return [];
     let undo = row.target;
     let mark: { at: string; by: DismissedBy; note?: string } | undefined;
@@ -243,8 +260,12 @@ function systemClearedRows(body: NeedsYouBody, project: string, ports: NeedsYouE
     if (canonicalOrchestratorProject(record.cleared.project) !== key) continue;
     const subject = record.conversationId ? canonical(record.conversationId) : record.path;
     if (!subject || shown.has(subject)) continue;
+    const file = (record.path && body.files.find(f => f.path === record.path))
+      || body.files.find(f => record.conversationId && f.conversationId && canonical(f.conversationId) === subject);
+    // A delivery or question can outrank the event that the record cleared.
+    const reason = file && record.by.rule === "resumed" ? memoryReason(file) : null;
+    if (reason && reason.id === record.reasonId && !dismissalCovers(reason, record)) continue;
     shown.add(subject);
-    const file = body.files.find(f => record.conversationId && f.conversationId && canonical(f.conversationId) === subject || f.path === record.path);
     const undo: DismissalTarget = record.conversationId ? { kind: "conversation", conversationId: record.conversationId } : { kind: "conversation", path: record.path! };
     const task = ports.tasks.find(t => t.assignments.some(a => !!a.conversationId && !!record.conversationId && canonical(a.conversationId) === subject || !!file && a.path === file.path));
     rows.push({ id: record.reasonId ?? `${record.subject}:cleared:${record.at}`, kind: record.cleared.reason, title: clip(record.cleared.title || (file ? file.title : subject), 90),
@@ -254,12 +275,17 @@ function systemClearedRows(body: NeedsYouBody, project: string, ports: NeedsYouE
 }
 
 /** How many waits in a project its seat answers first. */
-export function routedToSeat(body: Pick<NeedsYouBody, "files" | "pipelines">, now: number, project: string): number {
+export function routedToSeat(body: Pick<NeedsYouBody, "files" | "pipelines">, now: number, project: string,
+  evidence: Pick<NeedsYouEvidencePorts, "pipelines" | "hosts"> = body): number {
   const inProject = (raw: string) => canonicalOrchestratorProject(raw) === project;
   const conversations = withoutArchivedPredecessors([...body.files]).filter(file => {
     if (!inProject(file.project)) return false;
     const reason = attentionReason(file, now);
-    return Boolean(reason && !reason.dismissal && reason.route?.owner === "seat");
+    if (!reason || reason.dismissal || reason.route?.owner !== "seat") return false;
+    if (reason.kind !== "memory") return true;
+    const host = memoryHost(file, evidence);
+    if (host && host !== "alive") return true;
+    return !memoryAskSettled(file, reason.id, now, evidence.pipelines);
   }).length;
   const lanes = body.pipelines.filter(pipeline => inProject(pipeline.project) && laneRouteNow(pipeline)?.owner === "seat").length;
   return conversations + lanes;
@@ -273,7 +299,7 @@ export function needsYouAnswer(body: NeedsYouBody, decision: AutoView["decision"
   const all: NeedsYouRow[] = [];
   for (const entry of selected) {
     if (readEnded(options)) break;
-    all.push(rowOf(entry, ports, options));
+    all.push(rowOf(entry, ports, options, now));
   }
   const projectionOmitted = selected.length - all.length;
   if (order === "stale-first") all.sort((a,b) => Number(b.stale) - Number(a.stale));
@@ -290,7 +316,7 @@ export function needsYouAnswer(body: NeedsYouBody, decision: AutoView["decision"
     ...(ports.unavailable.length ? { unavailable: [...new Set(ports.unavailable)] } : {}) };
   const sections = readEnded(options) ? 0 : needsYouSections(buildNeedsYouQueue(withoutArchivedPredecessors([...body.files]), body.pipelines, now, [], decision, body.tasks, body.seatDecisions, body.secretRequestNotices), project).filter(s => canonicalOrchestratorProject(s.project) === answer.project).length;
   if (sections > 1) answer.sections = sections;
-  const routed = readEnded(options) ? 0 : routedToSeat(body, now, answer.project);
+  const routed = readEnded(options) ? 0 : routedToSeat(body, now, answer.project, ports);
   if (routed) answer.routedToSeat = routed;
   for (const row of filtered.slice(start, start + bounds.rows)) {
     // The seat worker returns an internal projection of the already parsed
