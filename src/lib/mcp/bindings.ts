@@ -69,7 +69,7 @@ import { namedProjectDirectory, projectsNamed, resolveNamedProject, ProjectNameR
 import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
-import { liveOwnerLegatusTurn } from "@/lib/externalRelay/ownerRun";
+import { liveOwnerHandoffTurn } from "@/lib/externalRelay/ownerRun";
 import { PROJECT_QUESTION_CODES, forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
 import { isLegatusHandoffKey, hasRequesterRelayCustody, linkedOwnerRelayAllowed, liveOwnerRelayProject, liveOwnerRelayRequest, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
@@ -6996,7 +6996,7 @@ async function sendMessageToOrchestrator(
   const legatus = relayCaller.via ? null : currentLegatusSeat(relayCaller.conversationId);
   if (bound && isLegatusHandoffKey(bound.downstreamKey)) {
     const sender = relayCaller.conversationId;
-    const turn = sender && ownerRelayCaller(dependencies) ? liveOwnerLegatusTurn(sender) : null;
+    const turn = sender && ownerRelayCaller(dependencies) ? liveOwnerHandoffTurn(sender, true) : null;
     const recipient = bound.target.identity;
     if (!turn || !sender || sender !== bound.caller.conversationId || !recipient || turn.key !== bound.downstreamKey
       || turn.started() || turn.payload().text !== bound.sendPayload?.text || text(args.machine)) {
@@ -7005,7 +7005,7 @@ async function sendMessageToOrchestrator(
     if (context?.dispatch) context.dispatch.attempted = true;
     const result = await turn.send(recipient, () => {
       context?.assertCaller?.();
-      return !context?.signal?.aborted && liveOwnerLegatusTurn(sender) === turn;
+      return !context?.signal?.aborted && liveOwnerHandoffTurn(sender, true) === turn;
     });
     if (!result || result.verdict === "pending") throw new McpDispatchUncertainError("Delivery to Legatus is unconfirmed.", {
       project, conversationId: recipient, operationId: turn.key,
@@ -7015,10 +7015,11 @@ async function sendMessageToOrchestrator(
     });
     return { ok: true, project, conversationId: recipient, operationId: turn.key, outcome: "delivered", state: "delivered" };
   }
-  if (bound?.sendPayload?.origin?.role === "owner-relay" && relayCaller.conversationId) {
-    const turn = liveOwnerLegatusTurn(relayCaller.conversationId);
-    const local = turn && localLegatusProject();
-    if (turn && (turn.started() || local && orchestratorSeatFor(local).active && !turn.reserve()))
+  // Local MCP and direct HTTP sends share the last admission in conversation-host.
+  if (bound?.sendPayload?.origin?.role === "owner-relay" && relayCaller.conversationId && bound.target.identity?.startsWith("machine:")) {
+    const turn = liveOwnerHandoffTurn(relayCaller.conversationId);
+    if (turn && (!await turn.reserveProject(project, bound.target.identity, bound.downstreamKey, relayCaller.conversationId, bound.sendPayload.text)
+      || liveOwnerHandoffTurn(relayCaller.conversationId) !== turn || context?.signal?.aborted))
       throw new McpDispatchNotExecutedError("This request already has a handoff.", { code: "owner_handoff_already_attempted" });
   }
   if (legatus || bound?.sendPayload?.origin?.role === "legatus") {
@@ -9803,8 +9804,7 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   if (forRecovery && (args.project !== undefined || !ownerConversationId)) required(args, "project");
   const forward = ownerConversationId ? handoff?.forward : undefined;
   const localOwner = !forRecovery && ownerConversationId && !forward && !text(args.machine)
-    ? liveOwnerLegatusTurn(ownerConversationId) : undefined;
-  if (localOwner?.started()) throw new McpToolRefusal("This request already has a handoff.", { code: "owner_handoff_already_attempted" });
+    ? liveOwnerHandoffTurn(ownerConversationId, true) : undefined;
   const localProject = localOwner && localLegatusProject();
   const destination = localProject && orchestratorSeatFor(localProject).active;
   const legatusTarget = destination && destination.state === "active" ? destination : null;
@@ -9812,13 +9812,19 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   if (!forRecovery) {
     try {
       const named = args.project === undefined && forward ? forward.project : orchestratorSendProject(args, ownerConversationId);
-      project = seat ? resolveSeatRelayProject(named, dependencies)
-        : legatusTarget && namesLegatus(named) ? legatusTarget.project : resolveOrchestratorToolProject(named, dependencies);
+      if (ownerConversationId && namesLegatus(named)) {
+        if (!localOwner) throw new McpToolRefusal("This owner request cannot be passed to Legatus.", { code: "owner_legatus_refused" });
+        if (!legatusTarget) throw new McpToolRefusal("No local Legatus is designated. Use the project key for a project named Legatus.", {
+          code: "unknown_project", outcome: "not-executed", evidence: "project-resolution", retryable: false,
+        });
+        project = legatusTarget.project;
+      } else project = seat ? resolveSeatRelayProject(named, dependencies) : resolveOrchestratorToolProject(named, dependencies);
     } catch (error) {
       if (!legatusTarget || !(error instanceof McpToolRefusal) || !PROJECT_QUESTION_CODES.has(String(error.details.code))) throw error;
       project = legatusTarget.project;
     }
   }
+  if (localOwner?.started()) throw new McpToolRefusal("This request already has a handoff.", { code: "owner_handoff_already_attempted" });
   if (localOwner && legatusTarget && project === legatusTarget.project && legatusTarget.conversationId) {
     return { caller, target: { project, identity: legatusTarget.conversationId }, downstreamKey: localOwner.key,
       sendPayload: localOwner.payload() };
@@ -10619,7 +10625,7 @@ export function viewerMcpRecoverableTools(
       mayRecoverSend: recorded => {
         if (!isLegatusHandoffKey(recorded.downstreamKey)) return true;
         const sender = recorded.caller.conversationId;
-        const turn = sender && ownerRelayCaller(domainDependencies) ? liveOwnerLegatusTurn(sender) : null;
+        const turn = sender && ownerRelayCaller(domainDependencies) ? liveOwnerHandoffTurn(sender, true) : null;
         return turn?.key === recorded.downstreamKey && turn.canRecover();
       },
       recover: (binding, options) => recoverSend(binding, options.legacy, domainDependencies, options.args, options.fenceAdmission, options.context),

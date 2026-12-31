@@ -429,3 +429,35 @@ test("forwarded trigger metadata cannot authorize the fixed Legatus command", as
       Date.now() + 5000)).toBeNull();
   }
 }));
+
+for (const outcome of ["delivered", "unknown"] as const) test(`a fresh lease resumes a proved unstarted reservation once (${outcome})`, async () => fixture(async ({ runtime, root, run }) => {
+  await runtime.hostUp();
+  const client = new UnixRuntimeHostClient(path.join(root, "rt.sock"));
+  designate(runtime);
+  const ledger = await import("./store");
+  const request = wire("resume-reservation", "Кинь легатусу");
+  const start = spyOn(ledger, "startLegatusHandoff").mockResolvedValueOnce(false);
+  const sent: StructuredMessageRequest[] = [];
+  const ports: OwnerLegatusPorts = { observationBudgetMs: outcome === "delivered" ? 3000 : 0, structured: async message => {
+    sent.push(message);
+    if (outcome === "unknown") throw new Error("transport result lost");
+    return enqueueStructuredMessage(message, { enabled: () => true, registry: () => runtime.registry, client: () => client });
+  } };
+  let key: string;
+  try {
+    expect(await run(request, ports)).toMatchObject({ answer: { text: pending } });
+    expect(sent).toHaveLength(0);
+    key = start.mock.calls[0]![0];
+    expect(ledger.readLegatusHandoff(key)?.dispatch?.state).toBe("reserved");
+  } finally { start.mockRestore(); }
+  const expected = outcome === "delivered" ? confirmed : pending;
+  request.input.conversation[2]!.text = "Changed service history";
+  expect(await run({ ...request, lease_id: "lease_fixture_resume_one" }, ports)).toMatchObject({ answer: { text: expected } });
+  expect(ledger.readLegatusHandoff(key)?.dispatch?.state).toBe("started");
+  expect(await run({ ...request, lease_id: "lease_fixture_resume_two" }, ports)).toMatchObject({ answer: { text: expected } });
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ operationId: key, conversationId: runtime.conversationId });
+  expect(runtime.delivered).toHaveLength(outcome === "delivered" ? 1 : 0);
+  expect(sent[0]!.text).toContain(chart);
+  expect(sent[0]!.text).not.toContain("Changed service history");
+}));

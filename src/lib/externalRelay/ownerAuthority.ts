@@ -548,7 +548,7 @@ function liveLegatusHandoff(binding: LegatusHandoffBinding) {
 export function ownerLegatusDispatchAuthorized(operationId: string, conversationId: string): boolean {
   try {
     const binding = readLegatusHandoff(operationId);
-    return !!binding && binding.conversationId === conversationId && Date.now() < binding.deadlineAt
+    return !!binding && binding.dispatch?.state !== "reserved" && binding.conversationId === conversationId && Date.now() < binding.deadlineAt
       && !!liveLegatusHandoff(binding);
   } catch { return false; }
 }

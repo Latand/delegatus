@@ -13,11 +13,12 @@ import type { AnswerCapabilities } from "./answerV2";
 import { ownerReplyChain } from "./replyChain";
 import { CHAT_CONTEXT_ROWS } from "./ownerChatContext";
 import { forwardedChatMessages } from "./ownerForward";
-import { liveOwnerEntry } from "./profile";
+import { ownerRequestLanguage } from "./ownerProjectQuestion";
+import { liveOwnerEntry, type OwnerInstruction } from "./profile";
 import { ownerRequesterTrigger, type ExternalRelayAnswer, type ExternalRelayRequest } from "./protocol";
 import { markRelayServiceReply, relayServiceLanguage } from "./serviceStatus";
 import { relayLanguage } from "./spokenProjects";
-import { bindLegatusHandoff, type PairedRelay } from "./store";
+import { bindOwnerHandoff, readLegatusHandoff, startLegatusHandoff, type PairedRelay, type ProjectHandoffBinding } from "./store";
 import { LEGATUS_HANDOFF_REVOKED, ownerLegatusCompletionAuthorized, ownerLegatusDispatchAuthorized } from "./ownerAuthority";
 
 const english = /^(?:please[ \t]+)?(?:forward|send|pass)(?:[ \t]+(?:this|it|the request))?[ \t]+to[ \t]+legatus(?:[ \t]*(?:[.!]$|[:\r\n][\s\S]*)|$)/iu;
@@ -93,17 +94,21 @@ function operationKey(relay: PairedRelay, request: ExternalRelayRequest, trigger
   return bridgeDirectiveId(`telegram_legatus_${identity}`, 0);
 }
 
-function instruction(request: ExternalRelayRequest, trigger: Trigger, explicit: boolean) {
+function instruction(request: ExternalRelayRequest, trigger: Trigger, explicit: boolean, local?: OwnerInstruction["localContext"]) {
   const command = trigger.text.trim().replace(/^(?:@[\w]+[ \t]+)+/u, "");
   const body = explicit ? command.match(/[:\r\n]([\s\S]*)/u)?.[1]?.trim() : undefined;
   const directive = "The install owner delegated this request to Legatus through a verified owner relay."
-    + `\n\nOwner request: ${JSON.stringify({ text: trigger.text, requestText: body ?? null })}`;
+    + `\n\nOwner request: ${JSON.stringify({ text: trigger.text, requestText: explicit ? body ?? null : request.input.request_text })}`;
   if (!explicit) {
-    // Capture only service-supplied rows. The model's tool text cannot add
-    // instructions or change the quote on a later lease.
-    const chain = ownerReplyChain(request, trigger.id);
-    const prior = request.input.conversation.slice(0, request.input.conversation.indexOf(trigger));
-    const rows = prior.filter((row, i) => chain.has(row.id) || i >= prior.length - CHAT_CONTEXT_ROWS)
+    // Freeze the same verified local receipts the answering agent saw.
+    const prior = new Map(request.input.conversation.slice(0, request.input.conversation.indexOf(trigger)).map(row => [row.id, row]));
+    for (const row of local?.conversation ?? []) {
+      if (row.id === trigger.id) break;
+      prior.set(row.id, row);
+    }
+    const conversation = [...prior.values(), trigger];
+    const chain = ownerReplyChain({ ...request, input: { ...request.input, conversation } }, trigger.id);
+    const rows = [...prior.values()].filter((row, i) => chain.has(row.id) || local?.questionIds.includes(row.id) || i >= prior.size - CHAT_CONTEXT_ROWS)
       .map(({ id, reply_to, text, media_description }) => ({ id, reply_to, text, media_description }));
     const context = { reply_to: trigger.reply_to, quote: trigger.quote?.text, external: trigger.external_reply_context,
       media_description: trigger.media_description, rows };
@@ -129,30 +134,71 @@ function eligibleTrigger(request: ExternalRelayRequest) {
 type Answer = { answer: ExternalRelayAnswer; authorized: () => boolean; receiptOperationId?: string; verdict: Verdict };
 type Caps = Pick<AnswerCapabilities, "rich" | "plainMax">;
 
+function projectDelivered(prior: ProjectHandoffBinding) {
+  if (!prior.recipient || prior.recipient.startsWith("machine:")) return false;
+  const payload = { text: prior.text, origin: { ...origin, conversationId: prior.sender } };
+  const admitted = resolveOrchestratorRelay(prior.project, prior.recipient, payload, prior.text, prior.downstreamKey);
+  return admitted.ok && !!admitted.operationId && admitted.recipient === prior.recipient
+    && receiptVerdict(admitted.terminalReceipt, { conversationId: prior.recipient, clientMessageId: prior.downstreamKey },
+      admitted.operationId) === "delivered";
+}
+
+/** A project send can outlive its lease. The admission record fences further
+ * routing even when the project transport never returned a receipt. */
+export function recoverProjectHandoff(relay: PairedRelay, request: ExternalRelayRequest,
+  prior: ProjectHandoffBinding & { key: string }, caps: Caps) {
+  const trigger = ownerRequesterTrigger(request.input);
+  if (!trigger || operationKey(relay, request, trigger) !== prior.key || relay.pairedAt !== prior.pairedAt
+    || relay.owner.id !== prior.ownerId || liveOwnerEntry(relay, request) !== prior.grantId) return null;
+  const language = ownerRequestLanguage(request, { text: trigger.text, requestText: request.input.request_text });
+  const text = projectDelivered(prior)
+    ? { uk: "Передано оркестратору проєкту.", ru: "Передано оркестратору проекта.", en: "Handed off to the project seat." }[language]
+    : { uk: "Не вдалося підтвердити доставку запиту оркестратору.",
+      ru: "Не удалось подтвердить доставку запроса оркестратору.", en: "Delivery to the project seat could not be confirmed." }[language];
+  return { action: "reply" as const, reply_to: request.delivery === "guest" ? null : trigger.id,
+    text: [...text].slice(0, caps.plainMax).join("") };
+}
+
 /** The live runner supplies the lease, the original request and the transport.
  * Both callers use the same durable operation, destination and receipt. */
 export function ownerLegatusTurn(relay: PairedRelay, request: ExternalRelayRequest, caps: Caps,
-  leaseHeld: () => boolean, deadline: number, ports?: OwnerLegatusPorts) {
-  const trigger = eligibleTrigger(request);
-  if (!trigger?.text.trim()) return;
+  leaseHeld: () => boolean, deadline: number, ports?: OwnerLegatusPorts, local?: OwnerInstruction["localContext"],
+  canReport = leaseHeld) {
+  const trigger = ownerRequesterTrigger(request.input);
+  if (!trigger) return;
+  const eligible = !!eligibleTrigger(request) && !!(trigger.text.trim() || request.input.request_text?.trim());
   const key = operationKey(relay, request, trigger);
   let result: Answer | null = null;
+  let pending: Answer | null = null;
   let started = false;
+  let projectSend: ProjectHandoffBinding | undefined;
   const reserve = () => {
     if (started) return false;
     started = true;
     return true;
   };
   return {
-    key, leaseId: request.lease_id,
-    payload: () => ({ text: instruction(request, trigger, false)!, origin }),
-    result: () => result,
-    started: () => started, reserve,
+    key, eligible, leaseId: request.lease_id,
+    payload: () => ({ text: instruction(request, trigger, false, local)!, origin }),
+    result: () => result?.receiptOperationId && !result.authorized() ? pending : result,
+    started: () => started,
+    projectDelivered: () => !!projectSend && projectDelivered(projectSend),
+    async reserveProject(project: string, recipient: string | null, downstreamKey: string, sender: string, text: string) {
+      const target = relay.targets.find(row => row.id === request.target_id);
+      const grantId = liveOwnerEntry(relay, request);
+      if (!target || !grantId || !leaseHeld() || !reserve()) return false;
+      const binding = { relayId: relay.id, pairedAt: relay.pairedAt, ownerId: relay.owner.id,
+        targetId: target.id, requestId: request.request_id, grantId, grantProject: target.project,
+        deadlineAt: deadline, project, recipient, downstreamKey, sender, text };
+      if (!await bindOwnerHandoff(key, request.lease_id, binding) || liveOwnerEntry(relay, request) !== grantId || !leaseHeld()) return false;
+      projectSend = binding;
+      return true;
+    },
     canRecover: () => leaseHeld() && ownerLegatusCompletionAuthorized(relay, request.target_id, request.request_id, key, deadline),
     async send(recipient: string, current: () => boolean) {
-      if (!reserve()) return null;
+      if (!eligible || !reserve()) return null;
       result = await answerOwnerLegatus(relay, request, caps, leaseHeld, deadline, ports, {
-        recipient, current, onAttempt: pending => { result = pending; },
+        recipient, current, local, canReport, onAttempt: answer => { pending = result = answer; },
       });
       return result;
     },
@@ -163,7 +209,7 @@ export type OwnerLegatusTurn = ReturnType<typeof ownerLegatusTurn>;
 
 export async function answerOwnerLegatus(relay: PairedRelay, request: ExternalRelayRequest,
   caps: Caps, leaseHeld: () => boolean, deadline: number, ports: OwnerLegatusPorts = {},
-  route?: { recipient: string; current: () => boolean; onAttempt: (pending: Answer) => void } | { recover: string },
+  route?: { local?: OwnerInstruction["localContext"]; canReport: () => boolean; recipient: string; current: () => boolean; onAttempt: (pending: Answer) => void } | { recover: string },
 ): Promise<Answer | null> {
   const trigger = eligibleTrigger(request);
   if (!trigger) return null;
@@ -175,8 +221,8 @@ export async function answerOwnerLegatus(relay: PairedRelay, request: ExternalRe
   const agent = route && "recipient" in route ? route : null;
   const entry = liveOwnerEntry(relay, request);
   if (!entry) return null;
-  const authorized = () => leaseHeld() && liveOwnerEntry(relay, request) === entry;
-  const language = relayLanguage([command]);
+  const authorized = () => (agent?.canReport ?? leaseHeld)() && liveOwnerEntry(relay, request) === entry;
+  const language = relayLanguage([command], ownerRequestLanguage(request, { text: trigger.text, requestText: request.input.request_text }));
   const reply = (verdict: Verdict, receiptOperationId?: string) => {
     const serviceLanguage = relayServiceLanguage(relay, request);
     const phrase = copy[verdict === "pending" ? serviceLanguage ?? language : language][verdict];
@@ -184,13 +230,16 @@ export async function answerOwnerLegatus(relay: PairedRelay, request: ExternalRe
       text: [...phrase].slice(0, caps.plainMax).join(""), ...(caps.rich ? { format: "plain" as const, buttons: [] } : {}) };
     return { verdict, answer: verdict === "pending" ? markRelayServiceReply(answer, "handoff_uncertain", serviceLanguage) ?? answer : answer,
       authorized: receiptOperationId ? () => authorized() &&
-        ownerLegatusCompletionAuthorized(relay, request.target_id, request.request_id, receiptOperationId, deadline) : authorized,
+        ownerLegatusCompletionAuthorized(relay, request.target_id, request.request_id, receiptOperationId, Infinity) : authorized,
       receiptOperationId };
   };
   // The worker can end while the send is awaiting admission or a receipt.
   agent?.onAttempt(reply("pending"));
   if (!authorized() || route && "recover" in route && route.recover !== key) return reply("pending");
-  const text = instruction(request, trigger, explicit);
+  const prior = route && "recover" in route ? readLegatusHandoff(key) : undefined;
+  const instructionHash = createHash("sha256").update(JSON.stringify([trigger.text, trigger.reply_to, request.input.request_text])).digest("hex");
+  if (prior?.dispatch && prior.dispatch.instructionHash !== instructionHash) return reply("pending");
+  const text = prior?.dispatch?.text ?? instruction(request, trigger, explicit, agent?.local);
   if (!text) return reply("empty");
   if (Buffer.byteLength(text) > MAX_STRUCTURED_TEXT_BYTES) return reply("tooLong");
   const project = localLegatusProject();
@@ -200,8 +249,8 @@ export async function answerOwnerLegatus(relay: PairedRelay, request: ExternalRe
   const seat = currentLegatusSeat(admitted.recipient);
   if (agent && agent.recipient !== admitted.recipient || seat?.project !== project || seat.state !== "active") return reply("pending");
   const binding = { conversationId: admitted.recipient, clientMessageId: key, text, origin };
-  const receiptAllowed = () => leaseHeld() && (!agent || agent.current())
-    && ownerLegatusCompletionAuthorized(relay, request.target_id, request.request_id, key, deadline);
+  const receiptAllowed = () => authorized() && (!agent || agent.current())
+    && ownerLegatusCompletionAuthorized(relay, request.target_id, request.request_id, key, agent ? Infinity : deadline);
   const observe = async () => {
     const verdict = await observeLegatusSend(binding, key, receiptAllowed, deadline, ports.observationBudgetMs);
     return reply(verdict, verdict === "delivered" ? key : undefined);
@@ -212,17 +261,22 @@ export async function answerOwnerLegatus(relay: PairedRelay, request: ExternalRe
     return verdict === "pending" ? await observe() : reply(verdict, verdict === "delivered" ? key : undefined);
   }
 
-  if (route && "recover" in route) return reply("pending");
+  if (route && "recover" in route && (prior?.dispatch?.state !== "reserved" || !receiptAllowed()
+    || prior.conversationId !== admitted.recipient || prior.grantId !== entry)) return reply("pending");
   const target = relay.targets.find(target => target.id === request.target_id);
   if (!target) return reply("refused");
+  const current = () => leaseHeld() && authorized() && (!agent || agent.current()) && Date.now() < deadline;
   const admissionGuard = () => {
-    if (!authorized() || agent && !agent.current() || !ownerLegatusDispatchAuthorized(key, admitted.recipient))
+    if (!current() || !ownerLegatusDispatchAuthorized(key, admitted.recipient))
       throw new DeliveryAdmissionRefusedError(LEGATUS_HANDOFF_REVOKED);
   };
   try {
-    if (!await bindLegatusHandoff(key, request.lease_id, { relayId: relay.id, pairedAt: relay.pairedAt, ownerId: relay.owner.id, targetId: target.id,
+    const reservation = prior ?? { relayId: relay.id, pairedAt: relay.pairedAt, ownerId: relay.owner.id, targetId: target.id,
       requestId: request.request_id, grantId: entry, grantProject: target.project, seatProject: project,
-      conversationId: admitted.recipient, seatEpoch: seat.seatEpoch, deadlineAt: deadline })) return reply("pending");
+      conversationId: admitted.recipient, seatEpoch: seat.seatEpoch, deadlineAt: deadline,
+      dispatch: { state: "reserved" as const, text, instructionHash } };
+    if (!prior && !await bindOwnerHandoff(key, request.lease_id, reservation)) return reply("pending");
+    if (!await startLegatusHandoff(key, request.lease_id, reservation, () => current() && receiptAllowed())) return reply("pending");
     admissionGuard();
     const message = { ...binding, operationId: key, path: seat.path ?? "", policy: "steer-or-queue" as const, images: [],
       admissionGuard, recoveryAuthorityGuard: admissionGuard };

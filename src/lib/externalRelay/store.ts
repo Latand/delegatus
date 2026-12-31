@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Database } from "bun:sqlite";
 import { yieldToRuntime } from "@/lib/cooperative";
 import fs from "node:fs";
@@ -141,6 +142,7 @@ export type RunRecord = {
     priorHandoffUncertain?: true;
     entry?: RelayRunEntry;
     leaseDeadlineAt?: number;
+    handoffDeadlineAt?: number;
     delivery?: import("./protocol").OwnerDelivery;
     /** A service refusal closed this lease. Recovery may settle local custody only. */
     leaseLoss?: { at: string; delivery: "unconfirmed" | null; answerStartedAt?: string };
@@ -202,7 +204,7 @@ export function runHoldsCapacity(run: RunRecord): boolean {
 }
 type RelayRequestClaim = { requestId: string; leaseId: string; ownerPid: number; ownerIdentity: string; claimedAt: number; terminalAt?: number; completion?: ExternalRelayCompletion };
 export type RelayActionVerification = { deadlineAt: number; reads: number; sent?: true };
-export type LegatusHandoffBinding = {
+type OwnerHandoffBinding = {
   relayId: string;
   pairedAt: string;
   ownerId: string;
@@ -210,12 +212,24 @@ export type LegatusHandoffBinding = {
   requestId: string;
   grantId: string;
   grantProject: string | null;
+  deadlineAt: number;
+};
+export type ProjectHandoffBinding = OwnerHandoffBinding & {
+  project: string;
+  recipient: string | null;
+  downstreamKey: string;
+  sender: string;
+  text: string;
+};
+export type LegatusHandoffBinding = OwnerHandoffBinding & {
   seatProject: string;
   conversationId: string;
   seatEpoch: number;
-  deadlineAt: number;
+  // Older bindings may already have emitted a message.
+  dispatch?: { state: "reserved" | "started"; text: string; instructionHash: string };
 };
 type RelayRequestLedger = { v: 1; claims: RelayRequestClaim[]; actionVerifications?: Record<string, Record<string, RelayActionVerification>>;
+  projectHandoffs?: Record<string, ProjectHandoffBinding>;
   legatusHandoffs?: Record<string, LegatusHandoffBinding> };
 const RELAY_REQUEST_CLAIM_RETENTION_MS = 24 * 60 * 60_000;
 export const externalRelayFile = (name: "relays" | "runs" | "requests") =>
@@ -718,28 +732,53 @@ export function readLegatusHandoff(operationId: string): LegatusHandoffBinding |
   return readRelayRequestLedger().legatusHandoffs?.[operationId];
 }
 
-/** Recovery keeps the first claim's recipient, grant and dispatch deadline. */
-export async function bindLegatusHandoff(operationId: string, leaseId: string, binding: LegatusHandoffBinding): Promise<boolean> {
+function ownsRequest(ledger: RelayRequestLedger, requestId: string, leaseId: string) {
+  return ledger.claims.some(claim => claim.requestId === requestId && claim.leaseId === leaseId
+    && claim.ownerPid === process.pid && claim.ownerIdentity === procBackend.processIdentity(process.pid)
+    && claim.terminalAt === undefined);
+}
+
+/** Both destinations compete under the same request lock, even on different leases. */
+export async function bindOwnerHandoff(operationId: string, leaseId: string,
+  binding: LegatusHandoffBinding | ProjectHandoffBinding): Promise<boolean> {
   const file = externalRelayFile("requests");
   let bound = false;
   await withFileLockAsync(file, () => {
     const ledger = readRelayRequestLedger();
-    const claim = ledger.claims.find(claim => claim.requestId === binding.requestId && claim.leaseId === leaseId);
     const now = Date.now();
-    if (!claim || claim.ownerPid !== process.pid || claim.ownerIdentity !== procBackend.processIdentity(process.pid)
-      || claim.terminalAt !== undefined || now >= binding.deadlineAt) return;
-    const retained = Object.fromEntries(Object.entries(ledger.legatusHandoffs ?? {})
-      .filter(([, handoff]) => now - handoff.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS));
-    // A prior reservation may have crossed the transport boundary even if
-    // its receipt is still absent. A fresh lease may only read its evidence.
-    if (retained[operationId] || Object.values(retained).some(row => row.requestId === binding.requestId)) return;
-    writeRelayFile(file, { ...ledger, legatusHandoffs: { ...retained, [operationId]: binding } });
+    if (!ownsRequest(ledger, binding.requestId, leaseId) || now >= binding.deadlineAt) return;
+    const retain = <T extends OwnerHandoffBinding>(rows?: Record<string, T>) => Object.fromEntries(
+      Object.entries(rows ?? {}).filter(([, row]) => now - row.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS));
+    const legatusHandoffs = retain(ledger.legatusHandoffs);
+    const projectHandoffs = retain(ledger.projectHandoffs);
+    if ([legatusHandoffs, projectHandoffs].some(rows => rows[operationId]
+      || Object.values(rows).some(row => row.requestId === binding.requestId))) return;
+    if ("downstreamKey" in binding) projectHandoffs[operationId] = binding;
+    else legatusHandoffs[operationId] = binding;
+    writeRelayFile(file, { ...ledger, legatusHandoffs, projectHandoffs });
     bound = true;
   }, binding.deadlineAt);
   return bound;
 }
-type RequestClaimResult = { kind: "claimed"; legatusOperationId?: string } | { kind: "duplicate" }
-  | { kind: "terminal"; completion: ExternalRelayCompletion | null };
+
+/** Only an explicitly unstarted reservation can cross the dispatch boundary. */
+export async function startLegatusHandoff(operationId: string, leaseId: string, binding: LegatusHandoffBinding,
+  current: () => boolean): Promise<boolean> {
+  const file = externalRelayFile("requests");
+  let started = false;
+  await withFileLockAsync(file, () => {
+    const ledger = readRelayRequestLedger();
+    const row = ledger.legatusHandoffs?.[operationId];
+    if (row?.dispatch?.state !== "reserved" || !ownsRequest(ledger, binding.requestId, leaseId)
+      || !isDeepStrictEqual(row, binding) || !current() || Date.now() >= row.deadlineAt) return;
+    row.dispatch.state = "started";
+    writeRelayFile(file, ledger);
+    started = true;
+  }, binding.deadlineAt);
+  return started;
+}
+type RequestClaimResult = { kind: "claimed"; legatusOperationId?: string; projectHandoff?: ProjectHandoffBinding & { key: string } }
+  | { kind: "duplicate" } | { kind: "terminal"; completion: ExternalRelayCompletion | null };
 /** Atomically claim request identity independently of the execution-slot ledger. */
 export async function claimRelayRequestAsync(requestId: string, leaseId: string, until: number): Promise<RequestClaimResult> {
   const file = externalRelayFile("requests");
@@ -751,6 +790,9 @@ export async function claimRelayRequestAsync(requestId: string, leaseId: string,
     const now = Date.now();
     const ledger = readRelayRequestLedger();
     const claimed = (): RequestClaimResult => {
+      const project = Object.entries(ledger.projectHandoffs ?? {}).find(([, row]) => row.requestId === requestId
+        && now - row.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS);
+      if (project) return { kind: "claimed", projectHandoff: { key: project[0], ...project[1] } };
       const prior = Object.entries(ledger.legatusHandoffs ?? {}).find(([, row]) => row.requestId === requestId
         && now - row.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS);
       return prior ? { kind: "claimed", legatusOperationId: prior[0] } : { kind: "claimed" };

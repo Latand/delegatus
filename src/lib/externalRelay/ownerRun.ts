@@ -367,7 +367,7 @@ function ownerPromptToolIndex(request: ExternalRelayRequest, structuredAnswer = 
 
 /** The step that chooses the receiving seat. The agent judges it from the
  * seat list, the chat and the seats' own recent work; no code picks a project. */
-export const ownerSeatChoiceStep = 'Choose the project from <seat_projects>, the chat and recent seat work. Read get_orchestrator, list_tasks, list_pipelines and conversation_messages with seat_conversation_id. Send to that project. Omit project only for work belonging to this chat’s paired project. A failed chat service action belongs to the project building that service. If the project, work or approval target stays unclear, pass the request verbatim with project "legatus". Never guess. Ask which project only if no local Legatus is designated.';
+export const ownerSeatChoiceStep = 'Choose the project from <seat_projects>, the chat and recent seat work. Read get_orchestrator, list_tasks, list_pipelines and conversation_messages with seat_conversation_id. Send to that project. Omit project only for work belonging to this chat’s paired project. A failed chat service action belongs to the project building that service. If the project, work or approval target stays unclear, pass the request verbatim with project "legatus". Never guess. If no local Legatus is designated, ask which project. Use a project key for a project named Legatus.';
 /** What reaches a seat, for both launch profiles. A decision goes over in the
  * same turn whatever it is about; no rule here names a form type. */
 const ownerDecisionStep = "Send project work and owner decisions to the seat that owns the work: when <owner_request> asks for project work, and when it answers, approves, rejects, chooses or directs something about a task, form, report or pull request, or answers your question about one. A matching <delegatus_publications> record names the project. Call Viewer send_message_to_orchestrator once, before replying, with the owner's words verbatim, the item's link, the replied-to message, the chat rows it depends on and attachments or their descriptions. The decision is then settled; do not ask about it again. Answer a question that only seeks information in chat, with no handoff.";
@@ -605,7 +605,7 @@ function unconfirmedHandoffAnswer(request: ExternalRelayRequest, owner: OwnerIns
   return null;
 }
 
-function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, evidence: HandoffEvidence, relayId: string | null,
+function seatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, evidence: HandoffEvidence, relayId: string | null,
   failure?: OwnerTurnDiagnostic) {
   const receipt = evidence?.handoffOutcome;
   const status = unconfirmedHandoffAnswer(request, owner, receipt?.status, evidence?.guestHandoffAttempted);
@@ -648,6 +648,24 @@ function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstr
       return reply({ uk: "Delegatus відхилив передачу запиту оркестратору.", ru: "Delegatus отклонил передачу запроса оркестратору.",
         en: "Delegatus refused the handoff to the project seat." });
   }
+}
+
+/** The runner calls this after composing transcript, structured and relay_answer
+ * output. Only its separate, receipt-bound path can confirm a Legatus send. */
+export function ownerHandoffCorrection(request: ExternalRelayRequest, owner: OwnerInstruction, relayId: string,
+  evidence: HandoffEvidence, answer: ExternalRelayAnswer, turn: OwnerLegatusTurn) {
+  const outcome = evidence?.handoffOutcome;
+  const text = [answer.text, ...answer.buttons?.flat().map(button => button.text) ?? [],
+    ...answer.attachments?.map(file => file.caption) ?? []].join("\n").normalize("NFKC").replace(/[\p{Cf}*_~`]/gu, "");
+  const namesLegatus = /(?:\blegatus\b|легат[а-яіїєґ]*)/iu.test(text);
+  const confirmation = /(?:\b(?:sent|passed|forwarded|delivered|handed|routed|received)\b|переда[влн]|надісла[вн]|відправ|достав|пересла[внл]|отправ|получил|отримав)/iu.test(text);
+  if (outcome?.status === "refused" && (projectQuestionFor(relayId, request) || outcome.code === "owner_legatus_refused" || confirmation))
+    return seatHandoffAnswer(request, owner, evidence, relayId);
+  if (outcome && confirmation && (namesLegatus || outcome.status === "uncertain" && !turn?.projectDelivered()))
+    return seatHandoffAnswer(request, owner, evidence, relayId);
+  if (!outcome && confirmation && (namesLegatus || /(?:orchestrator|project seat|оркестратор)/iu.test(text)))
+    return unconfirmedHandoffAnswer(request, owner, undefined, true);
+  return null;
 }
 
 function continuationFailureText(diagnostic: OwnerTurnDiagnostic, ukrainian: boolean): string {
@@ -1339,13 +1357,14 @@ const globalOwner = globalThis as typeof globalThis & {
 const cancels = globalOwner.__llvRelayOwnerCancels ??= new Map();
 const activeOwnerRelays = globalOwner.__llvRelayOwnerTargets ??= new Map();
 /** Only the live, verified turn may use the runner's lease for a local handoff. */
-export function liveOwnerLegatusTurn(conversationId: string) {
+export function liveOwnerHandoffTurn(conversationId: string, legatus = false) {
   const run = liveOwnerRelayRunRecord(conversationId);
   const turn = run?.ownerTurn;
-  if (!run || turn?.entry?.tier !== "owner" || turn.bridgeReport || turn.context?.forward
-    || turn.priorHandoffUncertain) return;
+  if (!run || turn?.entry?.tier !== "owner" || legatus && (turn.bridgeReport || turn.context?.forward
+    || turn.priorHandoffUncertain)) return;
   const active = activeOwnerRelays.get(run.requestId);
-  if (active?.relayId === run.relayId && active.targetId === run.targetId && active.legatus?.leaseId === run.leaseId)
+  if (active?.relayId === run.relayId && active.targetId === run.targetId && active.legatus?.leaseId === run.leaseId
+    && (!legatus || active.legatus.eligible))
     return active.legatus;
 }
 
@@ -1999,7 +2018,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           diagnose("observation", reason);
           if (guestSeatHandoff) {
             const evidence = custody && ownerHandoffEvidence(custody);
-            finish("done", guestSeatHandoffAnswer(input.request, input.owner, evidence, custody?.relayId ?? null, diagnostic));
+            finish("done", seatHandoffAnswer(input.request, input.owner, evidence, custody?.relayId ?? null, diagnostic));
             break;
           }
           cancel("failed"); break;
@@ -2023,7 +2042,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
               ? ownerAnswer(observedReply(ownerTurnFinalReply(observed, true)), input.request, input.owner, input.credentials, false, null)
               : null;
             finish("done", clarification?.action === "reply" ? clarification
-              : guestSeatHandoffAnswer(input.request, input.owner, evidence, custody?.relayId ?? null));
+              : seatHandoffAnswer(input.request, input.owner, evidence, custody?.relayId ?? null));
             break;
           }
           const handoff = evidence?.handoffOutcome?.status;
