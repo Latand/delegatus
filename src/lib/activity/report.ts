@@ -1,6 +1,8 @@
 import { projectInWorkspaceFilter, type WorkspaceProjectFilter } from "@/lib/team/workspaceAccess";
 import { statePath } from "@/lib/configDir";
-import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { distinctLabels } from "@/lib/displayNames";
+import { canonicalProject } from "@/lib/projects/aliases";
+import { projectNamer } from "@/lib/projects/projectName";
 import { UNRESOLVED_PROJECT } from "@/lib/projects/identity";
 import { memberInitials, type MemberColor } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
@@ -202,6 +204,8 @@ export interface ActivityResponseDependencies {
   canonicalProject(project: string): string;
   /** Live display names by project key. */
   projectNames(): Promise<ReadonlyMap<string, string>>;
+  /** Reads a project's folder, which tells same-named projects apart. */
+  projectRoot?(): (project: string) => string | null;
   /** The team's members, for names and avatars; empty on a host with none. */
   roster(): RosterMember[];
 }
@@ -216,25 +220,15 @@ function teamRoster(): RosterMember[] {
   }
 }
 
-/** Names from the board's last scan and the project aliases. A cold scan
+/** Names by the one server rule, from the scan already in memory. A cold scan
     takes tens of seconds, so none is started or awaited: until one has
-    finished, the page names projects by their readable keys. */
+    finished, the stored names, remotes and folders name what they can. */
 export async function catalogProjectNames(): Promise<ReadonlyMap<string, string>> {
-  const names = new Map<string, string>();
-  try {
-    const { lastScannedProjectCatalog } = await import("@/lib/scanner/scanCache");
-    for (const entry of lastScannedProjectCatalog() ?? []) {
-      if (entry.displayName?.trim()) names.set(entry.project, entry.displayName.trim());
-    }
-  } catch {
-    /* No scan state yet. */
-  }
-  try {
-    for (const [project, name] of Object.entries(projectAliasSnapshot().displayNames)) if (name.trim()) names.set(project, name.trim());
-  } catch {
-    /* No alias file. */
-  }
-  return names;
+  const namer = projectNamer();
+  return new Map(namer.projects().flatMap((project) => {
+    const name = namer.name(project);
+    return name ? [[project, name] as const] : [];
+  }));
 }
 
 const productionDependencies: ActivityResponseDependencies = {
@@ -244,6 +238,7 @@ const productionDependencies: ActivityResponseDependencies = {
   agents: cachedAgentConversations,
   canonicalProject,
   projectNames: catalogProjectNames,
+  projectRoot: () => projectNamer().root,
   roster: teamRoster,
 };
 
@@ -354,7 +349,7 @@ export async function activityResponse(
   let report = reportFor(anchorsOf(viewInputs), viewCoverage, agentRead.agents);
   if (selection.kind === "all") report = sumMembers(report, memberRows.map((row) => row.report));
 
-  const projects = distinctNames(report.projects.map((row) => ({ ...row, name: row.project === null ? null : names.get(row.project) ?? null })));
+  const projects = distinctNames(report.projects.map((row) => ({ ...row, name: row.project === null ? null : names.get(row.project) ?? null })), dependencies.projectRoot?.());
   const nameOf = (project: string | null) => project === null ? null : projects.find((row) => row.project === project)?.name ?? names.get(project) ?? null;
   const upToNow = { start: window.start, end: Math.min(window.end, nowMs) };
   return {
@@ -521,14 +516,9 @@ export function agentSpans(host: HostReport | undefined, local: AgentSourceRead[
 }
 
 /** Rows are one per canonical project, so two rows that would read the same
-    name are two projects: each such name takes a short piece of its key, and
-    no name appears twice. */
-export function distinctNames<T extends { project: string | null; name: string | null }>(rows: readonly T[]): T[] {
-  const counts = new Map<string, number>();
-  for (const row of rows) if (row.name) counts.set(row.name, (counts.get(row.name) ?? 0) + 1);
-  return rows.map((row) => {
-    if (!row.name || row.project === null || (counts.get(row.name) ?? 0) < 2) return row;
-    const suffix = row.project.replace(/^[a-z]+-/, "").slice(0, 6);
-    return { ...row, name: `${row.name} · ${suffix}` };
-  });
+    name are two projects: each such name takes the place that tells their
+    folders apart, or a number, and no name appears twice. */
+export function distinctNames<T extends { project: string | null; name: string | null }>(rows: readonly T[], rootOf: (project: string) => string | null = () => null): T[] {
+  const labels = distinctLabels(rows.flatMap(({ project, name }) => project !== null && name ? [{ project, displayName: name }] : []), rootOf);
+  return rows.map((row) => row.project !== null && row.name ? { ...row, name: labels.get(row.project) ?? row.name } : row);
 }

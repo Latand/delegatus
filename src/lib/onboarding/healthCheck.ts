@@ -688,6 +688,8 @@ export async function productionHealthCheckPorts(): Promise<HealthCheckPorts> {
     { projectForCwd },
     { activeOrchestratorSeatsOrUnknown },
     { projectSuccessionFor },
+    { projectLabelOf },
+    { operatorLocale },
     { redactMonitorText },
     { writeLastHealth },
   ] = await Promise.all([
@@ -704,6 +706,8 @@ export async function productionHealthCheckPorts(): Promise<HealthCheckPorts> {
     import("@/lib/scanner/describe"),
     import("@/lib/orchestrator/seats"),
     import("@/lib/projects/succession"),
+    import("@/lib/projects/projectName"),
+    import("@/lib/operator/settings"),
     import("@/lib/monitor/redact"),
     import("./marker"),
   ]);
@@ -804,7 +808,7 @@ export async function productionHealthCheckPorts(): Promise<HealthCheckPorts> {
       return seats.map((seat) => {
         const cwd = seat.conversationId ? conversationCwd(seat.conversationId) : null;
         const owed = projectSuccessionFor(seat.project, cwd);
-        return { project: seat.project, displayName: owed?.displayName ?? (cwd ? path.basename(cwd) : seat.project), misfiledTo: owed?.target ?? null };
+        return { project: seat.project, displayName: owed?.displayName ?? (cwd ? path.basename(cwd) : projectLabelOf(seat.project, operatorLocale() ?? "en")), misfiledTo: owed?.target ?? null };
       });
     },
     cleanup: (input) => cleanupHealthRun(input, {

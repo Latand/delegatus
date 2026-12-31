@@ -5,11 +5,9 @@ import { claudeAccountsForPrivacy } from "@/lib/accounts/claude";
 import { codexAccountsForPrivacy } from "@/lib/accounts/codex";
 import { copilotAccountsForPrivacy } from "@/lib/accounts/copilot";
 import { EMPTY_DENY_LIST, privateMatches, type PublicDenyList } from "@/lib/bridge/publicSafe";
-import { isOpaqueProjectKey, projectDisplayName } from "@/lib/displayNames";
-import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
-import { projectCurationSnapshot } from "@/lib/projects/curation";
-import { presentationName, projectPresentation } from "@/lib/projects/presentation";
-import { repositoryReportName } from "@/lib/projects/settings";
+import { readableProjectName } from "@/lib/displayNames";
+import { canonicalProject } from "@/lib/projects/aliases";
+import { projectNamer } from "@/lib/projects/projectName";
 import { projectDirectoryFallbacks } from "@/lib/scanner/projectDirectories";
 import { readProjectCatalog } from "@/lib/scanner/projectCatalogStore";
 import crypto from "node:crypto";
@@ -93,14 +91,12 @@ function reviewText(value: string, deny: PublicDenyList): string {
 
 function reviewProjectName(project: string, deny: PublicDenyList): string {
   const key = canonicalProject(project);
-  const alias = projectAliasSnapshot().displayNames[key];
-  const manual = !alias && projectCurationSnapshot().manualProjects.find(row => canonicalProject(row.project) === key);
-  const catalogName = [...readProjectCatalog().files.values()].find(file => file.project === key)?.projectName;
-  const name = alias || (manual && manual.displayName) || repositoryReportName(key) || catalogName;
-  const root = !name && isOpaqueProjectKey(key) ? projectDirectoryFallbacks([key])[key] : undefined;
-  const fallback = projectDisplayName(key, name || (root && path.basename(root.replaceAll("\\", "/"))));
-  const label = presentationName(projectPresentation(key), fallback).trim();
-  return isOpaqueProjectKey(label) || reviewText(label, deny) !== label ? "Проєкт без назви" : shorten(label, 120);
+  // A post is rare, so a project the shared rule cannot name yet is looked up
+  // in the stored catalog and the recorded folders before it goes nameless.
+  const label = projectNamer().name(key)
+    ?? readableProjectName([...readProjectCatalog().files.values()].find(file => file.project === key)?.projectName)
+    ?? path.basename((projectDirectoryFallbacks([key])[key] ?? "").replaceAll("\\", "/"));
+  return !label || reviewText(label, deny) !== label ? "Проєкт без назви" : shorten(label, 120);
 }
 
 type PostSubject = NonNullable<PrototypeTelegramPost["subject"]> | null;

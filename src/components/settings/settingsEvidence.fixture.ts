@@ -8,6 +8,7 @@
 import type { PlanStatus } from "@/lib/chatgptPlan/public";
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { ROLE_VARIANT_DEFAULTS } from "@/lib/roles/paramConfig";
+import { PERSON_BLOCKED_BOT, PERSON_NEVER_STARTED } from "@/lib/telegram/bot/postingRule";
 
 const params = new URLSearchParams(location.search);
 export const SETTINGS_SCENE = params.get("settings");
@@ -45,10 +46,21 @@ const CHATS = () => [
     bots: [chatBot({ canPost: false, member: false, status: "kicked", reason: "bot_not_in_chat" })],
     lastDelivery: { at: iso(30), state: "refused", refusals: [{ bot: { name: MAIN.name, username: MAIN.username }, code: "bot_not_in_chat", reason: "", source: "send", at: iso(30) }] },
     reports: [{ name: "Archive", refused: true }] }),
-  chat({ chatId: "700000303", title: L("Olena", "Олена"), type: "private", alias: null, postAllowed: false, postable: false, lastPostAt: null, lastPostBy: null, seesAllMessages: true }),
+  /* Two people who opened the bot: one as they arrive, open to agents with nothing set up, and one the operator turned off. */
+  chat({ chatId: "700000303", title: L("Olena", "Олена"), type: "private", alias: null, lastPostAt: null, lastPostBy: null, seesAllMessages: true }),
+  chat({ chatId: "700000404", title: L("Marko", "Марко"), type: "private", alias: "marko", postAllowed: false, postable: false, lastPostAt: null, lastPostBy: null, seesAllMessages: true }),
   chat({ chatId: "-1000000000505", title: "Реліз", type: "group", alias: null, postAllowed: false, postable: false, lastPostAt: null, lastPostBy: null }),
   chat({ chatId: "-1000000000606", title: L("Old planning group", "Стара група планування"), member: false, alias: null, postAllowed: false, postable: false, lastPostAt: null, lastPostBy: null }),
 ];
+/* People the bot cannot reach: a post refused after a block, one to a person who never pressed Start, and a block seen with no post since. */
+const person = (over: Record<string, unknown>) => chat({ type: "private", alias: null, lastPostAt: null, lastPostBy: null, seesAllMessages: true, ...over });
+const refusedBy = (code: string, reason: string) => ({ at: iso(30), state: "refused", refusals: [{ bot: { name: MAIN.name, username: MAIN.username }, code, reason, source: "send", at: iso(30) }] });
+const STOPPED_PEOPLE = () => CHATS().flatMap((row) => row.chatId !== "700000404" ? [row] : [
+  row,
+  person({ chatId: "700000505", title: L("Taras", "Тарас"), lastDelivery: refusedBy("forbidden", PERSON_BLOCKED_BOT) }),
+  person({ chatId: "700000606", title: L("Iryna", "Ірина"), lastDelivery: refusedBy("bot_not_in_chat", PERSON_NEVER_STARTED) }),
+  person({ chatId: "700000707", title: L("Danylo", "Данило"), member: false, postable: false }),
+]);
 const LONG_ROOT = "/srv/atlas/customer-documents/reports/2026/quarterly-board-review-materials";
 const connected = (over: Record<string, unknown> = {}) => ({
   connected: true, bots: [MAIN, SENDING], bot: { name: MAIN.name, username: MAIN.username, canReadAllGroupMessages: false, canJoinGroups: true }, receiving: "polling",
@@ -59,6 +71,7 @@ const SCENES: Record<string, () => Record<string, unknown>> = {
   "telegram-none": () => none,
   "telegram-clone": () => ({ ...none, chats: [chat({ chatId: "-1000000000202", title: L("Atlas support", "Підтримка Atlas"), alias: "atlas-support", bots: [clone], lastDelivery: null, lastPostAt: null, lastPostBy: null }), chat({ chatId: "-1000000000707", title: L("Customer pilots", "Пілоти клієнтів"), alias: "customer-pilots", bots: [clone], lastDelivery: null, lastPostAt: null, lastPostBy: null })] }),
   "telegram-rest": () => connected(),
+  "telegram-people-stopped": () => connected({ chats: STOPPED_PEOPLE() }),
   "telegram-intake": () => connected({ chats: CHATS().map((row) => row.chatId === "-1000000000202" ? { ...row, intake: { enabled: true, lastReadAt: iso(1), reason: null } } : row) }),
   "telegram-intake-refused": () => connected({ chats: CHATS().map((row) => row.chatId === "-1000000000202" ? { ...row, intake: { enabled: true, lastReadAt: iso(14), reason: "rate_limited" } } : row) }),
   "telegram-rejected": () => connected({ receiving: "token_rejected", bots: [{ ...MAIN, tokenState: "rejected" }, SENDING] }),
@@ -319,7 +332,9 @@ export async function settingsEvidenceRoute(url: URL, method: string, init?: Req
   if (url.pathname === "/api/telegram/bot") {
     if (write && REFUSE) return json({ code: body.action === "test" ? "forbidden" : body.action === "intake" ? "intake_not_owner_group" : "storage_unsafe" }, 400);
     const action = body.action;
-    if (action === "chat") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, alias: body.alias || null, postAllowed: body.postAllowed, postable: Boolean(body.postAllowed && body.alias && row.member) } : row) };
+    /* Like the server: a private chat needs no name to be open, and one turned off always has one. */
+    const named = (row: Record<string, unknown>) => body.alias || (row.type === "private" && !body.postAllowed ? row.alias || `chat-${String(row.chatId).slice(-6)}` : null);
+    if (action === "chat") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, alias: named(row), postAllowed: body.postAllowed, postable: Boolean(body.postAllowed && (row.type === "private" || body.alias) && row.member) } : row) };
     if (action === "intake") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, intake: { ...(row.intake as object), enabled: body.enabled } } : row) };
     if (action === "chat_bot") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, assignedBot: body.bot } : row) };
     if (action === "documents") bot = { ...bot, documents: (body.roots as string[]).length ? { roots: body.roots, custom: true } : { roots: ["/srv/atlas/documents/delegatus"], custom: false } };

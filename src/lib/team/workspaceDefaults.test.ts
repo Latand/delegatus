@@ -23,6 +23,7 @@ const chats = [
   { chat: "installation", alias: "installation", chatId: "-1000000000303", postAllowed: true, isForum: false },
   { chat: "owner-private", alias: "owner-private", chatId: "7000000101", postAllowed: true, isForum: false },
   { chat: "blocked", alias: "blocked", chatId: "-1000000000404", postAllowed: false, isForum: false },
+  { chat: "7000000202", alias: null, chatId: "7000000202", type: "private", username: "person_a", postAllowed: true, isForum: false },
   { chat: "directives-beta", alias: "directives-beta", chatId: "-1000000000505", username: "beta_team", postAllowed: true, isForum: false },
 ];
 const W1 = `w_${"1".repeat(32)}`, W2 = `w_${"2".repeat(32)}`, AT = "2026-10-20T09:00:00.000Z";
@@ -103,7 +104,8 @@ test("managers cannot select a foreign or installation destination through an al
     await expect(setWorkspaceDefaults(store, manager, W1, { reportChat: { chat, name: "Alpha" } })).rejects.toThrow("belongs to another workspace or the installation");
   }
   for (const actor of [owner, manager]) {
-    for (const chat of ["unknown-chat", "blocked"]) {
+    /* The last two name one private chat, open to agents but never set up by the operator. */
+    for (const chat of ["unknown-chat", "blocked", "7000000202", "@person_a"]) {
       await expect(setWorkspaceDefaults(store, actor, W1, { reportChat: { chat, name: "Reports" } })).rejects.toThrow("known chat");
     }
   }

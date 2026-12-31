@@ -181,9 +181,9 @@ export function MobileProjectSheet({
   /* The Legatus screen stands where the Overview is drawn; while it is up, Overview is not the page. */
   const overviewShown = selected === OVERVIEW && !system?.legatusSelected;
   const summaries = useMemo(
-    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, workingAgentCounts(files, now))
+    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, workingAgentCounts(files, now), t)
       .filter(({ project }) => !isLegatusProject(project)),
-    [files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts],
+    [files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, t],
   );
   /* A chosen workspace narrows the list before the crowned, rest and archive
      split, as the rail does. */

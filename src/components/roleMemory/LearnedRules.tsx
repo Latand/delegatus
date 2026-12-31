@@ -6,7 +6,7 @@ import { createPortal } from "react-dom";
 import { roleNameById } from "@/components/builderCopy";
 import { Z } from "@/components/layers";
 import { useLocale } from "@/lib/i18n";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectLabel } from "@/lib/displayNames";
 import type { PanelRule, PanelVersion } from "@/lib/memory/rolePanel";
 import { ROLE_MEMORY_BOUNDS, type ScopeKind } from "@/lib/memory/roleTypes";
 import { useModalLayer } from "@/components/modalLayer";
@@ -434,7 +434,7 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
         <header className={`flex min-h-12 shrink-0 items-center gap-2 border-b border-border px-4 ${paged ? "py-0.5" : "py-2"}`}>
           <SparkGlyph />
           <div className="flex min-w-0 flex-1 flex-col">
-            <h2 id="rules-window-title" className="m-0 truncate text-[15px] font-semibold">{t("memoryProfile.title", { project: projectDisplayName(project, projectNames[project] ?? projectNames[view?.project ?? project]) })}</h2>
+            <h2 id="rules-window-title" className="m-0 truncate text-[15px] font-semibold">{t("memoryProfile.title", { project: projectLabel(t, project, projectNames[project], projectNames[view?.project ?? project]) })}</h2>
             {paged ? null : <p data-rules-starts="" className="m-0 text-[11.5px] leading-4 text-muted [overflow-wrap:anywhere]">{t(scopes.some(scope => scope.kind === "swarm") ? "roleMemory.startsWithSwarm" : "roleMemory.startsWith")}</p>}
           </div>
           {paged || mobile ? null : entry}

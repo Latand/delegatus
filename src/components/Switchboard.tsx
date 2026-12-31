@@ -7,7 +7,8 @@ import { useArchivedPaths } from "@/hooks/useArchivedPaths";
 import { useConversationCatalog } from "@/hooks/useConversationCatalog";
 import { useTimeline } from "@/hooks/useTimeline";
 import { useSwitchboardData, type SwitchboardItem } from "@/hooks/useSwitchboardData";
-import { projectDisplayName } from "@/lib/displayNames";
+import { cachedProjectName } from "@/lib/client/projectNameCache";
+import { projectLabel } from "@/lib/displayNames";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import { useLocale } from "@/lib/i18n";
 import { cleanTitle } from "@/lib/title";
@@ -184,7 +185,7 @@ export function Switchboard({ files, flows, project, loaded, catalogFailures = 0
                         }}
                       >
                         <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold text-primary">{cleanTitle(file.title, 100)}</span>
-                        <span className="max-w-[240px] shrink-0 truncate rounded-full border border-border bg-canvas px-2 py-0.5 text-[10.5px] font-semibold text-muted" title={file.project}>{projectDisplayName(file.project, file.projectName)}</span>
+                        <span className="max-w-[240px] shrink-0 truncate rounded-full border border-border bg-canvas px-2 py-0.5 text-[10.5px] font-semibold text-muted" title={file.project}>{projectLabel(t, file.project, file.projectName, cachedProjectName(file.project))}</span>
                       </button>
                     ))}
                   </div>
@@ -271,7 +272,7 @@ export function Switchboard({ files, flows, project, loaded, catalogFailures = 0
                           className="flex min-w-0 items-center gap-2 rounded-[8px] border border-border bg-card/60 px-3 py-1.5 text-[11.5px] text-muted"
                         >
                           <span className="min-w-0 flex-1 truncate">{item.title}</span>
-                          <span className="shrink-0 truncate text-[10.5px]" title={item.project}>{projectDisplayName(item.project, item.file.projectName)}</span>
+                          <span className="shrink-0 truncate text-[10.5px]" title={item.project}>{projectLabel(t, item.project, item.file.projectName, cachedProjectName(item.project))}</span>
                           <button
                             className="shrink-0 rounded-full border border-border bg-canvas px-2 py-0.5 text-[10.5px] font-semibold text-primary hover:border-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
                             onClick={() => unarchive(item.file.path)}

@@ -42,6 +42,7 @@ import { WorkLinkRow, WorkLinksPanel } from "@/components/workLinks/WorkLinkChip
 import { useWorkLinks, type WorkLinkTarget } from "@/components/workLinks/workLinksContext";
 import { formatConversationHash } from "@/lib/accounts/identity";
 import { workLinkUrl, type ResolvedWorkLinks } from "@/lib/forge/workLinks";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { TASK_COLORS, TASK_PRIORITIES, taskHasOwner, taskPriority, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus, type TaskHold } from "@/lib/tasks/types";
@@ -1100,7 +1101,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
     /* The tick notice's own sheet: the project's seat tick panel, over this
        screen, through the same sheet the seat card opens from its seat sheet. */
     if (name === "tick" && tickNotice) {
-      return <MobileSeatTickSheet project={props.project} projectName={props.projectName ?? props.project} onClose={close} />;
+      return <MobileSeatTickSheet project={props.project} projectName={projectLabel(t, props.project, props.projectName)} onClose={close} />;
     }
     if (name === "links" && linksFor) {
       return (

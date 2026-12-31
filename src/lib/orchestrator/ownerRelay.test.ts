@@ -2294,14 +2294,37 @@ test("a name shared with an unseated project hands over to the seat; several sea
     return { question, wire };
   };
   const privateChat = asked("private", false, "hello");
-  expect(projectQuestionText(privateChat.question, "en", visibleQuestionCandidates(privateChat.wire, privateChat.question)))
+  expect(projectQuestionText(privateChat.question, "en", visibleQuestionCandidates(privateChat.wire, privateChat.question, "en")))
     .toContain("Projects: Twin Board [seat], Twin Board [seat].");
   // A guest chat that never wrote the label hears no project; one that did hears the label without folders.
   const quiet = asked("group", true, "hello");
-  expect(visibleQuestionCandidates(quiet.wire, quiet.question)).toEqual([]);
+  expect(visibleQuestionCandidates(quiet.wire, quiet.question, "en")).toEqual([]);
   expect(projectQuestionText(quiet.question, "en", [])).not.toContain("Twin Board");
   const named = asked("group", true, "Twin Board please");
-  expect(visibleQuestionCandidates(named.wire, named.question)).toEqual(["Twin Board [seat]", "Twin Board [seat]"]);
+  expect(visibleQuestionCandidates(named.wire, named.question, "en")).toEqual(["Twin Board [seat]", "Twin Board [seat]"]);
+});
+
+test("a project question names unnamed projects in the reader's words, never by key", async () => {
+  const { recordProjectRemote } = await import("@/lib/projects/aliases");
+  const { projectQuestionFor, projectQuestionText, visibleQuestionCandidates } = await import("@/lib/externalRelay/ownerProjectQuestion");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const first = `repo-${"a".repeat(32)}`, second = `repo-${"b".repeat(32)}`;
+  // Only their remotes name these two.
+  recordProjectRemote({ project: first, canonicalRemote: "github.com/example-one/lantern-shop" });
+  recordProjectRemote({ project: second, canonicalRemote: "github.com/example-two/lantern-shop" });
+  const sender = actor(undefined, "builder", "claude", true); actor(first); actor(second);
+  const refusal = await refusedForProject(sender, questionChat, { requestId: "keys-only", project: "lantern-shop", code: "ambiguous_project" });
+  expect(refusal.error.split("lantern-shop (repo-")).toHaveLength(3);
+  const wire = questionWire("keys-only", [{ id: "keys-trigger", text: "hello", reply_to: null }], "keys-trigger", { guest: false, type: "private" });
+  const question = projectQuestionFor(readRelayStore().relays[0]!.id, wire)!;
+  for (const [language, unnamed] of [["uk", "Проєкт без назви"], ["ru", "Проект без названия"], ["en", "Unnamed project"]] as const) {
+    expect(visibleQuestionCandidates(wire, question, language)).toEqual(["lantern-shop [seat]", "lantern-shop [seat]"]);
+    // A candidate stored without a name, or by an earlier release under its key.
+    const candidates = ["Unnamed project", second].map(name => ({ name, seat: true, folder: null }));
+    const shown = visibleQuestionCandidates(wire, { candidates }, language);
+    expect(shown).toEqual([`${unnamed} [seat]`, `${unnamed} [seat]`]);
+    expect(projectQuestionText(question, language, shown)).not.toMatch(/repo-[0-9a-f]/u);
+  }
 });
 
 test("a target's project receives an unnamed handoff and a named project overrides it", async () => {

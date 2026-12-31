@@ -620,7 +620,7 @@ function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstr
     case "unknown_project": {
       // The question this turn left lets the owner answer with just the project.
       const question = relayId ? projectQuestionFor(relayId, request) : null;
-      if (question) return ownerAnswer(projectQuestionText(question, language, visibleQuestionCandidates(request, question)), request, owner, [], false, null);
+      if (question) return ownerAnswer(projectQuestionText(question, language, visibleQuestionCandidates(request, question, language)), request, owner, [], false, null);
       if (receipt.code === "unknown_project") return reply({ uk: "Запит не передано. Не вдалося знайти призначеного оркестратора для цього проєкту.",
         ru: "Запрос не передан. Не удалось найти назначенного оркестратора для этого проекта.",
         en: "Handoff failed because Delegatus could not find a designated seat for that project." });

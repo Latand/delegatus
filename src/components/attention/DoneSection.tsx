@@ -5,7 +5,8 @@ import { useCallback, useMemo, useState, type ReactNode } from "react";
 
 import { ImageGalleryProvider, Lightbox, type GalleryImage } from "@/components/feed/Lightbox";
 import { TaskIcon } from "@/components/tasks/TaskIcon";
-import { projectTitle } from "@/lib/displayNames";
+import { cachedProjectName } from "@/lib/client/projectNameCache";
+import { projectLabel } from "@/lib/displayNames";
 import type { DoneItemV1 } from "@/lib/done/types";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 
@@ -225,7 +226,7 @@ export function DoneSection({ items, current, projectNames, surface, place, band
 
   const meta = (item: DoneItemV1): ReactNode => {
     const time = clock(item.at, locale);
-    const project = item.project && item.project !== current ? projectTitle(item.project, projectNames[item.project]) : null;
+    const project = item.project && item.project !== current ? projectLabel(t, item.project, projectNames[item.project], cachedProjectName(item.project)) : null;
     const parts: ReactNode[] = [];
     if (project) parts.push(<span key="project" className="font-semibold">{project}</span>);
     if (item.kind === "pr" && item.refs.pr) {
@@ -381,7 +382,7 @@ export function DoneSection({ items, current, projectNames, surface, place, band
             {members.map((member) => {
               const done = accepted(member);
               const sentence = doneSentence(t, member);
-              const project = member.project && member.project !== current ? projectTitle(member.project, projectNames[member.project]) : null;
+              const project = member.project && member.project !== current ? projectLabel(t, member.project, projectNames[member.project], cachedProjectName(member.project)) : null;
               return (
                 <li key={member.key} className={`flex min-w-0 items-start gap-2 ${phone ? "py-1.5" : "py-1"}`} data-done-member={member.key} data-done-accepted={done ? "" : undefined}>
                   <TaskIcon icon={member.icon} title={sentence} size={phone ? 18 : 14} className="mt-0.5" />

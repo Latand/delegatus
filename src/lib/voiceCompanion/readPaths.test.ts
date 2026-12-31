@@ -456,6 +456,49 @@ test("the current project stays selected when its visible label also names anoth
   } finally { replaceConversationCatalog([]); }
 });
 
+test.each([false, true])("a repository spelling keeps selecting the project in view, whatever name is shown (retained scan %p)", async scanned => {
+  const { persistProjectAliases, recordProjectRemote } = await import("@/lib/projects/aliases");
+  const { registerRetainedProjectCatalog } = await import("@/lib/scanner/retainedProjectCatalog");
+  const [viewed, other] = [`repo-${"a1".repeat(16)}`, `repo-${"b2".repeat(16)}`] as const;
+  recordProjectRemote({ project: viewed, canonicalRemote: "github.com/example-one/widgets" });
+  expect(persistProjectAliases([{ source: viewed, target: viewed, displayName: "Harbor" }, { source: other, target: other, displayName: "Widgets" }])).toBe(true);
+  registerRetainedProjectCatalog(() => scanned ? [{ project: viewed, displayName: "Quarry Notes", projectRoot: "/srv/quarry" }, { project: other, displayName: "Tide Tables" }] : null);
+  try {
+    const paths = createCompanionBoardReadPaths();
+    expect(paths.resolveProject(viewed, "widgets")).toBe(viewed);
+    expect(paths.resolveProject(viewed, "Harbor")).toBe(viewed);
+    expect(paths.resolveProject(other, "Widgets")).toBe(other);
+  } finally { registerRetainedProjectCatalog(() => null); }
+});
+
+test("a stored placeholder still keeps a repository spelling from another project's name", async () => {
+  const { persistProjectAliases, recordProjectRemote } = await import("@/lib/projects/aliases");
+  const { projectHandle, voiceProjectRows } = await import("./projectNames");
+  const [placeholder, other] = [`repo-${"c3".repeat(16)}`, `repo-${"d4".repeat(16)}`] as const;
+  recordProjectRemote({ project: placeholder, canonicalRemote: "github.com/example-one/gadgets" });
+  expect(persistProjectAliases([{ source: placeholder, target: placeholder, displayName: "Unnamed project" }, { source: other, target: other, displayName: "Gadgets" }])).toBe(true);
+  const paths = createCompanionBoardReadPaths();
+  expect(paths.resolveProject(null, "gadgets")).toBe(other);
+  expect(paths.resolveProject(placeholder, "gadgets")).toBe(placeholder);
+  expect(paths.resolveProject(placeholder, "Unnamed project")).toBe(placeholder);
+  expect(voiceProjectRows(paths.projects!(), null, true).find(row => row.handle === projectHandle(placeholder))?.name).toStartWith("Gadgets");
+});
+
+test("the project list reads Legatus for the service seat and leaves its handle and its spellings alone", async () => {
+  const { legatusProjectKey } = await import("@/lib/projects/serviceProject");
+  const { projectHandle, voiceProjectRows } = await import("./projectNames");
+  const project = legatusProjectKey("fixture-install");
+  const at = "2026-10-14T08:00:00Z";
+  saveTasks([{ id: "task-service", project, text: "Service work", status: "inbox", placement: "unplaced", assignments: [], createdAt: at, updatedAt: at }]);
+  const paths = createCompanionBoardReadPaths();
+  const row = voiceProjectRows(paths.projects!(), null, true).find(entry => entry.handle === projectHandle(project));
+  expect(row?.name).toBe("Legatus");
+  expect(JSON.stringify(voiceProjectRows(paths.projects!(), null, true))).not.toContain("legatus:");
+  expect(paths.resolveProject(null, row!.handle)).toBe(project);
+  expect(paths.resolveProject(null, project)).toBe(project);
+  expect(() => paths.resolveProject(null, "Legatus")).toThrow("PROJECT_REFUSED");
+});
+
 test("a 40 MiB seat with old messages stops within 2 MiB under its named loop operation", async () => {
   const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
   const { viewerLoopMonitor } = await import("@/lib/viewerLoopMonitor");

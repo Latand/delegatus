@@ -28,7 +28,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
 import { seatTickSettingsAnswer, type SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
-import { seatRecoveryAlarmView } from "@/lib/monitor/seatRecoveryAlarmRead";
+import { seatAlarmProjectName, seatRecoveryAlarmView } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import type { SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 
@@ -131,6 +131,8 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
     if (!(error instanceof ProjectNameRefusal)) throw error;
     if (error.details.code !== "unknown_project") return NextResponse.json({ error: error.message, ...error.details }, { status: 400 });
   }
+  const resolvedName = displayName;
+  displayName = seatAlarmProjectName(project, () => resolvedName);
   const home = process.env.HOME?.trim() || os.homedir();
   /* ONE read of the seat record for the whole answer. Every part of it — this
      project's seat, the seats that held it before, and the conversations every
