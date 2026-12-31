@@ -1022,3 +1022,32 @@ test("seat inbox revocation composes with channel, owner and epoch reconciliatio
   expect(runtime.delivered).toHaveLength(0);
   expect(runtime.successor!.delivered).toHaveLength(2);
 }, { pauseDeliveryQueue: true }));
+
+for (const revoke of [false, true]) test("linked Legatus rechecks the original link before a queued turn, revoked=" + revoke, async () => fixture(async (runtime, ports) => {
+  const { writePeers, sha } = await import("@/lib/links/state");
+  const project = ensureLegatusProject();
+  designate(runtime, false, project);
+  const install = ["11223344", "5566", "4777", "8899", "000000000033"].join("-");
+  const peer = { id: install, install, label: "Other", grantId: "grant-one", token: "fixture", state: "active" as const,
+    lastCall: Date.parse(AT), error: null, url: "http://127.0.0.1:1", store: "fixture" };
+  writePeers({ v: 1, peers: [peer] });
+  const linkedSeat = { project: "legatus", decisionScope: "foreign-only" as const, installationLabel: peer.label,
+    connectionId: sha("peer:" + install + ":" + peer.grantId),
+    source: { installationId: install, seatEpoch: 1, seatId: "0123456789abcdef" } };
+  const origin: MessageOrigin = { kind: "agent", role: "legatus", project: "Legatus on Other", linkedSeat };
+  const sent = await ports.enqueue({ conversationId: runtime.conversationId, path: runtime.artifactPath, clientMessageId: "peer:fixture:waiting",
+    text: "Wait for the next turn", policy: "queue", origin, images: [] });
+  if (!sent?.ok) throw new Error("fixture admission failed");
+  const operation = sent.operationId;
+  await waitFor(() => readDeliveryProgress([operation]).get(operation)?.waitReason === "awaiting-turn", 2000);
+  expect(legatusDispatchAllowed(operation, origin, runtime.conversationId)).toBe(true);
+  if (revoke) writePeers({ v: 1, peers: [{ ...peer, grantId: "replacement" }] });
+  await runtime.holdTurn!(false);
+  if (revoke) {
+    await waitFor(() => runtime.journal.operationResult(operation)?.receipt.status === "failed", 2000);
+    expect(runtime.delivered).toHaveLength(0);
+  } else {
+    await runtime.waitForDelivery(runtime.conversationId, 1);
+    expect(runtime.delivered[0]!.text).toBe("Wait for the next turn");
+  }
+}));

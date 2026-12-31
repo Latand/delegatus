@@ -1,7 +1,7 @@
+import { mainLegatusSeat } from "@/lib/monitor/legatusRelay";
 import { hasRequesterRelayCustody } from "@/lib/externalRelay/ownerAuthority";
 import { queueLegatusMessage, SeatAgendaRefusal } from "@/lib/monitor/seatAgenda";
 import { deliverLegatusSeatMessage } from "@/app/api/conversation-host/legatusSeatMessage";
-import { mainLegatusSeat } from "@/lib/links/seatMessageDelivery";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";

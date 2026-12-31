@@ -196,7 +196,8 @@ test("direct Legatus binds the install, recovers verbatim text after a lost resp
   const legatus = "conversation_fixture_main_legatus";
   const seat = { project: ensureLegatusProject(), conversationId: legatus, clientRequestId: "direct-legatus", now: "2026-12-02T00:00:00.000Z" };
   beginOrchestratorSeatIntent({ ...seat, mandate: "Coordinate", mode: "existing" });
-  expect(completeOrchestratorSeatIntent({ ...seat, path: null }).kind).toBe("activated");
+  const result = completeOrchestratorSeatIntent({ ...seat, path: null });
+  if (result.kind !== "activated") throw new Error("fixture seat activation failed");
   const who = { ...domain,
     callerAttribution: () => ({ kind: "agent", conversationId: legatus, role: "legatus" }),
     attentionAuthority: () => ({ kind: "worker", conversationId: legatus }),
@@ -205,7 +206,7 @@ test("direct Legatus binds the install, recovers verbatim text after a lost resp
   const control = { post: async (_path: string, body: Record<string, unknown>) => {
     posts.push(body);
     const link = resolveSeatMessageMachine(String(body.machine), String(body.project))!;
-    queueSeatMessage(link, String(body.project), String(body.text), legatus, String(body.clientMessageId));
+    queueSeatMessage(link, String(body.project), String(body.text), legatus, String(body.clientMessageId), undefined, result.seat.seatEpoch);
     throw new McpDispatchUncertainError("fixture lost reply");
   } };
   const receipts = new MemoryMcpReceiptStore();

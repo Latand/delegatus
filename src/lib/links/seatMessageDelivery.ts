@@ -2,21 +2,13 @@ import { dispatchConversationMessage } from "@/lib/conversation/messageDispatch"
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { agentRegistry } from "@/lib/agent/registry";
 import { deliverConversationMessage } from "@/lib/delivery";
-import { relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
-import { currentLegatusSeat, legatusConversationPrincipal, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { mainLegatusSeat } from "@/lib/monitor/legatusRelay";
+import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
 import { linkedSeatRelayMessageText } from "@/lib/orchestrator/relayText";
 import type { LinkedSeatOrigin } from "@/lib/runtime/messageOrigin";
 import { sendReceiptFor } from "@/lib/runtime/sendSettlement";
 import { enqueueStructuredMessage, type StructuredMessageRequest, type StructuredMessageResult } from "@/lib/runtime/structuredMessageDelivery";
-
-/** A link spans the whole installation. Both the designation and an
- * adopted conversation must be unrestricted, including at final admission. */
-export function mainLegatusSeat(conversationId: string | null) {
-  const seat = currentLegatusSeat(conversationId);
-  return conversationId && seat?.state === "active" && !seat.workspace
-    && !legatusConversationPrincipal(seat) && relayRunPrincipal(conversationId) === null ? seat : null;
-}
 
 /** A peer's legal presentation labels can exceed the durable origin grammar.
  * Freeze one marker-safe author for both the prelude and recovery binding. */
@@ -44,9 +36,9 @@ export function setLinkedSeatEnqueueForTests(value: Enqueue | null): void { enqu
 export async function deliverLinkedSeatMessage(project: string, text: string, author: string, linkedSeat: LinkedSeatOrigin, clientMessageId: string, admissionGuard: () => void): Promise<{
   st: "accepted" | "refused" | "retry"; code?: string; operationId?: string;
 }> {
-  const payload = { text: linkedSeatRelayMessageText(text, author, linkedSeat),
-    origin: { kind: "agent" as const, role: "orchestrator", project: author, linkedSeat } };
   const legatus = project === "legatus";
+  const payload = { text: linkedSeatRelayMessageText(text, author, linkedSeat),
+    origin: { kind: "agent" as const, role: legatus ? "legatus" : "orchestrator", project: author, linkedSeat } };
   const target = legatus ? localLegatusProject() : project;
   if (!target) return { st: "refused", code: "legatus_not_designated" };
   const admitted = resolveOrchestratorRelay(target, undefined, payload, text, clientMessageId);

@@ -1,8 +1,7 @@
-import { relayBinding } from "@/lib/monitor/legatusRelay";
+import { mainLegatusSeat, relayBinding } from "@/lib/monitor/legatusRelay";
 import { readSeatText } from "@/lib/orchestrator/seatText";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
-import { mainLegatusSeat } from "@/lib/links/seatMessageDelivery";
 import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
@@ -9747,7 +9746,7 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   const legatus = attribution.via ? null : currentLegatusSeat(attribution.conversationId);
   if (text(args.machine) && isLinkedLegatusTarget(text(args.project))) {
     if (!legatus || !namesLegatus(text(args.project)) || !mainLegatusSeat(attribution.conversationId)) refuseLinkedLegatus();
-    if (args.urgent === true) refuseLegatusRemoteSeat();
+    if (args.urgent === true) throw new McpToolRefusal("Urgent delivery is available only for local project seats.", { code: "orchestrator_relay_refused", outcome: "not-executed" });
     assertLinkedSeatRecipient(args);
     const link = forRecovery ? null : resolveRemoteSeatMachine(text(args.machine), "legatus", dependencies);
     const downstreamKey = orchestratorSendDownstreamKey(requestId(args));
@@ -9821,8 +9820,8 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
 }
 
 function linkedMessageBody(payload: { text: string; origin?: { role?: string } }) {
-  // Only a project seat binding adds a local wrapper around the original words.
-  return payload.origin?.role === "orchestrator" ? splitRelayMessageText(payload.text)?.body ?? payload.text : payload.text;
+  // A direct Legatus binding preserves every word, including a quoted prelude.
+  return payload.origin?.role === "legatus" ? payload.text : splitRelayMessageText(payload.text)?.body ?? payload.text;
 }
 
 function refuseLinkedLegatus(): never {

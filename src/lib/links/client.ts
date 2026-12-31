@@ -199,7 +199,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
     let tp: TelegramPublicationPart = { v: 1 };
     let publicationCalls = 0;
     // Each sync confirms the current lists before exporting queued words.
-    let messagesAgreed = false;
+    let messagesAgreed = false, legatus = false;
     for (let calls = 0; calls < MAX_SYNC_CALLS; calls++) {
       stillLinked();
       // A prior delivery can wait for the runtime host. Build every wire part
@@ -232,7 +232,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       const outboundAgents = linked.size && agentCapable.has(id) ? await agentPart(`peer:${id}`, agentState.pushed, linked, agentState.pushOffset) : null;
       const ownStore = await linkStoreStep("own-store", ownBoardStoreId);
       const seatExchange: ReturnType<typeof seatMessagesPart> = messagesAgreed && !send && remoteTotal === null
-        ? await linkStoreStep("seat-part", () => { stillLinked(); return seatMessagesPart(linkedPeer("peer", id)); })
+        ? await linkStoreStep("seat-part", () => { stillLinked(); return seatMessagesPart(linkedPeer("peer", id), legatus); })
         : { sm: { v: 1 } };
       const { sm } = seatExchange;
       stillLinked();
@@ -279,7 +279,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       if (answer.body.tp !== undefined && !validTelegramPublicationPart(answer.body.tp)) throw new LinkError("malformed", "tp");
 
       if (answer.body.sm !== undefined && !validSeatMessagePart(answer.body.sm)) throw new LinkError("malformed", "sm");
-      const legatus = supportsLinkedLegatus(answer.body.taskWireVersion);
+      legatus = supportsLinkedLegatus(answer.body.taskWireVersion);
       const messages = answer.body.sm as SeatMessagePart | undefined;
       await linkStoreStep("seat-capability", () => { stillLinked(); recordSeatMessages(`peer:${id}`, messages !== undefined, legatus); });
       if (messages !== undefined) {

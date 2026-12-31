@@ -7,7 +7,7 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import type { LinkedSeatOrigin } from "@/lib/runtime/messageOrigin";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature } from "@/lib/state/sqliteStateStore";
 import { peerSeatMessages, peerLegatusMessages, wasSeatLinkRevoked } from "./boardLinks";
-import { linkedContext, type LinkedPeer } from "./linked";
+import { linkedContext, seatMessageConnection as connection, type LinkedPeer } from "./linked";
 import { grantRows, peerRows } from "./protocol";
 import { readSelf } from "./self";
 import { sha, sharedProjects } from "./state";
@@ -124,8 +124,8 @@ export function seatMessageMachineAddress(link: LinkedPeer): string {
 function messageProject(project: string) {
   return project === "legatus" ? project : canonicalProject(project);
 }
-function canOffer(link: LinkedPeer, p: string) {
-  return p === "legatus" ? peerLegatusMessages(link.key) : link.projects.has(p);
+function canOffer(link: LinkedPeer, p: string, negotiated = true) {
+  return p === "legatus" ? negotiated && peerLegatusMessages(link.key) : link.projects.has(p);
 }
 function receiptScope(row: Row) {
   return row.p === "legatus" ? LINKED_LEGATUS_RECEIPT_SCOPE : LINKED_SEAT_RECEIPT_SCOPE;
@@ -140,6 +140,7 @@ export function queueSeatMessage(link: LinkedPeer, project: string, text: string
   const digest = sha(JSON.stringify({ p, k, t: text }));
   const installationId = seatEpoch === undefined ? undefined : readSelf()?.installId;
   const sender = readSeatMessageAuthor({ installationId, seatEpoch });
+  if (p === "legatus" && !sender) refuse("orchestrator_relay_refused", "The sending Legatus identity is unavailable.");
   const opened = collection(true)!;
   return opened.boundedPatch(2, tx => {
     const prior = tx.get(key);
@@ -199,9 +200,6 @@ export function recoverSeatMessage(install: string, clientMessageId: string, req
   });
 }
 
-function connection(link: LinkedPeer): string {
-  return link.side === "grant" ? link.key : `${link.key}:${peerRows().find(peer => peer.id === link.id)?.grantId ?? "missing"}`;
-}
 export function seatMessageReceipt(operationId: string) {
   const row = rows().find(row => row.dir === "out" && `seatmsg_${row.id}` === operationId);
   if (!row) return null;
@@ -258,19 +256,21 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
       });
       continue;
     }
-    const malformed = !validMessage(message, link.projects, legatus);
+    const sender = OBJECT(authors) && Object.hasOwn(authors, message.id) ? readSeatMessageAuthor(authors[message.id]) : undefined;
+    const verified = sender && sender.installationId === link.install && sender.installationId !== self;
+    const malformed = !validMessage(message, link.projects, legatus) || (message.p === "legatus" && !verified);
     const code = malformed ? "malformed" : Date.now() - message.at > 30 * DAY ? "expired" : message.at > Date.now() + 3_600_000 ? "malformed" : null;
     const display = message.p === "legatus" ? "Legatus" : sharedProjects().find(project => project.key === message.p)?.name ?? "";
-    const sender = OBJECT(authors) && Object.hasOwn(authors, message.id) ? readSeatMessageAuthor(authors[message.id]) : undefined;
+    const connectionKey = connection(link);
     const installationLabel = linkedSeatMessageLabel(link.label, "Linked machine");
     const linkedSeat: LinkedSeatOrigin = {
       project: message.p, installationLabel, decisionScope: "foreign-only",
-      ...(sender && sender.installationId === link.install && sender.installationId !== self
-        ? { source: { ...sender, seatId: message.k } } : {}),
+      ...(message.p === "legatus" ? { connectionId: sha(connectionKey) } : {}),
+      ...(verified ? { source: { ...sender, seatId: message.k } } : {}),
     };
     collection(true)!.boundedPatch(2, tx => {
       if (tx.get(key)) return;
-      tx.put({ key, dir: "in", id: message.id, link: link.install, connection: connection(link), p: malformed ? "" : message.p, at: malformed ? Date.now() : message.at,
+      tx.put({ key, dir: "in", id: message.id, link: link.install, connection: connectionKey, p: malformed ? "" : message.p, at: malformed ? Date.now() : message.at,
         k: malformed ? "" : message.k, receivedAt: Date.now(), digest: sha(JSON.stringify(message)),
         ...(code ? { st: "refused", code, ackPending: true } : {
           st: "received", t: message.t, prelude: linkedSeatAuthor(display, installationLabel), linkedSeat,
@@ -289,10 +289,12 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
   return moved;
 }
 
-export function seatMessagesPart(link: LinkedPeer | null): SeatMessageExchange {
+// Keep the request's negotiation even if another exchange updates the stored
+// capability while this one waits for the recipient.
+export function seatMessagesPart(link: LinkedPeer | null, legatus = false): SeatMessageExchange {
   if (!link || !peerSeatMessages(link.key)) return { sm: { v: 1 } };
   const all = rows();
-  const candidates = all.filter(row => row.dir === "out" && row.link === link.install && row.connection === connection(link) && row.st !== "not-delivered" && !row.ack && canOffer(link, row.p) && Date.now() - row.at <= 30 * DAY)
+  const candidates = all.filter(row => row.dir === "out" && row.link === link.install && row.connection === connection(link) && row.st !== "not-delivered" && !row.ack && canOffer(link, row.p, legatus) && Date.now() - row.at <= 30 * DAY)
     .sort((a, b) => a.at - b.at).slice(0, 10);
   const pending: Row[] = [];
   const out: SeatMessage[] = [];

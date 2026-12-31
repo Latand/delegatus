@@ -21,7 +21,7 @@ export const LINKED_LEGATUS_REFUSAL = {
 /** The cross-installation exception is confined to the two main Legatus seats. */
 export const LEGATUS_REMOTE_SEAT_REFUSAL = {
   code: "orchestrator_relay_refused",
-  message: "Only the main Legatus can send to another machine, using project \"legatus\". To reach a seat on another machine, send the message without machine to the local seat of the shared project and ask it to relay it to that machine; the local seat can relay over the link.",
+  message: "The main Legatus can address a linked Legatus using project \"legatus\". To reach a remote project seat, send the message without machine to the local seat of the shared project and ask it to relay over the link.",
 } as const;
 
 export const LINKED_RECIPIENT_REFUSAL = {

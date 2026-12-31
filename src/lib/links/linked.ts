@@ -71,6 +71,11 @@ export function linkedPeer(side: "peer" | "grant", id: string): LinkedPeer | nul
   return linkedContext().links.find((link) => link.side === side && link.id === id) ?? null;
 }
 
+/** A new pairing with the same installation cannot inherit pending words. */
+export function seatMessageConnection(link: LinkedPeer): string {
+  return link.side === "grant" ? link.key : `${link.key}:${readPeers().peers.find(peer => peer.id === link.id)?.grantId ?? "missing"}`;
+}
+
 /** M.4: absent means this machine. */
 export function runsHere(task: Pick<BoardTask, "machine">, context: LinkedContext = linkedContext()): boolean {
   return !task.machine || task.machine === context.self?.id;

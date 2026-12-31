@@ -2,6 +2,7 @@ import { exchangeTelegramPublications, telegramPublicationAvailable } from "@/li
 import { NextRequest, NextResponse } from "next/server";
 
 import { authorizePeer, incomingSync, markGrantSync, pairIncoming, probePair, revokeGrant, sharedDigest } from "@/lib/links/protocol";
+import { supportsLinkedLegatus } from "@/lib/links/taskWire";
 import { drainSeatMessages, seatMessagesPart, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { linkedPeer } from "@/lib/links/linked";
 import { readSelf } from "@/lib/links/self";
@@ -120,7 +121,7 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
         let waited = false;
         const seatExchange = result.agreed ? await linkStoreStep("seat-part", () => {
           const live = linkedPeer("grant", current.id);
-          return seatMessagesPart(live?.install === freshLink.install ? live : null);
+          return seatMessagesPart(live?.install === freshLink.install ? live : null, supportsLinkedLegatus(body.taskWireVersion));
         }, () => { waited = true; }) : { sm: { v: 1 } };
         Object.assign(result.body, seatExchange);
         // A wait for the store yields: the answer leaves only while the grant

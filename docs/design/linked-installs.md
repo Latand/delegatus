@@ -2689,9 +2689,11 @@ Only the installation's designated, unrestricted Legatus can call
 `send_message_to_orchestrator` with `project: "legatus"` and a linked
 `machine`. No project sharing is required. The receiver resolves its own
 main Legatus at delivery and checks the link and designation at admission.
-The authenticated link supplies the machine name. The origin remains a
-linked agent with foreign-only decisions, including when the words quote
-an operator. This grants no board access or local authority. An unavailable
+The authenticated link supplies the machine name. The receiver records
+the agent role `legatus` and a digest of the local connection. A queued
+turn or redirect checks that same connection and the current main Legatus
+again before dispatch. A new pairing cannot revive the old message.
+Quoted decisions remain foreign, including when the words quote an operator. This grants no board access or local authority. An unavailable
 machine can catch up on the next sync. A missing main Legatus returns
 `legatus_not_designated` through `message_receipt`.
 

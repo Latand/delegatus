@@ -662,7 +662,7 @@ test("direct Legatus peers answer without sharing, freeze foreign authorship and
   for (const [base, peer, outgoing] of [[a, second, sent], [b, first, answer]] as const) {
     const rows = await linkedDeliveries(base);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.command.origin).toMatchObject({ kind: "agent", project: "Legatus on " + peer.label,
+    expect(rows[0]!.command.origin).toMatchObject({ kind: "agent", role: "legatus", project: "Legatus on " + peer.label,
       linkedSeat: { project: "legatus", installationLabel: peer.label, decisionScope: "foreign-only",
         source: { installationId: peer.installId, seatEpoch: source.body.seatEpoch } } });
     expect(rows[0]!.command.origin).not.toHaveProperty("conversationId");
@@ -671,6 +671,11 @@ test("direct Legatus peers answer without sharing, freeze foreign authorship and
     expect(await receiptFor(base, outgoing)).toMatchObject({ state: "accepted", recipient: "remote-legatus" });
   }
   expect((await linkedDeliveries(b))[0]!.text.endsWith(extra.text)).toBe(true);
+  await request(a, "/test/seat-author-install?id=" + second.installId);
+  const forged = await send(a, "forged-source");
+  await sync(a, id);
+  expect(await receiptFor(a, forged)).toMatchObject({ state: "refused", code: "malformed" });
+  expect(await linkedDeliveries(b)).toHaveLength(1);
 }, 30_000);
 
 test("direct Legatus queues through an outage and follows the next designation before admission", async () => {
@@ -690,6 +695,25 @@ test("direct Legatus queues through an outage and follows the next designation b
   await request(b, "/test/seat-delivery?mode=reset");
   await sync(a, id);
   expect(await linkedDeliveries(b)).toMatchObject([{ conversationId: next.body.conversationId }]);
+  expect(await receiptFor(a, sent)).toMatchObject({ state: "accepted" });
+}, 30_000);
+
+test("direct Legatus recovers the original admission after a crash and rotation", async () => {
+  const { a, b, id, designate, send, right } = await legatusPair("admission");
+  await designate(a);
+  await designate(b);
+  const sent = await send(a, "admitted");
+  expect(sent.status).toBe(200);
+  await request(b, "/test/seat-crash?point=after");
+  expect((await request(a, "/api/links/peers/" + id, "POST")).status).toBe(409);
+  await stopInstall(b);
+  expect(await install(right)).toBe(b);
+  const before = await linkedDeliveries(b);
+  expect(before).toHaveLength(1);
+  expect((await designate(b)).body.conversationId).not.toBe(before[0]!.conversationId);
+  await sync(a, id);
+  await sync(a, id);
+  expect(await linkedDeliveries(b)).toEqual(before);
   expect(await receiptFor(a, sent)).toMatchObject({ state: "accepted" });
 }, 30_000);
 

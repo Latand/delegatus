@@ -150,6 +150,21 @@ test("a downgraded peer ends queued scheduling and reports uncertainty without l
   expect(seatMessageReceipt(queued.operationId)?.state).toBe("not-delivered");
 });
 
+test("both addresses share one backlog and a downgrade suppresses only Legatus rows", () => {
+  recordSeatMessages(link.key, true, true);
+  const direct = queueSeatMessage(link, "legatus", "Wait.", "main", "direct", undefined, 7);
+  expect(seatMessagesPart(link, false).sm.out).toBeUndefined();
+  recordSeatMessages(link.key, true);
+  expect(messagesPending(link.id)).toBe(false);
+  expect(seatMessagesPart(link, true).sm.out).toBeUndefined();
+  expect(() => resolveSeatMessageMachine(link.install, "legatus")).toThrow("Update Delegatus");
+  for (let n = 0; n < 19; n++) queueSeatMessage(link, project.project, "Wait.", "fixture-seat", "project-" + n);
+  expect(seatMessagesPart(link).sm.out?.map(row => row.p)).toEqual(Array(10).fill(project.project));
+  recordSeatMessages(link.key, true, true);
+  expect(() => queueSeatMessage(link, "legatus", "More.", "main", "overflow", undefined, 7)).toThrow("20 messages");
+  expect(seatMessageReceipt(direct.operationId)?.state).toBe("queued");
+});
+
 test("backlog, changed words under one key, and reserved metadata are plain refusals", () => {
   queueSeatMessage(link, project.project, "One message.", "fixture-seat", "same-key");
   expect(() => queueSeatMessage(link, project.project, "Changed message.", "fixture-seat", "same-key")).toThrow("does not match");
