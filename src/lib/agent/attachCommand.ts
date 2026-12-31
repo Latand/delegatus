@@ -90,7 +90,12 @@ export interface AttachLaunchProfile {
   mcpServers?: readonly string[];
 }
 
+function changedDuringAttach(): AttachResolution {
+  return { ok: false, status: 409, error: "The conversation changed while preparing the command. Try again." };
+}
+
 export interface AttachResolverDeps {
+  migrationHeld?: () => boolean;
   files: FileEntry[];
   resumeSpecFor: (root: string, path: string, options?: ResumeSpecOptions) => ResumeSpec | null | Promise<ResumeSpec | null>;
   accountIdForPath: (path: string) => string;
@@ -136,6 +141,7 @@ export async function resolveAttachCommand(path: string, deps: AttachResolverDep
   if (profile?.startContext?.clean) return cleanAttachRefusal();
   const effectiveCwd = profile?.cwd || target.entry.cwd || entry.cwd || null;
   const accountId = deps.accountIdForPath(target.entry.path);
+  const profileBefore = JSON.stringify(profile);
   const spec = await deps.resumeSpecFor(target.entry.root, target.entry.path, {
     ...(target.entry.engine === "codex" && (profile?.omitSkillsInstructions === true || sessionOriginFor({
       agentRole: target.entry.durableLineage?.role,
@@ -162,6 +168,8 @@ export async function resolveAttachCommand(path: string, deps: AttachResolverDep
        binary must resolve as the host sees it, never the container shim. */
     hostTerminal: true,
   });
+  if (deps.migrationHeld?.() || deps.accountIdForPath(target.entry.path) !== accountId
+    || JSON.stringify(deps.launchProfileForPath?.(target.entry.path) ?? null) !== profileBefore) return changedDuringAttach();
   if (!spec) return { ok: false, error: "this conversation cannot be attached", status: 409 };
 
   return {
@@ -194,6 +202,7 @@ export interface LaunchAttachReceipt {
 }
 
 export interface LaunchAttachDeps {
+  launchCurrent?: () => boolean;
   receipt: LaunchAttachReceipt | null;
   materializationFence: Pick<IdentityMaterializationFence, "allowsReceipt">;
   /** The conversation's transcript path when it is already in the scan. */
@@ -224,7 +233,8 @@ export async function resolveLaunchAttachCommand(deps: LaunchAttachDeps): Promis
   if (receipt.launchProfile.startContext?.clean) return cleanAttachRefusal();
   if (deps.materializedPath) {
     const byPath = await deps.resolveByPath(deps.materializedPath);
-    if (byPath.ok) return byPath;
+    if (deps.launchCurrent && !deps.launchCurrent()) return changedDuringAttach();
+    if (byPath.ok || byPath.status === 409) return byPath;
     /* A transient path-resolution miss (scan lag) falls through to the durable
        receipt composition below rather than surfacing the path error. */
   }
@@ -252,6 +262,9 @@ export async function resolveLaunchAttachCommand(deps: LaunchAttachDeps): Promis
     /* Destined for the operator's own shell, same as the path flow above. */
     hostTerminal: true,
   });
+  if ((deps.launchCurrent && !deps.launchCurrent()) || deps.homeForAccount(receipt.engine, receipt.accountId!) !== home) {
+    return changedDuringAttach();
+  }
   if (!spec) return { ok: false, error: "this launch cannot be attached", status: 409 };
   return {
     ok: true,

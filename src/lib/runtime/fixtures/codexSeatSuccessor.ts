@@ -144,6 +144,7 @@ async function accept(message: JsonObject): Promise<void> {
     respond(message.id, {
       thread: {
         id: threadId,
+        cwd: params?.cwd,
         path: transcriptPath,
         turns: [],
         status: { type: "idle", activeFlags: [] },

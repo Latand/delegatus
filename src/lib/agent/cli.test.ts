@@ -611,7 +611,7 @@ test("fresh and resumed Codex recover project servers through config/read after 
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.rmSync(path.join(home, "config.toml"), { force: true });
   fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd } }) + "\n");
-  mcpProbe(binary, 'console.error("Error: failed to load config private-value"); process.exit(9)', { viewer: {}, project: {}, "other.one": {}, "other.two": {} });
+  mcpProbe(binary, 'console.error("Error: failed to load config private-value"); process.exit(9)', { viewer: {}, project: {}, "other.one": { command: "private-program" }, "other.two": { url: "private-address" } });
   const warnings = spyOn(console, "warn").mockImplementation(() => {});
   const previousBinary = process.env.LLV_CODEX_BINARY;
   process.env.LLV_CODEX_BINARY = binary;
@@ -621,7 +621,9 @@ test("fresh and resumed Codex recover project servers through config/read after 
       await resumeSpecFor("codex-sessions", transcript, options)]) {
       expect(spec?.command).toContain("mcp_servers.viewer.enabled=true");
       expect(spec?.command).toContain("mcp_servers.project.enabled=false");
-      expect(spec?.command).toContain('mcp_servers={"other.one"={enabled=false},"other.two"={enabled=false}}');
+      expect(spec?.command).toContain('mcp_servers={"other.one"={enabled=false,command="false"},"other.two"={enabled=false,url="http://127.0.0.1:1"}}');
+      expect(spec?.command).not.toContain("private-program");
+      expect(spec?.command).not.toContain("private-address");
     }
     for (const directory of [cwd, SANDBOX]) {
       const resumed = await resumeSpecFor("codex-sessions", transcript, { ...options, cwd: directory });

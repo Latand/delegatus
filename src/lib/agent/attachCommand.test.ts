@@ -401,6 +401,27 @@ test("issue 663: a conversation with no registry profile still composes from the
   expect(seen[0]).toMatchObject({ cwd: "/scanned/dir", model: "sonnet", effort: "high" });
 });
 
+test("a changed profile or launch while probing cannot return a stale terminal command", async () => {
+  const profile = { cwd: WORKTREE, mcpServers: ["viewer", "telegram"] };
+  const entry = file({ engine: "codex" });
+  const result = await resolveAttachCommand(entry.path, deps([entry], {
+    launchProfileForPath: () => profile,
+    resumeSpecFor: async () => { profile.mcpServers.pop(); return spec(); },
+  }));
+  expect(result).toMatchObject({ ok: false, status: 409 });
+  let current = true;
+  const launch = launchDeps({
+    launchCurrent: () => current,
+    resumeSpecForSession: async () => { current = false; return spec(); },
+  });
+  expect(await resolveLaunchAttachCommand(launch)).toMatchObject({ ok: false, status: 409 });
+  current = true;
+  expect(await resolveLaunchAttachCommand({ ...launch, materializedPath: entry.path,
+    resolveByPath: async () => { current = false; return { ok: false, status: 404, error: "missing" }; },
+    resumeSpecForSession: () => { throw new Error("stale receipt"); },
+  })).toMatchObject({ ok: false, status: 409 });
+});
+
 test("a terminal command cannot reopen a clean conversation with account instructions", async () => {
   const startContext = { clean: true };
   const entry = file();

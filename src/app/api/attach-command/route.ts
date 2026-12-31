@@ -81,6 +81,15 @@ async function resolveLaunchPath(launchId: string, files: FileEntry[]): Promise<
      transcript-path flow compose the same command (#663). */
   const liveProfile = conversation?.generations.at(-1)?.launchProfile ?? null;
   return jsonFor(await resolveLaunchAttachCommand({
+    launchCurrent: () => {
+      if (!receipt) return false;
+      const current = registry.spawnReceipt(launchId);
+      const owner = registry.conversation(receipt.conversationId);
+      return !!current && current.conversationId === receipt.conversationId && current.accountId === receipt.accountId
+        && current.key?.sessionId === receipt.key?.sessionId && current.state === receipt.state
+        && (!owner || deliveryFence(owner) !== "held")
+        && JSON.stringify(owner?.generations.at(-1)) === JSON.stringify(conversation?.generations.at(-1));
+    },
     receipt: receipt
       ? {
         ...receipt,
@@ -166,6 +175,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachComman
       }
     }
     const resolution = await resolveAttachCommand(path, {
+      migrationHeld: () => [...fencePaths].some(candidate => {
+        const owner = registry.conversationForPath(candidate);
+        return owner && deliveryFence(owner) === "held";
+      }),
       files,
       resumeSpecFor,
       accountIdForPath: registryFirstAccountIdForPath,

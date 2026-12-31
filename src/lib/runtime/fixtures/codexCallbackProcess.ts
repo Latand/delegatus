@@ -76,7 +76,7 @@ if (mode === "engine-socket") {
           break;
         }
         case "thread/resume": {
-          if (Object.keys(message.params).some(key => key !== "threadId" && key !== "config")) throw new Error("reconnect changed the existing thread policy");
+          if (Object.keys(message.params).some(key => key !== "threadId" && key !== "cwd" && key !== "config")) throw new Error("reconnect changed the existing thread policy");
           const restored = message.params.config?.mcp_servers?.viewer;
           if (!restored?.env?.LLV_STATE_DIR || !restored.env_vars?.includes("LLV_SPAWN_CAPABILITY")) throw new Error("reconnect lost Viewer MCP installation or caller binding");
           if (Object.keys(message.params.config).some(key => key !== "mcp_servers")
@@ -87,7 +87,7 @@ if (mode === "engine-socket") {
             send(request); send(request); // Native reconnect can replay more than once.
           };
           if (config.replayFirst) replay();
-          reply({ thread: { id: thread, path: null, turns: [], status: { type: "idle" } } });
+          reply({ thread: { id: thread, cwd: message.params.cwd, path: null, turns: [], status: { type: "idle" } } });
           if (!config.replayFirst) replay();
           break;
         }
@@ -134,7 +134,7 @@ if (mode === "engine-socket") {
           if (message.method === "thread/resume") thread = message.params.threadId;
           if (mode === "engine-mcp" && delivery) batch = [];
           // The same unfinished turn continues across the producer's hard stop.
-          reply({ thread: { id: thread, path: null,
+          reply({ thread: { id: thread, cwd: message.params.cwd, path: null,
             turns: mode === "engine-mcp" ? [{ id: "mcp-turn", status: "inProgress", items: [] }] : [],
             status: { type: mode === "engine-mcp" ? "active" : "idle" } } });
           if (mode === "engine-mcp") {

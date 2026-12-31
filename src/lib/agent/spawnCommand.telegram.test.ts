@@ -476,7 +476,7 @@ class CodexProtocolCapture extends EventEmitter {
           /* A resumed thread goes on to its first turn, so what the host adds
              to its history on the way there is captured too. */
           if (message.method === "thread/resume" && this.resumes) {
-            this.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { thread: { id: message.params?.threadId, path: null, turns: [] } } }) + "\n");
+            this.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { thread: { id: message.params?.threadId, cwd: message.params?.cwd, path: null, turns: [] } } }) + "\n");
             continue;
           }
           stop();

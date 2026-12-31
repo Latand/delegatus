@@ -187,7 +187,7 @@ ${kind !== "adoption" ? "sys.exit(0)" : `for line in sys.stdin:
     if method == "initialize": result={"userAgent":"fixture"}
     elif method == "account/read": result={"account":{"type":"chatgpt","planType":"pro"},"requiresOpenaiAuth":False}
     elif method == "config/read": result={"config":{"mcp_servers":{},"features":{}}}
-    elif method == "thread/resume": result={"thread":{"id":"fallback-fixture","turns":[]}}
+    elif method == "thread/resume": result={"thread":{"id":"fallback-fixture","cwd":rpc["params"]["cwd"],"turns":[]}}
     elif method == "mcpServerStatus/list": result={"data":[{"name":"viewer","tools":{"stage_report":{}}}],"nextCursor":None}
     elif method in ("model/list","thread/queue/list","thread/turns/list"): result={"data":[],"nextCursor":None}
     print(json.dumps({"jsonrpc":"2.0","id":rpc["id"],"result":result}),flush=True)`}

@@ -850,7 +850,8 @@ test.each([false, true])(`socket resume restores the delegated skills decision (
       readProtocolVersion: () => "0.162.1", spawnProcess: fakeSpawn(server), eventStore: new MemoryEventStore() });
     const params = server.requests.find(request => request.method === "thread/resume")!.params as Record<string, unknown>;
     const config = params.config as Record<string, unknown> | undefined;
-    expect(Object.keys(params).sort()).toEqual(stdioViewer || omitSkillsInstructions ? ["config", "threadId"] : ["threadId"]);
+    expect(params.cwd).toBe("/repo");
+    expect(Object.keys(params).sort()).toEqual(stdioViewer || omitSkillsInstructions ? ["config", "cwd", "threadId"] : ["cwd", "threadId"]);
     expect(Object.keys(config ?? {}).sort()).toEqual([
       ...(stdioViewer ? ["mcp_servers"] : []), ...(omitSkillsInstructions ? ["skills"] : []),
     ]);

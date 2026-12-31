@@ -109,7 +109,7 @@ function NotStarted({ starting, onStart, error, onClaude }: { onClaude?: () => v
   const { t } = useLocale();
   return (
     <div data-legatus-not-started="" className="flex min-w-0 flex-col gap-2 px-3 py-3">
-      <p className="m-0 text-body font-semibold text-primary">{t("legatus.notStarted.title")}</p>
+      <p className="m-0 text-body font-semibold text-primary">{t(starting ? "legatus.starting" : "legatus.notStarted.title")}</p>
       <p className="m-0 max-w-[640px] text-ui text-secondary">{t("legatus.notStarted.lead")}</p>
       {/* The switch's mode beside the missing seat: both facts, then the start. */}
       <div className="max-w-[640px]"><LegatusAutonomy seat={false} /></div>
@@ -122,7 +122,7 @@ function NotStarted({ starting, onStart, error, onClaude }: { onClaude?: () => v
         className="inline-flex h-9 items-center justify-center gap-1.5 self-start rounded-control bg-accent px-3.5 text-ui font-semibold text-white hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60 [@media(pointer:coarse)]:h-11"
       >
         {starting ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden /> : <Landmark className="h-4 w-4" aria-hidden />}
-        {starting ? t("legatus.starting") : t("legatus.start")}
+        {t("legatus.start")}
       </button>
       {onClaude ? <button type="button" disabled={starting} onClick={onClaude} data-legatus-claude=""
         className="min-h-11 self-start text-ui font-semibold text-accent underline">{t("legatus.tryClaude")}</button> : null}

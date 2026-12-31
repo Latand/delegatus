@@ -45,7 +45,7 @@ export const CODEX_POLICY_BRIDGE = String.raw`
 import { spawn } from "node:child_process";
 
 // Metadata only: no thread, account, model or turn requests are issued.
-const mcp = process.argv[2] === "--mcp-names";
+const mcp = process.argv[2] === "--mcp-inventory";
 const args = mcp ? ["-c", "features.plugins=false"] : process.argv.slice(2);
 const child = spawn(process.argv[1], [...args, "app-server"], {
   stdio: ["pipe", "pipe", "pipe"], detached: true,
@@ -122,7 +122,11 @@ try {
   if (!result?.config || typeof result.config !== "object") throw failure();
   const policy = mcp ? result.config.mcp_servers : result.config.shell_environment_policy ?? {};
   if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw failure();
-  process.stdout.write(JSON.stringify(mcp ? Object.keys(policy) : policy));
+  // Do not return transport values, arguments or environment entries.
+  const inventory = mcp ? Object.entries(policy).map(([name, entry]) => ({
+    name, http: typeof entry?.url === "string",
+  })) : policy;
+  process.stdout.write(JSON.stringify(inventory));
 } catch { process.exitCode ||= 1; }
 finally {
   clearTimeout(timeout);

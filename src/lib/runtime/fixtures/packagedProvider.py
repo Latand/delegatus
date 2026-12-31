@@ -53,7 +53,7 @@ for line in sys.stdin:
     elif method in ("thread/resume", "thread/start", "thread/read"):
         # A fresh start names no thread; the app-server mints one, as a real one does.
         thread = params.get("threadId") or (str(uuid.uuid4()) if method == "thread/start" else thread)
-        result = {"thread": {"id": thread, "path": str(Path(os.environ["LLV_STATE_DIR"]) / (thread + ".jsonl")), "turns": [], "status": {"type": "idle", "activeFlags": []}}}
+        result = {"thread": {"id": thread, "cwd": params.get("cwd"), "path": str(Path(os.environ["LLV_STATE_DIR"]) / (thread + ".jsonl")), "turns": [], "status": {"type": "idle", "activeFlags": []}}}
     elif method == "thread/turns/list":
         result = {"data": [], "nextCursor": None, "backwardsCursor": None}
     elif method == "turn/start":
