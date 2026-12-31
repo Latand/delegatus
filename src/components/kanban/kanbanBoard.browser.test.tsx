@@ -56036,7 +56036,7 @@ describe("relay requester enrolment on the board", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
-      expect(readings).toHaveLength(84);
+      expect(readings).toHaveLength(84 + 8);
     } finally {
       await browser.close();
       server.stop();
