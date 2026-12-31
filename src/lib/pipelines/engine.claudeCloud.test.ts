@@ -6,6 +6,7 @@ import { expect, test, harness, create, loadPipelines, savePipelines, tickPipeli
 import { normalizeStages } from "./engine";
 import { pipelineRoleLookup } from "./roles";
 import { createHash } from "node:crypto";
+import { pipelineCompactRow, pipelineListRow } from "./listProjection";
 import { pipelineRevision } from "./store";
 import { spawnSync } from "node:child_process";
 import { settlePipelineControllerJobs } from "./controllerJobs";
@@ -466,6 +467,12 @@ test("resolve-decision records the decision to relinquish unknown Claude custody
     const resolved = await patchPipeline(lane().id, request, h.ports);
     expect(resolved.error).toBeUndefined();
     expect(lane().decisionAnswers?.at(-1)).toMatchObject({ answer: request.answer, actor: { kind: "operator" }, attempt: 1 });
+    // No receipt ever arrived, yet the compact row says the custody is released.
+    const latest = (row: { stages: Array<{ id: string; latestAttempt: unknown }> }) => row.stages.find((stage) => stage.id === "review")!.latestAttempt;
+    expect(latest(pipelineCompactRow(lane()))).toEqual({ n: 1, state: "failed", verdict: null,
+      execution: { requestedRuntime: "claude-cloud", executionRuntime: "unknown", reason: expect.any(String) },
+      custodyReleased: { at: expect.any(String), reason: request.answer } });
+    expect(latest(pipelineListRow(lane()))).not.toHaveProperty("custodyReleased");
     expect((await patchPipeline(lane().id, request, h.ports)).replayed).toBe(true);
     expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
     expect(fake.runCalls()).toBe(1);

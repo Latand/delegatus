@@ -428,8 +428,8 @@ Claude Cloud retains its existing fallback policy.
 `list_pipelines`, compact/full `get_pipeline`, stage reads and stage report
 acknowledgements expose `execution`: `requestedRuntime`, `executionRuntime` and
 `reason`. A compact stage row carries it only when the run left the runtime it
-was asked for or has a reason, and marks a cloud attempt without a verdict with
-`runsIn`. `executionRuntime` is `local`, `cloud`, `not-executed`, `unknown`, or
+was asked for or has a reason, and adds `runsIn` to an attempt without a verdict
+once its cloud task exists. `executionRuntime` is `local`, `cloud`, `not-executed`, `unknown`, or
 `local-after-cloud-failure` for retained fallbacks. A pass remains visible beside
 its actual execution place and failure reason. A receiptless unresolved
 submission reports `unknown`; a legacy failed submission without explicit

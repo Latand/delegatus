@@ -220,6 +220,11 @@ export function boundedStageExecution(stage: PipelineStage, attempt: PipelineSta
     reason: clampChars(execution.reason === null ? null : hardenedRedact(execution.reason), reasonLimit) };
 }
 
+function custodyReleasedField(cloud: PipelineStageAttempt["cloud"]) {
+  const released = cloud?.submissionAbandoned;
+  return released ? { custodyReleased: { at: released.at, reason: clampChars(hardenedRedact(released.reason), 300) } } : {};
+}
+
 /** Cloud settlement stores output and a receipt without a local stage report.
  * Derive its bounded conclusion here for both stage and list readers, including
  * retained attempts. A copied role alone never proves remote execution. */
@@ -248,7 +253,7 @@ export function cloudAttemptRead(stage: PipelineStage, attempt: PipelineStageAtt
       state: cloud.observed?.state ?? null, readAt: cloud.observed?.at ?? null,
       limitAt: new Date(cloudWaitLimit(cloud)).toISOString(),
       ...(cloud.limitMinutes ? { limitMinutes: cloud.limitMinutes } : {}) } } : {}),
-    ...(cloud.submissionAbandoned ? { custodyReleased: { at: cloud.submissionAbandoned.at, reason: clampChars(hardenedRedact(cloud.submissionAbandoned.reason), 300) } } : {}),
+    ...custodyReleasedField(cloud),
     runtime: attempt.effectiveRole ? {
       engine: isCloudRuntime(execution.requestedRuntime) ? cloudEngine(execution.requestedRuntime) : attempt.effectiveRole.engine,
       model: cloud.model,
@@ -353,7 +358,7 @@ export type PipelineCompactAttempt = {
   verdict: StageVerdictStatus | null;
   /** Only when the run left the runtime it was asked for, or carries a reason. */
   execution?: ReturnType<typeof stageExecution>;
-  /** The cloud runtime of an attempt that has no verdict yet. */
+  /** The cloud runtime a task was accepted in, while the attempt has no verdict. */
   runsIn?: CloudRuntime;
 } & Partial<Pick<NonNullable<ReturnType<typeof cloudAttemptRead>>, "remoteTurn" | "resultUnsettled" | "diffSaved" | "custodyReleased">>;
 
@@ -405,11 +410,12 @@ function compactAttempt(stage: PipelineStage, attempt: PipelineStageAttempt): Pi
     state: attempt.state,
     verdict: attempt.verdict?.status ?? null,
     ...(moved || reason !== null ? { execution: { requestedRuntime, executionRuntime, reason } } : {}),
-    ...(open && isCloudRuntime(requestedRuntime) && executionRuntime !== "local-after-cloud-failure" ? { runsIn: requestedRuntime } : {}),
+    ...(open && isCloudRuntime(requestedRuntime) && executionRuntime === "cloud" ? { runsIn: requestedRuntime } : {}),
     ...(cloud?.remoteTurn ? { remoteTurn: cloud.remoteTurn } : {}),
     ...(cloud?.resultUnsettled ? { resultUnsettled: true as const } : {}),
     ...(cloud?.diffSaved ? { diffSaved: true as const } : {}),
-    ...(cloud?.custodyReleased ? { custodyReleased: cloud.custodyReleased } : {}),
+    // Read apart from `cloud`: a submission is also released when no receipt ever arrived.
+    ...(open ? custodyReleasedField(attempt.cloud) : {}),
   };
 }
 

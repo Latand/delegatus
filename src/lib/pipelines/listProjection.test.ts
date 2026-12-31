@@ -365,6 +365,35 @@ describe("compact cloud attempts", () => {
     Object.assign(attempt.cloud!, { phase: "polling", result: undefined, observed: { state: "pending", at: AT } });
     expect(compactOf(pipeline)).toEqual({ n: attempt.n, state: "running", verdict: null, runsIn: "codex-cloud",
       remoteTurn: { state: "pending", readAt: AT, limitAt: expect.any(String) } });
+    // A saved diff nobody applied and the stage's own limit are signals too.
+    Object.assign(attempt.cloud!, { limitMinutes: 90, patch: { digest: "b".repeat(64), tree: "c".repeat(40) } });
+    expect(compactOf(pipeline)).toEqual({ n: attempt.n, state: "running", verdict: null, runsIn: "codex-cloud",
+      remoteTurn: { state: "pending", readAt: AT, limitAt: expect.any(String), limitMinutes: 90 }, diffSaved: true });
+    attempt.cloud!.patch!.applied = true;
+    expect(compactOf(pipeline)).not.toHaveProperty("diffSaved");
+  });
+
+  test("an attempt no cloud task was accepted for claims no place it runs in", () => {
+    const { pipeline, stage, attempt } = cloudLane();
+    const cloud = attempt.cloud!;
+    // The definition bound at admission is what names the requested runtime.
+    attempt.definition = { boundAt: AT, runtime: "codex-cloud", stageDigest: "d".repeat(64), prompt: stage.prompt,
+      account: null, role: null, sandbox: null, outputs: null };
+    const base = { n: attempt.n, verdict: null };
+    const execution = { requestedRuntime: "codex-cloud", reason: "environment changed" } as const;
+    // Rejected before any submission.
+    Object.assign(attempt, { state: "failed", verdict: null, output: null, error: "environment changed", cloud: undefined });
+    expect(compactOf(pipeline)).toEqual({ ...base, state: "failed", execution: { ...execution, executionRuntime: "not-executed" } });
+    // Submitted without a receipt.
+    attempt.cloud = { ...cloud, phase: "failed", taskId: null, taskUrl: null, result: undefined, submissionUnresolved: true, error: "environment changed" };
+    expect(compactOf(pipeline)).toEqual({ ...base, state: "failed", execution: { ...execution, executionRuntime: "unknown" } });
+    // Released: the reason is redacted and bounded.
+    const secret = "ghp_" + "a1B2".repeat(9);
+    attempt.cloud.submissionAbandoned = { at: AT, reason: `${secret} ${"checked ".repeat(100)}` };
+    const released = compactOf(pipeline).custodyReleased!;
+    expect(released.at).toBe(AT);
+    expect(released.reason).not.toContain(secret);
+    expect(released.reason!.length).toBeLessThanOrEqual(301);
   });
 
   test("a held unsettled result is flagged and not quoted", () => {
