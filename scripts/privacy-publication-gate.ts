@@ -11,6 +11,7 @@ import { readSafeRegularFile } from "./privacy-safe-path";
 import { compilePrivacyLiterals } from "./privacy-literal-matcher";
 import { preparedPrivacyText } from "./privacy-text-preparation";
 import { privacyMarkupSpans, stripPrivacyHtml } from "./privacy-markup";
+import { withoutCodeNames } from "./privacy-source-text";
 import { fingerprintNegativeCache } from "./privacy-fingerprint-cache";
 import { canonicalSensitiveText, decodeSensitiveText } from "../src/lib/privacy/canonicalText";
 import { mailboxPattern } from "../src/lib/privacy/mailbox";
@@ -2055,6 +2056,11 @@ function inspectSensitiveText(text: string, checkKnownValue: boolean): Set<Findi
   return findings;
 }
 
+/** False when the transcript rule matched only names written in source code. */
+function transcriptOutsideCode(source: string | undefined): boolean {
+  return source === undefined || staticSensitiveClasses(normalizedSensitiveText(source).searchable).has("transcript_content");
+}
+
 function isTextLikePath(path: string): boolean {
   return textExtensions.has(extname(path).toLowerCase()) || textBasenames.has(basename(path));
 }
@@ -2107,6 +2113,9 @@ function inspectText(path: string, kind: MediaKind | undefined, readContents: ()
       }
     }
     const findings = sensitiveClasses(views.join("\n"));
+    // Source is read as source only when one strict decoding covers the file.
+    if (findings.has("transcript_content") && supportedEncoding && views.length === 1
+      && !transcriptOutsideCode(withoutCodeNames(path, views[0]))) findings.delete("transcript_content");
     // Each decoded file view represents the whole publication. Keep that
     // boundary for standalone labels while retaining the existing joint scan.
     if (views.slice(1).some(view => matchesStandaloneIdentity(normalizedSensitiveText(view).exactSearchable))) {
@@ -2498,10 +2507,14 @@ export function inspectPaths(
     const linesByClass = new Map<FindingClass, number[]>();
     if (!kind) {
       try {
-        const lines = readContents().toString("utf8").split(/\r?\n/);
+        const text = readContents().toString("utf8");
+        const lines = text.split(/\r?\n/);
+        // A transcript line is located in what the rule still reads.
+        const spoken = pathFindings.has("transcript_content") ? withoutCodeNames(path, text)?.split(/\r?\n/) : undefined;
         for (const [index, line] of lines.entries()) {
           for (const finding of inspectSensitiveText(line, pathFindings.has("known_value"))) {
             if (!pathFindings.has(finding)) continue;
+            if (finding === "transcript_content" && !transcriptOutsideCode(spoken?.[index])) continue;
             const locations = linesByClass.get(finding);
             if (locations) locations.push(index + 1);
             else linesByClass.set(finding, [index + 1]);
@@ -2557,8 +2570,22 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
         addFinding(findings, "unsafe_path"); notices.push(`${location} unsafe_path`); continue;
       }
       if (input.kind === "text") {
+        let blob: { text: string; source: string | undefined } | undefined;
         for (const hunk of input.hunks) {
           const detected = sensitiveClasses(hunk.text);
+          if (detected.has("transcript_content")) {
+            // A hunk cannot say whether its lines sit in code or in a string,
+            // so the whole committed blob is parsed and the lines read from it.
+            if (!blob) {
+              const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+                .decode(commitInputGit(repository, ["cat-file", "blob", input.blob]));
+              blob = { text, source: withoutCodeNames(input.path, text) };
+            }
+            const end = hunk.line - 1 + hunk.text.split("\n").length;
+            const linesOf = (text: string) => text.split("\n").slice(hunk.line - 1, end).join("\n");
+            if (blob.source !== undefined && linesOf(blob.text) === hunk.text
+              && !transcriptOutsideCode(linesOf(blob.source))) detected.delete("transcript_content");
+          }
           if (detected.size && input.path.startsWith(`${trustedTelegramVendor.relativeRoot}/`)) {
             const root = snapshotAt(input.commit);
             for (const finding of trustedVendorExemptions(join(root, input.path), root)) detected.delete(finding);
@@ -2573,7 +2600,8 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
       const detected = inspectPaths([join(root, input.path)], false, false, root, base, undefined, (path, kind, readContents) => {
         // inspectText's refusal depends on whether this particular filename
         // is classified as text, even when the blob bytes and media kind match.
-        const key = `${input.blob}:${kind ?? "text"}:${isTextLikePath(path) ? "text-like" : "other"}`;
+        // The extension also decides whether the bytes are read as source.
+        const key = `${input.blob}:${kind ?? "text"}:${isTextLikePath(path) ? "text-like" : "other"}:${extname(path).toLowerCase()}`;
         let result = content.get(key);
         if (!result) { result = inspectFileContents(path, kind, readContents); content.set(key, result); }
         return result;
@@ -2590,6 +2618,13 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
   return findings;
 }
 
+// The rule and the remedy, never the matched text: reports are public logs.
+export const transcriptGuidance = "rule transcript_content: a line opens with a conversation role "
+  + "(assistant, prompt, transcript or user), a colon and text. To clear a false positive, reword the line "
+  + "so the role does not open it. In TypeScript, JavaScript and Python files that parse, names in code "
+  + "are not read; comments, strings, templates and JSX text are. file-sha256 is the SHA-256 of the "
+  + "repository-relative path.";
+
 export function formatPrivacyReport(findings: Map<FindingClass, number>, notices: string[] = []): string {
   if (findings.size === 0) {
     return ["PRIVACY GATE: PASS", ...notices, ""].join("\n");
@@ -2602,6 +2637,7 @@ export function formatPrivacyReport(findings: Map<FindingClass, number>, notices
      line, so neither sensitive contents nor sensitive filename components
      reach public check logs. */
   lines.push(...notices);
+  if (findings.has("transcript_content")) lines.push(transcriptGuidance);
   return `${lines.join("\n")}\n`;
 }
 

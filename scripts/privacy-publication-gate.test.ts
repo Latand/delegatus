@@ -24,6 +24,7 @@ import {
   commitMessageAddressReview,
   commitMessageFindings,
   formatPrivacyReport,
+  transcriptGuidance,
   mergeBoundaryReview,
   sensitiveClasses,
   TRUSTED_TELEGRAM_VENDOR_EXEMPT_FINDING_CLASSES,
@@ -3505,6 +3506,7 @@ exec "$LLV_TEST_REAL_GIT" "$@"
       "provenance_invalid: 1",
       "resource_identifier: 1",
       "transcript_content: 1",
+      transcriptGuidance,
       "",
     ].join("\n"));
     expect(output).not.toContain(syntheticAddress);
@@ -3652,6 +3654,7 @@ exec "$LLV_TEST_REAL_GIT" "$@"
       "provenance_missing: 1",
       "resource_identifier: 1",
       "transcript_content: 1",
+      transcriptGuidance,
       "",
     ].join("\n"));
     expect(requests).toHaveLength(6);
