@@ -166,12 +166,12 @@ export function TrustedRequesters({ relay, target, project, projects, grantStatu
       </div>}
     </div> : action === "start_enrolment" ? confirmation : view.otherSession ? <p data-requester-pending="other-session" className="text-ui text-muted">
       {t("externalRelay.requesters.otherSession", { time: new Date(view.otherSession.expiresAt).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" }) })}
-    </p> : confirm ? null : view.project && view.canStart ? <form className="flex flex-wrap items-center gap-2"
+    </p> : confirm ? null : view.canStart ? <form className="flex flex-wrap items-center gap-2"
       onSubmit={event => { event.preventDefault(); if (label.trim()) ask({ action: "start_enrolment", relay, target, label: label.trim() }, label.trim()); }}>
       <input className={`min-h-9 min-w-0 flex-1 rounded-control border border-border bg-canvas px-2 text-ui max-sm:min-h-11 ${FOCUS}`} aria-label={t("externalRelay.requesters.label")} placeholder={t("externalRelay.requesters.label")}
         maxLength={128} value={label} disabled={busy} onChange={event => setLabel(event.target.value)} />
       <button type="submit" className={PRIMARY} disabled={busy || !label.trim()}>{t("externalRelay.requesters.action.start_enrolment")}</button>
-    </form> : <p className="text-caption text-muted">{t(view.project ? "externalRelay.requesters.signIn" : "externalRelay.requesters.noProject")}</p>}
+    </form> : <p className="text-caption text-muted">{t("externalRelay.requesters.signIn")}</p>}
     {!inPlace ? confirmation : null}
     {error && <p role="alert" className="text-ui text-warning">{t("externalRelay.requesters.error")}</p>}
     {view.history.length > 0 && <details className="text-caption text-muted">

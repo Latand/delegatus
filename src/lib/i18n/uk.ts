@@ -655,7 +655,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "externalRelay.requesters.empty": "Довірених запитувачів немає",
   "externalRelay.requesters.label": "Позначка людини",
   "externalRelay.requesters.signIn": "Щоб додати людину, увійдіть через Telegram-акаунт власника пари.",
-  "externalRelay.requesters.noProject": "Виберіть проєкт, щоб додати людину.",
   "externalRelay.requesters.unassigned": "Без проєкту",
   "externalRelay.requesters.share": "Передайте людині цей код. Попросіть відповісти клону в групі й додати до коду згадку клона через @.",
   "externalRelay.requesters.otherSession": "Додавання вже очікує в іншому сеансі власника. Завершіть його там; після {time} його можна закрити тут.",
