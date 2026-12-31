@@ -6,10 +6,12 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
+import { systemScheduler } from "@/lib/deadline";
 import { RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import { proxy } from "@/proxy";
 
 import { viewerMcpBindings, type ViewerControlDependencies } from "./bindings";
+import * as transport from "./controlTransport";
 import { createMcpToolService, McpToolRefusal, MemoryMcpReceiptStore } from "./server";
 
 const originalRuntimeEvents = process.env.LLV_RUNTIME_EVENTS;
@@ -271,14 +273,12 @@ test("a control-URL-only fixture can send only to itself and never to the produc
     (() => ambientRelease) as unknown as typeof fs.readFileSync,
   );
   const requests: string[] = [];
-  const fetchRequest = globalThis.fetch.bind(globalThis);
-  const guardedFetch = async (input: URL | RequestInfo, init?: RequestInit): Promise<Response> => {
-    const url = new URL(input instanceof Request ? input.url : String(input));
-    if (url.port === "8898") throw new Error("a fixture request attempted to reach the production port");
+  const fetchRequest = transport.controlFetch;
+  const fetchSpy = spyOn(transport, "controlFetch").mockImplementation(async (url, init) => {
+    if (url.origin !== server.url.origin) throw new Error("a fixture request attempted to leave the test server");
     requests.push(url.href);
-    return fetchRequest(input, init);
-  };
-  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(guardedFetch as typeof fetch);
+    return fetchRequest(url, init);
+  });
 
   try {
     expect(await viewerMcpBindings().deployment_status({
@@ -770,6 +770,14 @@ test("malformed successful control bodies never become successful undefined depl
   }
 });
 
+// Fire the real attempt's deadline at the network boundary under test. Letting
+// Bun time out the test first leaves the pending read running through teardown.
+function controlDeadline() {
+  let expire: () => void;
+  const timer = spyOn(systemScheduler, "setTimeout").mockImplementationOnce(fire => { expire = fire; });
+  return { fire: () => expire(), restore: () => timer.mockRestore() };
+}
+
 test("a timed-out 2xx body is surfaced instead of becoming an empty success", async () => {
   const { origin } = await listenTcp((socket) => {
     socket.once("data", () => {
@@ -785,9 +793,21 @@ test("a timed-out 2xx body is surfaced instead of becoming an empty success", as
   });
   installViewerControlFixture(origin);
 
-  await expect(viewerMcpBindings().deployment_status({
-    clientRequestId: "deployment-timed-out-success-body",
-  })).rejects.toThrow("unreadable response");
+  const deadline = controlDeadline();
+  const fetchRequest = transport.controlFetch;
+  const fetchSpy = spyOn(transport, "controlFetch").mockImplementationOnce(async (url, init) => {
+    const response = await fetchRequest(url, init);
+    deadline.fire();
+    return response;
+  });
+  try {
+    await expect(viewerMcpBindings().deployment_status({
+      clientRequestId: "deployment-timed-out-success-body",
+    })).rejects.toThrow("unreadable response");
+  } finally {
+    fetchSpy.mockRestore();
+    deadline.restore();
+  }
 }, 10_000);
 
 /**
@@ -803,22 +823,28 @@ test("a control surface that never answers falls back instead of hanging the pro
   installLedger([{ id: ledgerDeployment.deploymentId, value: ledgerDeployment }]);
   const runtimeMethods = await serveRuntimeSnapshot([deployment("deployment_socket_bypass")]);
   let accepted = 0;
-  const { origin } = await listenTcp(() => {
+  const { origin } = await listenTcp(socket => {
     /* Keep the accepted connection open without sending headers. */
     accepted += 1;
+    socket.once("data", () => deadline.fire());
   });
   installViewerControlFixture(origin);
+  const deadline = controlDeadline();
 
   /* The control surface was asked, never answered, and the probe still
      returned: the answer can only have come from the ledger once the bounded
      control read gave up on a connection that is still open. */
-  expect(await viewerMcpBindings().deployment_status({
-    clientRequestId: "deployment-hanging-control",
-    limit: 1,
-  })).toEqual({
-    count: 1,
-    deployments: [ledgerDeployment],
-  });
+  try {
+    expect(await viewerMcpBindings().deployment_status({
+      clientRequestId: "deployment-hanging-control",
+      limit: 1,
+    })).toEqual({
+      count: 1,
+      deployments: [ledgerDeployment],
+    });
+  } finally {
+    deadline.restore();
+  }
   expect(accepted).toBeGreaterThan(0);
   expect(runtimeMethods).toEqual([]);
 }, 9_000);

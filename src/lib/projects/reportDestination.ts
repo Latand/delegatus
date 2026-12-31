@@ -1,6 +1,6 @@
-import { projectDisplayName } from "@/lib/displayNames";
 import { activeOrchestratorSeats, canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
-import { projectAliasSnapshot } from "@/lib/projects/aliases";
+import { operatorLocale } from "@/lib/operator/settings";
+import { distinctProjectLabels } from "@/lib/projects/projectName";
 import {
   effectiveReportTelegram,
   reportTelegramChoice,
@@ -8,6 +8,7 @@ import {
   type ReportTelegramChoice,
 } from "@/lib/projects/settings";
 import type { TelegramBotStatusPayload } from "@/lib/telegram/bot/contracts";
+import { reportsMayGoTo } from "@/lib/telegram/bot/postingRule";
 import { telegramBotService } from "@/lib/telegram/bot/service";
 
 /*
@@ -17,10 +18,10 @@ import { telegramBotService } from "@/lib/telegram/bot/service";
  * panel says about the projects whose reports go to each chat.
  */
 
-/** The aliases of the chats an agent may post in: the bot is a member, and
-    the operator switched "Agents may post" on. Empty with no bot. */
-export function postableReportChats(chats: readonly { chat?: unknown; postAllowed?: unknown }[]): string[] {
-  return chats.filter((entry) => entry.postAllowed === true && typeof entry.chat === "string").map((entry) => entry.chat as string);
+/** The aliases of the chats reports may go to: the bot is a member, and the
+    operator set the chat up for posts (`reportsMayGoTo`). Empty with no bot. */
+export function postableReportChats(chats: readonly { chat?: unknown; type?: unknown; alias?: unknown; postAllowed?: unknown }[]): string[] {
+  return chats.filter((entry) => reportsMayGoTo(entry) && typeof entry.chat === "string").map((entry) => entry.chat as string);
 }
 
 export function viewerPostableReportChats(): string[] {
@@ -107,18 +108,13 @@ export interface ProjectReportLine {
  * two projects read and switch independently.
  */
 export function projectReportOverview(projects: readonly string[] = seatProjects()): ProjectReportLine[] {
-  let displayNames: Record<string, string> = {};
-  try {
-    displayNames = projectAliasSnapshot().displayNames;
-  } catch {
-    displayNames = {};
-  }
+  const labels = distinctProjectLabels(projects, operatorLocale() ?? "en");
   return projects.map((project) => {
     const choice = reportTelegramChoice(project);
     const stored = choice && choice.chat !== null ? choice.name : null;
     return {
       project,
-      label: projectDisplayName(project, displayNames[project]),
+      label: labels.get(project)!,
       reportTelegram: choice,
       reportName: stored || repositoryReportName(project),
     };

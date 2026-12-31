@@ -22,6 +22,7 @@ import { wakeResponseEvidenceFromEvents, wakeResponseRecoveryKey, type SeatWakeR
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { ensureSeatTickCard } from "./seatTickController";
+import type { SeatTickCard } from "./types";
 import { SEAT_LAUNCH_STRANDED_REASON } from "@/lib/orchestrator/seatRecords";
 
 // Terminal inbound failures survive fresh controller instances and enter the
@@ -832,6 +833,64 @@ test("a clear quota tick only closes a previously opened alarm and retries a ref
   expect(rig.deps.readState!(PROJECT).quotaAlarmPending).toBe(false);
   await tick();
   expect(closeAttempts).toBe(2);
+});
+
+test.each(["en", "uk"] as const)("every tick card on the board names its projects and prints no key (%s)", async locale => {
+  const { recordProjectRemote } = await import("@/lib/projects/aliases");
+  const { updateOperatorSettings } = await import("@/lib/operator/settings");
+  const { seatTickSourceGapRef, SEAT_TICK_SETTINGS_REF } = await import("./cards");
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "card-names-"));
+  try {
+    expect(updateOperatorSettings({ locale })?.locale?.value).toBe(locale);
+    const [named, nameless, foreign] = ["1", "2", "3"].map(digit => `repo-${digit.repeat(32)}`) as [string, string, string];
+    recordProjectRemote({ project: named, canonicalRemote: "github.com/example/lantern-shop" });
+    recordProjectRemote({ project: foreign, canonicalRemote: "github.com/example/harbor" });
+    const settings = { enabled: false, wakeIntervalMs: 3_600_000, reason: null, until: null, updatedAt: new Date(NOW).toISOString() };
+    const cards: SeatTickCard[] = [
+      { ref: "seat-mcp-unavailable", kind: "mcp-unavailable", detail: "Fixture outage" },
+      { ref: seatTickSourceGapRef("children"), kind: "source-unreadable", detail: "Fixture children gap" },
+      { ref: seatTickSourceGapRef("pull-requests"), kind: "source-unreadable", detail: "Fixture pull request gap" },
+      { ref: "seat-tick-wake-unresolved", kind: "wake-unresolved", detail: "Fixture wake", instance: "wake-1" },
+      { ref: "seat-tick-stuck-interval", kind: "retry-guard", detail: "Fixture reason" },
+      { ref: SEAT_TICK_SETTINGS_REF, kind: "tick-settings", state: "open", detail: "fixture schedule",
+        settings: { ...settings, setBy: { kind: "manager", conversationId: null, seatEpoch: null, project: foreign } } },
+      { ref: "seat-tick-check-errors", kind: "check-errors", state: "open", detail: "latest failure: fixture" },
+      { ref: "orchestrator-unresolved", kind: "no-seat", detail: "the project has open work and no active orchestrator seat" },
+    ];
+    const texts = (project: string) => {
+      for (const card of cards) expect(ensureSeatTickCard(project, card, new Date(NOW).toISOString())).toBe(true);
+      const rows = loadTasks(statePath("tasks.json")).filter(task => task.project === project).map(task => task.text);
+      expect(rows).toHaveLength(cards.length);
+      for (const text of rows) expect(text).not.toMatch(/repo-[0-9a-f]{8}/);
+      return rows;
+    };
+    const lines = (rows: string[]) => rows.flatMap(text => text.split("\n")).filter(row => /^(Project|Проєкт) /.test(row)).map(row => row.split(".")[0]);
+    const word = locale === "uk" ? "Проєкт" : "Project";
+    const rows = texts(named);
+    expect(lines(rows)).toEqual([...Array(5).fill("Project lantern-shop"), `${word} lantern-shop`]);
+    expect(rows.join("\n")).toContain(locale === "uk" ? "чий власний проєкт — harbor." : "whose own project is harbor.");
+    expect(lines(texts(nameless))).toEqual([...Array(5).fill("Project Unnamed project"), locale === "uk" ? "Проєкт Проєкт без назви" : "Project Unnamed project"]);
+  } finally { process.env.LLV_STATE_DIR = previous; }
+});
+
+test("a settings card dismissed when cards still printed the key stays dismissed", async () => {
+  const { recordProjectRemote } = await import("@/lib/projects/aliases");
+  const { seatTickSettingsCardText, SEAT_TICK_SETTINGS_REF } = await import("./cards");
+  const { saveTasks } = await import("@/lib/tasks/store");
+  const { operatorTimeZone } = await import("@/lib/operator/settings");
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "card-legacy-"));
+  try {
+    const project = `repo-${"4".repeat(32)}`, at = new Date(NOW).toISOString();
+    recordProjectRemote({ project, canonicalRemote: "github.com/example/lantern-shop" });
+    const settings = { enabled: false, wakeIntervalMs: 3_600_000, reason: null, until: null, updatedAt: at, setBy: null };
+    const text = seatTickSettingsCardText({ ...settings, project, nameOf: key => key, detail: "fixture schedule",
+      schedule: { enabled: false, wakeIntervalMinutes: 60 }, locale: "uk", timeZone: operatorTimeZone() ?? undefined });
+    saveTasks([{ id: "legacy-card", project, status: "done", text, placement: "unplaced", assignments: [], createdAt: at, updatedAt: at }], statePath("tasks.json"));
+    expect(ensureSeatTickCard(project, { ref: SEAT_TICK_SETTINGS_REF, kind: "tick-settings", state: "open", detail: "fixture schedule", settings }, at)).toBe(true);
+    expect(loadTasks(statePath("tasks.json")).map(task => [task.id, task.status])).toEqual([["legacy-card", "done"]]);
+  } finally { process.env.LLV_STATE_DIR = previous; }
 });
 
 test("the first clear quota tick closes a standing alarm written before alarm tracking", async () => {

@@ -1433,3 +1433,85 @@ test("the vanished cwd of any process, exited or live, names no checkout", async
   // A process the scan still lists, whose cwd no longer exists, names no checkout either.
   expect(await attemptReferencesClear(later, later, holder(56, gone), async () => true, inventory)).toBeTrue();
 });
+
+test.skipIf(process.platform !== "linux")("a foreign private subtree in a process checkout isolates only proven negatives", async () => {
+  const parent = root(), repo = path.join(parent, "checkout"), privateDir = path.join(repo, "data");
+  const clear = path.join(parent, "clear"), held = path.join(parent, "held");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true }); fs.mkdirSync(privateDir, { mode: 0o700 });
+  fs.mkdirSync(clear); fs.mkdirSync(held); fs.symlinkSync(held, path.join(repo, "dependency"));
+  const proc = { pid: 41, procDirectory: "/proc/41", namespace: "fixture", cwd: repo, paths: [repo], stamped: false };
+  const scan = { ownNamespace: "fixture", processes: [proc] };
+  const retained: RetainedCheckoutReads = new Map();
+  const inventory = new RepositoryLinkInventory({ verifyPrivateBoundaries: true, retained });
+  const denied = () => Object.assign(new Error("fixture private"), { code: "EACCES" });
+  const reads = fs.promises as unknown as { readdir: (target: string, options: { withFileTypes: true }) => Promise<fs.Dirent[]> };
+  const readdir = reads.readdir.bind(reads), access = fs.accessSync.bind(fs), read = fs.readFileSync.bind(fs);
+  const permissions = spyOn(process, "getuid").mockReturnValue(512);
+  let groupSearch = false, extraGroup = false;
+  const stat = reportedStats((file, st) => {
+    if (file !== privateDir) return;
+    st.uid = 513;
+    st.gid = process.getgid!() + 1;
+    if (groupSearch) st.mode |= 0o010;
+  });
+  let searchable = false, privileged = false;
+  const listing = spyOn(reads, "readdir").mockImplementation(async (file, options) => {
+    if (file === privateDir) throw denied();
+    return readdir(file, options);
+  });
+  const search = spyOn(fs, "accessSync").mockImplementation((file, mode) => {
+    if (file === privateDir && !searchable) throw denied();
+    return access(file, mode);
+  });
+  const group = process.getgid!();
+  const status = spyOn(fs, "readFileSync").mockImplementation(((file: string, encoding: BufferEncoding) =>
+    file === "/proc/41/status" ? `Uid: 512 512 512 512\nGid: ${Array(4).fill(group).join(" ")}\nGroups: ${group}${extraGroup ? " 4294967294" : ""}\nCapEff: ${privileged ? "2" : "0"}\n`
+      : read(file, encoding)) as typeof fs.readFileSync);
+  try {
+    const observe = (target: string) => attemptReferencesClear(target, target, scan, async () => true, inventory);
+    expect(await observe(held)).toBeFalse();
+    expect(await observe(clear)).toBeTrue();
+    expect(inventory.unchangedAll(scan)).toBeTrue();
+    const gone = path.join(parent, "gone"), previous = process.cwd();
+    fs.mkdirSync(gone);
+    try {
+      process.chdir(gone);
+      fs.rmdirSync(gone);
+      const cwd = fs.readlinkSync("/proc/self/cwd");
+      expect(cwd.endsWith(" (deleted)")).toBeTrue();
+      const other = { ...proc, pid: process.pid, procDirectory: "/proc/" + process.pid, cwd, paths: [cwd] };
+      const mixed = { ...scan, processes: [proc, other] };
+      expect(await attemptReferencesClear(clear, clear, mixed, async () => true, inventory)).toBeTrue();
+      expect(inventory.unchangedAll(mixed)).toBeTrue();
+      other.paths.push(clear);
+      expect(await attemptReferencesClear(clear, clear, mixed, async () => true, inventory)).toBeFalse();
+      other.paths.pop();
+      other.cwd = gone + "-other (deleted)";
+      expect(inventory.unchangedAll(mixed)).toBeFalse();
+      other.cwd = cwd;
+      process.chdir(previous);
+      expect(inventory.unchangedAll(mixed)).toBeFalse();
+    } finally { process.chdir(previous); }
+    expect(retained.size).toBe(0);
+    expect(inventory.walks).toEqual([repo]);
+    privileged = true;
+    expect(inventory.unchangedAll(scan)).toBeFalse();
+    await expect(observe(clear)).rejects.toMatchObject({ code: "EACCES" });
+    privileged = false;
+    proc.paths.push(privateDir);
+    expect(inventory.unchangedAll(scan)).toBeFalse();
+    proc.paths.pop();
+    searchable = true;
+    expect(inventory.unchangedAll(scan)).toBeFalse();
+    await expect(observe(clear)).rejects.toMatchObject({ code: "EACCES" });
+    searchable = false;
+    expect(await observe(clear)).toBeTrue();
+    groupSearch = true;
+    expect(await observe(clear)).toBeTrue();
+    extraGroup = true;
+    expect(inventory.unchangedAll(scan)).toBeFalse();
+    await expect(observe(clear)).rejects.toMatchObject({ code: "EACCES" });
+    extraGroup = false;
+    await expect(repositoryReferencesAttemptTemp(repo, clear, clear, inventory)).rejects.toMatchObject({ code: "EACCES" });
+  } finally { status.mockRestore(); search.mockRestore(); listing.mockRestore(); stat.mockRestore(); permissions.mockRestore(); }
+});

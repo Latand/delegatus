@@ -1,3 +1,6 @@
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import path from "node:path";
 import { NextResponse } from "next/server";
 
 import { activeCodexAccountId, codexAccountsMutationLocked, codexInactiveAccountIds, codexLegacyAccountHidden, listCodexAccounts } from "@/lib/accounts/codex";
@@ -15,7 +18,8 @@ import {
   type AccountProjectBinding,
 } from "@/lib/accounts/projectBindings";
 import { agentRegistry } from "@/lib/agent/registry";
-import { projectAliasSnapshot } from "@/lib/projects/aliases";
+import { operatorLocale } from "@/lib/operator/settings";
+import { projectNamer } from "@/lib/projects/projectName";
 import { accountProjection, currentObservation, freshQuotaObservation } from "@/lib/accounts/accountProjection";
 import { AUTO_BALANCE_THRESHOLD } from "@/lib/accounts/migration/quotaPolicy";
 import type { MigrationEngine } from "@/lib/accounts/migration/contracts";
@@ -102,6 +106,24 @@ function partitionInactive<T extends { id: string }>(rows: T[], inactive: Readon
 /** Main the operator removed: no longer listed, offered back in account setup. */
 const HIDDEN_MAIN = { id: "default", label: "Main" } as const;
 
+/** A credential file can belong to an API-key login. Only expose that
+    incompatibility, never the document. Older files can omit auth_mode.
+    An unreadable or unfamiliar file leaves the existing status alone. */
+async function codexUsesApiKey(home: string): Promise<boolean> {
+  try {
+    const file = await open(path.join(home, "auth.json"), constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > 64 * 1024) return false;
+      const buffer = Buffer.alloc(stat.size);
+      const { bytesRead } = await file.read(buffer);
+      const auth = JSON.parse(buffer.toString("utf8", 0, bytesRead));
+      return auth?.auth_mode === "apikey" || auth?.auth_mode === "api_key"
+        || (auth?.auth_mode == null && typeof auth?.OPENAI_API_KEY === "string" && Boolean(auth.OPENAI_API_KEY.trim()));
+    } finally { await file.close(); }
+  } catch { return false; }
+}
+
 /** Pure durable projection. Live auth/quota/login reconciliation runs in the controller. */
 export async function GET() {
   /* Whether each engine's command resolves (#1876): a bounded `--version`,
@@ -135,7 +157,9 @@ export async function GET() {
     if (!(error instanceof AccountProjectBindingsUnreadableError)) throw error;
     bindingsUnreadable = error.message;
   }
-  const projectDisplayNames = projectAliasSnapshot().displayNames;
+  const namer = projectNamer();
+  const locale = operatorLocale() ?? "en";
+  const boundProjectLabel = (project: string) => namer.label(project, locale);
   const codexAccountList = listCodexAccounts();
   const selectNext = (engine: "claude" | "codex", accounts: readonly { id: string; authPresent: boolean }[]) => {
     if (!bindings) return null;
@@ -154,7 +178,7 @@ export async function GET() {
   const claudeAccountList = listClaudeAccounts();
   const claudeNextChosen = selectNext("claude", claudeAccountList);
   const codexLogins = managedCodexRuntime().peekLogins(codexAccountList);
-  const codexAccounts = codexAccountList.map((account) => {
+  const codexAccounts = await Promise.all(codexAccountList.map(async (account) => {
     const projection = accountProjection(codexObservations[account.id], account.authPresent, now);
     const authenticated = projection.auth.state === "authenticated";
     const login = codexLogins.get(account.id) ?? { state: "idle" as const, attemptState: null, deviceAuth: null };
@@ -166,15 +190,16 @@ export async function GET() {
       ...(codexNextChosen ? { nextChosen: codexNextChosen === account.id } : {}),
       kind: account.kind,
       authPresent: account.authPresent,
+      ...(account.authPresent && await codexUsesApiKey(account.home) ? { codexApiKey: true } : {}),
       loginPending: compatibilityPending || login.state === "pending",
       loginState: authenticated ? "authenticated" : compatibilityPending ? "pending" : login.state,
       attemptState: compatibilityPending ? "pending" : login.attemptState,
       deviceAuth: login.deviceAuth,
       loginReason: authenticated || compatibilityPending ? null : login.reason ?? null,
-      ...(bindings ? { projects: accountProjectRows("codex", account.id, bindings, projectDisplayNames) } : {}),
+      ...(bindings ? { projects: accountProjectRows("codex", account.id, bindings, boundProjectLabel) } : {}),
       ...projection,
     };
-  });
+  }));
   const claudeLogins = claudeLoginSupervisor.forAccounts(claudeAccountList.map((account) => account.id));
   const claudeAccounts = claudeAccountList.map((account) => {
     const login = claudeLogins.get(account.id) ?? null;
@@ -200,7 +225,7 @@ export async function GET() {
       loginState: account.authPresent ? "authenticated" : "idle",
       attemptState: null,
       deviceAuth: null,
-      ...(bindings ? { projects: accountProjectRows("claude", account.id, bindings, projectDisplayNames) } : {}),
+      ...(bindings ? { projects: accountProjectRows("claude", account.id, bindings, boundProjectLabel) } : {}),
       // A denied or unavailable store cannot prove that credentials are absent.
       // Keep durable live auth evidence authoritative in either direction.
       ...accountProjection(claudeObservations[account.id], account.authPresent || account.credentialState === "unknown", now),

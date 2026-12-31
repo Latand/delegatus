@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 
 import { Archive, GitBranch, Trash2 } from "@/components/icons";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { cachedProjectName } from "@/lib/client/projectNameCache";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import { refusalText, type ProjectActionResult } from "./projectActions/rights";
 import { isDeletableProjectTranscript } from "@/lib/scanner/deleteSafety";
@@ -140,7 +142,7 @@ export function QuietFileRow({
         </span>
         {showProject ? (
           <span className="max-w-[28vw] shrink-0 truncate rounded-full border border-border bg-canvas px-1.5 py-0.5 text-[10px] font-semibold text-muted">
-            {file.project}
+            {projectLabel(t, file.project, file.projectName, cachedProjectName(file.project))}
           </span>
         ) : null}
         {activeSubtree ? (

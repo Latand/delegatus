@@ -140,8 +140,17 @@ function registryProcess(state: HostState): ProcessIdentity | null {
   return state.pid === null ? null : captureProcessIdentity(state.pid, undefined, state.processStartIdentity);
 }
 
+function launcherCustody(state: HostState): Pick<StructuredHostColumns, "installId" | "supportProcesses"> {
+  const installId = process.env.LLV_LAUNCHER_INSTALL_ID;
+  return {
+    ...(installId ? { installId } : {}),
+    ...(state.supportProcesses?.length ? { supportProcesses: state.supportProcesses } : {}),
+  };
+}
+
 export function codexHostColumns(state: HostState, writerClaimEpoch: number): StructuredHostColumns {
   return {
+    ...launcherCustody(state),
     ...(state.exitProcess ? { exitProcess: state.exitProcess } : {}),
     ...(state.viewerMcp ? { viewerMcp: state.viewerMcp } : {}),
     kind: "codex-app-server",
@@ -168,6 +177,7 @@ export function codexHostColumns(state: HostState, writerClaimEpoch: number): St
 
 export function claudeHostColumns(state: HostState, writerClaimEpoch: number): StructuredHostColumns {
   return {
+    ...launcherCustody(state),
     ...(state.exitProcess ? { exitProcess: state.exitProcess } : {}),
     kind: "claude-broker",
     endpoint: state.endpoint,
@@ -198,6 +208,7 @@ export function claudeHostColumns(state: HostState, writerClaimEpoch: number): S
 
 export function copilotHostColumns(state: HostState, writerClaimEpoch: number): StructuredHostColumns {
   return {
+    ...launcherCustody(state),
     ...(state.exitProcess ? { exitProcess: state.exitProcess } : {}),
     kind: "copilot-acp",
     endpoint: state.endpoint,
@@ -223,6 +234,7 @@ export function copilotHostColumns(state: HostState, writerClaimEpoch: number): 
 
 export function antigravityHostColumns(state: HostState, writerClaimEpoch: number): StructuredHostColumns {
   return {
+    ...launcherCustody(state),
     ...(state.exitProcess ? { exitProcess: state.exitProcess } : {}),
     kind: "antigravity-acp",
     endpoint: state.endpoint,
@@ -272,6 +284,7 @@ export interface StructuredHostPersistenceOptions {
 }
 
 interface ObservableStructuredHost {
+  pendingEventSync?(): Promise<void> | undefined;
   health(): Promise<HostState>;
   release(): Promise<void>;
   setWriterFence(check: () => boolean): void;
@@ -598,6 +611,8 @@ async function bindStructuredHostPersistence(
       });
   };
   const stop = () => withoutOperationLease(() => enqueue(async () => {
+    const sync = host.pendingEventSync?.();
+    if (sync) await sync;
     if (stopped) return;
     /* The held terminal write releases the claim once the tree is gone. */
     if (heldTerminal !== null) {
@@ -628,8 +643,8 @@ async function bindStructuredHostPersistence(
     stopped = true;
   }));
 
-  // Queue the initial write before subscribing; subscription emits synchronously,
-  // and later states must stay behind it while admission waits.
+  // Queue the initial write before subscribing. The first snapshot may
+  // arrive synchronously, and later states must stay behind it during admission.
   checkpointQueued = true;
   const initialWrite = enqueue(async () => {
     try {
@@ -680,7 +695,12 @@ async function bindStructuredHostPersistence(
   if (stopped) unsubscribe();
   const { endpoint, process } = columnsFromState(initialState, writerClaimEpoch);
   const binding = Object.assign(stop, {
-    flush: () => withoutOperationLease(() => enqueue(() => withoutOperationLease(persistPending))),
+    flush: () => withoutOperationLease(() => enqueue(async () => {
+      // The corresponding state notification runs when the prefix settles.
+      const sync = host.pendingEventSync?.();
+      if (sync) await sync;
+      await withoutOperationLease(persistPending);
+    })),
     custody: { claimOwner, claimEpoch: writerClaimEpoch, writerEpoch: writerClaimEpoch, endpoint, process },
   });
   hostPersistence.set(host, binding);
@@ -960,13 +980,15 @@ async function seatStopGuard(entry: AgentRegistryEntry, { protectedSeat, signatu
   if (!protectedSeat) return () => orchestratorSeatStoreSignature() === signature;
   const version = orphanArtifactVersion(entry);
   const engine = entry.key.engine;
-  if (!version || !entry.artifactPath || (engine !== "claude" && engine !== "codex")) return "a transcript that cannot be read";
-  if (host.pendingAttention.length) return "an unanswered permission or question";
-  if (host.activeTurnRef && !structuredHostOrphaned(entry)) return "an open turn";
+  const hold = (detail: string, proven: boolean) => ({ detail, proven });
+  if (host.pendingAttention.length) return hold("an unanswered permission or question", true);
+  if (!version || !entry.artifactPath || (engine !== "claude" && engine !== "codex"))
+    return hold("a transcript that cannot be read", false);
+  if (host.activeTurnRef && !structuredHostOrphaned(entry)) return hold("an open turn", true);
   const evidence = await readTranscriptCutEvidence(engine, entry.artifactPath);
-  if (!evidence.verified) return "a transcript that cannot be read";
+  if (!evidence.verified) return hold("a transcript that cannot be read", false);
   if (evidence.turn !== "terminal"
-    || host.activeTurnRef && !await abandonedTurnEnded(engine, entry.key.sessionId, entry.artifactPath)) return "a turn not proven finished";
+    || host.activeTurnRef && !await abandonedTurnEnded(engine, entry.key.sessionId, entry.artifactPath)) return hold("a turn not proven finished", evidence.turn === "busy");
   return (current: AgentRegistryEntry | undefined) => !!current?.structuredHost
     && (current.structuredHost.activeTurnRef ?? null) === (host.activeTurnRef ?? null) && !current.structuredHost.pendingAttention.length
     && current.artifactPath === entry.artifactPath && orphanArtifactVersion(current) === version;
@@ -997,7 +1019,7 @@ async function terminateVerifiedStructuredOrphan(
   if (!entry) return false;
   const custody = structuredCustodyIdentity(entry);
   const seatIdle = await seatStopGuard(entry, orphanSeatEvidence(snapshot));
-  if (typeof seatIdle === "string") return false;
+  if (typeof seatIdle !== "function") return false;
   // Every recovery caller shares this fence, including terminal rows and
   // skipped adoption. A closed foreground turn does not settle native jobs.
   // A proven-dead root still owes the existing captured-descendant cleanup.
@@ -1302,11 +1324,11 @@ export type OrphanedStructuredHostStop =
   /** The row is no orphan any more (claimed again, ended, or retired) by the
       time the stop looked; the caller reads it again. */
   | { state: "not-orphaned" }
-  | { state: "grace"; detail: string; until: number }
+  | { state: "grace"; protectedSeat: boolean; detail: string; until: number | null }
   /** The stop cannot proceed now. `until` bounds how long a send stays held
       behind it; `firstObserved` is true for the call that recorded the first
       refusal of this orphan, which raises the alarm. */
-  | { state: "refused"; detail: string; until: number; firstObserved: boolean };
+  | { state: "refused"; protectedSeat: boolean; detail: string; until: number; firstObserved: boolean };
 
 /** Work an orphan may still finish on its own: an open turn, pending
     attention, or Claude background shells. Unreadable background evidence
@@ -1365,6 +1387,7 @@ export async function stopOrphanedStructuredHost(
   }
   const rowKey = sessionKeyId(key);
   const admitted = Date.parse(options.admittedAt ?? "");
+  const seat = orphanSeatEvidence(snapshot);
   const refused = async (detail: string): Promise<OrphanedStructuredHostStop> => {
     const now = options.now();
     const observed = await orphanedHostFirstObservedAt(registry.filename, rowKey, engine, now, "stop-refused");
@@ -1372,7 +1395,7 @@ export async function stopOrphanedStructuredHost(
     console.error("[structured hosts] orphaned host whose owner process is gone could not be stopped", {
       key: rowKey, pid: engine.pid, detail, firstRefusedAt: new Date(observed).toISOString(), holdUntil: new Date(until).toISOString(),
     });
-    return { state: "refused", detail, until, firstObserved: observed === now };
+    return { state: "refused", protectedSeat: seat.protectedSeat, detail, until, firstObserved: observed === now };
   };
   if (entry.pendingAction !== null) return refused(`a pending ${entry.pendingAction} owns the row`);
   if (!engine.startIdentity || !engine.bootEpoch) {
@@ -1380,13 +1403,15 @@ export async function stopOrphanedStructuredHost(
   }
   const custody = structuredCustodyIdentity(entry);
   const now = options.now();
-  const seat = orphanSeatEvidence(snapshot);
   const seatIdle = await seatStopGuard(entry, seat);
-  const work = typeof seatIdle === "string" ? null : await orphanedHostInFlightWork(entry, now, seat.protectedSeat);
-  if (typeof seatIdle === "string" || work && !work.background.length && seat.protectedSeat) {
-    return { state: "grace", until: now + options.graceMs,
-      detail: `the orchestrator engine still holds ${typeof seatIdle === "string" ? seatIdle : work!.detail}; waiting for settlement or exit` };
+  // An inconclusive read forbids a signal. Only proven work renews a send.
+  if (typeof seatIdle !== "function") {
+    return { state: "grace", protectedSeat: true, until: seatIdle.proven ? now + options.graceMs : null,
+      detail: `the orchestrator engine still holds ${seatIdle.detail}; waiting for settlement or exit` };
   }
+  const work = await orphanedHostInFlightWork(entry, now, seat.protectedSeat);
+  if (work && !work.background.length && seat.protectedSeat)
+    return { state: "grace", protectedSeat: true, until: null, detail: work.detail };
   const inFlight = work?.detail ?? null;
   if (inFlight) {
     const observed = await orphanedHostFirstObservedAt(registry.filename, rowKey, engine, now);
@@ -1399,7 +1424,7 @@ export async function stopOrphanedStructuredHost(
       if (observed === now) console.error("[structured hosts] orphaned host whose owner process is gone held for its grace", {
         key: rowKey, pid: engine.pid, inFlight, firstObservedAt: new Date(observed).toISOString(), until: new Date(until).toISOString(),
       });
-      return { state: "grace", detail, until };
+      return { state: "grace", protectedSeat: seat.protectedSeat, detail, until };
     }
   }
   options.recheck?.();
@@ -1409,7 +1434,7 @@ export async function stopOrphanedStructuredHost(
     catch (error) {
       // A held journal is released in moments; anything else must not keep the messages waiting.
       if (error instanceof InterruptionJournalBusyError) {
-        return { state: "grace", until: now + 1_000, detail: "the notice of the background work its stop ends is waiting to be written" };
+        return { state: "grace", protectedSeat: true, until: now + 1_000, detail: "the notice of the background work its stop ends is waiting to be written" };
       }
       console.error("[structured hosts] a seat's cut background work could not be recorded", { key: rowKey, error: String(error) });
     }
@@ -1666,7 +1691,11 @@ export async function adoptCodexRegistryHosts(
         dependencies.assertActive?.();
         const claimDecision: StructuredHostClaimDecision = { refusal: null };
         const socketOwner = current.structuredHost.process && verifiedCodexSocketOwner({ endpoint: current.structuredHost.endpoint, process: current.structuredHost.process })
-          ? { endpoint: current.structuredHost.endpoint, process: current.structuredHost.process, signalDomain: current.structuredHost.signalDomain, signalBoundary: current.structuredHost.signalBoundary } : undefined;
+          ? {
+            endpoint: current.structuredHost.endpoint, process: current.structuredHost.process,
+            signalDomain: current.structuredHost.signalDomain, signalBoundary: current.structuredHost.signalBoundary,
+            supportProcesses: current.structuredHost.supportProcesses,
+          } : undefined;
         if (!socketOwner && current.structuredHost.process && processIdentityStatus(current.structuredHost.process) === "alive") {
           if (!settledOrphanWithPendingDelivery(registry, current)
             || !await stopSettledOrphanForPendingDelivery(registry, current, dependencies.orphanStop,
@@ -1980,7 +2009,7 @@ export async function detachCodexHostForViewerRestart(registry: AgentRegistry, k
     || state.pid !== entry.structuredHost.process.pid
     || state.processStartIdentity !== entry.structuredHost.process.startIdentity
     || state.endpoint !== entry.structuredHost.endpoint) return false;
-  if (!host.detachForViewerRestart()) return false;
+  if (!await host.detachForViewerRestart()) return false;
   (await registry.deliveryWriteOrBusy({ label: "registry.releaseStructuredHostClaim" }, registry.releaseStructuredHostClaim.bind(registry, key, entry.claimOwner, entry.claimEpoch)));
   return true;
 }

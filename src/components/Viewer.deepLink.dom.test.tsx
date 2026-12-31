@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, jest, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, mock, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 
 import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
+import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
 import { en } from "@/lib/i18n/en";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -280,6 +281,34 @@ function stubFetch(
 }
 
 let mounted: { unmount: () => void } | null = null;
+
+for (const [hash, conversation] of [
+  [`#c=${CONVERSATION_ID}`, true],
+  [`#f=${encodeURIComponent(TARGET_PATH)}`, true],
+  ["#f=%2Freports%2Findex.html", false],
+  ["#p=atlas", false],
+  ["", false],
+] as const) {
+  test(`${hash || "the board"} ${conversation ? "loads" : "skips"} the conversation view before catalog requests`, async () => {
+    dom.location.hash = hash;
+    // Let happy-dom deliver the fixture's hashchange before the Viewer
+    // subscribes. A pasted URL has no navigation event at mount.
+    await new Promise<void>(resolve => dom.setTimeout(resolve, 0));
+    const held = new Promise<void>(() => {}); // Aborted on unmount.
+    stubFetch(() => [], undefined, { hold: () => held });
+    const download = spyOn(await import("./onDemand/conversation"), "openConversationView")
+      .mockImplementation(() => { requestLog.push("conversation view"); });
+    try {
+      await mountViewer();
+      const catalog = requestLog.findIndex(url => url.startsWith("/api/files"));
+      expect(catalog).toBeGreaterThanOrEqual(0);
+      if (conversation) expect(requestLog.slice(0, catalog)).toContain("conversation view");
+      else expect(download).not.toHaveBeenCalled();
+    } finally {
+      download.mockRestore();
+    }
+  });
+}
 
 test("a pasted task link opens the card on the desktop board of its owning project", async () => {
   const task = { id: "relay-task", project: TARGET_PROJECT, status: "assigned", placement: "unplaced",
@@ -1167,6 +1196,27 @@ function onTestClock(name: string, body: () => Promise<void>): void {
 
 const quiescent = () => advance(300);
 const noticeKind = (host: HTMLElement) => host.querySelector("[data-link-pending-notice]")?.getAttribute("data-link-pending-notice") ?? null;
+
+for (const hash of [`#c=${CONVERSATION_ID}`, `#f=${encodeURIComponent(TARGET_PATH)}`]) {
+  test(`phone ${hash} skips the saved board while resolving the initial link`, async () => {
+    Object.assign(dom, { matchMedia: (query: string) => ({ ...matchMedia(query), matches: query === MOBILE_LAYOUT_QUERY }) });
+    try {
+      dom.location.hash = hash;
+      // Drain the fixture navigation before subscribing, as for a pasted URL.
+      await new Promise<void>(resolve => dom.setTimeout(resolve, 0));
+      dom.localStorage.setItem("llvProject", "other-project");
+      const held = new Promise<void>(() => {});
+      stubFetch(() => [], undefined, { hold: () => held });
+      const host = await mountViewer();
+      expect(host.textContent).not.toContain("other-project");
+      expect(await waitFor(() => noticeKind(host) === "opening")).toBe(true);
+      expect(host.textContent).toContain("other-project");
+    } finally {
+      unmountViewer();
+      Object.assign(dom, { matchMedia });
+    }
+  });
+}
 
 onTestClock("a resolved #c= keeps the scope that resolved it and never asks for the transcript path", async () => {
   dom.location.hash = `#c=${encodeURIComponent(CONVERSATION_ID)}`;

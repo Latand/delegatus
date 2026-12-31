@@ -21,7 +21,9 @@ import {
 } from "@/lib/accounts/projectBindings";
 import { agentRegistry } from "@/lib/agent/registry";
 import { headCwd } from "@/lib/agent/transcript";
-import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { operatorLocale } from "@/lib/operator/settings";
+import { canonicalProject } from "@/lib/projects/aliases";
+import { projectLabelOf, projectNamer } from "@/lib/projects/projectName";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
@@ -44,7 +46,6 @@ function projectView(project: string, bindings = accountProjectBindings()) {
   // A peer may reroute or update quota while a transcript head is being read.
   const facts = agentRegistry().projectAccountSelectionFacts();
   const now = Date.now();
-  const displayNames = projectAliasSnapshot().displayNames;
   /* Deliberate choices of an account outside this project's pool. Read once for
      both engines, and rendered beside the pool rather than instead of it: the
      pool is what the Viewer selects from on its own, and this is what somebody
@@ -52,7 +53,7 @@ function projectView(project: string, bindings = accountProjectBindings()) {
   const overrides = accountProjectOverrides({ project });
   return {
     project,
-    projectName: displayNames[project] ?? project,
+    projectName: projectLabelOf(project, operatorLocale() ?? "en"),
     engines: Object.fromEntries(ENGINES.map((engine) => {
       const catalog = engine === "claude" ? listClaudeAccounts() : listCodexAccounts();
       const selected = selectProjectAccount({
@@ -93,14 +94,15 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       return NextResponse.json(projectView(canonicalProject(requested)), { headers });
     }
     const bindings = accountProjectBindings();
-    const displayNames = projectAliasSnapshot().displayNames;
+    const namer = projectNamer();
+    const locale = operatorLocale() ?? "en";
     return NextResponse.json({
       bindings,
       accounts: Object.fromEntries(ENGINES.map((engine) => [
         engine,
         accountsFor(engine).map((account) => ({
           ...account,
-          projects: accountProjectRows(engine, account.accountId, bindings, displayNames),
+          projects: accountProjectRows(engine, account.accountId, bindings, project => namer.label(project, locale)),
         })),
       ])),
     }, { headers });

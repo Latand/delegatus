@@ -155,6 +155,23 @@ describe("the head and the rows above the list", () => {
     expect([overview.getAttribute("aria-current"), legatus.getAttribute("aria-current")]).toEqual([null, "page"]);
   });
 
+  test("New agent is the first row, drawn as its neighbours at rest and while its window is open", async () => {
+    const host = await render(sidebar());
+    const row = (name: string) => host.querySelector<HTMLElement>(`[data-rail-${name}]`)!;
+    const agent = row("new-agent");
+    expect([...agent.parentElement!.children]).toEqual([agent, row("overview"), row("legatus")]);
+    const look = () => [agent.className, agent.firstElementChild!.className];
+    const neighbour = (name: string) => [row(name).className, row(name).firstElementChild!.className];
+    expect(look()).toEqual(neighbour("overview"));
+    expect([agent.getAttribute("aria-haspopup"), agent.getAttribute("aria-expanded"), agent.getAttribute("aria-current")]).toEqual(["dialog", "false", null]);
+    await render(sidebar({ selected: "__overview__", newAgentOpen: true }), host);
+    expect(look()).toEqual(neighbour("overview"));
+    expect(look()).not.toEqual(neighbour("legatus"));
+    expect([agent.getAttribute("aria-expanded"), agent.getAttribute("aria-current"), row("overview").getAttribute("aria-current")]).toEqual(["true", null, "page"]);
+    /* A page's row opens no window. */
+    expect([row("overview").hasAttribute("aria-haspopup"), row("overview").hasAttribute("aria-expanded")]).toEqual([false, false]);
+  });
+
   test("Legatus's row counts the open forms of every project, and says nothing while none waits", async () => {
     const quiet = readFleet(files, NOW, []);
     const host = await render(sidebar());
@@ -243,7 +260,8 @@ describe("the list", () => {
     const name = dialog.querySelector<HTMLInputElement>("input")!;
     expect(document.activeElement === name).toBe(true);
     /* The window has the New agent window's foot, and the one filled button on the screen is its own. */
-    expect([...document.querySelectorAll("button")].filter((button) => /\bbg-brand\b/.test(button.className)).map((button) => button.textContent)).toEqual([t("rail.create")]);
+    const filled = () => [...document.querySelectorAll("button")].filter((button) => /\bbg-brand\b/.test(button.className)).map((button) => button.textContent);
+    expect(filled()).toEqual([t("rail.create")]);
     const foot = dialog.querySelector("button[type='submit']")!.parentElement!;
     expect([...foot.querySelectorAll("button")].map((button) => button.textContent)).toEqual([t("common.cancel"), t("rail.create")]);
     await type(name, "Elm");
@@ -251,7 +269,7 @@ describe("the list", () => {
     await settle();
     expect(selected).toEqual(["made-Elm"]);
     expect(document.querySelector("[data-nav-window]")).toBeNull();
-    expect(host.querySelector("[data-rail-new-agent]")!.className).toContain("bg-brand");
+    expect(filled()).toEqual([]);
   });
 });
 

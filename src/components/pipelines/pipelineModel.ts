@@ -1,3 +1,4 @@
+import { laneHasUnpublishedChanges } from "@/lib/pipelines/taskFinish";
 import { DEFAULT_FAIL_EDGE_ROUNDS, MAX_PIPELINE_STAGES } from "@/lib/pipelines/limits";
 import { roleNameById } from "@/components/builderCopy";
 import { reviewerBindingTargetsForRound } from "@/components/flows/flowModel";
@@ -141,8 +142,9 @@ export function pipelinesForProjects(pipelines: Pipeline[], projects: ReadonlySe
     return pipeline.runs.some((run) => run.attempts.some((attempt) => Boolean(attempt.agentPath && paths.has(attempt.agentPath))));
   });
 }
-export function pipelineStateLabel(t: TFunction, state: PipelineState): string {
-  return t(`pipelineState.${state}`);
+export function pipelineStateLabel(t: TFunction, source: PipelineState | Pipeline): string {
+  if (typeof source === "string") return t(`pipelineState.${source}`);
+  return laneHasUnpublishedChanges(source) ? t("taskHistory.unpublished") : t(`pipelineState.${source.state}`);
 }
 
 /** A lane that asks the operator for something. A paused lane is not one:
@@ -199,14 +201,7 @@ export const STAGE_GLYPH: Record<StageChipState, string> = {
 
 
 
-/** Whether a stage is still open to configuration: it never ran, in a pipeline
-    that is not over. The engine snapshots a stage's config at its first
-    attempt, so the desktop's placeholder pane, the strip's configure chip and
-    the phone's stage row all ask this one predicate rather than each keeping
-    its own copy of the rule. */
-export function stageConfigurable(pipeline: Pipeline, stageId: string): boolean {
-  return stageAttempts(pipeline, stageId).length === 0 && pipeline.state !== "completed" && pipeline.state !== "closed";
-}
+export { stageConfigurable } from "@/lib/pipelines/stageChip";
 
 /** Pipeline lifecycle states that still project planned-stage placeholders on the
     board: a draft/provisioning/running/blocked pipeline shows its yet-to-launch
@@ -1042,7 +1037,7 @@ export function pipelineAnnouncement(t: TFunction, pipeline: Pipeline): string {
   const stageLabel = stage ? stageChipLabel(t, stage) : "";
   return t("pipelineStrip.announce", {
     task: pipeline.task,
-    state: pipelineStateLabel(t, pipeline.state),
+    state: pipelineStateLabel(t, pipeline),
     stage: stageLabel,
     k,
     n,

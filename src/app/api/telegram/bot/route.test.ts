@@ -636,3 +636,170 @@ test("Telegram's per-message reaction limit returns a named refusal after one wr
   expect(await response.json()).toMatchObject({ code: "reaction_limit_reached", retryable: false });
   expect(transport.callsOf("setMessageReaction").map(call => call.params.message_id)).toEqual([520]);
 });
+
+/* ---- a person named by an agent ------------------------------------------- */
+
+const PERSON = { id: 700000611, type: "private", first_name: "Person", last_name: "C", username: "person_c" };
+const post = (body: Record<string, unknown>) => agentRoute.POST(request("/api/telegram/bot/agent", { method: "POST", headers: AGENT, body }));
+
+test("an agent writes, sends a file and reacts to a person Delegatus never saw, by numeric id", async () => {
+  await connected();
+  transport.handlers.getChat = () => ok({ ...PERSON });
+  transport.script("sendMessage", ok({ message_id: 301, date: 3 }));
+  transport.script("sendDocument", ok({ message_id: 302, date: 3 }));
+  transport.script("setMessageReaction", ok(true));
+  const sent = await post({ op: "send", clientRequestId: "person-text", chat: String(PERSON.id), text: "hello" });
+  expect(sent.status).toBe(200);
+  expect(await sent.json()).toMatchObject({ chatId: String(PERSON.id), messageIds: [301], attributedTo: { conversationId: "conversation_writer" } });
+  expect(transport.callsOf("getChat")).toHaveLength(1);
+  const file = path.join(HOME, "handoff", "person.md");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "# Note\n");
+  expect((await post({ op: "send_document", clientRequestId: "person-file", chat: "@person_c", document: { path: file } })).status).toBe(200);
+  expect(transport.callsOf("sendDocument")[0]!.params.chat_id).toBe(PERSON.id);
+  expect((await setReaction(THUMBS_UP, 9, String(PERSON.id))).status).toBe(200);
+  expect(await (await agentRoute.GET(request("/api/telegram/bot/agent?op=chats"))).json())
+    .toMatchObject({ chats: expect.arrayContaining([expect.objectContaining({ chatId: String(PERSON.id), type: "private", postAllowed: true, postRefusal: null })]) });
+});
+
+test("a reaction to an unknown person looks them up; reading reactions does not record anyone", async () => {
+  await connected();
+  transport.handlers.getChat = () => ok({ ...PERSON });
+  const read = await reactionCatalog(String(PERSON.id));
+  expect(read.status).toBe(404);
+  expect(transport.callsOf("getChat")).toHaveLength(0);
+  transport.script("setMessageReaction", ok(true));
+  expect((await setReaction(THUMBS_UP, 9, String(PERSON.id))).status).toBe(200);
+  expect(service.status().chats.some(chat => chat.chatId === String(PERSON.id))).toBe(true);
+});
+
+test("an unknown group, a refused person and an unknown @username answer with their own reason and post nothing", async () => {
+  await connected();
+  const group = await post({ op: "send", clientRequestId: "unknown-group", chat: "-1000000000999", text: "x" });
+  expect(group.status).toBe(404);
+  expect(await group.json()).toMatchObject({ code: "chat_unknown", error: expect.stringContaining("only the operator adds one") });
+  transport.script("getChat", refused(400, "Bad Request: chat not found"));
+  const never = await post({ op: "send", clientRequestId: "never", chat: String(PERSON.id), text: "x" });
+  expect(await never.json()).toMatchObject({ code: "bot_not_in_chat", retryable: false, error: expect.stringContaining("press Start") });
+  const byName = await post({ op: "send", clientRequestId: "by-name", chat: "@person_c", text: "x" });
+  expect(await byName.json()).toMatchObject({ code: "chat_unknown", error: expect.stringContaining("only by numeric id") });
+  expect(transport.calls.filter(call => call.method.startsWith("send"))).toEqual([]);
+  expect(cloneSends).toBe(0);
+  expect(service.status().chats.map(chat => chat.chatId)).toEqual([String(TEAM.id)]);
+});
+
+test("with a paired clone that refuses the person, a blocked bot is still the reason the agent reads", async () => {
+  await connected();
+  transport.script("getChat", ok({ ...PERSON }));
+  transport.script("sendMessage", refused(403, "Forbidden: bot was blocked by the user"));
+  const response = await post({ op: "send", clientRequestId: "clone-and-blocked", chat: String(PERSON.id), text: "x" });
+  expect(cloneSends).toBe(1);
+  expect(await response.json()).toMatchObject({ code: "forbidden", error: expect.stringContaining("blocked the bot") });
+});
+
+/* A refused first contact must tell the caller nothing about who the id is. */
+
+const listedPeople = async () => {
+  const listed = await (await agentRoute.GET(request("/api/telegram/bot/agent?op=chats&includeInactive=1", { headers: AGENT }))).text();
+  return { listed, known: service.knownChatId(String(PERSON.id)) };
+};
+async function expectNobodyLearned(response: Response) {
+  expect(await response.text()).not.toMatch(/Person C|person_c/);
+  const { listed, known } = await listedPeople();
+  expect(listed).not.toMatch(/Person C|person_c|700000611/);
+  expect(known).toBeNull();
+}
+
+test("a call refused on its own arguments asks Telegram nothing about an unknown id and records nobody", async () => {
+  await connected();
+  transport.handlers.getChat = () => ok({ ...PERSON });
+  const chat = String(PERSON.id);
+  const secretFile = path.join(HOME, "handoff", "secret.md");
+  fs.mkdirSync(path.dirname(secretFile), { recursive: true });
+  fs.writeFileSync(secretFile, `token ${TOKEN}\n`);
+  const calls: Array<[string, Record<string, unknown>, string]> = [
+    ["empty text", { op: "send", clientRequestId: "empty", chat, text: " " }, "text_empty"],
+    ["no request id", { op: "send", chat, text: "hello" }, "bad_request"],
+    ["text too long", { op: "send", clientRequestId: "long", chat, text: "x".repeat(200_000) }, "text_too_long"],
+    ["message id 0", { op: "set_reaction", chat, messageId: 0, reaction: THUMBS_UP }, "bad_request"],
+    ["invalid reaction", { op: "set_reaction", chat, messageId: 9, reaction: { type: "emoji" } }, "reaction_invalid"],
+    ["paid reaction", { op: "set_reaction", chat, messageId: 9, reaction: PAID_REACTION }, "reaction_paid_unsupported"],
+    ["no photos", { op: "send_media", clientRequestId: "photos", chat, images: [] }, "photo_invalid"],
+    ["media without a request id", { op: "send_media", chat, images: [] }, "bad_request"],
+    ["missing file", { op: "send_document", clientRequestId: "file", chat, document: { path: path.join(HOME, "handoff", "absent.md") } }, "document_invalid"],
+    ["secret in the file", { op: "send_document", clientRequestId: "secret", chat, document: { path: secretFile } }, "document_secret"],
+  ];
+  for (const [name, body, code] of calls) {
+    const response = await post(body);
+    expect({ name, code: (await response.clone().json()).code }).toEqual({ name, code });
+    await expectNobodyLearned(response);
+    expect({ name, asked: transport.callsOf("getChat").length }).toEqual({ name, asked: 0 });
+  }
+  expect(cloneSends).toBe(0);
+});
+
+test("a reaction, text, photo or file Telegram refuses leaves an unknown person unrecorded", async () => {
+  await connected();
+  transport.handlers.getChat = () => ok({ ...PERSON });
+  const chat = String(PERSON.id);
+  const directory = path.join(HOME, "handoff");
+  fs.mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, "refused.md"), image = path.join(directory, "refused.png");
+  fs.writeFileSync(file, "# Note\n");
+  fs.writeFileSync(image, await sharp({ create: { width: 1, height: 1, channels: 3, background: { r: 1, g: 2, b: 3 } } }).png().toBuffer());
+  transport.script("setMessageReaction", refused(400, "Bad Request: message to react not found"), unreachable("timed_out"));
+  for (const method of ["sendMessage", "sendPhoto", "sendDocument"]) transport.script(method, refused(403, "Forbidden: bot was blocked by the user"));
+  for (const body of [
+    { op: "set_reaction", chat, messageId: 9, reaction: THUMBS_UP },
+    { op: "set_reaction", chat, messageId: 9, reaction: THUMBS_UP },
+    { op: "send", clientRequestId: "refused-text", chat, text: "hello" },
+    { op: "send_media", clientRequestId: "refused-photo", chat, images: [{ path: image, caption: "" }] },
+    { op: "send_document", clientRequestId: "refused-file", chat, document: { path: file } },
+  ]) {
+    const response = await post(body);
+    expect(response.ok).toBe(false);
+    await expectNobodyLearned(response);
+  }
+  expect(transport.callsOf("setMessageReaction")).toHaveLength(2);
+  expect(["sendMessage", "sendPhoto", "sendDocument"].map(method => transport.callsOf(method).length)).toEqual([1, 1, 1]);
+});
+
+test("a first photo, file or reaction Telegram accepts lists the person", async () => {
+  await connected();
+  const directory = path.join(HOME, "handoff");
+  fs.mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, "first.md"), image = path.join(directory, "first.png");
+  fs.writeFileSync(file, "# Note\n");
+  fs.writeFileSync(image, await sharp({ create: { width: 1, height: 1, channels: 3, background: { r: 1, g: 2, b: 3 } } }).png().toBuffer());
+  transport.script("sendPhoto", ok({ message_id: 401, date: 3 }));
+  transport.script("sendDocument", ok({ message_id: 402, date: 3 }));
+  transport.script("setMessageReaction", ok(true));
+  for (const [offset, body] of [
+    { op: "send_media", clientRequestId: "first-photo", images: [{ path: image, caption: "" }] },
+    { op: "send_document", clientRequestId: "first-file", document: { path: file } },
+    { op: "set_reaction", messageId: 9, reaction: THUMBS_UP },
+  ].entries()) {
+    const id = PERSON.id + offset;
+    transport.handlers.getChat = () => ok({ ...PERSON, id });
+    expect((await post({ ...body, chat: String(id) })).status).toBe(200);
+    expect(service.listChats().chats.find(row => row.chatId === String(id))).toMatchObject({ title: "Person C", username: "person_c", type: "private", postAllowed: true });
+  }
+});
+
+test("an uncertain first send keeps its claim: the same clientRequestId answers it and posts nothing again", async () => {
+  await connected();
+  transport.handlers.getChat = () => ok({ ...PERSON });
+  transport.script("sendMessage", unreachable("timed_out"));
+  const body = { op: "send", clientRequestId: "uncertain-first", chat: String(PERSON.id), text: "hello" };
+  const first = await post(body);
+  expect((await first.clone().json()).code).toBe("send_uncertain");
+  await expectNobodyLearned(first);
+  const asked = transport.callsOf("getChat").length;
+  /* Even when Telegram can no longer be asked, the claim answers. */
+  transport.handlers.getChat = () => unreachable("network_failed");
+  const again = await post(body);
+  expect((await again.clone().json()).code).toBe("send_uncertain");
+  await expectNobodyLearned(again);
+  expect(transport.callsOf("getChat")).toHaveLength(asked);
+  expect(transport.callsOf("sendMessage")).toHaveLength(1);
+});

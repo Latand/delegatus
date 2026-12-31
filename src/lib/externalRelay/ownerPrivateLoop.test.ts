@@ -93,7 +93,8 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     await service.sendOwnerReview({ clientRequestId: round.id, message: rich });
     expect(cloneAttempts).toBe(1);
     expect(transport.callsOf("sendRichMessage")[0]!.params.chat_id).toBe(41);
-    expect(store.chat("41")!.postAllowed).toBe(false);
+    // The review needs no switch, and leaves none behind: the chat is open like any private chat.
+    expect(store.chat("41")).toMatchObject({ alias: null, postAllowed: true });
     const sentMarkdown = (transport.callsOf("sendRichMessage")[0]!.params.rich_message as { markdown: string }).markdown;
     const copyButton = sentMarkdown.match(/<tg-button type="copy_text"[^>]* text="([^"]*)">Варіант 2<\/tg-button>/);
     expect(copyButton).not.toBeNull();

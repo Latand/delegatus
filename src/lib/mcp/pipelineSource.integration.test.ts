@@ -618,6 +618,25 @@ test("SDK stage reports derive execution from the held attempt and refuse anothe
   expect(text).not.toContain("reason-tail".repeat(100));
 });
 
+test("a claimed operator cannot attach a review or override the merge cutoff through MCP or HTTP", async () => {
+  const f = await fixture();
+  const initial = f.row();
+  for (const extra of [{ admitBeforeSetting: true }, { reviewConversationId: f.other.id }]) {
+    const body = { action: "retry-merge", src: undefined, actor: { kind: "operator" }, ...extra };
+    const refused = await f.call(Object.keys(extra)[0]!, body);
+    expect(refused.isError).toBe(true);
+    expect(JSON.stringify(refused.content)).toContain("only the project seat or operator");
+    for (const capability of [f.caller.capability, f.source.capability, undefined]) {
+      const response = await fetch(new URL(`/api/pipelines/${initial.id}`, f.listener.url), {
+        method: "PATCH", headers: { "content-type": "application/json", ...(capability ? { "x-llv-spawn-capability": capability } : {}) },
+        body: JSON.stringify(body),
+      });
+      expect(response.status, await response.text()).toBe(403);
+    }
+    expect(f.row()).toEqual(initial);
+  }
+});
+
 test("only the creator, project seat and operator control a lane hold across MCP and HTTP", async () => {
   const { registerPipelineTick } = await import("../pipelines/controllerSignal");
   cleanups.push(registerPipelineTick(async () => {}));

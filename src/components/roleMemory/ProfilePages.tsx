@@ -11,6 +11,7 @@ import { useModalLayer } from "@/components/modalLayer";
 import { openSettings } from "@/components/settings/openSettings";
 import { BUTTON, DetailsRow, FIELD, FOCUS, LinkRow, Literal, PRIMARY, SectionHead, SettingsDensity, TEXT_ACTION, TextRow } from "@/components/settings/settingsRows";
 import { StatusDot, type DotTone } from "@/components/settings/StatusDot";
+import { readableProjectName } from "@/lib/displayNames";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import type { CommitCounts, LocalProfile } from "@/lib/memory/localProfile/contract";
 import { isCrossProjectRoleScope, scopeProject } from "@/lib/memory/roleScopes";
@@ -178,7 +179,7 @@ export function StopSyncingQuestion({ id, profile, mobile, onClose }: { id: stri
 function scopeWords(t: TFunction, scope: string, project: string, names: Readonly<Record<string, string>>): string {
   if (scope === "machine") return t("roleMemory.machineSection");
   const owner = scopeProject(scope);
-  const where = isCrossProjectRoleScope(scope) ? t("memoryProfile.everyProject") : !owner || owner === project ? t("memoryProfile.thisProject") : names[owner] ?? t("profilePage.otherProject");
+  const where = isCrossProjectRoleScope(scope) ? t("memoryProfile.everyProject") : !owner || owner === project ? t("memoryProfile.thisProject") : readableProjectName(names[owner]) ?? t("profilePage.otherProject");
   return scope.startsWith("role:") ? `${roleNameById(t, scope.slice(scope.lastIndexOf(":") + 1))} · ${where}` : `${t("roleMemory.projectSection")} · ${where}`;
 }
 

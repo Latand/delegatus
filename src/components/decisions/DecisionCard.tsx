@@ -8,7 +8,7 @@ import { Check, ChevronDown } from "@/components/icons";
 import { MicButtonView } from "@/components/MicButton";
 import { currentDecisionDraft, initialDraft, saveDecisionDraft, useStoredDecisionDraft, type Draft } from "@/components/prototypeReview/decisionDrafts";
 import { DecisionQuestionLinks, DecisionQuestions, selectPrototypeAnswer } from "@/components/prototypeReview/DecisionQuestions";
-import { roundGallery } from "@/components/prototypeReview/PrototypeReview";
+import { roundGallery } from "@/components/prototypeReview/gallery";
 import { PrototypeTelegramActions } from "@/components/prototypeReview/PrototypeTelegramActions";
 import { useDictation } from "@/hooks/useDictation";
 import { openPrototypeReview } from "@/hooks/usePrototypeReview";

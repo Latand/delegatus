@@ -800,6 +800,33 @@ test("a held payload scan expires under the sealed-graph step and adopts without
     }
   }), 24_000);
 
+test("the leased worker reports why a pnpm workspace could not start before any stage ran", () => withControllerAuditState(async () => {
+  const { h, git, repo, root } = await realWorktreeLane("workspace-lock", BUILD_ONLY as never);
+  try {
+    fs.appendFileSync(path.join(repo, ".gitignore"), "node_modules\n");
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+    fs.writeFileSync(path.join(repo, "pnpm-lock.yaml"), "lockfileVersion: 9\n");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-m", "fixture workspace");
+    await git(repo, "push", "origin", "main");
+    delete h.ports.provisionExec;
+    const { pipeline: lane } = await createPipelineFromRequest({ task: "Prepare workspace", publication: "internal",
+      repoDir: repo, stages: BUILD_ONLY as never }, h.ports);
+    await driveProvisioning(h.ports, async () => (await findControllerPipeline(lane!.id))?.state !== "provisioning");
+    const current = await findControllerPipeline(lane!.id);
+    expect(current?.state).toBe("needs_decision");
+    expect(current?.stateDetail).toContain("bun.lock");
+    expect(current?.provisioningJob?.interruption?.reason).toBe("private-install-unverified");
+    expect(current?.runs[0]?.attempts).toHaveLength(0);
+    expect(fs.existsSync(path.join(lane!.worktreeDir, "node_modules"))).toBe(false);
+  } finally {
+    await settleProvisioningJobsForTests();
+    await settlePipelineControllerJobs();
+    await settlePipelineStopReadLanes();
+    await removeProvisioningFixture(root);
+  }
+}), 24_000);
+
 test("the leased worker borrows matching source tools without an install lockfile", () => withControllerAuditState(async () => {
   const { h, git, repo, root } = await realWorktreeLane("matching-private-source", BUILD_ONLY as never);
   try {

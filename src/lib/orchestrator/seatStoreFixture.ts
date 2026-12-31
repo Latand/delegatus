@@ -64,3 +64,15 @@ export function clearStoredSeatRecord(): void {
 export function addStoredSeatRows(rows: readonly { key: string; value: unknown }[]): void {
   orchestratorSeatCollectionForTests().patchSync(() => ({ records: rows.map((row) => ({ key: row.key, value: row.value })) }));
 }
+
+/** Leave the stored revocation of one conversation as `damage` returns it, and
+    answer its repair. */
+export function damageStoredRevocation(conversationId: string, damage: (value: Record<string, unknown>) => unknown): () => void {
+  for (let seq = 0; seq < 10_000; seq += 1) {
+    const row = orchestratorSeatCollectionForTests().get(`revocation:${String(seq).padStart(12, "0")}`);
+    if ((row?.value as { conversationId?: unknown } | undefined)?.conversationId !== conversationId) continue;
+    addStoredSeatRows([{ key: row!.key, value: damage({ ...row!.value as Record<string, unknown> }) }]);
+    return () => addStoredSeatRows([row!]);
+  }
+  throw new Error("no stored revocation names this conversation");
+}

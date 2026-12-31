@@ -38,11 +38,35 @@ else {
   return command;
 }
 
+/** Selects a handoff only when the classifier input names project-b's report
+ * above the owner's decision, so a dropped publication record fails the case. */
+export function ownerPublicationIntentFixture(root: string, capture: string): string {
+  const command = path.join(root, "route-publication-decision");
+  fs.writeFileSync(command, `#!${process.execPath}
+const fs = require('fs'), args = process.argv.slice(2);
+const prompt = await Bun.stdin.text();
+fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ prompt }));
+const input = JSON.parse(prompt.trimEnd().split('\\n').at(-1));
+const output = { seat_handoff: input.text === 'Keep the compact labels.' && input.delegatus_publications.some(row =>
+  row.kind === 'bridge_report' && row.relation === 'reply_chain' && row.project.key === 'project-b') };
+if (args.includes('--output-last-message')) fs.writeFileSync(args[args.indexOf('--output-last-message') + 1], JSON.stringify(output));
+else {
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', tools: ['StructuredOutput'], mcp_servers: [] }));
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: output }));
+}
+`, { mode: 0o700 });
+  return command;
+}
+
 export function ownerAnswerFixture(root: string, answer: Record<string, unknown>): string {
   const command = path.join(root, "route-ordinary-guest-answer");
   fs.writeFileSync(command, `#!${process.execPath}
 const args = process.argv.slice(2);
 await Bun.stdin.text();
+if (args.includes('--output-last-message')) {
+  require('fs').writeFileSync(args[args.indexOf('--output-last-message') + 1], ${JSON.stringify(JSON.stringify(answer))});
+  process.exit(0);
+}
 const tools = args[args.indexOf('--tools') + 1] === 'WebSearch' ? ['StructuredOutput', 'WebSearch'] : ['StructuredOutput'];
 console.log(JSON.stringify({ type: 'system', subtype: 'init', tools, mcp_servers: [] }));
 console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: ${JSON.stringify(answer)} }));

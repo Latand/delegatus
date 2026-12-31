@@ -29,6 +29,7 @@ import {
 } from "@/lib/pipelines/controller";
 import { StructuredRuntimeRequirementError } from "@/lib/proc/darwinIdentity";
 import { RuntimeHostUnavailableError } from "@/lib/runtime/client";
+import { StructuredStartupDeadlineError } from "@/lib/runtime/startupWork";
 import { didStructuredHostStartupFail, markStructuredHostStartupReady } from "@/lib/runtime/startupStatus";
 import { registerNodeViewerRuntime } from "./instrumentation";
 
@@ -1053,6 +1054,37 @@ test("startup failures back off into minutes and every attempt logs only safe fi
   ]));
   expect(JSON.stringify(logged)).not.toContain(privateDiagnostic);
   expect(Math.max(...attemptTimes.map((start) => attemptTimes.filter((at) => at >= start && at < start + 60_000).length))).toBe(4);
+});
+
+test("a pass deadline that advanced its checkpoint retries at the first delay; one that read nothing backs off", async () => {
+  const scheduled: Array<{ callback: () => void; delayMs: number }> = [];
+  const logged: unknown[][] = [];
+  const deadline = (resumable: boolean) => Object.assign(new StructuredStartupDeadlineError("structured startup read deadline exceeded"),
+    resumable ? { resumable: true } : {});
+  const outcomes = [deadline(true), deadline(true), deadline(false), deadline(false), deadline(true), null];
+  try {
+    await runStructuredHostStartup(async () => {
+      const outcome = outcomes.shift();
+      if (outcome) throw outcome;
+    }, (...args) => { logged.push(args); }, {
+      random: () => 0.5,
+      schedule: (callback, delayMs) => { scheduled.push({ callback, delayMs }); return {}; },
+    });
+    const delays: number[] = [];
+    while (scheduled.length) {
+      const next = scheduled.shift()!;
+      delays.push(next.delayMs);
+      next.callback();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    expect(delays).toEqual([5_000, 5_000, 5_000, 10_000, 5_000]);
+    expect(logged.map(([, fields]) => (fields as { resumesFromCheckpoint?: boolean }).resumesFromCheckpoint ?? false))
+      .toEqual([true, true, false, false, true, false]);
+    expect(logged.at(-1)).toEqual(["[structured hosts] startup adoption recovered", { attempts: 6 }]);
+  } finally {
+    markStructuredHostStartupReady();
+  }
 });
 
 test("startup ignores duplicate retry callbacks during adoption and after ready", async () => {

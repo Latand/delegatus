@@ -2,9 +2,11 @@
 
 import { useCallback, useSyncExternalStore } from "react";
 
+import { dictionaryReady, loadDictionary } from "@/lib/i18n/dictionaries";
+
 import { translate, type Locale, type TFunction } from "./core";
 
-export { translate } from "./core";
+export { hasMessage, translate } from "./core";
 export type { Locale, PluralForms, Message, Dictionary, MessageKey, TFunction } from "./core";
 const STORAGE_KEY = "llv_lang";
 
@@ -29,13 +31,35 @@ function detectLocale(): Locale {
 
 let current: Locale = "en";
 let hydrated = false;
+/* The language asked for whose file has not arrived; `failure` is set once its
+   download failed. The page keeps showing `current` meanwhile. */
+type LanguageWait = { locale: Locale; failure: unknown } | null;
+let awaited: LanguageWait = null;
 const listeners = new Set<() => void>();
+const notify = () => { for (const listener of listeners) listener(); };
 
 function ensureHydrated() {
   if (hydrated || typeof window === "undefined") return;
   hydrated = true;
   current = detectLocale();
   if (typeof document !== "undefined") document.documentElement.lang = current;
+  if (!dictionaryReady(current)) fetchLanguage(current);
+}
+
+function show(next: Locale) {
+  current = next;
+  if (typeof document !== "undefined") document.documentElement.lang = next;
+  notify();
+}
+
+function fetchLanguage(locale: Locale) {
+  const wait: NonNullable<typeof awaited> = { locale, failure: null };
+  awaited = wait;
+  /* A later choice replaces this wait, and its file then changes nothing. */
+  loadDictionary(locale).then(
+    () => { if (awaited === wait) { awaited = null; show(locale); } },
+    (failure: unknown) => { if (awaited === wait) { awaited = { locale, failure: failure ?? new Error("no dictionary") }; notify(); } },
+  );
 }
 
 export function getLocale(): Locale {
@@ -48,16 +72,51 @@ export function getLocale(): Locale {
     own choice, {@link chooseLocale}, reaches the server. */
 export function setLocale(next: Locale) {
   hydrated = true;
-  if (next === current) return;
-  current = next;
+  if (next === (awaited?.locale ?? current)) return;
   try {
     window.localStorage.setItem(STORAGE_KEY, next);
   } catch {
     /* ignore storage failures — the choice still applies for this session */
   }
-  if (typeof document !== "undefined") document.documentElement.lang = next;
-  for (const listener of listeners) listener();
+  /* The old language stays on screen until the new one is here in full. */
+  if (!dictionaryReady(next)) {
+    fetchLanguage(next);
+    notify();
+    return;
+  }
+  awaited = null;
+  show(next);
 }
+
+export type LanguageState =
+  /** Whether the page has a language to draw in, and the failed download of the one asked for. */
+  | { ready: boolean; failure: null }
+  | { ready: boolean; failure: { cause: unknown; retry: () => void } };
+
+const READY: LanguageState = { ready: true, failure: null };
+const WAITING: LanguageState = { ready: false, failure: null };
+let failed: { wait: LanguageWait; state: LanguageState } | null = null;
+
+function languageState(): LanguageState {
+  ensureHydrated();
+  const ready = dictionaryReady(current);
+  const wait = awaited;
+  if (!wait?.failure) return ready ? READY : WAITING;
+  if (failed?.wait !== wait) {
+    failed = { wait, state: { ready, failure: { cause: wait.failure, retry: () => { fetchLanguage(wait.locale); notify(); } } } };
+  }
+  return failed.state;
+}
+
+/** The language's own download. Until `ready`, only the boot texts exist
+    (`boot.ts`), so a page mounts its text under this. The server render and
+    hydration always answer "not ready": neither knows the reader's language. */
+export function useLanguage(): LanguageState {
+  return useSyncExternalStore(subscribe, languageState, () => WAITING);
+}
+
+/* The file is asked for as the script starts, ahead of the first render. */
+if (typeof window !== "undefined" && !dictionaryReady("en") && !dictionaryReady("uk")) ensureHydrated();
 
 /**
  * The operator's choice from the language toggle. Besides this browser it is
@@ -103,6 +162,7 @@ let operatorLocaleSynced = false;
 export function resetLocaleForTests(): void {
   operatorLocaleSynced = false;
   hydrated = false;
+  awaited = null;
   current = "en";
 }
 

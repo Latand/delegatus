@@ -76,8 +76,9 @@
 .bt-stage-work { position: absolute; top: 9px; bottom: 9px; border-radius: 3px; opacity: .75; }
 .bt-legend { margin: 3px 0 0; max-width: 680px; font-weight: 400; }
 .board-timeline .bt-earlier { position: absolute; z-index: 2; top: 50%; transform: translateY(-50%); min-height: 24px; padding: 2px 6px; background: var(--color-canvas); color: var(--color-secondary); font-size: var(--text-label); white-space: nowrap; }
-/* The chart fills what the seat leaves of the page, and keeps 440px: with the seat panel expanded the page scrolls under it, as the kanban's does. */
-.kb .kb-page > .board-frame:has(> .board-timeline), .kb .kb-page:has(> .seat-return) > .board-frame:has(> .board-timeline) { flex: 1 1 auto; height: auto; min-height: 440px; }
+/* The chart fills what the seat leaves of the page, and keeps 440px: with the seat panel expanded the page scrolls under it, as the kanban's does.
+   Its height is its content's, so it is not size-contained as the columns are. */
+.kb .kb-page > .board-frame:has(> .board-timeline), .kb .kb-page:has(> .seat-return) > .board-frame:has(> .board-timeline) { contain: none; flex: 1 1 auto; height: auto; min-height: 440px; }
 .kb .board-rest { display: contents; }
 .kb .board-rest[hidden] { display: none; }
 .kb .bar[data-fit~="panels"] [data-board-timeline-toggle] { display: none; }

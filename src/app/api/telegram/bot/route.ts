@@ -27,7 +27,7 @@ export const dynamic = "force-dynamic";
  * bot id, with each chat's report destinations added. The token arrives on `connect` and never leaves this server again.
  *
  * Every POST is the operator's alone: an agent presenting its capability is
- * refused, so no agent can connect a bot or widen its own allowlist.
+ * refused, so no agent can connect a bot or change where agents may post.
  */
 
 export async function GET(req: NextRequest) {

@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "classification": "synthetic",
-  "runId": "llv-readme-34loyU",
-  "capturedAt": "2026-12-25T06:09:09.491Z",
+  "runId": "llv-readme-gtVkCJ",
+  "capturedAt": "2026-12-29T00:20:58.707Z",
   "generator": "scripts/capture-readme-media.ts",
-  "generatorSha256": "b2ff23412dc841fb22ca639c6436a5fb81ba8a8246af18da803576c3a5580f36",
+  "generatorSha256": "e3d05c4c8e577bee96fbed25ef8eb4b0afbcb6cbb804a44be3f99644a5d2e6ba",
   "seed": "scripts/readme-demo-state.ts",
   "seedSha256": "591ffb9ebec6872c8999e3eecd810ebc11046f211ebb47bb7f47735d2d0a4848",
   "command": "bun run build && bun scripts/capture-readme-media.ts",
@@ -17,20 +17,20 @@
         "height": 600
       },
       "crop": {
-        "x": 260,
+        "x": 252,
         "y": 106,
-        "width": 1139,
+        "width": 1144,
         "height": 418
       },
       "colorScheme": "dark",
       "rasterTiles": 18,
       "renderBack": {
-        "worstTileMean": 4.296,
+        "worstTileMean": 4.95,
         "changedTileShare": 0,
-        "meanDifference": 0.228,
+        "meanDifference": 0.231,
         "ringsClipped": 1
       },
-      "sha256": "06571cb9cea808efa536a532a21073858faf9a284c4d1512a2dabe55f46cf2b2"
+      "sha256": "be8dda9a8b6706d51b6408a2abbd1adcde73a177652b549fa5757fe1a2aa0a44"
     },
     {
       "path": "orchestrator.svg",
@@ -40,7 +40,7 @@
         "height": 1200
       },
       "crop": {
-        "x": 462,
+        "x": 458,
         "y": 61,
         "width": 1037,
         "height": 898
@@ -53,7 +53,7 @@
         "meanDifference": 0.637,
         "ringsClipped": 1
       },
-      "sha256": "a93374faee29e09a1cc3dcc43a19b84b8d39be0415a7568e65c25741f6fa78b1"
+      "sha256": "e178134caf76203ac3266acd08f05e907b68777207a3f60997f1a8227e9252fb"
     },
     {
       "path": "conversation.svg",
@@ -63,20 +63,20 @@
         "height": 1080
       },
       "crop": {
-        "x": 504,
+        "x": 496,
         "y": 56,
-        "width": 928,
+        "width": 936,
         "height": 1016
       },
       "colorScheme": "dark",
-      "rasterTiles": 23,
+      "rasterTiles": 24,
       "renderBack": {
         "worstTileMean": 14.152,
         "changedTileShare": 0.009,
-        "meanDifference": 0.526,
+        "meanDifference": 0.521,
         "ringsClipped": 2
       },
-      "sha256": "172e07c284148ffc41a1a39ee10e94b694cf73d17033d4c9e1fddb5f429d7805"
+      "sha256": "c12b358134be8daad512551c64ecf2cc527952c378210a0a51fb98ba1f2ce943"
     },
     {
       "path": "pipeline.svg",
@@ -96,10 +96,10 @@
       "renderBack": {
         "worstTileMean": 10.77,
         "changedTileShare": 0.002,
-        "meanDifference": 0.206,
+        "meanDifference": 0.205,
         "ringsClipped": 1
       },
-      "sha256": "0007ad0885f0f7f9f109f23ca995f4d0a9f26e1397f114436761214a43edf79a"
+      "sha256": "ce27bb8093002adf5ea6cf6bc4380ee60c0880723d0860d87c8bc3bd766a779d"
     },
     {
       "path": "card-menu.svg",
@@ -109,9 +109,9 @@
         "height": 944
       },
       "crop": {
-        "x": 706,
+        "x": 699,
         "y": 106,
-        "width": 936,
+        "width": 941,
         "height": 418
       },
       "colorScheme": "dark",
@@ -119,10 +119,10 @@
       "renderBack": {
         "worstTileMean": 4.588,
         "changedTileShare": 0,
-        "meanDifference": 0.282,
+        "meanDifference": 0.283,
         "ringsClipped": 1
       },
-      "sha256": "2b60435ae39dd76de7958794fb1fc69b9b2929d099d63bd6505a9e05775cbc10"
+      "sha256": "0bb629da154784171d975db344e9c54c1119f78a9b992afbb00a9ce044a9548f"
     },
     {
       "path": "accounts.svg",
@@ -132,20 +132,20 @@
         "height": 896
       },
       "crop": {
-        "x": 255,
-        "y": 461,
+        "x": 247,
+        "y": 505,
         "width": 400,
-        "height": 321
+        "height": 387
       },
       "colorScheme": "dark",
       "rasterTiles": 20,
       "renderBack": {
-        "worstTileMean": 2.702,
+        "worstTileMean": 3.021,
         "changedTileShare": 0,
         "meanDifference": 0.222,
         "ringsClipped": 1
       },
-      "sha256": "b4f866c09cde59c4ae628dd778a0f3a72ee9925487d92addd9835451d2df5fb2"
+      "sha256": "2c13a6f7dbef7c27ad48e18e26b13b8bf8c26db535bf77ec1b994a81a5fd6464"
     },
     {
       "path": "phone-conversation.svg",
@@ -159,10 +159,10 @@
       "renderBack": {
         "worstTileMean": 11.718,
         "changedTileShare": 0.014,
-        "meanDifference": 0.754,
+        "meanDifference": 0.753,
         "ringsClipped": 0
       },
-      "sha256": "7cd5e3421b1399acc3e2a59513b39d584a143543bcaff701e519e958cc818ec4"
+      "sha256": "72e557d4fc3bf0c9b2a0127182b0db4e55b4717eab265d8da3e61b5d065063cb"
     },
     {
       "path": "phone-board.svg",

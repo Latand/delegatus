@@ -23,10 +23,10 @@ import { ChevronRight } from "@/components/icons";
 import { SeatTickDot } from "@/components/orchestrator/SeatTickBody";
 import { seatTickReading } from "@/components/orchestrator/seatTickView";
 import { useSeatTickSettings } from "@/components/orchestrator/useSeatTickSettings";
-import { projectTitle } from "@/lib/displayNames";
+import { cachedProjectName } from "@/lib/client/projectNameCache";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import type { LegatusScreenRead } from "@/lib/orchestrator/legatusScreen";
-import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { FileEntry, ResourcesSystem } from "@/lib/types";
 
 import { LegatusIncident } from "./LegatusIncident";
@@ -52,10 +52,9 @@ import { SidebarRestore } from "@/components/navigation/SidebarRestore";
 /** How a cross-project list names a project: Legatus's own forms by «Legatus», the rest by their display name. */
 export function useLegatusOrigin(projectDisplayNames: Readonly<Record<string, string>>): DecisionOrigin {
   const { t } = useLocale();
-  const legatus = t("legatus.title");
   return useMemo(() => ({
-    projectName: (project: string) => isLegatusProject(project) ? legatus : projectTitle(project, projectDisplayNames[project], undefined) ?? project,
-  }), [projectDisplayNames, legatus]);
+    projectName: (project: string) => projectLabel(t, project, projectDisplayNames[project], cachedProjectName(project)),
+  }), [projectDisplayNames, t]);
 }
 
 export type LegatusScreenStateName = "loading" | "not-started" | "starting" | "running" | "member";

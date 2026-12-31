@@ -21,6 +21,7 @@ export type PrivateInstallEffect = "private-scratch" | "private-install" | "priv
 type PrivateInstallPorts = {
   beforeEffect(effect: PrivateInstallEffect): Promise<void>;
   afterModulesDirectoryCreated?(): Promise<void>;
+  missingBunLock?(): void;
   now?(): number;
   workerEntry?: string;
   observeLegacy?: typeof observeLegacyInstaller;
@@ -429,7 +430,10 @@ export async function preparePrivateDependencies(repository: string, checkout: s
     const canCopy = !relative && !before && !priorIntent && !!await entry(source)
       && (await inputs(repository)).digest === copyInputs.digest;
     const canInstall = selected.files.some(([name]) => name === "bun.lock" || name === "bun.lockb");
-    if (!canCopy && !canInstall) return false;
+    if (!canCopy && !canInstall) {
+      ports.missingBunLock?.();
+      return false;
+    }
     if (relative && (process.platform !== "linux" || (before && !priorIntent))) return false;
     if (priorIntent && !before && !relative && process.platform !== "win32") {
       const priorScratch = previous?.owns(previous.seed) ? previous.seed : dependencyScratchPath(checkout, priorIntent.claim);

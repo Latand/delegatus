@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Z } from "@/components/layers";
 import type { ActivityProjectRow, ActivityResponse } from "@/lib/activity/report";
+import { projectLabel } from "@/lib/displayNames";
 import type { Locale, TFunction } from "@/lib/i18n";
 
 import { approxAtLeast, hoursText } from "./format";
@@ -65,7 +66,7 @@ export function ActivityProjectPicker({ data, names, entries, onOpen, selected, 
     .sort((a, b) => b.humanHours - a.humanHours || b.humanMs - a.humanMs || b.wallMs - a.wallMs)
     .map((row) => ({
       project: row.project!,
-      label: names?.get(row.project) ?? row.project!,
+      label: names?.get(row.project) ?? projectLabel(t, row.project!, row.name),
       value: `${yourValue(row, unread, locale, t)} · ${approxAtLeast(row.wallMs, !row.agentCoverage.complete, t)}`,
     })), [entries, data, names, unread, locale, t]);
   const options: Option[] = useMemo(() => {

@@ -3,17 +3,17 @@
 (function () {
   "use strict";
 
-  function installScript(url, shell) {
-    return `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL ${url} -o "$installer" && ${shell} "$installer" </dev/null)`;
+  function installScript(url, shell, setup = "") {
+    return `(${setup}installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL ${url} -o "$installer" && ${shell} "$installer" </dev/null)`;
   }
 
   const promptHead = [
     "Install Delegatus on this machine and connect yourself to it.",
     "Project: https://github.com/Latand/delegatus",
     "",
-    "1. Before installing Bun on Linux, run `command -v unzip`. In Ubuntu or Debian",
-    "   on WSL, if it is missing, ask me to run `sudo apt-get install -y unzip` and",
-    "   enter my password, or use `wsl -d <distro> -u root -- apt-get install -y unzip`",
+    "1. Check for Git and curl, plus unzip on Linux. On Ubuntu or Debian,",
+    "   if needed, ask me to run `sudo apt-get install -y git curl unzip` and",
+    "   enter my password, or on WSL use `wsl -d <distro> -u root -- apt-get install -y git curl unzip`",
     "   from PowerShell with my approval. Substitute the actual distribution name.",
     "   Set the paths for this and every subsequent shell: `export BUN_INSTALL=\"$HOME/.bun\"`",
     "   `export PATH=\"$HOME/.bun/bin:$HOME/.local/bin:$PATH\"`",
@@ -32,7 +32,7 @@
       "2. Run `codex --version`. On macOS, if it is missing, check the executable",
       "   at /Applications/Codex.app/Contents/Resources/codex or the same path under ~/Applications.",
       "   If found, add that Resources directory to PATH for this session and verify `codex --version`.",
-      `   Otherwise install the native CLI: \`${installScript("https://chatgpt.com/codex/install.sh", "sh")}\``,
+      `   Otherwise install the native CLI: \`${installScript("https://chatgpt.com/codex/install.sh", "sh", "export CODEX_RELEASE=0.180.0 && ")}\``,
       "   Verify `codex --version` again. If it still fails, stop and show the error.",
     ],
   };
@@ -130,8 +130,9 @@
       "board.title": "See what’s holding up work",
       "board.text": "The Board shows what agents are working on and why a task is waiting. You can check progress without asking for a report.",
       "board.alt": "Project Board with four active tasks. Two others wait for finance to confirm a rounding rule and for merchants to switch versions.",
+      "install.requires": "Requires Git and Bun 1.4+. On Ubuntu or Debian, first install git, curl and unzip.",
       "start.title": "Start with one real bug",
-      "start.text": "Launch Delegatus locally in two commands. Hand the Orchestrator a reproducible bug in your project and ask for a tested fix.",
+      "start.text": "Hand the Orchestrator a reproducible bug in your project and ask for a tested fix.",
       /* The page below it, as before. */
       "demo.fullscreen": "Full screen",
       "demo.exitFullscreen": "Exit full screen",
@@ -195,8 +196,8 @@
       "install.more": "Read the whole prompt",
       "install.less": "Show less",
       "legacy.open": "I still use a terminal",
-      "legacy.title": "Legacy install",
-      "legacy.needs": "Needs Bun 1.4+:",
+      "legacy.title": "Run in a terminal",
+      "legacy.needs": "Install Bun 1.4+ and reopen the terminal:",
       "legacy.copy": "Copy the command",
       "legacy.copied": "Copied",
       "legacy.tease": "Hehe. Typing commands yourself? How vintage.",
@@ -291,7 +292,8 @@
       "board.text": "Перевіряйте перебіг роботи, не чекаючи на звіт. На картках Дошки видно, над чим працюють агенти й що затримує інші задачі.",
       "board.alt": "На Дошці чотири активні задачі. Ще дві чекають, поки фінансисти підтвердять правило округлення, а мерчанти перейдуть на нову версію.",
       "start.title": "Перевірте на реальній помилці",
-      "start.text": "Запустіть Delegatus локально двома командами. Дайте Оркестратору помилку з кроками відтворення й попросіть виправлення з тестом.",
+      "install.requires": "Потрібні Git і Bun 1.4+. В Ubuntu або Debian спочатку встановіть git, curl та unzip.",
+      "start.text": "Дайте Оркестратору помилку з кроками відтворення й попросіть виправлення з тестом.",
       /* Сторінка під нею, як і раніше. */
       "demo.fullscreen": "На весь екран",
       "demo.exitFullscreen": "Вийти з повного екрана",
@@ -355,8 +357,8 @@
       "install.more": "Прочитати весь промпт",
       "install.less": "Згорнути",
       "legacy.open": "Я ще користуюсь терміналом",
-      "legacy.title": "Застаріле встановлення",
-      "legacy.needs": "Потрібен Bun 1.4+:",
+      "legacy.title": "Запуск у терміналі",
+      "legacy.needs": "Встановіть Bun 1.4+ і відкрийте термінал заново:",
       "legacy.copy": "Копіювати команду",
       "legacy.copied": "Скопійовано",
       "legacy.tease": "Хі-хі. Самі набираєте команди? Як вінтажно.",

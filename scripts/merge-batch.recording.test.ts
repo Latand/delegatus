@@ -60,6 +60,9 @@ test.each([
   const gate = join(f.root, "fixture-gate");
   const privacyRuns = join(f.root, "privacy-runs");
   writeFileSync(gate, `#!/bin/sh
+# The reuse probe now includes the command it is admitting. Only the
+# owned runner invocation should simulate its result.
+case "$2" in --reuse-slot) exit 0 ;; esac
 case " $* " in
   *' bunx tsc '*)
     if [ "$BATCH_FIXTURE_MODE" != privacy ] && [ -f second.txt ]; then

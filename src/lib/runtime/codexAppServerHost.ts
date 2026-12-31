@@ -1,3 +1,4 @@
+import { cleanCodexArgs, openCleanCodexHome, type CleanCodexHome } from "@/lib/agent/cleanCodexHome";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { meaningfulModelProgress, TurnSilence, TURN_SILENCE_REASON, type CodexSilenceReceipt, type TurnSilenceOptions } from "./turnSilence";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
@@ -111,6 +112,7 @@ import {
 import {
   attachRuntimeEvents,
   boundMap,
+  HostEventSync,
   HostEventWindow,
   refillBeforeSend,
   type RuntimeEventSubscriber,
@@ -184,6 +186,8 @@ type PendingAttention = {
   origin: "current" | "restored";
   isBlocking?: boolean;
   answer?: PendingAnswer;
+  // The waiter can expire independently of the transport write.
+  sent?: boolean;
   params: JsonObject;
   receipt?: CodexRequestReceipt;
 };
@@ -259,6 +263,7 @@ export interface CodexAppServerHostOptions {
   launchedWorker?: LaunchedWorker | null;
   /** No automatic memory: no shared-memory hook and Codex's memories feature off. */
   cleanMemory?: boolean;
+  startContext?: import("@/lib/agent/startContext").StartContext;
   omitSkillsInstructions?: boolean;
   /** The verified owner guest worker can only relay to its project seat. */
   ownerRelayHandoffOnly?: boolean;
@@ -1321,6 +1326,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private readonly compactEvidenceTimeoutMs: number;
   private readonly shutdownGraceMs: number;
   private readonly eventStore: RuntimeEventStore;
+  private readonly eventSync = new HostEventSync(
+    seq => this.eventStore.pendingSync?.(this.identity.threadId, seq),
+    error => {
+      this.ledgerFailed = true;
+      this.failWithoutLedger(error);
+    },
+    paused => paused ? this.child.stdout.pause() : this.child.stdout.resume(),
+  );
   private readonly projectLedgerEvent = createEngineHostLedgerProjection();
   private readonly turnSilence: TurnSilence;
   private silenceStop?: HostStopDiagnostic;
@@ -1502,6 +1515,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private failureCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   private releasePromise: Promise<void> | null = null;
   private releaseFenceExit?: () => Promise<void> | undefined;
+  private cleanHome?: CleanCodexHome;
   private releaseCleanup: (() => void) | null;
   private openingAuthority: (() => void) | undefined;
   private writerFence: (() => boolean) | null = null;
@@ -1627,6 +1641,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   private static async openWithCliGuard(options: CodexAppServerHostOptions, threadId: string | null): Promise<CodexAppServerHost> {
+    const clean = options.startContext?.clean === true;
+    if (clean) options = { ...options, cleanMemory: true, omitSkillsInstructions: true, plugins: [] };
     let memoryHook: ReturnType<typeof installCodexMemoryHook> = null;
     try { if (!options.socketOwner && options.codexHome && !options.cleanMemory) memoryHook = installCodexMemoryHook(options.codexHome, options.env ?? process.env); }
     catch { /* optional memory must never stop a launch */ }
@@ -1668,7 +1684,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       ...(videoApp ? codexVideoAppArgs() : []),
       ...cleanupArgs,
       ...(memoryHook ? codexMemoryHookArgs(memoryHook, (toolPolicy?.config ?? codexProcessCleanupConfig(options.codexHome)).hooks.state) : []),
-      ...(options.fileAuthCredentials ? ["-c", "cli_auth_credentials_store=file"] : []),
+      ...(clean ? cleanCodexArgs(options.startContext!.repository) : options.fileAuthCredentials ? ["-c", "cli_auth_credentials_store=file"] : []),
       ...(options.permissionProfile && options.permissionProfileConfig
         ? [
           "-c", `default_permissions=${JSON.stringify(options.permissionProfile)}`,
@@ -1711,7 +1727,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       delete childEnv[GATE_CHECK_ROOT_IDENTITY_ENV];
     }
     let child: CodexTransport;
+    let cleanHome: CleanCodexHome | undefined;
     try {
+      if (clean) {
+        if (!options.codexHome) throw Error("A clean Codex launch requires an account home");
+        cleanHome = await openCleanCodexHome(options.codexHome);
+        childEnv.CODEX_HOME = cleanHome.home;
+      }
       options.assertCurrent?.();
       const spawnOptions = { cwd: options.cwd, env: childEnv, detached: true };
       child = options.socketOwner
@@ -1723,10 +1745,12 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
           : await spawnManagedEngine(binary, args, spawnOptions, options.memoryCell, options.spawnProcess, options.env ?? process.env, undefined, options.assertCurrent);
       if (options.socketOwner && child.pid) options.memoryCell?.attach(child.pid);
     } catch (error) {
+      cleanHome?.close();
       options.releaseCleanup?.();
       throw error;
     }
     const provisional = new CodexAppServerHost(child, { threadId: threadId ?? "pending", path: null }, options);
+    provisional.cleanHome = cleanHome;
     provisional.videoAppLaunched = videoApp;
     // A reconnected process keeps the environment it was started with, which
     // the durable grant bounds and this run's check cannot change.
@@ -1794,6 +1818,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         options.omitSkillsInstructions === true,
         options.env?.[MCP_INITIALIZE_DEADLINE_ENV],
       );
+      if (clean && !options.startContext!.repository) config.project_doc_max_bytes = 0;
       if (approvalReviewer !== null) config.approvals_reviewer = approvalReviewer;
       const viewer = record(record(config.mcp_servers)?.viewer);
       provisional.viewerMcpTransport = viewer?.enabled === true
@@ -1828,11 +1853,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
          the model only what changed, so there the line goes into its history
          below, where the next turn reads it. An engine too old to take a
          history item still gets the instructions. */
-      const learnedInstructions = options.cleanMemory ? undefined : options.developerInstructions;
-      const noticeIntoHistory = !options.socketOwner && telegram.unavailable && Boolean(threadId) && provisional.supportsNativeHistory() && !learnedInstructions;
+      const learnedInstructions = options.cleanMemory && !clean ? undefined : options.developerInstructions;
+      const noticeIntoHistory = !clean && !options.socketOwner && telegram.unavailable && Boolean(threadId) && provisional.supportsNativeHistory() && !learnedInstructions;
       /* The thread parameter replaces the account's own developer
          instructions; keep those before this run's learned rules and notice. */
-      const runInstructions = learnedInstructions || options.runtimeInstructions || telegram.unavailable && !noticeIntoHistory
+      const runInstructions = clean ? { developerInstructions: learnedInstructions ?? "" } : learnedInstructions || options.runtimeInstructions || telegram.unavailable && !noticeIntoHistory
         ? {
           developerInstructions: [
             typeof configRead.config?.developer_instructions === "string" ? configRead.config.developer_instructions.trim() : "",
@@ -1849,6 +1874,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       const reconnectConfig = {
         ...(typeof record(registeredViewer)?.command === "string" && viewer ? { mcp_servers: { viewer } } : {}),
         ...(options.omitSkillsInstructions ? { skills: config.skills } : {}),
+        ...(clean && !options.startContext!.repository ? { project_doc_max_bytes: 0 } : {}),
       };
       const result = threadId
         ? await provisional.resumeThreadTolerantly(options.socketOwner ? { threadId, ...(Object.keys(reconnectConfig).length ? { config: reconnectConfig } : {}) } : {
@@ -1899,6 +1925,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       provisional.restoreSilence(result, cursorBeforeBufferedMessages);
       provisional.endBufferedNotificationReconciliation();
       provisional.releaseRestoredHistory();
+      await provisional.eventSync.through();
+      options.assertCurrent?.();
       await provisional.verifyViewerMcp();
       options.assertCurrent?.();
       provisional.selectModel(provisional.currentImageModel());
@@ -1911,6 +1939,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       if (noticeIntoHistory) await provisional.injectRunNotice(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       options.assertCurrent?.();
       if (threadId && !deliberatelyPaused && threadStatus(result)?.type === "idle") await provisional.recoverIdleNativeQueue();
+      options.assertCurrent?.();
+      await provisional.eventSync.through();
       options.assertCurrent?.();
       if (provisional.dead || provisional.released) throw provisional.failure ?? new Error("Codex app-server connection closed during initialization");
       provisional.reconnecting = false;
@@ -1994,6 +2024,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     return attachRuntimeEvents(afterSeq, {
       window: () => this.events,
       ledger: () => this.storedEvents(),
+      sync: this.eventSync,
       subscribers: this.subscribers,
     }, () => this.refillEventWindow());
   }
@@ -2183,7 +2214,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       // Retained events belong to this writer's view. A canonical proof can
       // still settle a delayed receipt after the writer has handed over.
       if (this.ledgerFailed || this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) return null;
-      return this.nativeQueueProof(entry, this.nativeQueueEventHistory());
+      const proof = this.nativeQueueProof(entry, this.nativeQueueEventHistory());
+      await this.eventSync.through();
+      if (this.ledgerFailed || this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) return null;
+      return proof;
     }
     return this.nativeQueueProof(entry, history);
   }
@@ -2354,7 +2388,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     entry = this.prepareDelivery(normalized);
     const confirmed = await this.confirmedDelivery(entry, firstDispatch?.firstDispatch === true
       && firstDispatch.operationId === entry.id && Boolean(firstDispatch.writerClaim));
-    if (confirmed && "turnId" in confirmed) return { turnId: confirmed.turnId, observe: async () => "landed" as const };
+    if (confirmed && "turnId" in confirmed) return { turnId: confirmed.turnId, observe: () => this.eventSync.acknowledge("landed" as const) };
     const currentTurn = this.activeTurnId;
     if (!currentTurn) throw new StructuredSendRefusedError("no active turn to steer");
     if (entry.expectedTurnId !== undefined && entry.expectedTurnId !== currentTurn) {
@@ -2383,7 +2417,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (observed) {
       this.confirmedReceipt(entry, observed);
       observed.receipt = { outcome: "steered", turnId };
-      return { turnId, observe: async () => "landed" as const };
+      return { turnId, observe: () => this.eventSync.acknowledge("landed" as const) };
     }
     let resolve!: (value: "landed" | "dropped" | "unknown") => void;
     const promise = new Promise<"landed" | "dropped" | "unknown">(r => { resolve = r; });
@@ -2395,7 +2429,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     } else if (this.terminatedTurnIds.has(turnId)) {
       void this.settleEndedSteers(turnId);
     }
-    return { turnId, observe: () => promise };
+    return { turnId, observe: async () => this.eventSync.acknowledge(await promise) };
   }
 
   private async settleEndedSteers(turnId: string): Promise<void> {
@@ -2434,7 +2468,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     let reject!: (error: unknown) => void;
     const promise = new Promise<DeliveryReceipt>((fulfill, fail) => { resolve = fulfill; reject = fail; });
     this.sendingDeliveries.set(normalized.id, { contentDigest: normalized.contentDigest, promise });
-    void this.sendOnce(normalized, firstDispatch, authorizeDispatch, observeTiming).then(resolve, reject);
+    void this.sendOnce(normalized, firstDispatch, authorizeDispatch, observeTiming)
+      .then(receipt => this.eventSync.acknowledge(receipt)).then(resolve, reject);
     try {
       return await promise;
     } finally {
@@ -2875,7 +2910,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       return outcome;
     });
     this.threadControlTail = work;
-    try { return await work; } finally { this.tierRequests--; }
+    try { return await this.eventSync.acknowledge(await work); } finally { this.tierRequests--; }
   }
 
   private async applyTier(request: RuntimeTierRequest): Promise<RuntimeTierOutcome> {
@@ -3005,7 +3040,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (this.compactCalls.size > 0) {
       throw new StructuredCompactError("a compaction is already running on this thread", "refused");
     }
-    const work = this.threadControlTail.catch(() => undefined).then(() => this.runCompact(request));
+    const work = this.threadControlTail.catch(() => undefined).then(() => this.runCompact(request))
+      .then(outcome => this.eventSync.acknowledge(outcome));
     this.threadControlTail = work;
     this.compactCalls.set(request.operationId, work);
     void work.finally(() => { if (this.compactCalls.get(request.operationId) === work) this.compactCalls.delete(request.operationId); }).catch(() => undefined);
@@ -3506,6 +3542,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         responseIndex,
         offset,
       });
+      await this.eventSync.through();
       if (this.ledgerFailed) throw new Error("Realtime delivery progress was not persisted");
       this.realtimeDeliveries.set(delivery.deliveryId, {
         digest,
@@ -3519,6 +3556,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       deliveryId: delivery.deliveryId,
       digest,
     });
+    await this.eventSync.through();
     if (this.ledgerFailed) throw new Error("Realtime delivery acknowledgement was not persisted");
     this.realtimeDeliveries.set(delivery.deliveryId, {
       digest,
@@ -3563,7 +3601,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     const attention = this.attentions.get(attentionRef);
     const receipt = this.callbackReceipts.get(attentionRef);
     if (receipt?.serverResolution) {
-      if (receipt.serverResolution.outcome === "answered" && codexAnswerMatchesDispatch(receipt, value)) return;
+      if (receipt.serverResolution.outcome === "answered" && codexAnswerMatchesDispatch(receipt, value)) return this.eventSync.through();
       throw new Error("Codex request is already resolved; this answer was not delivered");
     }
     if (attention?.origin === "restored") throw new StructuredAnswerError("attention belongs to a previous host generation; answer ownership is unavailable", receipt?.dispatch ? "uncertain" : "unavailable");
@@ -3597,13 +3635,18 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       }
       settle.reject(new StructuredAnswerError("attention answer timed out; outcome is uncertain and the answer will not be redelivered", "uncertain"));
     }, this.requestTimeoutMs);
+    void promise.catch(() => {});
     attention.answer = { ...settle, promise, timer };
     try {
       if (!attention.receipt) throw new Error("Codex callback has no durable identity");
       attention.receipt = { ...attention.receipt, dispatch: { digest, at: new Date().toISOString(),
         ...(result !== value ? { selectionDigest: codexRequestDigest(value) } : {}) } };
       this.persistAttention(attentionRef, attention);
-      if (this.ledgerFailed || this.dead || !this.writerFenceAllowsActuation()) throw new Error("Codex answer dispatch could not be recorded under the current owner");
+      const sync = this.eventSync.through();
+      if (sync) await sync;
+      if (attention.answer?.promise !== promise || this.attentions.get(attentionRef) !== attention) return promise;
+      if (this.ledgerFailed || this.dead || this.released || this.releasing || !this.writerFenceAllowsActuation()) throw new Error("Codex answer dispatch could not be recorded under the current owner");
+      attention.sent = true;
       this.write({ jsonrpc: "2.0", id: attention.rpcId, result });
     } catch (error) {
       clearTimeout(timer);
@@ -3633,12 +3676,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   async health(): Promise<HostState> {
     if (this.pendingSteers.size && !this.writerFenceAllowsActuation()) this.settleUnverifiedSteers();
-    return this.currentState();
+    return this.eventSync.acknowledge(this.currentState());
   }
+
+  pendingEventSync(): Promise<void> | undefined { return this.eventSync.through(); }
 
   onStateChange(listener: (state: HostState) => void): () => void {
     this.stateListeners.add(listener);
-    listener(this.currentState());
+    this.eventSync.publishState(this.stateListeners, this.currentState(), listener);
     return () => this.stateListeners.delete(listener);
   }
 
@@ -3740,7 +3785,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   agentStateMemory() {
     return { activeTurnRef: this.activeTurnId,
       pendingAttention: [...this.blockingAttentions],
-      attentionUnverified: [...this.attentions.values()].some(attention => attention.isBlocking !== false && attention.origin === "restored"), eventCursor: this.cursor };
+      attentionUnverified: [...this.attentions.values()].some(attention => attention.isBlocking !== false && attention.origin === "restored"),
+      terminalPending: this.eventSync.waiting, eventCursor: this.cursor };
   }
 
   agentControlState() {
@@ -3767,6 +3813,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       ...(this.viewerMcp ? { viewerMcp: structuredClone(this.viewerMcp) } : {}),
       sessionKey: this.identity.threadId,
       endpoint: pid ? this.child instanceof CodexSocketTransport ? this.child.endpoint : `stdio:${pid}` : "stdio:released",
+      ...(this.child instanceof CodexSocketTransport ? { supportProcesses: this.child.supportProcesses } : {}),
       pid,
       processStartIdentity,
       ...(this.exitProcess ? { exitProcess: this.exitProcess } : {}),
@@ -3788,10 +3835,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   /** Relinquish a Viewer connection while the native callback owner survives. */
-  detachForViewerRestart(): boolean {
+  async detachForViewerRestart(): Promise<boolean> {
     if (!(this.child instanceof CodexSocketTransport) || this.dead || this.releasing || this.released
       || !this.writerFenceAllowsActuation() || this.childProcessOwnership() !== "owned") return false;
     this.disconnectSocketConnection();
+    await this.eventSync.through();
     return true;
   }
 
@@ -3811,6 +3859,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     this.gateCheckAbort.abort();
     this.writerFence = () => false;
     this.stateListeners.clear();
+    this.cleanHome?.close();
     this.child.disconnect();
     this.nativeQueue?.queue.dispose();
     this.clearVoiceStreamTimers();
@@ -3835,6 +3884,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   async release(): Promise<void> {
     this.turnSilence.stop();
     await this.releaseTransport();
+    await this.eventSync.through();
     await this.persistenceFlush?.();
   }
 
@@ -3981,6 +4031,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (this.ledgerFailed || !this.eventLedgerRestored) this.notifyStateListeners();
     this.closeSubscribers();
     this.memoryCell?.close();
+    this.cleanHome?.close();
     const cleanup = this.releaseCleanup;
     this.releaseCleanup = null;
     cleanup?.();
@@ -4145,6 +4196,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       this.failWithoutLedger(new Error(`runtime event ledger failed: ${safeError(error)}`));
       return;
     }
+    this.eventSync.appended(nextCursor);
     if (source === "live" && (sequenced.kind === "item" || sequenced.kind === "delta") && sequenced.codexSilence) {
       this.turnSilence.observe(sequenced);
     }
@@ -4661,8 +4713,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   private notifyStateListeners(): void {
-    const state = this.currentState();
-    for (const listener of this.stateListeners) listener(state);
+    this.eventSync.publishState(this.stateListeners, this.currentState());
   }
 
   private closeSubscribers(): void {
@@ -5028,8 +5079,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     const current = () => connected() && params.threadId === this.identity.threadId && params.turnId === this.activeTurnId
       && attention.receipt?.identity.generation === this.callbackGeneration && this.attentions.get(attentionId) === attention;
     const answer = async () => {
-      // Resume replays can precede reconciliation of the active turn.
-      await Promise.resolve();
+      // Record the wait before taking custody of its result.
+      await this.eventSync.through();
       const runId = attention.receipt?.gateWait?.runId ?? "unavailable";
       const refuse = (text: string) => gateCheckResultForRequest(params, { success: false, contentItems: [{ type: "inputText", text }] });
       let result: GateCheckResult;
@@ -5049,7 +5100,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       attention.receipt = { ...attention.receipt!, gateWait: { ...attention.receipt?.gateWait, result },
         dispatch: { digest: codexRequestDigest(result), at: new Date().toISOString() } };
       this.persistAttention(attentionId, attention);
-      if (!connected()) return;
+      await this.eventSync.through();
+      if (!connected() || this.attentions.get(attentionId) !== attention || attention.receipt.serverResolution) return;
+      this.openingAuthority?.();
+      attention.sent = true;
       this.write({ jsonrpc: "2.0", id, result });
       this.settleGateCheck(attentionId, attention);
     };
@@ -5093,7 +5147,15 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         pending.reject(typeof error.code === "number" && Number.isInteger(error.code)
           ? new NativeQueueProtocolRefusal(error.code, message) : new Error(message));
       }
-      else pending.resolve(message.result);
+      else {
+        // Canonicalize start, resume and subsequent thread/read replies alike.
+        if (this.cleanHome) {
+          const result = record(message.result);
+          const thread = record(result?.thread) ?? result;
+          if (thread && typeof thread.path === "string") thread.path = this.cleanHome.transcript(thread.path);
+        }
+        pending.resolve(message.result);
+      }
       return;
     }
     if (!method) return this.fail(new Error("Codex app-server message has no method"));
@@ -5274,7 +5336,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       this.gateCheckRequests.get(requestId)?.abort.abort();
       const answer = resolved[1].answer;
       const previous = resolved[1].receipt;
-      const resolution = previous?.dispatch ? "answered" : "server-resolved";
+      // A server-side cancellation can arrive during the dispatch sync.
+      const resolution = previous?.dispatch && resolved[1].sent ? "answered" : "server-resolved";
       const receipt: CodexRequestReceipt | undefined = previous ? { ...previous, serverResolution: { at: receivedAt ?? new Date().toISOString(), outcome: resolution } } : undefined;
       this.deleteAttention(resolved[0]);
       this.emit({ kind: "attention-resolved", id: resolved[0], resolution, ...(receipt ? { codexReceipt: receipt } : {}) });
@@ -5283,7 +5346,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         return;
       }
       if (receipt) this.rememberCallbackReceipt(resolved[0], receipt);
-      if (answer) { clearTimeout(answer.timer); answer.resolve(); }
+      if (answer) {
+        clearTimeout(answer.timer);
+        void this.eventSync.acknowledge(undefined).then(() => {
+          if (resolution === "answered") answer.resolve();
+          else answer.reject(new Error("Codex request was resolved before dispatch"));
+        }, answer.reject);
+      }
       return;
     }
     /* Everything below this line projects into the owned thread's conversation,

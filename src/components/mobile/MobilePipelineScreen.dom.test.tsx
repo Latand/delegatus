@@ -914,6 +914,7 @@ test("the bar's ⋯ holds the lane's own actions and leads on to the board's men
   expect(sheet.querySelector("[data-mobile2-pipeline-menu]")).not.toBeNull();
   expect(Array.from(sheet.querySelectorAll("[data-mobile2-pipeline-action]")).map((el) => [el.getAttribute("data-mobile2-pipeline-action"), el.textContent])).toEqual([
     ["pause", translate("en", "mobile2.pipeline.pause")],
+    ["stopNow", translate("en", "mobile2.pipeline.stopNow")],
     ["archive", translate("en", "mobile2.pipeline.archive")],
   ]);
   click(sheet.querySelector('[data-mobile2-menu-row="board"]'));
@@ -1042,4 +1043,22 @@ test("a conversation id missing from the scan still offers Open agent and uses t
   expect(q(host, '[data-open-conversation]')?.textContent).toContain("Відкрити агента");
   click(q(host, '[data-open-conversation]'));
   expect(dom.location.hash).toContain("conversation_design");
+});
+
+test.each(["pause", "stopNow"] as const)("the lane menu submits the selected pause mode %s", async key => {
+  const pipeline = runningPipeline();
+  const writes: unknown[] = [];
+  const host = mount(<MobilePipelineScreen pipeline={pipeline} files={[BUILDING]} now={NOW} onOpenConversation={() => {}} ports={{
+    read: async () => ({ pipeline, stageDigests: {} }),
+    patch: async (_id, request) => {
+      writes.push(request);
+      return { ok: true, pipeline: { ...pipeline, state: "paused" } };
+    },
+    refresh() {},
+  }} />);
+  await opened(host);
+  click(dom.document.querySelector(`[data-mobile2-pipeline-action="${key}"]`) as unknown as HTMLElement);
+  await settle();
+  expect(writes).toEqual([key === "pause" ? { action: "pause" }
+    : { action: "pause", stopNow: true, expectedStageId: "implement", expectedAttempt: 1 }]);
 });
