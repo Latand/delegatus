@@ -4773,7 +4773,7 @@ describe("commitMessageFindings", () => {
     expect(body.attributable).toEqual([forgeRole]);
   });
 
-  test("ignores resource_identifier and transcript_content classes", async () => {
+  test("ignores the resource_identifier class", async () => {
     const repo = await gitRepo();
     const uuid = ["550e8400", "e29b", "41d4", "a716", "446655440000"].join("-");
     await commit(repo, `fix: handle ${uuid} correctly`);

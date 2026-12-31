@@ -2570,7 +2570,7 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
         addFinding(findings, "unsafe_path"); notices.push(`${location} unsafe_path`); continue;
       }
       if (input.kind === "text") {
-        let blob: { text: string; source: string | undefined } | undefined;
+        let blob: { text: string[]; source: string[] | undefined } | undefined;
         for (const hunk of input.hunks) {
           const detected = sensitiveClasses(hunk.text);
           if (detected.has("transcript_content")) {
@@ -2579,10 +2579,10 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
             if (!blob) {
               const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
                 .decode(commitInputGit(repository, ["cat-file", "blob", input.blob]));
-              blob = { text, source: withoutCodeNames(input.path, text) };
+              blob = { text: text.split("\n"), source: withoutCodeNames(input.path, text)?.split("\n") };
             }
             const end = hunk.line - 1 + hunk.text.split("\n").length;
-            const linesOf = (text: string) => text.split("\n").slice(hunk.line - 1, end).join("\n");
+            const linesOf = (lines: string[]) => lines.slice(hunk.line - 1, end).join("\n");
             if (blob.source !== undefined && linesOf(blob.text) === hunk.text
               && !transcriptOutsideCode(linesOf(blob.source))) detected.delete("transcript_content");
           }
@@ -2621,9 +2621,9 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
 // The rule and the remedy, never the matched text: reports are public logs.
 export const transcriptGuidance = "rule transcript_content: a line opens with a conversation role "
   + "(assistant, prompt, transcript or user), a colon and text. To clear a false positive, reword the line "
-  + "so the role does not open it. In TypeScript, JavaScript and Python files that parse, names in code "
-  + "are not read; comments, strings, templates and JSX text are. file-sha256 is the SHA-256 of the "
-  + "repository-relative path.";
+  + "so the role does not open it. In TypeScript, JavaScript, Python and Swift files that parse, "
+  + "property names, type members, parameters and argument labels are not read; all other text is. "
+  + "file-sha256 is the SHA-256 of the repository-relative path.";
 
 export function formatPrivacyReport(findings: Map<FindingClass, number>, notices: string[] = []): string {
   if (findings.size === 0) {
@@ -2648,6 +2648,7 @@ const commitMessageFindingClasses = new Set<FindingClass>([
   "email_address",
   "home_path",
   "known_value",
+  "transcript_content",
 ]);
 
 /**
@@ -3122,7 +3123,8 @@ export function mergeBoundaryReview(repository: string, base: string, signedLand
     // Names are publication text too. A safe mailbox cannot exempt a private
     // value in the recorded name when the forge composes its trailer.
     for (const finding of sensitiveClasses(attribution)) {
-      if (finding === "email_address" || !commitMessageFindingClasses.has(finding)) continue;
+      // A name is no dialogue: the transcript rule reads messages only.
+      if (finding === "email_address" || finding === "transcript_content" || !commitMessageFindingClasses.has(finding)) continue;
       addFinding(findings, finding);
       notices.push(`merge_boundary: ${identity.commit.slice(0, 12)} ${identity.field} identity contains ${finding} (value withheld)`);
     }
