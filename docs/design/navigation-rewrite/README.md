@@ -83,10 +83,10 @@ Legatus; the project list with its filter; the system block.
   (`projectOrder.ts`).
 - **A new question** is seen without scrolling. The list keeps its place while
   rows move, so one that stands at its top stays there. One that is scrolled down
-  goes back to its top once, unless the pointer, the keyboard's focus or a row's
-  open menu is in it; then it goes when the operator leaves, if the question is
-  still open (`useSteadyList.ts`). A gold tint across the row marks a project
-  that asks.
+  goes back to its top once, unless the pointer, a finger, the keyboard's focus or
+  a row's open menu is in it; then it goes when the operator leaves, if the
+  question is still open (`useSteadyList.ts`). A gold tint across the row marks a
+  project that asks.
 - **A row** at rest is a dot, the name in full (a long one takes the lines it
   needs) and at most one number: the agents working in it. `⋯` takes the number's place under the pointer or
   the keyboard's focus. It and a right click open the project's menu

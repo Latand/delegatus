@@ -39530,7 +39530,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
   const LIST = "aside[data-project-rail] nav [data-whole-rows]";
   const LOWEST = "paper-kite";
   interface AskList { page: Page; ask: (...projects: string[]) => Promise<void>; at: () => Promise<number>; scroll: () => Promise<number>; away: () => Promise<void>; over: () => Promise<void>; glide: () => Promise<void>; whole: (project: string) => Promise<boolean> }
-  const askCases: ReadonlyArray<[name: string, run: (list: AskList) => Promise<void>, motion?: "no-preference" | "reduce"]> = [
+  const askCases: ReadonlyArray<[name: string, run: (list: AskList) => Promise<void>, motion?: "no-preference" | "reduce", touch?: true]> = [
     ...(["no-preference", "reduce"] as const).map((motion): (typeof askCases)[number] => [`at the top, ${motion}`, async ({ ask, at, glide, whole, page }) => {
       await ask(LOWEST);
       await glide();
@@ -39554,15 +39554,100 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         expect(await at(), steps[0]).toBe(0);
       }
     }],
-    ["at the top, a second question during the glide", async ({ ask, at, glide, whole, page }) => {
+    ["at the top, a second question during the glide", async ({ ask, at, over, glide, whole, page }) => {
       await ask(LOWEST);
       await page.waitForFunction((list) => document.querySelector(list)!.getAnimations({ subtree: true }).length > 0, LIST);
       await ask(LOWEST, "slate-board", "juniper-mail");
       await glide();
       expect({ scrollTop: await at(), whole: await whole("slate-board") }).toEqual({ scrollTop: 0, whole: true });
-      /* The list snaps to whole rows again. */
+      /* Once the operator scrolls it, the list snaps to whole rows again. */
+      await over();
+      await page.mouse.wheel(0, 40);
+      await glide();
       expect(await page.locator(LIST).evaluate((list) => getComputedStyle(list).scrollSnapType)).toStartWith("y");
     }],
+    /* A render during the glide starts the rows' animations anew: one more question of the same project, or another project selected. */
+    ...([["count", 0, 0], ["count", 40, 0], ["count", 100, 0], ["selection", 30, 0], ["count", 0, 69], ["count", 40, 69], ["count", 100, 69]] as const).map(([change, after, kept]): (typeof askCases)[number] => [`${kept ? "scrolled, the pointer over the list" : "at the top"}, a new ${change} ${after} ms into the glide`, async ({ ask, at, over, glide, whole, page }) => {
+      if (kept) {
+        await page.locator(LIST).evaluate((list, kept) => { list.scrollTop = kept; }, kept);
+        await page.waitForTimeout(150);
+        await over();
+      }
+      expect(await at()).toBe(kept);
+      const changed = page.evaluate(({ list, change, after, project }) => new Promise<void>((resolve) => {
+        const watch = () => {
+          if (!document.querySelector(list)!.getAnimations({ subtree: true }).some((glide) => Number(glide.currentTime) >= after)) return void requestAnimationFrame(watch);
+          if (change === "count") (window as unknown as { railAsk(asks: string[]): void }).railAsk([project, project]);
+          else location.hash = "p=harbor-docs";
+          resolve();
+        };
+        watch();
+      }), { list: LIST, change, after, project: LOWEST });
+      await ask(LOWEST);
+      await changed;
+      await glide();
+      expect(await at()).toBe(kept);
+      if (!kept) expect(await whole(LOWEST)).toBe(true);
+    }]),
+    /* Its name takes two lines, so the rows that change places are not of one height. */
+    ...[28, 69, 97].map((from): (typeof askCases)[number] => [`scrolled to ${from}, the pointer over the list, a question on a tall row`, async ({ ask, at, over, glide, page }) => {
+      const tall = "northwind-customer-data-platform-migration";
+      await page.locator(LIST).evaluate((list, from) => { list.scrollTop = from; }, from);
+      await page.waitForTimeout(150);
+      await over();
+      expect(await at()).toBe(from);
+      for (const asks of [[tall], [], [tall]]) { await ask(...asks); await glide(); expect(await at(), `asks: ${asks}`).toBe(from); }
+      /* The operator's own scroll ends on a whole row again. */
+      await page.mouse.wheel(0, 40);
+      await glide();
+      const end = await page.locator(LIST).evaluate((list) => ({ top: list.scrollTop, snap: getComputedStyle(list).scrollSnapType, starts: [...list.querySelectorAll<HTMLElement>("[data-snap]")].map((row) => row.offsetTop) }));
+      expect(end.top).toBeGreaterThan(from);
+      expect(end.snap).toStartWith("y");
+      expect(end.starts).toContain(end.top);
+    }]),
+    ...(["opened from elsewhere", "reached by the keyboard"] as const).map((how): (typeof askCases)[number] => [`the lowest project ${how} after a question`, async ({ ask, at, glide, whole, page }) => {
+      await ask("northwind-customer-data-platform-migration");
+      await glide();
+      expect(await at()).toBe(0);
+      const last = (await rows(page)).at(-1)!;
+      if (how === "opened from elsewhere") await page.evaluate((project) => { location.hash = `p=${project}`; }, last);
+      else {
+        await page.locator("[data-rail-project][tabindex='0']").focus();
+        for (let step = 0; step < 14; step++) {
+          await page.keyboard.press("ArrowDown");
+          await page.waitForTimeout(60);
+          expect(await whole(await page.evaluate(() => document.activeElement!.getAttribute("data-rail-project")!)), `step ${step}`).toBe(true);
+        }
+      }
+      await glide();
+      expect(await whole(last)).toBe(true);
+    }]),
+    ...(["still", "dragging", "flicking"] as const).map((finger): (typeof askCases)[number] => [`scrolled, a finger on the list, ${finger}`, async ({ ask, at, scroll, glide, whole, page }) => {
+      await scroll();
+      const cdp = await page.context().newCDPSession(page);
+      const box = (await page.locator(LIST).boundingBox())!;
+      const touch = (type: "touchStart" | "touchMove" | "touchEnd", up = 0) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: box.x + 80, y: box.y + 150 - up }] });
+      const drag = async (from: number, to: number) => { for (let up = from; up <= to; up += 5) { await touch("touchMove", up); await page.waitForTimeout(16); } };
+      await touch("touchStart");
+      if (finger !== "still") { await drag(5, 30); await page.waitForTimeout(150); }
+      const kept = await at();
+      if (finger !== "still") expect(kept, "the finger scrolls the list").toBeGreaterThan(97);
+      await ask(LOWEST);
+      /* Shorter than a long press, longer than the glide. */
+      await page.waitForTimeout(400);
+      expect(await at(), "the finger down").toBe(kept);
+      if (finger === "flicking") await drag(35, 90);
+      await touch("touchEnd");
+      if (finger === "flicking") await page.waitForTimeout(600);
+      await glide();
+      expect({ scrollTop: await at(), whole: await whole(LOWEST) }).toEqual({ scrollTop: 0, whole: true });
+      /* Once: the next visit ends where the finger left it. */
+      const next = await scroll();
+      await touch("touchStart"); await touch("touchEnd");
+      await ask(LOWEST);
+      await glide();
+      expect(await at(), "the next visit").toBe(next);
+    }, "no-preference", true]),
     ["scrolled, the pointer elsewhere", async ({ ask, at, scroll, glide, whole }) => {
       await scroll();
       await ask(LOWEST);
@@ -39653,8 +39738,10 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     const browser = await chromium.launch(LAUNCH);
     const failures: string[] = [];
     try {
-      await Promise.all(askCases.map(async ([name, run, motion]) => {
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fourteen&load=calm`, { width: 1440, height: 620 }, "light", "en", motion);
+      /* Eight pages at a time: each is a whole board. */
+      const waiting = [...askCases];
+      const one = async ([name, run, motion, touch]: (typeof askCases)[number]) => {
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fourteen&load=calm`, { width: 1440, height: 620 }, "light", "en", motion, touch);
         try {
           page.setDefaultTimeout(20_000);
           await page.waitForSelector(`[data-rail-project='${LOWEST}']`);
@@ -39690,7 +39777,8 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         } catch (error) {
           failures.push(`${name}: ${(error as Error).message}`);
         } finally { await context.close(); }
-      }));
+      };
+      await Promise.all(Array.from({ length: 8 }, async () => { for (let next = waiting.shift(); next; next = waiting.shift()) await one(next); }));
     } finally { await browser.close(); server.stop(); }
     expect(failures.sort()).toEqual([]);
   }, 120_000);
