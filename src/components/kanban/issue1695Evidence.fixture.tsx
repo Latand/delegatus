@@ -1095,14 +1095,14 @@ if (RAIL && !FLEET) {
   talk("ledger-ask", LEDGER, L("Ship the export with the rounding fix or without it?", "Випускати експорт з виправленням округлення чи без нього?"), { mtime: now - 4 * MIN, waitingInput: { since: now - 4 * MIN } });
   talk("harbor-quiet", "harbor-docs", "Indexed the handbook", { mtime: now - 3 * 60 * MIN });
   talk("northwind-build", RAIL_LONG, "Copying the customer tables", working({ pid: 4_513, mtime: now - 2 * MIN }));
-  if (RAIL === "many") {
+  if (RAIL === "many" || RAIL === "fourteen") {
     const quiet: [string, string, number, number][] = [
       ["tidal-forecast", "Tidal Forecast", 22, 40 * MIN], ["lantern-api", "Lantern API", 47, 95 * MIN], ["copper-relay", "Copper Relay", 6, 5 * 60 * MIN],
       ["marble-index", "Marble Index", 19, 9 * 60 * MIN], ["delta-sync", "Delta Sync", 103, 26 * 60 * MIN], ["ember-cli", "Ember CLI", 8, 2 * 24 * 60 * MIN],
       ["juniper-mail", "Juniper Mail", 15, 3 * 24 * 60 * MIN], ["slate-board", "Slate Board", 4, 5 * 24 * 60 * MIN], ["willow-auth", "Willow Auth", 27, 8 * 24 * 60 * MIN],
       ["onyx-queue", "Onyx Queue", 11, 12 * 24 * 60 * MIN], ["quiet-orchard", "Quiet Orchard", 3, 20 * 24 * 60 * MIN], ["birch-notes", "Birch Notes", 7, 31 * 24 * 60 * MIN],
     ];
-    for (const [project, displayName, conversations, age] of quiet) named(project, displayName, conversations, age);
+    for (const [project, displayName, conversations, age] of RAIL === "many" ? quiet : quiet.slice(0, 8)) named(project, displayName, conversations, age);
     talk("tidal-build", "tidal-forecast", "Fitting the harbour gauge model", working({ pid: 4_514, mtime: now - 40 }));
     talk("lantern-ask", "lantern-api", L("Keep the v1 routes for another release?", "Залишити маршрути v1 ще на один випуск?"), { engine: "codex", model: "gpt-5.6", mtime: now - 95 * MIN, waitingInput: { since: now - 95 * MIN } });
     localStorage.setItem("llvArchivedProjects", JSON.stringify(["quiet-orchard", "birch-notes"]));
@@ -1117,6 +1117,14 @@ if (RAIL && !FLEET) {
    server's archive shelf, which /api/projects/settings writes and /api/files reads back, as the routes do. */
 const railNames = new Map<string, string | null>();
 const railShelf = new Set<string>();
+/* `&railforms`: a form waits for the operator in River Mesh and in Lantern API. `railAsk` names the projects that ask
+   from now on, one name for each form, `railWork` gives a project the latest work, and both tell the page that its
+   files changed. */
+let railForms = new URLSearchParams(location.search).has("railforms") ? [MESH, "lantern-api"] : [];
+if (RAIL) Object.assign(window, {
+  railAsk: (projects: string[]) => { railForms = projects; window.dispatchEvent(new Event("llv:files-changed")); },
+  railWork: (project: string) => { railCatalog.find((entry) => entry.project === project)!.smt = now; window.dispatchEvent(new Event("llv:files-changed")); },
+});
 const railNamed = (project: string, fallback: string | undefined) => railNames.get(project) ?? fallback;
 
 const searchHelper = PIPELINES ? add(conversation("search-helper", "Helper: profile the index warm-up", { mtime: now - 50 * MIN })) : null;
@@ -5502,8 +5510,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       ...(isolationStream ? { boardProtocol: 2, boardScope: "fixture.global" } : {}),
       ...((DECISIONS || REPORT_PREVIEW || FIRST_RUN_FORM) && seatDecisionNotices().length ? { seatDecisions: seatDecisionNotices() } : {}),
       ...(fleetForms.length ? { seatDecisions: fleetForms } : {}),
-      /* `&railforms`: a form waits for the operator in River Mesh and in Lantern API. */
-      ...(RAIL && params.has("railforms") ? { secretRequestNotices: [MESH, "lantern-api"].map((project, index) => ({ id: `sr_${String(index + 5).repeat(32)}`, project, createdAt: Date.parse(iso((index + 2) * MIN)), expiresAt: Date.parse(iso(-55 * MIN)), target: secretTarget("/workspace/report-token.txt", undefined) })) } : {}),
+      ...(railForms.length ? { secretRequestNotices: railForms.map((project, index) => {
+        const nth = railForms.slice(0, index).filter((other) => other === project).length;
+        const id = (railCatalog.findIndex((entry) => entry.project === project) + 1) * 16 + nth;
+        return { id: `sr_${id.toString(16).padStart(32, "0")}`, project, createdAt: Date.parse(iso((nth + 2) * MIN)), expiresAt: Date.parse(iso(-55 * MIN)), target: secretTarget("/workspace/report-token.txt", undefined) };
+      }) } : {}),
       ...(SECRETS ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}), workflows: [], systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) }, ...(workLinks ? { workLinks } : {}) });
     if (COLD_BOARD) {
       const headers = new Headers(init?.headers);
@@ -5591,6 +5602,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (TELEGRAM_STEP && url.pathname === "/api/onboarding") {
     return json({ marker: { schemaVersion: 1, completedAt: iso(2 * MIN), dismissedAt: null, reason: null, steps: { engines: "done", project: "done" }, lastHealth: null, walk: "done" }, seatTickCheckMinutes: 5 });
   }
+  if (RAIL && url.pathname === "/api/projects/crown") return json({ ok: true });
   /* #2187 §6: the project's merge setting, as the settings route answers it. */
   if (url.pathname === "/api/projects/settings") {
     let asked = url.searchParams.get("project") ?? PROJECT;

@@ -39525,6 +39525,173 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     expect(failures).toEqual([]);
   };
 
+  /* Scroll anchoring and scroll snapping exist only in a real browser: each of them follows the row that stood first when
+     the projects change places. 14 projects in a window too short for them; Paper Kite is the lowest. */
+  const LIST = "aside[data-project-rail] nav [data-whole-rows]";
+  const LOWEST = "paper-kite";
+  interface AskList { page: Page; ask: (...projects: string[]) => Promise<void>; at: () => Promise<number>; scroll: () => Promise<number>; away: () => Promise<void>; over: () => Promise<void>; glide: () => Promise<void>; whole: (project: string) => Promise<boolean> }
+  const askCases: ReadonlyArray<[name: string, run: (list: AskList) => Promise<void>, motion?: "reduce"]> = [
+    ...(["no-preference", "reduce"] as const).map((motion): (typeof askCases)[number] => [`at the top, ${motion}`, async ({ ask, at, glide, whole, page }) => {
+      await ask(LOWEST);
+      await glide();
+      expect({ scrollTop: await at(), whole: await whole(LOWEST), first: (await rows(page))[0] }).toEqual({ scrollTop: 0, whole: true, first: LOWEST });
+      /* A second one, the first answered, all answered, new work. */
+      for (const asks of [[LOWEST, "slate-board"], ["slate-board"], []]) { await ask(...asks); await glide(); expect(await at(), `asks: ${asks}`).toBe(0); }
+      await page.evaluate((project) => (window as unknown as { railWork(project: string): void }).railWork(project), LOWEST);
+      await glide();
+      expect(await at(), "new work").toBe(0);
+    }, ...(motion === "reduce" ? [motion] as const : [])]),
+    ["at the top, a pin and a row put away", async ({ at, glide, page }) => {
+      for (const steps of [["crown"], ["archive"]]) {
+        const before = await rows(page);
+        const project = steps[0] === "crown" ? "tidal-forecast" : "harbor-docs";
+        await page.hover(`[data-rail-project='${project}']`);
+        await page.click(`[data-rail-row-menu='${project}']`);
+        for (const step of steps) await page.click(`[data-row-menu-item='${step}']`);
+        if (steps[0] === "archive") await page.click("[data-row-menu-confirm='archive']");
+        await glide();
+        expect(await rows(page), steps[0]).not.toEqual(before);
+        expect(await at(), steps[0]).toBe(0);
+      }
+    }],
+    ["at the top, a second question during the glide", async ({ ask, at, glide, whole, page }) => {
+      await ask(LOWEST);
+      await page.waitForFunction((list) => document.querySelector(list)!.getAnimations({ subtree: true }).length > 0, LIST);
+      await ask(LOWEST, "slate-board", "juniper-mail");
+      await glide();
+      expect({ scrollTop: await at(), whole: await whole("slate-board") }).toEqual({ scrollTop: 0, whole: true });
+      /* The list snaps to whole rows again. */
+      expect(await page.locator(LIST).evaluate((list) => getComputedStyle(list).scrollSnapType)).toStartWith("y");
+    }],
+    ["scrolled, the pointer elsewhere", async ({ ask, at, scroll, glide, whole }) => {
+      await scroll();
+      await ask(LOWEST);
+      await glide();
+      expect({ scrollTop: await at(), whole: await whole(LOWEST) }).toEqual({ scrollTop: 0, whole: true });
+      /* The same question again, one more of it, and its answer leave the list where it is put next. */
+      const kept = await scroll();
+      for (const asks of [[LOWEST], [LOWEST, LOWEST], [LOWEST], []]) { await ask(...asks); await glide(); expect(await at(), `asks: ${asks}`).toBe(kept); }
+    }],
+    ["scrolled, reduced motion returns at once", async ({ ask, scroll, glide, page }) => {
+      await scroll();
+      await page.evaluate((selector) => {
+        const seen = new Set<number>();
+        (window as unknown as { seen: Set<number> }).seen = seen;
+        const list = document.querySelector(selector)!;
+        const read = () => { seen.add(list.scrollTop); requestAnimationFrame(read); };
+        read();
+      }, LIST);
+      await ask(LOWEST);
+      await glide();
+      expect(await page.evaluate(() => [...(window as unknown as { seen: Set<number> }).seen].length)).toBe(2);
+      expect(await page.locator(LIST).evaluate((list) => list.scrollTop)).toBe(0);
+    }, "reduce"],
+    ["scrolled, the pointer over the list", async ({ ask, at, scroll, away, over, glide, whole }) => {
+      const kept = await scroll();
+      await over();
+      await ask(LOWEST);
+      await glide();
+      expect(await at()).toBe(kept);
+      await away();
+      await glide();
+      expect({ scrollTop: await at(), whole: await whole(LOWEST) }).toEqual({ scrollTop: 0, whole: true });
+      /* Once: the question is still open, and the next visit ends where it was left. */
+      const next = await scroll();
+      await over(); await ask(LOWEST); await away(); await glide();
+      expect(await at()).toBe(next);
+    }],
+    ["scrolled, the focus in the list", async ({ ask, at, scroll, glide, page }) => {
+      await page.locator("[data-rail-project='slate-board']").focus();
+      const kept = await scroll();
+      await ask(LOWEST);
+      await glide();
+      expect(await at()).toBe(kept);
+      expect(await page.evaluate(() => document.activeElement?.getAttribute("data-rail-project"))).toBe("slate-board");
+      await page.locator("[data-rail-overview]").focus();
+      await glide();
+      expect(await at()).toBe(0);
+    }],
+    ["scrolled, a row's menu open", async ({ ask, at, scroll, away, glide, page }) => {
+      await scroll();
+      await page.hover("[data-rail-project='ember-cli']");
+      await page.click("[data-rail-row-menu='ember-cli']");
+      await away();
+      const kept = await at();
+      await ask(LOWEST);
+      await glide();
+      expect(await page.locator("[data-row-menu]").count()).toBe(1);
+      expect(await at()).toBe(kept);
+      await page.keyboard.press("Escape");
+      await page.locator("[data-rail-overview]").focus();
+      await glide();
+      expect(await at()).toBe(0);
+    }],
+    ["scrolled, the question answered before the pointer leaves", async ({ ask, at, scroll, away, over, glide }) => {
+      const kept = await scroll();
+      await over();
+      await ask(LOWEST);
+      await glide();
+      await ask();
+      await glide();
+      await away();
+      await glide();
+      expect(await at()).toBe(kept);
+    }],
+    ["a project opened from elsewhere comes into view", async ({ glide, whole, page }) => {
+      expect(await whole(LOWEST)).toBe(false);
+      await page.evaluate((project) => { location.hash = `p=${project}`; }, LOWEST);
+      await page.waitForSelector(`[data-rail-project='${LOWEST}'][aria-current='page']`);
+      await glide();
+      expect(await whole(LOWEST)).toBe(true);
+    }],
+  ];
+  browserTest("a project that gets a question is seen at the top of the list", async () => {
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-asks-")));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      await Promise.all(askCases.map(async ([name, run, motion]) => {
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fourteen&load=calm`, { width: 1440, height: 620 }, "light", "en", motion);
+        try {
+          page.setDefaultTimeout(20_000);
+          await page.waitForSelector(`[data-rail-project='${LOWEST}']`);
+          await page.waitForSelector("[data-system-readings]");
+          await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+          const away = () => page.mouse.move(900, 300);
+          await away();
+          await page.waitForTimeout(500);
+          expect(await rows(page)).toHaveLength(14);
+          const at = () => page.locator(LIST).evaluate((list) => list.scrollTop);
+          await run({
+            page, at, away,
+            /* Resolves once the answered read is drawn: every row that asks, and no other, has the dot of a question. */
+            ask: async (...projects) => {
+              await page.evaluate((asks) => (window as unknown as { railAsk(asks: string[]): void }).railAsk(asks), projects);
+              await page.waitForFunction((asks) => JSON.stringify([...document.querySelectorAll<HTMLElement>("nav [data-rail-row]:has([data-state-dot='form'])")].map((row) => row.dataset.railRow).sort()) === asks, JSON.stringify([...new Set(projects)].sort()));
+            },
+            scroll: async () => {
+              await page.locator(LIST).evaluate((list) => { list.scrollTop = 97; });
+              await page.waitForTimeout(150);
+              expect(await at()).toBeGreaterThan(50);
+              return at();
+            },
+            over: () => page.locator(LIST).hover(),
+            /* Past the 280 ms glide and the way back to the top. */
+            glide: () => page.waitForTimeout(1_100),
+            whole: (project) => page.locator(LIST).evaluate((list, project) => {
+              const [row, box] = [list.querySelector(`[data-rail-row="${project}"]`)!.getBoundingClientRect(), list.getBoundingClientRect()];
+              return row.top >= box.top - 0.5 && row.bottom <= box.bottom + 0.5;
+            }, project),
+          });
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          failures.push(`${name}: ${(error as Error).message}`);
+        } finally { await context.close(); }
+      }));
+    } finally { await browser.close(); server.stop(); }
+    expect(failures.sort()).toEqual([]);
+  }, 120_000);
+
   browserTest("deferred panels keep the close target, focus, file menu, queue and live drag", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-panels-")));
