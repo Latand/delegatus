@@ -110,8 +110,8 @@ function git(args: string[], cwd: string): string {
   return result.stdout.trim();
 }
 
-function repository(): string {
-  const root = path.join(caseDir, "widgets");
+function repository(name = "widgets"): string {
+  const root = path.join(caseDir, name);
   fs.mkdirSync(root, { recursive: true });
   git(["init", "-q", "-b", "main"], root);
   // The isolated test preload supplies an empty Git template.
@@ -349,6 +349,62 @@ test("memory pressure inside a candidate audit keeps the slice and its cursor; t
   const resumed = await sweepMergedWorktrees(ports({ pipelines: lanes, prs: [merged(72, "pressure/inspect", tip)], previous: paused }));
   expect(resumed.removed).toEqual([expect.objectContaining({ path: dir, pr: expect.objectContaining({ number: 72 }) })]);
   expect(fs.existsSync(dir)).toBe(false);
+});
+
+test.each(["open", "iterate"])("permission denied during retained %s preserves the tree and reports another project's removal", async failure => {
+  const preview = repository("preview");
+  git(["remote", "remove", "origin"], preview);
+  const kept = lane(preview, path.join(caseDir, "handmade"), "preview", true);
+  const blocked = path.join(kept.dir, "node_modules", "dep");
+  const root = repository();
+  const free = lane(root, path.join(caseDir, "finished"), "finished");
+  const cache = new WorktreeSweepCache(path.join(caseDir, "cache.json"));
+  const open = fs.promises.opendir;
+  const denial = Object.assign(new Error("private fixture diagnostic"), { code: failure === "open" ? "EPERM" : "EACCES" });
+  const spy = spyOn(fs.promises, "opendir").mockImplementation(async (file, options) => {
+    if (String(file) !== blocked) return open(file, options);
+    if (failure === "open") throw denial;
+    const handle = await open(file, options);
+    const iterate = handle[Symbol.asyncIterator].bind(handle);
+    return Object.assign(handle, { async *[Symbol.asyncIterator]() {
+      yield* iterate();
+      throw denial;
+    } });
+  });
+  try {
+    const report = await sweepMergedWorktrees(ports({
+      repositories: [preview, root], cache, now: () => Date.UTC(2031, 0, 1),
+      pipelines: [pipeline({ repoDir: root, worktreeDir: free.dir, branch: "finished" })],
+      prs: [merged(31, "finished", free.tip)],
+    }));
+    expect(report.errors).toEqual([]);
+    expect(report.keptCounts).toEqual({ "not-created-by-delegatus": 1 });
+    const row = report.kept[0]!;
+    expect(row.path).toBe(kept.dir);
+    expect(row.detail).toStartWith("not created by Delegatus");
+    expect(row.detail).toContain(`unreadable-tree (${denial.code})`);
+    expect(row.detail).not.toContain(denial.message);
+    expect(row.allocation).toBeUndefined();
+    const full = await allocatedBytes(kept.dir);
+    const missed = failure === "open" ? await allocatedBytes(blocked) : 0;
+    expect(row.bytes).toBe(full - missed);
+    expect(report.keptBytes).toEqual({ [row.reason]: row.bytes });
+    expect(report.removed).toEqual([expect.objectContaining({ path: free.dir })]);
+    expect(report.removedBytes).toBeGreaterThan(0);
+    expect(report.removedBytes).toBe(report.removed[0]!.bytes);
+    expect(fs.existsSync(free.dir)).toBe(false);
+    expect(fs.existsSync(path.join(blocked, "index.js"))).toBe(true);
+
+    spy.mockRestore();
+    const recovered = await sweepMergedWorktrees(ports({ repositories: [preview], cache, previous: report,
+      now: () => Date.UTC(2031, 0, 1) + WORKTREE_SWEEP_INTERVAL_MS }));
+    expect(recovered.kept[0]?.bytes).toBe(full);
+    expect(recovered.kept[0]?.allocation).toBeDefined();
+    expect(recovered.kept[0]?.detail).not.toContain("unreadable-tree");
+  } finally {
+    spy.mockRestore();
+    cache.close();
+  }
 });
 
 test("memory pressure during retained accounting keeps the slice's report and earlier figures", async () => {

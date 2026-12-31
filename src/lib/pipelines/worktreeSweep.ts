@@ -646,12 +646,18 @@ export function diskConsumerBytes(directory: string, excluded: readonly string[]
 
 async function measureDirectory(directory: string, excludedDirectories: readonly string[], seenEntries: Set<string>, singleLinksOnly: boolean,
   entryLimit = MEASURE_ENTRY_LIMIT, identityLimit = Number.POSITIVE_INFINITY,
-  budget?: { entries: number; check: () => void }): Promise<number> {
+  budget?: { entries: number; check: () => void; denied?: (code: string) => void }): Promise<number> {
+  function permissionDenied(error: unknown) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (!budget?.denied || (code !== "EACCES" && code !== "EPERM")) return false;
+    budget.denied(code);
+    return true;
+  }
   if (budget && budget.entries <= 0) return 0;
   const excluded = new Set<string>();
   for (const excludedDirectory of excludedDirectories) {
     try { const stat = fs.statSync(excludedDirectory); excluded.add(`${stat.dev}:${stat.ino}`); }
-    catch { /* An unavailable directory contributes no measured bytes. */ }
+    catch (error) { permissionDenied(error); }
   }
   try {
     const stat = fs.statSync(directory);
@@ -659,7 +665,7 @@ async function measureDirectory(directory: string, excludedDirectories: readonly
     if (excluded.has(identity) || seenEntries.has(identity) || seenEntries.size >= identityLimit) return 0;
     seenEntries.add(identity);
   }
-  catch { return 0; }
+  catch (error) { permissionDenied(error); return 0; }
   let bytes = 0;
   let visited = 0;
   const pending = [directory];
@@ -669,35 +675,41 @@ async function measureDirectory(directory: string, excludedDirectories: readonly
     let entries: fs.Dirent[] | fs.Dir;
     try {
       entries = budget ? await fs.promises.opendir(current) : await fs.promises.readdir(current, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      permissionDenied(error);
       continue;
     }
-    for await (const entry of entries) {
-      if (visited >= entryLimit || seenEntries.size >= identityLimit) break;
-      visited += 1;
-      if (budget) {
-        if (budget.entries <= 0) break;
-        budget.entries--;
-        if (visited % 1024 === 0) budget.check();
-      }
-      const child = path.join(current, entry.name);
-      try {
-        const stat = await fs.promises.lstat(child);
-        if (entry.isDirectory()) {
-          const identity = `${stat.dev}:${stat.ino}`;
-          if (excluded.has(identity) || seenEntries.has(identity)) continue;
-          seenEntries.add(identity);
-          bytes += stat.blocks * 512;
-          pending.push(child);
-        } else if (!singleLinksOnly || stat.nlink <= 1) {
-          const identity = `${stat.dev}:${stat.ino}`;
-          if (seenEntries.has(identity)) continue;
-          if (entryLimit !== Infinity || stat.nlink > 1) seenEntries.add(identity);
-          bytes += stat.blocks * 512;
+    // A streamed directory can fail on the next read after opendir succeeded.
+    try {
+      for await (const entry of entries) {
+        if (visited >= entryLimit || seenEntries.size >= identityLimit) break;
+        visited += 1;
+        if (budget) {
+          if (budget.entries <= 0) break;
+          budget.entries--;
+          if (visited % 1024 === 0) budget.check();
         }
-      } catch {
-        /* Gone mid-walk. */
+        const child = path.join(current, entry.name);
+        try {
+          const stat = await fs.promises.lstat(child);
+          if (entry.isDirectory()) {
+            const identity = `${stat.dev}:${stat.ino}`;
+            if (excluded.has(identity) || seenEntries.has(identity)) continue;
+            seenEntries.add(identity);
+            bytes += stat.blocks * 512;
+            pending.push(child);
+          } else if (!singleLinksOnly || stat.nlink <= 1) {
+            const identity = `${stat.dev}:${stat.ino}`;
+            if (seenEntries.has(identity)) continue;
+            if (entryLimit !== Infinity || stat.nlink > 1) seenEntries.add(identity);
+            bytes += stat.blocks * 512;
+          }
+        } catch (error) {
+          permissionDenied(error);
+        }
       }
+    } catch (error) {
+      if (!permissionDenied(error)) throw error;
     }
   }
   return bytes;
@@ -707,9 +719,9 @@ async function measureDirectory(directory: string, excludedDirectories: readonly
  * checkout allocation. Keep the pause checks in the same recursive walk so a
  * pressure transition can stop this worker at its next directory boundary. */
 export function measureKeptWorktreeAllocation(directory: string, excludedDirectories: readonly string[], seenEntries: Set<string>,
-  entryLimit: number, check: () => void) {
+  entryLimit: number, check: () => void, denied?: (code: string) => void) {
   return measureDirectory(directory, excludedDirectories, seenEntries, false, entryLimit, Number.POSITIVE_INFINITY,
-    { entries: Number.POSITIVE_INFINITY, check });
+    { entries: Number.POSITIVE_INFINITY, check, denied });
 }
 
 type RegistryShape = {
@@ -2076,10 +2088,12 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         } catch { /* Missing entries contribute no allocated blocks. */ }
       }
       const stamp = ports.cache ? stamps.get(kept.path) ?? allocationStamp(kept.path) : null;
+      let denied: string | undefined;
       let measuredBytes: number | null = null;
       try {
         measuredBytes = await measureKeptWorktreeAllocation(accessible(kept.path), nested.map(row => accessible(row.path)), seenKept,
-          ports.accountingEntryLimit ?? 4096, () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); });
+          ports.accountingEntryLimit ?? 4096, () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); },
+          code => { denied ??= code; });
       } catch (error) {
         // Accounting is advisory: a pause keeps the earlier figure and the
         // slice's progress, which the next slice resumes from.
@@ -2092,7 +2106,10 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         if (before) kept.allocation = before;
       } else {
         kept.bytes = rootBytes + measuredBytes;
-        if (stamp && stamp === allocationStamp(kept.path)) kept.allocation = { at: accountingAt, stamp };
+        if (denied) {
+          kept.detail = [kept.detail, `partial size: unreadable-tree (${denied})`].filter(Boolean).join("; ");
+          delete kept.allocation;
+        } else if (stamp && stamp === allocationStamp(kept.path)) kept.allocation = { at: accountingAt, stamp };
       }
     } else {
       kept.bytes = previouslyKept.get(kept.path)?.bytes ?? 0;
