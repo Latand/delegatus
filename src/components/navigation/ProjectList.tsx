@@ -167,21 +167,20 @@ export function ProjectList({ summaries, places, roots, fleet, busy, archived, c
     }
   };
 
-  const order = useMemo(() => [ordered.first, ordered.rest].map((part) => part.map(({ project }) => project).join("\n")).join("\n\n"), [ordered]);
-  const steady = useSteadyList(nav, {
-    order,
-    asks: fleet.formsByProject,
-    listedAsks: useMemo(() => ordered.first.filter(({ project }) => fleet.formsByProject.has(project)).map(({ project }) => project), [ordered, fleet]),
-    busy: menu !== null || renaming !== null,
-    searching,
-  });
-
   const targetOf = (project: string): ProjectMenuTarget | null => {
     const summary = summaries.find((entry) => entry.project === project);
     return summary ? { project, name: summary.displayName, root: roots.get(project) ?? null, crowned: crowned.has(project), archived: archived.has(project), working: busy.has(project) } : null;
   };
   const menuTarget = menu ? targetOf(menu.project) : null;
   const renameTarget = renaming ? targetOf(renaming) : null;
+  const order = useMemo(() => [ordered.first, ordered.rest].map((part) => part.map(({ project }) => project).join("\n")).join("\n\n"), [ordered]);
+  const steady = useSteadyList(nav, {
+    order,
+    asks: fleet.formsByProject,
+    listedAsks: useMemo(() => ordered.first.filter(({ project }) => fleet.formsByProject.has(project)).map(({ project }) => project), [ordered, fleet]),
+    busy: menuTarget !== null || renameTarget !== null,
+    searching,
+  });
   const moveProject = (project: string, workspaceId: string | null) => {
     if (!workspace) return;
     setRowError(null);

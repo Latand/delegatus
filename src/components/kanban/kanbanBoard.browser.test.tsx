@@ -39611,21 +39611,24 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
       await glide();
       expect(await at()).toBe(0);
     }],
-    ["scrolled, a row's menu open", async ({ ask, at, scroll, away, glide, page }) => {
+    ...(["menu", "rename"] as const).map((opened): (typeof askCases)[number] => [`scrolled, a row's ${opened} open`, async ({ ask, at, scroll, away, glide, page }) => {
       await scroll();
       await page.hover("[data-rail-project='ember-cli']");
       await page.click("[data-rail-row-menu='ember-cli']");
+      if (opened === "rename") await page.click("[data-row-menu-item='rename']");
       await away();
+      const shown = page.locator(opened === "menu" ? "[data-row-menu]" : "[data-project-rename]");
       const kept = await at();
       await ask(LOWEST);
       await glide();
-      expect(await page.locator("[data-row-menu]").count()).toBe(1);
+      expect(await shown.count()).toBe(1);
       expect(await at()).toBe(kept);
       await page.keyboard.press("Escape");
+      await shown.waitFor({ state: "detached" });
       await page.locator("[data-rail-overview]").focus();
       await glide();
       expect(await at()).toBe(0);
-    }],
+    }]),
     ["scrolled, the question answered before the pointer leaves", async ({ ask, at, scroll, away, over, glide }) => {
       const kept = await scroll();
       await over();
@@ -39689,6 +39692,84 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         } finally { await context.close(); }
       }));
     } finally { await browser.close(); server.stop(); }
+    expect(failures.sort()).toEqual([]);
+  }, 120_000);
+
+  /* The tint of a row that asks: the whole sidebar with none, one and three of 14 projects asking, and with one of the
+     three selected, hovered and focused. Every word on such a row is read against the pixels drawn behind it. */
+  browserTest("a project with a question is tinted, and its words stay readable", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-tint-")));
+    const browser = await chromium.launch(LAUNCH);
+    const THREE = ["lantern-api", "slate-board", "paper-kite"];
+    const PLAIN = "copper-relay";
+    const ACTED = "slate-board";
+    const scenes: ReadonlyArray<{ name: string; asks: string[]; hash?: string; act?: (page: Page) => Promise<void> }> = [
+      { name: "none", asks: [] },
+      { name: "one", asks: ["paper-kite"] },
+      { name: "three", asks: THREE },
+      { name: "selected", asks: THREE, hash: `#p=${ACTED}` },
+      { name: "hovered", asks: THREE, act: (page) => page.hover(`[data-rail-project='${ACTED}']`) },
+      { name: "focused", asks: THREE, act: async (page) => { await page.keyboard.press("Shift"); await page.locator(`[data-rail-project='${ACTED}']`).focus(); } },
+    ];
+    const failures: string[] = [];
+    const fills: Record<string, string> = {};
+    const linear = (value: number) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    const luminance = (rgb: ArrayLike<number>) => 0.2126 * linear(rgb[0]! / 255) + 0.7152 * linear(rgb[1]! / 255) + 0.0722 * linear(rgb[2]! / 255);
+    try {
+      await Promise.all((["light", "dark"] as const).flatMap((scheme) => scenes.map(async ({ name, asks, hash = "", act }) => {
+        const frame = `asks-${name}-${scheme}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fourteen&load=calm${hash}`, { width: 1440, height: 900 }, scheme, "en", "reduce");
+        try {
+          page.setDefaultTimeout(20_000);
+          await page.waitForSelector("[data-rail-project='paper-kite']");
+          await page.waitForSelector("[data-system-readings]");
+          await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+          await page.mouse.move(900, 300);
+          await page.evaluate((asks) => (window as unknown as { railAsk(asks: string[]): void }).railAsk(asks), asks);
+          await page.waitForFunction((count) => document.querySelectorAll("nav [data-rail-row]:has([data-state-dot='form'])").length === count, asks.length);
+          await act?.(page);
+          await page.waitForTimeout(400);
+          await page.locator(RAIL).screenshot({ path: path.join(OUT, `${frame}.png`) });
+          const words = await page.evaluate(() => {
+            const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+            return [...document.querySelectorAll<HTMLElement>("nav [data-rail-row]")].flatMap((row) => [...row.querySelectorAll<HTMLElement>("[data-rail-name], [data-rail-place], [data-rail-live]")].filter((word) => word.checkVisibility({ opacityProperty: true })).map((word) => {
+              paint.fillStyle = getComputedStyle(word).color; paint.fillRect(0, 0, 1, 1);
+              const box = word.getBoundingClientRect();
+              return { project: row.dataset.railRow!, text: word.textContent!, ink: [...paint.getImageData(0, 0, 1, 1).data], left: Math.ceil(box.left) + 1, top: Math.ceil(box.top), width: Math.floor(box.width) - 2, height: Math.floor(box.height) - 1 };
+            }));
+          });
+          /* The same rows without their words: what is left is the ground each word stands on. */
+          await page.addStyleTag({ content: "nav [data-rail-row] * { color: transparent !important; fill: transparent !important; }" });
+          const { data, info } = await sharp(await page.screenshot()).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+          const pixel = (x: number, y: number) => data.subarray((y * info.width + x) * info.channels, (y * info.width + x) * info.channels + 3);
+          for (const { project, text, ink, left, top, width, height } of words) {
+            let least = Infinity;
+            for (let y = top; y < top + height; y++) for (let x = left; x < left + width; x++) {
+              const [one, two] = [luminance(ink), luminance(pixel(x, y))];
+              least = Math.min(least, (Math.max(one, two) + 0.05) / (Math.min(one, two) + 0.05));
+            }
+            if (least < 4.5) failures.push(`${frame}: «${text}» of ${project} has a contrast of ${least.toFixed(2)}`);
+          }
+          const fill = async (project: string) => {
+            const box = (await page.locator(`[data-rail-row="${project}"]`).boundingBox())!;
+            return [0.1, 0.5, 0.95].map((at) => `#${Buffer.from(pixel(Math.round(box.x + box.width * at), Math.round(box.y + 3))).toString("hex")}`).join(" ");
+          };
+          fills[`${frame} asks`] = asks.length ? await fill(ACTED === asks[1] ? ACTED : asks[0]!) : "";
+          fills[`${frame} plain`] = await fill(PLAIN);
+          if (pageErrors.length) failures.push(`${frame}: ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          failures.push(`${frame}: ${(error as Error).message}`);
+        } finally { await context.close(); }
+      })));
+    } finally { await browser.close(); server.stop(); }
+    console.log(`asks-fills ${JSON.stringify(fills, null, 1)}`);
+    for (const scheme of ["light", "dark"]) {
+      const of = (name: string) => fills[`asks-${name}-${scheme} asks`]!;
+      const plain = fills[`asks-three-${scheme} plain`]!;
+      if (of("three") === plain || of("one") === plain) failures.push(`${scheme}: a row that asks looks like any other`);
+      for (const name of ["selected", "hovered"]) if (of(name) === of("three")) failures.push(`${scheme}: a ${name} row that asks looks like one at rest`);
+    }
     expect(failures.sort()).toEqual([]);
   }, 120_000);
 
