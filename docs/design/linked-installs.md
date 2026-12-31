@@ -2681,9 +2681,25 @@ version 8. This keeps idle calls the same size and avoids a task replay.
 A server answering a pre-v9 client still advertises 8. Only after the peer
 advertises support can a sender include `p: "legatus"` in the same
 `sm.out` as shared `repo-…` rows, using the same `smAuthors`, acknowledgements,
-outbox and `seatmsg_` receipts. An older version disables this address and
-asks the sender to update Delegatus there. Even on rollback the v1 store can
-read these rows and the reserved address cannot match a shared repository.
+outbox and `seatmsg_` receipts.
+
+The two addresses share 20 waiting messages and 200 admissions per day.
+Each sync skips IDs it already offered before applying the ten-row and
+byte limits. For replies, v9 sends up to 20 IDs in `smSeen` and follows
+`smMore` while the page adds new IDs. These optional fields sit outside
+`sm` and are absent on idle calls. A full reply rotates by last offer time
+so interrupted syncs also advance. Only an acknowledgement settles delivery.
+
+The local capability record uses version 2 for a link with direct messages.
+It holds a generation ID that stays fixed across ordinary syncs and restarts.
+A direct row stores this ID in a local `unknown` receipt until the peer
+answers. This keeps the row readable and out of a v1 reader's project
+backlog. The current reader counts it while the generation matches. A sync
+with either end on v1 replaces the capability record, permanently closing
+that generation. Upgrading creates a fresh ID. A never-offered message from
+the closed generation returns `refused` with `peer_cannot_relay_legatus`
+and update guidance. An unanswered offer stays `unknown` until a late
+acknowledgement resolves it. Check the destination before sending again.
 
 Only the installation's designated, unrestricted Legatus can call
 `send_message_to_orchestrator` with `project: "legatus"` and a linked

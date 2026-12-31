@@ -70,14 +70,15 @@ fs.mkdirSync(dir, { recursive: true });
 await agentRegistry().prepareReadOnlySnapshot(undefined, { recoveryIndexes: true });
 let seatCrash: "before" | "after" | null = null;
 let dropSeatAnswer = false;
-let seatDeliveryMode: "hold" | "retry" | null = null;
+let seatDeliveryMode: "hold" | "retry" | "retry-legatus" | null = null;
 let seatDeliveryHeld = false;
 let seatRuntimeCommands = 0;
 let releaseSeatDelivery: (() => void) | null = null;
 setLinkedSeatEnqueueForTests(async message => {
   if (seatCrash === "before") process.exit(0);
   // The recipient's host cannot take the words yet: nothing is admitted.
-  if (seatDeliveryMode === "retry") return { ok: false, status: 503, error: "fixture host unavailable" } as Awaited<ReturnType<typeof enqueueStructuredMessage>>;
+  if (seatDeliveryMode === "retry" || (seatDeliveryMode === "retry-legatus" && message.origin?.linkedSeat?.project === "legatus"))
+    return { ok: false, status: 503, error: "fixture host unavailable" } as Awaited<ReturnType<typeof enqueueStructuredMessage>>;
   const result = await enqueueStructuredMessage(message, {
   enabled: () => true, registry: agentRegistry, client: () => ({
     readSession: async ({ conversationId }: { conversationId: string }) => {
@@ -221,7 +222,7 @@ const server = http.createServer(async (request, response) => {
     if (path === "/test/seat-delivery") {
       const mode = query.get("mode");
       if (mode === "release") releaseSeatDelivery?.();
-      else if (mode === "hold" || mode === "retry") seatDeliveryMode = mode;
+      else if (mode === "hold" || mode === "retry" || mode === "retry-legatus") seatDeliveryMode = mode;
       else if (mode === "reset") seatDeliveryMode = null;
       json(response, { held: seatDeliveryHeld, commands: seatRuntimeCommands }); return;
     }

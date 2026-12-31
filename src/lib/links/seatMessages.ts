@@ -6,7 +6,7 @@ import { procBackend } from "@/lib/proc";
 import { canonicalProject } from "@/lib/projects/aliases";
 import type { LinkedSeatOrigin } from "@/lib/runtime/messageOrigin";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature } from "@/lib/state/sqliteStateStore";
-import { peerSeatMessages, peerLegatusMessages, wasSeatLinkRevoked } from "./boardLinks";
+import { peerSeatMessages, seatCapability, wasSeatLinkRevoked } from "./boardLinks";
 import { linkedContext, seatMessageConnection as connection, type LinkedPeer } from "./linked";
 import { grantRows, peerRows } from "./protocol";
 import { readSelf } from "./self";
@@ -16,16 +16,22 @@ import { deliverLinkedSeatMessage, linkedSeatAuthor, linkedSeatMessageLabel } fr
 import { linkStoreStep } from "./syncFailure";
 
 type Ack = { id: string; st: "accepted" | "refused"; code?: string };
+const UPDATE_CODE = "peer_cannot_relay_legatus";
+// A v1 reader counts every outbound row without an ack against project
+// capacity. Give it a conservative local receipt. Only the matching generation
+// can offer the words. A real wire ack replaces this local record.
+type DirectPending = { st: "unknown"; code: typeof UPDATE_CODE; linkKey: string; generation: string };
 export type SeatMessage = { id: string; p: string; at: number; k: string; t: string };
 export type SeatMessagePart = { v: 1; out?: SeatMessage[]; ack?: Ack[] };
 type SeatMessageAuthor = { installationId: string; seatEpoch: number };
-type SeatMessageExchange = { sm: SeatMessagePart; smAuthors?: Record<string, SeatMessageAuthor> };
+type SeatMessageExchange = { sm: SeatMessagePart; smAuthors?: Record<string, SeatMessageAuthor>; smMore?: true };
 type Row = { key: string; dir: "out" | "in"; id: string; link: string; connection: string; p: string; at: number; k: string;
-  t?: string; ackPending?: boolean; digest: string; sentAt?: number; ack?: Ack; receivedAt?: number; prelude?: string;
+  t?: string; ackPending?: boolean; digest: string; sentAt?: number; ack?: Ack | DirectPending; receivedAt?: number; prelude?: string;
   sender?: SeatMessageAuthor; linkedSeat?: LinkedSeatOrigin;
   st?: "received" | "delivering" | "accepted" | "refused" | "not-delivered"; admissionFence?: string; code?: string; operationId?: string;
   lease?: { pid: number; identity: string | null; token: string } };
 const DAY = 86_400_000;
+export const SEAT_BACKLOG = 20;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CODE = /^[a-zA-Z0-9_-]{1,64}$/;
 const OBJECT = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -96,7 +102,7 @@ export function resolveSeatMessageMachine(machine: string, project: string, opti
   }
   const link = matches[0]!;
   if (project === "legatus") {
-    if (!peerLegatusMessages(link.key)) refuse("peer_cannot_relay_legatus", `Update Delegatus on ${link.label} to receive messages for Legatus.`);
+    requireLegatusGeneration(link);
     // A previous failed call does not revoke the link. Queue until it recovers.
     return link;
   }
@@ -124,8 +130,30 @@ export function seatMessageMachineAddress(link: LinkedPeer): string {
 function messageProject(project: string) {
   return project === "legatus" ? project : canonicalProject(project);
 }
-function canOffer(link: LinkedPeer, p: string, negotiated = true) {
-  return p === "legatus" ? negotiated && peerLegatusMessages(link.key) : link.projects.has(p);
+function requireLegatusGeneration(link: LinkedPeer) {
+  return seatCapability(link.key)?.legatus ?? refuse(UPDATE_CODE, `Update Delegatus on ${link.label} to receive messages for Legatus.`);
+}
+
+function awaitingAnswer(row: Row, generation: string | undefined): boolean {
+  if (row.st === "not-delivered") return false;
+  if (row.p !== "legatus") return !row.ack;
+  return row.ack?.st === "unknown" && !!generation && row.ack.generation === generation;
+}
+
+function eligible(row: Row, link: LinkedPeer, generation: string | undefined, offered?: ReadonlySet<string>) {
+  return row.dir === "out" && row.link === link.install && !offered?.has(row.id)
+    && (row.p === "legatus" || link.projects.has(row.p))
+    && Date.now() - row.at <= 30 * DAY && awaitingAnswer(row, generation) && row.connection === connection(link);
+}
+
+function disposition(row: Row) {
+  if (row.ack && row.ack.st !== "unknown") return { state: row.ack.st, ...(row.ack.code ? { code: row.ack.code } : {}) };
+  if (row.p === "legatus" && !awaitingAnswer(row, row.ack && seatCapability(row.ack.linkKey)?.legatus)) {
+    const offered = row.sentAt !== undefined;
+    return { state: offered ? "unknown" : "refused", code: UPDATE_CODE, duplicateRisk: offered,
+      reason: "This link lost Legatus support. Update Delegatus on both machines." +
+        (offered ? " Verify delivery there before sending again." : " This message was never offered.") };
+  }
 }
 function receiptScope(row: Row) {
   return row.p === "legatus" ? LINKED_LEGATUS_RECEIPT_SCOPE : LINKED_SEAT_RECEIPT_SCOPE;
@@ -150,17 +178,23 @@ export function queueSeatMessage(link: LinkedPeer, project: string, text: string
       if (prior.admissionFence !== admissionFence) refuse("seat_message_fenced", "The MCP-to-outbox hop was fenced before admission; retry the original clientRequestId.");
     }
     const all = rows().filter(row => row.dir === "out" && row.link === link.install && row.st !== "not-delivered");
-    if (all.filter(row => !row.ack && Date.now() - row.at <= 30 * DAY).length >= 20) refuse("message_backlog", `20 messages to ${link.label} are still waiting.`);
+    const connectionKey = connection(link);
+    const direct: DirectPending | undefined = p === "legatus"
+      ? { st: "unknown", code: UPDATE_CODE, linkKey: link.key, generation: requireLegatusGeneration(link) } : undefined;
+    const generation = direct?.generation ?? seatCapability(link.key)?.legatus;
+    const waiting = all.filter(row => Date.now() - row.at <= 30 * DAY && awaitingAnswer(row, generation)
+      && (row.p !== "legatus" || row.connection === connectionKey));
+    if (waiting.length >= SEAT_BACKLOG) refuse("message_backlog", `${SEAT_BACKLOG} messages to ${link.label} are still waiting.`);
     if (all.filter(row => row.at >= Date.now() - DAY).length >= 200) refuse("quota", "The link's daily seat-message quota was reached.");
-    const row: Row = { key, dir: "out", id: prior?.id ?? randomUUID(), link: link.install, connection: connection(link), p, k, t: text, at: Date.now(), digest,
-      ...(sender ? { sender } : {}),
+    const row: Row = { key, dir: "out", id: prior?.id ?? randomUUID(), link: link.install, connection: connectionKey, p, k, t: text, at: Date.now(), digest,
+      ...(sender ? { sender } : {}), ...(direct ? { ack: direct } : {}),
       ...(prior?.admissionFence ? { admissionFence: prior.admissionFence } : {}) };
     tx.put(row); return seatMessageAcceptance(row, link.label);
   });
 }
 function seatMessageAcceptance(row: Row, machine?: string) {
   return { outcome: "accepted", operationId: `seatmsg_${row.id}`, ...receiptScope(row),
-    ...(machine ? { machine } : {}), state: row.ack?.st ?? "queued", ...(row.ack?.code ? { code: row.ack.code } : {}) };
+    ...(machine ? { machine } : {}), ...(disposition(row) ?? { state: "queued" }) };
 }
 /** Explicit retries bind the current fence before atomically reclaiming their
  * MCP receipt. Old HTTP requests cannot revive a fenced attempt. */
@@ -204,18 +238,22 @@ export function seatMessageReceipt(operationId: string) {
   const row = rows().find(row => row.dir === "out" && `seatmsg_${row.id}` === operationId);
   if (!row) return null;
   if (row.st === "not-delivered") return { operationId, state: "not-delivered", ...receiptScope(row) };
-  const linked = linkedContext().links.some(link => link.install === row.link && row.connection === connection(link) && canOffer(link, row.p) && peerSeatMessages(link.key));
+  const result = disposition(row);
+  if (result) return { operationId, ...receiptScope(row), ...result };
+  const linked = linkedContext().links.some(link => link.install === row.link && row.connection === connection(link)
+    && (row.p === "legatus" || link.projects.has(row.p)) && peerSeatMessages(link.key));
   const expired = Date.now() - row.at > 30 * DAY;
-  return { operationId, ...receiptScope(row), state: row.ack?.st ?? (!linked || expired ? row.sentAt ? "unknown" : "not-delivered" : "queued"),
-    ...(row.ack?.code ? { code: row.ack.code } : {}) };
+  return { operationId, ...receiptScope(row), state: !linked || expired ? row.sentAt !== undefined ? "unknown" : "not-delivered" : "queued" };
 }
 /** Work a sync with this peer still holds: a word without an answer, or an
  * answer owed. `offered` leaves out words already carried by the sync asking. */
 export function messagesPending(id: string, offered?: ReadonlySet<string>): boolean {
   const link = linkedContext().links.find(link => link.side === "peer" && link.id === id);
-  return !!link && peerSeatMessages(link.key) && rows().some(row => row.link === link.install && row.connection === connection(link) && (
-    row.dir === "in" ? row.ackPending && (row.st === "accepted" || row.st === "refused")
-      : row.st !== "not-delivered" && !row.ack && !offered?.has(row.id) && canOffer(link, row.p) && Date.now() - row.at <= 30 * DAY));
+  if (!link) return false;
+  const capability = seatCapability(link.key);
+  return !!capability && rows().some(row => row.dir === "in"
+    ? row.ackPending && (row.st === "accepted" || row.st === "refused") && row.link === link.install && row.connection === connection(link)
+    : eligible(row, link, capability.legatus, offered));
 }
 
 /** The envelope is strict. Invalid individual rows with a valid id get a refusal. */
@@ -279,50 +317,73 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
   }
   for (const ack of part.ack ?? []) {
     const original = rows().find(row => row.dir === "out" && row.link === link.install && row.connection === connection(link) && row.id === ack.id);
-    if (!original || original.ack) continue;
+    if (!original || (original.ack && original.ack.st !== "unknown")) continue;
     collection(true)!.boundedPatch(2, tx => {
       const held = tx.get(original.key);
-      if (!held || held.ack) return;
+      if (!held || held.st === "not-delivered" || (held.ack && held.ack.st !== "unknown")) return;
+      if (held.p === "legatus" && held.sentAt === undefined) return;
       delete held.t; held.ack = ack; tx.put(held); moved++;
     });
   }
   return moved;
 }
 
+// This optional v9 hint only skips offers for this reply. It never retires a
+// message or acknowledges it on the recipient's behalf.
+export function replyExclusions(input: unknown): ReadonlySet<string> | undefined {
+  const seen = OBJECT(input) && input.smSeen;
+  return Array.isArray(seen) && seen.length <= SEAT_BACKLOG && seen.every(id => typeof id === "string" && UUID.test(id))
+    ? new Set(seen) : undefined;
+}
+
 // Keep the request's negotiation even if another exchange updates the stored
 // capability while this one waits for the recipient.
-export function seatMessagesPart(link: LinkedPeer | null, legatus = false): SeatMessageExchange {
-  if (!link || !peerSeatMessages(link.key)) return { sm: { v: 1 } };
+export function seatMessagesPart(link: LinkedPeer | null, legatus = false, offered?: ReadonlySet<string>): SeatMessageExchange {
+  const capability = link && seatCapability(link.key);
+  if (!link || !capability) return { sm: { v: 1 } };
+  const generation = legatus ? capability.legatus : undefined;
   const all = rows();
-  const candidates = all.filter(row => row.dir === "out" && row.link === link.install && row.connection === connection(link) && row.st !== "not-delivered" && !row.ack && canOffer(link, row.p, legatus) && Date.now() - row.at <= 30 * DAY)
-    .sort((a, b) => a.at - b.at).slice(0, 10);
+  const candidates = all.filter(row => eligible(row, link, generation, offered))
+    .sort((a, b) => (a.sentAt ?? 0) - (b.sentAt ?? 0) || a.at - b.at || a.id.localeCompare(b.id));
   const pending: Row[] = [];
   const out: SeatMessage[] = [];
   for (const row of candidates) {
+    if (out.length === 10) break;
     const message = { id: row.id, p: row.p, at: row.at, k: row.k, t: row.t! };
     // Reserve room for ten acknowledgements before adding escaped text.
     if (Buffer.byteLength(JSON.stringify({ v: 1, out: [...out, message] })) > 158_000) break;
     pending.push(row); out.push(message);
   }
-  const ack = all.filter(row => row.dir === "in" && row.link === link.install && row.connection === connection(link) && row.ackPending && (row.st === "accepted" || row.st === "refused"))
+  const ack = all.filter(row => row.dir === "in" && row.ackPending && row.link === link.install && row.connection === connection(link) && (row.st === "accepted" || row.st === "refused"))
     .sort((a, b) => (b.receivedAt ?? 0) - (a.receivedAt ?? 0)).slice(0, 10)
     .map(row => ({ id: row.id, st: row.st as Ack["st"], ...(row.code ? { code: row.code } : {}) }));
-  const unsent = pending.filter(row => !row.sentAt);
+  const more = link.side === "grant" && pending.length < candidates.length;
+  // Rotate a full reply even if the caller disconnects before the next page.
+  const mark = pending.filter(row => more || row.sentAt === undefined);
   // One commit: a refused write leaves every answer still owed.
-  if (ack.length || unsent.length) collection(true)!.boundedPatch((ack.length + unsent.length) * 2, tx => {
+  if (ack.length || mark.length) collection(true)!.boundedPatch((ack.length + mark.length) * 2, tx => {
+    const stamp = more ? Math.max(Date.now(), (candidates.at(-1)?.sentAt ?? 0) + 1) : Date.now();
     for (const item of ack) {
       const row = tx.get(`in:${link.install}:${item.id}`);
       if (row?.ackPending) { row.ackPending = false; tx.put(row); }
     }
-    for (const row of unsent) {
+    const liveGeneration = generation && seatCapability(link.key)?.legatus;
+    for (const row of mark) {
       const held = tx.get(row.key);
-      if (held && !held.sentAt) { held.sentAt = Date.now(); tx.put(held); }
+      if (!held || held.id !== row.id || !eligible(held, link, liveGeneration, offered)) {
+        const index = pending.indexOf(row);
+        pending.splice(index, 1);
+        out.splice(index, 1);
+        continue;
+      }
+      held.sentAt = stamp; tx.put(held);
     }
   });
   // v1 readers validate sm and its rows strictly, and ignore other board
   // exchange fields. Only export authors for messages in this page.
   const authors = pending.flatMap(row => row.sender ? [[row.id, row.sender] as const] : []);
   return { sm: { v: 1, ...(out.length ? { out } : {}), ...(ack.length ? { ack } : {}) },
+    ...(legatus && more ? { smMore: true as const } : {}),
     ...(authors.length ? { smAuthors: Object.fromEntries(authors) } : {}) };
 }
 

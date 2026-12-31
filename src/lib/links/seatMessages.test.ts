@@ -8,7 +8,7 @@ const previous = { ...process.env };
 process.env.HOME = path.join(root, "home"); process.env.TMPDIR = root; process.env.LLV_STATE_DIR = path.join(root, "state"); process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
 const { linkedSeatAuthor } = await import("./seatMessageDelivery");
 const { messageOriginProject } = await import("@/lib/runtime/messageOrigin");
-const { queueSeatMessage, seatMessagesPart, acceptSeatMessages, validSeatMessagePart, seatMessageReceipt, messagesPending, resolveSeatMessageMachine, seatMessageMachineAddress, SeatMessageRefusal } = await import("./seatMessages");
+const { queueSeatMessage, seatMessagesPart, acceptSeatMessages, validSeatMessagePart, seatMessageReceipt, messagesPending, resolveSeatMessageMachine, seatMessageMachineAddress, SeatMessageRefusal, replyExclusions } = await import("./seatMessages");
 const { recordSeatMessages, updateRemoteProjects } = await import("./boardLinks");
 const { atomicWrite, linkFile, setShared, readPeers, writePeers } = await import("./state");
 const { projectIdentityFromRemote } = await import("@/lib/projects/identity");
@@ -129,6 +129,23 @@ test("escaped text pages stay within the wire byte bound while all queued words 
   expect(seatMessagesPart(link).sm.out!.length).toBeGreaterThan(0);
 });
 
+test("full replies rotate after a disconnect and a page hint cannot acknowledge an offer", () => {
+  const grant: LinkedPeer = { ...link, side: "grant", key: "grant:fixture" };
+  recordSeatMessages(grant.key, true, true);
+  for (let n = 0; n < 20; n++) queueSeatMessage(grant, "legatus", "Wait.", "main", "offer-" + n, undefined, 7);
+  const first = seatMessagesPart(grant, true);
+  expect(first.smMore).toBe(true);
+  const ids = first.sm.out!.map(row => row.id);
+  const second = seatMessagesPart(grant, true);
+  expect(second.sm.out).toHaveLength(10);
+  expect(second.sm.out!.every(row => !ids.includes(row.id))).toBe(true);
+  const seen = ids.concat(second.sm.out!.map(row => row.id));
+  expect(seatMessagesPart(grant, true, replyExclusions({ smSeen: seen })).sm.out).toBeUndefined();
+  for (const smSeen of [[...seen, ids[0]], [null], "bad"]) expect(replyExclusions({ smSeen })).toBeUndefined();
+  expect(seatMessagesPart(grant, true).sm.out!.map(row => row.id)).toEqual(ids);
+  expect(() => queueSeatMessage(grant, project.project, "More.", "project", "more")).toThrow("20 messages");
+});
+
 test("the outbox freezes the sending seat epoch on its original admission", () => {
   const send = (seatEpoch: number) => queueSeatMessage(link, project.project, "A fixed message.", "fixture-seat", "same-epoch-key", undefined, seatEpoch);
   const original = send(7);
@@ -150,19 +167,38 @@ test("a downgraded peer ends queued scheduling and reports uncertainty without l
   expect(seatMessageReceipt(queued.operationId)?.state).toBe("not-delivered");
 });
 
-test("both addresses share one backlog and a downgrade suppresses only Legatus rows", () => {
+test("both addresses share one backlog and a downgrade permanently releases only Legatus rows", () => {
   recordSeatMessages(link.key, true, true);
   const direct = queueSeatMessage(link, "legatus", "Wait.", "main", "direct", undefined, 7);
   expect(seatMessagesPart(link, false).sm.out).toBeUndefined();
-  recordSeatMessages(link.key, true);
-  expect(messagesPending(link.id)).toBe(false);
-  expect(seatMessagesPart(link, true).sm.out).toBeUndefined();
-  expect(() => resolveSeatMessageMachine(link.install, "legatus")).toThrow("Update Delegatus");
   for (let n = 0; n < 19; n++) queueSeatMessage(link, project.project, "Wait.", "fixture-seat", "project-" + n);
+  expect(() => queueSeatMessage(link, "legatus", "More.", "main", "overflow", undefined, 7)).toThrow("20 messages");
+  recordSeatMessages(link.key, true);
+  expect(messagesPending(link.id)).toBe(true);
+  expect(() => resolveSeatMessageMachine(link.install, "legatus")).toThrow("Update Delegatus");
+  expect(() => queueSeatMessage(link, "legatus", "More.", "main", "stale", undefined, 7)).toThrow("Update Delegatus");
+  queueSeatMessage(link, project.project, "More.", "fixture-seat", "project-19");
   expect(seatMessagesPart(link).sm.out?.map(row => row.p)).toEqual(Array(10).fill(project.project));
   recordSeatMessages(link.key, true, true);
   expect(() => queueSeatMessage(link, "legatus", "More.", "main", "overflow", undefined, 7)).toThrow("20 messages");
-  expect(seatMessageReceipt(direct.operationId)?.state).toBe("queued");
+  const refusal = { state: "refused", code: "peer_cannot_relay_legatus", duplicateRisk: false };
+  expect(acceptSeatMessages(link, { v: 1, ack: [{ id: direct.operationId.slice(8), st: "accepted" }] })).toBe(0);
+  expect(seatMessageReceipt(direct.operationId)).toMatchObject(refusal);
+  expect(queueSeatMessage(link, "legatus", "Wait.", "main", "direct", undefined, 7)).toMatchObject({ ...refusal, operationId: direct.operationId });
+});
+
+test("an offered Legatus message stays uncertain across downgrade until its own late answer arrives", () => {
+  recordSeatMessages(link.key, true, true);
+  const sent = queueSeatMessage(link, "legatus", "Check.", "main", "lost", undefined, 7);
+  const id = seatMessagesPart(link, true).sm.out![0]!.id;
+  for (const support of [false, true]) {
+    recordSeatMessages(link.key, true, support);
+    expect(messagesPending(link.id)).toBe(false);
+    expect(seatMessagesPart(link, true).sm.out).toBeUndefined();
+    expect(seatMessageReceipt(sent.operationId)).toMatchObject({ state: "unknown", duplicateRisk: true });
+  }
+  expect(acceptSeatMessages(link, { v: 1, ack: [{ id, st: "accepted" }] })).toBe(1);
+  expect(seatMessageReceipt(sent.operationId)?.state).toBe("accepted");
 });
 
 test("backlog, changed words under one key, and reserved metadata are plain refusals", () => {

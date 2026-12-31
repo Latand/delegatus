@@ -225,9 +225,15 @@ test("direct Legatus binds the install, recovers verbatim text after a lost resp
     if (!replay.ok) throw new Error(replay.error);
     const operationId = String(replay.operationId);
     const link = resolveSeatMessageMachine(install, "legatus")!;
+    expect(seatMessagesPart(link, true).sm.out?.some(row => "seatmsg_" + row.id === operationId)).toBe(true);
     acceptSeatMessages(link, { v: 1, ack: [{ id: operationId.slice("seatmsg_".length), st: "accepted" }] });
     expect(await service().callTool("message_receipt", { operationId })).toMatchObject({ ok: true, state: "accepted", recipient: "remote-legatus" });
     expect(posts).toHaveLength(1);
+    const unsent = queueSeatMessage(link, "legatus", "Another message.", legatus, "unsent", undefined, result.seat.seatEpoch);
+    recordSeatMessages(link.key, true);
+    const receipt = await service().callTool("message_receipt", { operationId: unsent.operationId });
+    expect(receipt).toMatchObject({ ok: true, state: "refused", code: "peer_cannot_relay_legatus",
+      reason: expect.stringMatching(/update Delegatus/i), recipient: "remote-legatus" });
   } finally { recordSeatMessages("peer:" + install, true); }
 });
 

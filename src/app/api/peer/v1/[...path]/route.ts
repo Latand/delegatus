@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { authorizePeer, incomingSync, markGrantSync, pairIncoming, probePair, revokeGrant, sharedDigest } from "@/lib/links/protocol";
 import { supportsLinkedLegatus } from "@/lib/links/taskWire";
-import { drainSeatMessages, seatMessagesPart, SeatMessageRefusal } from "@/lib/links/seatMessages";
+import { drainSeatMessages, replyExclusions, seatMessagesPart, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { linkedPeer } from "@/lib/links/linked";
 import { readSelf } from "@/lib/links/self";
 import { sharedProjects, usedGrant } from "@/lib/links/state";
@@ -121,7 +121,8 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
         let waited = false;
         const seatExchange = result.agreed ? await linkStoreStep("seat-part", () => {
           const live = linkedPeer("grant", current.id);
-          return seatMessagesPart(live?.install === freshLink.install ? live : null, supportsLinkedLegatus(body.taskWireVersion));
+          const direct = supportsLinkedLegatus(body.taskWireVersion);
+          return seatMessagesPart(live?.install === freshLink.install ? live : null, direct, direct ? replyExclusions(input) : undefined);
         }, () => { waited = true; }) : { sm: { v: 1 } };
         Object.assign(result.body, seatExchange);
         // A wait for the store yields: the answer leaves only while the grant

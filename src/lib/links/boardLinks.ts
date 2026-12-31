@@ -8,7 +8,7 @@ import type { SharedProject } from "./state";
     and pushed to the peer store named by `store`, and the linked projects
     whose rows have fully crossed each way. */
 export type TaskCursor = { pull: [number] | [number, string] | null; pushed: [number] | [number, string] | null; pullCovered: string[]; pushCovered: string[]; boardReplayVersion?: number };
-type BoardLink = { key: string; store: string; shared: SharedProject[]; cursor?: TaskCursor; taskWireVersion?: number; titleRepair?: 1; legatus?: true; label?: string };
+type BoardLink = { key: string; store: string; shared: SharedProject[]; cursor?: TaskCursor; taskWireVersion?: number; titleRepair?: 1; legatus?: string; label?: string };
 const seed = { collection: "board_links", schemaVersion: 1, migrationId: "linked-boards-m1", key: (row: BoardLink) => row.key, loadRecords: (): BoardLink[] => [] };
 const cache = new Map<string, SqliteStateCollection<BoardLink>>();
 
@@ -110,17 +110,22 @@ export function writeTaskCursor(id: string, store: string, cursor: TaskCursor, p
   });
 }
 
-/** Capability is persisted for MCP reads; idle exchanges change no row. */
-export function peerSeatMessages(key: string): boolean { return readRow(`seat-messages:${key}`)?.taskWireVersion === 1; }
-export function peerLegatusMessages(key: string): boolean { return readRow(`seat-messages:${key}`)?.legatus === true; }
+/** Local capability versions, independent of the sm wire envelope. A v1-only
+ * build replaces 2 with 1 on its first seat sync, retiring the generation
+ * just as a remote downgrade does. Idle exchanges keep the same generation. */
+export function seatCapability(key: string): { legatus?: string } | null {
+  const row = readRow(`seat-messages:${key}`);
+  return row?.taskWireVersion === 2 ? row : row?.taskWireVersion === 1 ? {} : null;
+}
+export function peerSeatMessages(key: string): boolean { return !!seatCapability(key); }
 export function recordSeatMessages(key: string, capable: boolean, legatus = false): void {
   const rowKey = `seat-messages:${key}`;
-  const unchanged = (row: BoardLink | null | undefined) => (row?.taskWireVersion === 1) === capable
-    && (row?.legatus === true) === (capable && legatus);
+  const version = capable ? legatus ? 2 : 1 : 0;
+  const unchanged = (row: BoardLink | null | undefined) => (row?.taskWireVersion ?? 0) === version;
   if (unchanged(readRow(rowKey))) return;
   collection(true)!.boundedPatch(2, tx => {
     if (unchanged(tx.get(rowKey))) return;
-    tx.put({ key: rowKey, store: "", shared: [], taskWireVersion: capable ? 1 : 0, ...(capable && legatus ? { legatus: true as const } : {}) });
+    tx.put({ key: rowKey, store: "", shared: [], taskWireVersion: version, ...(version === 2 ? { legatus: randomUUID() } : {}) });
   });
 }
 
