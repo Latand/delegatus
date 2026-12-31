@@ -1,36 +1,64 @@
 import { afterEach } from "bun:test";
 import { agentRegistry } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture, structuredHostFixture } from "@/lib/agent/registryTestFixtures";
-import { captureProcessIdentity } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityMayRun } from "@/lib/processIdentity";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { RuntimeJournal } from "@/runtime-host/journal";
+import { runControllerStopReadLane } from "./controllerStopRead";
 import { create, defaultPipelinePorts, engineModule, expect, fs, harness, loadPipelines, patchPipeline, path, savePipelines, test, tickPipelines } from "./engine.fixture";
 
 /* Issue #4789: the usage guard suspends an attempt whose launch reserved its
    ids and never reached a provider. The registry, the runtime journal and the
-   withdrawal are the real ones; only the account readings are the test's. */
+   withdrawal are the real ones, and so are the host stop and the rebinding of
+   the attempt; only the account readings are the test's. */
 
 const REFUSAL = "the reserved launch was refused before host setup";
 const disposers: Array<() => void> = [];
 afterEach(() => { for (const dispose of disposers.splice(0)) dispose(); });
 
-type Launch = "failed" | "starting" | "starting-orphaned";
+type Launch = "failed" | "starting" | "starting-orphaned" | "staged-orphaned";
+/** What the exited Viewer left of a launch it had already staged. */
+type StagedCut = { hostPid?: number; claimed?: boolean; custody?: boolean };
 
-async function reserveInExitedViewer(cwd: string): Promise<{ launchId: string; conversationId: string }> {
+let lateHosts = 0;
+const lateSessionId = () => `00000000-0000-4000-8000-${String(++lateHosts).padStart(12, "0")}`;
+
+async function reserveInExitedViewer(cwd: string, staged?: StagedCut): Promise<{ launchId: string; conversationId: string }> {
   const child = Bun.spawn([process.execPath, "-e", `
     const { agentRegistry } = await import("./src/lib/agent/registry.ts");
     const { beginLegacySpawnFixture } = await import("./src/lib/agent/registryTestFixtures.ts");
     const { receipt } = beginLegacySpawnFixture(agentRegistry(), { engine: "codex", cwd: process.env.LLV_TEST_CWD, transport: "structured" });
+    if (process.env.LLV_TEST_STAGED) {
+      const { captureProcessIdentity } = await import("./src/lib/processIdentity.ts");
+      const cut = JSON.parse(process.env.LLV_TEST_STAGED);
+      const registry = agentRegistry(), owner = receipt.admissionOwner;
+      const host = cut.hostPid ? null : Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" });
+      if (cut.custody !== false) {
+        registry.beginStructuredHostSetup(receipt.launchId, owner, Date.now());
+        registry.recordStructuredHostSetup(receipt.launchId, owner);
+        registry.recordStructuredHostSetup(receipt.launchId, owner, captureProcessIdentity(cut.hostPid ?? host.pid));
+      }
+      // The staging write of the spawn layer: unhosted, with no host process yet.
+      const key = { engine: "codex", sessionId: process.env.LLV_TEST_SESSION };
+      const settled = registry.stageStructuredSpawn(receipt.launchId, { key, artifactPath: process.env.LLV_TEST_CWD + "/" + key.sessionId + ".jsonl",
+        cwd: process.env.LLV_TEST_CWD, accountId: "account-a", status: "unhosted", host: null,
+        structuredHost: { kind: "codex-app-server", endpoint: "stdio:pending", process: null, eventCursor: 0, protocolVersion: null,
+          writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+        claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
+      if (settled.kind !== "settled") throw Error("staging refused");
+      if (cut.claimed && !registry.claimStructuredHost(key, owner, { allowUnhosted: true })) throw Error("claim refused");
+      if (host) { host.kill("SIGKILL"); await host.exited; }
+    }
     console.log(JSON.stringify({ launchId: receipt.launchId, conversationId: receipt.conversationId }));
     process.exit(0);
-  `], { env: { ...process.env, LLV_TEST_CWD: cwd }, stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(30_000) });
+  `], { env: { ...process.env, LLV_TEST_CWD: cwd, LLV_TEST_SESSION: lateSessionId(), ...(staged ? { LLV_TEST_STAGED: JSON.stringify(staged) } : {}) }, stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(30_000) });
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   assertStateChildSuccess(code, stderr);
   return JSON.parse(stdout.trim());
 }
 
-async function fixture(launch: Launch = "failed") {
+async function fixture(launch: Launch = "failed", cut: StagedCut = {}) {
   const h = harness();
   const registry = agentRegistry();
   const directory = fs.mkdtempSync(path.join(process.env.LLV_STATE_DIR!, "unstarted-"));
@@ -60,6 +88,14 @@ async function fixture(launch: Launch = "failed") {
       engineModule.invalidateProviderContinuation(id, client, owner),
     conversationRegistered: (id: string) => production().conversationRegistered!(id),
     conversationDeliveryOutstanding: (id: string) => production().conversationDeliveryOutstanding!(id),
+    firstMessageDelivery: (id: string) => production().firstMessageDelivery!(id),
+    transcriptPresent: (pathname: string) => production().transcriptPresent!(pathname),
+    stageHostTreeStillRunning: (ids: readonly string[]) => production().stageHostTreeStillRunning!(ids),
+    stageHostResident: (target: Parameters<typeof h.ports.stageHostResident>[0], scope?: boolean) => production().stageHostResident(target, scope),
+    stopStageAgent: (...args: Parameters<typeof h.ports.stopStageAgent>) => production().stopStageAgent(...args),
+    // Every pass copies the registered generation into the attempt.
+    pathForConversation: (id: string) => production().pathForConversation(id),
+    conversationGeneration: (id: string) => production().conversationGeneration!(id),
     scheduleTick: () => {},
   });
   // The guard's own readings: account A is spent, account B has room.
@@ -78,6 +114,13 @@ async function fixture(launch: Launch = "failed") {
   h.ports.spawnAgent = async (input, onReserved) => {
     if (reserved) return { ...await spawn(input, onReserved), accountId: input.requestedAccountId ?? "account-b", paneId: null };
     if (launch === "starting-orphaned") reserved = await reserveInExitedViewer(directory);
+    else if (launch === "staged-orphaned") {
+      reserved = await reserveInExitedViewer(directory, cut);
+      // Admission filed its placeholder; no host was ever registered for it.
+      journal.append({ scope: { type: "session", id: reserved.conversationId }, kind: "session-status",
+        payload: { conversationId: reserved.conversationId, sessionKey: { engine: "codex", sessionId: reserved.conversationId },
+          hostKind: "codex-app-server", host: "registering", turn: "unknown" } });
+    }
     else {
       const { receipt } = beginLegacySpawnFixture(registry, { engine: "codex", cwd: directory, transport: "structured" });
       reserved = { launchId: receipt.launchId, conversationId: receipt.conversationId };
@@ -95,7 +138,10 @@ async function fixture(launch: Launch = "failed") {
   // The incident's shape: parked while activating, two ids and nothing else.
   expect(row()).toMatchObject({ state: "needs_decision", cursor: { state: "spawning" } });
   expect(attempts()).toMatchObject([{ ...ids, state: "needs_decision", agentPath: null, sessionId: null, paneId: null, verdict: null }]);
-  expect(registry.conversation(ids.conversationId as never)).toBeNull();
+  if (launch === "staged-orphaned") {
+    expect(registry.spawnReceipt(ids.launchId)).toMatchObject({ state: "path-pending" });
+    expect(registry.conversation(ids.conversationId as never)?.generations).toHaveLength(1);
+  } else expect(registry.conversation(ids.conversationId as never)).toBeNull();
   let closed = false;
   const closeJournal = () => { if (!closed) journal.close(); closed = true; };
   disposers.push(() => { closeJournal(); savePipelines([]); fs.rmSync(directory, { recursive: true, force: true }); });
@@ -107,6 +153,7 @@ async function fixture(launch: Launch = "failed") {
     /** Agents started for the lane after the refused launch. */
     started: () => h.spawnInputs.length,
     retry: () => patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: attempts().at(-1)!.n }, h.ports),
+    close: () => patchPipeline(lane.id, { action: "close" }, h.ports),
     override: (account: string) => patchPipeline(lane.id, { action: "override-stage", stageId: "build", account }, h.ports) };
 }
 
@@ -182,6 +229,8 @@ test("the withdrawal names which of the two refusals it met", async () => {
   const f = await fixture();
   const withdraw = (artifactPath: string | null) => f.h.ports.invalidateProviderContinuation!(f.conversationId, { key: "fixture-withdrawal", artifactPath });
   await expect(withdraw("/codex/mine.jsonl")).rejects.toThrow("cannot prove session authority: no session exists for this conversation");
+  session(f, { host: "registering", turn: "unknown" });
+  await expect(withdraw("/codex/mine.jsonl")).rejects.toThrow("cannot prove session authority: its session is only the placeholder its launch filed");
   session(f, { sessionKey: { engine: "codex", sessionId: "another-session" }, artifactPath: "/codex/another.jsonl" });
   await expect(withdraw("/codex/mine.jsonl")).rejects.toThrow("cannot prove session authority: the session belongs to another owner");
   await expect(withdraw(null)).rejects.toThrow("cannot prove session authority: the attempt recorded no transcript");
@@ -214,25 +263,36 @@ test("a reservation whose Viewer exited is ended before its replacement, and can
   expect(f.registry.conversation(f.conversationId as never)).toBeNull();
 });
 
-let lateHosts = 0;
 /** The late host's own registration, as the spawn layer writes it. */
-function stage(f: Awaited<ReturnType<typeof fixture>>) {
-  const lateKey = { engine: "codex" as const, sessionId: `00000000-0000-4000-8000-${String(++lateHosts).padStart(12, "0")}` };
+function stage(f: Awaited<ReturnType<typeof fixture>>, host: ReturnType<typeof captureProcessIdentity> | null = captureProcessIdentity(process.pid), cwd = f.directory) {
+  const lateKey = { engine: "codex" as const, sessionId: lateSessionId() };
   return f.registry.stageStructuredSpawn(f.launchId, { key: lateKey, artifactPath: path.join(f.directory, `${lateKey.sessionId}.jsonl`),
-    cwd: f.directory, accountId: "account-a", status: "idle", host: null,
-    structuredHost: structuredHostFixture(captureProcessIdentity(process.pid), "codex-app-server"),
-    claimEpoch: 1, claimOwner: "structured-host:late-fixture-owner", pendingAction: null });
+    cwd, accountId: "account-a", status: "idle", host: null,
+    structuredHost: structuredHostFixture(host, "codex-app-server"),
+    claimEpoch: 1, claimOwner: null, pendingAction: null });
 }
 
-test("a host that registers late keeps the attempt until it is stopped", async () => {
+/** A host process this test started, stopped by its own handle only. */
+async function liveHost() {
+  const child = Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" });
+  const end = async () => { child.kill("SIGKILL"); await child.exited; };
+  disposers.push(() => child.kill("SIGKILL"));
+  return { identity: captureProcessIdentity(child.pid), end };
+}
+
+test("a host that registers late keeps the attempt until it is stopped and its launch has ended", async () => {
   const f = await fixture("starting");
   await f.tick();
-  expect(stage(f)).toMatchObject({ kind: "settled" });
+  const host = await liveHost();
+  const { admissionOwner } = f.registry.spawnReceipt(f.launchId)!;
+  f.registry.beginStructuredHostSetup(f.launchId, admissionOwner!, Date.parse(f.h.ports.now()));
+  f.registry.recordStructuredHostSetup(f.launchId, admissionOwner!);
+  f.registry.recordStructuredHostSetup(f.launchId, admissionOwner!, host.identity);
+  expect(stage(f, host.identity)).toMatchObject({ kind: "settled" });
   // Asked directly, neither the controller nor an explicit retry may pass it over.
   for (const released of [false, true]) expect(await f.h.ports.suspendedLaunchRefusal!(f.launchId, f.conversationId, released))
-    .toContain("recorded a session identity, so an agent may have started");
-  let resident = true;
-  f.h.ports.stageHostResident = async () => resident;
+    .toContain("its launch is still being admitted by a running Viewer");
+  const stop = f.h.ports.stopStageAgent;
   f.h.ports.stopStageAgent = async (_target, options) => ({ outcome: "unconfirmed", operationId: options!.operationId!, detail: "late host still runs" });
   await f.tick(2);
   expect((await f.retry()).error).toBeUndefined();
@@ -240,7 +300,96 @@ test("a host that registers late keeps the attempt until it is stopped", async (
   expect(f.attempts()).toHaveLength(1);
   expect(f.row().stateDetail).toContain("late host still runs");
   expect(f.started()).toBe(0);
-  resident = false;
+  // Stopped, but the Viewer that admitted the launch has not ended it yet.
+  await host.end();
+  f.h.ports.stopStageAgent = stop;
+  await f.tick(2);
+  expect(f.attempts()).toHaveLength(1);
+  expect(f.attempts()[0]!.agentPath).not.toBeNull();
+  expect(f.row().stateDetail).toContain("its launch is still being admitted by a running Viewer");
+  f.registry.failStructuredSpawn(f.launchId, "the late host was stopped");
+  await f.tick(3);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.attempts()[1]).toMatchObject({ state: "running", restartContext: { previousAttempt: 1, transcriptPath: null } });
+  expect(f.started()).toBe(1);
+});
+
+test.each([false, true])("a launch whose Viewer exited between staging and host registration is replaced by itself (writer claimed: %s)", async claimed => {
+  const f = await fixture("staged-orphaned", { claimed });
+  await f.tick(3);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.attempts()[1]).toMatchObject({ state: "running", accountId: "account-b", restartContext: { previousAttempt: 1, transcriptPath: null } });
+  expect(f.started()).toBe(1);
+  expect(f.registry.spawnReceipt(f.launchId)).toMatchObject({ state: "failed" });
+  // The ended launch can neither stage again nor send its first message.
+  expect(stage(f)).toMatchObject({ kind: "conflict" });
+});
+
+test("a session the exited Viewer left as hosted does not hold a staged launch whose host is gone", async () => {
+  const f = await fixture("staged-orphaned");
+  const { key, artifactPath } = f.registry.spawnReceipt(f.launchId)!;
+  session(f, { sessionKey: key, artifactPath, host: "hosted", writerClaim: "exited-viewer" });
+  await f.tick(3);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.started()).toBe(1);
+});
+
+test("a staged launch parked by the earlier controller recovers on the next pass", async () => {
+  const f = await fixture("staged-orphaned");
+  const lane = f.row(), attempt = lane.runs[0]!.attempts[0]!;
+  const detail = "the stage account reached its usage or paid-credit guard; host stopped, waiting to withdraw queued continuation: Error: provider withdrawal cannot prove session authority: the session belongs to another owner; retry-stage after confirming delivery settlement";
+  Object.assign(attempt, f.h.ports.conversationGeneration!(f.conversationId), { error: detail });
+  attempt.suspension = { reason: "account", detail: "the stage account reached its usage or paid-credit guard",
+    requestedAt: "1970-01-01T00:00:01.000Z", stoppedAt: "1970-01-01T00:00:02.000Z" };
+  lane.stateDetail = detail;
+  savePipelines([lane]);
+  await f.tick(3);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.started()).toBe(1);
+});
+
+test("a staged launch whose recorded host still runs is never doubled, and recovers once it is gone", async () => {
+  const host = await liveHost();
+  const f = await fixture("staged-orphaned", { hostPid: host.identity.pid });
+  await expectPark(f, "a host process of its launch may still run");
+  expect((await f.retry()).error).toBeUndefined();
+  await f.tick(2);
+  expect(f.attempts()).toHaveLength(1);
+  await host.end();
+  await f.tick(3);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.started()).toBe(1);
+});
+
+test("a staged launch without a host record parks, and the retry-stage it names clears it", async () => {
+  const f = await fixture("staged-orphaned", { custody: false });
+  await expectPark(f, "the cleanup of its launch's host processes is unconfirmed");
+  expect((await f.retry()).error).toBeUndefined();
+  await f.tick(3);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.started()).toBe(1);
+});
+
+test("a staged launch whose transcript records a turn is not replaced as unstarted", async () => {
+  const f = await fixture("staged-orphaned");
+  const at = new Date(Date.parse(f.h.ports.now())).toISOString();
+  fs.writeFileSync(f.registry.spawnReceipt(f.launchId)!.artifactPath!, [
+    { timestamp: at, type: "session_meta", payload: { id: "stage" } },
+    { timestamp: at, type: "event_msg", payload: { type: "task_started" } },
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  await expectPark(f, "the transcript of its launch does not show that no agent worked");
+});
+
+test("a staged launch whose conversation carries another owner's session is refused before and after retry-stage", async () => {
+  const f = await fixture("staged-orphaned");
+  session(f, { sessionKey: { engine: "codex", sessionId: "another-session" }, artifactPath: "/codex/another.jsonl" });
+  const wayOut = "no retry can replace this attempt, so close the lane and start a new one";
+  await expectPark(f, "the runtime session of its conversation belongs to another owner", wayOut);
+  expect((await f.retry()).error).toBeUndefined();
+  f.expireWait();
+  await f.tick(2);
+  expect(f.attempts()).toHaveLength(1);
+  expect(f.started()).toBe(0);
 });
 
 test("a receipt that changes while the journal is read wins over the finished check", async () => {
@@ -249,10 +398,10 @@ test("a receipt that changes while the journal is read wins over the finished ch
   let staged = false;
   f.journal.readSession = identity => {
     const found = read(identity);
-    if (!staged) { staged = true; expect(stage(f)).toMatchObject({ kind: "settled" }); }
+    if (!staged) { staged = true; expect(stage(f, null)).toMatchObject({ kind: "settled" }); }
     return found;
   };
-  expect(await f.h.ports.suspendedLaunchRefusal!(f.launchId, f.conversationId, false)).toContain("recorded a session identity");
+  expect(await f.h.ports.suspendedLaunchRefusal!(f.launchId, f.conversationId, false)).toContain("its launch recorded a session identity or a transcript while it was checked");
   expect(staged).toBe(true);
   expect(f.registry.spawnReceipt(f.launchId)!.state).not.toBe("failed");
 });
@@ -313,13 +462,103 @@ test("a missing launch receipt parks, and the retry-stage it names clears it", a
   expect(f.started()).toBe(1);
 });
 
-test.each([false, true])("unconfirmed host cleanup parks; retry-stage waits for a live process and clears a dead one (earlier launch retired: %s)", async retired => {
+/** An earlier launch of the same attempt: retired on its record, or known only
+ * from the registry's history of the attempt's requests. */
+function earlierLaunch(f: Awaited<ReturnType<typeof fixture>>, retired: boolean, host?: ReturnType<typeof captureProcessIdentity>) {
+  const lane = f.row(), attempt = lane.runs[0]!.attempts[0]!;
+  const { receipt } = beginLegacySpawnFixture(f.registry, { engine: "codex", cwd: lane.worktreeDir, transport: "structured",
+    clientAttemptId: `pipeline_${lane.id}_build_1`,
+    memberships: [{ kind: "pipeline", containerId: lane.id, role: attempt.effectiveRole.roleId ?? "agent", slot: "build:1", stageId: "build",
+      stageOrder: 0, round: 1, parentConversationId: null }] });
+  if (host) {
+    f.registry.beginStructuredHostSetup(receipt.launchId, receipt.admissionOwner!, Date.parse(f.h.ports.now()));
+    f.registry.recordStructuredHostSetup(receipt.launchId, receipt.admissionOwner!);
+    f.registry.recordStructuredHostSetup(receipt.launchId, receipt.admissionOwner!, host);
+    expect(stage({ ...f, launchId: receipt.launchId }, host, lane.worktreeDir)).toMatchObject({ kind: "settled" });
+    // The refused launch keeps the row of the host whose release was not confirmed.
+    f.registry.failStructuredSpawn(receipt.launchId, REFUSAL, { retainRegisteredHost: true });
+  } else f.registry.failSpawn(receipt.launchId, REFUSAL);
+  if (retired) attempt.retiredLaunches = [{ launchId: receipt.launchId, conversationId: receipt.conversationId, error: REFUSAL, retiredAt: f.h.ports.now() }];
+  savePipelines([lane]);
+  return receipt;
+}
+
+test.each([[true, "retired"], [false, "known from the request history"]] as const)("an earlier launch's live host blocks the replacement and retry-stage until it is gone (%#: %s)", async retired => {
+  const f = await fixture();
+  const host = await liveHost();
+  const { launchId } = earlierLaunch(f, retired, host.identity);
+  const stop = f.h.ports.stopStageAgent;
+  const stops: Array<string | null | undefined> = [];
+  f.h.ports.stopStageAgent = async (target, options) => {
+    stops.push(target.launchId);
+    return target.launchId === launchId ? { outcome: "failed", error: "release not confirmed" } : stop(target, options);
+  };
+  const park = async () => {
+    await f.tick(2);
+    f.expireWait();
+    await f.tick(2);
+    expect(f.attempts()).toHaveLength(1);
+    expect(f.row()).toMatchObject({ state: "needs_decision" });
+    expect(f.row().stateDetail).toContain(`an earlier launch ${launchId} of the attempt is not proven over: `);
+    expect(f.started()).toBe(0);
+  };
+  await park();
+  expect(stops).toContain(launchId);
+  // A stop that answers without ending the recorded process proves nothing either.
+  f.h.ports.stopStageAgent = async () => ({ outcome: "not-running" });
+  expect((await f.retry()).error).toBeUndefined();
+  await park();
+  expect(f.row().stateDetail).toContain("a host process of its launch may still run");
+  await host.end();
+  f.h.ports.stopStageAgent = stop;
+  expect((await f.retry()).error).toBeUndefined();
+  await f.tick(3);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.started()).toBe(1);
+});
+
+test("an earlier launch's live host is stopped by its recorded identity before the replacement starts", async () => {
+  const f = await fixture();
+  const host = await liveHost();
+  earlierLaunch(f, true, host.identity);
+  await f.tick(4);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.started()).toBe(1);
+  expect(processIdentityMayRun(host.identity)).toBe(false);
+});
+
+test("an earlier launch without a readable receipt blocks both paths, and closing the lane works", async () => {
+  const f = await fixture();
+  const lane = f.row();
+  lane.runs[0]!.attempts[0]!.retiredLaunches = [{ launchId: "launch-retired", conversationId: null, error: REFUSAL, retiredAt: f.h.ports.now() }];
+  savePipelines([lane]);
+  const wayOut = "an earlier launch launch-retired of the attempt is not proven over: its receipt is missing or conflicts; no retry can replace this attempt, so close the lane and start a new one";
+  await f.tick(2);
+  f.expireWait();
+  await f.tick(2);
+  expect(f.row()).toMatchObject({ state: "needs_decision" });
+  expect(f.row().stateDetail).toContain(wayOut);
+  expect((await f.retry()).error).toBeUndefined();
+  f.expireWait();
+  await f.tick(2);
+  expect(f.attempts()).toHaveLength(1);
+  expect(f.row().stateDetail).toContain(wayOut);
+  expect(f.started()).toBe(0);
+  expect((await f.close()).error).toBeUndefined();
+  await f.tick(2);
+  expect(f.row().state).toBe("closed");
+});
+
+test("an earlier launch that ended unstarted does not hold the replacement", async () => {
+  const f = await fixture();
+  earlierLaunch(f, true);
+  await f.tick(3);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.started()).toBe(1);
+});
+
+test("unconfirmed host cleanup parks; retry-stage waits for a live process and clears a dead one", async () => {
   const f = await fixture("starting");
-  if (retired) {
-    const lane = f.row();
-    lane.runs[0]!.attempts[0]!.retiredLaunches = [{ launchId: "launch-retired", conversationId: null, error: REFUSAL, retiredAt: f.h.ports.now() }];
-    savePipelines([lane]);
-  }
   const receipt = f.registry.spawnReceipt(f.launchId)!;
   f.registry.beginStructuredHostSetup(f.launchId, receipt.admissionOwner!, Date.parse(f.h.ports.now()));
   const process_ = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
@@ -336,6 +575,13 @@ test.each([false, true])("unconfirmed host cleanup parks; retry-stage waits for 
   await f.tick(3);
   expect(f.attempts()).toHaveLength(2);
   expect(f.started()).toBe(1);
+});
+
+test("the controller lane passes the launch proof through unchanged", async () => {
+  const f = await fixture("starting");
+  const answer = await runControllerStopReadLane("suspended-launch-proof", f.h.ports, ports =>
+    ports.suspendedLaunchRefusal!(f.launchId, f.conversationId, false));
+  expect(answer).toBe("its launch is still being admitted by a running Viewer");
 });
 
 test("a controller killed after ending the reservation leaves one replacement to its successor", async () => {
