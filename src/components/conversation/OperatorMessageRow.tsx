@@ -118,7 +118,7 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, re
       label={label} detail={detail} technical={technical} actions={actionsList} />
   );
   const presentation = projected || localRetry ? {
-    controls, state: delivery.state, sender: provenance.senderForSubmission(key),
+    controls, state: delivery.state, redirect: copy.redirect, sender: provenance.senderForSubmission(key),
     local: !!entry && !canonical,
   } : null;
   return (

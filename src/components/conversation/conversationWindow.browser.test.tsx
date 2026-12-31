@@ -7846,6 +7846,9 @@ describe("operator delivery evidence", () => {
           await page.locator("[data-operator-delivery=unknown] > button").click();
           await page.locator("[data-outbox-check]").click();
           await page.locator("[data-delivery-evidence]").filter({ hasText: "Codex" }).waitFor({ state: "attached", timeout: 5000 });
+          const redirect = page.getByText(lang === "uk" ? "Передано новому оркестратору" : "Passed to the new orchestrator");
+          expect(await redirect.isVisible()).toBe(true);
+          expect(await deliveredLook()).toEqual(Array(3).fill({ indicator: false, copy: true }));
           expect(await page.locator("[data-method=GET]").count()).toBe(1);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -9168,10 +9171,13 @@ describe("the timeline feed", () => {
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-undelivered-")), FIXTURE);
     const browser = await launchEngine(engineName);
+    const phase = process.env.LLV_EVIDENCE_PHASE;
     const faults: string[] = [], readings: Record<string, unknown> = {}, place = surface.name.replaceAll(" ", "-");
     try {
       await sideBySide(engineName, LOOKS.flatMap(([lang, theme]) => NOTICES.map((notice) => ({ lang, theme, notice }))), async ({ lang, theme, notice }) => {
         const at = `${place}-${notice.name}-${lang}-${theme}`;
+        const compare = notice.name === "one" && lang === "uk" && engineName === "chromium";
+        if (phase === "before" && !compare) return;
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=${"engine" in notice ? notice.engine : "claude"}&scene=done&lang=${lang}${surface.extra}${notice.extra}${engineName === "webkit" ? "&memory=1" : ""}`,
           { width: surface.width, height: surface.height }, theme, lang, "reduce", phone, 1, NOW);
         try {
@@ -9182,9 +9188,21 @@ describe("the timeline feed", () => {
           if (notice.extra.includes("states")) await page.locator('[data-outbox-entry="row-2"]').waitFor({ timeout: 15_000 });
           await page.waitForTimeout(300);
           await rest(page);
+          // Compare the same physical edges even on builds without an accessories region.
+          if (compare && phase) {
+            const gap = await page.evaluate(() => {
+              const field = document.querySelector(".fld-form .fld")!;
+              const border = field.hasAttribute("data-phone") ? field : field.querySelector(".fld-frame")!;
+              return border.getBoundingClientRect().top - document.querySelector("[data-payload-key]")!.getBoundingClientRect().bottom;
+            });
+            await page.screenshot({ path: path.join(out, `${phase}-${at}.png`) });
+            readings[`${at}-gap`] = gap;
+            if (phase === "before") { faults.push(...pageErrors); return; }
+            if (gap < 5.5) faults.push(`${at}: only ${gap}px above the border`);
+          }
           const reading = await stackFaults(page), field = "open" in notice || "engine" in notice ? { faults: [] } : await fieldFaults(page), people = await senderFaults(page, false, true);
           readings[at] = reading;
-          await page.screenshot({ path: path.join(out, `${at}.png`) });
+          if (!phase) await page.screenshot({ path: path.join(out, `${at}.png`) });
           faults.push(...[...reading.faults, ...field.faults.filter((fault) => !notice.name.startsWith("held") || !fault.startsWith("English")), ...people.faults.filter((fault) => !fault.endsWith("no name")), ...pageErrors].map((fault) => `${at}: ${fault}`));
           /* On the phone a notice is as high as a finger and needs no room before the next one. */
           if (reading.under !== 6 || reading.between.some((gap) => gap !== 6 && !(phone && gap === 0))) faults.push(`${at}: ${reading.between.join(", ")} px between and ${reading.under} px under`);
@@ -9206,7 +9224,7 @@ describe("the timeline feed", () => {
               faults.push(...stop.faults.map((fault) => `${at} scrolled ${step}: ${fault}`));
               for (const key of await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-payload-key], [data-runtime-switch-hold] button, [data-testid=native-queue-row] p")].filter((line) => { const at = line.getBoundingClientRect(); let { top, bottom } = at; for (let up = line.parentElement; up; up = up.parentElement) if (up.closest(".fld-form") && getComputedStyle(up).overflowY !== "visible") { const b = up.getBoundingClientRect(); top = Math.max(top, b.top); bottom = Math.min(bottom, b.bottom); } return bottom - top > at.height - 0.5; }).map((line) => (line.closest("[data-payload-key], [data-runtime-switch-hold], [data-testid=native-queue-row]") as HTMLElement).getAttribute("data-payload-key") ?? line.closest("[data-entry]")?.getAttribute("data-entry") ?? "held"))) met.add(key);
               if (!more) break;
-              if (step === 1 && ["all-list", "held-three", "all-queue"].includes(notice.name)) await page.screenshot({ path: path.join(out, `${at}-scrolled.png`) });
+              if (!phase && step === 1 && ["all-list", "held-three", "all-queue"].includes(notice.name)) await page.screenshot({ path: path.join(out, `${at}-scrolled.png`) });
               more = await scroll("on");
             }
             if (met.size !== all) faults.push(`${at}: scrolling met ${met.size} of ${all}`);

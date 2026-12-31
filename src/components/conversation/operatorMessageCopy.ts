@@ -3,6 +3,7 @@ import type { OperatorMessageState } from "@/lib/runtime/operatorMessageState";
 
 const copy = {
   en: {
+    redirected: "Passed to the new orchestrator",
     accepted: "Accepted", confirmed: "Delivered", lost: "Not delivered", unknown: "Delivery unconfirmed",
     "recovering-host": "Waiting for the agent to restart",
     "awaiting-turn": "Waiting for the current turn to finish",
@@ -16,6 +17,7 @@ const copy = {
     rejected: "Rejected before dispatch", "journal-fence": "Stopped before execution", "reservation-fence": "Stopped before dispatch",
   },
   uk: {
+    redirected: "Передано новому оркестратору",
     accepted: "Прийнято", confirmed: "Доставлено", lost: "Не доставлено", unknown: "Доставку не підтверджено",
     "recovering-host": "Очікує перезапуску агента",
     "awaiting-turn": "Очікує завершення поточного ходу",
@@ -36,5 +38,5 @@ export function operatorMessageCopy(locale: Locale, status: OperatorMessageState
   const detail = "proof" in status ? labels[status.proof]
     : wait === "awaiting-orchestrator" ? translate(locale, "delivery.wait.awaiting-orchestrator")
     : wait ? labels[wait] : "";
-  return { label: labels[status.state], detail };
+  return { label: labels[status.state], detail, redirect: status.state === "confirmed" && status.redirected ? labels.redirected : undefined };
 }

@@ -2885,7 +2885,7 @@ else if (root && requested === "restart-delivery") {
 }
 else if (root && requested === "operator-delivery") {
   const conversationId = "conversation_evidence";
-  const records = [
+  const records: import("@/lib/runtime/operatorMessageState").OperatorMessageState[] = [
     { state: "accepted", wait: "awaiting-turn" }, { state: "confirmed", proof: "claude-input" },
     { state: "unknown" }, { state: "lost", proof: "journal-fence" },
   ];
@@ -2894,7 +2894,7 @@ else if (root && requested === "operator-delivery") {
     const url = new URL(String(input), location.origin);
     if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
     const keys = url.searchParams.getAll("submissionId");
-    if (keys.length === 1 && keys[0] === "item-2") records[2] = { state: "confirmed", proof: "codex-rollout" };
+    if (keys.length === 1 && keys[0] === "item-2") records[2] = { state: "confirmed", proof: "codex-rollout", redirected: true };
     root.dataset.method = init?.method ?? "GET";
     return Response.json({ operatorMessages: keys.map((submissionId, i) => ({ conversationId, submissionId,
       operationId: url.searchParams.getAll("operationId")[i],

@@ -60,7 +60,7 @@ function UnconfirmedMessageRow({ conversation, item }: { conversation: string; i
   useReportDeliveryIssue(conversation, item.key, confirmed ? null : Number.isFinite(at) ? at : 0, lost);
   if (confirmed) return (
     <MessageDeliveryPresentation.Provider value={{
-      state: "confirmed", local: false, sender,
+      state: "confirmed", local: false, sender, redirect: copy.redirect,
       controls: () => <span data-operator-delivery="confirmed" role="status" className="sr-only">{copy.label}</span>,
     }}>
       <UserMessageRow text={whole ? text : `${text.trimEnd()}…`} copyText={text} at={at} unfolded />

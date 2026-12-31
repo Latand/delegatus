@@ -16,6 +16,7 @@ interface Attempt {
   owner?: DeliveryOperationOwner;
   held?: HeldDelivery;
   target?: Recipient;
+  redirected?: true;
   conversationId: string;
 }
 
@@ -122,18 +123,23 @@ function submission(registry: AgentRegistry, ref: OperatorMessageReference): Sub
   if (link?.class === "channel") {
     incomplete = true;
     if (original && link.outcome === "redirected" && link.fromOperationId === root && link.fromConversationId === conversationId
-      && link.clientMessageId === clientMessageId && link.toOperationId && link.toConversationId && original.evidenceText
-      && original.contentDigest === structuredContentDigest({ text: original.evidenceText, images: [] })) {
+      && link.clientMessageId === clientMessageId && link.toOperationId && link.toConversationId && typeof original.evidenceText === "string") {
       const next = registry.deliverySnapshotForOperation(link.toOperationId, { recipientEvidence: true });
       const owner = next.deliveryOperationOwners[link.toOperationId];
+      // The channel drops its payload after admission. The reservation keeps
+      // the ordered image refs even when its text is cleared. Either end can
+      // supply them because both independent digests must match.
+      const images = reservation?.runtimeImages ?? (owner && next.heldDeliveries[owner.deliveryId]?.runtimeImages) ?? [];
       const text = seatRedirectNote(link.sentAt ?? link.at, link.revokedAt) + "\n" + original.evidenceText;
       const to = next.conversations[link.toConversationId];
       const generation = to?.generations.find(g => g.id === owner?.targetGenerationId);
       if (owner && generation && owner.conversationId === link.toConversationId && owner.command.operationId === link.toOperationId
         && owner.clientMessageId === seatRedirectKey(root) && owner.command.kind === "send" && !owner.retryOfOperationId
         && sameMessageOrigin(owner.command.origin, command.origin) && owner.evidenceText === text
-        && owner.contentDigest === structuredContentDigest({ text, images: [] }) && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)
-        && owner.terminalReason !== SEND_DISCARDED_REASON) attempts.push({ id: link.toOperationId, owner, conversationId: to!.id,
+        && (original.evidenceText || images.length)
+        && original.contentDigest === structuredContentDigest({ text: original.evidenceText, images })
+        && owner.contentDigest === structuredContentDigest({ text, images }) && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)
+        && owner.terminalReason !== SEND_DISCARDED_REASON) attempts.push({ id: link.toOperationId, owner, redirected: true, conversationId: to!.id,
           target: { engine: to!.engine, path: generation.path, session: generation.id } });
     }
   }
@@ -218,7 +224,8 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
           const proof = journal.nativeArrival === undefined ? arrivals.get(id)
             : journal.nativeArrival ? "codex-queue" : undefined;
           if (journal.conflict || (journal.refusal && proof)) return null;
-          if (proof) return { state: "confirmed", proof };
+          const redirect = attempt.redirected ? { redirected: true as const } : {};
+          if (proof) return { state: "confirmed", proof, ...redirect };
           const source = owner ?? held;
           const arrival = deliveredProgressReceipt(id, progress.get(id), journalDb);
           if (arrival && arrival.conversationId === attempt.conversationId
@@ -226,7 +233,7 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
             && (!source || (source.runtimeConversationId === arrival.conversationId && source.command.kind === arrival.kind
               && (owner?.terminalState ?? held?.state) === "delivered" && !owner?.directAdmission
               && Date.parse(arrival.settledAt!) >= Date.parse(source.createdAt)))) {
-            return journal.refusal || journal.nativeArrival === false ? unknown : { state: "confirmed", proof: "delivery-progress" };
+            return journal.refusal || journal.nativeArrival === false ? unknown : { state: "confirmed", proof: "delivery-progress", ...redirect };
           }
           if (!source) return unknown;
           if (journal.refusal && options.poll) return unknown;
