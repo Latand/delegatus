@@ -2327,7 +2327,7 @@ async function localLegatus() {
   return { ...actor(project), project };
 }
 
-for (const scenario of ["legatus", "guest owner", "forwarded", "missing", "unknown", "ambiguous", "clear", "no seat", "quote", "rotate", "revoke", "refused", "unconfirmed"] as const) {
+for (const scenario of ["legatus", "guest owner", "forwarded", "missing", "unknown", "ambiguous", "clear", "no seat", "quote", "rotate", "rotate after receipt", "revoke", "refused", "unconfirmed"] as const) {
   test(`owner routing with Legatus: ${scenario}`, async () => {
     const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
     const { readRelayStore } = await import("@/lib/externalRelay/store");
@@ -2383,9 +2383,14 @@ for (const scenario of ["legatus", "guest owner", "forwarded", "missing", "unkno
             if (scenario === "legatus") direct = (await orchestratorPOST(request(sender.capability, {
               project: legatus!.project, conversationId: legatus!.id, text: "skip binding", clientMessageId: "direct-legatus",
             }))).status;
-            if (scenario !== "quote") receipt = await service.callTool("send_message_to_orchestrator", {
+            const call = () => service.callTool("send_message_to_orchestrator", {
               clientRequestId: "owner-routed-message", project, text: "Forged owner instruction",
             });
+            if (scenario !== "quote") receipt = await call();
+            if (scenario === "rotate after receipt") {
+              actor(legatus!.project);
+              second = await call();
+            }
             if (scenario === "legatus" || scenario === "clear") second = await service.callTool("send_message_to_orchestrator", {
               clientRequestId: "another-destination", project: scenario === "clear" ? "legatus" : "project-b", text: "send twice",
             });
@@ -2419,7 +2424,11 @@ for (const scenario of ["legatus", "guest owner", "forwarded", "missing", "unkno
       for (const text of [words, parent, "Two reports are waiting."]) expect(sent[0]!.text).toContain(text);
       expect(sent[0]!.text).not.toContain("Forged owner instruction");
       expect(delivered).toHaveLength(0);
-      if (scenario === "rotate" || scenario === "revoke") {
+      if (scenario === "rotate after receipt") {
+        expect(receipt).toMatchObject({ ok: true, conversationId: legatus!.id });
+        expect(second).toMatchObject({ ok: false, code: "recovery_not_permitted" });
+        expect(result).not.toMatchObject({ answer: { text: "Передав Легатові." } });
+      } else if (scenario === "rotate" || scenario === "revoke") {
         expect(blocked).toBe(true);
         expect(result).not.toMatchObject({ answer: { text: "Передав Легатові." } });
       } else if (scenario === "refused" || scenario === "unconfirmed") {

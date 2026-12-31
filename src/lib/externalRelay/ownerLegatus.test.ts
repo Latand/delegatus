@@ -357,7 +357,7 @@ test("a guest cannot obtain Legatus authority through their own words or the quo
 
 test("the owner agent's unclear request survives a new lease and registry reopen with one Legatus receipt", async () => fixture(async ({ runtime, root, completions }) => {
   const { viewerMcpBindings, viewerMcpRecoverableTools } = await import("@/lib/mcp/bindings");
-  const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
+  const { createMcpToolService, FileMcpReceiptStore } = await import("@/lib/mcp/server");
   await runtime.hostUp();
   designate(runtime);
   const caller = runtime.successor!.conversationId;
@@ -369,7 +369,7 @@ test("the owner agent's unclear request survives a new lease and registry reopen
   };
   const deps = domain as ViewerMcpDomainDependencies;
   const service = createMcpToolService(viewerMcpBindings(undefined, { post: async () => { throw new Error("Unexpected project relay"); } }, deps),
-    new MemoryMcpReceiptStore(), undefined, { recovery: viewerMcpRecoverableTools(deps) });
+    new FileMcpReceiptStore(path.join(root, "handoff-receipts.json")), undefined, { recovery: viewerMcpRecoverableTools(deps) });
   const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
     engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env },
   } });
@@ -388,7 +388,7 @@ test("the owner agent's unclear request survives a new lease and registry reopen
       launch: async () => { launches++; return { status: 202, body: { conversationId: caller } }; },
       observe: async () => {
         original = readRunLedger().runs.find(row => row.requestId === request.request_id)!;
-        for (const key of ["first-owner-call", "another-owner-call"]) results.push(await service.callTool("send_message_to_orchestrator",
+        for (const key of ["first-owner-call", "first-owner-call", "another-owner-call"]) results.push(await service.callTool("send_message_to_orchestrator",
           { clientRequestId: key, project: "legatus", text: "different words" }));
         return { state: "ended", finalText: null };
       }, stop: async () => {}, pollMs: 1,
@@ -398,7 +398,8 @@ test("the owner agent's unclear request survives a new lease and registry reopen
     const body = await run(request.lease_id);
     expect(body).toMatchObject({ outcome: "answered", answer: { text: confirmed } });
     expect(results[0]).toMatchObject({ ok: true, conversationId: runtime.conversationId, state: "delivered" });
-    expect(results[1]).toMatchObject({ ok: false });
+    expect(results[1]).toMatchObject({ ok: true, replayed: true, conversationId: runtime.conversationId });
+    expect(results[2]).toMatchObject({ ok: false });
     const reopened = new AgentRegistry(runtime.registry.filename, undefined, undefined, { sqliteMode: "off" });
     setAgentRegistryForTests(reopened);
     try {

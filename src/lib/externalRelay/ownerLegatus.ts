@@ -148,6 +148,7 @@ export function ownerLegatusTurn(relay: PairedRelay, request: ExternalRelayReque
     payload: () => ({ text: instruction(request, trigger, false)!, origin }),
     result: () => result,
     started: () => started, reserve,
+    canRecover: () => leaseHeld() && ownerLegatusCompletionAuthorized(relay, request.target_id, request.request_id, key, deadline),
     async send(recipient: string, current: () => boolean) {
       if (!reserve()) return null;
       result = await answerOwnerLegatus(relay, request, caps, leaseHeld, deadline, ports, {

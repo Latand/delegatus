@@ -10616,6 +10616,12 @@ export function viewerMcpRecoverableTools(
       currentCaller: () => recoveryCaller(domainDependencies, true),
       bind: (args) => bindOrchestratorSend(args, domainDependencies),
       bindForRecovery: (args) => bindOrchestratorSend(args, domainDependencies, true),
+      mayRecoverSend: recorded => {
+        if (!isLegatusHandoffKey(recorded.downstreamKey)) return true;
+        const sender = recorded.caller.conversationId;
+        const turn = sender && ownerRelayCaller(domainDependencies) ? liveOwnerLegatusTurn(sender) : null;
+        return turn?.key === recorded.downstreamKey && turn.canRecover();
+      },
       recover: (binding, options) => recoverSend(binding, options.legacy, domainDependencies, options.args, options.fenceAdmission, options.context),
     },
     send_message: {

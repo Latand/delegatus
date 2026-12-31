@@ -3089,6 +3089,8 @@ export interface McpRecoverableTool {
   currentCaller?(): McpRequestCaller;
   canonicalSpawnProject?(project: string): string;
   mayRecoverSpawn?(recorded: McpRequestBinding, caller: McpRequestCaller): boolean;
+  /** A conversation can serve successive relay turns with different grants. */
+  mayRecoverSend?(recorded: McpRequestBinding): boolean;
   /** Read downstream evidence, optionally fencing an unadmitted attempt.
       Must never dispatch, enqueue, retry, withdraw or spawn. */
   recover(binding: McpRequestBinding, options: { legacy: boolean; context?: McpToolCallContext; args?: McpToolArgs; fenceAdmission?: boolean; inheritedSpawn?: boolean; spawnClaim?: "held" | "abandoned" }): Promise<McpRecoveryEvidence>;
@@ -3845,6 +3847,11 @@ export function createMcpToolService(
           // Older relay bindings omitted gateway authorship. Their cached
           // results may name another author's send and cannot license replay.
           if (typedTool === "send_message_to_orchestrator" && !recorded.sendPayload) return notPermitted();
+          if (tool.mayRecoverSend) {
+            const allowed = tool.mayRecoverSend;
+            if (!allowed(recorded)) return notPermitted();
+            revalidateNative = () => sessionRefusal() ?? (allowed(recorded) ? null : notPermitted());
+          }
           if (record.recoveryResult && (record.stage === "not-executed"
             || (!record.recoveryResult.ok && record.recoveryResult.details?.outcome === "history-expired"))) {
             outcome = "replay";
