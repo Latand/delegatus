@@ -239,6 +239,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
     if (answer.ok) { setFallback(answer.fallback); setRequest(null); await legatus.refresh(); return; }
     setOfferClaude(answer.offerClaude === true);
     if (answer.status === 403) setStartError(t("legatus.startOwnerOnly"));
+    else if (answer.claude) setStartError(t(`legatus.claude.${answer.claude}`));
     else if (answer.cause) setStartError(t(`legatus.codex.${answer.cause}`));
     else setStartError(t("legatus.startRetry"));
     /* A refusal settled that key; a lost answer or a server fault leaves it for the retry. */
@@ -307,7 +308,10 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
       onOpenProject={onOpenProject}
     />
   );
-  const failedLine = fallback && !legatus.failed && state !== "member" ? <p role="status" data-legatus-fallback="" className="m-0 text-ui text-secondary">{t("legatus.fallback")}</p> : legatus.failed ? <p role="status" data-legatus-read-failed="" className="m-0 text-ui text-warning">{t("legatus.readFailed")}</p> : null;
+  const failedLine = legatus.failed
+    ? <p role="status" data-legatus-read-failed="" className="m-0 text-ui text-warning">{t("legatus.readFailed")}</p>
+    : fallback && state !== "member" && (!read?.seat || read.seat.engine === "claude")
+      ? <p role="status" data-legatus-fallback="" className="m-0 text-ui text-secondary">{t("legatus.fallback")}</p> : null;
   const quotaLine = read?.quotaWait ? (
     <p role="status" data-legatus-quota-wait="" className="m-0 rounded-surface border border-border bg-warning-soft px-3 py-2 text-ui text-warning">
       {t(`legatus.quotaWait.${read.quotaWait}`)}

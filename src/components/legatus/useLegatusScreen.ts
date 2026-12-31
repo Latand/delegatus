@@ -50,7 +50,7 @@ const causes = ["cli-missing", "too-old", "config", "timeout", "signed-out", "un
 type Cause = typeof causes[number];
 
 export async function startLegatus(clientRequestId: string, engine?: "claude"): Promise<
-  { ok: true; fallback: boolean } | { ok: false; status: number; cause?: Cause; offerClaude?: boolean }
+  { ok: true; fallback: boolean } | { ok: false; status: number; cause?: Cause; claude?: "cli-missing" | "signed-out"; offerClaude?: boolean }
 > {
   try {
     const response = await fetch("/api/legatus", {
@@ -59,7 +59,9 @@ export async function startLegatus(clientRequestId: string, engine?: "claude"): 
     });
     const body = await response.json().catch(() => null);
     if (response.ok) return { ok: true, fallback: body?.fallback === "claude" };
-    return { ok: false, status: response.status, cause: causes.find(value => value === body?.codexFailure),
+    const claude = body?.code === "ENGINE_NOT_CONNECTED" && body.details?.engine === "claude" ? body.details.reason : null;
+    return { ok: false, status: response.status, claude: claude === "cli-missing" || claude === "signed-out" ? claude : undefined,
+      cause: causes.find(value => value === body?.codexFailure),
       offerClaude: body?.offerClaude === true };
   } catch {
     return { ok: false, status: 0 };

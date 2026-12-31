@@ -490,6 +490,11 @@ function codexViewerMcpArgs(transport: "stdio" | "http", source: NodeJS.ProcessE
 function codexMcpRuntimeOverrides(home: string, cwd: string, allowlist: readonly string[], names?: string[]): { overrides: string[]; viewerMcpArgs: string } {
   const enabled = new Set(allowlist);
   const configured = names ?? configuredCodexMcpServers(home, cwd);
+  // Codex splits even quoted dotted paths. Put literal keys together in
+  // one inline table first. A later table would erase earlier CLI leaves.
+  const simple = /^[A-Za-z0-9_-]+$/;
+  const literal = configured.filter(name => !simple.test(name))
+    .map(name => `${JSON.stringify(name)}={enabled=${enabled.has(name)}}`);
   const overrides = [
     /* Plugin-contributed servers (computer-use, github, …) carry no
        `[mcp_servers.*]` block in config.toml, so a fabricated
@@ -499,10 +504,8 @@ function codexMcpRuntimeOverrides(home: string, cwd: string, allowlist: readonly
        and the enumeration runs under the same flag so the override list can
        never name a plugin server. */
     "features.plugins=false",
-    ...configured.map((name) => {
-      const key = /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
-      return `mcp_servers.${key}.enabled=${enabled.has(name)}`;
-    }),
+    ...(literal.length ? [`mcp_servers={${literal.join(",")}}`] : []),
+    ...configured.filter(name => simple.test(name)).map(name => `mcp_servers.${name}.enabled=${enabled.has(name)}`),
   ];
   return { overrides, viewerMcpArgs: configured.includes("viewer") ? "" : codexViewerMcpArgs("stdio") };
 }

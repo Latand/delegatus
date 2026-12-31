@@ -543,7 +543,7 @@ test("fresh and resumed Codex recover project servers through config/read after 
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.rmSync(path.join(home, "config.toml"), { force: true });
   fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd } }) + "\n");
-  mcpProbe(binary, 'console.error("Error: failed to load config private-value"); process.exit(9)', { viewer: {}, project: {} });
+  mcpProbe(binary, 'console.error("Error: failed to load config private-value"); process.exit(9)', { viewer: {}, project: {}, "other.one": {}, "other.two": {} });
   const warnings = spyOn(console, "warn").mockImplementation(() => {});
   const previousBinary = process.env.LLV_CODEX_BINARY;
   process.env.LLV_CODEX_BINARY = binary;
@@ -553,6 +553,7 @@ test("fresh and resumed Codex recover project servers through config/read after 
       resumeSpecFor("codex-sessions", transcript, options)]) {
       expect(spec?.command).toContain("mcp_servers.viewer.enabled=true");
       expect(spec?.command).toContain("mcp_servers.project.enabled=false");
+      expect(spec?.command).toContain('mcp_servers={"other.one"={enabled=false},"other.two"={enabled=false}}');
     }
     const log = warnings.mock.calls.flat().join(" ");
     expect(log).toContain("exit=9");
