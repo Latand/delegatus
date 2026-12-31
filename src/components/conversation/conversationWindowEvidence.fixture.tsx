@@ -2738,6 +2738,7 @@ else if (root && (requested === "long-history" || requested === "codex-history")
 else if (root && requested === "own-message-steps") mountOwnMessageSteps(root);
 else if (root && requested === "restart-delivery") {
   const state = params.get("state");
+  const compacted = state === "compacted";
   const waiting = state === "waiting" || state === "orphan";
   const delivered = state === "delivered";
   const key = "restart-message";
@@ -2754,10 +2755,17 @@ else if (root && requested === "restart-delivery") {
   if (!sessionStorage.getItem("restart-seeded")) {
     sessionStorage.setItem("restart-seeded", "1");
     enqueueOutbox(LIFE_CARD, { id: key, text, at, images: 0 });
-    const status = waiting ? "queued" : delivered ? "delivered" : state === "unclaimed" ? "failed" : "rejected";
+    const status = compacted ? "uncertain" : waiting ? "queued" : delivered ? "delivered" : state === "unclaimed" ? "failed" : "rejected";
     const receipt = lifecycleReceipt(key, status, { admittedAt: new Date(at).toISOString(), at: new Date(at + 4000).toISOString(),
       ...(state === "unclaimed" ? { resend: "safe" } : {}) });
-    updateOutbox(LIFE_CARD, key, { operationId, deliveryReceipt: receipt, state: waiting ? "delivering" : delivered ? "delivered" : "failed" });
+    updateOutbox(LIFE_CARD, key, { operationId, deliveryReceipt: receipt, deliveryUncertain: compacted || undefined, state: waiting || compacted ? "delivering" : delivered ? "delivered" : "failed" });
+  }
+  if (compacted) {
+    fakeHost.lines.push(line(10, "Додаю до звіту останню зміну."),
+      line(22, structuredUserText(key, text), "user_message"), line(60, "Перевірив. У звіті є всі шість змін."),
+      line(86400, "Оновив підсумок за сьогодні."));
+    fakeHost.receipts = [lifecycleReceipt("no-proof", "uncertain", { admittedAt: new Date(at + 35_000).toISOString(),
+      at: new Date(at + 86400_000).toISOString(), text: "Додай посилання на звіт." })];
   }
   if (delivered) fakeHost.lines.push(line(0, structuredUserText(key, text), "user_message"),
     line(140, uk ? "Перевірив. У звіті є всі шість змін." : "I checked. All six changes are in the report."));
@@ -2766,6 +2774,12 @@ else if (root && requested === "restart-delivery") {
   const transport = window.fetch;
   window.fetch = (async (input, init) => {
     const url = new URL(String(input), location.origin);
+    if (compacted && url.pathname.startsWith("/api/runtime/operations/")) {
+      if (url.pathname !== "/api/runtime/operations/" + operationId) return new Response(null, { status: 404 });
+      return Response.json({ receipt: lifecycleReceipt(key, "delivered", {
+        admittedAt: new Date(at).toISOString(), at: new Date(at + 22_000).toISOString(),
+      }) });
+    }
     if (state === "unclaimed" && url.pathname === "/api/runtime/send" && init?.method === "POST") {
       const body = JSON.parse(String(init.body));
       if (body.idempotencyKey !== key && body.text === text) root.dataset.retried = String(Number(root.dataset.retried ?? 0) + 1);
@@ -2776,10 +2790,11 @@ else if (root && requested === "restart-delivery") {
       return Response.json({ error: "fixture" }, { status: 409 });
     }
     if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
-    const delivery = waiting ? { state: "accepted", wait: state === "orphan" ? "awaiting-orchestrator" : "recovering-host" }
+    const delivery = compacted ? { state: "confirmed", proof: "delivery-progress" }
+      : waiting ? { state: "accepted", wait: state === "orphan" ? "awaiting-orchestrator" : "recovering-host" }
       : delivered ? { state: "confirmed", proof: "codex-rollout" } : { state: "lost", proof: state === "unclaimed" ? "reservation-fence" : "rejected" };
     return Response.json({ operatorMessages: url.searchParams.getAll("submissionId").map((submissionId, i) => ({
-      conversationId: LIFE_CARD, submissionId, operationId: url.searchParams.getAll("operationId")[i], ...delivery,
+      conversationId: LIFE_CARD, submissionId, operationId: url.searchParams.getAll("operationId")[i], ...(compacted && submissionId !== key ? { state: "unknown" } : delivery),
     })) });
   }) as typeof fetch;
 }

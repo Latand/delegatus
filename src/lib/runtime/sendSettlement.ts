@@ -1341,6 +1341,21 @@ function pendingLegatusHandoff(operationId: string, receipt: SendReceipt | null,
     resend: "verify-first", duplicateRisk: true };
 }
 
+/** A terminal arrival survives registry compaction. No other progress
+ * state can prove failure, authorize replay or stand in for admission. */
+export function deliveredProgressReceipt(operationId: string, record?: DeliveryProgressRecord | null): SendReceipt | null {
+  if (!record || record.operationId !== operationId || !operationId
+    || typeof record.conversationId !== "string" || !/^conversation_\S+$/.test(record.conversationId)
+    || (record.kind !== "send" && record.kind !== "steer" && record.kind !== "inject")
+    || (record.originalKey !== null && typeof record.originalKey !== "string")
+    || record.terminal?.state !== "delivered" || typeof record.terminal.at !== "string" || parseTime(record.terminal.at) === null
+    || (record.admittedAt !== null && (typeof record.admittedAt !== "string"
+      || !(Date.parse(record.admittedAt) <= Date.parse(record.terminal.at))))) return null;
+  return { operationId, conversationId: record.conversationId, clientMessageId: record.originalKey, kind: record.kind,
+    state: "delivered", reason: null, acceptedAt: record.admittedAt, settledAt: record.terminal.at,
+    resend: "not-needed", duplicateRisk: false, evidence: "delivery-record" };
+}
+
 export async function resolveSendReceipt(
   operationId: string,
   ports: SendSettlementPorts = {},
@@ -1393,7 +1408,12 @@ export async function resolveSendReceipt(
   // settlement waited on the runtime. Re-read before exposing resend advice.
   const latest = receipt?.reason === SEND_SEAT_REVOKED_REASON ? seatChannelRecord(operationId) : null;
   if (latest?.class === "channel" && latest.outcome !== "dropped") return resolveSendReceipt(operationId, ports);
-  if (!receipt) return retainedLegatusReceipt(operationId, registry);
+  if (!receipt) {
+    const relay = retainedLegatusReceipt(operationId, registry);
+    if (relay) return relay;
+    const record = ports.progress?.get ? ports.progress.get(operationId) : readDeliveryProgress([operationId]).get(operationId);
+    return deliveredProgressReceipt(operationId, record);
+  }
   if (receipt && receipt.state !== "in-flight") {
     try {
       if (receipt.state === "delivered") cancelSendFailureNotice(receipt.operationId);

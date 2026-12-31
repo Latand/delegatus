@@ -2736,6 +2736,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       observationOrder: 1 + Math.max(0, ...[...stored, original].filter((candidate) => candidate.operationId === receipt.operationId)
         .map((candidate) => (candidate as ObservedRuntimeReceipt).observationOrder ?? 0)),
       text: receipt.text ?? original.text,
+      admittedAt: receipt.admittedAt ?? (sameOperation ? original.admittedAt : undefined),
       observedJournalRevision: Math.max(original.revision, (original as ObservedRuntimeReceipt).observedJournalRevision ?? 0,
         ...runtimeReceipts.filter((candidate) => candidate.operationId === receipt.operationId).map((candidate) => candidate.revision)),
     };

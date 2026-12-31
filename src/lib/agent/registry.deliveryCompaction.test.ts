@@ -127,3 +127,41 @@ test("a fresh process rebuilds the delivery compaction cursor from the registry"
     finally { fs.rmSync(directory, { recursive: true, force: true }); }
   }
 });
+
+test("operator history stays bounded, covers the seventh day and releases older excess", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "operator-history-"));
+  const file = path.join(directory, "registry.json");
+  const start = Date.parse("2026-12-01T10:00:00Z");
+  setSystemTime(start);
+  const open = () => new AgentRegistry(file, undefined, undefined, { sqliteMode: "off" });
+  let registry = open();
+  try {
+    const { id } = registry.ensureConversation("codex", "/sessions/operator-history.jsonl", null);
+    const delivery = registry.holdDelivery(id, "Keep this", "typed", "text", [], null,
+      { operationId: "typed", origin: { kind: "operator" } });
+    registry.recordDeliveryOutcome(delivery.id, "delivered");
+    const snapshot = registry.snapshot();
+    registry.close();
+    const template = snapshot.deliveryOperationOwners.typed!;
+    for (let i = 0; i < 2050; i++) {
+      const operationId = "typed-" + String(i).padStart(4, "0");
+      snapshot.deliveryOperationOwners[operationId] = { ...template, deliveryId: operationId,
+        command: { ...template.command, operationId }, clientMessageId: operationId };
+    }
+    fs.writeFileSync(file, JSON.stringify(snapshot));
+    setSystemTime(start + RETENTION_MS);
+    registry = open();
+    registry.compactDeliveryReservations();
+    expect(registry.recentTerminalDeliveryOwners(id)).toHaveLength(2048);
+    registry.close();
+    setSystemTime(start + RETENTION_MS + 1);
+    registry = open();
+    registry.compactDeliveryReservations();
+    expect(registry.recentTerminalDeliveryOwners(id)).toHaveLength(200);
+    expect(registry.heldDeliveryById(delivery.id)).toBeUndefined();
+  } finally {
+    registry.close();
+    setSystemTime();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

@@ -53,6 +53,7 @@ import {
   seedLaunchOutbox,
   settleLaunchOutboxDelivered,
   settleLaunchOutboxFailed,
+  retiredSubmissionTimes,
   transcriptEchoBindings,
   transcriptEchoObservationId,
   useOutbox,
@@ -131,7 +132,7 @@ type FeedSource = Source & { row: ConversationRow };
 
 /** The row as the timeline reads it. A message this window sent, a launch and
     a parallel self's block keep their own drawing in their own place. */
-function timelineSource(row: ConversationRow): FeedSource {
+function timelineSource(row: ConversationRow, retired: ReadonlyMap<string, number>): FeedSource {
   if (row.kind === "delta") return { live: row.live, row };
   if (row.kind === "item") return row.live ? { live: row.live, key: row.key, row }
     : { entry: row.item === row.record.item ? row.record : { ...row.record, item: row.item }, ...(row.key === row.record.key ? {} : { key: row.key }), row };
@@ -141,7 +142,7 @@ function timelineSource(row: ConversationRow): FeedSource {
       kind: "message", key: row.key, anchorKey: row.anchorKey ?? null, at: recorded ?? row.entry?.at ?? null,
       from: "person", name: "", conversationId: null, text: row.entry?.text || row.canonical?.text || "", pictures: [], files: [],
       entry: null, sent: row, ...(row.waiting ? { waiting: true as const } : {}), ...(recorded === null ? { browserTime: true as const } : {}),
-      sentAt: row.canonical?.sentAt ?? null,
+      sentAt: row.entry?.at ?? retired.get(row.key.slice("msg:".length)) ?? row.canonical?.sentAt ?? null,
     };
     return { item, src: row.src, row };
   }
@@ -1691,7 +1692,8 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
     // Both merges must agree about the turn. A browser clock can be ahead
     // of the reply to its prompt or behind the work a follow-up waits for.
     const pendingAt = (entry: OutboxEntry, waiting?: boolean) =>
-      waiting ? Infinity : Math.min(entry.at, turnStartedAt ?? Infinity);
+      entry.deliveryUncertain || entry.state === "delivered" ? entry.at
+        : waiting ? Infinity : Math.min(entry.at, turnStartedAt ?? Infinity);
     if (liveTail.handoff.pending.length || liveTail.handoff.bindings.size) {
       const rowInstants = new Map<string, number | null>();
       for (const entry of visibleItems) {
@@ -1748,9 +1750,40 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
     assistantHandoff, liveTail, answerFor, provenanceLookup, withheldRecords, withheldNativeRecords, deputies, holdsMandate, heldCard, firstMandateRecord, mandateCard, turnRuns, turnStartedAt]);
   /* The window as items: the same for every engine, for a record and for the
      turn as it streams, with the calls folded by one rule (`markBlocks`). */
-  const { items: timelineItems, sources } = useMemo(() => projectRows(conversationRows.map(timelineSource), {
-    running: turnRuns, resolve: (item) => resolveDeliveredItem(item, provenanceLookup),
-  }), [conversationRows, turnRuns, provenanceLookup]);
+  const { items: timelineItems, sources } = useMemo(() => {
+    const retired = memoryKey ? retiredSubmissionTimes(memoryKey) : new Map<string, number>();
+    const projected = projectRows(conversationRows.map(row => timelineSource(row, retired)), {
+      running: turnRuns, resolve: (item) => resolveDeliveredItem(item, provenanceLookup),
+    });
+    // The engine can record a message well after it was sent. Move its
+    // complete row (including attachments) back across intervening work.
+    // A fast browser clock must never move a prompt past its own reply.
+    const { items, sources } = projected;
+    const earlier = items.filter(item => {
+      const row = sources.get(item.key)?.row;
+      return row?.kind === "message" && row.canonical && !row.entry?.launchOwned
+        && item.kind === "message" && item.sentAt != null && item.sentAt < (row.canonical.sentAt ?? row.canonical.at ?? 0);
+    });
+    if (!earlier.length) return projected;
+    const sent = (item: typeof items[number]) => item.kind === "message" ? item.sentAt ?? item.at : item.at;
+    earlier.sort((a, b) => sent(a)! - sent(b)!);
+    const positions = new Map(earlier.map((item, index) => [item, index]));
+    let next = 0;
+    const ordered = [];
+    for (const item of items) {
+      const position = positions.get(item);
+      if (position !== undefined) {
+        // Keep the original position as an upper bound even at an
+        // undated tail or when the response has the same timestamp.
+        while (next <= position) ordered.push(earlier[next++]!);
+        continue;
+      }
+      const at = sent(item);
+      while (at !== null && next < earlier.length && sent(earlier[next]!)! < at) ordered.push(earlier[next++]!);
+      ordered.push(item);
+    }
+    return { items: ordered, sources };
+  }, [conversationRows, turnRuns, provenanceLookup, memoryKey]);
   /* One conversation's memory of which block each call was drawn in. */
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const blockNames = useMemo(() => new Map<string, string>(), [memoryKey]);

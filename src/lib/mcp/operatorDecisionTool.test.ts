@@ -5,6 +5,8 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { operatorMessageDelivery } from "@/lib/runtime/operatorMessageDelivery";
+import { deliveryProgressPath, DeliveryProgressStore } from "@/lib/runtime/deliveryProgress";
 import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
 import { relayTaskBody, telegramReplyBody } from "@/lib/bridge/directive";
@@ -69,6 +71,43 @@ function service(caller: string | null, extra: Partial<typeof productionDomainDe
   const tools = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, dependencies), new MemoryMcpReceiptStore()), dependencies);
   return (args: Record<string, unknown> = {}) => tools.callTool("record_operator_decision", { clientRequestId: `decision-${++requests}`, ...decision, ...args });
 }
+
+test("a week of agent traffic preserves the operator receipt, window and decision", async () => {
+  const operationId = "op-typed";
+  const progress = new DeliveryProgressStore(deliveryProgressPath());
+  const copied = "We should remove the navigation bar.";
+  say(seat, "suggestion", copied, { kind: "agent" });
+  say(seat, "paste", copied + "\n> Drop the footer.\nKeep the toolbar.");
+  say(seat, "alternative", "Keep the toolbar.");
+  say(seat, "typed", decision.quote);
+  progress.note(operationId, seat, { waitReason: "queued", originalKey: "typed", admittedAt: AT });
+  setSystemTime(Date.parse(AT) + 22_000);
+  progress.settle(operationId, "delivered", null);
+  progress.close();
+  for (let i = 1; i <= 205; i++) {
+    setSystemTime(Date.parse(AT) + i * 60_000);
+    say(seat, "agent-" + i, "Report ready " + i, { kind: "agent" });
+  }
+  setSystemTime(Date.parse(AT) + 7 * 86400_000);
+  closeAgentRegistryForTests();
+  const registry = agentRegistry();
+  registry.compactDeliveryReservations();
+  const owners = registry.recentTerminalDeliveryOwners(seat as `conversation_${string}`);
+  const answer = await viewerMcpBindings().message_receipt({ operationId }).catch(() => null);
+  const window = await operatorMessageDelivery(registry, [{ conversationId: seat, submissionId: "typed", operationId }]);
+  const recorded = await service(seat)();
+  expect({
+    receipt: answer?.state, window: window[0]?.state, recorded: recorded.ok,
+    owner: owners.some(row => row.command.operationId === operationId),
+    agents: owners.filter(row => row.command.origin?.kind === "agent").length,
+    reservation: !!Object.values(registry.deliverySnapshotForOperation(operationId).heldDeliveries).length,
+  }).toEqual({ receipt: "delivered", window: "confirmed", recorded: true, owner: true, agents: 200, reservation: true });
+  expect(await service(seat)({ quote: copied })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  expect(await service(seat)({ quote: "Drop the footer" })).toMatchObject({ ok: false, code: "quote_in_quoted_block" });
+  expect(await service(seat)({ quote: "Keep the toolbar" })).toMatchObject({ ok: false, code: "quote_ambiguous" });
+  expect(rows()).toMatchObject([{ quote: decision.quote, message_ref: operationId }]);
+  expect(await service(seat)({ quote: "Report ready 205" })).toMatchObject({ ok: false, code: "quote_agent_authored" });
+}, 60_000);
 
 test("a designated seat records the operator's words with a link the server built", async () => {
   say(seat, "typed", "Fine.\nTake the  second\nlayout, then ship.");
@@ -230,4 +269,15 @@ test("before the Viewer has prepared the table the call stays retryable under th
   db.exec("DROP TABLE operator_decision_revisions");
   db.close();
   expect(await refused(binding(seat, { held: { seat, project: PROJECT } })(decision))).toMatchObject({ code: "decisions_table_unavailable", status: 503, retryable: true, nextAction: "retry-same-key" });
+});
+
+test("message_receipt reads an already compacted delivery from the progress file", async () => {
+  const operationId = "compacted-send";
+  const progress = new DeliveryProgressStore(deliveryProgressPath());
+  progress.backfillEnded({ operationId, conversationId: seat, originalKey: "typed", kind: "send",
+    admittedAt: AT, settledAt: AT, state: "delivered", reason: null });
+  progress.close();
+  expect(await viewerMcpBindings().message_receipt({ operationId })).toMatchObject({
+    operationId, conversationId: seat, state: "delivered", resend: "not-needed",
+  });
 });

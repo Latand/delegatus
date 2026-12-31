@@ -518,3 +518,29 @@ test("a delivered Claude send settled by its inferred echo is confirmed by that 
   void beforeQueue; void duplicated;
   expect(fs.readFileSync(registry.filename, "utf8")).toBe(before);
 });
+
+test("a compacted operation requires matching delivered progress and recipient authority", async () => {
+  const { conversationId } = reserve("other", "codex");
+  const ref = { conversationId, submissionId: "typed", operationId: "old-send" };
+  const { resolveSendReceipt } = await import("./sendSettlement");
+  const receipt = () => resolveSendReceipt(ref.operationId, { registry, client: null });
+  const window = () => operatorMessageDelivery(registry, [ref]);
+  expect(await receipt()).toBeNull();
+  for (const state of [null, "uncertain", "failed", "delivered"] as const) {
+    progress.close();
+    progress = new DeliveryProgressStore(null);
+    setDeliveryProgressStoreForTests(progress);
+    progress.note(ref.operationId, conversationId, { waitReason: "queued", originalKey: ref.submissionId, admittedAt: at });
+    if (state) progress.settle(ref.operationId, state, null);
+    if (state !== "delivered") {
+      expect(await receipt()).toBeNull();
+      expect(await window()).toMatchObject([{ state: "unknown" }]);
+    }
+  }
+  expect(await receipt()).toMatchObject({ state: "delivered", conversationId, clientMessageId: "typed", resend: "not-needed" });
+  expect(await window()).toMatchObject([{ state: "confirmed" }]);
+  expect(await operatorMessageDelivery(registry, [ref], { authorize: async () => false })).toMatchObject([{ state: "unknown" }]);
+  for (const mismatch of [{ operationId: "other" }, { submissionId: "other" }, { conversationId: "conversation_other" }]) {
+    expect(await operatorMessageDelivery(registry, [{ ...ref, ...mismatch }])).toMatchObject([{ state: "unknown" }]);
+  }
+});

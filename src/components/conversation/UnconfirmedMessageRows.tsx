@@ -55,7 +55,16 @@ function UnconfirmedMessageRow({ conversation, item }: { conversation: string; i
   const sender = useMessageProvenance().senderForSubmission(item.key);
   const at = Date.parse(item.at);
   const { text, whole } = useFullDeliveryText(item.operationId, item.text);
-  useReportDeliveryIssue(conversation, item.key, Number.isFinite(at) ? at : 0, lost);
+  const confirmed = delivery.state === "confirmed";
+  useReportDeliveryIssue(conversation, item.key, confirmed ? null : Number.isFinite(at) ? at : 0, lost);
+  if (confirmed) return (
+    <MessageDeliveryPresentation.Provider value={{
+      state: "confirmed", local: false, sender,
+      controls: () => <span data-operator-delivery="confirmed" role="status" className="sr-only">{copy.label}</span>,
+    }}>
+      <UserMessageRow text={whole ? text : `${text.trimEnd()}…`} copyText={text} at={at} unfolded />
+    </MessageDeliveryPresentation.Provider>
+  );
   const actions: MessageMenuAction[] = lost && item.retryLost ? [
     { id: "retry", label: t("outbox.action.retry"), icon: RotateCcw, disabled: item.retry?.disabled, onSelect: item.retryLost },
   ] : [
