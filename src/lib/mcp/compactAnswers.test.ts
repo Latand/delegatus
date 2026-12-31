@@ -317,11 +317,18 @@ test("settled Cloud output and receipt reach stage, compact and list reads witho
   const bindings = viewerMcpBindings();
   const detail = await bindings.get_pipeline({ pipelineId: pipeline.id, stageId: stage.id });
   expect(detail).toMatchObject({ attempt: { ...expected, conversationId: null, launchId: null } });
-  const compact = await bindings.get_pipeline({ pipelineId: pipeline.id }) as { stages: unknown[] };
-  expect(compact.stages[0]).toMatchObject({ latestAttempt: expected });
-  for (const compact of [true, false]) {
-    const listed = await bindings.list_pipelines({ compact }) as { pipelines: Array<{ stages: unknown[] }> };
-    expect(listed.pipelines[0]!.stages[0]).toMatchObject({ latestAttempt: expected });
+  /* The compact reads name how the attempt ended; its conclusion is the stage read above. */
+  const ended = { n: attempt.n, state: "passed", verdict: "pass" };
+  type Stages = { stages: Array<{ latestAttempt: unknown }> };
+  const compact = await bindings.get_pipeline({ pipelineId: pipeline.id }) as Stages;
+  expect(compact.stages[0]!.latestAttempt).toEqual(ended);
+  const listed = await bindings.list_pipelines({}) as { pipelines: Stages[] };
+  expect(listed.pipelines[0]!.stages[0]!.latestAttempt).toEqual(ended);
+  const cards = await bindings.list_pipelines({ compact: false }) as { pipelines: Stages[] };
+  expect(cards.pipelines[0]!.stages[0]).toMatchObject({ latestAttempt: expected });
+  for (const full of [await bindings.list_pipelines({ full: true }), await bindings.get_pipeline({ pipelineId: pipeline.id, full: true })]) {
+    expect(JSON.stringify(full)).toContain(attempt.cloud!.taskUrl!);
+    expect(JSON.stringify(full)).toContain("The focused checks passed.");
   }
 });
 
@@ -726,8 +733,8 @@ test("list_pipelines state open and compact answer small rows for the lanes that
   expect(Object.keys(open.pipelines[0]!).sort()).toEqual(["cursor", "dismissedAt", "hiddenFromBoard", "id", "stages", "state", "stateDetail", "task"]);
   expect(open.pipelines[0]).toMatchObject({ dismissedAt: null, hiddenFromBoard: false });
   expect(open.pipelines[0]!.stages).toEqual([
-    { id: "build", latestAttempt: { execution: { requestedRuntime: "local", executionRuntime: "local", reason: null }, n: 6, state: "passed", verdict: "pass" } },
-    { id: "review", latestAttempt: { execution: { requestedRuntime: "local", executionRuntime: "local", reason: null }, n: 6, state: "passed", verdict: "pass" } },
+    { id: "build", latestAttempt: { n: 6, state: "passed", verdict: "pass" } },
+    { id: "review", latestAttempt: { n: 6, state: "passed", verdict: "pass" } },
   ]);
   const long = open.pipelines.find((row) => row.id === corpus[5]!.id)!;
   expect(long.task).not.toContain("second line");

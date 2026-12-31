@@ -1,6 +1,6 @@
 import { withMergeHoldDetail } from "./types";
 import { provisioningStepView } from "./provisioningRecord";
-import { cloudEngine, hasCloudDiff, cloudWaitLimit, isCloudRuntime, stageExecution } from "./cloudStage";
+import { cloudEngine, hasCloudDiff, cloudWaitLimit, isCloudRuntime, stageExecution, type CloudRuntime } from "./cloudStage";
 import { hardenedRedact } from "@/lib/view/compactText";
 /**
  * The bounded list projection behind `list_pipelines` (issue #863).
@@ -344,6 +344,19 @@ export function pipelineListRow(record: Pipeline): PipelineListRow {
   };
 }
 
+/** A compact stage's latest attempt: how it stands, plus only the signals a
+    seat acts on without opening the stage. Its conclusion (summary, result,
+    runtime, task link) is a `get_pipeline` read with `stageId`. */
+export type PipelineCompactAttempt = {
+  n: number;
+  state: PipelineAttemptState;
+  verdict: StageVerdictStatus | null;
+  /** Only when the run left the runtime it was asked for, or carries a reason. */
+  execution?: ReturnType<typeof stageExecution>;
+  /** The cloud runtime of an attempt that has no verdict yet. */
+  runsIn?: CloudRuntime;
+} & Partial<Pick<NonNullable<ReturnType<typeof cloudAttemptRead>>, "remoteTurn" | "resultUnsettled" | "diffSaved" | "custodyReleased">>;
+
 /** The compact row (#1845): what a seat polling its lanes reads — which lane,
     where it stands, and how each stage's latest attempt ended. Everything else
     on the card is one `get_pipeline` away. */
@@ -364,11 +377,7 @@ export type PipelineCompactRow = {
   provisioningStep?: Pipeline["provisioningStep"];
   /** As on the full row (#1938). */
   review?: PipelineReviewSummary;
-  stages: Array<{
-    id: string;
-    latestAttempt: ({ execution: ReturnType<typeof boundedStageExecution>; n: number; state: PipelineAttemptState; verdict: StageVerdictStatus | null }
-      & Partial<NonNullable<ReturnType<typeof cloudAttemptRead>>>) | null;
-  }>;
+  stages: Array<{ id: string; latestAttempt: PipelineCompactAttempt | null }>;
 };
 
 const COMPACT_TASK_CHARS = 120;
@@ -383,6 +392,25 @@ export function clampLine(value: string | null | undefined, limit: number): stri
 export function clampChars(value: string | null | undefined, limit: number): string | null {
   if (typeof value !== "string") return null;
   return value.length <= limit ? value : `${value.slice(0, limit)}…`;
+}
+
+function compactAttempt(stage: PipelineStage, attempt: PipelineStageAttempt): PipelineCompactAttempt {
+  const { requestedRuntime, executionRuntime, reason } = boundedStageExecution(stage, attempt, COMPACT_DETAIL_CHARS);
+  // "not-executed" alone only says the run has not started.
+  const moved = executionRuntime !== "not-executed" && executionRuntime !== (isCloudRuntime(requestedRuntime) ? "cloud" : "local");
+  const open = !attempt.verdict;
+  const cloud = open ? cloudAttemptRead(stage, attempt) : null;
+  return {
+    n: attempt.n,
+    state: attempt.state,
+    verdict: attempt.verdict?.status ?? null,
+    ...(moved || reason !== null ? { execution: { requestedRuntime, executionRuntime, reason } } : {}),
+    ...(open && isCloudRuntime(requestedRuntime) && executionRuntime !== "local-after-cloud-failure" ? { runsIn: requestedRuntime } : {}),
+    ...(cloud?.remoteTurn ? { remoteTurn: cloud.remoteTurn } : {}),
+    ...(cloud?.resultUnsettled ? { resultUnsettled: true as const } : {}),
+    ...(cloud?.diffSaved ? { diffSaved: true as const } : {}),
+    ...(cloud?.custodyReleased ? { custodyReleased: cloud.custodyReleased } : {}),
+  };
 }
 
 export function pipelineCompactRow(record: Pipeline): PipelineCompactRow {
@@ -402,11 +430,7 @@ export function pipelineCompactRow(record: Pipeline): PipelineCompactRow {
     ...reviewField(pipeline),
     stages: (pipeline.stages ?? []).map((stage) => {
       const attempt = latestOperationalStageAttempt(pipeline, stage.id);
-      return {
-        id: stage.id,
-        latestAttempt: attempt ? { execution: boundedStageExecution(stage, attempt), n: attempt.n, state: attempt.state,
-          verdict: attempt.verdict?.status ?? null, ...cloudAttemptRead(stage, attempt, MAX_ROW_TEXT) } : null,
-      };
+      return { id: stage.id, latestAttempt: attempt ? compactAttempt(stage, attempt) : null };
     }),
   };
 }
