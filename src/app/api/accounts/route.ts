@@ -18,7 +18,8 @@ import {
   type AccountProjectBinding,
 } from "@/lib/accounts/projectBindings";
 import { agentRegistry } from "@/lib/agent/registry";
-import { projectAliasSnapshot } from "@/lib/projects/aliases";
+import { operatorLocale } from "@/lib/operator/settings";
+import { projectNamer } from "@/lib/projects/projectName";
 import { accountProjection, currentObservation, freshQuotaObservation } from "@/lib/accounts/accountProjection";
 import { AUTO_BALANCE_THRESHOLD } from "@/lib/accounts/migration/quotaPolicy";
 import type { MigrationEngine } from "@/lib/accounts/migration/contracts";
@@ -156,7 +157,9 @@ export async function GET() {
     if (!(error instanceof AccountProjectBindingsUnreadableError)) throw error;
     bindingsUnreadable = error.message;
   }
-  const projectDisplayNames = projectAliasSnapshot().displayNames;
+  const namer = projectNamer();
+  const locale = operatorLocale() ?? "en";
+  const boundProjectLabel = (project: string) => namer.label(project, locale);
   const codexAccountList = listCodexAccounts();
   const selectNext = (engine: "claude" | "codex", accounts: readonly { id: string; authPresent: boolean }[]) => {
     if (!bindings) return null;
@@ -193,7 +196,7 @@ export async function GET() {
       attemptState: compatibilityPending ? "pending" : login.attemptState,
       deviceAuth: login.deviceAuth,
       loginReason: authenticated || compatibilityPending ? null : login.reason ?? null,
-      ...(bindings ? { projects: accountProjectRows("codex", account.id, bindings, projectDisplayNames) } : {}),
+      ...(bindings ? { projects: accountProjectRows("codex", account.id, bindings, boundProjectLabel) } : {}),
       ...projection,
     };
   }));
@@ -222,7 +225,7 @@ export async function GET() {
       loginState: account.authPresent ? "authenticated" : "idle",
       attemptState: null,
       deviceAuth: null,
-      ...(bindings ? { projects: accountProjectRows("claude", account.id, bindings, projectDisplayNames) } : {}),
+      ...(bindings ? { projects: accountProjectRows("claude", account.id, bindings, boundProjectLabel) } : {}),
       // A denied or unavailable store cannot prove that credentials are absent.
       // Keep durable live auth evidence authoritative in either direction.
       ...accountProjection(claudeObservations[account.id], account.authPresent || account.credentialState === "unknown", now),

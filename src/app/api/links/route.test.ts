@@ -7,12 +7,13 @@ import { once } from "node:events";
 import { NextRequest } from "next/server";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimInstall } from "@/lib/team/members";
-import { MEMBER_COOKIE } from "@/lib/team/sessions";
+import { readPeers, writePeers } from "@/lib/links/state";
+import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { proxy } from "@/proxy";
 import { POST as selfCheckRoute } from "@/app/api/peer/v1/self-check/route";
 
-import { GET, POST } from "./route";
+import { GET, PATCH, POST } from "./route";
 
 const names = ["LLV_STATE_DIR", "XDG_CONFIG_HOME", "LLV_TOKEN", "LLV_PUBLIC_HOST", "HOSTNAME"] as const;
 const prior = Object.fromEntries(names.map((name) => [name, process.env[name]]));
@@ -234,4 +235,25 @@ test("the settings route does not report ok when reach omits or mistypes vouched
       expect((await saved.json()).self.check.code).toBe("unverified");
     }
   } finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
+});
+
+test("only a browser owner can change a link permission, including after the body arrives", async () => {
+  const store = teamStore(), device = { surface: "desktop", browser: "chrome" } as const;
+  const owner = claimInstall(store, "Owner", device);
+  const member = { ...owner.member, id: "fixture-member", name: "Member", role: "member" as const };
+  store.insertMember(member);
+  const guest = mintSession(store, member.id, "invite", device);
+  writePeers({ v: 1, peers: [{ id: "link", label: "Other", install: "fixture", grantId: "grant", token: "fixture",
+    url: "https://peer.example.test", store: "other", state: "active", error: null, lastCall: null }] });
+  const patch = (cookie: string, legatus: boolean) => new NextRequest("http://localhost/api/links", {
+    method: "PATCH", headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${cookie}`, "content-type": "application/json" },
+    body: JSON.stringify({ side: "peer", id: "link", legatus }),
+  });
+  expect((await PATCH(patch(guest.value, true))).status).toBe(403);
+  expect(readPeers().peers[0]!.legatus).toBeUndefined();
+  expect((await PATCH(patch(owner.cookie, true))).status).toBe(200);
+  const late = PATCH(patch(owner.cookie, false));
+  store.revokeSession(owner.session.id, owner.session.createdAt);
+  expect((await late).status).toBe(403);
+  expect(readPeers().peers[0]!.legatus).toBe(true);
 });

@@ -357,6 +357,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
       ? raw.localFinishedLaneCursor : null,
     ...(isoOrNull(raw.wakeDecidedSince) ? { wakeDecidedSince: isoOrNull(raw.wakeDecidedSince) } : {}),
     ...(typeof raw.quotaAlarmPending === "boolean" ? { quotaAlarmPending: raw.quotaAlarmPending } : {}),
+    ...(typeof raw.lateLaunchAlarm === "boolean" ? { lateLaunchAlarm: raw.lateLaunchAlarm } : {}),
     ...(raw.quotaAlarm && typeof raw.quotaAlarm === "object" && "seatEpoch" in raw.quotaAlarm && "reason" in raw.quotaAlarm
       && typeof raw.quotaAlarm.seatEpoch === "number" && Number.isSafeInteger(raw.quotaAlarm.seatEpoch)
       && SEAT_QUOTA_WAIT_REASONS.some(reason => reason === (raw.quotaAlarm as { reason: unknown }).reason)
@@ -490,12 +491,13 @@ function readFile(filePath: string): SeatTickStateFile {
 export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: number | null): SeatTickProjectState {
   if (row.seatEpoch === seatEpoch) return row;
   const itemsShown = row.itemsShown?.filter(version => isReminderVersion(version)
-    || version.startsWith(SEAT_AGENDA_VERSION_PREFIX)
-    || version.startsWith("release-settled:") || version.startsWith("child-ledger:missing:"));
+    || version.startsWith(SEAT_AGENDA_VERSION_PREFIX) || version.startsWith("child-ledger:missing:")
+    || version.startsWith("release-settled:"));
   return {
     ...emptySeatTickState(),
     seatEpoch,
     ...(row.quotaAlarmPending !== undefined ? { quotaAlarmPending: row.quotaAlarmPending } : {}),
+    ...(row.lateLaunchAlarm !== undefined ? { lateLaunchAlarm: row.lateLaunchAlarm } : {}),
     ...(row.wakeStop ? { wakeStop: row.wakeStop } : {}),
     ...(row.authWakeStop ? { authWakeStop: row.authWakeStop } : {}),
     ...(row.checkErrorAlarmPending !== undefined ? { checkErrorAlarmPending: row.checkErrorAlarmPending } : {}),

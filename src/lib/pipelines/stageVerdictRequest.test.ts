@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { releaseSimulatedWorkers } from "@/lib/state/workerSlots.fixture";
 
 
 /* Isolated state only: this suite drives the production pipeline controller
@@ -90,7 +91,7 @@ function harness() {
     roleLookup: () => ({ engine: "claude", model: "opus", effort: "high", access: "read-write", promptScaffold: "Builder guidance" }),
     spawnAgent: async (_input, onReserved) => {
       spawns += 1;
-      onReserved({ launchId: `launch-${spawns}`, conversationId: STAGE_CONVERSATION, accountId: "default" });
+      await onReserved({ launchId: `launch-${spawns}`, conversationId: STAGE_CONVERSATION, accountId: "default" });
       return {
         launchId: `launch-${spawns}`,
         conversationId: STAGE_CONVERSATION,
@@ -157,6 +158,7 @@ function harness() {
 /** A pipeline whose first stage is running on a pane-less structured host. */
 async function runningStage(h: ReturnType<typeof harness>, publication?: "internal" | "remote-branch") {
   savePipelines([]);
+  await releaseSimulatedWorkers();
   const created = await createPipelineFromRequest({
     task: "Finish the lane",
     spec: "AC1",

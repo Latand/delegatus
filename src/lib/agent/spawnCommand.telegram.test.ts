@@ -645,14 +645,19 @@ test("a child read before a contradictory seat cannot retain its Telegram grant"
   expect(registry.settleSpawn(receipt!.launchId, { key: { engine: "claude", sessionId: sid },
     artifactPath, cwd, accountId: "claude-test", status: "idle", host: null,
     claimEpoch: 0, claimOwner: null, pendingAction: null }).kind).toBe("settled");
+  // SQLite's shared read-only view merges archived rows through Proxy.
+  // structuredClone rejects those collections with DataCloneError. The writer
+  // snapshot detaches rows on access so this contradiction stays local.
   const file = registry.snapshot();
   const childId = receipt!.conversationId;
+  expect(file.conversations[childId]?.generations.at(-1)?.launchProfile.mcpServers).toContain("telegram");
   file.conversations = { [childId]: file.conversations[childId]!, [seatId]: file.conversations[seatId]! };
   file.lineageEdges[seatId] = { ...file.lineageEdges[childId]!,
     childConversationId: seatId as `conversation_${string}`, parentConversationId: childId };
   reboundAssembledMcpGrants(file);
   expect(file.conversations[seatId]?.generations.at(-1)?.launchProfile.mcpServers).toEqual(["viewer"]);
   expect(file.conversations[childId]?.generations.at(-1)?.launchProfile.mcpServers).toEqual(["viewer"]);
+  expect(registry.readOnlySnapshot().conversations[childId]?.generations.at(-1)?.launchProfile.mcpServers).toContain("telegram");
 }));
 
 for (const engine of ["claude", "codex"] as const) test(`where Telegram is not set up, a ${engine} child that asks for it starts without the grant`, async () => {

@@ -698,6 +698,10 @@ test("a stop at incident size leaves the same process's timers and deliveries ru
   const registry = open(fixture, { sqliteWriterDeadlineMs: 1_000 });
   /* The serving process keeps a prepared reader view; the stop does not pay for the first one. */
   await registry.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false });
+  // Building and importing the incident fixture leaves millions of temporary
+  // objects. Collect them and let their finalizers run before arming the timer.
+  Bun.gc(true);
+  await new Promise<void>(resolve => setImmediate(resolve));
   const gaps: number[] = [];
   let stopEnded = false;
   let lastTick = performance.now();

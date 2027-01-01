@@ -1725,6 +1725,13 @@ export async function bindStructuredDeliveryQueue(
         if ((entry?.claimEpoch ?? null) !== explicit.target.claimEpoch) return false;
         const recorded = recordedScopeProcess(entry?.structuredHost);
         const admitted = explicit.target.process;
+        // A terminal write can drop the process before it releases the
+        // claim. Only the exact admitted exit may finish that transition.
+        if (admitted && !recorded && entry?.claimOwner && (entry.status === "dead" || entry.status === "unhosted")) {
+          const exit = entry.structuredHost?.exitProcess ?? entry.hostExitProcess;
+          return !!exit && sameRecordedProcessIdentity(exit, admitted) && exit.bootEpoch === admitted.bootEpoch
+            && processIdentityStatus(admitted) === "dead";
+        }
         // A resume publishes its claim before setup publishes the process.
         // Bind that later process to the already admitted claim and writer
         // epoch; a reclaimed claim still fails the epoch check above.
@@ -1909,7 +1916,7 @@ export async function bindStructuredDeliveryQueue(
         ? await registry.deliveryWriteOrBusy(stopWrite("registry.terminateInactiveStructuredHost"), () => {
           if (explicit && (!stillAuthorized() || !matchesAdmission(readExplicitEntry()))) return false;
           if (providerRecovery?.launchId && !idleAuthority()) return false;
-          return registry.terminateInactiveStructuredHost(killConversation, expectedKey);
+          return registry.terminateInactiveStructuredHost(killConversation, expectedKey, undefined, explicit?.target.claimEpoch);
         })
         : false;
       if (terminated) await endReleasedScopes();

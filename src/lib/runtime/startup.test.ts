@@ -47,6 +47,8 @@ import {
   structuredDeliveryHostForConversation,
 } from "./structuredDeliveryController";
 import { STRUCTURED_STARTUP_PASS_DEADLINE_MS, StructuredStartupDeadlineError } from "./startupWork";
+import { startupRowRetries } from "./startupRowRetries";
+import { restartCutEvidenceHolds } from "./restartCutHold";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { STRUCTURED_DELIVERY_TIMING } from "./structuredDeliveryQueue";
 import { createFakeDeliveryLedger, FakeEngineHost } from "./fixtures/fakeEngineHost";
@@ -2647,6 +2649,201 @@ test("an undecided predecessor row is held out of adoption, listed by the deferr
     await restartCutSettled(() => structuredStartupDeferral() === null, "the deferral to clear");
   } finally {
     await viewer.close();
+  }
+});
+
+test.each([
+  "retry sees successor with moved evidence", "retry sees successor with unchanged evidence",
+  "succeeds", "fails", "replaces the deferral", "adds a held row", "replaces during the read",
+  "sees a changed stamp", "changes before claim", "changes during claim", "is aborted", "resumes then aborts",
+] as const)("restart cut cap while a pending pass %s", async outcome => {
+  const start = Date.parse("2026-11-17T12:00:00Z");
+  setSystemTime(start);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-cut-cap-"));
+  // Every outcome reuses the same session in its own registry, so each needs its own worker store.
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(directory, "state");
+  const registry = new AgentRegistry(path.join(directory, "registry.json"));
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const client = runtimeJournalClient(journal);
+  const sessionId = ["f6000000", "0000", "4000", "8000", "000000000001"].join("-");
+  const hostKey = `claude:${sessionId}`;
+  const { conversation, artifactPath } = addStructuredRestartConversation(registry, directory, {
+    engine: "claude", sessionId, status: "live", turn: "busy", activeTurnRef: "held-turn",
+    transcriptRecords: recentClaudeRecords("tool-call"), transcriptSuffix: "\n{\"type\":\"assist",
+  });
+  const changesAtClaim = outcome === "changes before claim" || outcome === "changes during claim";
+  const addPeer = outcome === "adds a held row" || outcome === "replaces during the read"
+    || outcome === "sees a changed stamp" || changesAtClaim;
+  const moved = outcome === "retry sees successor with moved evidence";
+  const successorRetry = moved || outcome === "retry sees successor with unchanged evidence";
+  const replace = outcome === "replaces the deferral" || addPeer;
+  const peer = ["f6000000", "0000", "4000", "8000", "000000000002"].join("-");
+  const lifetime = new AbortController();
+  const ledger = createFakeDeliveryLedger();
+  const host = Object.assign(new FakeEngineHost(ledger), {
+    onStateChange: () => () => {}, setWriterFence: () => {}, onEvent: () => () => {},
+  });
+  const send = spyOn(host, "send");
+  const timers: { run: () => void | Promise<void>; delay: number }[] = [];
+  const release = Promise.withResolvers<void>();
+  const resumeRead = Promise.withResolvers<void>();
+  let pausedRead = false, claimAttempted = false;
+  let open: { mockRestore(): void } | undefined;
+  let passes = 0, adoptions = 0, readAtCap = false, requestedPass = false;
+  client.startupGeneration = async () => {
+    if (++passes === 2) {
+      await release.promise;
+      if (outcome === "fails") throw new Error("row retry failed");
+    }
+    if (passes === 3 && outcome === "resumes then aborts") lifetime.abort();
+    return (replace || successorRetry) && passes > 1 ? "successor" : "initial";
+  };
+  const boot = () => adoptStructuredHostsAtStartup({
+    registry, client, signal: lifetime.signal, orchestratorSeats: () => [], resolveClaudeOwner: () => null,
+    pipelineEvidence: () => ({ settled: new Set(), deferred: new Set() }),
+    schedule: (run, delay) => { timers.push({ run, delay }); return {}; },
+    readHostTurnRecord: () => {
+      if (passes === 2) readAtCap = true;
+      return { state: "absent" };
+    },
+    // The first lifetime check after reading the held row enters pass admission.
+    assertActive: () => { if (readAtCap) requestedPass = true; },
+    adopt: async () => [],
+    adoptClaude: (store, options, env, filter, progress, hooks) => adoptClaudeRegistryHosts(
+      store, options, { ...env, NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, filter, progress,
+      { ...hooks,
+        adoptHost: async () => { adoptions++; return host as never; },
+        claimHost: async (entry, owner) => {
+          claimAttempted = true;
+          if (outcome === "changes before claim") fs.appendFileSync(artifactPath, "a");
+          const claimed = await hooks!.claimHost!(entry, owner);
+          if (outcome === "changes during claim" && claimed) fs.appendFileSync(artifactPath, "a");
+          return claimed;
+        },
+      }),
+  });
+  let pending: Promise<unknown> | undefined, probe: void | Promise<void> = undefined;
+  try {
+    if (!replace) {
+      addStructuredRestartConversation(registry, directory, { sessionId: peer, status: "idle", turn: "terminal" });
+      await startupRowRetries(registry).failed(`codex:${peer}`, "adoption-failed", start + 50_000);
+    }
+    await boot();
+    const retry = timers.find(timer => timer.delay === 51_000);
+    expect(Boolean(retry)).toBe(!replace);
+    if (retry) timers.splice(timers.indexOf(retry), 1);
+    for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000]) {
+      expect(timers.map(timer => timer.delay)).toEqual([delay]);
+      setSystemTime(Date.now() + delay);
+      await timers.shift()!.run();
+    }
+    const operationId = "held-cap-send";
+    const held = registry.holdDelivery(conversation.id, "after release", operationId, "text", [], null,
+      { operationId, kind: "send", policy: "queue" });
+    expect(timers.map(timer => timer.delay)).toEqual([30_000]);
+    setSystemTime(start + 51_000);
+    if (retry) {
+      retry.run();
+      // The timer enqueues the retry on the registry's serial queue.
+      pending = (startupRowRetries(registry) as unknown as { tail: Promise<unknown> }).tail;
+    } else pending = boot();
+    await waitFor(() => passes === 2, 5_000);
+    setSystemTime(start + 61_000);
+    if (outcome === "replaces during the read") {
+      const realOpen = fs.promises.open.bind(fs.promises);
+      open = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+        if (args[0] === artifactPath && !pausedRead) {
+          pausedRead = true;
+          await resumeRead.promise;
+        }
+        return realOpen(...args);
+      });
+    }
+    probe = timers.shift()!.run();
+    await waitFor(() => outcome === "replaces during the read" ? pausedRead : requestedPass, 5_000);
+    expect(passes).toBe(2);
+    expect(restartCutEvidenceHolds(hostKey)).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    if (outcome === "is aborted") lifetime.abort();
+    if (addPeer) {
+      const other = addStructuredRestartConversation(registry, directory, {
+        engine: "claude", sessionId: peer, status: "live", turn: "busy", activeTurnRef: "new-turn",
+        transcriptRecords: recentClaudeRecords("tool-call"), transcriptSuffix: "\n{\"type\":\"assist",
+      });
+      registry.holdDelivery(other.conversation.id, "still held", "peer-send", "text", [], null,
+        { operationId: "peer-send", kind: "send", policy: "queue" });
+    }
+    if (moved) fs.appendFileSync(artifactPath, "a");
+    release.resolve();
+    await pending;
+    resumeRead.resolve();
+    await probe;
+    if (outcome === "is aborted" || outcome === "resumes then aborts") {
+      expect(passes).toBe(outcome === "is aborted" ? 2 : 3);
+      expect(adoptions).toBe(0);
+      expect(timers).toHaveLength(0);
+      expect(send).not.toHaveBeenCalled();
+      return;
+    }
+    if (replace || successorRetry) {
+      expect(passes).toBe(2);
+      expect(claimAttempted).toBe(false);
+      expect(adoptions).toBe(0);
+      expect(restartCutEvidenceHolds(hostKey)).toBe(true);
+      expect(send).not.toHaveBeenCalled();
+      if (moved) {
+        for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000]) {
+          expect(timers.map(timer => timer.delay)).toEqual([delay]);
+          setSystemTime(Date.now() + delay);
+          await timers.shift()!.run();
+          expect(claimAttempted).toBe(false);
+        }
+      }
+      const delay = addPeer ? 1_000 : 30_000;
+      expect(timers.map(timer => timer.delay)).toEqual([delay]);
+      if (outcome === "sees a changed stamp") fs.appendFileSync(artifactPath, "a");
+      setSystemTime(Date.now() + delay);
+      await timers.shift()!.run();
+      if (addPeer) expect(restartCutEvidenceHolds(`claude:${peer}`)).toBe(true);
+      if (outcome === "sees a changed stamp" || changesAtClaim) {
+        expect(claimAttempted).toBe(changesAtClaim);
+        expect(adoptions).toBe(0);
+        expect(registry.snapshot().entries[hostKey]).toMatchObject({
+          claimEpoch: outcome === "changes during claim" ? 4 : 3, claimOwner: null,
+        });
+        expect(restartCutEvidenceHolds(hostKey)).toBe(true);
+        expect(send).not.toHaveBeenCalled();
+        expect(timers.map(timer => timer.delay)).toEqual([1_000]);
+        return;
+      }
+    }
+    expect(restartCutEvidenceHolds(hostKey)).toBe(false);
+    expect(adoptions).toBe(1);
+    expect(passes).toBe(3);
+    expect(timers.map(timer => timer.delay)).toEqual(outcome === "fails" ? [2_000] : addPeer ? [1_000] : []);
+    projectHostedRestart(journal, "claude", conversation.id, sessionId, directory, artifactPath);
+    await drainHeldDeliveries(conversation.id, {
+      deliver: async ({ delivery, path, clientMessageId }) => await deliverHeldStructuredMessage({
+        conversationId: conversation.id, path, deliveryId: delivery.id, clientMessageId, text: delivery.text, command: delivery.command,
+      }, { enabled: () => true, client: () => client, registry: () => registry }) ?? "delivery-uncertain",
+    }, registry);
+    await kickStructuredDeliveryQueue();
+    await waitFor(() => registry.snapshot().heldDeliveries[held.id]?.state === "delivered", 5_000);
+    await kickStructuredDeliveryQueue();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(ledger.writes).toMatchObject([{ id: operationId, text: "after release" }]);
+  } finally {
+    release.resolve();
+    resumeRead.resolve();
+    await Promise.allSettled([pending, probe]);
+    open?.mockRestore();
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    registry.close();
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 

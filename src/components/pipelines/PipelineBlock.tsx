@@ -8,7 +8,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProper
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
 import { pipelineCompletedUnreviewed } from "@/lib/pipelines/failEdgeBudget";
-import { pipelineTaskFinishState } from "@/lib/pipelines/taskFinish";
+import { laneHasUnpublishedChanges, pipelineTaskFinishState } from "@/lib/pipelines/taskFinish";
 import type { Pipeline, PipelineStage, PipelineStageReportEntry, StageFinding } from "@/lib/pipelines/types";
 import { humanizeDuration } from "@/components/turnDuration";
 import { fmtAge } from "@/components/utils";
@@ -671,6 +671,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
   /* Amber is the operator's alone: a stop the orchestrator handles, or one
      someone cleared, takes no warning tone (§5.1). */
   const owner = laneState(pipeline).owner;
+  const unpublished = laneHasUnpublishedChanges(pipeline);
   const needs = pipelineNeedsYou(pipeline);
   const seatStop = owner === "seat";
   const moved = pipelineMovedAtMs(pipeline);
@@ -699,8 +700,8 @@ export function PipelineBlock(props: PipelineBlockProps) {
         <span className="pblock" {...root} data-managed={props.managedOn ? "" : undefined}>
           <span className="pb-line ended">
             <span className="pb-ended">
-              <StageToneMark state="passed" />
-              {[pipelineStateLabel(t, pipeline.state), laneMergeText(t, pipeline, nowMs), age].filter(Boolean).join(" · ")}
+              <StageToneMark state={unpublished ? "pending" : "passed"} />
+              {[pipelineStateLabel(t, pipeline), laneMergeText(t, pipeline, nowMs), age].filter(Boolean).join(" · ")}
             </span>
             <span className="pb-grow" />
             {text}
@@ -739,7 +740,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
   /* Task density: the lane row. */
   const showTitle = !sameTitle(title, props.taskTitle);
   /* Running is implied by the live pill; every other state is a word in its tone. */
-  const word = pipeline.state === "running" ? null : pipelineStateLabel(t, pipeline.state);
+  const word = pipeline.state === "running" ? null : pipelineStateLabel(t, pipeline);
   /* A completed lane's merge word stands in for its age (#2187 §6): the two
      side by side cut the lane's title at 1440 in uk. */
   const age = moved === null || laneMergeWord(pipeline) ? null : fmtAge(moved / 1000);
@@ -750,7 +751,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
     <>
       {showTitle ? <span className="pb-title" data-pipeline-title={pipeline.id}>{title}</span> : null}
       <span className="pb-meta">
-        {word ? <span className="pstate-word" data-pstate={pipeline.state}>{word}</span> : null}
+        {word ? <span className="pstate-word" data-pstate={unpublished ? "waiting" : pipeline.state}>{word}</span> : null}
         {cpuWaiting && pipeline.mergeHeldBy ? null : <MergeWord pipeline={pipeline} nowMs={nowMs} />}
         {word && age ? <span className="pb-sep" aria-hidden="true">·</span> : null}
         {age ? <span className="pb-when">{age}</span> : null}
@@ -880,7 +881,7 @@ export function PipelineStateLine({ summary, nowMs }: { summary: KanbanPipeline;
   const waiting = pipeline.state === "running" && Boolean(currentProviderWait(pipeline));
   const head = (
     <>
-      <span className="pstate-word" data-pstate={waiting ? "waiting" : pipeline.state}>{waiting ? t("pipelinePresentation.waiting") : pipelineStateLabel(t, pipeline.state)}</span>
+      <span className="pstate-word" data-pstate={waiting || laneHasUnpublishedChanges(pipeline) ? "waiting" : pipeline.state}>{waiting ? t("pipelinePresentation.waiting") : pipelineStateLabel(t, pipeline)}</span>
       <MergeWord pipeline={pipeline} nowMs={nowMs} />
     </>
   );

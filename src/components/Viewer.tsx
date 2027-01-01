@@ -23,7 +23,7 @@ import { nativeConversationId, publishConversationAvailability } from "@/lib/mcp
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useViewPresence } from "@/hooks/useViewPresence";
 import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceBus";
-import { projectDisplayName, projectTitle } from "@/lib/displayNames";
+import { projectLabel, projectTitle } from "@/lib/displayNames";
 import { cachedProjectName, rememberProjectNames } from "@/lib/client/projectNameCache";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
 import { syncOperatorLocale, useLanguage, useLocale } from "@/lib/i18n";
@@ -43,6 +43,7 @@ import { openConversationView } from "./onDemand/conversation";
 import { readPlace } from "./mobile/phoneKanbanPlace";
 import { parseTimelinePreference, timelineStorageKey } from "./kanban/boardTimelineStore";
 import { openingColumn } from "./mobile/openingColumn";
+import { FeedSkeleton } from "./skeletons";
 import { BootShell } from "./BootShell";
 import { AttentionIsland } from "./attention/AttentionIsland";
 import { AttentionToast } from "./attention/AttentionToast";
@@ -158,7 +159,7 @@ export function catalogHoldsWithoutPin(file: FileEntry, unpinnedPaths: ReadonlyS
     hash and a task card (`#task=`). Pipeline and account screens are specific
     to the phone layout (#2105). The shell identifies unrecognized links. */
 export function recognizedFragment(hash: string, { phone = false }: { phone?: boolean } = {}): boolean {
-  if (hash === "" || /^#(?:c|f|p|a|task)=./.test(hash)) return true;
+  if (hash === "" || /^#(?:c|f|p|a|task|link)=./.test(hash)) return true;
   return phone && /^#(?:pipeline=.|(?:pipelines|accounts)$)/.test(hash);
 }
 
@@ -276,6 +277,12 @@ export function Viewer() {
   useTeamLoaded();
   const { ready } = useLanguage();
   const mobile = useIsMobile();
+  // Start the reader for a pasted link before the dashboard's effects
+  // fill the browser's connections with API requests.
+  useLayoutEffect(() => {
+    const initial = readHash();
+    if (initial.filePath || initial.conversationId) openConversationView();
+  }, []);
   // Give React a chance to yield between the shell, dashboard and columns.
   const mounted = useDeferredValue(ready, mobile ? false : ready);
   return ready && (!mobile || mounted) ? <ViewerApp /> : <BootShell />;
@@ -325,6 +332,7 @@ function ViewerApp() {
     const initial = readHash();
     return initial.filePath || initial.conversationId ? initial : null;
   });
+  const [initialLink] = useState(pendingHash);
   const [pendingTaskLink, setPendingTaskLink] = useState(() => taskLinkId(location.hash));
   /* A task link inside a conversation (an MCP call card, a report, a seat
      tick) whose task the catalog does not hold. It stands for the reader, the
@@ -357,7 +365,7 @@ function ViewerApp() {
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
   /* Crown/create curation (server-durable): the optimistic client seam plus
      the overlay entries for projects created before the next catalog poll. */
-  const { crownedProjects, toggleCrown, createProject, createdCatalog } = useProjectCuration(serverCrownedProjects, polledProjectCatalog);
+  const { crownedProjects, toggleCrown, createProject, createdCatalog } = useProjectCuration(serverCrownedProjects, polledProjectCatalog, projectAliases);
   const projectCatalog = useMemo(
     () => (createdCatalog.length ? [...polledProjectCatalog, ...createdCatalog] : polledProjectCatalog),
     [polledProjectCatalog, createdCatalog],
@@ -554,11 +562,11 @@ function ViewerApp() {
     .sort((a, b) => b.smt - a.smt)
     .map((entry) => ({
       project: entry.project,
-      name: projectDisplayName(entry.project, projectDisplayNames[entry.project] ?? entry.displayName),
+      name: projectLabel(t, entry.project, projectDisplayNames[entry.project], entry.displayName),
       cwd: projectCwds[entry.project] ?? entry.projectRoot ?? null,
       conversations: entry.conversations,
     })),
-  [projectCatalog, archivedProjects, projectDisplayNames, projectCwds]);
+  [projectCatalog, archivedProjects, projectDisplayNames, projectCwds, t]);
   const catalogConversationCounts = useMemo(
     () => new Map(projectCatalog.map((entry) => [entry.project, entry.conversations])),
     [projectCatalog],
@@ -1978,6 +1986,10 @@ function ViewerApp() {
     return null;
   }, [isMobile, cancelPendingIntent, openNoticeConversation, mobileNav, files, railCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects, project, clock, needsYouByProject, loaded, catalogFailures, selectProject, createProject, projectRowActions, toggleCrown, projectCwds, noticeRows, needsOnly, needsOnlyAvailable, workspaceState, clearNotice, markNoticesSeen, railSystem, legatus.read?.project, waitingCount]);
 
+  // Skip mounting the saved board while a pasted phone link resolves.
+  // A slow lookup gets the normal board and its opening/retrying notice.
+  const openingLink = isMobile && initialLink && pendingHash === initialLink && pendingNoticeFor !== initialLink;
+
   const mobileArrival = useMemo(() => isMobile && toastFile ? (
     <AttentionToast file={toastFile} mobile onOpen={() => {
       if (project === OVERVIEW) openOverOverview(toastFile);
@@ -2141,7 +2153,7 @@ function ViewerApp() {
             </div>
           );
         }}>
-        {newAgentScreen ? null : relayIdOfChatsProject(project) && !liftedProject ? (
+        {openingLink ? <FeedSkeleton /> : newAgentScreen ? null : relayIdOfChatsProject(project) && !liftedProject ? (
           <RelayChatsView relayId={relayIdOfChatsProject(project)!} payload={relayChats} mobileShell={mobileShell} />
         ) : project === OVERVIEW && !liftedProject && legatusOpen ? (
           <LegatusScreen
@@ -2292,7 +2304,7 @@ function ViewerApp() {
           until the header button or `/` opens it, and a selected row leaves
           through the app's own `#f=` deep link so the conversation opens in the
           standard surface with its composer. */}
-      {(isMobile ? phoneSheet === "search" : searchOpen) ? <GlobalSearch mobile={isMobile} asked={isMobile ? undefined : searchAsked} onClose={closeSearch} onOpen={openSearchResult} /> : null}
+      {(isMobile ? phoneSheet === "search" : searchOpen) ? <GlobalSearch mobile={isMobile} asked={isMobile ? undefined : searchAsked} projectNames={projectDisplayNames} onClose={closeSearch} onOpen={openSearchResult} /> : null}
       {/* #875: the ONE document preview surface. Transcript artifact links
           publish to its bus from anywhere in the feed; it renders nothing until
           one opens, and its state is pure same-document React state — no hash,
@@ -2305,7 +2317,7 @@ function ViewerApp() {
       {!member && <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />}
       {/* #2007: the Update surface, opened from the menus' "Update" row. */}
       {!member && <SelfUpdateHost />}
-      <LinkedSettingsHost />
+      <LinkedSettingsHost files={allFiles} />
       {!member && <TelemetrySettingsHost />}
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
       <LateSettingsWindow project={project === OVERVIEW ? null : project} />

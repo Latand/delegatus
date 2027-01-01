@@ -473,6 +473,11 @@ function notExecutedText(t: TFunction, answer: RuntimeAdmissionLookup): string {
     : t("composer.admissionLookupNotExecuted");
 }
 
+function recoveredArrival(receipt: ObservedRuntimeReceipt): boolean {
+  return receipt.observationOrder !== undefined && (receipt.status === "delivered"
+    || receipt.status === "turn-started" || receipt.status === "steered");
+}
+
 export function RuntimeComposerReceipts({
   receipts,
   actionsDisabled = false,
@@ -571,11 +576,11 @@ export function RuntimeComposerReceipts({
   const currentReceipts = mergeRuntimeReceipts(receipts, []).filter((receipt) => !runtimeReceiptIsAutomaticRetirement(receipt)
     && !(acknowledged.has(receipt.operationId) && receiptHasUnknownFate(receipt)));
   const allUnknownReceipts = currentReceipts.filter(receiptHasUnknownFate);
-  /* The messages the feed paints (see `feedConversation`): every unknown-fate
-     message with words to show. They are published whether or not a feed is
-     painting, and leave this list only while one is. */
+  // Only restore successes that this window was reconciling. The live
+  // receipt stream also carries unrelated traffic into the conversation.
   const feedCandidates = feedConversation
-    ? allUnknownReceipts.filter((receipt) => isMessageReceipt(receipt) && Boolean(receipt.text))
+    ? currentReceipts.filter(receipt => isMessageReceipt(receipt) && receipt.text
+      && (receiptHasUnknownFate(receipt) || recoveredArrival(receipt)))
     : [];
   const feedPainted = useUnconfirmedDeliveriesPainted(feedConversation);
   const onFeed = feedPainted ? feedCandidates : [];
@@ -680,7 +685,7 @@ export function RuntimeComposerReceipts({
   const feedHandlers = useRef(new Map<string, { retry: () => void; retryLost: () => void; discard: () => void }>());
   const feedItems: UnconfirmedDelivery[] = feedCandidates.map((receipt) => {
     const id = receipt.operationId;
-    const offered = uncertainControlsOffered(receipt);
+    const offered = !recoveredArrival(receipt) && uncertainControlsOffered(receipt);
     const handover = handoverActive(receipt);
     const retry = alternateRetry(receipt);
     return {
@@ -688,6 +693,7 @@ export function RuntimeComposerReceipts({
       key: receipt.idempotencyKey,
       text: receipt.text!,
       at: receipt.admittedAt ?? receipt.at,
+      recovered: recoveredArrival(receipt),
       status: unknownStatusText(receipt),
       retry: offered ? {
         label: t(retry ? "runtime.receipt.retry" : "composer.payloadRecheck"),
@@ -2740,6 +2746,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       observationOrder: 1 + Math.max(0, ...[...stored, original].filter((candidate) => candidate.operationId === receipt.operationId)
         .map((candidate) => (candidate as ObservedRuntimeReceipt).observationOrder ?? 0)),
       text: receipt.text ?? original.text,
+      admittedAt: receipt.admittedAt ?? (sameOperation ? original.admittedAt : undefined),
       observedJournalRevision: Math.max(original.revision, (original as ObservedRuntimeReceipt).observedJournalRevision ?? 0,
         ...runtimeReceipts.filter((candidate) => candidate.operationId === receipt.operationId).map((candidate) => candidate.revision)),
     };
@@ -5312,7 +5319,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const heldSwitchReceipt = displayedRuntimeReceipts.find(receipt => receipt.status === "queued"
     && receipt.reason && SWITCH_WAIT_REASONS.has(receipt.reason));
   const heldSwitchHint = heldSwitchReceipt?.reason ? t(humanReceiptReasonKey(heldSwitchReceipt.reason)!) : null;
-  const unownedRuntimeReceipts = displayedRuntimeReceipts.filter((receipt) => !rowOwnedKeys.has(receipt.idempotencyKey));
+  // A restored arrival supplies the admission time even after its transcript
+  // row takes over. A local outbox row already carries that time.
+  const unownedRuntimeReceipts = displayedRuntimeReceipts.filter(receipt => !rowOwnedKeys.has(receipt.idempotencyKey)
+    || (recoveredArrival(receipt) && !outbox.some(entry => entry.id === receipt.idempotencyKey)));
 
   const editRuntimeReceipt = (receipt: RuntimeReceipt) => {
     if (busy || voiceSending || !receipt.text) return;

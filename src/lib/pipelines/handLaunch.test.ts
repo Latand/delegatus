@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { FileEntry } from "@/lib/types";
+import { releaseSimulatedWorkers } from "@/lib/state/workerSlots.fixture";
 
 /* Who launched an attempt by hand (`launchedBy`): the cursor carries the actor of
    a start, a retry or a decision answer to the one attempt it makes, and an
@@ -60,7 +61,7 @@ function harness() {
     claimSpawnRetry: () => "claimed",
     spawnAgent: async (_input, onReserved) => {
       spawned += 1;
-      onReserved({ launchId: `launch-${spawned}`, conversationId: `conversation_stage_${spawned}`, accountId: "account-a" });
+      await onReserved({ launchId: `launch-${spawned}`, conversationId: `conversation_stage_${spawned}`, accountId: "account-a" });
       return { launchId: `launch-${spawned}`, conversationId: `conversation_stage_${spawned}`, sessionId: `session-${spawned}`, transcript: `/codex/stage-${spawned}.jsonl`, paneId: `%${spawned}`, accountId: "account-a" };
     },
     paneAgentAlive: async () => false,
@@ -109,6 +110,7 @@ const attemptsOf = (stageId: string) => current().runs.find((run) => run.stageId
 
 async function create(ports: PipelinePorts, autoStart = true, taskIds: string[] = []): Promise<string> {
   savePipelines([]);
+  await releaseSimulatedWorkers();
   const created = await createPipelineFromRequest({ task: "Hand launches", publication: "internal", spec: "AC", repoDir: "/repo",
     stages: [stage("build", "verify"), stage("verify", null)] as never, src: "/codex/creator.jsonl", ...(autoStart ? {} : { autoStart: false }), ...(taskIds.length ? { taskIds } : {}) }, ports);
   if (!created.pipeline) throw new Error(created.error);

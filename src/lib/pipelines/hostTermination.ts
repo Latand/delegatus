@@ -11,7 +11,7 @@ import type { PipelineStageHostRef } from "./types";
 import type { HostTerminationProgress } from "./hostTerminationProof";
 import type { IdleStopBinding } from "./stageControlCustody";
 
-export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
+export function recordedProcessTerminated(identity: ProcessIdentity, unreapedIsGone = false): boolean {
   if (!Number.isSafeInteger(identity.pid) || identity.pid <= 0) return false;
   try {
     const currentBoot = systemBootEpoch();
@@ -24,7 +24,7 @@ export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
     if (process.platform === "linux" && identity.bootEpoch && currentBoot && identity.bootEpoch !== currentBoot) {
       return differentKernelBoot(identity.bootEpoch, currentBoot);
     }
-    return processIdentityStatus(identity, {
+    const status = processIdentityStatus(identity, {
       pidAlive: pid => {
         if (process.platform !== "linux") return procBackend.pidAlive(pid);
         try { fs.statSync(`/proc/${pid}`); return true; }
@@ -42,7 +42,8 @@ export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
       },
       processIdentity: pid => procBackend.processIdentity(pid),
       bootEpoch: () => currentBoot,
-    }) === "dead";
+    });
+    return status === "dead" || unreapedIsGone && procBackend.processExited(identity.pid);
   } catch { return false; }
 }
 
@@ -52,6 +53,9 @@ export type HostTerminationProbe = { terminated: boolean; progress?: HostTermina
 export type HostTerminationInput = { owner: string; identities: readonly ProcessIdentity[]; identitySources?: readonly (readonly ProcessIdentity[])[];
   identitySourceRevision?: string; progress?: HostTerminationProgress; limit?: number;
   parkedRefusalStop?: { binding: IdleStopBinding; delivered: boolean };
+  /** Count an exited process its parent has not reaped as gone. It can run
+      nothing more, so it holds no worker slot (#2967). */
+  unreapedIsGone?: boolean;
   scopeState?: (unit: string) => Promise<string> };
 // The checkpoint token holds bounded dependency evidence, never a registry-wide
 // revision. Weak ownership makes replacing the registry object a refusal too.
@@ -208,7 +212,7 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
         at -= identities.length;
       }
       if (!identity) return unknown;
-      if (!recordedProcessTerminated(identity)) break;
+      if (!recordedProcessTerminated(identity, input.unreapedIsGone)) break;
       next++;
     }
     if (!inputCurrent() || !sourceCurrent()) return unknown;
@@ -247,7 +251,7 @@ export function pipelineStageHostTerminationSourceCurrent(sourceRevision: string
 const workerProgress = new Map<string, HostTerminationProgress>();
 export async function workerTerminationProbe(owner: string,
   probe: (input: HostTerminationInput) => HostTerminationProbe | Promise<HostTerminationProbe>) {
-  const result = await probe({ owner, identities: [], progress: workerProgress.get(owner) });
+  const result = await probe({ owner, identities: [], progress: workerProgress.get(owner), unreapedIsGone: true });
   workerProgress.delete(owner);
   if (!result.terminated && result.progress) {
     if (workerProgress.size >= 512) workerProgress.delete(workerProgress.keys().next().value!);

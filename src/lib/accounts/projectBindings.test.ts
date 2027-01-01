@@ -9,15 +9,17 @@ import {
   accountProjectBindings,
   allowedAccountIdsForProject,
   bindAccountToProject,
+  capacityRefusalOf,
   projectAccountRefusalDetail,
   projectAllowsAccount,
   projectsForAccount,
+  readableAccountRefusal,
   unbindAccountFromProject,
 } from "./projectBindings";
 import { withAccountMutationLockAsync } from "./accountMutation";
 import { BINDINGS_SOURCE, resetAccountCollectionsForTests } from "./accountsStore";
 import { clearAccountFixture, seedAccountSource } from "./accountsStoreFixture";
-import { resetProjectAliasesForTests } from "@/lib/projects/aliases";
+import { persistProjectAliases, recordProjectRemote, resetProjectAliasesForTests } from "@/lib/projects/aliases";
 
 const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "llv-account-project-bindings-"));
 const ORIGINAL_STATE = process.env.LLV_STATE_DIR;
@@ -441,6 +443,44 @@ test("the refusal wording names capacity, the project and the accounts it may us
     "codex",
     BEACON,
   )).toBe(`no allowed codex account is available for project ${BEACON} (project ${BEACON} allows no codex account)`);
+});
+
+test("a refusal names the project, with the short key after the name, and a stored one reads the same", () => {
+  const [named, nameless] = [`repo-${"1".repeat(32)}`, `dir-${"2".repeat(32)}`] as const;
+  recordProjectRemote({ project: named, canonicalRemote: "github.com/example/lantern-shop" });
+  const refusals = [
+    { kind: "not_allowed", accountId: SHARED, allowedAccountIds: [RESERVED] },
+    { kind: "exhausted", resetsAt: null, allowedAccountIds: [RESERVED] },
+    { kind: "unavailable", allowedAccountIds: [] },
+  ] as const;
+  for (const refusal of refusals) {
+    const text = (project: string) => projectAccountRefusalDetail({ ...refusal, allowedAccountIds: [...refusal.allowedAccountIds] }, "codex", project);
+    for (const [project, shown] of [[named, "lantern-shop (repo-11111111)"], [nameless, "Unnamed project (dir-22222222)"]] as const) {
+      expect(text(project)).toBe(text(ATLAS).replaceAll(ATLAS, shown));
+      expect(readableAccountRefusal(text(ATLAS).replaceAll(ATLAS, project))).toBe(text(project));
+      expect(readableAccountRefusal(text(project))).toBe(text(project));
+    }
+  }
+  expect(projectAccountRefusalDetail({ kind: "exhausted", resetsAt: null, allowedAccountIds: [] }, "codex", "legatus:fixture-install")).not.toContain("legatus:");
+  const other = `worktree of project ${named} is missing`;
+  expect(readableAccountRefusal(other)).toBe(other);
+});
+
+test("a capacity refusal is recognised for its own project before and after a rename, and for no other", () => {
+  const opaque = `repo-${"3".repeat(32)}`, other = `repo-${"4".repeat(32)}`, readable = "tide-tables";
+  const rename = (displayName: string) => { for (const project of [opaque, readable]) persistProjectAliases([{ source: project, target: project, displayName }]); };
+  rename("Pier");
+  for (const kind of ["exhausted", "unavailable"] as const) for (const project of [opaque, readable, "legatus:fixture-install"]) for (const allowedAccountIds of [[RESERVED], []]) {
+    const text = projectAccountRefusalDetail(kind === "exhausted" ? { kind, resetsAt: null, allowedAccountIds } : { kind, allowedAccountIds }, "codex", project);
+    const lead = `no allowed codex account ${kind === "exhausted" ? "has capacity" : "is available"} for project `;
+    rename("Quay");
+    expect(capacityRefusalOf(text, kind, "codex", project)).toBe(true);
+    expect(capacityRefusalOf(`${lead}${project} (allowed codex accounts: ${RESERVED})`, kind, "codex", project)).toBe(true);
+    expect(capacityRefusalOf(text, kind, "codex", other)).toBe(false);
+    expect(capacityRefusalOf(text, kind, "claude", project)).toBe(false);
+    expect(capacityRefusalOf(text, kind === "exhausted" ? "unavailable" : "exhausted", "codex", project)).toBe(false);
+    rename("Pier");
+  }
 });
 
 test("fallback binding persists, clears and defaults legacy rows to false", () => {

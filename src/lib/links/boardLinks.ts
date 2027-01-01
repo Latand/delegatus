@@ -8,7 +8,8 @@ import type { SharedProject } from "./state";
     and pushed to the peer store named by `store`, and the linked projects
     whose rows have fully crossed each way. */
 export type TaskCursor = { pull: [number] | [number, string] | null; pushed: [number] | [number, string] | null; pullCovered: string[]; pushCovered: string[]; boardReplayVersion?: number };
-type BoardLink = { key: string; store: string; shared: SharedProject[]; cursor?: TaskCursor; taskWireVersion?: number; titleRepair?: 1; label?: string };
+type SeatCapability = { legatus?: string; remotePermission?: number; confirmedPermission?: number };
+type BoardLink = SeatCapability & { key: string; store: string; shared: SharedProject[]; cursor?: TaskCursor; taskWireVersion?: number; titleRepair?: 1; label?: string };
 const seed = { collection: "board_links", schemaVersion: 1, migrationId: "linked-boards-m1", key: (row: BoardLink) => row.key, loadRecords: (): BoardLink[] => [] };
 const cache = new Map<string, SqliteStateCollection<BoardLink>>();
 
@@ -77,10 +78,10 @@ export function updateRemoteProjects(id: string, list: SharedProject[], store: s
 }
 
 export function dropRemoteProjects(id: string): void {
-  const keys = [`peer:${id}`, `tasks:${id}`];
+  const keys = [`peer:${id}`, `tasks:${id}`, `seat-messages:peer:${id}`, `seat-messages:grant:${id}`];
   const opened = collection(false);
   if (!keys.some((key) => readRow(key, opened))) return;
-  opened!.boundedPatch(4, (tx) => { for (const key of keys) if (tx.get(key)) tx.delete(key); });
+  opened!.boundedPatch(keys.length * 2, (tx) => { for (const key of keys) if (tx.get(key)) tx.delete(key); });
 }
 
 export function readTaskCursor(id: string, store: string): TaskCursor | null {
@@ -110,19 +111,44 @@ export function writeTaskCursor(id: string, store: string, cursor: TaskCursor, p
   });
 }
 
-/** Capability is persisted for MCP reads; idle exchanges change no row. */
-export function peerSeatMessages(key: string): boolean { return readRow(`seat-messages:${key}`)?.taskWireVersion === 1; }
-export function recordSeatMessages(key: string, capable: boolean): void {
-  const rowKey = `seat-messages:${key}`;
-  const prior = readRow(rowKey);
-  if ((prior?.taskWireVersion === 1) === capable && (prior || !capable)) return;
-  collection(true)!.boundedPatch(2, tx => {
-    const held = tx.get(rowKey);
-    if ((held?.taskWireVersion === 1) === capable && (held || !capable)) return;
-    tx.put({ key: rowKey, store: "", shared: [], taskWireVersion: capable ? 1 : 0 });
-  });
+/** Local capability versions, independent of the sm wire envelope. A v1-only
+ * build replaces 2 with 1 on its first seat sync, retiring the generation
+ * just as a remote downgrade does. Idle exchanges keep the same generation. */
+export function seatCapability(key: string): SeatCapability | null {
+  const row = readRow(`seat-messages:${key}`);
+  return row?.taskWireVersion === 2 ? row : row?.taskWireVersion === 1 ? {} : null;
+}
+export function peerSeatMessages(key: string): boolean { return !!seatCapability(key); }
+// Send changes until echoed. Once settled there is no idle payload or write.
+function revision(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : 0;
 }
 
+export function permissionExchange(key: string, local: number, received?: unknown) {
+  const known = seatCapability(key);
+  if (!known?.legatus) return {};
+  const echo = revision(received);
+  return { ...(local && local !== known.confirmedPermission ? { lg: local } : {}), ...(echo ? { lgAck: echo } : {}) };
+}
+
+export function recordSeatMessages(key: string, capable: boolean, legatus = false, remote?: unknown, confirmed?: unknown): void {
+  const rowKey = `seat-messages:${key}`;
+  const version = capable ? legatus ? 2 : 1 : 0;
+  const newer = (value: unknown, prior = 0) => Math.abs(revision(value)) > Math.abs(prior) ? revision(value) : prior;
+  function changed(row: BoardLink | null | undefined) {
+    const remotePermission = newer(remote, row?.remotePermission);
+    const confirmedPermission = newer(confirmed, row?.confirmedPermission);
+    if ((row?.taskWireVersion ?? 0) === version && (version !== 2 ||
+      (remotePermission === (row?.remotePermission ?? 0) && confirmedPermission === (row?.confirmedPermission ?? 0)))) return;
+    return { key: rowKey, store: "", shared: [], taskWireVersion: version,
+      ...(version === 2 ? { legatus: row?.legatus ?? randomUUID(), remotePermission, confirmedPermission } : {}) };
+  }
+  if (!changed(readRow(rowKey))) return;
+  collection(true)!.boundedPatch(2, tx => {
+    const next = changed(tx.get(rowKey));
+    if (next) tx.put(next);
+  });
+}
 
 /** Keep a token-free tombstone so removal remains distinguishable from an
  * unknown machine. Live links win resolution, including after re-pairing. */

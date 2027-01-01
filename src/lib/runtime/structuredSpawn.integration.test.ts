@@ -6331,7 +6331,10 @@ describe.each(["codex", "claude"] as const)("%s structured spawn round trip", (e
     });
     expect(secondKill).toMatchObject({ status: 202, body: { ok: true, structured: true, operationId: secondKillOperationId } });
     await completesWithin(kickStructuredDeliveryQueue(), "structured kill did not complete");
-    await waitFor(() => host.releaseCount === 1);
+    // Host release precedes the journal writes when another drain owns the kills.
+    await waitFor(() => host.releaseCount === 1 && [killOperationId, secondKillOperationId].every(
+      operationId => journal.operationResult(operationId)?.receipt.status === "delivered",
+    ));
 
     expect(hasStructuredDeliveryHost({ engine, sessionId: id })).toBeFalse();
     expect(registry.snapshot().entries[`${engine}:${id}`]).toMatchObject({

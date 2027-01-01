@@ -119,6 +119,16 @@ export function draftOutcome(pipeline: Pipeline, stageId: string, draft: { text:
   return "undelivered";
 }
 
+/** A stop from a menu targets only the running attempt that menu showed. */
+export function runningPauseTarget(pipeline: Pipeline) {
+  const stageId = pipeline.cursor?.stageId;
+  if (!stageId || pipeline.state !== "running" || pipeline.cursor?.state !== "running"
+    || !pipeline.stages.some(stage => stage.id === stageId && stage.kind === "run")) return null;
+  const attempt = latestAttempt(pipeline, stageId);
+  return attempt?.state === "running" && !attempt.suspension && (!attempt.cloud || attempt.cloud.fallback)
+    ? { expectedStageId: stageId, expectedAttempt: attempt.n } : null;
+}
+
 export type PipelineActionKind = "pause" | "resume" | "retry-stage" | "skip-stage" | "close" | "continue-review" | "accept-head" | "retry-merge" | "dismiss";
 
 export interface PipelineActionOption {

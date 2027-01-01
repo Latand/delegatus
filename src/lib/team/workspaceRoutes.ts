@@ -94,6 +94,7 @@ export const WORKSPACE_ROUTES = {
   "/api/links/codes": "owner",
   "/api/links/connect": "owner",
   "/api/links/grants": "owner",
+  "/api/links/owner": "owner",
   "/api/links/peers": "owner",
   "/api/links/peers/[id]": "owner",
   "/api/links/shared": "owner",

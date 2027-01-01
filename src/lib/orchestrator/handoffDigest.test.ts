@@ -20,6 +20,7 @@ import {
   HISTORY_BUDGET_BYTES,
   HISTORY_HEADING,
   identityRedact,
+  linkedRotationText,
   normalizeMarkers,
   productionDigestRuntime,
   splitMandate,
@@ -422,6 +423,140 @@ test("compose drops history first and budgets the complete link with the preview
 
   const refused = composeSuccessorMandate({ project: "proj-a", core: "c".repeat(2_000), history: "a digest", handoff, budgetBytes: 1_000, deliver });
   expect(refused.kind).toBe("too_large");
+});
+
+/* #5490: the header, the history, the note and the table can all move to files.
+   What a successor may do before its designation commits cannot. */
+const PENDING = "Your designation is pending: change nothing until it is committed.";
+
+test("compose links the history before it shortens the header, and keeps the pending designation inline", () => {
+  const handoff = { designation: PENDING, header: ["h".repeat(1_200)], compactHeader: ["short header"], tasks: null, notes: "park the exporter lane" };
+  const compose = (budgetBytes: number, history = "a digest") =>
+    composeSuccessorMandate({ project: "proj-a", core: "core", history, handoff, budgetBytes, deliver: mandate => mandate });
+  const roomy = compose(6_000);
+  if (roomy.kind !== "fits") throw new Error("the whole handoff should fit");
+  expect(roomy).toMatchObject({ historyDropped: false, files: [] });
+  expect(roomy.mandate).toContain(handoff.header[0]!);
+  expect(roomy.mandate).toContain(PENDING);
+
+  // A long history makes enough room by itself, and the full header stays.
+  const long = "d".repeat(1_000);
+  const whole = compose(6_000, long);
+  const linked = compose(whole.bytes - 1, long);
+  if (linked.kind !== "fits") throw new Error("a linked history should fit");
+  expect(linked).toMatchObject({ historyDropped: true, notesTruncatedTo: null, files: [long] });
+  expect(linked.mandate).toContain(seatTextLink(handoffTextPath("proj-a", long)));
+  expect(linked.mandate).toContain(handoff.header[0]!);
+  expect(linked.mandate).toContain(PENDING);
+
+  // A history shorter than its own link does not, so the header is linked too.
+  const short = compose(roomy.bytes - 1);
+  if (short.kind !== "fits") throw new Error("a linked header should fit");
+  expect(short).toMatchObject({ historyDropped: true, notesTruncatedTo: null, files: ["a digest", handoff.header[0]!] });
+  expect(short.mandate).toContain("short header");
+  expect(short.mandate).not.toContain(handoff.header[0]!);
+  expect(short.mandate).toContain(PENDING);
+});
+
+test("compose links a long note under the full header once the history is gone", () => {
+  const handoff = { designation: PENDING, header: ["h".repeat(600)], compactHeader: ["short header"], tasks: null, notes: "n".repeat(1_500) };
+  const compose = (budgetBytes: number, history: string | null) =>
+    composeSuccessorMandate({ project: "proj-a", core: "core", history, handoff, budgetBytes, deliver: mandate => mandate });
+  const full = compose(8_000, null);
+  if (full.kind !== "fits") throw new Error("the whole handoff should fit");
+  expect(compose(full.bytes, null)).toMatchObject({ kind: "fits", notesTruncatedTo: null, bytes: full.bytes, files: [] });
+  for (const history of ["d".repeat(1_000), null]) {
+    const cut = compose(full.bytes - 1, history);
+    if (cut.kind !== "fits") throw new Error("a linked note should fit");
+    expect(cut).toMatchObject({ historyDropped: history !== null, notesTruncatedTo: 256, files: [...(history ? [history] : []), handoff.notes] });
+    expect(cut.mandate).toContain(seatTextLink(handoffTextPath("proj-a", handoff.notes)));
+    expect(cut.mandate).toContain(handoff.header[0]!);
+    expect(cut.mandate).toContain(PENDING);
+  }
+});
+
+test("compose refuses a mandate without notes only when its core alone is too large", () => {
+  const handoff = { designation: PENDING, header: ["h".repeat(1_200)], compactHeader: ["short header"], tasks: null, notes: null };
+  const compose = (budgetBytes: number, history: string | null) =>
+    composeSuccessorMandate({ project: "proj-a", core: "c".repeat(2_000), history, handoff, budgetBytes, deliver: mandate => mandate });
+  const full = compose(8_000, null);
+  if (full.kind !== "fits") throw new Error("the whole handoff should fit");
+  for (const history of ["d".repeat(1_000), null]) {
+    const short = compose(full.bytes - 1, history);
+    if (short.kind !== "fits") throw new Error("a linked header should fit");
+    expect(short.mandate).toContain("short header");
+    expect(short.files).toContain(handoff.header[0]!);
+    expect(short.mandate).toContain(PENDING);
+    expect(compose(2_000, history)).toMatchObject({ kind: "fits", linkedRotation: "link-only" });
+    // The refusal names the core, so its excess is what the caller must cut.
+    expect(compose(1_999, history)).toEqual({ kind: "too_large", bytes: 2_000, budgetBytes: 1_999 });
+  }
+});
+
+test("the pending designation is delivered inline and within budget at every step of the ladder", () => {
+  const handoff = { designation: PENDING, header: ["h".repeat(1_200)], compactHeader: ["short header"], tasks: "t".repeat(900), notes: "n".repeat(1_500) };
+  const roleTable = "r".repeat(2_000);
+  const deliver = (mandate: string, table: string | null): string => table ? `${mandate}\n\n${table}` : mandate;
+  const compose = (budgetBytes: number) =>
+    composeSuccessorMandate({ project: "proj-a", core: "c".repeat(3_000), history: "d".repeat(1_000), handoff, roleTable, budgetBytes, deliver });
+  const full = compose(MAX_STRUCTURED_TEXT_BYTES);
+  if (full.kind !== "fits") throw new Error("the whole handoff should fit");
+  const formats = new Set<string>();
+  for (let budget = full.bytes; budget >= 3_000; budget -= 50) {
+    const composed = compose(budget);
+    if (composed.kind !== "fits") throw new Error(`a core within ${budget} bytes should fit`);
+    const { linkedRotation: format } = composed;
+    formats.add(format ?? "inline");
+    const delivered = format ? linkedRotationText(composed.mandate, format) : deliver(composed.mandate, composed.roleTable);
+    expect(delivered.split(PENDING)).toHaveLength(2);
+    expect(Buffer.byteLength(delivered)).toBe(composed.bytes);
+    expect(composed.bytes).toBeLessThanOrEqual(budget);
+  }
+  expect([...formats]).toEqual(["inline", "with-core", "link-only"]);
+});
+
+/* The three openings a rotation has written, each with what a later handoff may
+   still quote of it. The paragraph names a request that is over by then. */
+const EARLIER_CALL = 'get_orchestrator({"project":"proj-a","designation":"req_earlier"})';
+const EARLIER_RECHECKS = "on pending or unknown ask again every 60 s, 15 times at most; otherwise end your turn.";
+const REPLACING = "You are replacing orchestrator conversation conversation_a for project proj-a. Its session and card remain on the board, linked to yours.";
+const WAITING = {
+  current: `Your designation is pending: conversation_a keeps the seat until yours commits. Change nothing until ${EARLIER_CALL} answers designation.state committed; ${EARLIER_RECHECKS} A later commit wakes you.`,
+  full: `This is pending; it keeps the seat until yours commits. First call ${EARLIER_CALL}: designation.state committed means the seat is yours; ${EARLIER_RECHECKS.replace("unknown ask", "unknown change nothing and ask")} A later commit wakes you.`,
+  short: `You replace conversation_a for proj-a, pending: it keeps the seat until yours commits. Change nothing until ${EARLIER_CALL} answers designation.state committed; ${EARLIER_RECHECKS}`,
+};
+test.each([
+  ["this release's", `${WAITING.current}\n\n${REPLACING}`, REPLACING],
+  ["the first full", `${REPLACING}\n\n${WAITING.full}`, REPLACING],
+  ["the first short", WAITING.short, "You replace conversation_a for proj-a."],
+])("a quoted handoff loses exactly %s pending designation", (_name, opening, kept) => {
+  const rest = `Read them before acting.\n\nNotes from the caller (3 lines):\nIt said:\n\n${Object.values(WAITING).join(" ")}`;
+  const { core, handoffs } = splitMandate(`${opening}\n\n${HANDOFF_HEADING}\n\n${opening}\n\n${rest}`);
+  expect(core).toBe(opening);
+  expect(handoffs).toEqual([`${kept}\n\n${rest}`]);
+
+  // A release that did not take it out quoted it in the history it left behind.
+  const lead = "(verbatim — summarizer timeout)\n\n- Earlier rotation history\nLane 7 waits.";
+  const { history } = splitMandate(`own the board\n\n${HISTORY_HEADING}\n${lead}\n\n- Earlier handoff\n${opening}\n\n${rest}\n\n- Earlier handoff\n${opening}`);
+  expect(history!.replaceAll("- Earlier handoff\n\n", "- Earlier handoff\n")).toBe(`${lead}\n\n- Earlier handoff\n${kept}\n\n${rest}\n\n- Earlier handoff\n${kept}`);
+
+  // Its budget may have ended inside the paragraph. The mark of that cut stays.
+  const cut = `${opening.slice(0, opening.indexOf('"designation"') + 20)} …[truncated]`;
+  const shortened = splitMandate(`own the board\n\n${HISTORY_HEADING}\n${lead}\n\n- Earlier handoff\n${cut}`).history!;
+  expect(shortened).toStartWith(lead);
+  expect(shortened).toEndWith("…[truncated]");
+  expect(shortened).not.toContain("get_orchestrator");
+});
+
+test("a file that carries a whole rotation leaves out the pending designation its launch carries inline", () => {
+  const composed = composeSuccessorMandate({ project: "proj-a", core: "c".repeat(3_000), history: null, budgetBytes: 3_000,
+    handoff: { designation: PENDING, header: [REPLACING], tasks: null, notes: "park the exporter lane" }, deliver: mandate => mandate });
+  if (composed.kind !== "fits") throw new Error("the linked rotation should fit");
+  expect(composed.linkedRotation).toBe("link-only");
+  expect(linkedRotationText(composed.mandate, "link-only")).toContain(PENDING);
+  expect(composed.files).toHaveLength(1);
+  expect(composed.files[0]).toContain(REPLACING);
+  expect(composed.files[0]).not.toContain(PENDING);
 });
 
 /* Invented identity material, one literal per prohibited class, assembled so

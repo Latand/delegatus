@@ -3,38 +3,38 @@ import { orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
 import type { AgentRegistry, RegistryFile } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { isOpaqueProjectKey, projectDisplayName } from "@/lib/displayNames";
+import { isOpaqueProjectKey, projectDisplayName, readableProjectName } from "@/lib/displayNames";
 import { projectAliasSnapshot, recordedProjectRemote } from "@/lib/projects/aliases";
+import { projectNamer, type ProjectNamer } from "@/lib/projects/projectName";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
 
 import { messageOriginConversationId, messageOriginRole, type MessageOrigin } from "./messageOrigin";
 
-/** The names a sender's project can be stamped with, best first: the recorded
- * name, the one its directory gives, the repository's, the readable key. */
-function* projectNames(project: string, info: { project: string; displayName: string } | null): Generator<string> {
-  try {
-    const named = projectAliasSnapshot().displayNames[project];
-    if (named) yield named;
-  } catch { /* use the source cwd or recorded remote */ }
-  if (info?.project === project) yield info.displayName;
-  try {
-    const remote = recordedProjectRemote(project);
-    const name = remote?.replace(/\.git$/, "").split(/[/:]/).at(-1);
-    if (name && name.length <= 120) yield name;
-  } catch { /* the remote is optional presentation evidence */ }
-  if (!isOpaqueProjectKey(project)) yield projectDisplayName(project);
-}
-
-function senderProjectName(project: string | null, cwd?: string | null): string | null {
+function senderProjectName(project: string | null, cwd?: string | null, namer?: ProjectNamer): string | null {
   const info = cwd ? projectInfoFromCwd(cwd) : null;
   if (!project) return info?.displayName ?? null;
-  return projectNames(project, info).next().value ?? null;
+  // The MCP process and the Viewer both derive this label and compare it, so
+  // it leaves out the scan only the Viewer holds.
+  const name = (namer ?? projectNamer({ scan: false })).name(project);
+  if (name && name !== projectDisplayName(project)) return name.slice(0, 120).trim();
+  return info?.project === project ? readableProjectName(info.displayName) ?? name : name;
 }
 
-/** Every name a message from this project may carry. `cwd` is where one of its
- * conversations works. A stored name outlives a rename, so none stands alone. */
-export function senderProjectNames(project: string, cwd?: string | null): string[] {
-  return [...projectNames(project, cwd ? projectInfoFromCwd(cwd) : null)];
+/** Every name a message from this project may carry: the one stamped now, and
+ * those earlier rules took from the alias, the directory, the remote and the
+ * key. `cwd` is where one of its conversations works. A stored name outlives
+ * a rename, so none stands alone. */
+export function senderProjectNames(project: string, cwd?: string | null, namer?: ProjectNamer): string[] {
+  const names = new Set<string>();
+  const add = (source: () => string | null | undefined) => {
+    try { const name = source(); if (name) names.add(name); } catch { /* an unreadable store loses its names and no others */ }
+  };
+  add(() => senderProjectName(project, cwd, namer));
+  add(() => projectAliasSnapshot().displayNames[project]);
+  add(() => { const info = cwd ? projectInfoFromCwd(cwd) : null; return info?.project === project ? info.displayName : null; });
+  add(() => recordedProjectRemote(project)?.replace(/\.git$/, "").split(/[/:]/).at(-1));
+  add(() => isOpaqueProjectKey(project) ? null : projectDisplayName(project));
+  return [...names];
 }
 
 /** Capture the sender while the server still knows its registry identity.

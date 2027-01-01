@@ -5,6 +5,7 @@ import path from "node:path";
 
 import type { FileEntry } from "@/lib/types";
 import { pipelineRoleLookup } from "./roles";
+import { releaseSimulatedWorkers } from "@/lib/state/workerSlots.fixture";
 
 /* Graph slice 1: a started pipeline's graph stays editable. Every port is a
    mock and the state directory is private to this file, so nothing here can
@@ -64,7 +65,7 @@ function harness() {
       const n = spawns.length;
       const run = loadPipelines()[0]?.runs.find((candidate) => candidate.stageId === input.membership.stageId);
       persistedAtSpawn.push(run?.attempts.at(-1) ? structuredClone(run.attempts.at(-1)!) : null);
-      onReserved({ launchId: `launch-${n}`, conversationId: `conversation_stage_${n}`, accountId: "account-a" });
+      await onReserved({ launchId: `launch-${n}`, conversationId: `conversation_stage_${n}`, accountId: "account-a" });
       return { launchId: `launch-${n}`, conversationId: `conversation_stage_${n}`, sessionId: `session-${n}`, transcript: `/codex/stage-${n}.jsonl`, paneId: `%${n}`, accountId: "account-a" };
     },
     paneAgentAlive: async () => true,
@@ -106,8 +107,14 @@ function harness() {
 const stage = (id: string, next: string | null, extra: Record<string, unknown> = {}) =>
   ({ id, kind: "run", role: { roleId: "builder" }, prompt: `Do ${id}`, next, ...extra });
 
-async function started(ports: PipelinePorts, stages: unknown[]): Promise<string> {
+/** Drops the previous case's lane and the worker slots its simulated hosts held. */
+async function freshStore(): Promise<void> {
   savePipelines([]);
+  await releaseSimulatedWorkers();
+}
+
+async function started(ports: PipelinePorts, stages: unknown[]): Promise<string> {
+  await freshStore();
   const created = await createPipelineFromRequest({ task: "Graph slice", spec: "AC", repoDir: "/repo", stages: stages as never, src: "/codex/creator.jsonl", publication: "internal" }, ports);
   if (!created.pipeline) throw new Error(created.error);
   await tickPipelines([], ports); // provision
@@ -132,7 +139,7 @@ test.each([
     stage("publish", null), stage("proto-fix", "critic")];
   let id: string;
   if (draft) {
-    savePipelines([]);
+    await freshStore();
     const created = await createPipelineFromRequest({ task: "Legacy critic", repoDir: "/repo", stages: stages as never,
       src: "/codex/creator.jsonl", publication: "internal", autoStart: false }, h.ports);
     expect(created.error).toBeUndefined();

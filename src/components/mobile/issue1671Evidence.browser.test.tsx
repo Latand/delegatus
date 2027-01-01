@@ -5525,8 +5525,9 @@ browserTest("telegram bot: the phone's setup panel holds its width, controls and
 }, 600_000);
 
 /*
- * The chat row's posting switch: one tap allows a chat with no alias and the
- * server names it, whatever its title; and a rename of an allowed chat followed
+ * The chat row's posting switch: one tap allows a group with no alias and the
+ * server names it, whatever its title; one tap turns a person's open chat off;
+ * and a rename of an allowed chat followed
  * by switching it off is one save. The field's blur between them used to
  * save first, disable the switch, and swallow the tap. Each case must end on
  * the switch's new state after exactly one POST:
@@ -5546,7 +5547,7 @@ browserTest("telegram bot switch: one tap allows a chat without an alias", async
   ];
   const steps = [
     { scene: "typed", title: "Реліз", fill: null, expect: { chatId: "-1000000000505", alias: "", postAllowed: true } },
-    { scene: "chats", title: "Person A", fill: null, expect: { chatId: "700000303", alias: "", postAllowed: true } },
+    { scene: "chats", title: "Person A", fill: null, expect: { chatId: "700000303", alias: "", postAllowed: false } },
     { scene: "chats", title: "Team Reports", fill: "team-weekly", expect: { chatId: "-1000000000101", alias: "team-weekly", postAllowed: false } },
   ] as const;
   try {

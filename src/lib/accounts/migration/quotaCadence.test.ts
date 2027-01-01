@@ -20,6 +20,9 @@ import { effectiveRemaining, quotaFreshMs } from "./quotaPolicy";
 import { accountProjection } from "../accountProjection";
 import { proactiveAccountReserveError } from "../proactiveReserve";
 import { creditGuardBlock } from "../creditGuard";
+import { selectProjectAccount } from "../projectSelection";
+import { turboAccountVerdict } from "@/lib/monitor/turbo";
+import { turboReading } from "@/lib/monitor/turboRuntime";
 import { accountQuotaVerdict, seatQuotaTriggerUsedPercent, selectHeadlessAccount } from "../headlessSelection";
 import { refreshAccountLimits } from "../liveLimits";
 import { QuotaController, claudeQuotaObservation, codexObservationFromProbe, durableQuotaObservation, type QuotaProbePort } from "./quotaController";
@@ -733,6 +736,63 @@ test.each([false, true])("an older Codex fallback counts both misses and preserv
       expect(accountProjection(row, true, f.meter.now).limits.state).toBe(tick === 6 ? "stale" : "fresh");
       expect(accountQuotaVerdict([row], "0", f.meter.now).capacity).toBe(paid ? "exhausted" : tick === 6 ? "unknown" : "available");
     }
+  } finally { f.close(); }
+});
+
+test.each(["old", "missing", "refused"] as const)("paid credits stay unspent while the next reading is %s", async kind => {
+  const f = fixture();
+  f.accounts.splice(1);
+  const accountId = "0";
+  const resetsAt = f.meter.reset / 1000;
+  let attempts = 0;
+  let answer: "paid" | "room" | "missing" | "refused" = "paid";
+  f.probe.probe = async (engine, account, now) => {
+    attempts++;
+    if (answer === "refused") throw new Error("429 Too Many Requests");
+    return { engine, accountId: account.id, observedAt: now, authCheckedAt: now, authenticated: true,
+      provenance: { source: "live", reason: null, staleSince: null },
+      limits: answer === "missing" ? null : { session: null, plan: "pro", capturedAt: now / 1000,
+        weekly: { usedPercent: answer === "paid" ? 99 : 10, resetsAt: answer === "paid" ? resetsAt : now / 1000 + 3600 },
+        credits: { hasCredits: true, balance: "10", unlimited: false, observedAt: now / 1000 } } };
+  };
+  const worker = new QuotaController(f.registry, f.probe, "fixture", () => f.meter.now, undefined, async () => {});
+  const poll = () => worker.tick("codex", undefined, { periodic: true });
+  const own = { id: accountId, authPresent: true }, spare = { id: "spare", authPresent: true };
+  /** Every decision that could start work on the paid account. */
+  const decisions = (registry: AgentRegistry) => {
+    const observations = registry.quotaObservations("codex");
+    const row = observations.find(item => item.accountId === accountId);
+    const now = f.meter.now;
+    const pick = { project: null, engine: "codex" as const, observations, bindings: [], now, preferredId: accountId };
+    return {
+      verdict: accountQuotaVerdict(observations, accountId, now).capacity,
+      alone: selectProjectAccount({ ...pick, accounts: [own] }).kind,
+      withSpare: selectProjectAccount({ ...pick, accounts: [own, spare] }),
+      pinned: selectProjectAccount({ ...pick, accounts: [own, spare], requestedId: accountId, requestedChoice: "explicit" }).kind,
+      proactive: proactiveAccountReserveError(accountId, null, row, now) === null,
+      turbo: turboAccountVerdict(null, accountId, turboReading(row, now), now).verdict,
+    };
+  };
+  const stopped = { verdict: "exhausted", alone: "exhausted", withSpare: { kind: "available", accountId: "spare" },
+    pinned: "exhausted", proactive: false, turbo: "hold" };
+  try {
+    await poll();
+    expect(decisions(f.registry)).toEqual(stopped as ReturnType<typeof decisions>);
+    // Two misses, then a day in which the named reset passes as well.
+    for (const tick of [3, 6, 24 * 60]) {
+      f.meter.now = start + tick * minute;
+      if (kind !== "old") { answer = kind; await poll(); }
+      expect(decisions(f.registry)).toEqual(stopped as ReturnType<typeof decisions>);
+    }
+    expect(attempts).toBe(kind === "old" ? 1 : 4);
+    // The stop is stored, so a new process finds it too.
+    const reopened = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+    try { expect(decisions(reopened)).toEqual(stopped as ReturnType<typeof decisions>); } finally { reopened.close(); }
+    // Only a new reading with room left ends it.
+    f.meter.now += 30 * minute;
+    answer = "room";
+    await poll();
+    expect(decisions(f.registry)).toMatchObject({ verdict: "available", alone: "available", pinned: "available", turbo: "raise" });
   } finally { f.close(); }
 });
 

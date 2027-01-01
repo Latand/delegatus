@@ -17,6 +17,8 @@ import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipa
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { agentSeatWriteRefusal } from "@/lib/orchestrator/seatAuthority";
+import { seatMutationRefusal } from "@/lib/orchestrator/seatMutationGate";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type Context = { params?: Promise<Record<string, string>> };
@@ -374,6 +376,8 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
 ): F {
   const invoke = handler as unknown as (...args: unknown[]) => Response | Promise<Response>;
   const wrapped = (request: Request, ...args: unknown[]): Response | Promise<Response> => {
+    const replaced = seatMutationRefusal(request, route, agentSeatWriteRefusal);
+    if (replaced) return replaced;
     let scope: Scope | null;
     let agent = false;
     try { scope = requestWorkspaceScope(request, onCaller && (() => { agent = true; })); }

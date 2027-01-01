@@ -20,6 +20,7 @@ import { waitForStateLock } from "@/lib/state/lockWait";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
+import { readOnlyRoleProfile } from "@/lib/agent/readOnlyRole";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
 import type { MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
@@ -96,7 +97,7 @@ import { sendReceiptFor } from "./sendSettlement";
 import { structuredContentDigest } from "./structuredContent";
 import { STRUCTURED_DELIVERY_TIMING } from "./structuredDeliveryQueue";
 import { delegatusOriginForRecipient } from "./agentMessageAuthor";
-import { claudeHostLaunchPaths, materializeOwnedStructuredHostAccess, tempOwnerForConversation, recoverPendingStructuredSpawns, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "./structuredSpawn";
+import { claudeHostLaunchPaths, materializeOwnedStructuredHostAccess, tempOwnerForConversation, recoverPendingStructuredSpawns, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost, assertReadOnlyRoleSandbox } from "./structuredSpawn";
 import { backgroundWorkAwaitedAtCut, conversationTurnLiveness, engineRecordSince, hostTurnReading, readTranscriptEvidence, restartCutDecision, transcriptCutEvidenceFromRecords, transcriptEvidenceFromRecords, type EngineRecordState, type TranscriptCutEvidence, type TranscriptEventKind, type TurnLivenessDependencies } from "./liveness";
 import { drainRuntimeEventSyncs, hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } from "./eventStore";
 import type { CutIdentity } from "@/lib/selfUpdate/protectedWorkInventory";
@@ -231,11 +232,8 @@ interface DeferredStructuredStartup {
   conversationIds: ReadonlySet<string>;
   fencedReceipts: number;
   /** Rows held for their restart cut evidence, by the stamp last seen. */
-  held: Map<string, RestartCutStamp>;
+  held: Map<string, RestartCutStamp & { cap?: "pending" | "admitted" }>;
   retryHostKeys: ReadonlySet<string>;
-  /** The delay reached its cap with nothing moving, and pending work was
-      admitted to the held rows once. */
-  capAdmitted: boolean;
   message: string;
   delayMs: number;
   /** A row retry may add evidence while this re-probe is already scheduled. */
@@ -2470,8 +2468,14 @@ export async function structuredStartupSignals(
     let read = witness && (witness.generation !== null || client.readSession)
       ? await readCheckpointedStartupRuntime(client, selectedIds, witness, checkpoint, options?.onProgress) : undefined;
     if (read === null) continue;
-    const effects = await readStartupRuntimeEffects(client, witness, checkpoint);
-    const operations = await startupOperations(client, witness, checkpoint);
+    // Delivery can advance the queue on every session scan. Adoption rechecks
+    // session stamps per candidate, so only the host generation must still
+    // match when we sample the queue for the effects and receipt pages.
+    const queueWitness = options?.adoption && read && witness?.generation != null
+      ? await startupRuntimeWitness(client) : witness;
+    if (queueWitness?.generation !== witness?.generation) continue;
+    const effects = await readStartupRuntimeEffects(client, queueWitness, checkpoint);
+    const operations = await startupOperations(client, queueWitness, checkpoint);
     if (!operations) continue;
     const { pendingOperations, predecessorOperations } = operations;
     const workConversationIds = new Set(effects.pending);
@@ -2485,8 +2489,8 @@ export async function structuredStartupSignals(
     // Only now is the selection complete. The first read on a retry
     // must keep sessions found through pending work on the previous pass.
     pruneStartupSessions(checkpoint, ids);
-    if (read && witness && workIds.length) {
-      read = await readCheckpointedStartupRuntime(client, ids, witness, checkpoint, options?.onProgress);
+    if (read && queueWitness && workIds.length) {
+      read = await readCheckpointedStartupRuntime(client, ids, queueWitness, checkpoint, options?.onProgress);
       if (read === null) continue;
     }
     const runtime = read ?? await readStartupRuntime(client, ids);
@@ -2500,7 +2504,7 @@ export async function structuredStartupSignals(
       return proof === undefined || (proof !== null && proof.changes.every(change => change.collection === "memberships"));
     };
     const evidenceIsCurrent = async () =>
-      (!witness || await startupRuntimeReadIsCurrent(client, witness, read?.stamps ?? new Map(), true))
+      (!queueWitness || await startupRuntimeReadIsCurrent(client, queueWitness, read?.stamps ?? new Map(), true))
         && (predecessorOperations === null || startupPendingOperationSetDigest(readStartupPendingOperationSet()) === predecessorOperations)
         && identitiesCurrent();
     // Adoption validates at candidate selection below. Requiring a quiet
@@ -2510,23 +2514,23 @@ export async function structuredStartupSignals(
     const canonical = (id: string) => resolveConversationAlias(selected, id as ViewerConversationId);
     const changedForAdoption = async (candidates: ReadonlySet<string>) => {
       const changed = new Set<string>();
-      if (!witness || !read || witness.generation === null) {
+      if (!queueWitness || !read || queueWitness.generation === null) {
         if (!await evidenceIsCurrent()) return new Set(candidates);
         return changed;
       }
       const keys = [...read.stamps.keys()].filter(id => candidates.has(canonical(id)));
-      let latest = witness;
+      let latest = queueWitness;
       for (let offset = 0; offset < Math.max(1, keys.length); offset += STARTUP_SESSION_VERSION_BATCH) {
         const batch = keys.slice(offset, offset + STARTUP_SESSION_VERSION_BATCH);
         const page = await client.startupSessionEvidence!(batch, startupRuntimeReadOptions());
         assertStartupReadActive();
-        if (!page || page.generation !== witness.generation) return new Set(candidates);
+        if (!page || page.generation !== queueWitness.generation) return new Set(candidates);
         latest = page;
         for (const [index, id] of batch.entries()) {
           if (read.stamps.get(id) !== page.sessions[index]) changed.add(canonical(id));
         }
       }
-      if (latest.effectsVersion !== witness.effectsVersion || predecessorOperations !== null) {
+      if (latest.effectsVersion !== queueWitness.effectsVersion || predecessorOperations !== null) {
         const currentEffects = await readStartupRuntimeEffects(client, latest, checkpoint);
         const current = await startupOperations(client, latest, checkpoint);
         if (!current) return new Set([...candidates, ...[...read.stamps.keys()].map(canonical)]);
@@ -2553,7 +2557,7 @@ export async function structuredStartupSignals(
       pendingOperationConversationIds,
       pendingCodexContinuationConversationIds: new Set([...effects.continuations].map(canonical)),
       admittedMessages,
-      ...(witness ? { evidenceIsCurrent, changedForAdoption } : {}),
+      ...(queueWitness ? { evidenceIsCurrent, changedForAdoption } : {}),
     };
   }
 }
@@ -3240,6 +3244,7 @@ export async function claudeStartupHostOptions(
   identity?: ReturnType<typeof memoryStartIdentity>,
   tempOwner?: Parameters<typeof materializeOwnedStructuredHostAccess>[3],
 ) {
+  entry = { ...entry, launchProfile: readOnlyRoleProfile(agentRole, "claude", entry.launchProfile) };
   const access = await materializeOwnedStructuredHostAccess(
     structuredHostAccessPolicy(entry.launchProfile),
     { ...withoutUnsupportedApiCredentials(owner?.env ?? startupEnvironment),
@@ -3529,7 +3534,7 @@ function startStructuredHostPass(
   resumeDeferred: ReadonlySet<string> | null = null,
   /** The re-probe of rows held for their restart cut evidence reached its
       cap: pending work may adopt them. */
-  admitHeldPendingWork = false,
+  admitHeldPendingWork: ReadonlyMap<string, RestartCutStamp> | null = null,
   rowRetry = false,
 ): Promise<AdoptedStructuredHost[]> {
   dependencies.assertActive?.();
@@ -3537,10 +3542,14 @@ function startStructuredHostPass(
   const state = startupPassState(registry);
   const fullStartup = resumeDeferred === null;
   if (state.pending) {
-    if (rowRetry || (fullStartup && state.pendingScope === "rows")) {
-      return state.pending.catch(() => {}).then(() => startStructuredHostPass(dependencies, resumeDeferred, admitHeldPendingWork, rowRetry));
-    }
-    return state.pending;
+    if (fullStartup && state.pendingScope === "full") return state.pending;
+    // A re-probe owns the deferral's only timer. Wait for the other pass,
+    // then resume only if it left this deferral in place.
+    const probe = resumeDeferred && !rowRetry ? deferredStartup : null;
+    return state.pending.catch(() => {}).then(() => {
+      if (probe && (dependencies.signal?.aborted || deferredStartup !== probe)) return [];
+      return startStructuredHostPass(dependencies, probe ? new Set(probe.hostKeys) : resumeDeferred, admitHeldPendingWork, rowRetry);
+    });
   }
   const current = state;
   current.pendingScope = fullStartup ? "full" : "rows";
@@ -3548,6 +3557,7 @@ function startStructuredHostPass(
   current.recipientDependencies = dependencies;
   // Install before the generation read, which can itself await a host on Windows.
   current.pending = Promise.resolve().then(async () => {
+    dependencies.signal?.throwIfAborted();
     const budget = { signal: dependencies.signal, assertActive: dependencies.assertActive, deadline: performance.now() + STRUCTURED_STARTUP_PASS_DEADLINE_MS };
     const client = dependencies.client === undefined ? runtimeHostClient() : dependencies.client;
     const generation = await client?.startupGeneration?.() ?? null;
@@ -3577,10 +3587,12 @@ function startStructuredHostPass(
     }
     const readBefore = checkpoint ? startupCheckpointReads(checkpoint) : null;
     const hosts = await startupReadBudget.run(budget, () => withViewerOperation(isolatedRowRetry ? "runtime.startup-row" : "runtime.startup", async () => {
+      // A successor can adopt queued work outside the retry. Recognize all
+      // unretained rows before that work can enter adoption.
       const retained = replaced ? new Set(current.ready!.map(item => sessionKeyId(item.key))) : null;
       const work: StartupWorkKeys = new Set(resumeDeferred ?? []);
       return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
-        adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
+        adoptStructuredHostsPass({ ...dependencies, registry, client }, replaced ? null : resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
     })).catch((error: unknown) => {
       /* A pass that ran out of budget keeps what it read in the checkpoint.
          When this attempt added to it, the next attempt continues from there
@@ -3650,7 +3662,7 @@ class StartupRowRetryJob {
         await rowRetries.clear(this.key, retryActive);
         return;
       }
-      await startStructuredHostPass(this.retryDependencies, new Set([this.key]), false, true);
+      await startStructuredHostPass(this.retryDependencies, new Set([this.key]), null, true);
     } catch (error) {
       try {
         releaseActive();
@@ -3677,7 +3689,7 @@ class StartupRowRetryJob {
 async function adoptStructuredHostsPass(
   dependencies: StructuredStartupDependencies,
   resumeDeferred: ReadonlySet<string> | null = null,
-  admitHeldPendingWork = false,
+  admitHeldPendingWork: ReadonlyMap<string, RestartCutStamp> | null = null,
   rowRetry = false,
   retryDependencies = dependencies,
   checkpoint: StartupPassCheckpoint | undefined,
@@ -3892,8 +3904,15 @@ async function adoptStructuredHostsPass(
   }
   /* A queued message's on-demand recovery waits for these rows as well, until
      the re-probe decides them or reaches its cap. */
-  for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
   const stamps = recognition.stamps;
+  const admitsPendingWork = (entry: AgentRegistryEntry | undefined) => {
+    if (!entry || !admitHeldPendingWork) return false;
+    const key = sessionKeyId(entry.key);
+    const stamp = stamps.get(key);
+    return stamp !== undefined && admitHeldPendingWork.get(key)?.value === stamp.value
+      && currentRestartCutStamp(stamp, entry) === stamp.value;
+  };
+  for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitsPendingWork(recoveryBoundarySnapshot.entries[key]) });
   const nameUnresolvedRow = (key: string) => {
     const entry = recoveryBoundarySnapshot.entries[key];
     const conversation = registryConversationsForEntryKey(recoveryBoundarySnapshot, key).find(row =>
@@ -3947,7 +3966,7 @@ async function adoptStructuredHostsPass(
     console.error("[structured hosts] restart cut evidence moved after it was decided; holding the row", { key });
     withdrawMovedProposals(key, stamp);
     heldHostKeys.add(key);
-    holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
+    holdRestartCutRow(key);
     nameUnresolvedRow(key);
     return true;
   };
@@ -4169,7 +4188,7 @@ async function adoptStructuredHostsPass(
         /* The stamp is compared before the claim and again on the claimed
            row, where nothing can write the evidence any more. Once the
            re-probe has reached its cap, pending work takes a held row. */
-        && (!evidenceMoved(entry) || (admitHeldPendingWork && eligible.pendingWork(entry)))
+        && (!evidenceMoved(entry) || (admitsPendingWork(entry) && eligible.pendingWork(entry)))
         && eligible(entry);
     };
     const workerHeld = (entry: AgentRegistryEntry) => {
@@ -4410,13 +4429,13 @@ async function adoptStructuredHostsPass(
         const seatMembership = memberships?.find(row => row.kind === "orchestrator" && row.role === memoryRole) ?? null;
         const seatProject = seatMembership?.containerId ?? null;
         const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? entry.launchProfile?.project;
-        const launchProfile = roleMemoryProfileForIdentity(
+        const launchProfile = readOnlyRoleProfile(conversation?.agentRole, "codex", roleMemoryProfileForIdentity(
           entry.launchProfile,
           memoryRole,
           memoryProject,
           Boolean(seatMembership && seatMembership.containerId === memoryProject),
           storedOperatorRoot(conversation, memberships),
-        ) ?? undefined;
+        )) ?? undefined;
         const owner = resolveCodexOwner(entry);
         const omitSkillsInstructions = launchProfile?.omitSkillsInstructions === true || sessionOriginFor(conversation) === "delegated";
         const stageEnvironment = { ...startupEnvironment, ...await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd) };
@@ -4474,6 +4493,9 @@ async function adoptStructuredHostsPass(
           await prepareDiskCleanerHost({ engine: "codex", receipt: cleanerReceipt, spec: { cwd: entry.cwd, launchProfile }, registry }, access, options, cleanerReceipt);
           assertActive();
         }
+        try { await assertReadOnlyRoleSandbox(access, options); }
+        catch (error) { access.cleanup(); throw error; }
+        assertActive();
         return options;
       },
       startupEnvironment,
@@ -4979,13 +5001,20 @@ function rememberDeferredStructuredStartup(
   conversationIds: ReadonlySet<string>,
   fencedReceipts: number,
   held: Map<string, RestartCutStamp>,
-  capAdmitted: boolean,
+  admitted: ReadonlyMap<string, RestartCutStamp> | null,
   retryHostKeys: ReadonlySet<string>,
   preserveExisting = false,
 ): void {
   const previous = deferredStartup;
   const mergePrevious = preserveExisting && previous !== null;
-  const mergedHeld = mergePrevious ? new Map([...previous.held, ...held]) : held;
+  const mergedHeld: DeferredStructuredStartup["held"] = mergePrevious ? new Map([...previous.held, ...held]) : held;
+  // A full pass can replace a waiting cap probe. Only unchanged rows keep
+  // their admission, even when other rows restart the shared backoff.
+  for (const [key, stamp] of mergedHeld) {
+    const prior = previous?.held.get(key);
+    if (admitted?.get(key)?.value === stamp.value) stamp.cap = "admitted";
+    else if (prior?.value === stamp.value) stamp.cap = prior.cap;
+  }
   const mergedConversationIds = mergePrevious
     ? new Set([...previous.conversationIds, ...conversationIds]) : new Set(conversationIds);
   const mergedRetryHostKeys = mergePrevious
@@ -5021,7 +5050,7 @@ function rememberDeferredStructuredStartup(
   const state: DeferredStructuredStartup = mergePrevious ? previous : {
     hostKeys, pipelineHostKeys: mergedPipelineHostKeys, conversationIds: mergedConversationIds, fencedReceipts: mergedFencedReceipts,
     held: mergedHeld, retryHostKeys: mergedRetryHostKeys,
-    capAdmitted: capAdmitted || (sameEvidence && previous?.capAdmitted === true), message, delayMs,
+    message, delayMs,
   };
   if (mergePrevious) {
     state.hostKeys = hostKeys;
@@ -5030,16 +5059,19 @@ function rememberDeferredStructuredStartup(
     state.fencedReceipts = mergedFencedReceipts;
     state.held = mergedHeld;
     state.retryHostKeys = mergedRetryHostKeys;
-    state.capAdmitted = capAdmitted || previous.capAdmitted;
     state.message = message;
   }
   deferredStartup = state;
   /* Past the cap, pending work takes a row that still cannot be decided, on
      demand as well as in a pass. Automatic stage recovery still waits for
      the evidence to be resolved. */
-  if (!mergePrevious) setRestartCutHeldRows(mergedHeld.keys(), { admitPendingWork: state.capAdmitted });
+  if (!mergePrevious) {
+    setRestartCutHeldRows(mergedHeld.keys(), { admitPendingWork: true });
+    for (const [key, stamp] of mergedHeld) if (stamp.cap !== "admitted") holdRestartCutRow(key);
+  }
   if (!sameEvidence) console.error(`[structured hosts] ${message}; re-probing the evidence`, { hosts: hostKeys, nextProbeMs: state.delayMs });
-  if (!mergePrevious || !state.probeScheduled) scheduleDeferredStartupReprobe(dependencies, registry, state);
+  // A merged deferral already has a timer or a re-probe in flight.
+  if (!mergePrevious) scheduleDeferredStartupReprobe(dependencies, registry, state);
 }
 
 const orphanFollowUps = new WeakMap<AgentRegistry, Set<string>>();
@@ -5157,12 +5189,12 @@ function scheduleDeferredStartupReprobe(
   registry: AgentRegistry,
   state: DeferredStructuredStartup,
 ): void {
-  if (state.probeScheduled) return;
+  if (dependencies.signal?.aborted || state.probeScheduled) return;
   state.probeScheduled = true;
   const schedule = scheduleOutsidePass(dependencies);
   const probe = () => {
     /* A later pass replaced this deferral; its own timer carries it. */
-    if (deferredStartup !== state) return;
+    if (dependencies.signal?.aborted || deferredStartup !== state) return;
     state.probeScheduled = false;
     try { dependencies.assertActive?.(); } catch { return; }
     return reprobeDeferredStructuredStartup(dependencies, registry, state);
@@ -5214,7 +5246,7 @@ async function probeHeldRestartCutRows(
     const value = entry ? currentRestartCutStamp(stamp, entry) : "gone";
     if (value === stamp.value) continue;
     moved = true;
-    state.held.set(key, { ...stamp, value });
+    state.held.set(key, { ...stamp, value, cap: undefined });
   }
   const heldPaths = new Set([...state.held.values()].map((stamp) => stamp.path));
   const heldConversationIds = new Set<string>();
@@ -5248,6 +5280,10 @@ async function reprobeDeferredStructuredStartup(
   registry: AgentRegistry,
   state: DeferredStructuredStartup,
 ): Promise<void> {
+  // A full pass can replace this probe during either evidence read. Mark
+  // only the rows due now. A changed stamp loses its pending admission.
+  const atCap = state.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS;
+  if (atCap) for (const stamp of state.held.values()) stamp.cap ??= "pending";
   let unchanged = true;
   try {
     if (state.conversationIds.size > 0 || state.fencedReceipts > 0) {
@@ -5270,10 +5306,10 @@ async function reprobeDeferredStructuredStartup(
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    if (deferredStartup !== state) return;
   }
-  const atCap = state.held.size > 0 && !held.moved && state.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS;
-  const admitPendingWork = atCap && (!state.capAdmitted || held.queuedDelivery);
+  if (dependencies.signal?.aborted || deferredStartup !== state) return;
+  const admitPendingWork = [...state.held.values()].some(stamp =>
+    stamp.cap === "pending" || (stamp.cap === "admitted" && atCap && held.queuedDelivery));
   if (unchanged && !held.decidable && !admitPendingWork && state.retryHostKeys.size === 0) {
     state.delayMs = held.moved
       ? DEFERRED_STARTUP_REPROBE_INITIAL_MS
@@ -5282,8 +5318,10 @@ async function reprobeDeferredStructuredStartup(
     return;
   }
   try {
-    await startStructuredHostPass(dependencies, new Set(state.hostKeys), atCap);
+    const capped = new Map([...state.held].filter(([, stamp]) => stamp.cap));
+    await startStructuredHostPass(dependencies, new Set(state.hostKeys), capped);
   } catch (error) {
+    if (dependencies.signal?.aborted) return;
     console.error("[structured hosts] deferred adoption pass failed; re-probing", {
       error: error instanceof Error ? error.message : String(error),
     });

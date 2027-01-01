@@ -1625,7 +1625,7 @@ async function parkedReviewStage(h: ReturnType<typeof harness>): Promise<void> {
 
 async function stagedRecoveryHarness(
   mode: "timeout" | "reset" | "busy" | "503" | "uncertain" | "turn-started" | "absent" | "permanent" | "held" = "timeout",
-  options: { hostProcess?: { pid: number; startIdentity: string | null }; nativeTranscript?: boolean; startedAt?: number } = {},
+  options: { hostProcess?: { pid: number; startIdentity: string | null }; hostScope?: { unit: string; bootEpoch: string }; nativeTranscript?: boolean; startedAt?: number } = {},
 ) {
   const h = harness();
   let clock = options.startedAt ?? Date.now();
@@ -1698,7 +1698,8 @@ async function stagedRecoveryHarness(
       now: () => clock,
       bindHost: async (store, key, _host, owner, epoch) => {
         const entry = store.readOnlySnapshot().entries[`codex:${key.sessionId}`]!;
-        store.setStructuredHostClaimed(key, { ...entry.structuredHost!, process: options.hostProcess ?? { pid: process.pid, startIdentity: "fixture" } }, "live", owner, epoch);
+        store.setStructuredHostClaimed(key, { ...entry.structuredHost!, process: options.hostProcess ?? { pid: process.pid, startIdentity: "fixture" },
+          ...(options.hostScope ? { scope: options.hostScope } : {}) }, "live", owner, epoch);
         return () => {};
       },
       publishHost: async () => { await client.producerCursor("codex-app-server", "test:"); return async () => {}; },

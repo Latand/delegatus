@@ -1006,6 +1006,16 @@ function readOccurrenceTombstones(cardId: string): readonly PersistedOccurrenceT
   }
 }
 
+/** The transcript can arrive late even after the outbox entry aged out.
+ * Only use this time for an independently identified submission. */
+export function retiredSubmissionTimes(cardId: string): ReadonlyMap<string, number> {
+  const times = new Map<string, number>();
+  for (const entry of readOccurrenceTombstones(cardId)) {
+    if (!entry.launchOwned && Number.isFinite(entry.at)) times.set(entry.id, entry.at);
+  }
+  return times;
+}
+
 function persistOccurrenceTombstones(
   cardId: string,
   tombstones: readonly PersistedOccurrenceTombstone[],

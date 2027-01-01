@@ -1,5 +1,6 @@
 import { afterAll, afterEach, expect, mock, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
@@ -101,9 +102,14 @@ async function renderFocus(files: FileEntry[], focus: string, onSelect: (file: F
       onDraftSpawned={() => undefined}
     />
   );
-  flushSync(() => rootInstance.render(view));
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  flushSync(() => rootInstance.render(view));
+  const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const previous = env.IS_REACT_ACT_ENVIRONMENT;
+  env.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    await act(async () => { rootInstance.render(view); });
+  } finally {
+    env.IS_REACT_ACT_ENVIRONMENT = previous;
+  }
   return host as unknown as HTMLElement;
 }
 

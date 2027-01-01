@@ -13,6 +13,7 @@ import {
 } from "@/lib/team/contract";
 import { askReader, readerOvertaken } from "@/lib/client/readerEvidence";
 import { filesAuthorityStamp, workspacesAuthority } from "@/lib/filesAuthority";
+import { getLocale } from "@/lib/i18n";
 
 import { teamRequest } from "./ui";
 import { ALL_WORKSPACES, UNASSIGNED_WORKSPACE, createdLocally, deletedLocally, placedLocally, updatedLocally, type CurrentWorkspace, type TeamWorkspaces } from "./workspaceFilter";
@@ -88,7 +89,7 @@ export function refreshWorkspaces(): Promise<void> {
     do {
       again = false;
       const asked = askReader();
-      const answer = await teamRequest<unknown>(`/api/team/workspaces${catalogSubscribers > 0 ? "?catalog=1" : ""}`);
+      const answer = await teamRequest<unknown>(`/api/team/workspaces${catalogSubscribers > 0 ? `?catalog=1&locale=${getLocale()}` : ""}`);
       if (!answer.ok || !usableWorkspaces(answer.body)) continue;
       if (workspacesOvertaken(answer.body, asked)) {
         again = true;

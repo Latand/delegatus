@@ -5,6 +5,8 @@ import path from "node:path";
 
 import { NextRequest, type NextResponse } from "next/server";
 
+import { closeAgentRegistryForTests } from "@/lib/agent/registry";
+import { resetFilesRouteCacheForTests } from "@/lib/scanner/scanCache";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import * as createByName from "@/lib/projects/createByName";
 import { createManualProject, projectCurationSnapshot } from "@/lib/projects/curation";
@@ -47,6 +49,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  closeAgentRegistryForTests();
+  resetFilesRouteCacheForTests();
   resetTeamStoreForTests();
   process.env.LLV_STATE_DIR = previousStateDir;
   fs.rmSync(stateDir, { recursive: true, force: true });
@@ -356,6 +360,29 @@ describe("creating a project by name in a team", () => {
     expect(body).toMatchObject({ root: folder, workspaceId: W1 });
     expect(placedIn(body.project)).toBe(W1);
   });
+
+  for (const [label, workspaceId] of [["same", W1], ["different", W2], ["unassigned", null]] as const) {
+    test("reusing a removed folder checks placement before registration: " + label, async () => {
+      const { GET } = await import("../conversations/route");
+      join();
+      const { POST: remove } = await import("../log/project-delete/route");
+      const folder = path.join(parent, "garden");
+      const input = { name: "Garden", root: folder, workspaceId: W1, createRoot: true };
+      const first = await post(ownerCookie, input);
+      expect(first.status).toBe(200);
+      const { project } = await first.json() as { project: string };
+      fs.writeFileSync(path.join(folder, "notes"), "keep");
+      const preview = await GET(call("/api/conversations?deletion=1&project=" + project, { cookie: ownerCookie }));
+      const { revision } = await preview.json();
+      expect((await remove(call("/api/log/project-delete", { cookie: ownerCookie, body: { project, paths: [], revision } }))).status).toBe(200);
+      expect(placedIn(project)).toBe(W1);
+      const result = await post(ownerCookie, { ...input, workspaceId });
+      expect(result.status).toBe(workspaceId === W1 ? 200 : 403);
+      expect(projectCurationSnapshot().manualProjects).toHaveLength(workspaceId === W1 ? 1 : 0);
+      expect(placedIn(project)).toBe(W1);
+      expect(fs.readFileSync(path.join(folder, "notes"), "utf8")).toBe("keep");
+    });
+  }
 
   test("the owner naming a workspace that does not exist creates nothing", async () => {
     expect((await post(ownerCookie, { name: "Nowhere", workspaceId: `w_${"c".repeat(32)}` })).status).toBe(403);

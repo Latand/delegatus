@@ -2,6 +2,7 @@ import { isWorkerGrant, isWorkerHold, type WorkerGrant, type WorkerHold } from "
 import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
 import { RECENT_LAUNCH_MS } from "@/lib/accounts/migration/quotaPolicy";
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
+import { copyWindows } from "@/lib/decisions/operatorWords";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { proveSetupExit, validSetupScope, type SetupExitProof, type SetupScope } from "./setupTreeProof";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
@@ -110,6 +111,7 @@ import {
   staleUndeliverableHeldDeliveryIds, uncertainDeliveryPastGrace, type AccountLivenessOptions,
 } from "./accountLiveness";
 import { loadSpawnNestingPolicy } from "./nestingPolicy";
+import { readOnlyRoleProfile } from "./readOnlyRole";
 import {
   SpawnAdmissionError,
   isSpawnDeniedRole,
@@ -211,6 +213,10 @@ export interface TmuxHostEvidence {
 }
 
 export interface StructuredHostColumns {
+  /** Stable launcher installation identity, retained around a launcher restart. */
+  installId?: string;
+  /** Detached transport helpers whose lifetime follows the native host. */
+  supportProcesses?: readonly ProcessIdentity[];
   viewerMcp?: ViewerMcpObservation;
   exitProcess?: ProcessIdentity;
   signalDomain?: AgentSignalDomain;
@@ -979,6 +985,8 @@ export interface RegistryConversation {
    * a conversation this build created answers for itself.
    */
   deliveryEvidenceTracked: boolean;
+  /** Earliest relay time per five-word fingerprint, independent of surviving sends. */
+  retiredAgentPhrases?: RetiredAgentPhrases;
   createdAt: string;
   updatedAt: string;
 }
@@ -1018,6 +1026,9 @@ export interface DeliveryOperationOwner {
       after the reservation is compacted or a successor is committed. */
   targetGenerationId?: string | null;
   evidenceText?: string | null;
+  /** Five-word sequences this message shares with earlier, retired relays.
+   * Null means the bounded comparison was inconclusive. */
+  retiredAgentWords?: string[] | null;
   evidenceImageCount?: number;
   createdAt: string;
   /** The reservation order within this recipient, retained after compaction. */
@@ -3489,6 +3500,8 @@ function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
   }
   return {
     kind: host.kind,
+    ...(typeof host.installId === "string" && /^[a-f0-9]{16}$/.test(host.installId) ? { installId: host.installId } : {}),
+    ...(host.supportProcesses?.length ? { supportProcesses: normalizeStructuredTerminationSurvivors(host.supportProcesses) } : {}),
     ...(host.viewerMcp !== undefined ? { viewerMcp: normalizeViewerMcpObservation(host.viewerMcp) } : {}),
     ...(host.exitProcess ? { exitProcess: host.exitProcess } : {}),
     ...(signalDomain ? { signalDomain } : {}),
@@ -3894,6 +3907,7 @@ function normalizeConversation(value: RegistryConversation, policy?: McpGrantPol
        absence is the answer rather than a gap to fill in: nothing about the
        file it came from says its notes were ever written. */
     deliveryEvidenceTracked: (value as Partial<RegistryConversation>).deliveryEvidenceTracked === true,
+    ...(value.retiredAgentPhrases === undefined ? {} : { retiredAgentPhrases: normalizeRetiredPhrases(value.retiredAgentPhrases) }),
   };
 }
 
@@ -4673,6 +4687,10 @@ function normalizeDeliveryOperationOwners(
         targetGenerationId: typeof owner.targetGenerationId === "string"
           ? owner.targetGenerationId
           : referencedDelivery?.generationId ?? settledDelivery?.generationId ?? null,
+        ...(owner.retiredAgentWords === undefined ? {} : {
+          retiredAgentWords: Array.isArray(owner.retiredAgentWords) && owner.retiredAgentWords.every(word => typeof word === "string")
+            ? owner.retiredAgentWords : null,
+        }),
         evidenceText: typeof owner.evidenceText === "string"
           ? owner.evidenceText
           : referencedDelivery?.text ?? settledDelivery?.text ?? null,
@@ -4743,7 +4761,12 @@ function normalizeDeliveryOperationOwners(
   return owners;
 }
 
-const DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT = 200;
+const TERMINAL_OWNER_LIMIT = 200;
+// Keep the operator's last week even in a busy conversation. A separate
+// ceiling limits the cost of a burst of operator-origin submissions.
+const OPERATOR_WEEK_LIMIT = 2048;
+const DELIVERED_RESERVATION_LIMIT = 100;
+const DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT = TERMINAL_OWNER_LIMIT + OPERATOR_WEEK_LIMIT;
 
 /**
  * Writes down that this conversation just lost a record a key lookup could
@@ -4800,12 +4823,83 @@ function deliveryOwnerHeldByAlarm([operationId, owner]: [string, DeliveryOperati
   try { return sendFailureNoticeOpen(operationId); } catch { return true; }
 }
 
+interface RetiredAgentPhrases {
+  first: Record<string, number>;
+  incompleteFrom?: number;
+}
+
+const RETIRED_PHRASE_LIMIT = 32_768;
+const phraseId = (words: string) => crypto.createHash("sha256").update(words).digest("base64url");
+
+function normalizeRetiredPhrases(value: RetiredAgentPhrases): RetiredAgentPhrases {
+  if (value?.first && typeof value.first === "object" && !Array.isArray(value.first)
+    && (value.incompleteFrom === undefined || Number.isSafeInteger(value.incompleteFrom))) {
+    const keys = Object.keys(value.first);
+    if (keys.length <= RETIRED_PHRASE_LIMIT && keys.every(id => /^[\w-]{43}$/.test(id) && Number.isSafeInteger(value.first[id]))) return value;
+  }
+  return { first: {}, incompleteFrom: Number.MIN_SAFE_INTEGER };
+}
+
+function rememberRetiredWords(history: RetiredAgentPhrases, entries: Iterable<[string | null, number]>) {
+  let size = Object.keys(history.first).length;
+  for (const [id, at] of entries) {
+    if (at >= (history.incompleteFrom ?? Infinity)) continue;
+    if (id === null || (size >= RETIRED_PHRASE_LIMIT && history.first[id] === undefined)) {
+      history.incompleteFrom = at;
+      continue;
+    }
+    if (history.first[id] === undefined) size++;
+    if (at < (history.first[id] ?? Infinity)) history.first[id] = at;
+  }
+}
+
+/** Older registries kept only the overlap on each operator message. Its
+ * timestamp is the latest possible time of the relay which supplied it. */
+function* retiredWords(owners: Iterable<DeliveryOperationOwner>): Generator<[string | null, number]> {
+  for (const owner of owners) {
+    const at = Date.parse(owner.createdAt);
+    const words = owner.command.origin?.kind === "operator"
+      ? owner.retiredAgentWords : copyWindows(owner.evidenceText ?? "");
+    if (words === null) yield [null, at];
+    else if (words) for (const phrase of words) yield [phraseId(phrase), at];
+  }
+}
+
+function withRetiredWords(owners: DeliveryOperationOwner[], history?: RetiredAgentPhrases) {
+  const legacy = owners.filter(owner => owner.retiredAgentWords !== undefined);
+  if (legacy.length) {
+    history = history ? clone(history) : { first: {} };
+    rememberRetiredWords(history, retiredWords(legacy));
+  }
+  if (!history) return owners;
+  const { first, incompleteFrom } = history;
+  // Only a quote lookup needs the overlap. Receipt readers never tokenize
+  // messages, and no operator row stores a second copy of the history.
+  for (const owner of owners) {
+    if (owner.command.origin?.kind !== "operator") continue;
+    Object.defineProperty(owner, "retiredAgentWords", { configurable: true, enumerable: true, get() {
+      const at = Date.parse(owner.createdAt);
+      if (incompleteFrom !== undefined && at >= incompleteFrom) return null;
+      const matches = new Set<string>();
+      for (const phrase of copyWindows(owner.evidenceText ?? "")) {
+        if ((first[phraseId(phrase)] ?? Infinity) <= at) matches.add(phrase);
+        if (matches.size > 1024) return null;
+      }
+      return matches.size ? [...matches] : undefined;
+    } });
+  }
+  return owners;
+}
+
 function compactDeliveryOperationOwners(
   file: RegistryFile,
   onlyConversationId?: ViewerConversationId,
+  nowMs?: number,
   touchedConversations?: Iterable<ViewerConversationId>,
-): void {
+): number {
+  let removed = 0;
   const terminalGroups = new Map<ViewerConversationId, Array<[string, DeliveryOperationOwner]>>();
+  const operatorGroups = new Map<ViewerConversationId, Array<[string, DeliveryOperationOwner]>>();
   const selectedOwners = onlyConversationId
     ? conversationRegistryEntries(file, "deliveryOperationOwners", onlyConversationId)
     : touchedConversations
@@ -4815,35 +4909,49 @@ function compactDeliveryOperationOwners(
   for (const [operationId, owner] of selectedOwners) {
     if (seen.has(operationId)) continue;
     seen.add(operationId);
+    const operator = owner.command.origin?.kind === "operator";
     if (owner.terminalState === null) continue;
     const canonicalId = resolveConversationAlias(file, owner.conversationId);
     if (onlyConversationId && canonicalId !== resolveConversationAlias(file, onlyConversationId)) continue;
-    const group = terminalGroups.get(canonicalId) ?? [];
+    const groups = operator ? operatorGroups : terminalGroups;
+    const group = groups.get(canonicalId) ?? [];
     group.push([operationId, owner]);
-    terminalGroups.set(canonicalId, group);
+    groups.set(canonicalId, group);
   }
-  for (const owners of terminalGroups.values()) {
-    /* Newest first, and the rows that say a send MAY HAVE ARRIVED ahead of
-       them: those are the duplicate-send evidence an exact replay is answered
-       from, so within one bounded retention they are the last to go (#1131). */
+  for (const [conversationId, owners] of [...terminalGroups, ...operatorGroups]) {
+    if (owners.length <= TERMINAL_OWNER_LIMIT) continue;
+    const operator = owners[0]![1].command.origin?.kind === "operator";
+    const protectedByAge = (owner: DeliveryOperationOwner) => operator && (nowMs === undefined
+      || nowMs - Date.parse(owner.settledAt ?? owner.createdAt) <= TERMINAL_DELIVERY_RETENTION_MS);
+    // Open alarms need their receipt to close. Next retain unverified
+    // attempts for replay safety, then the newest ordinary history.
+    const alarms = new Set(owners.filter(deliveryOwnerHeldByAlarm).map(([id]) => id));
     owners.sort(([leftId, left], [rightId, right]) =>
-      Number(right.terminalDisposition === "unverified") - Number(left.terminalDisposition === "unverified")
+      Number(alarms.has(rightId)) - Number(alarms.has(leftId))
+      || Number(right.terminalDisposition === "unverified") - Number(left.terminalDisposition === "unverified")
       || right.createdAt.localeCompare(left.createdAt)
       || rightId.localeCompare(leftId));
-    /* A receipt an open alarm still refers to is the only thing that can close
-       that alarm, so the others go first. The bound holds either way: when the
-       alarms alone fill it, the oldest of them leave. */
-    const excess = owners.length - DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT;
-    const dropped: typeof owners = [];
-    for (let index = owners.length - 1; index >= 0 && dropped.length < excess; index -= 1) {
-      if (!deliveryOwnerHeldByAlarm(owners[index]!)) dropped.push(...owners.splice(index, 1));
+    const limit = operator ? OPERATOR_WEEK_LIMIT : TERMINAL_OWNER_LIMIT;
+    const dropped = owners.filter(([, owner], index) => index >= limit
+      || (index >= TERMINAL_OWNER_LIMIT && !protectedByAge(owner)));
+    const sources = dropped.map(([, owner]) => owner).filter(owner => !operator || owner.retiredAgentWords !== undefined);
+    if (sources.length) {
+      const conversation = file.conversations[conversationId];
+      if (conversation) rememberRetiredWords(conversation.retiredAgentPhrases ??= { first: {} }, retiredWords(sources));
     }
-    if (dropped.length < excess) dropped.push(...owners.splice(DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT));
     for (const [operationId, owner] of dropped) {
+      // A retained reservation would reconstruct this owner on the next
+      // load. A retry may share a reservation owned by another operation.
+      const held = file.heldDeliveries[owner.deliveryId];
+      if (held?.command.operationId === operationId && (held.state === "delivered" || held.state === "failed")) {
+        dropCompactedHeldDelivery(file, held);
+        removed++;
+      }
       recordDroppedDeliveryEvidence(file, owner.conversationId, owner.clientMessageId);
       delete file.deliveryOperationOwners[operationId];
     }
   }
+  return removed;
 }
 
 /* Terminal deliveries only serve duplicate-send absorption; a week covers every
@@ -4934,24 +5042,28 @@ function compactDeliveryReservations(
     }
   }
   const deliveredGroups = new Map<ViewerConversationId, HeldDelivery[]>();
+  const operatorDelivered = new Map<ViewerConversationId, HeldDelivery[]>();
   const failedGroups = new Map<ViewerConversationId, HeldDelivery[]>();
+  const operatorFailed = new Map<ViewerConversationId, HeldDelivery[]>();
   for (const delivery of candidateDeliveries) {
     const canonicalId = resolveConversationAlias(file, delivery.conversationId);
     if (onlyConversationId && canonicalId !== resolveConversationAlias(file, onlyConversationId)) continue;
     if (delivery.state === "delivered") {
       delivery.text = "";
-      const group = deliveredGroups.get(canonicalId) ?? [];
+      const groups = delivery.command.origin?.kind === "operator" ? operatorDelivered : deliveredGroups;
+      const group = groups.get(canonicalId) ?? [];
       group.push(delivery);
-      deliveredGroups.set(canonicalId, group);
+      groups.set(canonicalId, group);
     } else if (delivery.state === "failed"
       && !delivery.error?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) {
-      const group = failedGroups.get(canonicalId) ?? [];
+      const groups = delivery.command.origin?.kind === "operator" ? operatorFailed : failedGroups;
+      const group = groups.get(canonicalId) ?? [];
       group.push(delivery);
-      failedGroups.set(canonicalId, group);
+      groups.set(canonicalId, group);
     }
   }
   let removed = 0;
-  for (const groups of [deliveredGroups, failedGroups]) {
+  for (const groups of [deliveredGroups, operatorDelivered, failedGroups, operatorFailed]) {
     for (const [conversationId, deliveries] of groups) {
       const kept: HeldDelivery[] = [];
       for (const delivery of deliveries) {
@@ -4967,16 +5079,17 @@ function compactDeliveryReservations(
       groups.set(conversationId, kept);
     }
   }
-  for (const deliveries of deliveredGroups.values()) {
+  for (const deliveries of [...deliveredGroups.values(), ...operatorDelivered.values()]) {
     deliveries.sort((left, right) => (right.deliveredAt ?? right.createdAt).localeCompare(left.deliveredAt ?? left.createdAt) || right.id.localeCompare(left.id));
-    for (const expired of deliveries.slice(100)) {
+    for (const expired of deliveries.slice(DELIVERED_RESERVATION_LIMIT)) {
       dropCompactedHeldDelivery(file, expired);
       removed += 1;
     }
   }
-  for (const [conversationId, deliveries] of failedGroups) {
+  for (const [conversationId, deliveries] of [...failedGroups, ...operatorFailed]) {
     const activeCount = candidateDeliveries.filter((delivery) =>
       resolveConversationAlias(file, delivery.conversationId) === conversationId
+      && (delivery.command.origin?.kind === "operator") === (deliveries[0]?.command.origin?.kind === "operator")
       && ["held", "assigned", "delivery-uncertain"].includes(delivery.state)).length;
     const retainedFailed = Math.max(0, Math.min(50, 99 - activeCount));
     deliveries.sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id));
@@ -4985,7 +5098,7 @@ function compactDeliveryReservations(
       removed += 1;
     }
   }
-  compactDeliveryOperationOwners(file, onlyConversationId, onlyConversationId || full ? undefined : ownerConversations);
+  removed += compactDeliveryOperationOwners(file, onlyConversationId, nowMs, onlyConversationId || full ? undefined : ownerConversations);
   return { removed, nextExpiryAt };
 }
 
@@ -5444,6 +5557,12 @@ function adoptProvisionalOwner(
   /* The adopted identity's keys are answered under the target from here on, so
      the target inherits the weaker of the two histories. */
   if (!owner.deliveryEvidenceTracked) target.deliveryEvidenceTracked = false;
+  if (owner.retiredAgentPhrases) {
+    const history = target.retiredAgentPhrases ??= { first: {} };
+    const source = owner.retiredAgentPhrases;
+    if (source.incompleteFrom !== undefined) rememberRetiredWords(history, [[null, source.incompleteFrom]]);
+    rememberRetiredWords(history, Object.entries(source.first));
+  }
   const admissionSeq = Math.max(target.deliveryAdmissionSeq ?? 0, owner.deliveryAdmissionSeq ?? 0);
   if (admissionSeq > 0) target.deliveryAdmissionSeq = admissionSeq;
   const health = indexed ? indexed.health : mergedIncomingHealth(file, target, owner);
@@ -8350,10 +8469,18 @@ export class AgentRegistry {
   /** Terminal owners retain the admitted message and its server-stamped origin. */
   recentTerminalDeliveryOwners(conversationId: ViewerConversationId): DeliveryOperationOwner[] {
     return this.readKeyed(file => {
-      const ids = conversationIdsResolvingTo(file, resolveConversationAlias(file, conversationId));
-      return ids.flatMap(id => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
+      const canonical = resolveConversationAlias(file, conversationId);
+      const ids = conversationIdsResolvingTo(file, canonical);
+      const owners: DeliveryOperationOwner[] = ids.flatMap(id => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
         { field: "conversationId", value: id }, { field: "custodyState", value: "terminal" },
-      ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => clone(file.deliveryOperationOwners[key]!)));
+      ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => {
+        // SQLite already detached the descriptor's normalized row from its
+        // cache. The JSON snapshot is shared and still needs a copy.
+        const row = Object.getOwnPropertyDescriptor(file.deliveryOperationOwners, key)?.value;
+        return row && (this.sqliteMode === "read" || this.sqliteMode === "sqlite") ? row : clone(row ?? file.deliveryOperationOwners[key]!);
+      }));
+      const conversation = Object.getOwnPropertyDescriptor(file.conversations, canonical)?.value as RegistryConversation | undefined;
+      return withRetiredWords(owners, conversation?.retiredAgentPhrases);
     }, { skipColdKeyInitialization: true });
   }
 
@@ -10304,9 +10431,12 @@ export class AgentRegistry {
         parentConversationId,
       });
       const currentProfile = existingConversation?.generations.at(-1)?.launchProfile;
-      const profile = input.purpose === "resume-successor" && currentProfile
-        ? mergeResumeLaunchProfile(currentProfile, requestedProfile)
-        : requestedProfile;
+      /* A role's read-only boundary is recorded with every launch and every
+         resume, before a host reads the profile. */
+      const profile = readOnlyRoleProfile(existingConversation?.agentRole ?? role, input.engine,
+        input.purpose === "resume-successor" && currentProfile
+          ? mergeResumeLaunchProfile(currentProfile, requestedProfile)
+          : requestedProfile);
       /* Reviewer/verifier conversations never regain native multi-agent
          tooling (#393): the sticky-true resume merge and any historically
          corrupted profile are both overridden here, so restart adoption and
@@ -10697,6 +10827,13 @@ export class AgentRegistry {
       if (receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner)) {
         return { claimed: false, receipt: clone(receipt) };
       }
+      // A previous release may have queued both copies before role restrictions
+      // existed. Apply them atomically before handing either copy to a new owner.
+      const queued = receipt.queuedPinnedSpawn;
+      if (queued) {
+        receipt.launchProfile = readOnlyRoleProfile(receipt.agentRole, receipt.engine, receipt.launchProfile);
+        queued.spec.launchProfile = readOnlyRoleProfile(receipt.agentRole, receipt.engine, queued.spec.launchProfile);
+      }
       receipt.admissionOwner = captureProcessIdentity(process.pid);
       return { claimed: true, receipt: clone(receipt) };
     });
@@ -10731,6 +10868,10 @@ export class AgentRegistry {
       // Queue release restores the spec, so keep that same admitted profile.
       if (receipt.launchProfile.startContext) {
         normalized.spec.launchProfile = { ...receipt.launchProfile, title: normalized.spec.launchProfile.title };
+      }
+      // The queued spec becomes the recorded profile once the launch leaves the queue.
+      if (normalized.spec.launchProfile) {
+        normalized.spec.launchProfile = readOnlyRoleProfile(receipt.agentRole, receipt.engine, normalized.spec.launchProfile);
       }
       receipt.queuedPinnedSpawn = normalized;
       if (receipt.operatorLaunchWake?.state === "reserved") receipt.operatorLaunchWake.state = "pending";
@@ -12373,6 +12514,7 @@ export class AgentRegistry {
     conversationId: ViewerConversationId,
     key: SessionKey,
     expected?: Readonly<{ process: ProcessIdentity; claimEpoch: number }>,
+    explicitKillEpoch?: number | null,
   ): false | "current" | "predecessor" {
     return this.mutate((file) => {
       const conversation = file.conversations[conversationId];
@@ -12389,10 +12531,20 @@ export class AgentRegistry {
       const retainedSurvivors = entry?.structuredTerminationSurvivors ?? [];
       const domain = entry?.structuredHost?.signalDomain;
       const staleStructuredWrapper = structuredProcess !== null && !this.ownerAlive(structuredProcess);
+      // A wrapper can exit between recording its exit and releasing its
+      // writer. Only an explicit kill admitted for this same epoch may retire
+      // that orphan, with independent proof for both recorded processes.
+      const exit = entry?.structuredHost?.exitProcess ?? entry?.hostExitProcess;
+      const owner = entry?.claimOwner && structuredClaimIdentity(entry.claimOwner);
+      const exitedWriter = explicitKillEpoch != null && entry?.claimEpoch === explicitKillEpoch
+        && !structuredProcess && exit && processIdentityStatus(exit) === "dead"
+        && owner && processIdentityStatus(owner) === "dead";
       if (!conversation
         || conversation.engine !== key.engine
         || !conversation.generations.some((generation) => generation.id === key.sessionId)
         || !entry
+        || (explicitKillEpoch !== undefined && (entry.claimEpoch !== explicitKillEpoch
+          || !structuredProcess && exit && processIdentityStatus(exit) !== "dead"))
         || (expected && (!structuredProcess
           || !sameRecordedProcessIdentity(structuredProcess, expected.process)
           || entry.claimEpoch !== expected.claimEpoch
@@ -12401,11 +12553,12 @@ export class AgentRegistry {
         || retainedSurvivors.length > 0
         || (domain && [domain.monitor, domain.bubblewrap, domain.init, domain.native].some(identity => processIdentityStatus(identity) !== "dead"))
         || (structuredProcess !== null && !staleStructuredWrapper)
-        || (entry.claimOwner && !staleStructuredWrapper)
+        || (entry.claimOwner && !staleStructuredWrapper && !exitedWriter)
         || (!staleStructuredWrapper && entry.status !== "dead" && entry.status !== "unhosted")) return false;
       const replacement = {
         ...entry,
         host: null,
+        hostExitProcess: entry.structuredHost?.exitProcess ?? structuredProcess ?? entry.hostExitProcess,
         structuredHost: domain ? { ...entry.structuredHost!, endpoint: "stdio:released", process: null, activeTurnRef: null,
           pendingAttention: [], activeFlags: [], signalDomain: { ...domain, retired: true as const } } : null,
         status: "dead" as const,
@@ -13410,6 +13563,12 @@ export class AgentRegistry {
       canonicalConversationId: id => resolveConversationAlias(file, id),
       conversation: id => file.conversations[resolveConversationAlias(file, id)] ?? null,
     }), { skipColdKeyInitialization: true });
+  }
+
+  /** Every id this conversation is known by, its canonical one included, read
+      through the alias index: the cost is this conversation's own aliases. */
+  conversationIdentities(id: ViewerConversationId): readonly ViewerConversationId[] {
+    return this.readKeyed(file => conversationIdentities(file, id), { skipColdKeyInitialization: true });
   }
 
   canonicalConversationId(id: ViewerConversationId): ViewerConversationId {
@@ -15272,8 +15431,8 @@ export class AgentRegistry {
    * subject. Every send writes its reservation before anything reaches a host,
    * so a message that ever started down the path left a row behind — but the
    * rows are RETAINED, not kept forever. Terminal operation owners are
-   * compacted to the newest `DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT` per
-   * conversation, and delivered reservations to the newest hundred. Past that
+   * bounded separately for operator and other traffic per conversation,
+   * as are the newest hundred delivered reservations of each. Past that
    * boundary a delivered message looks exactly like one that never happened,
    * and reading it as "never happened" is how the operator's message is sent a
    * second time.
@@ -15909,6 +16068,7 @@ export class AgentRegistry {
            conversation's currently committed generation after recovery. */
         targetGenerationId: conversation?.generations.at(-1)?.id ?? null,
         evidenceText: source.evidenceText ?? delivery?.text ?? null,
+        ...(previous?.retiredAgentWords !== undefined ? { retiredAgentWords: previous.retiredAgentWords } : {}),
         evidenceImageCount: source.evidenceImageCount ?? delivery?.runtimeImages.length ?? 0,
         createdAt: now(),
         admissionSeq: nextAdmissionSeq(file, resolveConversationAlias(file, source.conversationId)),

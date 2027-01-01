@@ -4,7 +4,7 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { statePath } from "@/lib/configDir";
 import { sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
 import fs from "node:fs";
-import { loadPipelinesForList } from "@/lib/pipelines/store";
+import { loadBoardPipelines } from "@/lib/pipelines/store";
 import { seatProjectNow } from "./seatProjectIdentity";
 import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations } from "./seats";
 import { deputyConversationRefs } from "./deputies";
@@ -57,7 +57,7 @@ export function projectWorkerCounts(sources: Partial<WorkerCountSources> = {}, {
     const key = canonicalOrchestratorProject(project);
     byProject.set(key, (byProject.get(key) ?? 0) + 1);
   };
-  for (const lane of (sources.pipelines ?? loadPipelinesForList)()) {
+  for (const lane of (sources.pipelines ?? loadBoardPipelines)()) {
     if (!lane.closedAt && !lane.hiddenAt && !lane.dismissedAt && (lane.state === "running" || lane.state === "provisioning")) add(lane.project);
   }
   const children = (sources.children ?? (() => agentRegistry().liveWorkerChildren()))().filter(child => !child.pipeline && !child.deputy);

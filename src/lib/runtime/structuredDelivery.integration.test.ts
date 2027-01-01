@@ -6355,3 +6355,43 @@ for (const mutation of ["owner", "epoch"] as const) {
     } finally { await f.close(); }
   }, 20_000);
 }
+
+test.each(["exited", "dropped", "live", "reclaimed"] as const)("explicit kill reconciles a cleared host with a %s writer", async mode => {
+  const directory = path.join(sandbox, "kill-after-exit-" + mode);
+  const registry = new AgentRegistry(path.join(directory, "agent-registry.json"));
+  const sessionId = `00000000-0000-4000-8000-${String(2).padStart(12, "0")}`;
+  const key = { engine: "codex" as const, sessionId };
+  const artifactPath = path.join(directory, sessionId + ".jsonl");
+  const launchProfile = emptyLaunchProfile({ cwd: directory });
+  registry.reconcileConversations([{ engine: key.engine, path: artifactPath, accountId: null, launchProfile,
+    turn: { state: "idle", source: "empty", terminalAt: null }, observedAt: "2026-07-14T12:00:00.000Z" }]);
+  const conversationId = registry.conversationForPath(artifactPath)!.id;
+  const exited = await ownedKillProcess();
+  await exited.stop();
+  const writer = mode === "live" ? captureProcessIdentity(process.pid) : exited.identity;
+  const claimOwner = "structured-host:" + JSON.stringify(writer);
+  registry.upsert({ key, artifactPath, cwd: directory, accountId: null, launchProfile, status: "dead",
+    structuredHost: null, host: null, hostExitProcess: exited.identity, claimOwner, claimEpoch: 1, pendingAction: null });
+  const journal = new RuntimeJournal(path.join(directory, "events.sqlite"), { structuredHosts: true });
+  const operationId = "kill-released-" + mode;
+  try {
+    await bindStructuredDeliveryQueue([], { registry, client: runtimeJournalClient(journal) });
+    await kickStructuredDeliveryQueue(true);
+    journal.executeOperation({ kind: "kill", operationId, idempotencyKey: operationId, conversationId, sessionKey: key,
+      targets: [{ sessionId, claimEpoch: mode === "reclaimed" ? 0 : 1, process: mode === "dropped" ? exited.identity : null }] });
+    await kickStructuredDeliveryQueue(true);
+    const receipt = journal.operationResult(operationId)!.receipt;
+    if (mode === "exited" || mode === "dropped") {
+      expect(receipt.status).toBe("delivered");
+      expect(registry.hostEntry(key)?.claimOwner).toBeNull();
+      expect(registry.hostEntry(key)?.hostExitProcess).toEqual(exited.identity);
+    } else {
+      expect(receipt.status).not.toBe("delivered");
+      expect(registry.hostEntry(key)?.claimOwner).toBe(claimOwner);
+    }
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    registry.close();
+  }
+});

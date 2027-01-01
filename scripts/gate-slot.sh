@@ -168,11 +168,14 @@ run() {
 # Bind the bypass to the wrapper that took this branch. The marker can
 # cross exec and service handoff, but it cannot identify a descendant.
 unset LLV_GATE_HOOK_WRAPPER_IDENTITY
-if pre_push_parent "$@"; then
+stamp_wrapper() {
   if [[ -r /proc/$BASHPID/stat ]] && IFS= read -r wrapper_stat < "/proc/$BASHPID/stat"; then
     read -ra wrapper_fields <<< "${wrapper_stat##*) }"
     export LLV_GATE_HOOK_WRAPPER_IDENTITY="$BASHPID:${wrapper_fields[19]}"
   fi
+}
+if pre_push_parent "$@"; then
+  stamp_wrapper
   # Only this dispatch bypasses a slot. A nested or generic heavy dispatch
   # must clear the recorder's phase before it can obtain its own grant.
   export LLV_GATE_RECORD_WAIT_ONLY="${LLV_GATE_RECORD_WAIT_REQUEST:-}"
@@ -190,11 +193,12 @@ unset LLV_GATE_RECORD_WAIT_REQUEST LLV_GATE_RECORD_WAIT_PARENT LLV_GATE_RECORD_W
 lock_dir=${LLV_GATE_LOCK_DIR:-/var/tmp}
 mkdir -p "$lock_dir"
 admission="$(dirname "${BASH_SOURCE[0]}")/cpu-admission.ts"
-# A nested command continues an already admitted job. The helper validates
-# the parent start identity and its kernel-held slot before reusing it.
+# The helper recognizes a dg-run client before any local wait. A nested
+# local command still needs proof of its parent's kernel-held slot.
+# Both paths retain the normal deadline, recorder and descendant cleanup.
 reuse_code=0
-"${admit_bun[@]}" "$admission" --reuse-slot || reuse_code=$?
-if [[ $reuse_code == 0 ]]; then run "$@"; fi
+"${admit_bun[@]}" "$admission" --reuse-slot "$@" || reuse_code=$?
+if [[ $reuse_code == 0 ]]; then stamp_wrapper; run "$@"; fi
 if [[ $reuse_code != 75 ]]; then exit "$reuse_code"; fi
 # A top-level heavy command may run on the gate runner instead
 # (docs/design/remote-gate-runner.md §8.3). The runner file sits under the

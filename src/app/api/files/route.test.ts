@@ -219,6 +219,7 @@ const { buildFilesResponse, consolidateProjectCatalogByRepository } = await impo
 const { GET: attentionGET } = await import("@/app/api/attention/route");
 const { raiseAttentionRequest } = await import("@/lib/attention/service");
 const { NextRequest } = await import("next/server");
+const { recordProjectRemote } = await import("@/lib/projects/aliases");
 
 test.each([
   { launchModel: "sonnet-4-5[1m]", runtimeWindow: null, beta: null, tokens: 120_000, window: 1_000_000, percent: 12, source: "registry", advice: "none" },
@@ -497,6 +498,22 @@ test("distinct readable legacy projects do not share the unresolved label", () =
     .toBe("readable-project");
   expect(result.projectCatalog.find((entry) => entry.project === "project_unresolved")?.displayName)
     .toBe("Unresolved project");
+});
+
+test("the board names a project the scanner could not, and leaves a nameless one to the reader's words", async () => {
+  const [remote, folder, nameless] = ["1", "2", "3"].map(digit => `repo-${digit.repeat(32)}`) as [string, string, string];
+  recordProjectRemote({ project: remote, canonicalRemote: "github.com/example/lantern-shop" });
+  scannedProjectCatalog = [remote, folder, nameless].map((project, index) => ({
+    project, displayName: project, smt: 30 - index, conversations: 1, ...(project === folder ? { projectRoot: "/srv/drafts/tide-tables" } : {}),
+  }));
+  const body = await (await GET(new Request("http://127.0.0.1/api/files"))).json();
+  expect(body.projectDisplayNames[remote]).toBe("lantern-shop");
+  expect(body.projectDisplayNames[folder]).toBe("tide-tables");
+  expect(body.projectDisplayNames).not.toHaveProperty(nameless);
+  const rows = new Map(body.projectCatalog.map((row: { project: string; displayName?: string }) => [row.project, row.displayName]));
+  expect([rows.get(remote), rows.get(folder)]).toEqual(["lantern-shop", "tide-tables"]);
+  // Routing keeps the keys.
+  expect([...rows.keys()].sort()).toEqual([remote, folder, nameless]);
 });
 
 test("repeated files reads reuse the pure read snapshot and retain ETag behavior", async () => {
@@ -3977,12 +3994,18 @@ test("crowned and manually created projects flow through the files payload", asy
     };
     expect(body.projectCatalog.find((entry) => entry.project === created.entry.project)).toMatchObject({
       displayName: "Fresh Board",
+      registered: true,
       projectRoot: created.entry.root,
       conversations: 0,
     });
     expect(body.crownedProjects).toEqual([created.entry.project]);
     expect(body.projectDisplayNames[created.entry.project]).toBe("Fresh Board");
     expect(body.projectCwds?.[created.entry.project]).toBe(created.entry.root);
+    const { projectRemoval } = await import("@/lib/projects/curation");
+    expect(projectRemoval([created.entry.project]).commit()).toBe(true);
+    const refreshed = await (await GET(new Request("http://127.0.0.1/api/files"))).json() as typeof body;
+    expect(refreshed.projectCatalog.some(entry => entry.project === created.entry.project)).toBe(false);
+    expect(refreshed.crownedProjects ?? []).not.toContain(created.entry.project);
   } finally {
     fs.rmSync(manualRoot, { recursive: true, force: true });
   }
@@ -4550,6 +4573,29 @@ test("#1994: deltas are negotiated only within the exact summary scope that cert
   const unchanged = await GET(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "if-none-match": current, "x-llv-files-delta": "1" } }));
   expect(unchanged.status).toBe(304);
   expect(await unchanged.text()).toBe("");
+});
+
+test("the full board and cold summary recognize an external merge of a manually linked head", async () => {
+  const at = "2026-09-25T10:00:00Z";
+  const repository = "acme/widgets";
+  const head = "a".repeat(40);
+  updateForgeCache(data => {
+    data.repositories[repository] = { ...emptyRepositoryEntry(), canonical: repository, prs: {
+      "31": { state: "merged", headRefOid: head, url: `https://github.com/${repository}/pull/31`, headRefName: "topic", createdAt: at, checkedAt: at, closes: [] },
+    } };
+  });
+  const lane = { id: "local", task: "Search", project: "repo-fixture", state: "completed", createdAt: at, closedAt: at,
+    taskIds: ["task-a"], runs: [], stages: [], publication: "internal", baseRef: "b".repeat(40), lastPassedCommit: head,
+    workLinks: [{ kind: "pr", repository, number: 31, addedBy: "operator", addedAt: at }] };
+  pipelinesStore = () => [lane, { ...lane, id: "later", lastPassedCommit: "c".repeat(40) }];
+  pipelineVisibility = rows => rows;
+  for (const suffix of ["", "?view=summary"]) {
+    const response = await GET(new Request(`http://127.0.0.1/api/files${suffix}`));
+    const { pipelines } = await response.json() as { pipelines: Pipeline[] };
+    expect(pipelines.find(row => row.id === "local")?.boardPublishedHead).toBe(head);
+    expect(pipelines.find(row => row.id === "later")?.boardPublishedHead).toBeUndefined();
+  }
+  expect(lane).not.toHaveProperty("boardPublishedHead");
 });
 
 test("the board carries each record's resolved PR and issue links, and leaves out records with none (#2059)", async () => {
@@ -5770,4 +5816,17 @@ setInterval(() => undefined, 1000);`);
     deadlineWorker();
     await expect(prepareBoardSummary(true)).rejects.toMatchObject({ name: "DeadlineExceededError" });
   });
+});
+
+test("tasks keep their project reachable even without a manual entry or conversations", async () => {
+  const project = "garden";
+  boardTasksStore = () => [{ id: "garden-task", project, status: "inbox", placement: "unplaced",
+    text: "Plant flowers", assignments: [], sources: [], createdAt: "2026-02-01T09:00:00Z", updatedAt: "2026-02-01T09:00:00Z" }];
+  try {
+    for (const view of ["", "?view=summary"]) {
+      const response = await GET(new Request(`http://127.0.0.1/api/files${view}`));
+      const body = await response.json() as { projectCatalog: ProjectCatalogEntry[] };
+      expect(body.projectCatalog.find(entry => entry.project === project)).toMatchObject({ conversations: 0, hasTasks: true });
+    }
+  } finally { boardTasksStore = () => []; }
 });

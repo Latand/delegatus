@@ -11,9 +11,8 @@ import { openLinkedSettings } from "@/components/links/openLinkedSettings";
 import { useShareProject } from "@/components/links/useShareProject";
 import { BAR_MENU_ROW } from "@/components/ProjectBar";
 import { useLocale } from "@/lib/i18n";
-import type { FileEntry } from "@/lib/types";
 
-import { deleteProjectFiles, loadProjectConversations } from "../ProjectTrash";
+import { useProjectDeletion } from "../ProjectTrash";
 import { WORKSPACE_MENU_LABEL, WorkspaceDot } from "../team/WorkspaceSwitch";
 import type { TeamWorkspaces } from "../team/workspaceFilter";
 import { readProjectName } from "./presentationClient";
@@ -28,6 +27,8 @@ import { pathParts, refusalText, workspaceName, type ProjectRights, type Project
  */
 
 export interface ProjectMenuTarget {
+  registered?: boolean;
+  hasWork?: boolean;
   project: string;
   name: string;
   /** The folder the name came from, when the catalog knows it. */
@@ -72,7 +73,6 @@ function walk(event: ReactKeyboardEvent, panel: HTMLElement | null): void {
 
 type Page = "rest" | "move" | "archive" | "delete";
 type NameRead = { state: "reading" } | { state: "failed" } | { state: "answered"; name: string | null };
-type DeleteRead = { state: "reading" } | { state: "failed" } | { state: "answered"; files: FileEntry[] };
 
 interface Item {
   id: string;
@@ -111,11 +111,9 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
   const [spot, setSpot] = useState<{ left: number; top: number } | null>(null);
   const [page, setPage] = useState<Page>("rest");
   const [busy, setBusy] = useState(false);
-  const [deleteRead, setDeleteRead] = useState<DeleteRead | null>(null);
-  const counting = deleteRead?.state === "reading";
-  const doomed = deleteRead?.state === "answered" ? deleteRead.files : null;
+  const deletion = useProjectDeletion(target.project, target.name, target.hasWork, target.registered);
   const [actionError, setError] = useState<string | null>(null);
-  const error = actionError ?? (deleteRead?.state === "failed" ? t("trash.projectLoadFailed") : null);
+  const error = actionError ?? (deletion.retry ? t("trash.projectLoadFailed") : null);
   const [named, setNamed] = useState<NameRead>({ state: "reading" });
   const close = useRef(onClose);
   const rowOf = useRef(row);
@@ -176,7 +174,7 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
       panel.current?.querySelector<HTMLElement>(`[data-row-menu-item='${returnTo.current}']`)?.focus();
       returnTo.current = null;
     }
-  }, [page, doomed]);
+  }, [page, deletion.plan]);
   useEffect(() => {
     if (error && !busy && page !== "rest") (panel.current?.querySelector<HTMLElement>("[data-row-menu-confirm]:not(:disabled)")
       ?? panel.current?.querySelector<HTMLElement>("[data-row-menu-cancel]"))?.focus();
@@ -215,7 +213,7 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
 
   const back = () => {
     if (busy) return;
-    setDeleteRead(null);
+    deletion.reset();
     returnTo.current = page;
     setPage("rest");
     setError(null);
@@ -238,13 +236,8 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
   };
   const countConversations = () => {
     setPage("delete");
-    const read: DeleteRead = { state: "reading" };
-    setDeleteRead(read);
     setError(null);
-    loadProjectConversations(target.project).then((complete) => {
-      if (!complete.length) throw new Error("project catalog is empty");
-      setDeleteRead(current => current === read ? { state: "answered", files: complete } : current);
-    }).catch(() => setDeleteRead(current => current === read ? { state: "failed" } : current));
+    deletion.prepare();
   };
 
   const items: Item[] = [];
@@ -338,12 +331,12 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
     else setError(refusalText(t, result.code, "rail.row.ownerArchives"));
   };
   const remove = async () => {
-    if (!doomed || busy) return;
+    if (!deletion.canDelete || busy) return;
     setBusy(true);
     setError(null);
-    const failed = await deleteProjectFiles(target.project, doomed);
+    const failed = await deletion.remove();
     setBusy(false);
-    if (failed) { setError(t("trash.notDeleted", { failed, total: doomed.length })); return; }
+    if (failed) { setError(failed); return; }
     onClose(false);
     onDeleted(target.project);
   };
@@ -414,23 +407,25 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
       <div data-row-menu-page={page}>
         {backRow}
         <div className="flex flex-col gap-1.5 px-2 pb-1.5 pt-0.5">
-          <p data-row-menu-question="" className="text-[12px] font-bold leading-4 text-primary">
-            {t(deleting ? "rail.row.deleteTitle" : "rail.row.archiveTitle", { name: target.name })}
+          <p data-row-menu-question="" className="[overflow-wrap:anywhere] text-[12px] font-bold leading-4 text-primary">
+            {deleting ? deletion.title : t("rail.row.archiveTitle", { name: target.name })}
           </p>
-          {deleting && !doomed ? (
-            counting ? <p className="text-[11px] leading-[14px] text-muted">{t("rail.row.counting")}</p> : null
+          {deleting && !deletion.plan ? (
+            deletion.counting ? <p className="text-[11px] leading-[14px] text-muted">{t("rail.row.counting")}</p> : null
           ) : (
             <p className="text-[11px] leading-[15px] text-secondary">
-              {deleting ? t("rail.row.deleteBody", { count: doomed?.length ?? 0 }) : t("rail.row.archiveBody")}
+              {deleting ? deletion.body : t("rail.row.archiveBody")}
             </p>
           )}
         </div>
         {errorLine}
         <div className="flex justify-end gap-1.5 px-1 pb-1">
           <button type="button" data-row-menu-stop="" data-row-menu-cancel="" className={CANCEL} disabled={busy} onClick={back}>{t("common.cancel")}</button>
-          {deleting ? (
-            <button type="button" data-row-menu-stop="" data-row-menu-confirm="delete" className={`${CONFIRM} bg-danger text-canvas`} disabled={busy || !doomed} onClick={() => void remove()}>
-              {busy && doomed ? t("trash.deleting") : t("trash.confirmYes")}
+          {deleting && deletion.retry ? (
+            <button type="button" data-row-menu-stop="" data-project-retry="" className={`${CONFIRM} bg-brand text-on-brand`} onClick={deletion.prepare}>{t("list.retry")}</button>
+          ) : deleting ? (
+            <button type="button" data-row-menu-stop="" data-row-menu-confirm="delete" className={`${CONFIRM} bg-danger text-canvas`} disabled={busy || !deletion.canDelete} onClick={() => void remove()}>
+              {busy && deletion.plan ? t("trash.deleting") : t("trash.confirmYes")}
             </button>
           ) : (
             <button type="button" data-row-menu-stop="" data-row-menu-confirm="archive" className={`${CONFIRM} bg-brand text-on-brand`} disabled={busy} onClick={() => void archive()}>

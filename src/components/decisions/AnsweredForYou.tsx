@@ -6,6 +6,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { appendComposerDraft } from "@/components/conversation/composerDraft";
 import { DecisionQuestions, selectPrototypeAnswer } from "@/components/prototypeReview/DecisionQuestions";
 import { fireTasksChanged, TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
+import { cachedProjectName } from "@/lib/client/projectNameCache";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { LegatusDecisionRow } from "@/lib/prototypeReview/legatusDecisions";
 import { normalizePrototypeAnswers } from "@/lib/prototypeReview/questions";
@@ -185,7 +187,7 @@ export function AnsweredForYou({ touch = false, chat = null, initial, clock = Da
   /* A form that cannot open here goes to Legatus's chat as a draft the operator finishes and sends. */
   const changeInChat = (row: Row) => {
     if (!chat) { note(row.reviewId, { kind: "change-unavailable" }); return; }
-    appendComposerDraft(chat, t("decisions.answered.chatDraft", { subject: row.subject, project: origin?.projectName(row.project) ?? row.project, time: answeredWhen(row.at, locale, clock()) }));
+    appendComposerDraft(chat, t("decisions.answered.chatDraft", { subject: row.subject, project: origin?.projectName(row.project) ?? projectLabel(t, row.project, cachedProjectName(row.project)), time: answeredWhen(row.at, locale, clock()) }));
     note(row.reviewId, { kind: "change-in-chat" });
   };
 
@@ -270,7 +272,7 @@ export function AnsweredForYou({ touch = false, chat = null, initial, clock = Da
             const whyOpen = open === row.reviewId;
             const whyId = `answered-why-${row.reviewId}`;
             const rowNote = notes[row.reviewId];
-            const project = origin?.projectName(row.project) ?? row.project;
+            const project = origin?.projectName(row.project) ?? projectLabel(t, row.project, cachedProjectName(row.project));
             const where = row.taskTitle ? `${project} › ${row.taskTitle}` : project;
             const editing = amend?.reviewId === row.reviewId ? amend : null;
             return (

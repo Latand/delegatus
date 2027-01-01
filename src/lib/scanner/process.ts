@@ -268,3 +268,17 @@ export async function resourceAgentProcesses(fresh: boolean): Promise<AgentProce
     ? selectAgentProcesses(await procBackend.resourceListProcesses())
     : agentProcesses(fresh);
 }
+
+/** Project removal also needs the interval before an ACP host opens a log.
+ * Keep this inventory separate from transcript attribution and kill authority. */
+export function projectAgentCwds(): string[] {
+  return procBackend.listProcesses().flatMap(({ argv, cwd }) => {
+    if (!cwd || isHelperArgv(argv)) return [];
+    const engine = argvEngine(argv) || argv.slice(0, 2).some(token => {
+      const command = path.basename(token).replace(/\.exe$/i, "");
+      return command === "copilot" || command === "agy" || command === "opencode"
+        || token === process.env.LLV_COPILOT_BIN || token === process.env.LLV_ANTIGRAVITY_BIN;
+    });
+    return engine ? [cwd] : [];
+  });
+}

@@ -7,6 +7,7 @@ import type { MobileSheetName } from "@/components/mobile/mobileNav";
 import { MobileBarTitle, MobileShell, type MobileShellHost } from "@/components/mobile/MobileShell";
 import { useKeyboardInset } from "@/hooks/useComposer";
 import { conversationIdentity } from "@/lib/accounts/identity";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 
@@ -212,7 +213,7 @@ function Question({ draft, picker, shown, phone, mobileShell, pictures, onChange
   }, [onStarted]);
   const context = useMemo(() => launchContext(draft.context, Boolean(project)), [draft.context, project]);
   const launch = useDraftLaunch({ draftId: id, project, files, folder, onSpawned: spawned, startContext: context });
-  const name = files.find((file) => file.project === project)?.projectName ?? projectDisplayNames?.[project] ?? projectCatalog.find((entry) => entry.project === project)?.displayName ?? project;
+  const name = project ? projectLabel(t, project, files.find((file) => file.project === project)?.projectName, projectDisplayNames?.[project], projectCatalog.find((entry) => entry.project === project)?.displayName) : "";
   useLayoutEffect(() => { latest.current = { draft, launch, name }; });
   const { attempt } = launch;
   const sent = Boolean(attempt);

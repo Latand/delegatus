@@ -900,6 +900,15 @@ test("buildProjectSummaries keeps a pipeline-only project reachable and marks de
   expect(summaries).toMatchObject([{ project: "pipeline-project", liveCount: 0, attentionCount: 1 }]);
 });
 
+test("buildProjectSummaries never names a project after its key", () => {
+  const named = `repo-${"1".repeat(32)}`, nameless = `repo-${"2".repeat(32)}`, service = "legatus:fixture-install";
+  const catalog = [named, nameless, service].map((project, index) => ({ project, displayName: project, conversations: 1, smt: 10 - index }));
+  const names = (t?: () => string) => Object.fromEntries(buildProjectSummaries([], 2_000, [], catalog, [], { [named]: "Harbor" }, undefined, undefined, t)
+    .map(row => [row.project, row.displayName]));
+  expect(names(() => "Проєкт без назви")).toEqual({ [named]: "Harbor", [nameless]: "Проєкт без назви", [service]: "Legatus" });
+  expect(names()[nameless]).toBe("Unnamed project");
+});
+
 describe("buildProjectSummaries with project catalog", () => {
   test("adds catalog-only projects as muted summaries", () => {
     const summaries = buildProjectSummaries([], 2_000, [], [

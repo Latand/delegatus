@@ -505,12 +505,12 @@ test.each([
     f.h.durableTurns.clear();
     f.h.setConversationActive(true);
     f.advance(1_000);
-    const paused = (await patchPipeline(initial.id, { action: "pause", reason: "Maintenance" }, f.h.ports)).pipeline!;
+    const paused = (await patchPipeline(initial.id, { action: "pause", stopNow: true, reason: "Maintenance" }, f.h.ports)).pipeline!;
     expect(paused).toMatchObject({ state: "paused", stateDetail: "paused by operator; host stopped" });
     expect(latest().suspension).toMatchObject({ reason: "pause", detail: "pipeline paused", stoppedAt: f.h.ports.now() });
     f.h.setConversationActive(false);
     f.advance(1_000);
-    expect((await patchPipeline(initial.id, { action: "resume" }, f.h.ports)).pipeline?.state).toBe("running");
+    expect((await patchPipeline(initial.id, { action: "resume" }, f.h.ports)).pipeline?.state).toBe("paused");
     await tickPipelines([], f.h.ports);
     await tickPipelines([], f.h.ports);
     expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ state: "failed", error: "pipeline paused" });

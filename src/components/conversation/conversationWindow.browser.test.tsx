@@ -67,7 +67,6 @@ const senderFaults = (page: import("playwright-core").Page, whole = false, seen 
       if (text.textContent!.trim() && !text.parentElement!.closest("[data-message-sender], .tl-own-time, .tl-own-status, .sr-only, button")) words.push(...linesOf(text));
     }
     const box = body.getBoundingClientRect(), edge = box.left, time = end.getBoundingClientRect(), last = words.at(-1);
-    // The dot, its gap and any retry action wrap with the delivery line.
     const status = (end.closest(".tl-own-status") ?? end).getBoundingClientRect();
     if (last) {
       const drawn = words.reduce((count, line, at) => count + (at === 0 || line.top >= words[at - 1]!.bottom - 2 ? 1 : 0), 0);
@@ -75,6 +74,7 @@ const senderFaults = (page: import("playwright-core").Page, whole = false, seen 
       /* A message cut at its beginning has the way to the rest of it in between. */
       const foot = Math.max(last.bottom, body.querySelector("[data-closes-above]")?.getBoundingClientRect().bottom ?? 0);
       const under = time.top >= foot - 2 && time.top <= foot + 24 && Math.abs(status.left - edge) <= 1;
+      // A failed row wraps the timestamp and inline retry together.
       const room = last.right + 10 + status.width <= box.right;
       if (!(sender && drawn > 1 ? under : beside || (!room && time.top >= last.bottom - 2)))
         fault(`${drawn} lines end at ${last.right}, ${last.bottom} and the time stands at ${time.left}, ${time.top}`);
@@ -7860,6 +7860,10 @@ describe("operator delivery evidence", () => {
           await page.locator("[data-operator-delivery=unknown] > button").click();
           await page.locator("[data-outbox-check]").click();
           await page.locator("[data-delivery-evidence]").filter({ hasText: "Codex" }).waitFor({ state: "attached", timeout: 5000 });
+          const redirect = page.getByText(lang === "uk" ? "Передано новому оркестратору" : "Passed to the new orchestrator");
+          expect(await redirect.isVisible()).toBe(true);
+          expect(await page.locator('[data-send-again="item-2"]').count()).toBe(0);
+          expect(await deliveredLook()).toEqual(Array(3).fill({ indicator: false, copy: true }));
           expect(await page.locator("[data-method=GET]").count()).toBe(1);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -9182,10 +9186,14 @@ describe("the timeline feed", () => {
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-undelivered-")), FIXTURE);
     const browser = await launchEngine(engineName);
+    const requestedPhase = process.env.LLV_EVIDENCE_PHASE;
+    const phase = requestedPhase === "before" || requestedPhase === "after" ? requestedPhase : undefined;
     const faults: string[] = [], readings: Record<string, unknown> = {}, place = surface.name.replaceAll(" ", "-");
     try {
       await sideBySide(engineName, LOOKS.flatMap(([lang, theme]) => NOTICES.map((notice) => ({ lang, theme, notice }))), async ({ lang, theme, notice }) => {
         const at = `${place}-${notice.name}-${lang}-${theme}`;
+        const compare = notice.name === "one" && lang === "uk" && engineName === "chromium";
+        if (phase === "before" && !compare) return;
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=${"engine" in notice ? notice.engine : "claude"}&scene=done&lang=${lang}${surface.extra}${notice.extra}${engineName === "webkit" ? "&memory=1" : ""}`,
           { width: surface.width, height: surface.height }, theme, lang, "reduce", phone, 1, NOW);
         try {
@@ -9196,9 +9204,25 @@ describe("the timeline feed", () => {
           if (notice.extra.includes("states")) await page.locator('[data-outbox-entry="row-2"]').waitFor({ timeout: 15_000 });
           await page.waitForTimeout(300);
           await rest(page);
+          // Compare the same physical edges even on builds without an accessories region.
+          if (compare && phase) {
+            const { gap, clip } = await page.evaluate(() => {
+              const field = document.querySelector(".fld-form .fld")!;
+              const border = field.hasAttribute("data-phone") ? field : field.querySelector(".fld-frame")!;
+              const notice = document.querySelector("[data-payload-key]")!.getBoundingClientRect();
+              // Keep the full viewport width and leave the conversation and its identities out.
+              const y = Math.max(0, Math.floor(notice.top) - 10);
+              return { gap: border.getBoundingClientRect().top - notice.bottom,
+                clip: { x: 0, y, width: innerWidth, height: innerHeight - y } };
+            });
+            await page.screenshot({ path: path.join(out, `${phase}-${at}.png`), clip });
+            readings[`${at}-gap`] = gap;
+            if (phase === "before") { faults.push(...pageErrors); return; }
+            if (gap < 5.5) faults.push(`${at}: only ${gap}px above the border`);
+          }
           const reading = await stackFaults(page), field = "open" in notice || "engine" in notice ? { faults: [] } : await fieldFaults(page), people = await senderFaults(page, false, true);
           readings[at] = reading;
-          await page.screenshot({ path: path.join(out, `${at}.png`) });
+          if (!phase) await page.screenshot({ path: path.join(out, `${at}.png`) });
           faults.push(...[...reading.faults, ...field.faults.filter((fault) => !notice.name.startsWith("held") || !fault.startsWith("English")), ...people.faults.filter((fault) => !fault.endsWith("no name")), ...pageErrors].map((fault) => `${at}: ${fault}`));
           /* On the phone a notice is as high as a finger and needs no room before the next one. */
           if (reading.under !== 6 || reading.between.some((gap) => gap !== 6 && !(phone && gap === 0))) faults.push(`${at}: ${reading.between.join(", ")} px between and ${reading.under} px under`);
@@ -9220,7 +9244,7 @@ describe("the timeline feed", () => {
               faults.push(...stop.faults.map((fault) => `${at} scrolled ${step}: ${fault}`));
               for (const key of await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-payload-key], [data-runtime-switch-hold] button, [data-testid=native-queue-row] p")].filter((line) => { const at = line.getBoundingClientRect(); let { top, bottom } = at; for (let up = line.parentElement; up; up = up.parentElement) if (up.closest(".fld-form") && getComputedStyle(up).overflowY !== "visible") { const b = up.getBoundingClientRect(); top = Math.max(top, b.top); bottom = Math.min(bottom, b.bottom); } return bottom - top > at.height - 0.5; }).map((line) => (line.closest("[data-payload-key], [data-runtime-switch-hold], [data-testid=native-queue-row]") as HTMLElement).getAttribute("data-payload-key") ?? line.closest("[data-entry]")?.getAttribute("data-entry") ?? "held"))) met.add(key);
               if (!more) break;
-              if (step === 1 && ["all-list", "held-three", "all-queue"].includes(notice.name)) await page.screenshot({ path: path.join(out, `${at}-scrolled.png`) });
+              if (!phase && step === 1 && ["all-list", "held-three", "all-queue"].includes(notice.name)) await page.screenshot({ path: path.join(out, `${at}-scrolled.png`) });
               more = await scroll("on");
             }
             if (met.size !== all) faults.push(`${at}: scrolling met ${met.size} of ${all}`);
@@ -9414,3 +9438,87 @@ describe("figures in the feed", () => {
     await run("defaultBrowser", (driver, browser, server) => driver.measureDefaultBrowser(browser, server));
   }, 900_000);
 });
+
+browserTest("compacted delivery returns to its send time and only the unknown message stays counted", async () => {
+  const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "delivery-history");
+  fs.mkdirSync(out, { recursive: true });
+  const served = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "delivery-history"), FIXTURE);
+  const browser = await chromium.launch(LAUNCH);
+  const readings = [];
+  try {
+    for (const width of [390, 1280]) for (const theme of ["light", "dark"] as const) {
+      const { page, context, pageErrors } = await openFixture(browser,
+        `${served.base}?case=restart-delivery&frame=bounded&state=compacted&lang=uk`,
+        { width, height: 844 }, theme, "uk", "reduce", width === 390, 1, new Date("2026-12-26T08:22:35Z"));
+      try {
+        for (const reload of [false, true]) {
+          if (reload) await page.reload();
+          await page.locator("[data-unconfirmed-message]").first().waitFor({ timeout: 5000 });
+          await page.locator("[data-operator-delivery=confirmed]").first().waitFor({ state: "attached", timeout: 5000 });
+          await page.locator('[data-unconfirmed-counter="1"]').waitFor({ state: "attached", timeout: 5000 });
+          await page.evaluate(() => document.fonts.ready);
+          const reading = await page.evaluate(() => {
+            const text = document.querySelector<HTMLElement>("[data-log-feed-scroller]")!.innerText;
+            const positions = ["Перевір, чи", "Додаю до звіту", "Додай посилання", "Перевірив.", "Оновив"].map(s => text.indexOf(s));
+            return { ordered: positions.every((n, i) => n >= 0 && (!i || n > positions[i - 1]!)),
+              confirmed: document.querySelectorAll("[data-operator-delivery=confirmed]").length,
+              count: document.querySelector("[data-unconfirmed-counter]")?.getAttribute("data-unconfirmed-counter") };
+          });
+          readings.push(reading);
+          if (reload) await page.screenshot({ path: path.join(out, `uk-${theme}-${width}.png`) });
+          expect(pageErrors).toEqual([]);
+        }
+      } finally { await context.close(); }
+    }
+    expect(readings).toEqual(Array(8).fill({ ordered: true, confirmed: 1, count: "1" }));
+  } finally { await browser.close(); served.stop(); }
+}, 90_000);
+
+browserTest("a restored receipt stays in send order until its own transcript entry arrives", async () => {
+  const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "restored");
+  fs.mkdirSync(out, { recursive: true });
+  const served = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "restored"), FIXTURE);
+  const browser = await chromium.launch(LAUNCH);
+  try {
+    for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+      const url = served.base + "?case=restart-delivery&frame=bounded&lang=" + lang + "&state=";
+      const { page, context, pageErrors } = await openFixture(browser, url + "restored",
+        { width: 800, height: 844 }, theme, lang, "reduce", false, 1, new Date("2026-12-26T08:22:35Z"));
+      try {
+        for (const state of ["open", "reload", "transcribed"]) {
+          if (state === "reload") await page.reload();
+          if (state === "transcribed") await page.goto(url + state);
+          await page.locator('[data-unconfirmed-counter="1"]').waitFor({ timeout: 5000 });
+          await page.locator("[data-operator-delivery=confirmed]").first().waitFor({ state: "attached", timeout: 5000 });
+          await page.evaluate(() => document.fonts.ready);
+          const reading = await page.evaluate(lang => {
+            const feed = document.querySelector<HTMLElement>("[data-log-feed-scroller]")!;
+            const words = lang === "uk" ? ["Перевір, чи", "Додаю до звіту", "Додай посилання", "Перевірив."]
+              : ["Check that", "Adding the last", "Add a link", "I checked."];
+            const positions = words.map(s => feed.innerText.indexOf(s));
+            return { ordered: positions.every((n, i) => n >= 0 && (!i || n > positions[i - 1]!)),
+              copies: feed.innerText.split(words[0]!).length - 1, confirmed: feed.querySelectorAll("[data-operator-delivery=confirmed]").length,
+              canonical: !!feed.querySelector('[data-row-key="msg:restart-message"]') };
+          }, lang);
+          expect(reading).toEqual({ ordered: true, copies: 1, confirmed: 1, canonical: state === "transcribed" });
+          if (state === "reload") await page.screenshot({ path: path.join(out, lang + "-" + theme + "-800.png") });
+          expect(pageErrors).toEqual([]);
+        }
+        const label = page.getByText(lang === "uk" ? "Передано новому оркестратору" : "Passed to the new orchestrator");
+        for (const state of ["redirected", "unverified"]) {
+          await page.goto(url + state);
+          await page.reload();
+          const verified = state === "redirected";
+          await page.locator(`[data-unconfirmed-counter="${verified ? 1 : 2}"]`).waitFor({ timeout: 5000 });
+          if (verified) await label.waitFor({ timeout: 5000 });
+          expect(await label.count()).toBe(Number(verified));
+          expect(await page.locator("[data-operator-delivery=confirmed]").count()).toBe(Number(verified));
+          expect(await page.locator("[data-send-again]").count()).toBe(0);
+          await page.evaluate(() => document.fonts.ready);
+          await page.screenshot({ path: path.join(out, state + "-" + lang + "-" + theme + "-800.png") });
+          expect(pageErrors).toEqual([]);
+        }
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); served.stop(); }
+}, 90_000);

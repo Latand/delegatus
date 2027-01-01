@@ -5,6 +5,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import { agentRegistry } from "@/lib/agent/registry";
 import { senderProjectNames } from "@/lib/runtime/agentMessageAuthor";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
+import { projectNamer, type ProjectNamer } from "@/lib/projects/projectName";
 import { admissionKeys } from "@/lib/tasks/groupHide";
 import { loadTasksForList } from "@/lib/tasks/store";
 import type { BoardTask, TaskHold } from "@/lib/tasks/types";
@@ -126,6 +127,9 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
   const readable = (kind: RecordKind, id: string): boolean => { const project = projectOfRecord(kind, id); return project !== null && reads(project); };
   const readableTask = (id: string): boolean => readable("task", id), readableLane = (id: string): boolean => readable("lane", id);
   let seats: ReadonlyMap<string, string> | null = null, projects: ReadonlySet<string> | null = null, names: ReadonlySet<string> | null = null;
+  let namer: ProjectNamer | null = null;
+  // One snapshot names every project this answer asks about.
+  const senderNames = (project: string, cwd?: string | null) => senderProjectNames(project, cwd, namer ??= projectNamer({ scan: false }));
   const conversations = conversationReader(reads, {
     of: projectOfRecord,
     listed: id => tasks().get(id) ?? lanes().get(id) ?? null,
@@ -133,11 +137,11 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
     seated: identity => (seats ??= new Map(activeOrchestratorSeats().flatMap(seat => [seat.conversationId, seat.path]
       .flatMap(named => named ? [[named, seat.project] as const] : [])))).get(identity) ?? null,
     known: project => (projects ??= new Set([...tasks().values(), ...lanes().values(), ...knownWorkspaceProjects()])).has(project),
-    named: (name, own) => (names ??= new Set(scope.projectFilter.allowed.flatMap(project => senderProjectNames(project)))).has(name)
+    named: (name, own) => (names ??= new Set(scope.projectFilter.allowed.flatMap(project => senderNames(project)))).has(name)
       || own.some(identity => {
         const project = conversationProjectOf(identity);
         const profile = identity.startsWith("conversation_") ? agentRegistry().conversation(identity as `conversation_${string}`)?.generations.at(-1)?.launchProfile : null;
-        return project !== null && reads(project) && senderProjectNames(project, profile?.cwd).includes(name);
+        return project !== null && reads(project) && senderNames(project, profile?.cwd).includes(name);
       }),
   });
   /** A step's or a hold's ref is free text. One that may be a record's id stays
