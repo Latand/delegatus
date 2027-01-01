@@ -193,3 +193,25 @@ test("snapshot reports booting progress after transport refusal", async () => {
   const refused = await routeCase("fence-acquired", true, "fixture business refusal");
   expect(refused).toEqual({ status: 503, body: { error: "fixture business refusal" } });
 });
+
+test("the host locates the last admitted events through the requested session revisions", async () => {
+  const client = new UnixRuntimeHostClient(socketPath);
+  const own = ["visible-first", "visible-second"];
+  const write = (conversationId: string) => journal.append({
+    scope: runtimeScope("session", conversationId), kind: "session-status",
+    payload: { conversationId, sessionKey: { engine: "codex", sessionId: conversationId },
+      hostKind: "codex-app-server", host: "hosted", turn: "idle", provenance: "structured" },
+  });
+  const first = write(own[0]!);
+  write("unrelated");
+  const second = write(own[1]!);
+  const snapshot = await client.readSnapshot("owners");
+  const heads = snapshot.sessions.filter(row => own.includes(row.conversationId))
+    .map(({ conversationId, revision }) => ({ conversationId, revision }));
+  write(own[0]!);
+  const signal = new AbortController().signal;
+  expect(await client.sessionEventPositions(heads, 2, signal)).toEqual([second.seq, first.seq]);
+  expect(await client.sessionEventPositions(heads, 1, signal)).toEqual([second.seq]);
+  await expect(client.sessionEventPositions(heads, 513, signal)).rejects.toThrow("invalid session replay");
+  await expect(client.sessionEventPositions([{ conversationId: "", revision: 1 }], 1, signal)).rejects.toThrow("invalid session replay");
+});

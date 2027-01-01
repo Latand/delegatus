@@ -214,6 +214,9 @@ export class RuntimeHost {
         }
         result = this.journal.startupSessionEvidence(ids, includeEvidence === true, after);
       }
+      else if (request.method === "session-event-positions") {
+        result = this.journal.sessionEventPositions(request.params?.heads, request.params?.count);
+      }
       else if (request.method === "events") result = this.journal.replay(Number(request.params?.after ?? 0));
       else if (request.method === "wait") result = await this.journal.waitForEvents(
         Number(request.params?.after ?? 0),

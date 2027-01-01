@@ -1,5 +1,5 @@
 import type { RuntimeHostClient } from "./client";
-import type { RuntimeEvent } from "./contracts";
+import type { RuntimeEvent, RuntimeReplay } from "./contracts";
 
 const encoder = new TextEncoder();
 const HEARTBEAT_MS = 15_000;
@@ -19,9 +19,14 @@ function controlFrame(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-/** SSE blocks on the runtime-host waiter and pulls one bounded replay batch at a time. */
-export function runtimeEventStream(client: RuntimeHostClient, after: number, signal: AbortSignal, authorizeBatch?: () => (event: RuntimeEvent) => boolean): ReadableStream<Uint8Array> {
-  let cursor = after;
+/** SSE blocks on the runtime-host waiter and pulls one bounded replay batch at a time.
+ * A scoped reader supplies a translation from visible event count to the private journal. */
+export function runtimeEventStream(
+  client: RuntimeHostClient, after: number, signal: AbortSignal,
+  authorizeBatch?: () => ((event: RuntimeEvent) => boolean) | null,
+  locate?: (sequence: number) => Promise<number | null>,
+): ReadableStream<Uint8Array> {
+  let cursor: number | null = locate ? null : after;
   let published = after;
   let stopped = false;
   let pulling = false;
@@ -36,22 +41,35 @@ export function runtimeEventStream(client: RuntimeHostClient, after: number, sig
         const deadline = performance.now() + HEARTBEAT_MS;
         let remaining = HEARTBEAT_MS;
         while (remaining > 0) {
-          const replay = await client.waitEvents(cursor, remaining, signal);
+          if (cursor === null && locate) {
+            cursor = await locate(published);
+            if (stopped) return;
+            remaining = Math.ceil(deadline - performance.now());
+            if (remaining <= 0) break;
+          }
+          const replay: RuntimeReplay | null = cursor === null ? null : await client.waitEvents(cursor, remaining, signal);
           if (stopped) return;
-          if (replay.reset) {
-            controller.enqueue(encoder.encode(controlFrame("reset", { floorSeq: replay.floorSeq })));
+          if (replay && !replay.reset && !replay.events.length) break;
+          const allowed = authorizeBatch?.();
+          if (replay?.reset && locate && allowed) {
+            // Compaction can retire only hidden rows. Locate the same public
+            // cursor again without disclosing the journal floor.
+            cursor = null;
+            remaining = Math.ceil(deadline - performance.now());
+            continue;
+          }
+          if (!replay || replay.reset || allowed === null) {
+            controller.enqueue(encoder.encode(controlFrame("reset", { floorSeq: locate || allowed === null ? 0 : replay?.floorSeq })));
             stopped = true;
             controller.close();
             return;
           }
-          if (!replay.events.length) break;
           const frames: string[] = [];
-          const allowed = authorizeBatch?.();
           for (const event of replay.events) {
             cursor = event.seq;
             if (allowed && !allowed(event)) continue;
-            published = cursor;
-            frames.push(messageFrame(event, published));
+            published = locate ? published + 1 : cursor;
+            frames.push(messageFrame(locate ? { ...event, seq: published } : event, published));
           }
           if (frames.length) {
             controller.enqueue(encoder.encode(frames.join("")));

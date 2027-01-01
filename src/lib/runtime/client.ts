@@ -10,7 +10,7 @@ import { parseViewerDeploymentListCursor, viewerDeploymentListLimit, viewerDeplo
   type ViewerDeploymentList, type ViewerDeploymentListOptions, type RuntimeStartupSessionEvidence, type RuntimeStartupOperationCursor } from "./contracts";
 
 
-import type { RuntimeDeliveryAction, RuntimeDeliveryActionClaim, RuntimeEventInput, RuntimeOperationCommand, RuntimeOperationResult, RuntimePendingEffect, RuntimeReceiptStatus, RuntimeReplay, RuntimeRetryOptions, RuntimeSession, RuntimeSessionRead, RuntimeSnapshot, RuntimeSocketRequest, RuntimeSocketResponse, RuntimeTransitionDetails, RuntimeTransitionOptions, ViewerDeploymentReceipt, ViewerDeploymentRequest, ViewerDeploymentStatus } from "./contracts";
+import type { SessionHead, RuntimeDeliveryAction, RuntimeDeliveryActionClaim, RuntimeEventInput, RuntimeOperationCommand, RuntimeOperationResult, RuntimePendingEffect, RuntimeReceiptStatus, RuntimeReplay, RuntimeRetryOptions, RuntimeSession, RuntimeSessionRead, RuntimeSnapshot, RuntimeSocketRequest, RuntimeSocketResponse, RuntimeTransitionDetails, RuntimeTransitionOptions, ViewerDeploymentReceipt, ViewerDeploymentRequest, ViewerDeploymentStatus } from "./contracts";
 import { RUNTIME_RPC_DEADLINE_MS, RUNTIME_SNAPSHOT_DEADLINE_MS, VIEWER_DEPLOYMENT_DEADLINE_MS } from "./deadlines";
 import { runtimeHostSocket } from "./flags";
 import { recordBlockingWait } from "@/lib/blockingWaits";
@@ -174,6 +174,7 @@ export interface RuntimeHostClient {
   /** The same snapshot as the UTF-8 JSON the host encoded, for a caller that
       only forwards it. Optional: a client without it answers `snapshot`. */
   snapshotBytes?(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<Uint8Array>;
+  sessionEventPositions?(heads: SessionHead[], count: number, signal: AbortSignal): Promise<number[]>;
   events(after: number, signal?: AbortSignal): Promise<RuntimeReplay>;
   waitEvents(after: number, timeoutMs?: number, signal?: AbortSignal): Promise<RuntimeReplay>;
   append(event: RuntimeEventInput, authorize: () => void): Promise<unknown>;
@@ -300,6 +301,20 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
   snapshotBytes(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<Uint8Array> {
     const params = options?.voiceBodiesFor ? { voiceBodiesFor: options.voiceBodiesFor } : undefined;
     return this.call("snapshot", params, options?.timeoutMs ?? this.snapshotTimeoutMs, signal, true) as Promise<Uint8Array>;
+  }
+  async sessionEventPositions(heads: SessionHead[], count: number, signal: AbortSignal): Promise<number[]> {
+    let result: unknown;
+    try {
+      result = await this.call("session-event-positions", { heads, count }, this.timeoutMs, signal);
+    } catch (error) {
+      // During succession an older host can only rejoin through a snapshot.
+      if (error instanceof RuntimeHostUnavailableError && error.message === "runtime request method is unsupported") return [];
+      throw error;
+    }
+    if (!Array.isArray(result) || result.length > count || result.some(seq => !Number.isSafeInteger(seq) || seq < 1)) {
+      throw new RuntimeHostUnavailableError("runtime session positions are invalid");
+    }
+    return result;
   }
   events(after: number, signal?: AbortSignal): Promise<RuntimeReplay> { return this.call("events", { after }, this.timeoutMs, signal) as Promise<RuntimeReplay>; }
   waitEvents(after: number, timeoutMs = 15_000, signal?: AbortSignal): Promise<RuntimeReplay> { return this.call("wait", { after, timeoutMs }, timeoutMs + 1_000, signal) as Promise<RuntimeReplay>; }

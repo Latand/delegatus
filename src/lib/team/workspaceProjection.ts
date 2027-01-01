@@ -48,6 +48,12 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
   };
 }
 
+// A journal revision counts events of exactly one session. Adding only
+// visible session heads gives a cursor independent of the installation.
+export function workspaceSequence(sessions: readonly { revision: number }[]): number {
+  return sessions.reduce((sum, session) => sum + session.revision, 0);
+}
+
 export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, refresh?: () => Scope | null): Promise<RuntimeSnapshot> {
   if (scope.owner) return snapshot;
   const projects = new Map<string, string | null>();
@@ -56,12 +62,16 @@ export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, 
   for (const session of snapshot.sessions) projects.set(session.conversationId, resolve(session.conversationId));
   const latest = refresh ? refresh() : scope;
   for (const [id, project] of projects) if (latest?.access(project) !== "none" && latest) admitted.add(id);
+  const sessions = snapshot.sessions.filter(row => admitted.has(row.conversationId));
+  const snapshotSeq = workspaceSequence(sessions);
   scope = latest ?? { ...scope, access: () => "none" };
   return {
     ...snapshot,
     // A reconnect must not reveal changes to boards outside this scope.
     filesRevision: 0,
-    sessions: snapshot.sessions.filter(row => admitted.has(row.conversationId)),
+    snapshotSeq,
+    retentionFloorSeq: 0,
+    sessions,
     attentions: snapshot.attentions.filter(row => admitted.has(row.conversationId)),
     recentOperations: snapshot.recentOperations.filter(row => admitted.has(row.conversationId)),
     edges: [],

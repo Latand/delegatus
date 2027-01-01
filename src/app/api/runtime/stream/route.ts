@@ -1,6 +1,8 @@
+import { workspaceSequence } from "@/lib/team/workspaceProjection";
 import { workspaceRoute, requestWorkspaceScope, workspaceConversationResolver } from "@/lib/team/workspaceRoute";
 import type { NextRequest } from "next/server";
 
+import { SESSION_REPLAY_BATCH, SESSION_REPLAY_LIMIT } from "@/lib/runtime/contracts";
 import { runtimeHostClient } from "@/lib/runtime/client";
 import { runtimeEventsEnabled, RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import { runtimeCursor, runtimeEventStream } from "@/lib/runtime/sse";
@@ -25,10 +27,41 @@ async function memberGET(request: NextRequest): Promise<Response> {
   }
   const initial = requestWorkspaceScope(request);
   const resolve = await workspaceConversationResolver();
-  return new Response(sessionBoundStream(request, request.signal, (signal) => runtimeEventStream(client, after, signal, () => {
-    const scope = initial ? requestWorkspaceScope(request) : null;
-    return event => !initial || Boolean(scope && (scope.owner || (event.scope.type === "session" && scope.access(resolve(event.scope.id)) !== "none")));
-  })), {
+  const member = initial && !initial.owner;
+  const projects = member ? JSON.stringify(initial.projectFilter.allowed) : null;
+  const current = () => {
+    const scope = requestWorkspaceScope(request);
+    return scope && initial && scope.memberId === initial.memberId && scope.owner === initial.owner
+      && (!member || JSON.stringify(scope.projectFilter.allowed) === projects) ? scope : null;
+  };
+  return new Response(sessionBoundStream(request, request.signal, signal => {
+    const locate = async (after: number) => {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+      const heads = client.readSnapshot ? await client.readSnapshot("owners", undefined, deadline)
+        : await client.snapshot(deadline, { voiceBodiesFor: [] });
+      const scope = current();
+      if (!scope) return null;
+      const visible = heads.sessions.filter(row => scope.access(resolve(row.conversationId)) !== "none");
+      const missing = workspaceSequence(visible) - after;
+      if (!missing) return heads.snapshotSeq;
+      if (missing < 0 || missing > SESSION_REPLAY_LIMIT || !client.sessionEventPositions) return null;
+      // The Nth most recent admitted event is the first one to replay.
+      // Pin every lookup to its snapshot revision, including across batches.
+      let positions: number[] = [];
+      for (let i = 0; i < visible.length; i += SESSION_REPLAY_BATCH) {
+        const batch = visible.slice(i, i + SESSION_REPLAY_BATCH).map(({ conversationId, revision }) => ({ conversationId, revision }));
+        const page = await client.sessionEventPositions(batch, missing, deadline);
+        if (!current()) return null;
+        positions = positions.concat(page).sort((a, b) => b - a).slice(0, missing);
+      }
+      return positions.length === missing ? positions[missing - 1]! - 1 : null;
+    };
+    return runtimeEventStream(client, after, signal, initial ? () => {
+      const scope = current();
+      if (!scope) return null;
+      return event => scope.owner || (event.scope.type === "session" && scope.access(resolve(event.scope.id)) !== "none");
+    } : undefined, member ? locate : undefined);
+  }), {
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-store",

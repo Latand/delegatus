@@ -62,6 +62,7 @@ import { POST as preflightPOST } from "@/app/api/pipelines/preflight/route";
 import * as scanCache from "@/lib/scanner/scanCache";
 import { GET as conversationsGET } from "@/app/api/conversations/route";
 import { GET as filesGET } from "@/app/api/files/route";
+import { memberFiles } from "@/app/api/files/memberFiles";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "@/app/api/files/projectionQueue";
 import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
@@ -773,15 +774,97 @@ describe("workspace authority", () => {
       registry.completeSpawn(receipt.launchId, { key: { engine: "codex", sessionId: fixtureSessionId(index + 10) }, artifactPath: `${root}/${project}.jsonl`, cwd: root, accountId: null, status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
       return receipt.conversationId;
     });
-    const source: RuntimeSnapshot = { schemaVersion: 1, snapshotSeq: 1, retentionFloorSeq: 0, serverTime: new Date(now).toISOString(), runtime: { hostEpoch: 1, health: "healthy" }, filesRevision: 1, sessions: ids.map(conversationId => ({ conversationId })) as RuntimeSnapshot["sessions"], attentions: [], recentOperations: [], edges: [], tasks: [], flows: [], workflows: [], deployments: [] };
+    const source: RuntimeSnapshot = { schemaVersion: 1, snapshotSeq: 1, retentionFloorSeq: 0, serverTime: new Date(now).toISOString(), runtime: { hostEpoch: 1, health: "healthy" }, filesRevision: 1, sessions: ids.map(conversationId => ({ conversationId, revision: 1 })) as RuntimeSnapshot["sessions"], attentions: [], recentOperations: [], edges: [], tasks: [], flows: [], workflows: [], deployments: [] };
     const scope = workspaceScope(store, member.id);
     const visible = await workspaceRuntime(scope, source);
     expect(visible.sessions.map(row => row.conversationId)).toEqual([ids[0]!]);
     expect(visible.filesRevision).toBe(0);
-    expect(await workspaceRuntime(scope, { ...source, filesRevision: 42 })).toEqual(visible);
+    expect(await workspaceRuntime(scope, { ...source, snapshotSeq: 49, retentionFloorSeq: 39, filesRevision: 42 })).toEqual(visible);
     const revoked = await workspaceRuntime(scope, source, () => { store.removeWorkspaceMember(W1, member.id); return workspaceScope(store, member.id); });
     expect(revoked.sessions).toEqual([]);
     expect(await workspaceRuntime(workspaceScope(store, owner.id), source)).toBe(source);
+  });
+
+  test("member snapshots, chosen cursors and reconnects count only admitted journal events", async () => {
+    const { RuntimeJournal } = await import("@/runtime-host/journal");
+    const { runtimeJournalClient } = await import("@/lib/runtime/startupRecipient.fixture");
+    const { filesRevisionEvent } = await import("@/lib/runtime/filesRevision");
+    const runtimeClient = await import("@/lib/runtime/client");
+    const { GET: snapshotGET } = await import("@/app/api/runtime/snapshot/route");
+    const { GET: streamGET } = await import("@/app/api/runtime/stream/route");
+    const registry = agentRegistry();
+    const [own, foreign] = ["alpha", "beta"].map((project, index) => {
+      const row = registry.beginSpawn("codex", root, { project: "repo-" + project, title: project });
+      registry.completeSpawn(row.launchId, { key: { engine: "codex", sessionId: fixtureSessionId(30 + index) },
+        artifactPath: root + "/" + project + ".jsonl", cwd: root, accountId: null, status: "idle",
+        host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
+      return row.conversationId;
+    });
+    const journal = new RuntimeJournal(":memory:", { now: () => 1_800_000_000_000 });
+    const previousSocket = process.env.LLV_RUNTIME_HOST_SOCKET;
+    process.env.LLV_RUNTIME_HOST_SOCKET = path.join(root, "fixture.sock");
+    let onPositions = () => {};
+    const client = spyOn(runtimeClient, "runtimeHostClient").mockReturnValue({
+      ...runtimeJournalClient(journal),
+      // End an idle wait immediately, preserving the journal's real reset and replay decisions.
+      waitEvents: async cursor => journal.replay(cursor),
+      sessionEventPositions: async (heads, count) => {
+        onPositions();
+        return journal.sessionEventPositions(heads, count);
+      },
+    });
+    const write = (id: string) => journal.append({ scope: runtimeScope("session", id), kind: "session-status",
+      payload: { conversationId: id, sessionKey: { engine: "codex", sessionId: id }, host: "hosted", turn: "idle" } });
+    const snapshot = async () => (await snapshotGET(request("/api/runtime/snapshot?view=summary", member))).json();
+    const frame = async (after: number, last?: number) => {
+      const req = request("/api/runtime/stream?after=" + after, member);
+      if (last !== undefined) req.headers.set("last-event-id", String(last));
+      const response = await streamGET(req);
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      try { return new TextDecoder().decode((await reader.read()).value); }
+      finally { await reader.cancel(); }
+    };
+    try {
+      write(foreign);
+      write(own);
+      const first = await snapshot();
+      const seq = first.snapshotSeq;
+      const probes = async () => Promise.all([seq, seq + 1, Number.MAX_SAFE_INTEGER].map(cursor => frame(cursor)));
+      const quiet = await probes();
+      journal.append(filesRevisionEvent(0));
+      expect(await probes()).toEqual(quiet);
+      write(foreign);
+      journal.compact(1);
+      expect(await probes()).toEqual(quiet);
+      expect(await snapshot()).toEqual(first);
+      expect(seq).toBe(1);
+      expect(quiet[0]).toContain('"publishedSeq":1');
+      expect(quiet.slice(1)).toEqual(Array(2).fill('event: reset\ndata: {"floorSeq":0}\n\n'));
+      write(own);
+      const second = await frame(seq);
+      expect(second).toStartWith("id: 2\n");
+      expect(second).toContain('"seq":2,');
+      for (let i = 0; i < 7; ++i) write(foreign);
+      write(own);
+      journal.compact(1);
+      const resumed = await frame(seq, 2);
+      expect(resumed).toStartWith("id: 3\n");
+      expect(resumed).toContain('"seq":3,');
+      expect(resumed).not.toContain(foreign);
+      expect((await snapshot()).snapshotSeq).toBe(3);
+      expect(await frame(3)).toContain('"publishedSeq":3');
+      expect(await frame(1)).toBe(quiet[1]); // an admitted event has expired
+      write(own);
+      onPositions = () => store.removeWorkspaceMember(W1, member.id);
+      expect(await frame(3)).toBe(quiet[1]);
+      expect((await (await snapshotGET(request("/api/runtime/snapshot", owner))).json()).snapshotSeq).toBe(journal.publishedSeq());
+    } finally {
+      client.mockRestore();
+      journal.close();
+      if (previousSocket === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET;
+      else process.env.LLV_RUNTIME_HOST_SOCKET = previousSocket;
+    }
   });
 
   test("the board projection removes foreign rows, aliases, names and navigation maps", () => {
@@ -1264,7 +1347,10 @@ describe("a cold pinned board scope the projection queue refuses", () => {
         stamps.add(stamp);
         const again = request("/api/files?view=summary", actor);
         again.headers.set("if-none-match", served.headers.get("etag")!);
-        const unchanged = await filesGET(again);
+        const deferred: Array<() => Promise<void>> = [];
+        const conditional = workspaceRoute("/api/files", (req: Request) => memberFiles(req, work => deferred.push(work)), true);
+        const unchanged = await conditional(again);
+        for (const work of deferred) await work();
         expect([200, 304]).toContain(unchanged.status);
         await unchanged.arrayBuffer();
         expect(unchanged.headers.get(FILES_AUTHORITY_HEADER)).toBe(stamp);

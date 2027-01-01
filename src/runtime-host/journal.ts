@@ -26,7 +26,7 @@ import { Database } from "bun:sqlite";
 
 import { codexAnswerMatchesDispatch, sameCodexRequest } from "@/lib/runtime/codexRequestReceipt";
 import {
-  RUNTIME_SCHEMA_VERSION, DeploymentAdmissionClosedError,
+  RUNTIME_SCHEMA_VERSION, SESSION_REPLAY_BATCH, SESSION_REPLAY_LIMIT, DeploymentAdmissionClosedError,
   compactViewerDeploymentError, parseViewerDeploymentListCursor, viewerDeploymentListCursor, viewerDeploymentListLimit,
   type ViewerDeploymentList, type ViewerDeploymentListOptions,
   RUNTIME_DELIVERY_DISCARDED_REASON,
@@ -2106,6 +2106,22 @@ export class RuntimeJournal {
 
   private snapshotReadStamp(): string {
     return `${this.totalChanges()}:${this.db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version}`;
+  }
+
+  /** The newest visible positions through a snapshot, even if later writes
+      arrived before this read. The scope/revision index skips every other
+      session and never decodes event payloads. */
+  sessionEventPositions(heads: unknown, count: unknown): number[] {
+    this.assertHealthy();
+    if (!Array.isArray(heads) || heads.length > SESSION_REPLAY_BATCH
+      || typeof count !== "number" || !Number.isSafeInteger(count) || count < 1 || count > SESSION_REPLAY_LIMIT
+      || heads.some(row => typeof row?.conversationId !== "string" || !row.conversationId
+        || !Number.isSafeInteger(row.revision) || row.revision < 0)) throw new Error("invalid session replay");
+    const query = this.db.query<{ seq: number }, [string, number, number]>(
+      "SELECT seq FROM events WHERE scope = ? AND revision <= ? ORDER BY revision DESC LIMIT ?",
+    );
+    const positions = heads.flatMap(row => query.all(`session:${row.conversationId}`, row.revision, count).map(event => event.seq));
+    return positions.sort((a, b) => b - a).slice(0, count);
   }
 
   replay(after: number, limit = 128): RuntimeReplay {

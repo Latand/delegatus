@@ -144,13 +144,13 @@ test("SSE omits refused events while advancing the replay cursor past them", asy
     },
   } as unknown as RuntimeHostClient;
   const abort = new AbortController();
-  const reader = runtimeEventStream(client, 0, abort.signal, () => row => row.seq !== 2).getReader();
+  const reader = runtimeEventStream(client, 0, abort.signal, () => row => row.seq !== 2, async () => 0).getReader();
   try {
     const first = new TextDecoder().decode((await reader.read()).value);
     expect(first).toContain("id: 1\n");
-    expect(first).not.toContain("id: 2\n");
-    expect(first).toContain("id: 3\n");
-    expect(new TextDecoder().decode((await reader.read()).value)).toContain("id: 4\n");
+    expect(first).toContain("id: 2\n");
+    expect(first).not.toContain("id: 3\n");
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("id: 3\n");
     expect(afters).toEqual([0, 3]);
   } finally { abort.abort(); await reader.cancel(); }
 });
@@ -196,4 +196,26 @@ test("SSE verifies authority once per replay batch after the host wait", async (
     expect(second).not.toContain("id:");
     expect(scopes).toBe(2);
   } finally { abort.abort(); await reader.cancel(); }
+});
+
+test("scoped SSE sends identical bytes across hidden journal writes and a retention advance", async () => {
+  async function frames(hidden: number) {
+    const rows = [event(1), ...Array.from({ length: hidden }, (_, i) => ({ ...event(i + 2), ...filesRevisionEvent(i) })),
+      { ...event(2), seq: 2 + hidden }];
+    let reset = hidden > 0;
+    const client = { waitEvents: async (cursor: number) => {
+      if (reset) {
+        reset = false;
+        return { reset: true, floorSeq: 900, events: [] };
+      }
+      return { reset: false, floorSeq: 0, events: rows.slice(cursor) };
+    } } as unknown as RuntimeHostClient;
+    const reader = runtimeEventStream(client, 0, new AbortController().signal,
+      () => row => row.scope.type === "session", async () => 0).getReader();
+    try {
+      const read = async () => new TextDecoder().decode((await reader.read()).value);
+      return [await read(), await read()];
+    } finally { await reader.cancel(); }
+  }
+  expect(await frames(7)).toEqual(await frames(0));
 });
