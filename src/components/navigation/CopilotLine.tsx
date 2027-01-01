@@ -98,6 +98,7 @@ export function CopilotLine({ limits: snapshot, host }: { limits: LimitsSnapshot
     if (consumePendingAccountPanel("copilot")) show();
     return onAccountPanelRequest((request) => {
       if (request.engine !== "copilot") return;
+      consumePendingAccountPanel("copilot");
       show();
       void load();
     });

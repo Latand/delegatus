@@ -1,8 +1,9 @@
 "use client";
 
 import { ChevronDown } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
+import { accountPanelRequestWaiting, onAccountPanelRequest } from "@/lib/accounts/openPanel";
 import { useLocale } from "@/lib/i18n";
 
 import { useLimitsSnapshot } from "../limitsSnapshot";
@@ -29,6 +30,15 @@ const ACCOUNTS = 290;
 export function SystemBlock() {
   const { t } = useLocale();
   const [folded, toggle] = useStoredChoice(SYSTEM_FOLDED_STORAGE_KEY, "folded", "open");
+  /* The accounts panel opens from the account lines inside, so a request for it
+     unfolds the block, whose lines claim the request as they mount. A sidebar
+     that was hidden mounts after the request and finds it waiting. */
+  const unfold = useRef(toggle);
+  useEffect(() => { unfold.current = folded ? toggle : () => {}; });
+  useEffect(() => {
+    if (accountPanelRequestWaiting()) unfold.current();
+    return onAccountPanelRequest(() => unfold.current());
+  }, []);
   return (
     <section aria-label={t("nav.system")} data-system={folded ? "folded" : "open"} className="relative flex max-h-[calc(48%-16px)] shrink-0 flex-col border-t border-border px-2 py-1">
       <button

@@ -23,7 +23,7 @@ import { projectNamer } from "@/lib/projects/projectName";
 import { accountProjection, currentObservation, freshQuotaObservation } from "@/lib/accounts/accountProjection";
 import { AUTO_BALANCE_THRESHOLD } from "@/lib/accounts/migration/quotaPolicy";
 import type { MigrationEngine } from "@/lib/accounts/migration/contracts";
-import { selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { selectProjectAccount, type SelectionAccount } from "@/lib/accounts/projectSelection";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -161,7 +161,7 @@ export async function GET() {
   const locale = operatorLocale() ?? "en";
   const boundProjectLabel = (project: string) => namer.label(project, locale);
   const codexAccountList = listCodexAccounts();
-  const selectNext = (engine: "claude" | "codex", accounts: readonly { id: string; authPresent: boolean }[]) => {
+  const selectNext = (engine: "claude" | "codex", accounts: readonly SelectionAccount[]) => {
     if (!bindings) return null;
     const selected = selectProjectAccount({
       project: null,

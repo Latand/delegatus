@@ -1,13 +1,13 @@
 /**
  * Cross-surface request to open the existing Accounts panel focused on one
- * account (issue #229). A header account badge dispatches it; the limits
- * footer's per-engine block answers by opening its panel scrolled to that
+ * account (issue #229). A header account badge dispatches it; the sidebar's
+ * account lines of that engine answer by opening the panel scrolled to that
  * account. No new menu is introduced — this only steers the existing surface.
  *
- * Desktop: the limits footer is always mounted, so the window event lands
- * synchronously. Mobile: the footer mounts only once the project drawer opens,
- * so the most recent request is also retained briefly and claimed by that
- * late-mounting block on mount.
+ * Desktop: the account lines are mounted unless the sidebar is hidden or its
+ * system block is folded; a request brings both back. Mobile: the panel mounts
+ * with the accounts screen. So the most recent request is also retained briefly
+ * and claimed by a late-mounting listener on mount.
  */
 
 export type AccountPanelEngine = "claude" | "codex" | "copilot" | "antigravity";
@@ -31,8 +31,12 @@ export function requestAccountPanel(engine: AccountPanelEngine, accountId: strin
   }
 }
 
-/** Claim a request dispatched just before this engine's block mounted (mobile
-    drawer). Returns and clears it only while fresh and engine-matched. */
+/** Whether a request is still waiting for a block to answer it. */
+export function accountPanelRequestWaiting(): boolean {
+  return pending !== null && Date.now() - pending.at <= PENDING_TTL_MS;
+}
+
+/** Claim a request, on hearing it or just after this engine's block mounted. Returns and clears it only while fresh and engine-matched. */
 export function consumePendingAccountPanel(engine: AccountPanelEngine): AccountPanelRequest | null {
   if (!pending || pending.engine !== engine) return null;
   if (Date.now() - pending.at > PENDING_TTL_MS) {

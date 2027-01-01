@@ -102,19 +102,12 @@ function accountState(select: EngineAccountsState["select"]): EngineAccountsStat
 test("the active account is collapsed at rest and the full switch flow opens on demand", async () => {
   let selected: string | null = null;
   const state = accountState(async (id) => { selected = id; return true; });
-  const projectContext = {
-    project: "project-atlas",
-    restricted: true,
-    allowed: [{ accountId: "account-north", label: "North star" }],
-    carrying: [{ accountId: "account-harbor", label: "Harbor light" }],
-    outsidePool: [],
-  };
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
   mounted.push({ root, host });
 
-  await act(async () => root.render(<EngineAccountSwitchControl state={state} projectContext={projectContext} />));
+  await act(async () => root.render(<EngineAccountSwitchControl state={state} />));
 
   const trigger = host.querySelector('button[aria-haspopup="dialog"]') as HTMLButtonElement;
   expect(trigger).toBeTruthy();
@@ -131,8 +124,6 @@ test("the active account is collapsed at rest and the full switch flow opens on 
   expect(host.textContent).toContain("Harbor light");
   expect(host.textContent).toContain("72%");
   expect(host.textContent).toContain("91%");
-  expect(host.querySelector('[data-project-account-detail="project-atlas"]')).toBeTruthy();
-  expect(host.querySelector('[data-project-account-carrying="account-harbor"]')).toBeTruthy();
   // The plan is in the status popover, one press on the dot away.
   await act(async () => (host.querySelector('[data-account-row="account-north"] [data-account-status]') as HTMLButtonElement).click());
   expect(document.body.querySelector('[data-account-status-popover="account-north"]')?.textContent).toContain("Team");

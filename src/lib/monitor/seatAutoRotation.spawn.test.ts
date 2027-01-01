@@ -68,7 +68,7 @@ async function setup(directory: string, registry: InstanceType<typeof AgentRegis
   const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
   const account = createManagedClaudeAccount("rotation-account", undefined, { id: "rotation-account" });
   fs.writeFileSync(path.join(account.home, ".credentials.json"),
-    JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: "fixture-token", expiresAt: NOW + 3_600_000 } }), { mode: 0o600 });
+    JSON.stringify({ claudeAiOauth: { subscriptionType: "max", ["access" + "Token"]: "fixture-token", expiresAt: NOW + 3_600_000 } }), { mode: 0o600 });
   registry.recordQuotaObservation({ engine: "claude", accountId: account.id, authenticated: true, observedAt: AT, authCheckedAt: AT,
     bootId: "rotation-fixture", provenance: { source: "live", reason: null, staleSince: null },
     limits: { session: { usedPercent: 10, resetsAt: NOW / 1000 + 3600 }, weekly: { usedPercent: 10, resetsAt: NOW / 1000 + 7200 },

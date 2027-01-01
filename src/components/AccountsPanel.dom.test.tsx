@@ -8,7 +8,7 @@ import { getLocale, setLocale, translate } from "@/lib/i18n";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 
-import { AccountsPanel, type ProjectAccountContext } from "./AccountsPanel";
+import { AccountsPanel } from "./AccountsPanel";
 import { SPARKLINE_AREA_OPACITY, SPARKLINE_GUIDE_OPACITY, SPARKLINE_LINE_OPACITY, sparklineGeometry } from "./AccountSparkline";
 import { formatCheckedClock, formatQuotaAsOf, formatResetClock } from "./rateLimit";
 
@@ -68,12 +68,12 @@ function state(currentLogin: ClaudeLoginView, over: Partial<EngineAccountsState>
   };
 }
 
-async function mount(initial: EngineAccountsState, placement: "footer" | "header" = "footer", projectContext?: ProjectAccountContext): Promise<{ host: HTMLDivElement; rerender(next: EngineAccountsState): Promise<void>; unmount(): Promise<void> }> {
+async function mount(initial: EngineAccountsState, placement: "footer" | "header" = "footer"): Promise<{ host: HTMLDivElement; rerender(next: EngineAccountsState): Promise<void>; unmount(): Promise<void> }> {
   const host = document.createElement("div");
   document.body.append(host);
   const root: Root = createRoot(host);
   const render = async (next: EngineAccountsState) => {
-    flushSync(() => { root.render(<AccountsPanel state={next} onClose={() => {}} placement={placement} projectContext={projectContext} />); });
+    flushSync(() => { root.render(<AccountsPanel state={next} onClose={() => {}} placement={placement} />); });
     await Promise.resolve();
   };
   await render(initial);
@@ -156,8 +156,7 @@ test.each(["en", "uk"] as const)("desktop panel marks and leads with the reset-a
     });
     expect(selected).toEqual({ kind: "available", accountId: "b" });
     const selectedId = selected.kind === "available" ? selected.accountId : null;
-    const projectContext: ProjectAccountContext = { project: "project-fixture", nextChosenAccountId: selectedId, restricted: false, allowed: [], carrying: [], outsidePool: [] };
-    const view = await mount(state(login(), { accounts, active: "a" }), "footer", projectContext);
+    const view = await mount(state(login(), { accounts: accounts.map((account) => ({ ...account, nextChosen: account.id === selectedId })), active: "a" }));
     mounted.push(view);
     const rows = [...view.host.querySelectorAll("[data-account-row]")];
     expect(rows.map((row) => row.getAttribute("data-account-row"))).toEqual(["b", "a"]);
