@@ -321,7 +321,8 @@ for (const retry of ["manual", "queued", "queued after re-enable", "queued after
       signalProcess: (_pid: number, signal: NodeJS.Signals) => { signals.push(signal); },
       // Test both a stale option and the ordinary reconnect without a new profile.
       ...(queued ? {} : { developerInstructions: memoryForResume }),
-      ...(restore && !process.env.LLV_ROLE_MEMORY ? { roleMemoryBlock: memoryForResume } : {}),
+      ...(restore && !process.env.LLV_ROLE_MEMORY ? { roleMemoryBlock: memoryForResume,
+        developerInstructions: "Latest standing order.\n\n" + memoryForResume } : {}),
     }, true);
     let host: CodexAppServerHost | undefined;
     const starts = () => server.requests.filter(r => r.method === "turn/start" || r.method === "thread/queue/start");
@@ -350,7 +351,10 @@ for (const retry of ["manual", "queued", "queued after re-enable", "queued after
       expect(methods.filter(name => name === "thread/inject_items")).toHaveLength(reenable && !restore ? 1 : 2);
       if (restore) {
         const history = readFileSync(server.rolloutPath, "utf8");
-        expect(history.lastIndexOf("Current fixture practice.")).toBeGreaterThan(history.lastIndexOf("No learned rules are in force"));
+        expect(history.split("Current fixture practice.")).toHaveLength(2);
+        expect(history.lastIndexOf("Restore the earlier Delegatus learned rules")).toBeGreaterThan(history.lastIndexOf("No learned rules are in force"));
+        expect(history).toContain("Latest standing order.");
+        expect(host.roleMemoryUnconfirmed).toBe(true);
       }
       expect(methods.lastIndexOf("thread/inject_items")).toBeLessThan(methods.indexOf(starts()[0].method));
       if (queued) expect(starts()[0].params.queuedSubmissionId).toBe("head");
@@ -382,16 +386,17 @@ test("only the latest developer role snapshot proves delivery after adoption", a
     const writes = server.requests.filter(r => r.method === "thread/inject_items");
     expect(writes).toHaveLength(1);
     const inserted = JSON.stringify(writes[0].params);
-    expect(inserted).toContain("Current fixture practice.");
+    expect(inserted).toContain("Restore the earlier Delegatus learned rules");
+    expect(inserted).not.toContain("Current fixture practice.");
     expect(inserted).not.toContain("Account guidance");
     expect(inserted).not.toContain("Launch details");
-    expect(first.roleMemoryUnconfirmed).toBe(false);
+    expect(first.roleMemoryUnconfirmed).toBe(true);
     expect(server.requests.some(r => TURN_MUTATIONS.includes(r.method))).toBe(false);
   } finally { await first.release(); }
   const next = new InjectAppServer(root);
   const second = await startHost(next, options, true);
   try {
-    expect(second.roleMemoryUnconfirmed).toBe(false);
+    expect(second.roleMemoryUnconfirmed).toBe(true);
     expect(next.requests.some(r => r.method === "thread/inject_items")).toBe(false);
   } finally { await second.release(); }
 });
@@ -1150,4 +1155,18 @@ test("a resumed thread whose Telegram is connected is told nothing", async () =>
   } finally {
     clearTelegramConnection();
   }
+});
+
+test("a turn start without matching native input cannot confirm a placed update", async () => {
+  const server = new InjectAppServer(scratchRoot());
+  writeTurn(server);
+  let observations = 0;
+  const host = await startHost(server, { developerInstructions: memoryForResume,
+    onRoleMemoryObserved: async () => { observations++; } }, true);
+  try {
+    server.startTurn();
+    await host.health();
+    expect(host.roleMemoryUnconfirmed).toBe(true);
+    expect(observations).toBe(0);
+  } finally { await host.release(); }
 });

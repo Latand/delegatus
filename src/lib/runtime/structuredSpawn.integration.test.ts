@@ -51,7 +51,7 @@ import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliver
 import { agentLivenessSnapshot, productionLivenessSources } from "@/lib/lifecycle/liveness";
 import { projectStartKey } from "@/lib/projects/startContract";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
-import { deliveredRuleIds, deliveredRuleToConversation, recordMemoryDelivery } from "@/lib/memory/deliveryLedger";
+import { confirmMemoryDelivery, deliveredRuleIds, deliveredRuleToConversation, recordMemoryDelivery } from "@/lib/memory/deliveryLedger";
 
 type UnsequencedEvent = RuntimeEvent extends infer Event
   ? Event extends RuntimeEvent ? Omit<Event, "seq"> : never
@@ -2302,9 +2302,12 @@ function deferred(): { promise: Promise<void>; resolve(): void } {
   return { promise, resolve };
 }
 
-test.each(["confirmed", "unconfirmed"])("a concurrent structured spawn replay stays pending until durable host setup finishes with %s role memory", async delivery => {
-  const unconfirmed = delivery === "unconfirmed";
-  const id = crypto.randomUUID();
+const deliveryCases = ["confirmed", "unconfirmed", "delayed context", "early context", "binding context"];
+test.each(deliveryCases)("a concurrent structured spawn replay stays pending until durable host setup finishes with %s role memory", async delivery => {
+  const direct = delivery.endsWith("context");
+  const unconfirmed = delivery === "unconfirmed" || delivery === "delayed context";
+  const pendingAtStart = unconfirmed || delivery === "binding context";
+  const id = "10000000-0000-4000-8000-00000000000" + deliveryCases.indexOf(delivery);
   const cwd = path.join(sandbox, `pending-replay-${id}`);
   fs.mkdirSync(cwd, { recursive: true });
   const artifactPath = path.join(cwd, `${id}.jsonl`);
@@ -2318,10 +2321,12 @@ test.each(["confirmed", "unconfirmed"])("a concurrent structured spawn replay st
     engine: "codex" as const,
     cwd,
     accountId: "codex-subscription",
-    parentConversationId: parent.id,
-    conversationId: child.id,
-    purpose: "resume-successor" as const,
-    launchProfile: emptyLaunchProfile({ cwd, model: "gpt-5.6-luna", parentConversationId: parent.id }),
+    ...(direct ? { purpose: "launch" as const, origin: { kind: "operator" as const } } : {
+      parentConversationId: parent.id, conversationId: child.id, purpose: "resume-successor" as const,
+    }),
+    launchProfile: emptyLaunchProfile({ cwd, model: "gpt-5.6-luna", ...(direct
+      ? { startContext: { clean: false, repository: false, role: null, rules: ["Use the fixture."] } }
+      : { parentConversationId: parent.id }) }),
     clientAttemptId: `attempt_${id}`,
     requestDigest: id.replaceAll("-", "").padEnd(64, "0").slice(0, 64),
   };
@@ -2353,7 +2358,7 @@ test.each(["confirmed", "unconfirmed"])("a concurrent structured spawn replay st
   }, {
     startHost: async (_input, _capability, _deadline, prepared) => {
       prepared(receipt);
-      return Object.assign(host, { roleMemoryUnconfirmed: unconfirmed });
+      return Object.assign(host, { roleMemoryUnconfirmed: pendingAtStart });
     },
     bindHost: async (targetRegistry, key, runningHost, claimOwner, claimEpoch) => {
       bindReached.resolve();
@@ -2381,11 +2386,39 @@ test.each(["confirmed", "unconfirmed"])("a concurrent structured spawn replay st
   const response = spawnResponseForReceipt(replay.receipt, replay.receipt.artifactPath, { structured: true });
   expect(response).toMatchObject({ launched: false, state: "path-pending", path: null });
 
+  if (delivery === "binding context") await confirmMemoryDelivery(receipt);
   allowBind.resolve();
   await expect(spawning).resolves.toMatchObject({ launched: true, state: "settled", path: artifactPath });
   expect(deliveredRuleIds(attempt, conversationId).has(rule.id)).toBe(!unconfirmed);
   expect(deliveredRuleToConversation(conversationId, rule.id, rule.hash)).toBe(!unconfirmed);
-  expect(staged.mock.calls.map(args => args[2])).toEqual([unconfirmed ? undefined : receipt.contextDelivery]);
+  expect(staged.mock.calls.map(args => args[2])).toEqual([pendingAtStart ? undefined : receipt.contextDelivery]);
+
+  if (direct) {
+    const { setAgentRegistryForTests } = await import("@/lib/agent/registry");
+    const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
+    const { NextRequest } = await import("next/server");
+    const { POST } = await import("@/app/api/spawn/context/route");
+    const readContext = () => POST(new NextRequest("http://localhost/api/spawn/context", {
+      method: "POST", headers: { origin: "http://localhost", host: "localhost", "sec-fetch-site": "same-origin",
+        "content-type": "application/json", cookie: "llv_operator=" + soloBrowserSession() },
+      body: JSON.stringify({ launchId: begun.receipt.launchId }),
+    }));
+    setAgentRegistryForTests(registry);
+    try {
+      if (unconfirmed) {
+        expect((await readContext()).status).toBe(503);
+        await confirmMemoryDelivery({ ...receipt, token: "unrelated" });
+        expect((await readContext()).status).toBe(503);
+        await confirmMemoryDelivery(receipt);
+        expect(deliveredRuleIds(attempt, conversationId).has(rule.id)).toBe(true);
+      }
+      const result = await readContext();
+      expect(result.status).toBe(200);
+      expect(registry.spawnReceipt(begun.receipt.launchId)?.contextDelivery).toEqual(receipt.contextDelivery);
+      expect(await result.json()).toMatchObject({ count: 2, rules: [{ id: rule.id }], engineMemory: false });
+    } finally { setAgentRegistryForTests(null); }
+    return;
+  }
   expect(journal.snapshot().sessions.find((session) => session.conversationId === begun.receipt.conversationId))
     .toMatchObject({ parentConversationId: parent.id });
   expect(journal.snapshot().edges.filter((edge) => edge.childConversationId === begun.receipt.conversationId))

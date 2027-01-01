@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
+import { orderBlock } from "@/lib/decisions/orderBlock";
 import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import { FileRuntimeEventStore } from "./eventStore";
 import { structuredContent } from "./structuredContent";
@@ -35,7 +36,7 @@ async function until(predicate: () => boolean, timeout = 10_000) {
 function sse(type: string, data: object) {
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 }
-async function fixture(developerInstructions?: string, memory: Pick<CodexAppServerHostOptions, "roleMemoryBlock" | "onRoleMemoryObserved"> = {}) {
+async function fixture(developerInstructions?: string, memory: Pick<CodexAppServerHostOptions, "roleMemoryBlock" | "onRoleMemoryObserved" | "startContext"> = {}) {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "inj-real-"));
   const model = "fixture-model";
   const requests: Array<{ body: { input?: unknown[] } }> = [];
@@ -100,6 +101,10 @@ plugins = false
     injectObservationTimeoutMs: 30_000,
     eventStore: new FileRuntimeEventStore(path.join(root, "events")),
     spawnProcess: (command, args, options) => {
+      // Clean starts get a separate home. Give that sandbox only our loopback provider.
+      if (memory.startContext?.clean) {
+        fs.copyFileSync(path.join(codexHome, "config.toml"), path.join(options.env!.CODEX_HOME!, "config.toml"));
+      }
       const child = spawn(command, args, options);
       processChild = child;
       const write = child.stdin.write.bind(child.stdin);
@@ -326,10 +331,13 @@ test("real Codex supersedes old guidance with an empty directive on stop and res
       await until(() => f.requests.length === n + 1 && f.notes.filter(note => note.method === "turn/completed").length >= n + 1);
       const body = JSON.stringify(f.requests[n]!.body);
       const marker = JSON.stringify(rule).slice(1, -1);
-      expect(body.split(marker).length - 1).toBe(n === 3 ? 2 : 1);
+      expect(body.split(marker).length - 1).toBe(1);
       expect(body.split(stopped).length - 1).toBe(n ? 1 : 0);
       if (off) expect(body.lastIndexOf(stopped)).toBeGreaterThan(body.lastIndexOf(marker));
-      else expect(body.lastIndexOf(marker)).toBeGreaterThan(body.lastIndexOf(stopped));
+      else if (n === 3) {
+        expect(body.lastIndexOf("Restore the earlier Delegatus learned rules")).toBeGreaterThan(body.lastIndexOf(stopped));
+        expect(body).toContain("fixture turn 0");
+      }
       await until(() => !host.roleMemoryUnconfirmed);
     }
     expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(2);
@@ -396,18 +404,32 @@ test("real Codex credits a prepared fresh receipt only after matching native inp
 
 test.each([true, false])("real Codex keeps the same learned block once when adjacent guidance changes (separate section %s)", async separate => {
   const rule = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Check each record.";
-  const f = await fixture(rule + "\n\nEarlier guidance.", separate ? { roleMemoryBlock: rule } : {});
+  const orders = (decision: string) => orderBlock([{
+    id: "fixture-order", decisionId: "fixture", scope: "project", project: "native-orders", taskId: null,
+    term: "changed", until: null, about: "other", givenBy: "operator", givenAt: "2026-10-12T00:00:00.000Z",
+    question: decision, decision, comment: null, quote: null,
+  }]);
+  const f = await fixture(orders("Earlier standing order.") + "\n\n" + rule + "\n\nEarlier guidance.", separate ? { roleMemoryBlock: rule } : {});
   let host = f.host;
   try {
     f.releaseFirst();
     await host.send({ id: "first", text: "initial turn" });
     await until(() => f.requests.length === 1 && f.notes.some(note => note.method === "turn/completed"));
     await host.release();
-    host = await f.resume({ developerInstructions: rule + "\n\nChanged guidance." });
+    host = await f.resume({ developerInstructions: orders("Current standing order.") + "\n\n" + rule + "\n\nChanged guidance." });
     await host.send({ id: "second", text: "next turn" });
     await until(() => f.requests.length === 2);
     expect(JSON.stringify(f.requests[1]!.body).split(JSON.stringify(rule).slice(1, -1))).toHaveLength(2);
-    expect(f.rpcOut.filter(row => row.method === "thread/inject_items")).toHaveLength(0);
+    const input = JSON.stringify(f.requests[1]!.body);
+    expect(input).toContain("initial turn");
+    expect(input.split("Current standing order.")).toHaveLength(2);
+    expect(input.split("Changed guidance.")).toHaveLength(2);
+    const replaces = input.lastIndexOf("These standing orders and launch instructions replace earlier versions");
+    expect(replaces).toBeGreaterThan(input.indexOf("Earlier guidance."));
+    expect(input.indexOf("Current standing order.")).toBeGreaterThan(replaces);
+    expect(input.slice(replaces)).not.toContain("Earlier standing order.");
+    expect(input.slice(replaces)).not.toContain("Earlier guidance.");
+    expect(input).toContain(JSON.stringify(orders("Current standing order.")).slice(1, -1));
   } finally {
     await host.release().catch(() => {});
     await f.stop();
@@ -465,7 +487,7 @@ for (const previous of ["absent", "shorter"] as const) test(`real Codex refreshe
         await host.release();
         host = await f.resume({ developerInstructions: full });
       }
-      expect(host.roleMemoryUnconfirmed).toBe(n === 0 && previous === "shorter");
+      expect(host.roleMemoryUnconfirmed).toBe(n > 0 || previous === "shorter");
       expect(f.requests).toHaveLength(n);
       await host.send({ id: "read-instructions-" + n, text: "fixture turn " + n });
       await until(() => f.requests.length === n + 1 && f.notes.filter(note => note.method === "turn/completed").length >= n + 1);
@@ -473,6 +495,7 @@ for (const previous of ["absent", "shorter"] as const) test(`real Codex refreshe
       const occurrences = (value: string) => body.split(JSON.stringify(value).slice(1, -1)).length - 1;
       expect(occurrences(earlier)).toBe(previous === "absent" ? 0 : 1);
       expect(occurrences(full)).toBe(n > 0 ? 1 : 0);
+      await until(() => !host.roleMemoryUnconfirmed);
     }
     expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
   } finally {
@@ -480,3 +503,94 @@ for (const previous of ["absent", "shorter"] as const) test(`real Codex refreshe
     await f.stop();
   }
 }, 60_000 + 3 * STARTUP_ALLOWANCE_MS);
+
+test("real Codex preserves the learned section across pages of later rollout events", async () => {
+  const block = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Keep the earlier turn.";
+  const f = await fixture(block);
+  let host = f.host;
+  try {
+    f.releaseFirst();
+    await host.send({ id: "before-pages", text: "original conversation" });
+    await until(() => f.requests.length === 1 && f.notes.some(note => note.method === "turn/completed"));
+    await host.release();
+    const file = host.identity.path!;
+    const rows = fs.readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const event = rows.find(row => row.type === "event_msg" && row.payload.type === "token_count");
+    expect(event).toBeDefined();
+    const count = Math.ceil(2_430_000 / JSON.stringify(event).length);
+    fs.appendFileSync(file, Array.from({ length: count }, (_, n) =>
+      JSON.stringify({ ...event, ordinal: (rows.at(-1).ordinal ?? rows.length) + 1 + n }) + "\n").join(""));
+    host = await f.resume({});
+    await host.send({ id: "after-pages", text: "read the earlier turn" });
+    await until(() => f.requests.length === 2);
+    const input = JSON.stringify(f.requests[1]!.body);
+    expect(input).toContain("original conversation");
+    expect(input.split(JSON.stringify(block).slice(1, -1))).toHaveLength(2);
+  } finally { await host.release().catch(() => {}); await f.stop(); }
+}, 60_000 + 2 * STARTUP_ALLOWANCE_MS);
+
+test("real Codex leaves abandoned placement pending and credits the next observed resume once", async () => {
+  const block = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Check the first input.";
+  const f = await fixture();
+  let host = f.host;
+  const observed: number[] = [];
+  try {
+    f.releaseFirst();
+    await host.send({ id: "before-placement", text: "original conversation" });
+    await until(() => f.requests.length === 1 && f.notes.some(note => note.method === "turn/completed"));
+    for (const n of [1, 2]) {
+      await host.release();
+      host = await f.resume({ developerInstructions: block, onRoleMemoryObserved: async () => { observed.push(n); } });
+      expect(f.requests).toHaveLength(1);
+      expect(observed).toEqual([]);
+      expect(host.roleMemoryUnconfirmed).toBe(true);
+    }
+    await host.send({ id: "after-placement", text: "read the current rules" });
+    await until(() => f.requests.length === 2 && !host.roleMemoryUnconfirmed);
+    expect(JSON.stringify(f.requests[1]!.body).split(JSON.stringify(block).slice(1, -1))).toHaveLength(2);
+    expect(observed).toEqual([2]);
+  } finally { await host.release().catch(() => {}); await f.stop(); }
+}, 60_000 + 3 * STARTUP_ALLOWANCE_MS);
+
+test.each([true, false])("real Codex observes raw clean role input only for an explicit selection (%s)", async selected => {
+  const { codexLaunchMemory } = await import("@/lib/memory/roleLaunch");
+  const { roleMemoryCollection } = await import("@/lib/memory/roleStore");
+  const { memoryDeliveries } = await import("@/lib/memory/deliveryLedger");
+  const project = "native-clean-" + String(selected);
+  const conversationId = "conversation_" + project;
+  const startContext = { clean: true, repository: false, role: selected ? "builder" as const : null,
+    rules: selected ? ["Extra launch instructions."] : [] };
+  const raw = "Keep the fixture record.";
+  const id = selected ? "r_00000000000000b1" : "r_00000000000000b2";
+  const scope = "role:" + project + ":builder";
+  const at = "2026-10-12T00:00:00.000Z";
+  roleMemoryCollection(true)!.boundedPatch(2, tx => {
+    tx.put({ kind: "rule", id, scope, rule: raw, state: "active", hints: [], why: "A fixture lost its input.",
+      source: { project, roleId: "builder", pipelineId: "fixture", stageId: "build", attempt: 1, conversationId, fixRound: false },
+      createdAt: at, changedAt: at });
+    tx.put({ kind: "scope", scope, revision: 1, active: [id], history: [] });
+  });
+  const memory = await codexLaunchMemory({ cleanMemory: true, startContext,
+    ...(selected ? { learnedRules: { project, roleId: "builder" } } : {}) },
+    { engine: "codex", conversationId, cwd: process.cwd(), nativeMemoryEnabled: false });
+  expect(memory.roleMemoryBlock).toBe(selected ? raw : null);
+  if (!("onRoleMemoryObserved" in memory)) throw Error("missing fresh Codex receipt");
+  const confirmed = () => memoryDeliveries().find(row => row.delivery.conversationId === conversationId)?.delivery.confirmed;
+  let observations = 0;
+  const f = await fixture(memory.developerInstructions, {
+    roleMemoryBlock: memory.roleMemoryBlock, startContext,
+    onRoleMemoryObserved: async () => { observations++; await memory.onRoleMemoryObserved(); },
+  });
+  try {
+    expect(f.host.roleMemoryUnconfirmed).toBe(selected);
+    f.releaseFirst();
+    await f.host.send({ id: "clean-role", text: "clean conversation" });
+    await until(() => f.requests.length === 1 && f.notes.some(note => note.method === "turn/completed"));
+    const input = JSON.stringify(f.requests[0]!.body);
+    expect(input.split(JSON.stringify(raw).slice(1, -1))).toHaveLength(selected ? 2 : 1);
+    expect(input).not.toContain("Delegatus role memory");
+    await until(() => !f.host.roleMemoryUnconfirmed, 2000);
+    expect(observations).toBe(Number(selected));
+    if (selected) expect(confirmed()).toBe(true);
+  } finally { await f.stop(); }
+}, 60_000 + STARTUP_ALLOWANCE_MS);

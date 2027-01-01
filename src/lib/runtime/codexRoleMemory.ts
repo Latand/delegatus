@@ -17,78 +17,118 @@ export function legacyRoleMemoryBlock(text: string | undefined): string | null {
   return split > 0 && section.slice(0, split).includes("\n- [") ? section.slice(0, split) : section;
 }
 
-const WINDOW = 2 * 1024 * 1024;
 export const CLEARED_ROLE_MEMORY = LEARNED_RULES_HEADING + ": No learned rules are in force for this run.";
-const heading = Buffer.from(LEARNED_RULES_HEADING);
-type Evidence = "current" | "refresh" | "empty" | "unavailable";
+const GUIDANCE = "These standing orders and launch instructions replace earlier versions for this run. Keep later operator corrections in force.\n\n";
+const RESTORE = "Restore the earlier Delegatus learned rules";
+const restore = (position: number) => `${RESTORE} in developer block number ${position} counting backwards from here. Count only nonempty learned-rule blocks. Ignore intervening replacements and withdrawals. Keep later operator corrections in force.`;
 
-function developerBlock(message: unknown, expected: string): Evidence | undefined {
-  const item = message as { type?: string; role?: string; content?: { type?: string; text?: string }[] } | null;
-  if (item?.type !== "message" || item.role !== "developer" || !Array.isArray(item.content)) return;
-  for (let i = item.content.length - 1; i >= 0; i--) {
-    const part = item.content[i];
-    if (part?.type !== "input_text" || typeof part.text !== "string" || !part.text.includes(LEARNED_RULES_HEADING)) continue;
-    // Codex can surround the launch block with other instruction sections.
-    // A prefix of the previous wording cannot stand for a shorter rule.
-    const at = part.text.lastIndexOf(expected);
-    if (at < 0 || (at > 0 && part.text[at - 1] !== "\n")) return "refresh";
-    const rest = part.text.slice(at + expected.length);
-    if (rest.includes(LEARNED_RULES_HEADING)) return "refresh";
-    return !rest || rest.startsWith("\n\n") ? "current" : "refresh";
+type Evidence = "current" | "refresh" | "empty" | "unavailable";
+type Context = { memory: Evidence; materialized: boolean; restore?: string; guidance?: string };
+
+function exactSection(text: string, expected: string) {
+  const at = text.lastIndexOf(expected);
+  if (at < 0 || (at > 0 && text[at - 1] !== "\n")) return false;
+  const rest = text.slice(at + expected.length);
+  return !rest || (rest.startsWith("\n\n") && !rest.includes(LEARNED_RULES_HEADING));
+}
+
+/** Read the stable prefix in reverse pages. Keep split lines as bytes until
+ * complete, and skip unrelated events without decoding their payloads. */
+async function* history(file: fs.FileHandle, size: number) {
+  let parts: Buffer[] = [];
+  for (let cursor = size; cursor > 0;) {
+    const length = Math.min(cursor, 256 * 1024);
+    cursor -= length;
+    const bytes = Buffer.allocUnsafe(length);
+    for (let filled = 0; filled < length;) {
+      const { bytesRead } = await file.read(bytes, filled, length - filled, cursor + filled);
+      if (!bytesRead) throw Error("Codex history changed during read");
+      filled += bytesRead;
+    }
+    for (let end = length; end > 0;) {
+      const newline = bytes.lastIndexOf(10, end - 1);
+      const slice = bytes.subarray(newline + 1, end);
+      end = newline;
+      if (newline < 0 && cursor) { parts.push(slice); break; }
+      const line = parts.length ? Buffer.concat([slice, ...parts.reverse()]) : slice;
+      parts = [];
+      if (line.includes('"turn_context"') || line.includes('"compacted"') || line.includes('"developer"')) {
+        yield JSON.parse(line.toString("utf8"));
+      }
+    }
   }
 }
 
-/** A resumed app-server uses its materialized history for the next turn.
- * Look backwards for the last developer snapshot, never for a quotation in
- * a user message or a tool result. Bound cold reads on long-lived seats.
- * If the whole visible window advanced, supply a fresh copy once. */
-export async function codexMemoryEvidence(path: string | null | undefined, expected: string, hasTurns: boolean): Promise<Evidence> {
-  if (!path) return hasTurns ? "unavailable" : "empty";
+/** Resolve the latest directive and any earlier exact copy independently.
+ * A compaction replaces everything before it. A reference can only restore
+ * a block that is still present in the replacement history. */
+export async function codexRoleContext(path: string | null | undefined, expected: string, hasTurns: boolean,
+  instructions?: string, turnId?: string): Promise<Context> {
+  const unavailable: Context = { memory: "unavailable", materialized: hasTurns };
+  if (!path) return hasTurns ? unavailable : { memory: "empty", materialized: false };
+  const withdrawal = expected === CLEARED_ROLE_MEMORY;
+  const raw = !expected.startsWith(LEARNED_RULES_HEADING);
+  const adjacent = instructions?.split(expected).map(part => part.trim()).filter(Boolean).join("\n\n");
+  const guidance = adjacent ? GUIDANCE + adjacent : undefined;
+  let guidanceCurrent: boolean | undefined = guidance ? undefined : true;
+  let materialized = hasTurns;
+  let latest: string | undefined;
+  let position = 0;
+  let match = 0;
+  let foundTurn = !turnId;
+  const inspect = (message: unknown) => {
+    const item = message as { type?: string; role?: string; content?: { type?: string; text?: string }[] } | null;
+    if (item?.type !== "message" || item.role !== "developer" || !Array.isArray(item.content)) return;
+    for (let i = item.content.length - 1; i >= 0; i--) {
+      const part = item.content[i];
+      if (part?.type !== "input_text" || typeof part.text !== "string") continue;
+      const text = part.text;
+      if (text.startsWith(GUIDANCE)) {
+        guidanceCurrent ??= text === guidance;
+        continue;
+      }
+      if (instructions && exactSection(text, instructions)) guidanceCurrent ??= true;
+      if (raw) {
+        if (text.startsWith(expected) && exactSection(text, expected)) latest ??= text;
+        continue;
+      }
+      if (text.startsWith(RESTORE)) { latest ??= text; continue; }
+      if (!carriesRoleMemory(text)) continue;
+      latest ??= text;
+      if (exactSection(text, CLEARED_ROLE_MEMORY)) continue;
+      position++;
+      if (!match && exactSection(text, expected)) match = position;
+    }
+  };
   try {
     const file = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = await file.stat();
-      if (!stat.isFile()) return "unavailable";
-      const start = Math.max(0, stat.size - WINDOW);
-      const bytes = Buffer.allocUnsafe(stat.size - start);
-      let filled = 0;
-      while (filled < bytes.length) {
-        const { bytesRead } = await file.read(bytes, filled, bytes.length - filled, start + filled);
-        if (!bytesRead) return "unavailable";
-        filled += bytesRead;
-      }
-      let materialized = hasTurns || start > 0;
-      for (let end = filled; end > 0;) {
-        const newline = bytes.lastIndexOf(10, end - 1);
-        if (newline < 0 && start > 0) break;
-        const line = bytes.subarray(newline + 1, end);
-        end = newline;
-        if (!line.length || (!line.includes(heading) && !line.includes('"compacted"')
-          && (materialized || !line.includes('"turn_context"')))) continue;
-        const row = JSON.parse(line.toString("utf8"));
-        if (row?.type === "turn_context") materialized = true;
-        if (row?.type === "response_item") {
-          const evidence = developerBlock(row.payload, expected);
-          if (evidence) return evidence;
+      if (!stat.isFile()) return unavailable;
+      for await (const row of history(file, stat.size)) {
+        if (row?.type === "turn_context") {
+          materialized = true;
+          if (!foundTurn && row.payload?.turn_id !== turnId) return unavailable;
+          foundTurn = true;
         }
+        if (!foundTurn) continue;
+        if (row?.type === "response_item") inspect(row.payload);
         if (row?.type === "compacted") {
-          const history = row.payload?.replacement_history;
-          if (Array.isArray(history)) {
-            for (let i = history.length - 1; i >= 0; i--) {
-              const evidence = developerBlock(history[i], expected);
-              if (evidence) return evidence;
-            }
-          }
-          return expected === CLEARED_ROLE_MEMORY ? "empty" : "refresh";
+          materialized = true;
+          const replacement = row.payload?.replacement_history;
+          if (Array.isArray(replacement)) for (let i = replacement.length - 1; i >= 0; i--) inspect(replacement[i]);
+          break;
         }
+        if (guidanceCurrent !== undefined && latest && (raw || withdrawal || match)) break;
       }
-      // An empty start needs no historical message unless a previous block
-      // was found or an older part of this history is outside the window.
-      if (expected === CLEARED_ROLE_MEMORY) return start ? "unavailable" : "empty";
-      return materialized ? "refresh" : "empty";
     } finally { await file.close(); }
-  } catch {
-    // Neither transcript lines nor private paths belong in diagnostics.
-    return "unavailable";
-  }
+  } catch { return unavailable; }
+  if (!foundTurn) return unavailable;
+  const current = latest && (exactSection(latest, expected) || (match && latest === restore(match)));
+  const memory = current ? "current" : latest || (materialized && !withdrawal) ? "refresh" : "empty";
+  return { memory, materialized, restore: match ? restore(match) : undefined, guidance: guidanceCurrent ? undefined : guidance };
+}
+
+export async function codexMemoryEvidence(path: string | null | undefined, expected: string, hasTurns: boolean, turnId?: string): Promise<Evidence> {
+  return (await codexRoleContext(path, expected, hasTurns, undefined, turnId)).memory;
 }

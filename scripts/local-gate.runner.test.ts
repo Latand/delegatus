@@ -940,3 +940,25 @@ test.if(process.platform === "linux")("the held scan slot expires at the finite 
   } finally { held.release(); clock.mockRestore(); }
   (await acquirePrivacyPublicationSlot(env)).release();
 });
+
+test("head and baseline comparison inputs follow the native fixture, including its first appearance", async () => {
+  const { environmentFingerprint } = await import("./gate-cache");
+  const { comparisonFileEnvironment } = await import("./local-gate-tests");
+  const root = mkdtempSync(path.join(tmpdir(), "comparison-pin-"));
+  try {
+    const file = path.join(root, "codex");
+    const pin = { NODE_ENV: "test" as const, LLV_GATE_INJECTION_CODEX: file };
+    for (const suite of ["injectCli", "injectResponses"]) {
+      const name = "src/lib/runtime/codexAppServerHost." + suite + ".test.ts";
+      expect(comparisonFileEnvironment(path.join(root, suite), pin, name).LLV_CODEX_BINARY).toBe(file);
+    }
+    const before = environmentFingerprint({ NODE_ENV: "test" });
+    const missing = environmentFingerprint(pin);
+    writeFileSync(file, "fixture A");
+    const first = environmentFingerprint(pin);
+    expect(environmentFingerprint(pin)).toBe(first);
+    writeFileSync(file, "fixture B");
+    expect(new Set([before, missing, first, environmentFingerprint(pin),
+      environmentFingerprint({ ...pin, LLV_GATE_INJECTION_CODEX: file + "-other" })]).size).toBe(5);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

@@ -71,11 +71,9 @@ export async function codexLaunchMemory(profile: MemoryProfile, start: MemoryEng
   let receipt: MemoryDeliveryReceipt | undefined;
   const prepared = (value: MemoryDeliveryReceipt) => { receipt = value; onPrepared?.(value); };
   if (retained && (!roleMemoryEnabled() || !profile?.learnedRules || profile.cleanMemory || profile.startContext?.clean)) {
-    return { roleMemoryBlock: null };
+    return { roleMemoryBlock: null, developerInstructions: await seatOrders(profile, start) };
   }
-  const instructions = retained
-    ? { roleMemoryBlock: await launchMemory(profile, { ...start, nativeMemoryEnabled: false }, prepared) || null }
-    : await launchInstructions(profile, start, prepared);
+  const instructions = await launchInstructions(profile, retained ? { ...start, nativeMemoryEnabled: false } : start, prepared);
   return { ...instructions, onRoleMemoryObserved: () => confirmMemoryDelivery(receipt) };
 }
 

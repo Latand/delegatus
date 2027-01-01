@@ -11227,6 +11227,17 @@ export class AgentRegistry {
     });
   }
 
+  async confirmCodexSpawnContext(launchId: string, conversationId: string, key: SessionKey,
+    delivery: NonNullable<SpawnReceipt["contextDelivery"]>): Promise<void> {
+    await this.deliveryWriteOrBusy({ label: "spawn.context-confirm", operationId: launchId }, () => this.mutate(file => {
+      const receipt = file.receipts[launchId];
+      if (!receipt?.launchProfile.startContext || receipt.contextDelivery || receipt.engine !== "codex"
+        || receipt.conversationId !== conversationId || !receipt.key || sessionKeyId(receipt.key) !== sessionKeyId(key)
+        || (receipt.state !== "path-pending" && receipt.state !== "completed")) return;
+      receipt.contextDelivery = clone(delivery);
+    }));
+  }
+
   finalizeStructuredSpawn(launchId: string): SpawnSettlement {
     return this.mutate((file) => {
       const receipt = file.receipts[launchId];

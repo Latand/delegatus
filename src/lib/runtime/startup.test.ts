@@ -161,6 +161,7 @@ test.each([false, true])("startup socket adoption prepares current rules and pre
         const options = await optionsFor(store.readOnlySnapshot().entries["codex:skills-socket"]!);
         expect(options.omitSkillsInstructions).toBe(delegated);
         expect(options.roleMemoryBlock).toContain(rule);
+        expect(options.developerInstructions).toContain("Orders in force");
         expect(options.mcpServers).toEqual(["viewer"]);
         expect(options.plugins).toEqual([]);
         observed = true;

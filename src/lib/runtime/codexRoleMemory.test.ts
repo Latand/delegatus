@@ -57,3 +57,21 @@ test("an adjacent order cannot become part of a compact role refresh or quote pr
   append(message("An example mentions " + section));
   expect(await codexMemoryEvidence(file, section, true)).toBe("refresh");
 });
+
+test("a developer block survives several pages and a split UTF-8 character until compaction replaces it", async () => {
+  append(message(block));
+  for (let n = 0; n < 7; n++) append({ output: "語".repeat(155_000) }, "event_msg");
+  expect(await codexMemoryEvidence(file, block, true)).toBe("current");
+  append({ replacement_history: [message(block, "user")] }, "compacted");
+  expect(await codexMemoryEvidence(file, block, true)).toBe("refresh");
+});
+
+test("raw role input must be an exact developer section", async () => {
+  const role = "Check the fixture.\nInspect the result.";
+  append(message(role, "user"));
+  append(message(role + " Extra."));
+  append(message("Other content.\n" + role));
+  expect(await codexMemoryEvidence(file, role, true)).toBe("refresh");
+  append(message(role + "\n\nOther guidance."));
+  expect(await codexMemoryEvidence(file, role, true)).toBe("current");
+});

@@ -4081,8 +4081,16 @@ export async function spawnStructuredConversation(
       }
     });
     host = await withinDurableSetup(startingHost);
-    // Drop both kinds of credit while retaining the unconfirmed ledger entry.
-    if (host.roleMemoryUnconfirmed) memoryDelivery = undefined;
+    // Native input can arrive on either side of identity staging. Keep the
+    // exact context private until both staging and observation have finished.
+    const pending = host.roleMemoryUnconfirmed ? memoryDelivery : undefined;
+    let observedBeforeStaging = false;
+    if (pending) {
+      memoryDelivery = undefined;
+      if (input.engine === "codex" && pending.contextDelivery && input.receipt.launchProfile.startContext) {
+        pending.onConfirmed = async () => { observedBeforeStaging = true; };
+      }
+    }
     await withinDurableSetup(retainHost(host));
     assertMemberCurrent();
     if (host.viewerMcpTransport) (await input.registry.deliveryWriteOrBusy({ label: "registry.setReceiptViewerMcpTransport" }, input.registry.setReceiptViewerMcpTransport.bind(input.registry, input.receipt.launchId, host.viewerMcpTransport)));
@@ -4111,6 +4119,12 @@ export async function spawnStructuredConversation(
       pendingAction: "spawn",
     }, memoryDelivery?.contextDelivery ?? (input.engine === "copilot" ? { rules: [], engineMemory: true } : undefined))));
     if (staged.kind === "conflict") throw new Error(`structured spawn registry conflict: ${staged.code}`);
+    if (pending?.onConfirmed && pending.contextDelivery) {
+      const { launchId, conversationId } = staged.receipt;
+      const delivery = pending.contextDelivery;
+      pending.onConfirmed = () => input.registry.confirmCodexSpawnContext(launchId, conversationId, identity.key, delivery);
+      if (observedBeforeStaging) await withinDurableSetup(pending.onConfirmed());
+    }
     const stagedPath = identityMaterializationFence().allowsReceipt(staged.receipt, { structured: true })
       ? identity.path
       : null;

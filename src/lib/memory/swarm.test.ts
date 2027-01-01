@@ -21,7 +21,7 @@ import { ruleUsageCounts } from "./roleViewSource";
 import { claimPass } from "./curation/store";
 import { readCuration } from "./curation/read";
 import { applyCuration } from "./curation/apply";
-import * as selector from "./roleSelect";
+import * as selection from "./roleSelection";
 import { roleSelectionCollection } from "./roleSelection";
 
 const NOW = "2026-10-23T00:00:00.000Z";
@@ -249,6 +249,19 @@ test.each([0, 1, 3])("opt-out leaves only the %i local omissions on a resumed at
     tx.put({ kind: "scope", scope: original.scope, revision: 2, active: rows.map(row => row.id), history: [] });
   });
   updatePreferences({ swarmRules: true });
+  // Reopen a historical bounded selection. New attempts deliver every active rule.
+  await selection.prepareRoleSelection();
+  const snapshot = learnedRulesSnapshot(PROJECT, "builder");
+  const bounded = selection.selectedSnapshot(snapshot, {
+    selector: "bm25", shadowIds: rows.slice(0, 36).map(row => row.id), scores: [],
+  });
+  const store = roleSelectionCollection()!;
+  try {
+    store.boundedPatch(1, tx => tx.put({
+      ...selection.selectionCandidate(start().attempt!, bounded),
+      selector: "bm25", mode: "bm25", selectorVersion: "1", reason: "bm25",
+    }));
+  } finally { store.close(); }
   const first = (await learnedRulesForLaunchProfile(profile, start()))!;
   expect(blockLayout(first).omitted).toBe(extra + 1);
   expect(storedLeftOutLine(first)).toContain("observatory");
@@ -265,18 +278,25 @@ test.each([0, 1, 3])("opt-out leaves only the %i local omissions on a resumed at
   expect(await learnedRulesForLaunchProfile(profile, start())).toBe(first);
 });
 
-test("consent changed after asynchronous selection is checked again before delivery", async () => {
+test("consent changed during attempt preparation is checked at ledger admission", async () => {
   updatePreferences({ swarmRules: true });
-  const held = spyOn(selector, "selectRoleMemory").mockImplementation(async () => {
+  expect(learnedRulesSnapshot(PROJECT, "builder").block).toContain(TEXT);
+  const prepare = selection.prepareRoleSelection;
+  const held = spyOn(selection, "prepareRoleSelection").mockImplementation(async () => {
+    await prepare();
     updatePreferences({ swarmRules: false });
-    return { selector: "whole", selectorVersion: "1", reason: "no-brief", scores: [], shadowIds: [] };
   });
   try {
     const block = await learnedRulesForLaunchProfile(profile, start());
     expect(held).toHaveBeenCalledTimes(1);
     expect(block).not.toContain("Swarm rules");
+    expect(block).not.toContain(TEXT);
     expect(memoryDeliveries()[0].delivery.rules).toEqual([]);
   } finally { held.mockRestore(); }
+  updatePreferences({ swarmRules: true });
+  expect(await learnedRulesForLaunchProfile(profile, start())).not.toContain(TEXT);
+  expect(await learnedRulesForLaunchProfile(profile, start(2))).toContain(TEXT);
+  expect(memoryDeliveries().at(-1)!.delivery.rules.map(rule => rule.id)).toEqual([entry().id]);
 });
 
 test("a removed pack entry with an unprovable frozen text is withdrawn by the real resume path", async () => {

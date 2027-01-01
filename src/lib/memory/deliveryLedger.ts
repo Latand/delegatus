@@ -70,6 +70,8 @@ export type MemoryDeliveryReceipt = {
   token: string;
   pendingObservation?: "claude-input";
   contextDelivery?: import("@/lib/agent/startContext").ContextDelivery;
+  /** In-process settlement of the launch that prepared this exact receipt. */
+  onConfirmed?: () => Promise<void>;
 };
 const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
 async function optionalFile(file: string): Promise<Buffer | null> {
@@ -293,17 +295,18 @@ export async function confirmMemoryDelivery(receipt: MemoryDeliveryReceipt | und
   if (!receipt || receipt.pendingObservation) return;
   const filename = statePath("role-memory", "delivery.sqlite");
   if (!fs.existsSync(filename)) return;
-  await waitForStateLock("memory.delivery-confirm", () => stateLockAttempt("memory.delivery-confirm", () => {
+  const confirmed = await waitForStateLock("memory.delivery-confirm", () => stateLockAttempt("memory.delivery-confirm", () => {
     const Database = sqliteDatabase();
     const db = new Database(filename);
     try {
       db.exec("PRAGMA busy_timeout=0");
-      db.query(`UPDATE deliveries SET body=json_set(body,'$.confirmed',json('true'))
+      return db.query(`UPDATE deliveries SET body=json_set(body,'$.confirmed',json('true'))
         WHERE sequence=? AND json_extract(body,'$.receiptToken')=? AND json_extract(body,'$.confirmed')=0
           AND json_extract(body,'$.pendingObservation') IS NULL`)
-        .run(receipt.sequence, receipt.token);
+        .run(receipt.sequence, receipt.token).changes === 1;
     } finally { db.close(); }
   }));
+  if (confirmed) await receipt.onConfirmed?.();
 }
 
 /** Private analysis seam. A sequence cursor never materializes the full ledger. */
