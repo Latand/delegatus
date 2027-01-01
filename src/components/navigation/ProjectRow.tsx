@@ -11,6 +11,9 @@ import { StateDot } from "./StateDot";
 import { projectStateLine } from "./stateWords";
 
 const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
+/* A question to the operator tints its whole row. The tint lies over the row's ground, so a selected or hovered one still
+   shows its own. The gold token, because the warning's brown turns to the grey of a selected row when it is this thin. */
+const ASKS = "bg-linear-to-r from-crown/20 to-crown/6";
 const BESIDE = besideRow("[data-rail-line]");
 
 export interface RowFacts {
@@ -32,7 +35,7 @@ function RowName({ row, active }: { row: RowFacts; active: boolean }) {
     <span data-rail-name="" className={`min-w-0 text-body leading-[18px] [overflow-wrap:anywhere] ${active ? "font-semibold" : tone === "quiet" || tone === "stopped" ? "text-secondary" : ""}`}>
       {row.name}
       {row.crowned ? <><Crown data-rail-pinned-mark="" className="ml-1.5 inline h-3 w-3 -translate-y-px fill-crown text-crown" aria-hidden /><span className="sr-only">, {t("rail.pinned")}</span></> : null}
-      {row.place ? <span data-rail-place="" className="block text-label font-normal leading-[15px] text-muted">{row.place}</span> : null}
+      {row.place ? <span data-rail-place="" className={`block text-label font-normal leading-[15px] ${tone === "form" ? "" : "text-muted"}`}>{row.place}</span> : null}
     </span>
   );
 }
@@ -72,7 +75,7 @@ export function ProjectRow({ row, active, now, stop, menuOpen, error, rowRef, tr
           event.preventDefault();
           onMenu({ from: "pointer", x: event.clientX });
         }}
-        className={`group relative flex min-h-7 w-full items-center gap-2 rounded-control pl-[13px] pr-1 has-[[data-hint]:focus-visible]:bg-canvas ${active || menuOpen ? "bg-canvas" : "hover:bg-canvas"}`}
+        className={`group relative flex min-h-7 w-full items-center gap-2 rounded-control pl-[13px] pr-1 has-[[data-hint]:focus-visible]:bg-canvas ${active || menuOpen ? "bg-canvas" : "hover:bg-canvas"} ${fleet.forms ? ASKS : ""}`}
       >
         <Hint label={name} text={words} place={BESIDE} tabIndex={tabIndex}><StateDot tone={fleetTone(fleet)} /></Hint>
         <button

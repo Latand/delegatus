@@ -21,6 +21,7 @@ import { fleetOf, type Fleet } from "./fleet";
 import { NavWindow } from "./NavWindow";
 import { sidebarOrder } from "./projectOrder";
 import { ProjectOption, ProjectRow, type RowFacts } from "./ProjectRow";
+import { BeforeMove, useSteadyList } from "./useSteadyList";
 import { WholeRows } from "./WholeRows";
 
 const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
@@ -172,6 +173,14 @@ export function ProjectList({ summaries, places, roots, fleet, busy, archived, c
   };
   const menuTarget = menu ? targetOf(menu.project) : null;
   const renameTarget = renaming ? targetOf(renaming) : null;
+  const order = useMemo(() => [ordered.first, ordered.rest].map((part) => part.map(({ project }) => project).join("\n")).join("\n\n"), [ordered]);
+  const steady = useSteadyList(nav, {
+    order,
+    asks: fleet.formsByProject,
+    listedAsks: useMemo(() => ordered.first.filter(({ project }) => fleet.formsByProject.has(project)).map(({ project }) => project), [ordered, fleet]),
+    busy: menuTarget !== null || renameTarget !== null,
+    searching,
+  });
   const moveProject = (project: string, workspaceId: string | null) => {
     if (!workspace) return;
     setRowError(null);
@@ -242,11 +251,13 @@ export function ProjectList({ summaries, places, roots, fleet, busy, archived, c
   } else if (listed.length) {
     body = (
       <WholeRows key="list" of="project" onOverflow={setOverflows}>
-        <FlipRow>
-          {ordered.first.map(projectRow)}
-          {ordered.first.length && ordered.rest.length ? <div data-flip-key="__rest__" data-rail-divider="" className="mx-2 my-1.5 border-t border-border" /> : null}
-          {ordered.rest.map(projectRow)}
-        </FlipRow>
+        <BeforeMove order={order} rest={steady.rest}>
+          <FlipRow>
+            {ordered.first.map(projectRow)}
+            {ordered.first.length && ordered.rest.length ? <div data-flip-key="__rest__" data-rail-divider="" className="mx-2 my-1.5 border-t border-border" /> : null}
+            {ordered.rest.map(projectRow)}
+          </FlipRow>
+        </BeforeMove>
       </WholeRows>
     );
   } else if (catalogFailures > 0) {
@@ -354,7 +365,7 @@ export function ProjectList({ summaries, places, roots, fleet, busy, archived, c
           }}
         />
       ) : null}
-      <nav ref={nav} aria-label={t("nav.projects")} data-rail-archived={inArchive && !searching ? "" : undefined} className="flex min-h-0 flex-1 flex-col px-2 pb-1" onKeyDown={onListKey}>
+      <nav ref={nav} aria-label={t("nav.projects")} data-rail-archived={inArchive && !searching ? "" : undefined} className="flex min-h-0 flex-1 flex-col px-2 pb-1" onKeyDown={onListKey} {...steady.handlers}>
         {body}
       </nav>
       {creating && onCreateProject ? (
