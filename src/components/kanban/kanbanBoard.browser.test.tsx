@@ -59267,14 +59267,21 @@ describe("live workspace board", () => {
       createTask: typeof import("@/components/tasks/taskApi").createTask;
       updateTask: typeof import("@/components/tasks/taskApi").updateTask;
     } };
-    const open = async (actor: typeof owner) => {
-      const context = await browser.newContext({ viewport: { width: 1440, height: 700 }, reducedMotion: "reduce" });
+    const open = async (actor: typeof owner, width = 1440) => {
+      const context = await browser.newContext({ viewport: { width, height: 700 }, reducedMotion: "reduce" });
       const session = mintSession(store, actor.id, actor === owner ? "claim" : "invite", { browser: "chrome", surface: "desktop" });
       await context.addCookies([{ name: MEMBER_COOKIE, value: session.value, url: server.base }]);
       const page = await context.newPage();
       await page.goto(server.base + "?scenario=workspace-live&streaming=1" + (actor === member ? "&mux=1" : ""));
       await page.waitForFunction(() => (window as Board).liveBoard.connection() === "live");
-      await page.locator("[data-kanban-board]").waitFor();
+      if (width === 390) {
+        await page.locator("[data-mobile2-seat-open]").first().click({ timeout: 5000 });
+        await page.locator("[data-orchestrator-sheet-state]").first().waitFor({ timeout: 5000 });
+      } else {
+        await page.locator("[data-kanban-board]").waitFor();
+        if (width === 1440) await page.locator("[data-orchestrator-toggle]").first().click({ timeout: 5000 });
+        await page.locator("[data-orchestrator-panel]").first().waitFor({ timeout: 5000 });
+      }
       return page;
     };
     try {
@@ -59282,6 +59289,8 @@ describe("live workspace board", () => {
       // Prime the plain summary before the owner's first board-protocol read.
       const reader = await open(member);
       const writer = await open(owner);
+      const tablet = await open(member, 820);
+      const phone = await open(member, 390);
       const started = performance.now();
       const requests = (page: Page) => page.evaluate(() => (window as Board).liveBoard.requests);
       const nextRead = () => reader.waitForResponse(r => r.url().includes("/api/files?view=summary")
@@ -59333,8 +59342,9 @@ describe("live workspace board", () => {
         return url.pathname.startsWith("/api/") && (workspaceRouteDecision(url.pathname) === "owner"
           || (url.pathname === "/api/files" && url.searchParams.get("view") === "storage-health"));
       };
-      expect((await requests(reader)).filter(ownerOnly)).toEqual([]);
+      for (const page of [reader, tablet, phone]) expect((await requests(page)).filter(ownerOnly)).toEqual([]);
       const calls = await requests(writer);
+      expect(calls.filter(url => url.startsWith("/api/monitor/seat-tick/settings")).length).toBeGreaterThanOrEqual(2);
       for (const path of ["/api/files?view=storage-health", "/api/self-update/events", "/api/view/presence", "/api/attention?",
         "/api/external-relay/conversations", "/api/accounts", "/api/account-project-bindings", "/api/resources", "/api/limits", "/api/telegram",
         "/api/onboarding", "/api/telemetry", "/api/staging", "/api/operator/settings", "/api/voice-companion/settings"]) {

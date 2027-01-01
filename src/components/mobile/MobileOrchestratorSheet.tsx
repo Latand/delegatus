@@ -1,5 +1,6 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { SeatBlockedNotice } from "@/components/orchestrator/SeatBlockedNotice";
 import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { useOpenDecisionCount } from "@/components/decisions/DecisionColumn";
@@ -1268,10 +1269,11 @@ function SeatIdentity({
   const engine = designated?.engine ?? (file?.engine === "claude" || file?.engine === "codex" ? file.engine : null);
   const model = designated?.model ?? file?.model ?? null;
   const effort = designated?.effort ?? null;
-  const accountId = designated?.accountId ?? null;
+  const withheld = useOwnerReadsWithheld();
+  const accountId = withheld ? null : designated?.accountId ?? null;
   /* The account's own row, for its label and its PLAN — the launch catalog
      carries neither, and the plan is half of what this line says. */
-  const accounts = useEngineAccounts(engine === "codex" ? "codex" : "claude");
+  const accounts = useEngineAccounts(engine === "codex" ? "codex" : "claude", !withheld);
   const row = accountId ? accounts.accounts.find((candidate) => candidate.id === accountId) ?? null : null;
   const account = row?.label ?? accountId;
   /* Capitalised exactly as the accounts screen does it, so «Max plan» reads

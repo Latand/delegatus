@@ -219,3 +219,27 @@ test("scoped SSE sends identical bytes across hidden journal writes and a retent
   }
   expect(await frames(7)).toEqual(await frames(0));
 });
+
+test.each([0, 1, 3])("scope changes reset at the heartbeat after %i hidden batches", async count => {
+  const idle = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  let valid = true;
+  const client = {
+    waitEvents: async (cursor: number) => {
+      valid = false;
+      if (cursor < count) return { reset: false, floorSeq: 0, events: [event(cursor + 1)] };
+      waiting.resolve();
+      await idle.promise;
+      return { reset: false, floorSeq: 0, events: [] };
+    },
+  } as unknown as RuntimeHostClient;
+  const reader = runtimeEventStream(client, 0, new AbortController().signal,
+    () => valid ? () => true : null, async () => 0).getReader();
+  try {
+    const frame = reader.read();
+    expect(await Promise.race([waiting.promise.then(() => "waiting"), frame.then(() => "early")])).toBe("waiting");
+    idle.resolve();
+    expect(new TextDecoder().decode((await frame).value)).toBe('event: reset\ndata: {"floorSeq":0}\n\n');
+    expect((await reader.read()).done).toBe(true);
+  } finally { idle.resolve(); await reader.cancel(); }
+});

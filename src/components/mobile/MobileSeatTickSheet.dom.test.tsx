@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
 import { useState } from "react";
@@ -30,6 +31,7 @@ import type { FileEntry } from "@/lib/types";
  *    display back with the server's own text.
  */
 
+soloReader();
 const dom = new HappyWindow({ innerWidth: 390, innerHeight: 844, url: "http://localhost/" });
 class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
 Object.assign(globalThis, {

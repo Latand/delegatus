@@ -806,6 +806,8 @@ describe("workspace authority", () => {
     let onPositions = () => {};
     const client = spyOn(runtimeClient, "runtimeHostClient").mockReturnValue({
       ...runtimeJournalClient(journal),
+      workspaceHeads: async () => journal.workspaceHeads(),
+      snapshot: async (_, options) => options?.workspaceIds ? journal.workspaceSnapshot(options.workspaceIds) : journal.snapshot(),
       // End an idle wait immediately, preserving the journal's real reset and replay decisions.
       waitEvents: async cursor => journal.replay(cursor),
       sessionEventPositions: async (heads, count) => {
@@ -816,8 +818,9 @@ describe("workspace authority", () => {
     const write = (id: string) => journal.append({ scope: runtimeScope("session", id), kind: "session-status",
       payload: { conversationId: id, sessionKey: { engine: "codex", sessionId: id }, host: "hosted", turn: "idle" } });
     const snapshot = async () => (await snapshotGET(request("/api/runtime/snapshot?view=summary", member))).json();
+    let workspace = "";
     const frame = async (after: number, last?: number) => {
-      const req = request("/api/runtime/stream?after=" + after, member);
+      const req = request("/api/runtime/stream?after=" + after + "&workspace=" + workspace, member);
       if (last !== undefined) req.headers.set("last-event-id", String(last));
       const response = await streamGET(req);
       expect(response.status).toBe(200);
@@ -829,6 +832,7 @@ describe("workspace authority", () => {
       write(foreign);
       write(own);
       const first = await snapshot();
+      workspace = first.workspaceCursor;
       const seq = first.snapshotSeq;
       const probes = async () => Promise.all([seq, seq + 1, Number.MAX_SAFE_INTEGER].map(cursor => frame(cursor)));
       const quiet = await probes();
@@ -855,6 +859,26 @@ describe("workspace authority", () => {
       expect((await snapshot()).snapshotSeq).toBe(3);
       expect(await frame(3)).toContain('"publishedSeq":3');
       expect(await frame(1)).toBe(quiet[1]); // an admitted event has expired
+      const end = (id: string) => journal.append({ scope: runtimeScope("session", id), kind: "session-status",
+        payload: { conversationId: id, sessionKey: { engine: "codex", sessionId: id }, host: "dead", turn: "idle" } });
+      end(own);
+      const ended = await snapshot();
+      const before = await frame(4);
+      for (let i = 0; i < 130; i++) end("inactive-" + i);
+      expect(journal.snapshot().sessions.some(row => row.conversationId === own)).toBe(false);
+      expect(await snapshot()).toEqual(ended);
+      expect(await frame(4)).toBe(before);
+      for (let i = 0; i < 8; i++) write(own);
+      expect((await frame(4)).match(/^id: .+$/gm)).toEqual(Array.from({ length: 8 }, (_, i) => "id: " + (5 + i)));
+      placeProject(store, owner, "repo-beta", W1);
+      expect(await frame(12)).toBe(quiet[1]);
+      placeProject(store, owner, "repo-beta", W2);
+      placeProject(store, owner, "repo-alpha", W2);
+      expect(await frame(12)).toBe(quiet[1]);
+      placeProject(store, owner, "repo-alpha", W1);
+      workspace = "different";
+      expect(await frame(12)).toBe(quiet[1]);
+      workspace = first.workspaceCursor;
       write(own);
       onPositions = () => store.removeWorkspaceMember(W1, member.id);
       expect(await frame(3)).toBe(quiet[1]);

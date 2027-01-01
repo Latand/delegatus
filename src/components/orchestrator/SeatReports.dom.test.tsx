@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act, useEffect, useState, type ReactElement } from "react";
@@ -19,6 +20,7 @@ import { SeatReportsBody, SeatReportsChip, seatReportsReading, useProjectReports
    post in, a chat added by id is picked in place, and every write names its
    own project. */
 
+soloReader();
 const dom = new Window({ url: "http://127.0.0.1:8899/" });
 installActEnv();
 Object.assign(globalThis, {
@@ -869,3 +871,45 @@ for (const host of [
     });
   }
 }
+
+test("open board settings wait for a confirmed installation reader", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { useShareProject } = await import("@/components/links/useShareProject");
+  const { useProjectRules } = await import("@/components/roleMemory/projectRules");
+  const { useCodexTierOffer } = await import("@/components/codexTierOffer");
+  const { MemoryReadingProvider } = await import("@/components/memory/MemoryPage");
+  const { useSeatTickSettings } = await import("./useSeatTickSettings");
+  const project = "repo-shared";
+  function Settings() {
+    useProjectRules(project);
+    useShareProject(project);
+    useSeatTickSettings(project, true);
+    useCodexTierOffer({ enabled: true, model: "model", account: "" });
+    return <MemoryReadingProvider project={project}><Section project={project} /></MemoryReadingProvider>;
+  }
+  const paths = new Set(["/api/monitor/seat-tick/settings", "/api/telegram/bot", "/api/accounts/codex/models",
+    "/api/memory/settings", "/api/links/shared", "/api/role-memory"]);
+  const seen = new Set<string>();
+  const fetcher = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (!paths.has(path)) return fetcher(input, init);
+    seen.add(path);
+    return json({}, 503);
+  }, { preconnect: fetcher.preconnect });
+  const reader = (role: "member" | "owner") => setTeamViewForTests({
+    mode: "team", members: [], me: { id: role, name: role, role, color: "teal", initials: "A", status: "active", telegram: null },
+    methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } },
+  });
+  setTeamViewForTests(null);
+  try {
+    await mountHost(<Settings />);
+    expect([...seen]).toEqual([]);
+    await act(async () => reader("member"));
+    await settle();
+    expect([...seen]).toEqual([]);
+    await act(async () => reader("owner"));
+    await settle();
+    expect(seen).toEqual(paths);
+  } finally { act(() => soloReader()); }
+});

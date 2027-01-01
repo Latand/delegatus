@@ -129,7 +129,7 @@ export function createWorkspaceFilesResponder(
     // A hit always has the same cost, even when the source has changed.
     // Only a subsequent poll can observe the completed projection.
     let entry: Entry;
-    if (cached && request.headers.has("if-none-match")) {
+    if (cached) {
       entry = cached;
       after(async () => {
         if (cached.refreshing || cache.get(key) !== cached) return;

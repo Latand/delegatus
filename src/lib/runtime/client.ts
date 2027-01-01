@@ -170,10 +170,11 @@ export interface RuntimeHostClient {
   }>;
   startupSessionEvidence?(ids: readonly string[], options?: RuntimeReadOptions & { includeEvidence?: boolean; pendingOperationsAfter?: RuntimeStartupOperationCursor }): Promise<RuntimeStartupSessionEvidence | null>;
   filesRevision?(): Promise<number>;
-  snapshot(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<RuntimeSnapshot>;
+  snapshot(signal?: AbortSignal, options?: { workspaceIds?: string[]; voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<RuntimeSnapshot>;
   /** The same snapshot as the UTF-8 JSON the host encoded, for a caller that
       only forwards it. Optional: a client without it answers `snapshot`. */
   snapshotBytes?(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<Uint8Array>;
+  workspaceHeads?(signal: AbortSignal): Promise<{ snapshotSeq: number; sessions: SessionHead[] }>;
   sessionEventPositions?(heads: SessionHead[], count: number, signal: AbortSignal): Promise<number[]>;
   events(after: number, signal?: AbortSignal): Promise<RuntimeReplay>;
   waitEvents(after: number, timeoutMs?: number, signal?: AbortSignal): Promise<RuntimeReplay>;
@@ -293,14 +294,20 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
       return (await this.snapshot(undefined, { voiceBodiesFor: [] })).filesRevision;
     }
   }
-  snapshot(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<RuntimeSnapshot> {
+  snapshot(signal?: AbortSignal, options?: { workspaceIds?: string[]; voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<RuntimeSnapshot> {
     // The deadline belongs to this caller, never to the wire protocol.
-    const params = options?.voiceBodiesFor ? { voiceBodiesFor: options.voiceBodiesFor } : undefined;
+    const params = options?.workspaceIds || options?.voiceBodiesFor
+      ? { workspaceIds: options.workspaceIds, voiceBodiesFor: options.voiceBodiesFor } : undefined;
     return this.call("snapshot", params, options?.timeoutMs ?? this.snapshotTimeoutMs, signal) as Promise<RuntimeSnapshot>;
   }
   snapshotBytes(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<Uint8Array> {
     const params = options?.voiceBodiesFor ? { voiceBodiesFor: options.voiceBodiesFor } : undefined;
     return this.call("snapshot", params, options?.timeoutMs ?? this.snapshotTimeoutMs, signal, true) as Promise<Uint8Array>;
+  }
+  async workspaceHeads(signal: AbortSignal) {
+    const result = await this.call("snapshot", { workspaceHeads: true }, this.snapshotTimeoutMs, signal);
+    if (!result || typeof result !== "object" || !("workspaceHeads" in result)) throw new Error("workspace snapshot unavailable");
+    return result.workspaceHeads as { snapshotSeq: number; sessions: SessionHead[] };
   }
   async sessionEventPositions(heads: SessionHead[], count: number, signal: AbortSignal): Promise<number[]> {
     let result: unknown;

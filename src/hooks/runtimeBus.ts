@@ -421,7 +421,8 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
   function openStream(afterSeq: number): void {
     closeSource();
     const myGen = generation;
-    const url = `${STREAM_URL}?after=${encodeURIComponent(String(afterSeq))}`;
+    const scope = state.store.workspaceCursor;
+    const url = `${STREAM_URL}?after=${encodeURIComponent(String(afterSeq))}${scope ? "&workspace=" + encodeURIComponent(scope) : ""}`;
     let es: EventSourceLike;
     try {
       es = deps.createEventSource(url);

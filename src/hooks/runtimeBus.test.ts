@@ -1118,6 +1118,18 @@ describe("runtimeBus hidden-tab suspension", () => {
     expect(h.sources.length).toBe(1);
   });
 
+  test("a workspace resume keeps the snapshot scope alongside the advanced cursor", async () => {
+    h.setSnapshot(snapshot(100, { workspaceCursor: "scope-a" }));
+    const source = await live();
+    expect(source.url).toBe("/api/runtime/stream?after=100&workspace=scope-a");
+    source.message(sessionEvent(101, 2, "running", "turn-1"));
+    h.setHidden(true);
+    pass(HIDDEN_SUSPEND_MS);
+    h.setHidden(false);
+    await flush();
+    expect(h.sources.at(-1)!.url).toBe("/api/runtime/stream?after=101&workspace=scope-a");
+  });
+
   test("returning resumes the stream from the store cursor without a snapshot, and is not live until it opens", async () => {
     const source = await live();
     source.message(sessionEvent(101, 2, "running", "turn-1"));

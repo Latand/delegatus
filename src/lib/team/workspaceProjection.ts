@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FilesResponse } from "@/lib/types";
 import type { RuntimeEvent, RuntimeSnapshot } from "@/lib/runtime/contracts";
 import { workspaceConversationProject, workspaceConversationResolver } from "./workspaceRoute";
@@ -54,6 +55,12 @@ export function workspaceSequence(sessions: readonly { revision: number }[]): nu
   return sessions.reduce((sum, session) => sum + session.revision, 0);
 }
 
+export function workspaceCursor(scope: Scope, sessions: readonly { conversationId: string }[]): string {
+  return createHash("sha256").update(JSON.stringify([
+    scope.memberId, scope.projectFilter.allowed, sessions.map(row => row.conversationId).sort(),
+  ])).digest("base64url");
+}
+
 export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, refresh?: () => Scope | null): Promise<RuntimeSnapshot> {
   if (scope.owner) return snapshot;
   const projects = new Map<string, string | null>();
@@ -70,6 +77,7 @@ export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, 
     // A reconnect must not reveal changes to boards outside this scope.
     filesRevision: 0,
     snapshotSeq,
+    workspaceCursor: workspaceCursor(scope, sessions),
     retentionFloorSeq: 0,
     sessions,
     attentions: snapshot.attentions.filter(row => admitted.has(row.conversationId)),

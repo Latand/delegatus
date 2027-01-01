@@ -802,6 +802,7 @@ export interface ScopedEntity<T> {
 }
 
 export interface RuntimeSnapshot {
+  workspaceCursor?: string;
   schemaVersion: number;
   snapshotSeq: number;
   retentionFloorSeq: number;

@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { act } from "react";
 import { installActEnv } from "@/test-helpers/actEnv";
@@ -26,6 +27,7 @@ import { TaskToastHost } from "./tasks/taskToast";
  * Account ids and labels are invented.
  */
 
+soloReader();
 const dom = new Window();
 installActEnv();
 Object.assign(globalThis, {

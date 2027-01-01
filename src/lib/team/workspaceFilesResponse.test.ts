@@ -100,7 +100,7 @@ test("a validator never crosses members, changed placement, or revocation while 
   expect((await other.json()).projectDisplayNames).toEqual({ beta: "foreign" });
   const before = scope;
   onSource = () => { scope = scopeFor([]); };
-  expect((await respond(request(), before, after)).status).toBe(403);
+  expect((await respond(new Request("http://localhost/api/files?cold=1"), before, after)).status).toBe(403);
 });
 
 test("the route cache evicts its oldest scope after sixteen entries and fails closed on source errors", async () => {
@@ -118,7 +118,7 @@ test("the route cache evicts its oldest scope after sixteen entries and fails cl
   await (await respond(new Request("http://localhost/api/files?project=0"), scope, after)).body?.cancel();
   expect(validators.at(-1)).toBeNull();
   fail = true;
-  expect((await respond(new Request("http://localhost/api/files?project=0"), scope, after)).status).toBe(503);
+  expect((await respond(new Request("http://localhost/api/files?project=cold"), scope, after)).status).toBe(503);
 });
 
 
@@ -140,14 +140,15 @@ test("overlapping refresh and eviction retain the byte bound", async () => {
   const a = new Request("http://localhost/api/files?slot=a");
   const b = new Request("http://localhost/api/files?slot=b");
   await (await respond(a, scope, after)).body?.cancel();
-  const refresh = respond(a, scope, after);
+  let refresh!: Promise<void>;
+  await (await respond(a, scope, work => { refresh = work(); })).body?.cancel();
   await started;
   try {
     // B evicts the A entry captured by the pending refresh.
     await (await respond(b, scope, after)).body?.cancel();
   } finally {
     release(Response.json(large, { headers: { etag: '"a-new"' } }));
-    await (await refresh).body?.cancel();
+    await refresh;
   }
   // Completing A evicts B: the two held gzip bodies together exceed 32 MiB.
   await (await respond(b, scope, after)).body?.cancel();
@@ -317,10 +318,14 @@ test("conditional reads share a deferred refresh and recheck access before using
   const poll = new Request(url, { headers: { "if-none-match": first.headers.get("etag")! } });
   const queued: Array<() => Promise<void>> = [];
   const read = () => respond(poll, scope, work => queued.push(work));
+  const tab = await respond(new Request(url), scope, work => queued.push(work));
+  expect(reads).toBe(1);
+  expect((await tab.json()).projectDisplayNames).toEqual({ alpha: board.projectDisplayNames!.alpha });
   const held = read();
   expect(reads).toBe(1);
   expect((await held).status).toBe(304);
   const refreshing = queued.shift()!();
+  await queued.shift()!();
   expect((await read()).status).toBe(304);
   await queued.shift()!();
   expect(reads).toBe(2);

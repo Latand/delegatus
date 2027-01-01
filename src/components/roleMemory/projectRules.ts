@@ -1,5 +1,6 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { PanelActivePage, PanelLocatedRule, PanelPage, PanelPass, PanelRule, PanelScope, PanelVersion, RoleMemoryPanelView } from "@/lib/memory/rolePanel";
 
@@ -332,7 +333,8 @@ const EMPTY: Snapshot = { reading: null, served: null, failed: new Set(), saveFa
 const subscribeNone = () => () => {};
 
 /** One project's rules, shared by the window and the row that opens it. */
-export function useProjectRules(project: string | null) {
+export function useProjectRules(requested: string | null) {
+  const project = useOwnerReadsWithheld() ? null : requested;
   const store = useMemo(() => project ? rulesOf(project) : null, [project]);
   const snapshot = useSyncExternalStore(store?.subscribe ?? subscribeNone, () => store?.snapshot ?? EMPTY, () => EMPTY);
   const act = useCallback(async (press: Omit<RulePress, "at">) => store ? store.act(press) : false, [store]);

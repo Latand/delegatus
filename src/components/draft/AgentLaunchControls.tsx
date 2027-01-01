@@ -414,7 +414,7 @@ export function LaunchAccountSelect({
   const { t } = useLocale();
   const phone = useIsMobile();
   /* The readings come from the one accounts store the footer reads; Copilot has none there, so no bar. */
-  const readings = useEngineAccounts(draft.engine === "codex" ? "codex" : "claude").accounts;
+  const readings = useEngineAccounts(draft.engine === "codex" ? "codex" : "claude", !useOwnerReadsWithheld()).accounts;
   const [now] = useState(() => Date.now() / 1000);
   const rowRef = useRef<HTMLDivElement>(null);
   const chipRefs = useRef(new Map<string, HTMLButtonElement>());

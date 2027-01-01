@@ -194,3 +194,30 @@ test("real socket reads preserve old-host and old-client behavior across generat
   }
   expect(JSON.parse(new TextDecoder().decode(await client.snapshotBytes())) as RuntimeSnapshot).toEqual(full);
 });
+
+test("workspace socket reads select sessions and operations before installation limits", async () => {
+  const { journal, append, root } = fixture();
+  const socket = path.join(root, "workspace.sock");
+  const server = serveRuntimeHost(socket, new RuntimeHost(journal));
+  await once(server, "listening");
+  cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const client = new UnixRuntimeHostClient(socket);
+  const send = (conversationId: string, operationId: string) => journal.executeOperation({
+    kind: "send", conversationId, operationId, idempotencyKey: operationId, text: "continue", policy: "queue",
+  });
+  append("shared");
+  send("shared", "shared-send");
+  append("shared", "dead");
+  const read = () => client.snapshot(undefined, { workspaceIds: ["shared"], voiceBodiesFor: [] });
+  const first = await read();
+  expect(first.recentOperations.map(row => row.operationId)).toEqual(["shared-send"]);
+  append("other");
+  for (let i = 0; i < 101; ++i) send("other", "send-" + i);
+  for (let i = 0; i < 130; ++i) append("ended-" + i, "dead");
+  const heads = await client.workspaceHeads(new AbortController().signal);
+  expect(heads.sessions.find(row => row.conversationId === "shared")?.revision).toBe(first.sessions[0]!.revision);
+  const next = await read();
+  expect(next.sessions).toEqual(first.sessions);
+  expect(next.recentOperations).toEqual(first.recentOperations);
+  expect((await client.snapshot(undefined, { workspaceIds: [] })).sessions).toEqual([]);
+});

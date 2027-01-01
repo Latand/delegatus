@@ -1,5 +1,6 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { ChevronRight, Send } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
@@ -269,7 +270,8 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
   surface: "desktop" | "mobile";
 }) {
   const { t } = useLocale();
-  const bot = useTelegramBot(true);
+  const withheld = useOwnerReadsWithheld();
+  const bot = useTelegramBot(!withheld);
   const phone = surface === "mobile";
   const settings = reports.settings;
   const stored = chosenChat(settings);
@@ -287,7 +289,7 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
   const [refusedLink, setRefusedLink] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
 
-  const status = bot.status;
+  const status = withheld ? null : bot.status;
   const connected = status?.connected === true;
   const postable = status?.chats.filter((chat) => chat.member && chat.postable && chat.alias) ?? [];
   const on = draftOn ?? (stored !== null || wantedLink !== null);

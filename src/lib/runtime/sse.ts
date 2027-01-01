@@ -40,6 +40,7 @@ export function runtimeEventStream(
         // heartbeat deadline and public cursor as a quiet connection.
         const deadline = performance.now() + HEARTBEAT_MS;
         let remaining = HEARTBEAT_MS;
+        let withheld = false;
         while (remaining > 0) {
           if (cursor === null && locate) {
             cursor = await locate(published);
@@ -51,6 +52,14 @@ export function runtimeEventStream(
           if (stopped) return;
           if (replay && !replay.reset && !replay.events.length) break;
           const allowed = authorizeBatch?.();
+          // Withhold immediately, but announce a changed grant only at the
+          // heartbeat deadline. A hidden event must never schedule the reset.
+          if (locate && (withheld || allowed === null) && replay) {
+            withheld = true;
+            cursor = replay.reset ? replay.floorSeq : replay.events.at(-1)!.seq;
+            remaining = Math.ceil(deadline - performance.now());
+            continue;
+          }
           if (replay?.reset && locate && allowed) {
             // Compaction can retire only hidden rows. Locate the same public
             // cursor again without disclosing the journal floor.
@@ -76,6 +85,14 @@ export function runtimeEventStream(
             return;
           }
           remaining = Math.ceil(deadline - performance.now());
+        }
+        // If access returned during this heartbeat, replay from the last delivered event.
+        if (withheld) cursor = null;
+        if (locate && authorizeBatch?.() === null) {
+          controller.enqueue(encoder.encode(controlFrame("reset", { floorSeq: 0 })));
+          stopped = true;
+          controller.close();
+          return;
         }
         controller.enqueue(encoder.encode(`: heartbeat published=${published}\n${controlFrame("heartbeat", { publishedSeq: published })}`));
       } catch {

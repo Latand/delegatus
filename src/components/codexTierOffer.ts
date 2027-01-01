@@ -1,5 +1,6 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { useEffect, useState } from "react";
 
 import type { TFunction } from "@/lib/i18n";
@@ -47,7 +48,7 @@ export function useCodexTierOffer({ account, model, tier = ULTRA_TIER, enabled }
   /* The answer belongs to the read that made it: a closed menu forgets it, so every
      opening shows a fresh read and an answer for another account is never shown. */
   const [answer, setAnswer] = useState<{ key: string; account: CatalogAccount | null } | null>(null);
-  const key = enabled ? account : null;
+  const key = !useOwnerReadsWithheld() && enabled ? account : null;
   useEffect(() => {
     if (key === null) return;
     let cancelled = false;

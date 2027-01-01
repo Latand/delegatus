@@ -1,5 +1,5 @@
 import { workspaceRuntime } from "@/lib/team/workspaceProjection";
-import { workspaceRoute, requestWorkspaceScope } from "@/lib/team/workspaceRoute";
+import { workspaceRoute, requestWorkspaceScope, workspaceConversationResolver } from "@/lib/team/workspaceRoute";
 import { NextResponse } from "next/server";
 
 import { statePath } from "@/lib/configDir";
@@ -34,7 +34,11 @@ async function workspaceGET(request: Request): Promise<NextResponse> {
     // cancels its socket wait instead of leaving late host work behind.
     const memberScope = requestWorkspaceScope(request);
     if (memberScope && !memberScope.owner) {
-      const snapshot = await client.snapshot(request.signal, scope);
+      if (!client.workspaceHeads) throw new Error("workspace snapshot unavailable");
+      const resolve = await workspaceConversationResolver();
+      const heads = await client.workspaceHeads(request.signal);
+      const workspaceIds = heads.sessions.map(row => row.conversationId).filter(id => memberScope.access(resolve(id)) !== "none");
+      const snapshot = await client.snapshot(request.signal, { ...scope, workspaceIds });
       const latest = requestWorkspaceScope(request);
       if (!latest) return NextResponse.json({ error: "workspace access denied", code: "workspace_forbidden" }, { status: 403 });
       return NextResponse.json({ ...await workspaceRuntime(latest, snapshot, () => requestWorkspaceScope(request)), structuredHostsEnabled: structuredHostsEnabled(), structuredStartup: structuredStartupAxis() }, { headers: { "cache-control": "private, no-store" } });

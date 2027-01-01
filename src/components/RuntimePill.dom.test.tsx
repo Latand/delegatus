@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterEach, expect, test } from "bun:test";
 import { act, StrictMode } from "react";
 import { installActEnv } from "@/test-helpers/actEnv";
@@ -13,6 +14,7 @@ import type { RuntimeSession } from "./runtime/runtimeModel";
 import { resumeKey, sendRuntimeFrom } from "./runtimeProfile";
 import { serviceTierRefusal } from "@/lib/accounts/codexServiceTiers";
 
+soloReader();
 const dom = new Window();
 installActEnv();
 Object.assign(globalThis, {

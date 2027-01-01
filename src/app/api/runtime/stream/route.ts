@@ -1,4 +1,4 @@
-import { workspaceSequence } from "@/lib/team/workspaceProjection";
+import { workspaceCursor, workspaceSequence } from "@/lib/team/workspaceProjection";
 import { workspaceRoute, requestWorkspaceScope, workspaceConversationResolver } from "@/lib/team/workspaceRoute";
 import type { NextRequest } from "next/server";
 
@@ -37,11 +37,12 @@ async function memberGET(request: NextRequest): Promise<Response> {
   return new Response(sessionBoundStream(request, request.signal, signal => {
     const locate = async (after: number) => {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-      const heads = client.readSnapshot ? await client.readSnapshot("owners", undefined, deadline)
-        : await client.snapshot(deadline, { voiceBodiesFor: [] });
+      if (!client.workspaceHeads) return null;
+      const heads = await client.workspaceHeads(deadline);
       const scope = current();
       if (!scope) return null;
       const visible = heads.sessions.filter(row => scope.access(resolve(row.conversationId)) !== "none");
+      if (workspaceCursor(scope, visible) !== url.searchParams.get("workspace")) return null;
       const missing = workspaceSequence(visible) - after;
       if (!missing) return heads.snapshotSeq;
       if (missing < 0 || missing > SESSION_REPLAY_LIMIT || !client.sessionEventPositions) return null;

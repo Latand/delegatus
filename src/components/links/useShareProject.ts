@@ -1,5 +1,6 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { useEffect, useState } from "react";
 import type { MessageKey } from "@/lib/i18n";
 
@@ -12,13 +13,15 @@ type View = { shared: Shared; known: { key: string; name: string }[] };
  * marks it failed. A press while a write is out sends nothing.
  */
 export function useShareProject(project: string) {
+  const withheld = useOwnerReadsWithheld();
   const [saving, setSaving] = useState(false);
   const [retry, setRetry] = useState(0);
   /* What was read belongs to the project and attempt that asked for it; for any other it reads as unread. */
   const asked = `${retry}:${project}`;
   const [held, setHeld] = useState<{ asked: string; view: View | null; failed: boolean }>({ asked: "", view: null, failed: false });
-  const { view, failed } = held.asked === asked ? held : { view: null, failed: false };
+  const { view, failed } = !withheld && held.asked === asked ? held : { view: null, failed: false };
   useEffect(() => {
+    if (withheld) return;
     let live = true;
     void fetch("/api/links/shared", { cache: "no-store" }).then((response) => {
       if (!response.ok) throw new Error("sharing unavailable");
@@ -27,7 +30,7 @@ export function useShareProject(project: string) {
       .then((answer) => { if (live) setHeld({ asked, view: answer, failed: false }); })
       .catch(() => { if (live) setHeld({ asked, view: null, failed: true }); });
     return () => { live = false; };
-  }, [asked]);
+  }, [asked, withheld]);
   const eligible = view?.known.some((row) => row.key === project) ?? false;
   const everything = Boolean(view?.shared.all);
   const enabled = eligible && Boolean(view?.shared.all || view?.shared.projects.includes(project));

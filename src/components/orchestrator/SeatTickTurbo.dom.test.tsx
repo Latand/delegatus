@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
 import { flushSync } from "react-dom";
@@ -14,6 +15,7 @@ import type { TurboSetting } from "@/lib/monitor/turbo";
  * immediate off, the disabled reason, the status line and the dock mark.
  */
 
+soloReader();
 const dom = new HappyWindow({ innerWidth: 1280, innerHeight: 800 });
 class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
 Object.assign(globalThis, {

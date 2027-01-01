@@ -2028,7 +2028,24 @@ export class RuntimeJournal {
     return this.snapshotAt(this.now());
   }
 
-  private snapshotAt(now: number, voiceBodiesFor?: readonly string[], detached = true): RuntimeSnapshot {
+  // Session identities and revisions share one read fence, independent of
+  // the installation's inactive display window.
+  workspaceHeads() {
+    this.db.exec("BEGIN");
+    try {
+      const snapshotSeq = this.publishedSeq();
+      const sessions = this.db.query<{ conversationId: string; revision: number }, []>(
+        "SELECT id AS conversationId, revision FROM entities WHERE kind = 'session' ORDER BY id",
+      ).all();
+      return { snapshotSeq, sessions };
+    } finally { this.db.exec("ROLLBACK"); }
+  }
+
+  workspaceSnapshot(ids: string[], voiceBodiesFor?: string[]) {
+    return this.snapshotAt(this.now(), voiceBodiesFor, true, JSON.stringify(ids));
+  }
+
+  private snapshotAt(now: number, voiceBodiesFor?: readonly string[], detached = true, workspaceIds?: string): RuntimeSnapshot {
     this.db.exec("BEGIN");
     try {
       // Pin the main database: every stamp and body below comes from this read.
@@ -2043,10 +2060,14 @@ export class RuntimeJournal {
         serverTime: new Date(now).toISOString(),
         runtime: { hostEpoch: Number(this.meta("host_epoch")), health: this.meta("health") },
         filesRevision: Number(this.meta("files_revision")),
-        sessions: this.snapshotSessionValues(voiceBodiesFor).map((session) => this.presentSession(session)),
+        sessions: this.snapshotSessionValues(voiceBodiesFor, workspaceIds).map((session) => this.presentSession(session)),
         attentions: this.entityValues<RuntimeAttention>("attention"),
         recentOperations: visibleReceipts(
-          this.recentEntityValues<RuntimeOperationReceipt>("operation", 100),
+          workspaceIds === undefined ? this.recentEntityValues<RuntimeOperationReceipt>("operation", 100)
+            : this.db.query<{ receipt_json: string }, [string]>(`
+                SELECT receipt_json FROM operations WHERE conversation_id IN (SELECT value FROM json_each(?))
+                ORDER BY event_seq DESC LIMIT 100
+              `).all(workspaceIds).map(row => JSON.parse(row.receipt_json) as RuntimeOperationReceipt),
         ).map((receipt) => this.presentReceipt(runtimePresentationReceipt(receipt))),
         edges: this.snapshotEdgeValues(now),
         flows: this.scopedValues<RuntimeSnapshot["flows"][number]["value"]>("flow"),
@@ -4204,13 +4225,18 @@ export class RuntimeJournal {
     return value;
   }
 
-  private snapshotSessionValues(voiceBodiesFor?: readonly string[]): RuntimeSession[] {
+  private snapshotSessionValues(voiceBodiesFor?: readonly string[], workspaceIds?: string): RuntimeSession[] {
     // SQLite removes the heavy bodies before they cross into JS. The original
     // entity, receipts, tombstones and full snapshot API remain unchanged.
     // The stamp comes from the compact metadata row once it is ready, so
     // checking it never walks a large body's overflow pages.
     const stamp = this.sessionHostMetadata.ready ? "metadata.checkpoint_seq" : "entities.checkpoint_seq";
-    return this.snapshotSessionRows<{ id: string; stamp: number }>(`entities.id AS id, ${stamp} AS stamp`, [])
+    const rows = workspaceIds === undefined
+      ? this.snapshotSessionRows<{ id: string; stamp: number }>(`entities.id AS id, ${stamp} AS stamp`, [])
+      : this.db.query<{ id: string; stamp: number }, [string]>(
+        "SELECT id, checkpoint_seq AS stamp FROM entities WHERE kind = 'session' AND id IN (SELECT value FROM json_each(?))",
+      ).all(workspaceIds);
+    return rows
       .map(row => this.snapshotEntity<RuntimeSession>("session", row.id, row.stamp,
         voiceBodiesFor !== undefined && row.id !== (voiceBodiesFor[0] ?? ""), true))
       .sort((left, right) => left.conversationId.localeCompare(right.conversationId));
