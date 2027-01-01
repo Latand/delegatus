@@ -1216,25 +1216,78 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     } finally { warn.mockRestore(); }
   });
 
-  test("the phone card shortcut never returns the global board to scoped or delegated callers", async () => {
+  test("phone links use each reader's board and reject foreign projects and delegated requests", async () => {
     const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/spawnPolicy");
+    const { FILES_AUTHORITY_HEADER } = await import("@/lib/filesAuthority");
+    const { filesAuthorityFor } = await import("./workspaceFilesResponse");
     release?.();
     await held;
+    saveTasks(structuredClone([...loadTasksForList()]), path.join(root, "tasks.json"));
+    const url = "/api/files?view=phone-cards&project=repo-alpha&status=inbox";
     const warm = await filesGET(request("/api/files?view=summary", owner));
     expect(warm.status).toBe(200);
     await warm.arrayBuffer();
-    const url = "/api/files?view=phone-cards&project=repo-alpha&status=assigned";
+    // The test Viewer knows an unassigned project from its in-memory
+    // catalog. Until the worker agrees on the manager's reach, fall back.
+    expect((await filesGET(request(url, manager))).status).toBe(204);
+    placeProject(store, owner, "repo-new", W2);
     for (const actor of [member, manager, owner]) {
+      const own = await filesGET(request(url + "&workspace=" + W2, actor));
+      expect(own.status, actor.id).toBe(200);
+      expect(own.headers.get(FILES_AUTHORITY_HEADER)).toBe(filesAuthorityFor(workspaceScope(store, actor.id)));
+      const text = await own.text();
+      expect(text).toContain("#task=task-alpha");
+      expect(text).not.toContain("beta");
       const probe = request(url, actor);
-      if (actor === owner) probe.headers.set(VIEWER_SPAWN_CAPABILITY_HEADER, "invalid");
+      probe.headers.set(VIEWER_SPAWN_CAPABILITY_HEADER, "invalid");
       const reply = await filesGET(probe);
       expect(reply.status).toBe(204);
       expect(await reply.text()).toBe("");
       expect(reply.headers.get("cache-control")).toContain("no-store");
     }
-    const foreign = await filesGET(request(url.replace("repo-alpha", "repo-beta"), member));
-    expect(foreign.status).toBe(403);
-    expect(await foreign.text()).not.toContain("cards");
+    for (const target of [url.replace("repo-alpha", "repo-beta"), url + "&project=repo-beta"]) {
+      const foreign = await filesGET(request(target, member));
+      expect(foreign.status).toBe(403);
+      expect(await foreign.text()).not.toContain("cards");
+    }
+    expect((await filesGET(request(url, outsider))).status).toBe(403);
+    expect((await filesGET(new NextRequest("http://localhost" + url))).status).toBe(401);
+  });
+
+  test("a change between building and returning phone cards discards the answer", async () => {
+    const projection = await import("@/app/api/files/operatorProjection");
+    const url = "/api/files?view=phone-cards&project=repo-alpha&status=inbox";
+    release?.();
+    await held;
+    saveTasks(structuredClone([...loadTasksForList()]), path.join(root, "tasks.json"));
+    await projection.operatorBoardRepresentation();
+    const read = projection.operatorPhoneCards;
+    const intercept = spyOn(projection, "operatorPhoneCards");
+    try {
+      // Restore membership before the route checks again. Only the
+      // worker's own scope check can reject the read in between.
+      intercept.mockImplementationOnce(async (...args) => {
+        store.removeWorkspaceMember(W1, member.id);
+        try { return await read(...args); }
+        finally { store.putWorkspaceMember(W1, member.id, "member", owner.id, new Date(now).toISOString()); }
+      });
+      const refused = await filesGET(request(url, member));
+      expect(refused.status).toBe(204);
+      expect(await refused.text()).toBe("");
+      for (const actor of [member, owner]) {
+        intercept.mockImplementationOnce(async (...args) => {
+          const answer = await read(...args);
+          expect(answer).toContain("#task=task-alpha");
+          if (actor === member) store.removeWorkspaceMember(W1, actor.id);
+          else store.revokeSessionsOf(actor.id, new Date(now).toISOString());
+          return answer;
+        });
+        const response = await filesGET(request(url, actor));
+        expect(response.status).toBe(actor === member ? 403 : 204);
+        expect(await response.text()).not.toContain("task-alpha");
+      }
+      expect(intercept).toHaveBeenCalledTimes(3);
+    } finally { intercept.mockRestore(); }
   });
 
   test("a catalog names the scope it was served under exactly as that member's browser does", async () => {

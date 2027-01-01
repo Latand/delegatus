@@ -88,7 +88,7 @@ import { ConnectionPill } from "./ConnectionPill";
 import { KeepAwakeProvider } from "./KeepAwakeControl";
 import { useClosingPipelines } from "./mobile/MobilePipelineScreen";
 import { getMobileNav, readMobileNavEntry, screenFromFragment, screenKey, standsOnOwnUrl, topScreen, useMobileNavStore, type MobileNavConfig, type MobileScreen } from "./mobile/mobileNav";
-import { MobileProjectSheet } from "./mobile/MobileProjectSheet";
+import { MobileProjectSheet } from "./onDemand/dialogs";
 import { overviewLiftProject, overviewScreenProject, overviewStackKey, overviewStackScreens } from "./mobile/overviewPhone";
 import { renderViewerSheet, ViewerSheetContext, type MobileShellHost, type SheetRenderer } from "./mobile/MobileShell";
 import { dropPendingSeatConfirmOutside, onOrchestratorDraftRequest } from "./orchestrator/draftPrefill";

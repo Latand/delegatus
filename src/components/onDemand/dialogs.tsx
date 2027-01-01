@@ -131,6 +131,14 @@ export function AccountsPanel(props: AccountsPanelProps) {
   );
 }
 
+export const MobileProjectSheet = onDemand(
+  () => import("@/components/mobile/MobileProjectSheet").then((file) => file.MobileProjectSheet),
+  function ProjectsFrame({ props, failure }) {
+    const { t } = useLocale();
+    return <MobileSheet name="projects" title={t("mobile2.projects.title")} onClose={props.onClose} tall><LateBody failure={failure} /></MobileSheet>;
+  },
+);
+
 /** The phone's Accounts screen, under the shell's own bar. */
 export const MobileAccountsPanel = onDemand(
   () => import("@/components/AccountsPanel").then((file) => file.MobileAccountsPanel),

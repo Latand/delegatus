@@ -874,8 +874,13 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
       attached += 1;
       if (!detach) detach = host.onPopstate((landed, event) => nav.land(landed, event));
       if (unstampedBase && config) {
-        /* A fresh tab on a phone screen's fragment: the board goes under it. */
-        if (fragmentScreen && state.stack.length > 1 && !own()) {
+        // An early card can be tapped after the first render read the URL
+        // and before this listener mounted. The link already added its entry.
+        if (!fragmentScreen && screenFromFragment(fragmentOf(host.href()))) {
+          unstampedBase = false;
+          nav.land(host.history.state);
+        } else if (fragmentScreen && state.stack.length > 1 && !own()) {
+          /* A fresh tab on a phone screen's fragment: the board goes under it. */
           const url = host.href();
           unstampedBase = false;
           put("replace", carried(host.history.state), { stack: [BOARD], sheet: null, project: projectNow() }, boardUrl());

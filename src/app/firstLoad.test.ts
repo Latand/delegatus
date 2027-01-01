@@ -14,6 +14,7 @@ import configureNext from "../../next.config";
 const LATE: Record<string, readonly string[]> = {
   languages: ["src/lib/i18n/en.ts", "src/lib/i18n/uk.ts"],
   dialogs: [
+    "src/components/mobile/MobileProjectSheet.tsx",
     "src/components/settings/SettingsWindow.tsx",
     "src/components/onboarding/OnboardingDialog.tsx",
     "src/components/selfUpdate/SelfUpdateDialog.tsx",
@@ -107,6 +108,18 @@ test("the first phone links need neither the dashboard nor the full catalog clie
   expect(boot.has(path.join(root, "src/components/ViewerStart.tsx"))).toBe(true);
   for (const file of ["src/components/Viewer.tsx", "src/hooks/useFiles.ts", "src/components/mobile/MobileKanban.tsx"]) {
     expect(boot.has(path.join(root, file)), file).toBe(false);
+  }
+});
+
+test("starting the dashboard in steps only evaluates modules the dashboard already imports", () => {
+  const loader = path.join(root, "src/components/loadDashboard.ts");
+  const dashboard = firstLoad(["src/components/Viewer.tsx"]);
+  const steps = transpilers[".ts"].scanImports(fs.readFileSync(loader, "utf8"))
+    .filter(found => found.kind === "dynamic-import");
+  expect(steps.length).toBeGreaterThan(1);
+  for (const step of steps) {
+    const file = resolveImport(step.path, loader);
+    expect(file && dashboard.has(file), step.path).toBe(true);
   }
 });
 
