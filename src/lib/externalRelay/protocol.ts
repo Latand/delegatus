@@ -126,6 +126,8 @@ const mentionSchema = z.object({ author_key: id, offset: z.number().int().min(0)
 const messageOrigin = z.enum(["human", "bot", "business_bot"]);
 export type RelayMessageOrigin = z.infer<typeof messageOrigin>;
 const messageSchema = z.object({
+  // Preserve only the forwarding flag. The source identity never grants authority.
+  forwarded: z.boolean().optional().catch(true),
   id,
   media: z.array(inputMediaSchema).max(MAX_INPUT_MEDIA_REFS).optional(),
   author: z.object({
@@ -388,6 +390,8 @@ export const requestSchema = z.preprocess((raw, context) => {
   return { ...value, input: { ...input,
     ...(Array.isArray(input.conversation) ? { conversation: input.conversation.map((message, entryIndex) => {
       if (!message || typeof message !== "object") return message;
+      if (message.is_automatic_forward || message.is_forwarded || Object.keys(message).some(key => key.startsWith("forward_")))
+        message = { ...message, forwarded: true };
       if (inbound && allowed.has(message.id) || !inbound && value.delivery === "guest") return message;
       const kept: InputMedia[] = [];
       if (Object.hasOwn(message, "media")) {

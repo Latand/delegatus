@@ -388,6 +388,10 @@ test("draftAfterDelivery keeps text typed while the send was in flight", () => {
   expect(draftAfterDelivery("ship the fix\n\nalso add tests", "ship the fix")).toBe("also add tests");
 });
 
+test("draftAfterDelivery never cuts inside a word", () => {
+  expect(draftAfterDelivery("Good morning", "Go")).toBe("Good morning");
+});
+
 test("draftAfterDelivery leaves a rewritten draft untouched on a stale delivery", () => {
   expect(draftAfterDelivery("a completely new ask", "ship the fix")).toBe("a completely new ask");
   expect(draftAfterDelivery("", "ship the fix")).toBe("");

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { knownProjects, patchShared, readShared, setShared, sharedProjects } from "@/lib/links/state";
+import { linkOwner } from "@/lib/links/browser";
+import { changeLinkProject, knownProjects, patchShared, readShared, setShared, sharedProjects } from "@/lib/links/state";
 import { projectLinkStates } from "@/lib/links/client";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { accessKeyWithheld } from "@/lib/team";
@@ -21,6 +22,15 @@ export async function PATCH(req: NextRequest) {
   if (denied) return denied;
   if (accessKeyWithheld(req)) return NextResponse.json({ error: "owner-required" }, { status: 403 });
   if (isStagingMode()) return NextResponse.json({ error: "staging" }, { status: 409 });
-  try { patchShared(await req.json()); return NextResponse.json(view()); }
+  const owner = linkOwner(req);
+  try {
+    const change = await req.json();
+    if (change?.side === "peer" || change?.side === "grant") {
+      if (!owner || linkOwner(req) !== owner) return NextResponse.json({ error: "owner-required" }, { status: 403 });
+      if (typeof change.id !== "string" || typeof change.project !== "string" || typeof change.enabled !== "boolean") throw Error("cannot-share");
+      changeLinkProject(change.side, change.id, change.project, change.enabled);
+    } else patchShared(change);
+    return NextResponse.json(view());
+  }
   catch { return NextResponse.json({ error: "cannot-share" }, { status: 400 }); }
 }

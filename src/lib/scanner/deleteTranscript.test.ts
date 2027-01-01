@@ -51,13 +51,16 @@ for (const bulk of [false, true]) test(`deleting native context also removes its
   const transcript = path.join(project, "session.jsonl");
   const artifact = path.join(project, "session", "tool-results", "image.png");
   await fs.mkdir(path.dirname(artifact), { recursive: true, mode: 0o700 });
-  await fs.writeFile(transcript, "context", { mode: 0o600 });
+  await fs.writeFile(transcript, JSON.stringify({ toolUseResult: { filePath: artifact } }), { mode: 0o600 });
+  const unrelated = path.join(path.dirname(artifact), "draft.png");
+  if (bulk) await fs.writeFile(unrelated, "draft");
   await fs.writeFile(artifact, "fixture-image", { mode: 0o600 });
   const roots = spyOn(claudeAccounts, "claudeProjectRoots").mockReturnValue([root]);
   try {
     if (bulk) await removeProjectTranscriptsFromDisk([transcript]); else await removeTranscriptFromDisk(transcript);
     expect(await fs.stat(transcript).then(() => true, () => false)).toBe(false);
     expect(await fs.stat(artifact).then(() => true, () => false)).toBe(false);
+    if (bulk) expect(await fs.readFile(unrelated, "utf8")).toBe("draft");
   } finally { roots.mockRestore(); await fs.rm(root, { recursive: true, force: true }); }
 });
 

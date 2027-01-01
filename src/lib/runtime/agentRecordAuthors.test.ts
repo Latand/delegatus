@@ -9,23 +9,24 @@ import { linkedSeatRelayMessageText } from "@/lib/orchestrator/relayText";
 import { parseMessageOrigin, sameMessageOrigin, type LinkedSeatOrigin, type MessageOrigin } from "./messageOrigin";
 import type { AgentRecordAuthor } from "./agentRecordAuthors";
 
-test("linked seat scope survives the Codex metadata and Claude delivery ledger", async () => {
+for (const direct of [false, true]) test("linked seat scope survives the Codex metadata and Claude delivery ledger, Legatus=" + direct, async () => {
   const { agentRecordAuthors } = await import("./agentRecordAuthors");
   const linkedSeat: LinkedSeatOrigin = {
-    project: `repo-${"1".repeat(32)}`, installationLabel: "Source fixture", decisionScope: "foreign-only",
+    ...(direct ? { connectionId: "a".repeat(64) } : {}),
+    project: direct ? "legatus" : `repo-${"1".repeat(32)}`, installationLabel: "Source fixture", decisionScope: "foreign-only",
     source: { installationId: ["11223344", "5566", "4777", "8899", "000000000001"].join("-"), seatEpoch: 17, seatId: "0123456789abcdef" },
   };
-  const author: AgentRecordAuthor = { kind: "agent", role: "orchestrator", project: "Fixture project on Source fixture", linkedSeat };
+  const author: AgentRecordAuthor = { kind: "agent", role: direct ? "legatus" : "orchestrator", project: direct ? "Legatus on Source fixture" : "Fixture project on Source fixture", linkedSeat };
   const origin: MessageOrigin = author;
   const text = linkedSeatRelayMessageText("Legatus message: go.", author.project!, linkedSeat);
   // The frozen sender name already names the installation; it is not repeated.
-  expect(text.startsWith("Linked-seat relay from the orchestrator of project Fixture project on Source fixture (installation ")).toBe(true);
+  expect(text.startsWith(direct ? "Linked-seat relay from Legatus on Source fixture (installation " : "Linked-seat relay from the orchestrator of project Fixture project on Source fixture (installation ")).toBe(true);
   const encoded = await encodeCodexStructuredUserText(text, undefined, null, origin);
   expect(decodeCodexStructuredUserText(encoded)).toMatchObject({ text, origin });
   const ref = decodeCodexMarker(encoded).metadataRef!;
   expect(readStructuredUserProvenance([ref])[ref]).toMatchObject({ origin: "agent", linkedSeat });
 
-  const sessionId = "linked-seat-author";
+  const sessionId = "linked-seat-author-" + direct;
   const records = [{ seq: 1, role: "user", ts: "2026-10-17T06:00:00Z", text, sourceId: "linked-seat-uuid" }];
   const ledger = new FileClaudeDeliveryLedger();
   ledger.recordQueued(sessionId, { id: "linked-seat-operation", ...structuredContent(text, []), origin }, "turn-started");
@@ -34,7 +35,7 @@ test("linked seat scope survives the Codex metadata and Claude delivery ledger",
     expect(agentRecordAuthors(`/fixtures/${sessionId}.jsonl`, engine, rows).get(0)).toEqual(author);
   }
   const unverified = parseMessageOrigin({ ...origin, linkedSeat: { ...linkedSeat, source: { ...linkedSeat.source, seatEpoch: 0 } } });
-  expect(unverified?.linkedSeat).toEqual({ project: linkedSeat.project, installationLabel: linkedSeat.installationLabel, decisionScope: "foreign-only" });
+  expect(unverified?.linkedSeat).toEqual({ ...linkedSeat, source: undefined });
   expect(sameMessageOrigin(origin, unverified ?? undefined)).toBe(false);
   expect(parseMessageOrigin({ ...origin, kind: "operator" })).toEqual({ kind: "operator" });
 });
