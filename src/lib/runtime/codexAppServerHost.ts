@@ -20,7 +20,8 @@ import { CodexRealtimeTranscript } from "./codexRealtimeTranscript";
 import type { NativeQueueInput } from "./nativeCodexQueue";
 import { StructuredAnswerError, StructuredSendRefusedError } from "./engineHost";
 import type { DeliveryTimingMark, DeliveryTimingObserver, FirstDispatchEvidence } from "./engineHost";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
+import { statePath } from "@/lib/configDir";
 import os from "node:os";
 import { videoAttachmentRoots, videoDigestRoot } from "./videoAttachmentIntake";
 import { digestVideo, MAX_VIDEO_FRAMES, probeVideo, videoDigestText, videoPathsInText, videoToolInstruction, videoToolPath } from "@/lib/videoInput";
@@ -270,6 +271,8 @@ export interface CodexAppServerHostOptions {
   /** Effective native-memory decision shared with the delivery ledger. */
   nativeMemoryEnabled?: boolean;
   developerInstructions?: string;
+  /** Standing orders and launch guidance only, excluding learned rules. */
+  launchGuidance?: string;
   /** Launch observations must reach the report even when memory is disabled. */
   runtimeInstructions?: string;
   /** Enforce returned cwd identity for the cleaner's disposable workspace. */
@@ -1311,6 +1314,17 @@ function threadStatus(value: unknown): ThreadStatus | null {
   return { type, activeFlags };
 }
 
+async function readGuidanceDigest(file: string): Promise<string | null> {
+  try {
+    const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    try {
+      const { buffer, bytesRead } = await handle.read(Buffer.alloc(65));
+      const digest = buffer.toString("utf8", 0, bytesRead);
+      return /^[a-f0-9]{64}$/.test(digest) ? digest : null;
+    } finally { await handle.close(); }
+  } catch { return null; }
+}
+
 /** One app-server connection with durable callbacks and event replay. */
 export class CodexAppServerHost implements EngineHost, TierCapableHost {
   readonly identity: CodexThreadIdentity;
@@ -1936,6 +1950,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       options.assertCurrent?.();
       /* Before the queue's head can start a turn, so the first turn of this
          run already reads it. */
+      if (options.launchGuidance !== undefined && !provisional.activeTurnId) {
+        await provisional.refreshLaunchGuidance(options.launchGuidance, Boolean(threadId));
+        options.assertCurrent?.();
+      }
       if (noticeIntoHistory) await provisional.injectRunNotice(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       options.assertCurrent?.();
       if (threadId && !deliberatelyPaused && threadStatus(result)?.type === "idle") await provisional.recoverIdleNativeQueue();
@@ -2044,17 +2062,53 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (this.imageInputSupport === "supported") this.setSessionStatus(this.engineStatus, this.activeFlags);
   }
 
+  /** Keep one comparison digest per native thread. It describes the launch
+   * input only and conveys no delivery credit. On upgrade, refresh nonempty
+   * guidance once without reading any part of the rollout. */
+  private async refreshLaunchGuidance(text: string, resumed: boolean): Promise<void> {
+    if (!resumed && !text) return;
+    const directory = statePath("codex-launch-guidance");
+    const file = join(directory, createHash("sha256").update(this.identity.threadId).digest("hex"));
+    const digest = createHash("sha256").update(text).digest("hex");
+    if (resumed) {
+      // Even a damaged digest cannot turn a resume into a history-sized read.
+      const previous = await readGuidanceDigest(file);
+      if (previous === digest || (!previous && !text)) return;
+      const update = "These standing orders and launch instructions replace earlier versions.\n\n"
+        + (text || "No standing orders or launch instructions remain in force.");
+      if (this.injectCapability === "unsupported" || !await this.injectRunNotice(update, Math.min(1000, this.requestTimeoutMs))) {
+        console.warn("[codex] launch guidance update was not placed on resume");
+        return;
+      }
+    }
+    this.openingAuthority?.();
+    const temporary = file + "." + randomUUID();
+    try {
+      if (!text) {
+        await fs.promises.unlink(file);
+        return;
+      }
+      await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+      await fs.promises.writeFile(temporary, digest, { mode: 0o600, flag: "wx" });
+      await fs.promises.rename(temporary, file);
+    } catch {
+      await fs.promises.unlink(temporary).catch(() => {});
+      console.warn("[codex] could not save the launch guidance digest");
+    }
+  }
+
   /**
    * One developer line for this run, appended to the resumed thread's history.
    * It is a courtesy to the agent: a launch that could not place it goes on.
    */
-  private async injectRunNotice(text: string): Promise<void> {
+  private async injectRunNotice(text: string, timeoutMs = this.requestTimeoutMs): Promise<boolean> {
     try {
       await this.rpc("thread/inject_items", {
         threadId: this.identity.threadId,
         items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }],
-      }, this.requestTimeoutMs, true);
-    } catch { /* the run starts without the line */ }
+      }, timeoutMs, true);
+      return true;
+    } catch { return false; }
   }
 
   private supportsNativeHistory(): boolean {

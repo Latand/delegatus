@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
+import { orderBlock } from "@/lib/decisions/orderBlock";
 import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import { FileRuntimeEventStore } from "./eventStore";
 import { structuredContent } from "./structuredContent";
@@ -35,7 +36,7 @@ async function until(predicate: () => boolean, timeout = 10_000) {
 function sse(type: string, data: object) {
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 }
-async function fixture() {
+async function fixture(initial: Partial<CodexAppServerHostOptions> = {}) {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "inj-real-"));
   const model = "fixture-model";
   const requests: Array<{ body: { input?: unknown[] } }> = [];
@@ -88,6 +89,7 @@ plugins = false
   const env: NodeJS.ProcessEnv = { NODE_ENV: "test", PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TMPDIR: path.join(root, "t"), LANG: "C.UTF-8" };
 
   const hostOptions: CodexAppServerHostOptions = {
+    ...initial,
     cwd,
     binary: codexBinary,
     codexHome,
@@ -294,3 +296,49 @@ test("real Codex: a resumed thread's next model request carries the Telegram not
     await f.stop();
   }
 }, 60_000 + 2 * STARTUP_ALLOWANCE_MS);
+
+test("real Codex refreshes changed standing orders and launch guidance once before the next request", async () => {
+  const learned = "Learned fixture rule.";
+  const options = (decision: string, guidance: string) => {
+    const orders = orderBlock([{
+      id: "fixture-order", decisionId: "fixture", scope: "project", project: "native-orders", taskId: null,
+      term: "changed", until: null, about: "other", givenBy: "operator", givenAt: "2026-10-12T00:00:00.000Z",
+      question: decision, decision, comment: null, quote: null,
+    }]);
+    return { developerInstructions: [orders, learned, guidance].join("\n\n"), launchGuidance: [orders, guidance].join("\n\n") };
+  };
+  const initial = options("Earlier standing order.", "Earlier guidance.");
+  const current = options("Current standing order.", "Changed guidance.");
+  const next = options("Second standing order.", "Changed guidance.");
+  const guidanceOnly = options("Second standing order.", "Latest guidance.");
+  const launches = [initial, initial, current, current, current, current, next, guidanceOnly];
+  const f = await fixture(initial);
+  let host = f.host;
+  let updates = 0;
+  try {
+    f.releaseFirst();
+    for (const [i, instructions] of launches.entries()) {
+      if (i) {
+        host = await f.resume(instructions);
+        if (instructions !== launches[i - 1]) updates++;
+      }
+      await host.send({ id: `turn-${i}`, text: `fixture turn ${i}` });
+      await until(() => f.requests.length === i + 1 && f.notes.filter(n => n.method === "turn/completed").length === i + 1);
+      const input = JSON.stringify(f.requests[i]!.body.input);
+      expect(input.split(learned)).toHaveLength(2);
+      expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(updates);
+      if (updates) {
+        const replaces = input.lastIndexOf("These standing orders and launch instructions replace earlier versions");
+        expect(replaces).toBeGreaterThan(input.indexOf("Earlier guidance."));
+        const section = JSON.stringify(instructions.launchGuidance).slice(1, -1);
+        expect(input.split(section)).toHaveLength(2);
+        expect(input.slice(replaces)).toContain(section);
+        expect(input.slice(replaces)).not.toContain("Earlier standing order.");
+      }
+      await host.release();
+    }
+  } finally {
+    await host.release().catch(() => {});
+    await f.stop();
+  }
+}, 60_000 + 8 * STARTUP_ALLOWANCE_MS);

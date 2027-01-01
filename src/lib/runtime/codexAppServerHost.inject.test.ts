@@ -1,6 +1,7 @@
 import { parseCodexFeatures, setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, appendFileSync, writeFileSync, rmSync } from "node:fs";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, appendFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -89,6 +90,8 @@ class InjectAppServer extends EventEmitter {
   /** When false, the ack is returned and nothing is written — the active path
       whose flush has not happened yet. */
   persistOnInject = true;
+  resumeIdle = false;
+  retained: { id: string; clientUserMessageId: string; input: { type: "text"; text: string }[] }[] = [];
   /** When true the request is never answered at all, which is what a lost
       answer looks like: no JSON-RPC error, so nothing proves a refusal. */
   swallowInject = false;
@@ -183,14 +186,31 @@ class InjectAppServer extends EventEmitter {
     if (method === "config/read") return this.respond(message.id, { config: { mcp_servers: {}, developer_instructions: this.accountInstructions } });
     if (method === "mcpServerStatus/list") return this.respond(message.id, { data: [{ name: "viewer", tools: { stage_report: {} } }], nextCursor: null });
     if (method === "thread/start" || method === "thread/resume") {
+      if (this.resumeIdle) return this.respond(message.id, { thread: { id: this.threadId, path: this.rolloutPath, status: { type: "idle" }, turns: [] } });
       return this.respond(message.id, { thread: { id: this.threadId, path: this.rolloutPath, turns: [] } });
     }
     if (method === "thread/read") {
       return this.respond(message.id, { thread: { id: this.threadId, path: this.rolloutPath, turns: [] } });
     }
-    if (method === "thread/queue/list") return this.respond(message.id, { items: [] });
+    if (method === "thread/queue/list") return this.respond(message.id, this.resumeIdle
+      ? { data: this.retained, nextCursor: null } : { items: [] });
+    if (method === "thread/queue/start") {
+      const entry = this.retained.shift();
+      if (!entry) return this.respondError(message.id, "queue is empty");
+      const turn = { id: "resumed-turn", status: "inProgress", items: [] };
+      this.notify("turn/started", { threadId: this.threadId, turn });
+      return this.respond(message.id, { turn });
+    }
     if (method === "thread/turns/list") return this.respond(message.id, { data: [], nextCursor: null });
-    if (method === "turn/start") return this.respond(message.id, { turn: { id: `turn-${++this.turn}` } });
+    if (method === "turn/start") {
+      const turn = { id: `turn-${++this.turn}` };
+      if (this.resumeIdle) {
+        this.notify("turn/started", { threadId: this.threadId, turn });
+        this.notify("item/completed", { threadId: this.threadId, turnId: turn.id,
+          item: { type: "userMessage", clientId: params.clientUserMessageId, content: params.input } });
+      }
+      return this.respond(message.id, { turn });
+    }
     if (method === "thread/inject_items") {
       if (this.swallowInject) return;
       if (this.injectErrorCode !== null) {
@@ -243,6 +263,80 @@ test("start and resume add learned rules after account instructions in the devel
       const instructions = server.requests.find(request => request.method === (resume ? "thread/resume" : "thread/start"))?.params.developerInstructions;
       if (resume && cleanMemory) expect(instructions).toBeUndefined(); // The existing notice goes to history.
       else expect(instructions).toBe([server.accountInstructions, ...(cleanMemory ? [] : [block]), TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE].join("\n\n"));
+    } finally { await host.release(); }
+  }
+});
+
+test.skipIf(process.platform === "win32")("a retained socket places the update before starting the queued head", async () => {
+  const root = scratchRoot();
+  chmodSync(root, 0o700);
+  const socket = join(root, "rpc.sock");
+  const server = new InjectAppServer(root, "retained-orders", "0.180.0");
+  server.resumeIdle = true;
+  server.retained.push({ id: "head", clientUserMessageId: "same-client", input: [{ type: "text", text: "continue" }] });
+  const listener = Bun.serve({
+    unix: socket,
+    fetch(request, http) { return http.upgrade(request) ? undefined : new Response(null, { status: 400 }); },
+    websocket: {
+      open(connection) { server.stdout.on("data", chunk => { connection.send(String(chunk).trimEnd()); }); },
+      message(_connection, message) { server.stdin.write(String(message) + "\n"); },
+    },
+  });
+  chmodSync(socket, 0o600);
+  let host: CodexAppServerHost | undefined;
+  try {
+    host = await startHost(server, {
+      cwd: root, launchGuidance: "Updated seat guidance.",
+      socketOwner: { endpoint: `codex-unix:${socket}`, process: captureProcessIdentity(process.pid) },
+      signalProcess: () => { throw Error("unexpected signal"); },
+    }, true);
+    expect(server.requests.map(r => r.method).filter(m => ["thread/inject_items", "thread/queue/start", "turn/start"].includes(m)))
+      .toEqual(["thread/inject_items", "thread/queue/start"]);
+    expect(server.injectedItems).toEqual([[{ type: "message", role: "developer",
+      content: [{ type: "input_text", text: expect.stringContaining("Updated seat guidance.") }] }]]);
+  } finally {
+    await host?.detachForViewerRestart();
+    listener.stop(true);
+  }
+});
+
+for (const failure of ["method missing", "refused", "lost reply"] as const) {
+  test(`a guidance update with ${failure} logs no text and allows manual dispatch`, async () => {
+    const server = new InjectAppServer(scratchRoot(), `orders-${failure.replace(" ", "-")}`, "0.180.0");
+    server.resumeIdle = true;
+    server.swallowInject = failure === "lost reply";
+    server.injectErrorCode = failure === "method missing" ? -32601 : -32000;
+    server.injectErrorMessage = "private content echoed by the engine";
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    let host: CodexAppServerHost | undefined;
+    try {
+      host = await startHost(server, { launchGuidance: "private content", requestTimeoutMs: 200 }, true);
+      expect((await host.send({ id: "manual", text: "continue" })).outcome).toBe("turn-started");
+      expect(server.requests.map(r => r.method).filter(m => ["thread/inject_items", "turn/start"].includes(m)))
+        .toEqual(["thread/inject_items", "turn/start"]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("update was not placed"));
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("private content");
+    } finally {
+      warn.mockRestore();
+      await host?.release();
+    }
+  });
+}
+
+test("ordinary resumes without launch guidance leave history alone", async () => {
+  const server = new InjectAppServer(scratchRoot(), "ordinary-thread", "0.180.0");
+  const host = await startHost(server, { launchGuidance: "" }, true);
+  try { expect(server.injectedItems).toEqual([]); } finally { await host.release(); }
+});
+
+test("withdrawing the last launch rule clears it once and leaves learned rules alone", async () => {
+  const root = scratchRoot();
+  for (const [i, launchGuidance] of ["Launch rule.", "", ""].entries()) {
+    const server = new InjectAppServer(root, "rule-withdrawal", "0.180.0");
+    const host = await startHost(server, { launchGuidance, developerInstructions: `Learned ${i}\n\n${launchGuidance}` }, i > 0);
+    try {
+      expect(server.injectedItems).toHaveLength(i === 1 ? 1 : 0);
+      expect(JSON.stringify(server.injectedItems)).not.toContain("Learned");
     } finally { await host.release(); }
   }
 });

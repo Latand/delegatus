@@ -5,11 +5,11 @@ import { statePath } from "@/lib/configDir";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { roleIsClean } from "./eligibility";
 import { learnedRulesSnapshot } from "./roleStore";
-import type { AgentRegistry } from "@/lib/agent/registry";
+import type { AgentRegistry, DurableConversationMembership, RegistryConversation } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { recordMemoryDelivery, type MemoryDeliveryReceipt, type MemoryEngineStart } from "./deliveryLedger";
 import { roleMemoryEnabled } from "./settings";
-import { applyOperatorMemorySelector, operatorMemoryEnabled } from "./operatorMemory";
+import { applyOperatorMemorySelector, operatorMemoryEnabled, storedOperatorRoot } from "./operatorMemory";
 import { memorySelection, prepareRoleSelection, selectionCandidate, frozenSelection, selectedSnapshot, legacySelectionBypass } from "./roleSelection";
 import { MEMORY_SELECTION_DEADLINE_MS, selectRoleMemory, SHADOW_BLOCK_MAX_BYTES } from "./roleSelect";
 import { stateLockDeferral, waitForStateLock } from "@/lib/state/lockWait";
@@ -41,6 +41,16 @@ export function roleMemoryProfileForIdentity(
   };
 }
 
+/** Both paths back to a surviving Codex process use the seat recorded at adoption. */
+export function storedRoleMemoryProfile(profile: LaunchProfile | undefined | null, conversation: RegistryConversation | null | undefined,
+  memberships: readonly DurableConversationMembership[] | undefined) {
+  const role = conversation?.agentRole;
+  const seat = role === "orchestrator" || role === "maintainer" || role === "legatus" ? role : null;
+  const membership = memberships?.find(row => row.kind === "orchestrator" && row.role === seat);
+  return roleMemoryProfileForIdentity(profile, seat, membership?.containerId ?? conversation?.projectOwnership?.project ?? profile?.project,
+    !!membership, storedOperatorRoot(conversation, memberships)) ?? undefined;
+}
+
 /** Identity comes from durable membership, including resumed and migrated generations. */
 export function memoryStartIdentity(registry: AgentRegistry, conversationId: string | undefined, transcriptPath?: string) {
   const id = conversationId ?? (transcriptPath ? registry.conversationForPath(transcriptPath)?.id : undefined);
@@ -50,15 +60,31 @@ export function memoryStartIdentity(registry: AgentRegistry, conversationId: str
   return { conversationId: id, ...(member ? { attempt: { pipelineId: member.containerId, stageId: member.stageId!, attempt: member.round! } } : {}) };
 }
 
+type MemoryProfile = Pick<LaunchProfile, "cleanMemory" | "learnedRules" | "startContext"> & Partial<Pick<LaunchProfile, "title" | "goal">> | null | undefined;
+
 /** The selector survives in receipts; only engine options carry its text.
  * A ledger refusal stops a start: a successfully started attempt must have evidence. */
-export async function learnedRulesForLaunchProfile(profile: Pick<LaunchProfile, "cleanMemory" | "learnedRules" | "startContext"> & Partial<Pick<LaunchProfile, "title" | "goal">> | null | undefined, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void): Promise<string | undefined> {
+export async function learnedRulesForLaunchProfile(profile: MemoryProfile, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void) {
+  return (await launchInstructions(profile, start, onPrepared)).developerInstructions;
+}
+
+/** A retained process only needs the adjacent guidance. Its original learned
+ * selection and delivery record stay untouched. */
+export async function retainedCodexGuidance(profile: MemoryProfile, start: MemoryEngineStart) {
+  return (await launchInstructions(profile, start, undefined, true)).launchGuidance;
+}
+
+export async function launchInstructions(profile: MemoryProfile, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void, retained = false) {
   const guidance = profile?.learnedRules?.roleId === "legatus" && !profile.cleanMemory && roleMemoryEnabled() ? LEGATUS_GUIDANCE : undefined;
   const maxBytes = SHADOW_BLOCK_MAX_BYTES - (guidance ? Buffer.byteLength(guidance) + 2 : 0);
-  const learned = await launchMemory(profile, start, onPrepared, maxBytes);
+  const learned = retained ? undefined : await launchMemory(profile, start, onPrepared, maxBytes);
   // Standing orders have a separate limit and must reach a seat in full.
   const own = start?.engine === "antigravity" ? [] : profile?.startContext?.rules ?? [];
-  return [await seatOrders(profile, start), learned, guidance, ...own].filter(Boolean).join("\n\n") || undefined;
+  const orders = await seatOrders(profile, start);
+  return {
+    developerInstructions: [orders, learned, guidance, ...own].filter(Boolean).join("\n\n") || undefined,
+    launchGuidance: [orders, guidance, ...own].filter(Boolean).join("\n\n"),
+  };
 }
 const LEGATUS_GUIDANCE = "For each form, search_memory with the form's project and subject. Decide each form using your judgment. If a remembered rule guided the choice, cite at most one active rule you received or opened and keep the reason to one line.";
 
@@ -67,7 +93,7 @@ const SEAT_ROLES: ReadonlySet<string | null> = new Set(["orchestrator", "maintai
     a seat's role name, and a clean start reads nothing. The list comes whole
     from the decisions table: no curator, selection or learned-memory switch
     has a part in it (docs/design/operator-decisions-table.md §3.9). */
-async function seatOrders(profile: Parameters<typeof learnedRulesForLaunchProfile>[0], start?: MemoryEngineStart): Promise<string | undefined> {
+async function seatOrders(profile: MemoryProfile, start?: MemoryEngineStart): Promise<string | undefined> {
   const marker = profile?.learnedRules;
   if (!marker || marker.reader === "operator" || profile.cleanMemory || start?.attempt || !SEAT_ROLES.has(marker.roleId)) return undefined;
   const { orderBlock } = await import("@/lib/decisions/orderBlock");
@@ -82,7 +108,7 @@ async function seatOrders(profile: Parameters<typeof learnedRulesForLaunchProfil
   }
 }
 
-async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProfile>[0], start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void, maxBytes = SHADOW_BLOCK_MAX_BYTES): Promise<string | undefined> {
+async function launchMemory(profile: MemoryProfile, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void, maxBytes = SHADOW_BLOCK_MAX_BYTES): Promise<string | undefined> {
   const marker = profile?.learnedRules;
   const clean = profile?.cleanMemory === true || profile?.startContext?.clean === true;
   const roleOnly = Boolean(clean && profile?.startContext?.clean && profile.startContext.role

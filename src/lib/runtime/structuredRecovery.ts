@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { withHostStopOrigin } from "./hostExit";
+import { memoryStartIdentity, retainedCodexGuidance, storedRoleMemoryProfile } from "@/lib/memory/roleLaunch";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
 import type { AccountContext } from "@/lib/accounts/contracts";
@@ -745,7 +746,14 @@ async function recoverCandidate(
               request.admissionGuard?.(current.key);
               authorize();
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
+              const profile = storedRoleMemoryProfile(current.spec.launchProfile, registry.conversation(current.conversationId),
+                registry.conversationMemberships(current.conversationId));
+              const launchGuidance = await retainedCodexGuidance(profile, {
+                engine: "codex", ...memoryStartIdentity(registry, current.conversationId), cwd: current.spec.cwd,
+              });
+              authorize();
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
+                launchGuidance,
                 startContext: current.spec.launchProfile?.startContext,
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",
