@@ -274,14 +274,15 @@ export function attentionDismissalIndex(file: AttentionDismissalsFileV1 = readAt
  * carries the live card. An entry with no record carries none, so an undo
  * retains a restore marker on the next projection, so automatic rules honor
  * Undo. A record the store cannot read
- * costs a card that flags again, never the poll.
+ * costs a card that flags again, never the poll. False says the store could
+ * not be read, for a caller that may not act on an unread dismissal.
  */
-export function overlayAttentionDismissals(files: readonly FileEntry[], read: () => Map<string, AttentionDismissalV1> = () => attentionDismissalIndex(readAttentionDismissals(), true)): void {
+export function overlayAttentionDismissals(files: readonly FileEntry[], read: () => Map<string, AttentionDismissalV1> = () => attentionDismissalIndex(readAttentionDismissals(), true)): boolean {
   let index: Map<string, AttentionDismissalV1>;
   try {
     index = read();
   } catch {
-    return;
+    return false;
   }
   for (const file of files) {
     const record = file.supersededBy || file.migratedTo
@@ -290,6 +291,7 @@ export function overlayAttentionDismissals(files: readonly FileEntry[], read: ()
     if (record && record.kind !== "prototype") file.attentionDismissal = { at: record.at, by: record.by, reasonId: record.reasonId, ...(record.restoredAt ? { restoredAt: record.restoredAt } : {}), ...(record.cleared ? { cleared: record.cleared } : {}) };
     else if (file.attentionDismissal) delete file.attentionDismissal;
   }
+  return true;
 }
 
 /** One serialized read-modify-write. A mutation that returns no records

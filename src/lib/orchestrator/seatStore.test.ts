@@ -26,7 +26,7 @@ import {
   revokedOrchestratorSeatConversationsOrUnknown,
 } from "./seats";
 import type { OrchestratorSeatFile } from "./seatRecords";
-import { importLegacyOrchestratorSeats, ORCHESTRATOR_SEAT_COLLECTION, resetOrchestratorSeatStoreForTests } from "./seatStore";
+import { importLegacyOrchestratorSeats, ORCHESTRATOR_SEAT_COLLECTION, readOrchestratorSeatClaims, resetOrchestratorSeatStoreForTests } from "./seatStore";
 import { productionShapedSeatRecord, syntheticSeatProject } from "./seatStore.fixture";
 import { addStoredSeatRows, damageStoredRevocation, damageStoredSeatRecord } from "./seatStoreFixture";
 
@@ -256,6 +256,21 @@ test.each([1, 0, -1, null, 3, 4])("a damaged revocation at epoch %s yields only 
   damageStoredRevocation("conversation_a", row => ({ ...row, seatEpoch: epoch, revokedAt: null }));
   expect(orchestratorSeatWriteStanding(["conversation_a"]).kind).toBe(epoch === 1 ? "clear" : "unknown");
   expect(orchestratorSeatWriteStanding(["conversation_worker"]).kind).toBe("clear");
+});
+
+test("a keyed seat read reports damage to its own revocation without blocking another seat", () => {
+  designate("proj-a", "first", "conversation_a");
+  designate("proj-a", "second", "conversation_b");
+  const read = (id: string) => readOrchestratorSeatClaims({ conversations: () => [id] });
+  expect(read("conversation_a").file?.revocations).toHaveLength(1);
+  damageStoredRevocation("conversation_a", row => ({ ...row, revokedAt: null }));
+  const damaged = read("conversation_a");
+  expect(damaged.file).toBeNull();
+  expect(damaged.unreadable).toEqual([expect.stringMatching(/^revocation:/)]);
+  expect(damaged.damage).toMatchObject([{ conversationId: "conversation_a", project: "proj-a" }]);
+  const other = read("conversation_b");
+  expect(other.file?.seats["proj-a"]?.conversationId).toBe("conversation_b");
+  expect(other.damage).toEqual([]);
 });
 
 test("the write standing follows the newest epoch over every id of a conversation", () => {

@@ -1177,8 +1177,8 @@ function LiveView({
           under 180px of this body above the pinned actions. */}
       {state.bindFailure ? (
         <div role="status" data-orchestrator-bind-failure={state.bindFailure} className="shrink-0 rounded-control border border-warning/30 bg-warning/10 px-3 py-2 text-ui text-primary">
-          <p className="font-semibold">{t(state.bindFailure === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}</p>
-          {state.bindFailure === "surface" ? <p>{t("orchPanel.bindStalledSurface")}</p> : null}
+          <p className="font-semibold">{t(state.bindFailure === "denied" ? "orchPanel.accessDenied" : state.bindFailure === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}</p>
+          {state.bindFailure === "surface" && file ? <p>{t("orchPanel.bindStalledSurface")}</p> : null}
           {state.bindFailure === "catalog" && state.seat.path ? <p className="break-all font-mono">{state.seat.path}</p> : null}
         </div>
       ) : null}

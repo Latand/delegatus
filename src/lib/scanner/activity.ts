@@ -6,6 +6,7 @@ import type { Activity, ConversationRoot, RootKey, TranscriptEngine } from "../t
 import { globalCache } from "./caches";
 import { readHead } from "./head";
 import { outputHolders } from "./process";
+import { transcriptWindow } from "./transcriptWindow";
 import { claudeRecoveryTailRelease, turnStateFromRecords as structuredTurnStateFromRecords } from "@/lib/accounts/migration/turnState";
 
 type CachedTurnEvidence = {
@@ -96,6 +97,12 @@ export function headRecordsResult(
   nbytes = HEAD_RECORD_BYTES,
   recordLimit = HEAD_RECORD_LIMIT,
 ): HeadRecordsResult {
+  const window = transcriptWindow(pathname);
+  if (window) return window.headRecords ??= readHeadRecords(pathname, size, mtimeMs, nbytes, recordLimit);
+  return readHeadRecords(pathname, size, mtimeMs, nbytes, recordLimit);
+}
+
+function readHeadRecords(pathname: string, size: number, mtimeMs: number, nbytes: number, recordLimit: number): HeadRecordsResult {
   const cached = headCache.get(pathname);
   if (cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.nbytes === nbytes && cached.recordLimit === recordLimit) {
     return { records: cached.records.slice(), complete: true };
@@ -406,6 +413,8 @@ export async function readStableTailRecords(pathname: string, nbytes = 131_072, 
 }
 
 export function tailRecordsResult(pathname: string, size: number, mtimeMs: number, nbytes = 131_072): TailRecordsResult {
+  const window = transcriptWindow(pathname);
+  if (window) return { ...window.tail, records: window.tail.records.slice() };
   const cached = tailCache.get(pathname);
   if (cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.nbytes === nbytes) {
     return { records: cached.records.slice(), complete: true, prefixTruncated: cached.prefixTruncated };
@@ -561,21 +570,20 @@ export function activityVerdict(
     if (outputHolders().has(pathname)) return { state: "live", reason: "output_held", complete: true };
     return { state: age < 900 ? "recent" : "idle", reason: "output_released", complete: true };
   }
-  let complete = true;
-  if (pathname.endsWith(".jsonl")) {
-    const mtimeMs = mtime * 1000;
-    const turn = transcriptTurnResult(pathname, size, mtimeMs, transcriptEngineForRoot(root), false);
-    const state = turn.turn.state === "terminal" ? "done" : turn.turn.state === "busy" ? "busy" : null;
-    complete = turn.complete;
-    if (state === "busy") {
-      return age < 180
-        ? { state: "live", reason: "jsonl_turn_open", complete }
-        : { state: "stalled", reason: "jsonl_turn_stalled", complete };
-    }
-    if (state === "done") {
-      return { state: age < 900 ? "recent" : "idle", reason: "jsonl_turn_completed", complete };
-    }
+  if (!pathname.endsWith(".jsonl")) return transcriptVerdict(null, mtime, true);
+  const turn = transcriptTurnResult(pathname, size, mtime * 1000, transcriptEngineForRoot(root), false);
+  return transcriptVerdict(turn.turn.state, mtime, turn.complete);
+}
+
+/** The same verdict from a turn state read earlier, against the present clock. */
+export function transcriptVerdict(turn: TurnState["state"] | null, mtime: number, complete: boolean): ActivityVerdict {
+  const age = Date.now() / 1000 - mtime;
+  if (turn === "busy") {
+    return age < 180
+      ? { state: "live", reason: "jsonl_turn_open", complete }
+      : { state: "stalled", reason: "jsonl_turn_stalled", complete };
   }
+  if (turn === "terminal") return { state: age < 900 ? "recent" : "idle", reason: "jsonl_turn_completed", complete };
   if (age < 20) return { state: "live", reason: "mtime_fresh", complete };
   if (age < 900) return { state: "recent", reason: "mtime_recent", complete };
   return { state: "idle", reason: "mtime_old", complete };

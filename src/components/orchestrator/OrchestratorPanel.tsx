@@ -15,7 +15,6 @@ import {
 } from "@/components/draft/AgentLaunchControls";
 import { refreshRuntime } from "@/hooks/useRuntime";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
-import { requestFilesRefresh } from "@/lib/filesEvents";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import {
   ORCHESTRATOR_PROMPT_VERSION,
@@ -75,7 +74,8 @@ import {
 import { useOrchestratorIncumbent } from "./useOrchestratorIncumbent";
 import { useOrchestratorSeat, type OrchestratorSeatRead } from "./useOrchestratorSeat";
 import { useSeatConfirm, type SeatConfirmFlow } from "./useSeatConfirm";
-import { useSeatFile } from "./useSeatFile";
+import { AttentionUnavailable } from "./SeatNotices";
+import { useConversationEntry } from "./useSeatFile";
 import { useSeatSurface } from "./useSeatSurface";
 import { DecisionColumn, DecisionStripLine, defaultDecisionTab, useOpenDecisionCount, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { takeLegatusNeedsRequest, useDecisionSurface, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
@@ -222,6 +222,7 @@ export function OrchestratorPanel({
   project: string;
   projectName: string;
   projectCwd?: string;
+  /** Board rows, for what only the board knows about the open conversation. */
   files: readonly FileEntry[];
   /** The dock's close; on the seat, the Collapse/Expand toggle. */
   onClose: () => void;
@@ -297,16 +298,8 @@ export function OrchestratorPanel({
      retired orchestrator's model and context in the successor's header. */
   const incumbent = read && read.conversationId === seatConversationId ? read : null;
   const telegramLine = telegramActionLine(t, incumbent?.telegram);
-  /* The DURABLE id is the key, and the status read's `transcriptPath` is that id
-     resolved through the registry's current generation — which is what binds a
-     seat whose recorded path was replaced by a re-host (issue #1182). The
-     recorded path stays a hint, tried last. */
-  const seatPath = status?.seat?.path ?? null;
-  const currentPath = incumbent?.transcriptPath ?? null;
-  const { file, transcriptMissing, transcriptPending, retryTranscript } = useSeatFile({
-    project, files, conversationId: seatConversationId, seatEpoch: status?.seat?.seatEpoch ?? null, seatPath, currentPath,
-    enabled: seated && !collapsed,
-  });
+  const { file, transcriptMissing, transcriptPending, transcriptUnavailable, transcriptDenied, attentionUnavailable, retryTranscript } =
+    useConversationEntry(project, status?.seat, files);
   const surface = useSeatSurface(file);
 
   /* The report log (#2146): a column right of the chat while the seat sits on
@@ -409,13 +402,12 @@ export function OrchestratorPanel({
   /* Runtime binding needs fresh host evidence. Transcript lookup has its own deadline. */
   const hostLive = !readStale && incumbentHostLive(incumbent);
   /**
-   * Re-bind refreshes the seat, transcript, board and runtime observations.
+   * Re-bind refreshes the seat, transcript and runtime observations.
    */
   const rebind = () => {
     void refresh();
     void refreshIncumbent();
     retryTranscript();
-    requestFilesRefresh();
     void refreshRuntime();
   };
 
@@ -436,7 +428,7 @@ export function OrchestratorPanel({
     incumbentFresh: !readStale,
     hostLive,
     unboundForMs,
-    transcriptMissing,
+    transcriptMissing, transcriptUnavailable, transcriptDenied,
     transcriptPending,
     /* The seat «needs you» while a form of its project waits, as «Needs you» counts.
        Legatus's seat says only what its own turn does: its card's «Needs you N»
@@ -884,6 +876,7 @@ export function OrchestratorPanel({
                   {t("orchPanel.stalled")}
                 </p>
               ) : null}
+              {attentionUnavailable ? <AttentionUnavailable onRecheck={retryTranscript} /> : null}
               {/* Finished, and resumable IN PLACE: the composer below picks this
                   same conversation back up (§4 `resume`), so the operator is told
                   to type rather than left reading a green «live» badge on a
@@ -899,7 +892,7 @@ export function OrchestratorPanel({
                   the operator can only read as a stuck seat (#1182). Both ways
                   forward ride here too — a bounded wait offers the same pair
                   whichever half is missing, and rotation is neither of them. */}
-              {state.bindFailure === "surface" ? (
+              {state.bindFailure === "surface" && file ? (
                 <p
                   data-orchestrator-bind="surface"
                   className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-sunken px-3 py-1.5 text-ui text-secondary"
@@ -1641,7 +1634,7 @@ function BindFailure({ reason, seatPath, onRebind }: { reason: SeatBindFailure; 
     <div data-orchestrator-bind={reason} className="flex flex-col items-center gap-2">
       <TriangleAlert className="h-6 w-6 text-warning" aria-hidden />
       <p className="max-w-[300px] text-body font-semibold text-primary" role="status">
-        {t(reason === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}
+        {t(reason === "denied" ? "orchPanel.accessDenied" : reason === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}
       </p>
       {reason === "catalog" && seatPath ? <p className="max-w-full break-all font-mono text-ui text-muted">{seatPath}</p> : null}
       <RebindButton onRebind={onRebind} />

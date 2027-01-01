@@ -1003,7 +1003,7 @@ async function browserPhase(input: {
 
 async function withBrowserServer(
   input: { root: string; env: Record<string, string>; children: ChildProcess[]; note: (line: string) => void },
-  onReady: (server: ChildProcess, baseUrl: string, probe: ReturnType<typeof serverLoopProbe>) => Promise<CandidateBrowserMeasurements>,
+  onReady: (server: ChildProcess, baseUrl: string, probe: ReturnType<typeof serverLoopProbe>) => Promise<CandidateBrowserMeasurements | null>,
   launch: BrowserServerLaunch = (command, args, env, origin) => ({
     server: spawn(command, args, { cwd: process.cwd(), env, stdio: ["ignore", "ignore", "pipe"] }),
     origin,
@@ -1038,7 +1038,7 @@ async function withBrowserServer(
     /* Up, then its first board built, as an operator's server is when they open it. */
     const boardStartup = AbortSignal.any([serverExit.signal, AbortSignal.timeout(180_000)]);
     const baseUrl = await origin;
-    for (; !boardStartup.aborted; await Bun.sleep(500)) {
+    for (; !env.LLV_CANDIDATE_SEAT_OPEN && !boardStartup.aborted; await Bun.sleep(500)) {
       try {
         const response = await fetch(`${baseUrl}/api/files?view=summary`, { signal: boardStartup });
         if (response.ok && ((await response.json()) as { files?: unknown[] }).files?.length) break;
@@ -1718,6 +1718,99 @@ async function curatorMain(): Promise<void> {
   await loop.nextTick();
   const loopMaxMs = Math.round(loop.summary().maxMs); loop.disable();
   console.log(JSON.stringify({ completed: true, ms, loopMaxMs }));
+}
+
+/** Opens an old, renamed and re-keyed seat once in a real browser over this
+    checkout's own production build, on a server and a state directory nothing has
+    read before. `--phone` picks the client, `--records` the size of the history,
+    `--throttled` a 1.6 Mbit/s link with 150 ms of latency. `--rebind` takes the
+    transcript away and has the chat find it again; `--minute` keeps the chat open
+    for a minute while its live agent writes eight records a second.
+    `--untouched` never opens the seat, and shows what a cold page asks of the
+    board by itself. */
+async function seatOpenMain() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-open-"));
+  const env = sandboxEnvironment(root);
+  env.LLV_CANDIDATE_SEAT_OPEN = process.argv.includes("--hold-board") ? "hold" : "count";
+  const minute = process.argv.includes("--minute");
+  let agent: ChildProcess | undefined;
+  if (process.argv.includes("--inline-board")) env.LLV_FILES_RESPONSE_WORKER_DISABLED = "1";
+  const prefix = path.join(root, "server-loop", "probe");
+  let runtimeHost: CandidateRuntimeHost | undefined;
+  try {
+    for (const dir of [env.HOME!, env.XDG_CONFIG_HOME!, env.LLV_STATE_DIR!, env.CLAUDE_CODE_TMPDIR!]) fs.mkdirSync(dir, { recursive: true });
+    const cwd = path.join(root, "atlas");
+    fs.mkdirSync(cwd);
+    const former = "repo-" + "b".repeat(32);
+    const message = "Synthetic seat opening message";
+    const dir = path.join(env.HOME!, ".claude", "projects", "seat");
+    fs.mkdirSync(dir, { recursive: true });
+    // A transcript carries its session id as its name, which ties it to its process.
+    const file = path.join(dir, crypto.randomUUID() + ".jsonl");
+    const now = "2026-01-01T00:00:00.000Z";
+    // The answer, unlike the first request, is never anybody's title.
+    const content = [["user", "Synthetic request"], ["assistant", message]]
+      .map(([role, text]) => JSON.stringify({ timestamp: now, cwd, type: role, message: { role, content: [{ type: "text", text }] } }) + "\n").join("");
+    fs.writeFileSync(file, content);
+    fs.utimesSync(file, new Date(now), new Date(now));
+    const line = (record: Record<string, unknown>) => fs.appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), cwd, ...record }) + "\n");
+    const transcript = {
+      withhold: () => fs.renameSync(file, file + ".away"),
+      restore: () => fs.renameSync(file + ".away", file),
+      append: (kind: "inert" | "question") => line(kind === "inert" ? { type: "progress", detail: "Synthetic step" } : {
+        type: "assistant", message: { id: "message-question", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tool-question", name: "AskUserQuestion",
+          input: { questions: [{ question: "Ship the synthetic release?", header: "Release", multiSelect: false, options: [{ label: "Yes" }, { label: "No" }] }] } }] },
+      }),
+    };
+    const count = Number(option("--records") ?? 522);
+    for (let i = 0; i < count; i++) fs.writeFileSync(path.join(dir, "recent-" + i + ".jsonl"), content.replace(message, "Other"));
+    Object.assign(process.env, env);
+    const { agentRegistry } = await import("@/lib/agent/registry");
+    const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+    const { persistProjectAliases } = await import("@/lib/projects/aliases");
+    const { projectInfoFromCwd } = await import("@/lib/scanner/describe");
+    const project = projectInfoFromCwd(cwd)!.project;
+    const registry = agentRegistry();
+    const receipt = registry.beginSpawn("claude", cwd, { project: former, title: "Synthetic seat" });
+    if (minute) agent = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", env: env as NodeJS.ProcessEnv });
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    registry.completeSpawn(receipt.launchId, {
+      key: { engine: "claude", sessionId: path.basename(file, ".jsonl") }, artifactPath: file, cwd, accountId: null,
+      status: agent ? "live" : "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn",
+      ...(agent ? { paneAgent: captureProcessIdentity(agent.pid!) } : {}),
+    });
+    const designation = { project: former, conversationId: receipt.conversationId, clientRequestId: "fixture-designation", now };
+    beginOrchestratorSeatIntent({ ...designation, mandate: "Synthetic fixture", mode: "existing" });
+    completeOrchestratorSeatIntent({ ...designation, path: path.join(dir, "former.jsonl"), preparedAuthCredentialBaseline: null });
+    persistProjectAliases([{ source: former, target: project, displayName: "Fixture" }]);
+    registry.close();
+    runtimeHost = await startCandidateRuntimeHost({ runtimeBin: runtimeBin(), cwd: process.cwd(), env,
+      directory: path.join(root, "rt"), faults: false });
+    env.LLV_RUNTIME_HOST_SOCKET = runtimeHost.socket;
+    const run = await withBrowserServer({ root, env, children: [], note: console.error }, async (server, baseUrl, probe) => {
+      if (server.pid !== probe.pid()) throw new Error("wrong serving process");
+      const { measureSeatInBrowser } = await import("./candidateBrowserRun");
+      try {
+        const result = await measureSeatInBrowser(baseUrl, project, message, prefix, transcript, {
+          phone: process.argv.includes("--phone"), concurrent: process.argv.includes("--concurrent-board"),
+          throttled: process.argv.includes("--throttled"), rebind: process.argv.includes("--rebind"), minute,
+          held: process.argv.includes("--hold-board"), untouched: process.argv.includes("--untouched"),
+        });
+        console.log(JSON.stringify({ count, ...result }));
+      } finally { fs.writeFileSync(prefix + ".release", "done"); }
+      return null;
+    });
+    if (run.browserStartupError) throw run.browserStartupError;
+  } finally {
+    agent?.kill();
+    await runtimeHost?.stop();
+    fs.rmSync(root, { force: true, recursive: true });
+  }
+}
+
+if (import.meta.main && process.argv.includes("--seat-open")) {
+  await seatOpenMain();
+  process.exit(0);
 }
 
 if (import.meta.main && option("--seed-census")) {

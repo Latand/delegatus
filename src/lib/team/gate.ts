@@ -9,7 +9,7 @@ import { isOAuthPublicPath, OAUTH_AUTHORIZE_PATH, oauthOrigin } from "@/lib/oaut
 import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
-import { workspaceScope } from "./workspaceAccess";
+import { hasWorkspaceMembership } from "./workspaceAccess";
 import { workspaceRouteDecision } from "./workspaceRoutes";
 
 /*
@@ -211,18 +211,20 @@ export function teamGate(request: NextRequest, context: TeamGateContext, nowMs =
     const live = verifySessionValue(store, request.cookies.get(MEMBER_COOKIE)?.value, nowMs);
     if (live) {
       if (live.member.role === "owner") return null;
-      const scope = workspaceScope(store, live.member.id);
+      const inWorkspace = hasWorkspaceMembership(store, live.member.id);
       if (!pathname.startsWith("/api/")) {
         if (!reads) return workspaceRefusal();
         if (pathname === "/team") return null;
         const workspaceId = /^\/team\/workspaces\/([^/]+)$/.exec(pathname)?.[1];
-        if (workspaceId) return scope.role(workspaceId) !== "none" ? null : workspaceRefusal();
-        if (!scope.workspaces.length) return NextResponse.redirect(new URL("/team", request.url), 307);
+        if (workspaceId) {
+          return store.workspaceExists(workspaceId) && store.workspaceMemberships(live.member.id).some(row => row.workspaceId === workspaceId) ? null : workspaceRefusal();
+        }
+        if (!inWorkspace) return NextResponse.redirect(new URL("/team", request.url), 307);
         return null;
       }
       const decision = workspaceRouteDecision(pathname);
       if (decision === "team") return null; // Each team handler checks its own member/owner/manager role.
-      if ((decision === "project" || decision === "collection") && scope.workspaces.length) return null;
+      if ((decision === "project" || decision === "collection") && inWorkspace) return null;
       return workspaceRefusal();
     }
   } catch {

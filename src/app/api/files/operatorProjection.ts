@@ -110,6 +110,11 @@ const PROJECTION_STATE_FILES = [
      `systemHealth.storage` on the next poll, not after some other store moves. */
   "storage-incidents.json",
 ] as const;
+/** Told as each board build starts, before it can fail. The candidate runner's
+    preload sets it to prove that opening a conversation starts none. */
+const buildStarted = (kind: "inline" | "worker") =>
+  (globalThis as typeof globalThis & { __llvFilesBuildStarted?: (kind: "inline" | "worker") => void }).__llvFilesBuildStarted?.(kind);
+
 const projectionCacheStore = globalThis as typeof globalThis & {
   __llvFilesProjectionCache?: Map<string, CachedProjection>;
   __llvBoardHistory?: BoardHistory;
@@ -603,6 +608,7 @@ async function projectionFor(
     const persistedSnapshot = statePath("files-scan-snapshot.json");
     const epoch = scan.epoch ?? "0";
     const inlineProjection = async (): Promise<ProjectionRepresentation> => {
+      buildStarted("inline");
       // The worker receives serialized data or reads its own file. Inline
       // enrichment instead needs an owned copy of the borrowed cache value.
       const cloneStartedAt = performance.now();
@@ -651,6 +657,7 @@ async function projectionFor(
              counts as generation 0. */
           const sequence = nextProjectionSequence();
           const fromFile = !scan.pinOverlayPaths?.length && fs.existsSync(persistedSnapshot);
+          buildStarted("worker");
           const { snapshotRead, ...projected } = await performanceSpans.wait("files.worker", () => buildFilesResponseInWorker({
             type: "project",
             url: request.url,

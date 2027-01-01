@@ -4,6 +4,72 @@
 
 **Decision.** Give the existing conversation pane one authorized entry from `GET /api/conversations/entry`. The registry resolves the identity, the scanner describes one file, and a single mounted client reader serves the dock, phone sheet and phone conversation. Address the seat by its durable ID as soon as the designation is known. A board refresh, catalog publication or successful incumbent poll must never be a prerequisite for opening it. This specializes phase 1 of the merged owner-facts design. The parent design supplies the route, authority rules and wire limits. Main source references use revision `d435b522a35f973f943d611e66a0348606f27116`. (`docs/design/unified-owner-facts.md:87–97,148–165,175–189`.)
 
+## Implementation status
+
+The entry route, the keyed authority, the stored descriptor, the shared reader and the client migration are implemented. The sections below remain the specification. What is still unmeasured is listed under Open items.
+
+| Part | State |
+| --- | --- |
+| `GET /api/conversations/entry` by one ID or path, resolved in one registry read, with a second access and ownership check before release | Implemented in `src/app/api/conversations/entry/route.ts`, `src/lib/scanner/entry.ts` and `readConversationEntry` in `src/lib/agent/registry.ts` |
+| Seat designation without a scan, `GET /api/orchestrator/seat?project=…&view=identity` | Implemented in `src/lib/orchestrator/seatDiscovery.ts` for a canonical key and its recorded predecessors. The manager rule decides whether a slot still grants anything, the slot is read again before release, and unreadable evidence is a 503 |
+| Keyed seat, placement and membership reads through both workspace guards | Implemented in `src/lib/orchestrator/seatStore.ts`, `src/lib/team/workspaces.ts` and `src/lib/team/workspaceAccess.ts`. The entry route test records the statements of one open and requires the same visited rows however many unrelated slots, placements and tasks exist |
+| Authority through the first message | Implemented. The log POST, the stream and the session read authorize each conversation and its physical file again after reading and before release (`src/lib/team/workspaceRoute.ts`) |
+| Persisted descriptor and the `PROJECT_SUMMARY_VERSION` bump | Implemented as version 5. A catalog row carries the transcript's facts and names the file and sidecar it was derived from by inode and change time. A row from another release, or about a replaced file, is a miss |
+| Read without a matching row | Implemented in `src/lib/scanner/transcriptWindow.ts`: at most 64 KiB each of head, tail and sidecar, with asynchronous I/O. A question that window cannot prove absent leaves `attention.complete` false |
+| One reader and one six-second clock for the dock, kanban seat, phone card, sheet, footer and focused conversation | Implemented in `src/components/orchestrator/useSeatFile.ts`. A board row adds listed decorative fields to an open entry of the same path, ID and generation, and cannot open one. A confirmed miss is asked about again only by Re-bind or a new designation. No path read follows a failed ID |
+| Order of seat answers in the client | Implemented in `src/components/orchestrator/useOrchestratorSeat.ts`. A reply is placed by when its read ran and by seat epoch, so a late one cannot restore a retired seat. On a plain project board, the shell can start discovery while the dashboard downloads. The first poll takes that answer once, for the same project and reader, within 1.8 s. The full status follows the identity answer or the end of its head start |
+| `GET /api/orchestrator/seat/transcript` | Kept for one release for tabs opened before the upgrade. No client code reads it |
+| Pinned files reads | Kept. A link to the current seat opens independently. Historical links, search, history and recovery still use pins |
+| Seat-open case in the candidate runner | Implemented as `--seat-open`, with `--phone`, `--records`, `--hold-board`, `--inline-board`, `--concurrent-board`, `--throttled`, `--rebind`, `--minute` and `--untouched` |
+
+### Before and after, one seat open, at the first version of this change
+
+Measured with `candidatePerformanceRun.ts --seat-open` in headless Chromium against two production builds, main at `377a6e53fe` and this change at `3834418e28`, on isolated state on a shared test machine with a load near 43 at the start. The seat carries the project's former key. Each run uses an untouched server and an empty browser cache. The time runs from page open to the seat's first message on screen, as median and range.
+
+| Client and condition | Runs per build | Before | After |
+| --- | ---: | --- | --- |
+| Desktop, 522 records, page's board reads held | 3 | No message in 10 s | 3,656 ms (3,258–4,327) |
+| Phone, 522 records, page's board reads held | 3 | No message in 10 s | 2,856 ms (2,117–3,518) |
+| Desktop, 522 records, board build queue held | 1 | No message in 10 s | 2,047 ms |
+| Phone, 522 records, board build queue held | 1 | No message in 10 s | 1,885 ms |
+| Desktop, 522 records, board loading alongside | 5 | 2,573 ms (2,124–3,389) | 2,732 ms (1,767–3,031) |
+| Phone, 522 records, board loading alongside | 5 | 2,043 ms (1,398–2,606) | 1,578 ms (1,565–2,328) |
+| Desktop, 5,000 records, board loading alongside | 3 | 2,586 ms (2,534–5,270) | 1,565 ms (1,520–5,265) |
+| Phone, 5,000 records, board loading alongside | 3 | 2,884 ms (2,306–4,084) | 1,524 ms (1,300–3,062) |
+| Desktop, 522 records, board built in the server process | 1 | 3,198 ms | 3,103 ms |
+| Phone, 522 records, board built in the server process | 1 | 2,461 ms | 2,409 ms |
+
+- **Bytes.** The entry answer is 968 bytes decoded and about 542 on the wire at both 522 and 5,000 records. The board answer that the seat waited for before is about 143 KB in this small fixture.
+- **Entry time.** Median 608 ms on desktop and 525 ms on the phone at 522 records, 432 ms and 423 ms at 5,000.
+- **Board builds.** Every build that passes the queue is attributed to the request that asked for it. The seat, entry and transcript routes asked for zero in all 48 queued runs. The four runs with the board built in the server process bypass the queue and its counter, so they carry times only. The remaining builds came from the board screen's own `/api/files` read and from the server's schedule. No run sent a pinned board read.
+
+On a small idle board the desktop times of the two builds overlap. The gain is that the seat opens while the board is slow or absent.
+
+### After the authority and descriptor work
+
+The same case at `40371ef2c7`, one untouched server per run, on a shared machine with a load of 7 to 12. The history holds 522 synthetic records unless the row says otherwise. Times are the median and range.
+
+| Client and condition | Runs | Page open to first message |
+| --- | ---: | --- |
+| Desktop, page's board reads held | 5 | 2,079 ms (2,029–2,508) |
+| Desktop, board build queue held | 3 | 2,521 ms (2,490–2,931) |
+| Phone, board build queue held | 3 | 1,605 ms (1,409–1,987) |
+| Phone, page's board reads held | 1 | 5,143 ms |
+| Desktop, board loading alongside | 3 | 2,194 ms (2,025–2,215) |
+| Desktop, board built in the server process | 1 | 2,021 ms |
+| Desktop, 20,000 records, page's board reads held | 1 | 2,202 ms |
+| Phone, 20,000 records, page's board reads held | 1 | 2,871 ms |
+| Phone at 1.6 Mbit/s and 150 ms | 2 | 12,428 and 13,324 ms |
+
+- **Latency.** The desktop cells sit around the 2 s target on this machine and some exceed it. In the slow phone run the entry was answered 2,385 ms after page open and the server then answered nothing for 1.6 s during its own startup. On the throttled link the page's code takes the first 10 to 11 s, and the entry is asked for within 200 ms of the page starting.
+- **Bytes.** The entry answer is 1,129 bytes decoded and about 600 on the wire at both 522 and 20,000 records.
+- **Board builds.** The seat, entry and transcript routes asked for and started none in any run, inline or in the worker, and no run sent a pinned board read. Compared with the same page that never opens the seat, the held and throttled cells make no additional board read. With the board loading alongside, the page reads its summary twice. So does a cold page with the seat left closed (`--untouched`), so the second read belongs to the shell.
+- **Controls.** Every run ends with a board asked for on purpose. The browser comparison saw it each time. The server counters recorded a worker start, an inline start with the worker disabled, and one waiting attempt with the queue held.
+- **Re-bind.** With the transcript taken away under an open chat the panel says so. After the file returns, one press opens it in 139 ms on desktop and 36 ms on the phone, with one entry read and no board build.
+- **A minute of appends.** With a live agent writing eight records a second the page starts 10 entry reads in 60 s, 6.0 s apart, never two at once, on desktop and on the throttled phone. An unanswered question placed mid-run is in the next entry after 3.9 s and 2.8 s, inside the 8 s limit. The feed paints it within 131 ms. Entry reads cost about 7.4 KB on the wire for the minute.
+
+**The catalog pass after the version bump.** Over 1,500 synthetic transcripts of about 150 KB the first pass takes 3.7 s and reads 396 MB; the previous version takes 1.6 s and reads 199 MB, since it never looked at a transcript's end. That is about 2.5 ms and 264 KB per transcript, once per version, in a pass that yields to requests. The stored row grows from about 625 to 1,545 bytes. A second pass over unchanged files writes no rows in either version.
+
 ## What failed
 
 Issue #4273, “Orchestrator panel spins forever outside the board window”, recorded these individual desktop responses on release `05574883`. The designated transcript existed, was ten days old, and carried the repository's former project key. The panel displayed an indefinite opening indicator. These are historical response sizes and elapsed times, with no percentile or mobile measurement attached. (Issue #4273, “Why the panel never resolves”.)
@@ -86,14 +152,14 @@ On main the seat retries issue an **unpinned** refresh. Historical navigation ta
 
 | Link or gesture | Reader on main and disposition after the seat moves |
 | --- | --- |
-| Pasted `#c=` | Keep board pin. Resolve aliases and current generation against all files, then focus the board row. (`src/lib/accounts/identity.ts:208–222`, `src/components/Viewer.tsx:976–993`.) |
-| Transcript `#f=` | Keep board pin. Follow a recorded predecessor to the current row where available. Non-transcript paths already go to file preview. (`src/lib/accounts/identity.ts:97–112,223–229`.) |
+| Pasted `#c=` | Read the authorized entry to learn its project, then check the designation. For the current seat, open the panel or phone chat by ID even while the catalog is pending. A refusal stops navigation. Historical links retain board resolution and pin recovery. See `ViewerApp` in `src/components/Viewer.tsx`. |
+| Transcript `#f=` | Resolve a transcript path through the authorized entry. A current seat opens by ID even from a former path while the board loads. Historical links retain the board pin. Other files open in preview. (`src/lib/accounts/identity.ts:97–112,223–229`.) |
 | Search result | Keep board pin. `openSearchResult` creates a transcript focus hash or a pending intent for the same path. (`src/components/Viewer.tsx:949–972,976–993`.) |
 | Catalog row | Keep board pin. `openCatalogFile` already has the row and calls `openPinnedFile` to retain it beyond the shortlist. (`src/components/Viewer.tsx:906–910,938–947`.) |
-| Back/Forward | Keep board pin for a typed conversation replay. Restore its focus and history entry, retaining the resolving scope across a slow read. Closing the addressed conversation releases it and rewrites the current history entry. (`src/components/Viewer.tsx:628–690,987–992,1036–1047`, `src/lib/navigation/focusHistory.ts:198–211`.) |
+| Back/Forward | Replay a current seat by ID. Keep the board pin for historical conversations. Restore its focus and history entry, retaining the resolving scope across a slow read. Closing the addressed conversation releases it and rewrites the current history entry. (`src/components/Viewer.tsx:628–690,987–992,1036–1047`, `src/lib/navigation/focusHistory.ts:198–211`.) |
 | `#question` on a transcript link | Keep board pin. The parser strips the scroll suffix and resolves the underlying path. Preserve the question scroll when focus lands. (`src/lib/accounts/identity.ts:97–112`.) |
 | Archive-only link | Keep board pin. The unfiltered array retains a predecessor for inspection when no current row is present. This landing has different behavior from opening a designated seat. (`src/components/Viewer.tsx:131–136,976–986`, `src/lib/accounts/identity.ts:223–229`.) |
-| Launch placeholder | Keep board pin. Use the board's launch receipt mapping to prefer a materialized conversation or show its pending placeholder. (`src/lib/accounts/identity.ts:182–205,214–217`.) |
+| Launch placeholder | Both saved launch links (`#c=spawn:…` and `#f=spawn:…`) use the keyed receipt and canonical conversation entry. A materialized current seat opens before the board answers. Keep board recovery for a provisional card or a historical conversation. (`src/lib/accounts/identity.ts:182–205,214–217`.) |
 | Cross-project board focus | Keep board pin. The dashboard queues a column and navigates via the conversation hash. An explicit **Open on board** keeps that behavior. Opening the seat itself goes through the entry. (`src/components/ProjectDashboard.tsx:1546–1566`.) |
 | Phone Overview landing | Keep board pin. The same resolver retains the row and pushes a chat over Overview so Back restores it. The designated project's phone seat card/footer uses the entry. (`src/components/Viewer.tsx:894–919`, `src/components/ProjectDashboard.tsx:2394–2405`.) |
 
@@ -165,6 +231,6 @@ Board payload sizing, persistent first paint and layout revalidation belong to t
 
 ## Open items for implementation
 
-1. Wire the two keyed seat-store reads, alias snapshot inverse, registry and file authority through first message and subsequent batches. Supply query plans and measured visits through both workspace guards. Verify grant loss and replacement at the final disclosure check. (`docs/design/unified-owner-facts.md:93–117,123–146,441`.)
-2. Populate and validate the scanner format on real old and mixed-release rows. Measure each version switch, cold fallback parity and repair on the first current-writer pass after a predecessor rewrite. Bind the dock, card, sheet and focused conversation to the shared entry, port the #4371 cases above and measure idle and continuously appended seats against the ten-read ceiling and eight-second badge deadline on both network profiles. (`src/lib/scanner/projectCatalogStore.ts:139–159,187–202`, `src/components/ProjectDashboard.tsx:2399–2417,2538–2548`.)
-3. Add the opt-in case, preload latch and counters to the existing candidate runner. Publish the revision pair, per-cell traffic and latency, SQL visit counts, queue/worker controls and rendered evidence. At the implementation merge recheck the link inventory and the IndexedDB preview against the actual callers. Keep the old link regressions and verify zero attributable board work on seat open and Re-bind. (`src/runtime-host/candidatePerformanceRun.ts:838–907`, `src/runtime-host/candidateBrowserRun.ts:248–292`, `docs/design/unified-owner-facts.md:181–189`.)
+1. Measure the incident-size campaign with paired runs on a quiet reference machine: 20 pairs per cell for desktop and phone, two unrelated writers beside the appended seat, and a remote dismissal and Undo without a transcript append. The cells above are single runs or small groups on a shared machine.
+2. Measure the catalog pass that follows an upgrade on a real corpus, including the switches between two releases that write in turn. The synthetic pass above gives the cost per file.
+3. Remove `GET /api/orchestrator/seat/transcript` after one release. At that time recheck the link inventory and the IndexedDB preview against the actual callers, and keep the old link regressions.

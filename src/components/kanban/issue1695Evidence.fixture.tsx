@@ -5090,7 +5090,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     && ["/api/files", "/api/tasks", "/api/board/work-time", "/api/pipelines/summary-lane"].includes(url.pathname)) return serverFetch(input, init);
 
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
-  if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
+  if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/conversations/entry", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
   if (SCENARIO === "spend-credits" && url.pathname.startsWith("/api/accounts")) return serverFetch(input, init);
   if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
   if (SECRETS && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
@@ -5101,7 +5101,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   // runtime snapshot that confirms the host gone and the rotate route whose requests it counts.
   const seatDriver = SCENARIO === "seat-head" ? params.get("seat-driver") : null;
   if ((seatDriver === "1" || seatDriver === "host-gone")
-    && (["/api/files", "/api/logs"].includes(url.pathname) || url.pathname.startsWith("/api/orchestrator/seat")
+    && (["/api/files", "/api/logs", "/api/conversations/entry"].includes(url.pathname) || url.pathname.startsWith("/api/orchestrator/seat")
       || (seatDriver === "host-gone" && ["/api/orchestrator/rotate", "/api/runtime/snapshot"].includes(url.pathname)))) {
     return serverFetch(url.pathname + url.search, init);
   }
@@ -5412,6 +5412,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       liveness: { lifecycle: "running", hostState: "alive", silentForMs: 1_000 },
       context: null, transcriptFacts: null, rotation: { recommended: false, level: "none", reasons: [], thresholdUnknown: false },
     });
+  }
+  if (url.pathname === "/api/conversations/entry") {
+    launchAdvance();
+    const file = files.find((entry) => entry.conversationId === url.searchParams.get("conversationId") || entry.path === url.searchParams.get("path"));
+    return file ? json({ file }) : json({}, 404);
   }
   if (COLD_LINK && url.pathname === "/api/files" && method === "GET" && url.searchParams.get("view") !== "storage-health") {
     coldLink.calls.push(url.pathname + url.search);
@@ -6390,6 +6395,7 @@ if (REPLY_DELAY > 0) {
    selected; every other scenario opens on `atlas`'s own board. */
 const OVERVIEW_VIEW = OVERVIEW_SCOPE || OVERVIEW_EMPTY || OVERVIEW_PERFORMANCE || new URLSearchParams(location.search).get("railview") === "overview";
 if (OVERVIEW_VIEW) localStorage.removeItem("llvProject");
+else if (SEAT_HEAD && params.has("saved-elsewhere")) localStorage.setItem("llvProject", "elsewhere");
 else localStorage.setItem("llvProject", FLEET ? "parts" : PROJECT);
 /* The harness may seed a language before this module runs (`openFixture`), so
    English is only the DEFAULT here — writing it unconditionally turned every

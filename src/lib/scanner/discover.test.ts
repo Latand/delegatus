@@ -8,6 +8,7 @@ import path from "node:path";
 import { expect, test } from "bun:test";
 
 import { emptyLaunchProfile } from "../accounts/migration/contracts";
+import { pinnedProjectAliases } from "../projects/aliases";
 import { persistedBoardProjects } from "../board/storeFixture";
 import { AgentRegistry, setAgentRegistryForTests } from "../agent/registry";
 import type { FileEntry, RootKey } from "../types";
@@ -15,7 +16,7 @@ import { conversationCatalogSnapshot } from "./conversationCatalog";
 import { discoverFiles, discoverFilesWithProjectCatalog, type RawEntry } from "./discover";
 import { projectForCwd } from "./describe";
 import { projectCatalogSnapshotFromRaw } from "./projectCatalog";
-import { projectCatalogDocumentForTests } from "./projectCatalogStore";
+import { projectCatalogDocumentForTests, PROJECT_SUMMARY_VERSION } from "./projectCatalogStore";
 import { PROJECT_RESOLUTION_VERSION, projectResolutionStateKey } from "./projectState";
 import { FILE_CAP, openclawSessionRoots } from "./roots";
 import { DEFAULT_SCHEME_CARDS_PER_PROJECT } from "./schemeWindow";
@@ -167,7 +168,7 @@ test("a poisoned durable alias source defers only itself in the persist scan", a
 
     await discoverFilesWithProjectCatalog(roots, undefined, {});
 
-    const aliases = JSON.parse(await readFile(path.join(process.env.LLV_STATE_DIR, "project-aliases.json"), "utf8"));
+    const aliases = pinnedProjectAliases();
     expect(aliases.aliases).toEqual({ "legacy-clean": cleanProject });
     expect((storedCatalog() !== null)).toBe(true);
   } finally {
@@ -817,7 +818,7 @@ test("a corrupt per-file scanner index falls back to a full parse and repairs it
 
     expect(recovered.files.find((entry) => entry.path === transcript)?.title).toBe("Recovered summary");
     const persisted = storedCatalog()!;
-    expect(persisted.files[transcript]).toMatchObject({ summaryVersion: 4 });
+    expect(persisted.files[transcript]).toMatchObject({ summaryVersion: PROJECT_SUMMARY_VERSION });
   } finally {
     if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previousStateDir;

@@ -2,9 +2,9 @@ import type { Member, TeamActor } from "./contract";
 import { TeamError } from "./members";
 import { existingTeamStore, type TeamStore } from "./store";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { projectAliasResolver } from "@/lib/projects/aliases";
+import { pinnedProjectAliases, projectAliasResolver } from "@/lib/projects/aliases";
 import { fingerprint } from "@/lib/fingerprint";
-import { knownWorkspaceProjects, workspaceDirectory } from "./workspaces";
+import { knownProjectKey, knownWorkspaceProjects, placedWorkspaceOf, workspaceDirectory } from "./workspaces";
 
 export type WorkspaceAccess = "owner" | "manager" | "member" | "none";
 
@@ -50,6 +50,58 @@ export function workspaceScope(store: TeamStore, memberId: string) {
       return workspaceId ? roles.get(workspaceId) ?? "none" : manager && known.has(resolve(project)) ? "manager" : "none";
     },
   };
+}
+
+/** An agent bound to every workspace its member belongs to. */
+export const ANY_MEMBER_WORKSPACE = "*";
+
+/** What one project's decision rested on, and the answer. */
+export interface WorkspaceProjectAccess {
+  access: WorkspaceAccess;
+  /** Everything this decision read, for a later read to compare with. It names
+      no installation-wide counter, so an unrelated change leaves it equal. */
+  evidence: string;
+}
+
+/** Whether the member belongs to a workspace that still exists: the question
+    middleware asks before a route decides about one project. */
+export function hasWorkspaceMembership(store: TeamStore, memberId: string): boolean {
+  return store.workspaceMemberships(memberId).some(row => store.workspaceExists(row.workspaceId));
+}
+
+/**
+ * `workspaceScope(store, memberId).access(project)` for one project, from its
+ * own placement rows and this member's own memberships. The cost does not grow
+ * with other projects, placements or members.
+ *
+ * `owned` says the requested conversation's registry record names this very
+ * project. On a cold catalog that record is what makes the project known.
+ * `within` narrows the answer to one workspace, for an agent bound to it, or to
+ * placed projects alone (`ANY_MEMBER_WORKSPACE`). Null is an agent bound to no
+ * workspace, which reaches nothing.
+ */
+export function workspaceProjectAccess(store: TeamStore, memberId: string, project: string | null | undefined,
+  options: { owned?: boolean; within?: string | null } = {}): WorkspaceProjectAccess {
+  const member = store.member(memberId);
+  const active = member?.status === "active";
+  const answer = (access: WorkspaceAccess, ...evidence: unknown[]): WorkspaceProjectAccess =>
+    ({ access, evidence: JSON.stringify([access, memberId, member?.status, member?.role, options.within, ...evidence]) });
+  if (!active) return answer("none");
+  if (member.role === "owner" && options.within === undefined) return answer("owner");
+  if (!project || project === "project_unresolved" || options.within === null) return answer("none");
+  const aliases = pinnedProjectAliases();
+  const placed = placedWorkspaceOf(store, project, aliases);
+  const memberships = store.workspaceMemberships(memberId).filter(row => store.workspaceExists(row.workspaceId));
+  const read = [placed.rows, memberships];
+  if (placed.workspaceId) {
+    const role = memberships.find(row => row.workspaceId === placed.workspaceId)?.role;
+    const reached = role && (options.within === undefined || options.within === ANY_MEMBER_WORKSPACE || options.within === placed.workspaceId);
+    return answer(reached ? role : "none", ...read);
+  }
+  // A bound agent acts inside placed projects only.
+  if (options.within !== undefined || !memberships.some(row => row.role === "manager")) return answer("none", ...read);
+  const known = knownProjectKey(project, aliases) ?? (options.owned ? "registry" : null);
+  return answer(known ? "manager" : "none", ...read, known);
 }
 
 /** The workspaces this scope owns or manages, as the browser's view names them. */

@@ -1,13 +1,11 @@
 "use client";
 
-import { useMemo } from "react";
-
 import { useRuntimeEnabled, useRuntimeSessionFact } from "@/hooks/useRuntime";
 import { conversationIdentity } from "@/lib/accounts/identity";
 import type { FileEntry } from "@/lib/types";
 
 import { surfaceFor, type StripSurface } from "../agentCapabilities";
-import { resolveSeatFile, seatHostClaimed } from "./seatState";
+import { seatHostClaimed } from "./seatState";
 
 /**
  * The seat conversation's capability surface — the §4 matrix
@@ -36,15 +34,8 @@ export function useSeatSurface(file: FileEntry | null): StripSurface | null {
  * After a Viewer restart that claim can outlive the engine, and only a fresh
  * incumbent read can contradict it (`deriveOrchestratorPanelState`'s confirmed
  * exit). A surface that shows the seat without its sheet open therefore keeps
- * that read going while the claim stands. The board row is resolved without the
- * incumbent's current path because this answer decides whether that read runs.
+ * that read going while the claim stands.
  */
-export function useSeatHostClaimed(input: {
-  files: readonly FileEntry[];
-  conversationId: string | null;
-  seatPath: string | null;
-}): boolean {
-  const { files, conversationId, seatPath } = input;
-  const row = useMemo(() => resolveSeatFile({ files, conversationId, seatPath, currentPath: null }), [files, conversationId, seatPath]);
-  return seatHostClaimed(useSeatSurface(row));
+export function useSeatHostClaimed(file: FileEntry | null): boolean {
+  return seatHostClaimed(useSeatSurface(file));
 }

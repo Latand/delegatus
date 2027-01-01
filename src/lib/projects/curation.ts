@@ -71,6 +71,11 @@ export function projectCurationSnapshot(): ProjectCurationSnapshot {
   };
 }
 
+/** Whether the operator registered this exact key by hand: one keyed row. */
+export function manualProjectRegistered(project: string): boolean {
+  return projectCurationStore.readRow(curationFile(), `manual:${project}`) !== null;
+}
+
 export function projectStartRegistration(project: string, id: string): ManualProject | null {
   const row = projectCurationStore.readRow(curationFile(), `manual:${project}`)?.value as { entry: ManualProject; projectStartId?: string } | undefined;
   return row?.projectStartId === id ? row.entry : null;

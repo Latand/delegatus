@@ -41,7 +41,8 @@ import { useOrchestratorSeat, type OrchestratorSeatRead } from "../orchestrator/
 import { seatMandateDelivery, useSeatConfirm } from "../orchestrator/useSeatConfirm";
 import { incumbentHostLive } from "../orchestrator/incumbent";
 import { useSeatBindingFeedback } from "../orchestrator/useSeatBindingFeedback";
-import { useSeatFile } from "../orchestrator/useSeatFile";
+import { useConversationEntry } from "../orchestrator/useSeatFile";
+import { isLaunchPlaceholder } from "@/lib/accounts/identity";
 import { useSeatHostClaimed, useSeatSurface } from "../orchestrator/useSeatSurface";
 import { MobileMeter } from "./MobileMeter";
 import { MobileOrchestratorSheet, SeatBadge, seatBadgeReading, type SeatConfirmPayload, type SeatRotateFlow, type SeatTickFlow } from "./MobileOrchestratorSheet";
@@ -251,29 +252,24 @@ export function MobileSeatCard({
 
   const seatConversationId = status?.seat?.conversationId ?? null;
   const seated = Boolean(seatConversationId && status?.seat);
-  const seatPath = status?.seat?.path ?? null;
+  const { file, transcriptMissing, transcriptPending, transcriptUnavailable, transcriptDenied, retryTranscript } =
+    useConversationEntry(project, status?.seat, files);
+  /* A seat that is still being launched has a window on the board before it has
+     a transcript, and the tap opens that one. */
+  const openable = file ?? (transcriptPending
+    ? files.find((row) => isLaunchPlaceholder(row) && row.conversationId === seatConversationId) ?? null : null);
   /* The incumbent's wear and parameters are a question while the sheet shows
      them or a rotate draft is about to prefill from them. The closed card also
      needs the read while the runtime snapshot claims a host: after a Viewer
      restart that claim can outlive the engine, and only a fresh status read
      can show the card the confirmed exit. */
-  const hostClaimed = useSeatHostClaimed({ files, conversationId: seatConversationId, seatPath });
+  const hostClaimed = useSeatHostClaimed(file);
   const ownIncumbent = useOrchestratorIncumbent(incumbentRead ? null : project, !incumbentRead && seated && (sheetOpen || hostClaimed));
   const { incumbent: read, stale: readStale, refresh: refreshIncumbent } = incumbentRead ?? ownIncumbent;
   /* A reading is only about the conversation it names: right after a rotation
      the seat has already advanced to the successor while this slower poll still
      describes the predecessor. */
   const incumbent = read && read.project === project && read.conversationId === seatConversationId ? read : null;
-  const currentPath = incumbent?.transcriptPath ?? null;
-  const { file, transcriptMissing, transcriptPending, retryTranscript } = useSeatFile({
-    project, files, conversationId: seatConversationId, seatEpoch: status?.seat?.seatEpoch ?? null, seatPath, currentPath,
-    enabled: seated && sheetOpen,
-  });
-  /* `exists: false` may mean the activation path vanished while the current
-     generation still exists. Keep the seat row in its reading state so a tap
-     opens the seat sheet and starts the bounded lookup instead of opening a
-     create draft before that lookup can run. */
-  const awaitingTranscriptResolution = seated && status?.exists === false && file === null && !transcriptMissing;
   const surface = useSeatSurface(file);
   const unboundForMs = useSeatBindingFeedback({
     project,
@@ -305,9 +301,9 @@ export function MobileSeatCard({
     hostLive: !readStale && incumbentHostLive(incumbent),
     unboundForMs,
     transcriptMissing,
-    transcriptPending: transcriptPending || awaitingTranscriptResolution,
+    transcriptPending, transcriptUnavailable, transcriptDenied,
   });
-  const ownView = seatCardView(state, { conversationReady: Boolean(file) });
+  const ownView = seatCardView(state, { conversationReady: Boolean(openable) });
   /* Legatus is started from its own screen and never from a project's create
      draft: its card keeps the seat's face, and a tap that is not the chat opens
      the seat's reading, whatever a read in between says. */
@@ -443,8 +439,8 @@ export function MobileSeatCard({
   }, [project, projectCwd, status, refresh, t]);
 
   const openConversation = useCallback(() => {
-    if (file) onOpenConversation(file);
-  }, [file, onOpenConversation]);
+    if (openable) onOpenConversation(openable);
+  }, [openable, onOpenConversation]);
 
   /**
    * Open the rotate draft — on the incumbent's OWN parameters.
@@ -606,7 +602,6 @@ export function MobileSeatCard({
         void refresh();
         void refreshIncumbent();
         retryTranscript();
-        requestFilesRefresh();
         void refreshRuntime();
       }}
       onOpenConversation={() => {

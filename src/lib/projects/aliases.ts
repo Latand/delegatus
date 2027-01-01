@@ -48,9 +48,21 @@ function readSnapshot(requireComplete = false): ProjectAliasSnapshot {
   return withRecoveredAliases(readLegacySnapshot(requireComplete));
 }
 
+/* Both inputs are revision-cached objects, so one merge serves every read of
+   the same pair and an inverse index kept per snapshot stays valid with it. */
+const recoveredMerges = new WeakMap<ProjectAliasSnapshot, { recovered: ReturnType<typeof readWorktreeRecoveries>; merged: ProjectAliasSnapshot }>();
+
 function withRecoveredAliases(legacy: ProjectAliasSnapshot): ProjectAliasSnapshot {
   const recovered = readWorktreeRecoveries();
   if (!recovered.length) return legacy;
+  const held = recoveredMerges.get(legacy);
+  if (held?.recovered === recovered) return held.merged;
+  const merged = mergeRecoveredAliases(legacy, recovered);
+  recoveredMerges.set(legacy, { recovered, merged });
+  return merged;
+}
+
+function mergeRecoveredAliases(legacy: ProjectAliasSnapshot, recovered: ReturnType<typeof readWorktreeRecoveries>): ProjectAliasSnapshot {
   const aliases = { ...legacy.aliases };
   const displayNames = { ...legacy.displayNames };
   for (const row of recovered) {
@@ -93,12 +105,36 @@ export function canonicalProject(project: string): string {
   return resolveAlias(project, (aliasScope.__delegatusSynchronousAliasSnapshotV1 ?? readSnapshot()).aliases);
 }
 
-/** Canonical key and its predecessors, resolved against one durable snapshot. */
-export function projectAliasKeys(project: string): string[] {
+/** The alias snapshot one decision resolves every key against. Shared and
+    read-only: callers never change it. */
+export function pinnedProjectAliases(): ProjectAliasSnapshot {
+  return aliasScope.__delegatusSynchronousAliasSnapshotV1 ?? readSnapshot();
+}
+
+const aliasInverses = new WeakMap<ProjectAliasSnapshot, ReadonlyMap<string, readonly string[]>>();
+
+function aliasInverse(snapshot: ProjectAliasSnapshot): ReadonlyMap<string, readonly string[]> {
+  const held = aliasInverses.get(snapshot);
+  if (held) return held;
+  const inverse = new Map<string, string[]>();
+  for (const key of Object.keys(snapshot.aliases)) {
+    const current = resolveAlias(key, snapshot.aliases);
+    if (current === key) continue;
+    const keys = inverse.get(current);
+    if (keys) keys.push(key);
+    else inverse.set(current, [key]);
+  }
+  aliasInverses.set(snapshot, inverse);
+  return inverse;
+}
+
+/** Canonical key and its predecessors, resolved against one durable snapshot.
+    The inverse map is built once per snapshot, so a decision about one project
+    does not walk the alias map again. */
+export function projectAliasKeys(project: string, snapshot: ProjectAliasSnapshot = pinnedProjectAliases()): string[] {
   if (isLegatusProject(project)) return [project];
-  const { aliases } = readSnapshot();
-  const current = resolveAlias(project, aliases);
-  return [current, ...Object.keys(aliases).filter(key => key !== current && resolveAlias(key, aliases) === current)];
+  const current = resolveAlias(project, snapshot.aliases);
+  return [current, ...aliasInverse(snapshot).get(current) ?? []];
 }
 
 /** Resolve a batch against one alias snapshot without filesystem reads per row. */

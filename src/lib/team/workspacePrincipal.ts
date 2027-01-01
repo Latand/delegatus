@@ -3,9 +3,9 @@ import type { LaunchProfile } from "@/lib/accounts/migration/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { existingTeamStore, type TeamStore } from "./store";
-import { workspaceDirectory } from "./workspaces";
+import { placedWorkspaceOf, workspaceDirectory } from "./workspaces";
 import { workspaceScope } from "./workspaceAccess";
-import { orchestratorWorkspacePrincipalsOrUnknown } from "@/lib/orchestrator/seats";
+import { orchestratorWorkspaceBindingOrUnknown, orchestratorWorkspacePrincipalsOrUnknown } from "@/lib/orchestrator/seats";
 import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
 import { TeamError } from "./members";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -26,8 +26,8 @@ export interface WorkspaceReach {
 /** Parent links are durable, including pipeline source and migration generations.
  * A missing principal means an installation-owned launch. A bound principal
  * survives revocation and project moves; those can only remove its authority. */
-export function conversationWorkspacePrincipal(snapshot: RegistryFile | ((id: string) => RegistryConversation | null), id: string | null, store = existingTeamStore()): WorkspacePrincipal | null {
-  return conversationWorkspaceReach(snapshot, id, store).principal;
+export function conversationWorkspacePrincipal(snapshot: RegistryFile | ((id: string) => RegistryConversation | null), id: string | null, store = existingTeamStore(), aliasesOf?: (id: string) => readonly string[]): WorkspacePrincipal | null {
+  return conversationWorkspaceReach(snapshot, id, store, false, aliasesOf).principal;
 }
 
 /**
@@ -42,8 +42,12 @@ export function conversationWorkspacePrincipal(snapshot: RegistryFile | ((id: st
  * `throughInstallationSeats` is the Telegram connector's question
  * (telegramAuthority.ts): an ancestor that is a current installation seat then
  * answers with its own authority too, not with its latest author.
+ *
+ * `aliasesOf` answers every id that resolves to a conversation. With it each
+ * seat is read by the identity asked about, so the walk costs its own length
+ * and never the whole seat record.
  */
-export function conversationWorkspaceReach(snapshot: RegistryFile | ((id: string) => RegistryConversation | null), id: string | null, store = existingTeamStore(), throughInstallationSeats = false): WorkspaceReach {
+export function conversationWorkspaceReach(snapshot: RegistryFile | ((id: string) => RegistryConversation | null), id: string | null, store = existingTeamStore(), throughInstallationSeats = false, aliasesOf?: (id: string) => readonly string[]): WorkspaceReach {
   const callerId = id;
   const lookup = (key: string) => typeof snapshot === "function" ? snapshot(key)
     : Object.hasOwn(snapshot.conversations, key) ? snapshot.conversations[key] : null;
@@ -51,11 +55,16 @@ export function conversationWorkspaceReach(snapshot: RegistryFile | ((id: string
   // One lazy, identity-cached seat map per resolution. Solo installations skip it;
   // persisted launch bindings still fail closed if their team store vanishes.
   let seats: ReturnType<typeof orchestratorWorkspacePrincipalsOrUnknown> | undefined;
-  const hasWorkspaces = Boolean(store?.workspaceRows().length);
+  const hasWorkspaces = Boolean(store?.hasWorkspaces());
   // A launch binding is the narrower answer, so it stands when seats cannot be
   // read; an unbound conversation has no such fallback and refuses.
   const seatBinding = (id: string, bound: boolean) => {
     if (!hasWorkspaces) return undefined;
+    if (aliasesOf) {
+      const binding = orchestratorWorkspaceBindingOrUnknown(id, aliasesOf(id));
+      if (binding === null && !bound) throw new Error("workspace seat authority is unavailable");
+      return binding ?? undefined;
+    }
     if (!seats) {
       const principals = orchestratorWorkspacePrincipalsOrUnknown();
       if (!principals) {
@@ -108,7 +117,7 @@ export function conversationWorkspaceReach(snapshot: RegistryFile | ((id: string
       const member = store!.member(memberId);
       if (member?.role === "owner" && member.status === "active") return { principal: null, fromMessage: true };
       const project = conversationProjectKey(conversation?.projectOwnership, profile);
-      return { principal: { memberId, workspaceId: project ? workspaceDirectory(store!).workspaceOf(project) : null }, fromMessage: true };
+      return { principal: { memberId, workspaceId: project ? placedWorkspaceOf(store!, project).workspaceId : null }, fromMessage: true };
     }
     if (inherited) return bound(inherited, true);
     if (seat) return { principal: null, fromMessage: false };

@@ -532,10 +532,10 @@ test("desktop: an in-app «Open conversation» link focuses the target's reader 
   const { host, paint } = await mountAlphaDesktop();
   const boot = probe.snapshot();
   expect(boot.mounts.ProjectDashboardView ?? 0).toBe(1);
-  /* On the Board the orchestrator is the seat above the columns: its panel mounts once, there, and the dock,
-     which would give the same conversation a second composer, never mounts. */
-  expect(boot.mounts.KanbanSeat ?? 0).toBe(1);
-  expect(boot.mounts.OrchestratorPanel ?? 0).toBe(1);
+  /* On the Board the orchestrator is the seat above the columns. It opens beside the loading board and mounts
+     again on the ready one, and the dock, which would give the same conversation a second composer, never does. */
+  expect(boot.mounts.KanbanSeat ?? 0).toBe(2);
+  expect(boot.mounts.OrchestratorPanel ?? 0).toBe(2);
   expect(boot.mounts.OrchestratorDock ?? 0).toBe(0);
   record("desktop", "mount → three readers painted (cold)", paint, `KanbanReader mounts ${boot.mounts.KanbanReader ?? 0}, LogFeed renders ${boot.renders.LogFeed ?? 0}`);
 

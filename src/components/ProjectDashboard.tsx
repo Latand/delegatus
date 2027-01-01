@@ -36,11 +36,13 @@ import type { Workflow } from "@/lib/workflows/types";
 import { createFocusEdgeGate } from "./focusRequestEdge";
 import { useMobileInlineCatalog } from "./mobile/MobileInlineCatalog";
 import { onOrchestratorDraftRequest, takePendingBoardView } from "./orchestrator/draftPrefill";
-import { deriveOrchestratorPanelState, resolveSeatFile, retiredSeatPaths, seatDeputyPaths, seatRefsOf } from "./orchestrator/seatState";
+import { deriveOrchestratorPanelState, retiredSeatPaths, seatDeputyPaths, seatRefsOf } from "./orchestrator/seatState";
 import { ConversationList } from "./ConversationList";
 import { DesktopConversations } from "./DesktopConversations";
 import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, newDraftId, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
 import { useOrchestratorSeat } from "./orchestrator/useOrchestratorSeat";
+import { useConversationEntry } from "./orchestrator/useSeatFile";
+import { seatTitleKey } from "@/lib/roleFrames";
 import { useSeatHostClaimed } from "./orchestrator/useSeatSurface";
 import { seatOnlyTask, type SeatRefs } from "@/lib/tasks/groupHide";
 import { useOrchestratorIncumbent } from "./orchestrator/useOrchestratorIncumbent";
@@ -97,7 +99,7 @@ import { useKanbanSeat, useSeatSignal } from "./kanban/kanbanSeatStore";
 import { onTaskChipOpen } from "./orchestrator/taskChips";
 import { usePrototypeReviewJump, type PrototypeReviewTarget } from "@/hooks/usePrototypeReview";
 import { CatalogFailureNotice } from "./CatalogFailureNotice";
-import { FeedSkeleton, KanbanSkeleton, PhoneKanbanSkeleton, TitleSkeleton } from "./skeletons";
+import { FeedSkeleton, KanbanSkeleton, LOADING_BOARD_ID, PhoneKanbanSkeleton, TitleSkeleton } from "./skeletons";
 import { Switchboard } from "./Switchboard";
 import {
   buildArchiveBranchGroups,
@@ -289,6 +291,13 @@ export function boardFirstPaintReady(scanLoaded: boolean, boardLoaded: boolean):
 }
 
 /** `list` with the files the phone's conversation screen needs and the board does not hold; the same list when it holds them all. */
+/** A conversation this reader may no longer read: the screen it stands on, and
+    nothing it said. */
+function sealedConversation(file: FileEntry, title: string): FileEntry {
+  return { path: file.path, conversationId: file.conversationId, project: file.project, root: file.root, engine: file.engine, kind: file.kind, fmt: file.fmt,
+    name: "", title, parent: null, mtime: 0, size: 0, activity: "idle", proc: null, pid: null, model: null, pendingQuestion: null, waitingInput: null };
+}
+
 function withExtraFiles(list: FileEntry[], extra: readonly FileEntry[]): FileEntry[] {
   const missing = extra.filter((file) => !list.some((entry) => entry.path === file.path));
   return missing.length ? [...list, ...missing] : list;
@@ -418,19 +427,13 @@ function ProjectDashboardView({
      only while the plane is not connected. One projection, so a bus frame
      never re-renders the board. */
   const mobileRuntime = useRuntimeSelector((state) => (state.enabled ? state.connection : "live"), "live", Object.is, true, GLOBAL_RUNTIME_GATES);
-  /* The phone board's seat (mobile v2 lane 2): the seat conversation is the
-     card above the sections, never a row inside them, so the list has to know
-     which transcript holds it.
-     ONE read per phone, and only while the board is the leaf. The seat card
-     renders from this same answer (`seat={seatRead}` below) instead of polling
-     the route a second time for it, and a focused conversation — where the
-     board is not mounted and the strip's own row is doing the reading — starts
-     nothing here. The hook's answers are cached per project and cwd, so
-     coming back to the board paints the last one and revalidates behind it.
-     Null on the desktop, which has no board list to keep the seat out of. */
+  /* The phone's one read of the seat, for the card above the sections, its sheet
+     and the footer. It runs over an open conversation too, so the chat opened
+     from the card keeps its subscription through the hand-off. Null on the
+     desktop, which has no board list to keep the seat out of. */
   const projectDraftCwd = useMemo(() => draftWorkingDirectory(catalogFiles, project), [catalogFiles, project]);
   const boardIsMobileLeaf = isMobile && topScreen(mobileNavState).kind !== "chat";
-  const cachedSeatRead = useOrchestratorSeat(boardIsMobileLeaf ? project : null, projectDraftCwd || undefined);
+  const cachedSeatRead = useOrchestratorSeat(isMobile ? project : null, projectDraftCwd || undefined);
   // A failed revalidation retains a known incumbent, but cannot affirm vacancy.
   // Give the card, its sheet, and the footer the same safe reading. While the
   // server is only being reconnected (#2071 D7) a failed re-read is the
@@ -438,6 +441,7 @@ function ProjectDashboardView({
   // waits for a seat-specific failure or a long outage.
   const seatRead = cachedSeatRead.failed
     && reach.kind !== "reconnecting"
+    && !cachedSeatRead.status?.seat?.revoked
     && !(cachedSeatRead.status?.exists && cachedSeatRead.status.seat?.conversationId)
     ? { ...cachedSeatRead, status: null }
     : cachedSeatRead;
@@ -446,20 +450,18 @@ function ProjectDashboardView({
   // runs while the seat or rotate sheet is open, and while the runtime snapshot
   // claims a host: after a Viewer restart that claim can outlive the engine, and
   // only this read lets the closed card show the confirmed exit.
-  const seatHostClaimed = useSeatHostClaimed({ files: catalogFiles, conversationId: seatId, seatPath: seatRead.status?.seat?.path ?? null });
+  const seatEntry = useConversationEntry(project, seatRead.status?.seat, catalogFiles);
+  const seatFile = seatEntry.file;
+  const seatHostClaimed = useSeatHostClaimed(seatFile);
   const seatIncumbentRead = useOrchestratorIncumbent(isMobile ? project : null,
     boardIsMobileLeaf && Boolean(seatRead.status?.exists && seatId)
       && (mobileNavState.sheet === "seat" || mobileNavState.sheet === "rotate" || seatHostClaimed));
-  const seatIncumbent = seatIncumbentRead.incumbent?.project === project
-    && seatIncumbentRead.incumbent.conversationId === seatId ? seatIncumbentRead.incumbent : null;
-  const seatFile = resolveSeatFile({ files: catalogFiles, conversationId: seatId,
-    seatPath: seatRead.status?.seat?.path ?? null, currentPath: seatIncumbent?.transcriptPath ?? null });
   const seatPath = seatFile?.path ?? seatRead.status?.seat?.path ?? null;
   /* A recorded seat whose transcript the board lacks is still a seat (the card
      reads it, and says when it is missing); the footer offers no create over it. */
   const seatState = deriveOrchestratorPanelState({ status: seatRead.status, statusFailed: seatRead.failed,
     submitting: false, submitFailure: null, file: seatFile, surface: null,
-    transcriptPending: seatId !== null && seatFile === null });
+    transcriptPending: seatEntry.transcriptPending, transcriptMissing: seatEntry.transcriptMissing, transcriptUnavailable: seatEntry.transcriptUnavailable });
   /* The DESKTOP's read of the seat (#1841). The phone's read above is gated on
      its board leaf; this one is not gated on a face, because on the
      Conversations face the board, which used to do this reading, is not
@@ -1732,14 +1734,11 @@ function ProjectDashboardView({
     openSwitchboardFile(file);
     showMobileConversation(file.path);
   };
-  const openSeatConversation = (file: FileEntry, openFromWindow: (file: FileEntry) => void) => {
-    const inWindow = files.find((entry) => entry.path === file.path);
-    if (inWindow) {
-      openFromWindow(inWindow);
-      return;
-    }
-    // Carry the addressed row into the phone's conversation screen.
+  /* The seat's own row, wherever the board stands: loaded, still loading, or
+     without this conversation in its window. */
+  const openSeatConversation = (file: FileEntry) => {
     onUserNavigate?.();
+    if (isLaunchPlaceholder(file)) setLaunchedConversations((prev) => new Map(prev).set(file.path, file));
     setOpenedSeatTranscript({ project, file });
     recordFocusNavigation(file, project);
     markConversationSeen(file);
@@ -1872,8 +1871,22 @@ function ProjectDashboardView({
   const mobilePendingLaunch = mobileConversationKey && !mobileLaunchSuccessor
     && !files.some((file) => file.path === mobileConversationKey)
     ? launchedConversations.get(mobileConversationKey) ?? null : null;
+  /* The open chat is the seat's from the moment its entry answers for the path
+     on screen, however it was opened. */
+  if (seatFile && seatFile.path === mobileConversationKey && (openedSeatTranscript?.project !== project || openedSeatTranscript.file.path !== seatFile.path)) {
+    setOpenedSeatTranscript({ project, file: seatFile });
+  } else if (openedSeatTranscript && (openedSeatTranscript.project !== project || openedSeatTranscript.file.path !== mobileConversationKey)) {
+    // A later visit to a former seat is a history read.
+    setOpenedSeatTranscript(null);
+  }
+  /* Follow the open seat through both a resume and a rotation on another
+     surface. Only the authorized entry can move it ahead of the board. */
+  const mobileSeatSuccessor = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
+    && seatFile && seatFile.path !== mobileConversationKey ? seatFile : null;
   const mobileSeatTranscript = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
-    ? files.find((file) => file.path === mobileConversationKey) ?? openedSeatTranscript.file
+    ? seatFile?.conversationId === openedSeatTranscript.file.conversationId ? seatFile
+      : files.find((file) => file.path === mobileConversationKey)
+        ?? (seatEntry.transcriptDenied ? sealedConversation(openedSeatTranscript.file, t(seatTitleKey(project))) : openedSeatTranscript.file)
     : null;
   /* A cloud conversation is no node of the board, so the phone keeps the ones
      opened in this tab: the switcher lists them and a swipe comes back to one,
@@ -1892,6 +1905,15 @@ function ProjectDashboardView({
     openSwitchboardFile(mobileLaunchSuccessor);
     /* eslint-disable-next-line react-hooks/exhaustive-deps -- one hand-over per successor */
   }, [mobileLaunchSuccessor]);
+  useEffect(() => {
+    if (!mobileSeatSuccessor) return;
+    const current = topScreen(mobileNav.getState());
+    if (current.kind !== "chat" || current.id !== mobileConversationKey) return;
+    recordFocusNavigation(mobileSeatSuccessor, project, { restore: true });
+    mobileNav.replace({ kind: "chat", id: mobileSeatSuccessor.path });
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the chat and the file it stands on move in one step */
+    setOpenedSeatTranscript({ project, file: mobileSeatSuccessor });
+  }, [mobileSeatSuccessor, mobileConversationKey, mobileNav, project]);
   const crownedPaths = useMemo<ReadonlySet<string>>(() => new Set(favoriteRows.map((row) => row.file.path)), [favoriteRows]);
   /* A lane whose close is on its way is gone from the board already (#1671);
      the Viewer's badge reads the same closes. */
@@ -1935,9 +1957,7 @@ function ProjectDashboardView({
      which is the seat card's own sheet. */
   const tellOrchestrator = () => {
     if (seatState.kind === "live" && seatFile) {
-      // The final tap still needs the chat when the saved list returns.
-      if (walking && projectView === "list") setOpenedSeatTranscript({ project, file: seatFile });
-      openBoardRow(seatFile);
+      openSeatConversation(seatFile);
     } else mobileNav.openSheet(seatState.kind === "draft" ? "rotate" : "seat");
   };
   /* What a board row no task owns lists on its long-press (#1671; the
@@ -2509,19 +2529,24 @@ function ProjectDashboardView({
                slot is the invitation's other half — it opens the create draft,
                which is the seat card's own sheet, so both halves of a board
                with no orchestrator lead to the one place that makes one. */
-            dock={mobileBoardLeaf && boardReady
+            dock={mobileBoardLeaf || (!boardReady && mobileConversationKey === null)
               ? <MobileBoardDock project={project} create={seatState.kind === "draft"} unresolved={!(seatState.kind === "live" && seatFile) && seatState.kind !== "draft"} onTell={tellOrchestrator} />
-              /* While the board loads the footer is already there, neutral, so
-                 the bottom edge never pops in when the rows land (#2071). */
-              : !boardReady && mobileConversationKey === null
-                ? <MobileBoardDock project={project} unresolved onTell={() => mobileNav.openSheet("seat")} />
-                : undefined}
+              : undefined}
           >
             {pipelinesAlert}
-              {!boardReady ? (
-                /* The shape of what is coming: the board's tabs and cards, or
-                   a conversation's feed when one is on top. */
-                catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : mobileConversationKey === null ? <PhoneKanbanSkeleton project={project} /> : <FeedSkeleton />
+              {!boardReady && !mobileSeatTranscript ? (
+                <>
+                  {mobileConversationKey === null && (
+                    <div className="flex items-stretch px-3 pb-1 pt-1.5" data-testid="mobile-orchestrator-slot">
+                      <MobileSeatCard project={project} projectName={projectName} files={files} seat={seatRead}
+                        incumbentRead={seatIncumbentRead} now={nowSeconds} onOpenConversation={openSeatConversation} />
+                    </div>
+                  )}
+                  {/* The shape of what is coming under the orchestrator: the
+                      board's tabs and cards, or a conversation's feed when one
+                      is on top. */}
+                  {catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : mobileConversationKey === null ? <PhoneKanbanSkeleton project={project} seat={false} /> : <FeedSkeleton />}
+                </>
               ) : mobileBoardLeaf ? (
                 /* The phone's board is the desktop's status columns (#2072
                    slice 4): the same bands, the same model and counts, one
@@ -2565,7 +2590,7 @@ function ProjectDashboardView({
                         /* The board's own clock, so the card's badge ticks with
                            the cards beside it rather than on a second one. */
                         now={nowSeconds}
-                        onOpenConversation={(file) => openSeatConversation(file, openBoardRow)}
+                        onOpenConversation={openSeatConversation}
                       />
                     </div>
                   )}
@@ -2601,8 +2626,10 @@ function ProjectDashboardView({
                      which still names the previously focused card for the
                      frame in which the new screen mounts, and painted that
                      other conversation's pane before replacing it. */
-                  focus={mobileLaunchSuccessor?.path ?? mobileConversationKey ?? highlight}
+                  focus={mobileLaunchSuccessor?.path ?? mobileSeatSuccessor?.path ?? mobileConversationKey ?? highlight}
                   onSelect={openSwitchboardFile}
+                  followingSeat={!!mobileSeatTranscript}
+                  onSeatSuccessor={openSeatConversation}
                   onClose={(path) => swipeCardRef.current?.close(path)}
                   onReopen={(path) => swipeCardRef.current?.reopen(path)}
                   onDraftClose={removeDraft}
@@ -2634,7 +2661,7 @@ function ProjectDashboardView({
                       projectName={projectName}
                       files={files}
                       now={nowSeconds}
-                      onOpenConversation={(file) => openSeatConversation(file, openFullCatalogFile)}
+                      onOpenConversation={openSeatConversation}
                     />
                   </div>
                   {listAvailable ? (
@@ -2650,7 +2677,9 @@ function ProjectDashboardView({
         <div className="flex min-h-0 min-w-0 flex-1">
           <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
             {!boardReady ? (
-              catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : <KanbanSkeleton project={project} />
+              <KanbanSkeleton project={project} failures={catalogFailures} seat={(
+                <KanbanSeat project={project} projectName={projectName} projectCwd={projectCwd} files={files} tasks={projectTasks} boardId={LOADING_BOARD_ID} seatRead={desktopSeatRead} />
+              )} />
             ) : kanbanLeaf ? (
               <KanbanBoard
                 stageDrafts={stageDrafts}

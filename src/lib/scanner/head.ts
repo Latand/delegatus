@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 
 import { globalCache } from "./caches";
+import { transcriptWindow } from "./transcriptWindow";
 
 export const HEAD_READ_CHUNK_BYTES = 128 * 1024;
 
@@ -72,6 +73,8 @@ export function readHead(
 ): HeadReadResult {
   const maxBytes = Math.max(0, options.maxBytes ?? HEAD_READ_CHUNK_BYTES);
   const target = Math.min(Math.max(0, size), maxBytes);
+  const window = transcriptWindow(pathname);
+  if (window) return result(window.head.subarray(0, target), true);
   const lineLimit = Math.max(0, options.lineLimit ?? 0);
   const cached = headCache.get(pathname);
   const sameIdentity = cached?.size === size && cached.mtimeMs === mtimeMs;

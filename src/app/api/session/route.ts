@@ -1,7 +1,7 @@
-import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { transcriptAuthority, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
-import { readOpenCodeSession, readSession } from "@/lib/session/reader";
+import { readOpenCodeSession, readSessionFile, type SessionReadResult } from "@/lib/session/reader";
 import { readAgentSessionTarget } from "@/lib/agent/registry";
 import { claudeProjectRootFor, codexSessionRootFor, pathAllowed } from "@/lib/scanner/roots";
 import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
@@ -16,7 +16,7 @@ function engineForPath(pathname: string): "claude" | "codex" | null {
   return null;
 }
 
-async function workspaceGET(req: NextRequest): Promise<NextResponse<ReturnType<typeof readSession> | ApiError>> {
+async function workspaceGET(req: NextRequest): Promise<NextResponse<SessionReadResult | ApiError>> {
   const conversationId = req.nextUrl.searchParams.get("conversationId");
   const requestedPath = req.nextUrl.searchParams.get("path") ?? "";
   if (!conversationId && openCodeSessionId(requestedPath)) {
@@ -34,7 +34,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ReturnType<t
   if (!pathname || !pathAllowed(pathname)) return NextResponse.json({ error: "path is outside allowed roots" }, { status: 400 });
   const engine = engineForPath(pathname);
   if (!engine) return NextResponse.json({ error: "unsupported session path" }, { status: 400 });
-  return NextResponse.json(readSession(pathname, engine));
+  const { authorizeBatch, verifyFile } = await transcriptAuthority(req, [pathname]);
+  const session = await readSessionFile(pathname, engine, verifyFile);
+  if (!session || !authorizeBatch()(pathname)) return NextResponse.json({ error: "path not allowed" }, { status: 403 });
+  return NextResponse.json(session);
 }
 
 export const GET = workspaceRoute("/api/session", workspaceGET);

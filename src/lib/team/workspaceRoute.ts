@@ -1,3 +1,4 @@
+import type { Stats } from "node:fs";
 import { NextRequest, NextResponse } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
@@ -8,15 +9,16 @@ import { readBoundedJson as readByteBoundedJson, ViewValidationError } from "@/l
 import { teamActor } from "./actor";
 import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
-import { existingTeamStore } from "./store";
-import { memberTranscriptProject, workspaceScope } from "./workspaceAccess";
+import { existingTeamStore, type TeamStore } from "./store";
+import { ANY_MEMBER_WORKSPACE, memberTranscriptProject, workspaceProjectAccess, workspaceScope, type WorkspaceProjectAccess } from "./workspaceAccess";
 import type { ImageReach } from "./workspaceExecution";
-import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "./workspacePrincipal";
+import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess, type WorkspacePrincipal } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { agentSeatWriteRefusal } from "@/lib/orchestrator/seatAuthority";
 import { seatMutationRefusal } from "@/lib/orchestrator/seatMutationGate";
+import { canonicalProject } from "@/lib/projects/aliases";
 import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 
 type Scope = ReturnType<typeof workspaceScope>;
@@ -26,60 +28,167 @@ export function workspaceDenied(check = "route-target"): NextResponse<never> {
   return NextResponse.json({ error: `workspace access denied (${check})`, code: "workspace_forbidden", check }, { status: 403 }) as NextResponse<never>;
 }
 
-/** Read the cookie directly: a member's bearer header never upgrades their role. */
-export function requestWorkspaceScope(request: Request): Scope | null {
+type Principal = { store: TeamStore; memberId: string; bound?: WorkspacePrincipal };
+
+/** Who is asking, or null for the installation itself: its owner's scripts and
+    services, an unbound agent, and every caller of an install without a team.
+    Read the cookie directly: a member's bearer header never upgrades their role. */
+function requestPrincipal(request: Request, keyed: boolean): Principal | null {
   const store = existingTeamStore();
+  const registry = (id: string) => agentRegistry().conversation(id as `conversation_${string}`);
+  const aliasesOf = keyed ? (id: string) => agentRegistry().conversationIdsOf(id) : undefined;
   if (!store?.hasActiveOwner()) {
-    if (agentCapabilityClaim(request) === "valid" && conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), callerConversationId(request), store))
+    if (agentCapabilityClaim(request) === "valid" && conversationWorkspacePrincipal(registry, callerConversationId(request), store, aliasesOf))
       throw new WorkspaceRefusal("workspace authority is unavailable");
     return null;
   }
   if (agentCapabilityClaim(request) === "valid") {
-    const principal = conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), callerConversationId(request), store);
-    if (!principal) return null;
-    const scope = workspaceScope(store, principal.memberId);
-    const allows = workspacePrincipalAccess(principal, store);
-    const allMemberProjects = principal.workspaceId === MEMBER_WORKSPACE_SET;
-    const workspaces = allMemberProjects ? scope.workspaces : scope.workspaces.filter(workspace => workspace.id === principal.workspaceId);
-    return { ...scope, owner: false, workspaces,
-      projectFilter: { allowed: allMemberProjects ? scope.projectFilter.allowed : workspaces.flatMap(workspace => workspace.projects) },
-      canAct: allows, canReadFile: allows, access: project => allows(project) ? scope.access(project) : "none" };
+    const bound = conversationWorkspacePrincipal(registry, callerConversationId(request), store, aliasesOf);
+    return bound && { store, memberId: bound.memberId, bound };
   }
   if (internalServiceClaim(request, { readOnly: true }).claim === "valid") return null;
   const req = request instanceof NextRequest ? request : new NextRequest(request.url, { headers: request.headers });
   const live = verifySessionValue(store, req.cookies.get(MEMBER_COOKIE)?.value);
-  if (live) return workspaceScope(store, live.member.id);
+  if (live) return { store, memberId: live.member.id };
   // A verified operator bearer is the existing read-only automation entry.
   const token = process.env.LLV_TOKEN;
   if (token && ["GET", "HEAD"].includes(request.method)) {
     if (tokensMatch(request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "", token)) return null;
   }
-  return workspaceScope(store, "");
+  return { store, memberId: "" };
+}
+
+export function requestWorkspaceScope(request: Request): Scope | null {
+  const caller = requestPrincipal(request, false);
+  if (!caller) return null;
+  const scope = workspaceScope(caller.store, caller.memberId);
+  const principal = caller.bound;
+  if (!principal) return scope;
+  const allows = workspacePrincipalAccess(principal, caller.store);
+  const allMemberProjects = principal.workspaceId === MEMBER_WORKSPACE_SET;
+  const workspaces = allMemberProjects ? scope.workspaces : scope.workspaces.filter(workspace => workspace.id === principal.workspaceId);
+  return { ...scope, owner: false, workspaces,
+    projectFilter: { allowed: allMemberProjects ? scope.projectFilter.allowed : workspaces.flatMap(workspace => workspace.projects) },
+    canAct: allows, canReadFile: allows, access: project => allows(project) ? scope.access(project) : "none" };
+}
+
+/** One request's authority over single projects. Each call of `decide` reads
+    the live records of that project alone, so a caller asks again after its
+    last read instead of holding an answer. */
+export interface ProjectReader {
+  memberId: string;
+  owner: boolean;
+  decide(project: string | null, owned?: boolean): WorkspaceProjectAccess;
+}
+
+/** The targeted counterpart of {@link requestWorkspaceScope}: null is no limit. */
+export function requestProjectReader(request: Request): ProjectReader | null {
+  const caller = requestPrincipal(request, true);
+  if (!caller) return null;
+  const within = caller.bound && (caller.bound.workspaceId === MEMBER_WORKSPACE_SET ? ANY_MEMBER_WORKSPACE : caller.bound.workspaceId);
+  const member = caller.store.member(caller.memberId);
+  return { memberId: caller.memberId, owner: !caller.bound && member?.status === "active" && member.role === "owner",
+    decide: (project, owned = false) => workspaceProjectAccess(caller.store, caller.memberId, project, { owned, within }) };
+}
+
+/** Whether this request may read one conversation's project now. `owned` says
+    the conversation's own registry record named the project. */
+export function mayReadConversationProject(request: Request, project: string | null, owned: boolean): boolean {
+  const reader = requestProjectReader(request);
+  return !reader || reader.owner || memberTranscriptProject(project) && reader.decide(project, owned).access !== "none";
+}
+
+/** Where a conversation belongs. `owned` is set when its registry record said
+    so, which also proves that the project exists. */
+export interface ConversationPlacement {
+  project: string | null;
+  owned: boolean;
 }
 
 /** Resolve authority from persisted ownership before accepting a caller's hint. */
 export async function workspaceConversationResolver(options?: { skipColdKeyInitialization?: boolean }): Promise<(identity: string) => string | null> {
+  const place = await conversationPlacementResolver(options);
+  return identity => place(identity).project;
+}
+
+async function conversationPlacementResolver(options?: { skipColdKeyInitialization?: boolean }): Promise<(identity: string) => ConversationPlacement> {
   const [{ agentRegistry }, { conversationProjectKey }, { conversationCatalogEntry }] = await Promise.all([
     import("@/lib/agent/registry"), import("@/lib/accounts/conversationProject"), import("@/lib/scanner/conversationCatalog"),
   ]);
+  const stated = (project: string | null): ConversationPlacement => ({ project, owned: project !== null });
   return identity => {
     if (openCodeSessionId(identity)) {
       const entry = conversationCatalogEntry(identity);
-      return entry?.engine === "opencode" ? entry.project : null;
+      return { project: entry?.engine === "opencode" ? entry.project : null, owned: false };
     }
     const registry = agentRegistry();
     if (identity.startsWith("spawn:")) {
       const receipt = registry.spawnReceipt(identity.slice(6));
       const owner = receipt ? registry.conversation(receipt.conversationId, options) : null;
-      return receipt ? conversationProjectKey(owner?.projectOwnership, receipt.launchProfile) : null;
+      return stated(receipt ? conversationProjectKey(owner?.projectOwnership, receipt.launchProfile) : null);
     }
     const conversation = identity.startsWith("conversation_")
       ? registry.conversation(identity as `conversation_${string}`, options)
       : registry.conversationForPath(identity, options);
     const profile = conversation?.generations.at(-1)?.launchProfile ?? registry.launchProfileForPath(identity, options);
+    const recorded = conversationProjectKey(conversation?.projectOwnership, profile);
+    if (recorded) return stated(recorded);
     const entry = conversationCatalogEntry(identity);
-    return conversationProjectKey(conversation?.projectOwnership, profile, entry ? { project: entry.project } : {});
+    return { project: entry ? conversationProjectKey(null, null, { project: entry.project }) : null, owned: false };
   };
+}
+
+/** A transcript without a recorded project can identify it through its
+    own bound catalog row or header. Only that one file is read. */
+async function describedTranscript(identity: string, signal: AbortSignal) {
+  if (!identity.startsWith("/")) return null;
+  const [{ agentRegistry }, { describeEntry }] = await Promise.all([import("@/lib/agent/registry"), import("@/lib/scanner/entry")]);
+  try {
+    const target = agentRegistry().conversationEntry({ path: identity });
+    if (target.kind !== "legacy" && target.kind !== "ready") return null;
+    if (target.path !== identity || (target.kind === "legacy" && !target.allowed)) return null;
+    const entry = await describeEntry(target, signal);
+    return entry && { project: entry.project, stat: entry.stat };
+  } catch { return null; }
+}
+
+/** An in-memory catalog path alone cannot identify the bytes in an open
+    file. For each legacy transcript use its bound catalog row or header,
+    then match the descriptor even if the pathname has since been restored. */
+export async function transcriptAuthority(request: Request, paths: readonly string[]) {
+  const place = await conversationPlacementResolver({ skipColdKeyInitialization: true });
+  const described = new Map<string, Awaited<ReturnType<typeof describedTranscript>>>();
+  const limited = requestProjectReader(request)?.owner === false;
+  if (limited) {
+    for (const path of new Set(paths)) {
+      if (!openCodeSessionId(path) && !place(path).owned) described.set(path, await describedTranscript(path, request.signal));
+    }
+  }
+  const authorizeBatch = () => {
+    const reader = requestProjectReader(request);
+    return (path: string) => {
+      if (!reader || reader.owner) return true;
+      const { project, owned } = place(path);
+      if (owned || openCodeSessionId(path)) return memberTranscriptProject(project) && reader.decide(project, owned).access !== "none";
+      const named = described.get(path)?.project;
+      return !!named && (!project || named === project) && memberTranscriptProject(named) && reader.decide(named).access !== "none";
+    };
+  };
+  const verifyFile = limited ? async (path: string, stat: Stats, before: Stats) => {
+    // The path used for admission and the descriptor supplying the bytes
+    // must agree even for a registry-owned path. Appends remain readable.
+    if (before.dev !== stat.dev || before.ino !== stat.ino || stat.size < before.size
+      || (stat.size === before.size && stat.ctimeMs !== before.ctimeMs)) return false;
+    if (!described.has(path)) return true;
+    const matches = (file?: Stats) => file?.dev === stat.dev && file.ino === stat.ino
+      && file.ctimeMs === stat.ctimeMs && file.size === stat.size;
+    if (matches(described.get(path)?.stat)) return true;
+    const current = await describedTranscript(path, request.signal);
+    if (!current || !matches(current.stat) || !mayReadConversationProject(request, current.project, false)) return false;
+    described.set(path, current);
+    return true;
+  } : undefined;
+  return { authorizeBatch, verifyFile };
 }
 
 export async function workspaceConversationProject(identity: string): Promise<string | null> {
@@ -165,7 +274,7 @@ const ATTACHMENT_JSON_ROUTES = new Set([
 ]);
 
 /** Every supplied resource is checked, including copied parents and nested targets. */
-async function targetProjects(route: string, request: Request, ctx?: Context): Promise<(string | null)[]> {
+async function targetProjects(route: string, request: Request, ctx?: Context, conversationProject = workspaceConversationProject): Promise<(string | null)[]> {
   const url = new URL(request.url);
   if (route === "/api/files" && url.searchParams.get("view") === "storage-health") return [null];
   const projects: (string | null)[] = [];
@@ -220,7 +329,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
       const owner = operationConversation(agentRegistry(), value);
       if (owner && record && owner !== record.conversationId) throw new WorkspaceRefusal("delivery owner mismatch");
       const recipient = owner ?? record?.conversationId;
-      projects.push(recipient ? await workspaceConversationProject(recipient) : null);
+      projects.push(recipient ? await conversationProject(recipient) : null);
     }
     if ((key === "keys" && route === "/api/attention/done") || (key === "done" && route === "/api/image")) {
       const { readDoneRows } = await import("@/lib/done/store");
@@ -256,7 +365,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
       projects.push(scope ? await taskInboxProject(scope, url.searchParams.get("taskId"), value) : null);
       return;
     }
-    if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await workspaceConversationProject(value));
+    if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await conversationProject(value));
   };
   for (const [key, value] of url.searchParams) await check(key, value);
   if (!["GET", "HEAD"].includes(request.method) && !UPLOAD_ROUTES.has(route)) {
@@ -290,7 +399,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
   }
   if (route === "/api/logs/stream") {
     const { parseLogStreamSubs } = await import("@/lib/logTailStream");
-    for (const sub of parseLogStreamSubs(url.searchParams.get("subs"))) projects.push(await workspaceConversationProject(sub.path));
+    for (const sub of parseLogStreamSubs(url.searchParams.get("subs"))) projects.push(await conversationProject(sub.path));
   }
   if (["/api/task-album", "/api/task-spend", "/api/task-icons"].includes(route)) {
     for (const id of (url.searchParams.get("ids") ?? "").split(",").filter(Boolean)) projects.push(await taskProject(id));
@@ -334,20 +443,90 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
   // An agent's secret request acts only in its own conversation's project.
   if (["/api/secret-requests", "/api/secret-requests/read"].includes(route) && agentCapabilityClaim(request) === "valid") {
     const caller = callerConversationId(request);
-    projects.push(caller ? await workspaceConversationProject(caller) : null);
+    projects.push(caller ? await conversationProject(caller) : null);
   }
   const params = await ctx?.params;
   if (params?.id && route.startsWith("/api/tasks/")) projects.push(await taskProject(params.id));
   if (params?.id && route.startsWith("/api/pipelines/")) projects.push(await (
     ["/api/pipelines/[id]", "/api/pipelines/[id]/transcript"].includes(route) && ["GET", "HEAD"].includes(request.method)
       ? pipelineReadProject(params.id) : pipelineProject(params.id)));
-  if (params?.conversationId) projects.push(await workspaceConversationProject(params.conversationId));
+  if (params?.conversationId) projects.push(await conversationProject(params.conversationId));
   return projects;
 }
 
 /** Collections with a project field are filtered before encoding, never by client selection. */
 export function filterWorkspaceRows<T extends { project?: string | null }>(scope: Scope | null, rows: readonly T[]): T[] {
   return scope && !scope.owner ? rows.filter(row => scope.access(row.project) !== "none") : [...rows];
+}
+
+/* The reads that open one conversation and stream it. Each is decided for the
+   exact projects its request names, with nothing read about any other. */
+const TRANSCRIPT_READS = new Set(["/api/conversations/entry", "/api/log", "/api/logs", "/api/logs/stream", "/api/session", "/api/pipelines/[id]/transcript"]);
+
+function isTranscriptRead(route: string, request: Request): boolean {
+  return TRANSCRIPT_READS.has(route) && (["GET", "HEAD"].includes(request.method) || route === "/api/logs");
+}
+
+/** Discovery names a project; the seat's own conversation proves it exists
+    before any catalog was published. */
+function isSeatRead(route: string, request: Request): boolean {
+  return route === "/api/orchestrator/seat" && ["GET", "HEAD"].includes(request.method) && new URL(request.url).searchParams.get("scope") !== "all";
+}
+
+/** What the request names, as this caller stands to it now. Null: no limit. */
+async function targetedDecision(route: string, request: Request, ctx?: Context): Promise<{ allowed: boolean; evidence: string } | null> {
+  const caller = requestProjectReader(request);
+  if (!caller || caller.owner) return null;
+  const owned = new Set<string>();
+  const place = await conversationPlacementResolver({ skipColdKeyInitialization: true });
+  const projects = await targetProjects(route, request, ctx, async identity => {
+    const placement = place(identity);
+    if (placement.project && placement.owned) owned.add(placement.project);
+    return placement.project ?? (TRANSCRIPT_READS.has(route) ? (await describedTranscript(identity, request.signal))?.project ?? null : null);
+  });
+  if (isSeatRead(route, request)) {
+    const { discoverSeat } = await import("@/lib/orchestrator/seatDiscovery");
+    for (const project of projects) {
+      const seat = project ? discoverSeat(project).active?.conversationId : null;
+      const placement = seat ? place(seat) : null;
+      if (placement?.owned && placement.project === canonicalProject(project!)) owned.add(project!);
+    }
+  }
+  // Authority is read after the last wait, so nothing above can outlive it.
+  const reader = requestProjectReader(request);
+  if (!reader || reader.owner) return null;
+  const decisions = projects.map(project => ({ project, ...reader.decide(project, project !== null && owned.has(project)) }));
+  const readable = decisions.map(decision => decision.access !== "none" && (!TRANSCRIPT_READS.has(route) || memberTranscriptProject(decision.project)));
+  return {
+    // A batch answers for each path on its own; one that is refused refuses itself.
+    allowed: route === "/api/logs" ? readable.some(Boolean) : readable.length > 0 && readable.every(Boolean),
+    evidence: JSON.stringify(decisions),
+  };
+}
+
+/** The gate of one targeted read: decided before the handler and again after
+    its last read, for an owner and a solo install too, because either can turn
+    into a member while a file is being read. */
+async function targetedRead(route: string, request: Request, ctx: Context | undefined, invoke: () => Response | Promise<Response>): Promise<Response> {
+  const named = request.body ? request.clone() : request;
+  let before: Awaited<ReturnType<typeof targetedDecision>>;
+  try {
+    if (requestProjectReader(request)?.memberId === "") return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
+    before = await targetedDecision(route, named.body ? named.clone() : named, ctx);
+    if (before && !before.allowed) return workspaceDenied();
+  } catch (error) { return error instanceof WorkspaceRefusal ? workspaceDenied() : unavailable(); }
+  let response: Response;
+  try { response = await invoke(); }
+  catch (error) { if (error instanceof WorkspaceRefusal) return workspaceDenied(); throw error; }
+  try {
+    const after = await targetedDecision(route, named, ctx);
+    if (!after || after.allowed && (!before || route === "/api/logs" || after.evidence === before.evidence)) return response;
+    await response.body?.cancel();
+    return after.allowed ? unavailable() : workspaceDenied("route-response-authority");
+  } catch (error) {
+    await response.body?.cancel();
+    return error instanceof WorkspaceRefusal ? workspaceDenied("route-response-authority") : unavailable();
+  }
 }
 
 /** Preserve the handler's signature and its existing test seams. The solo
@@ -357,6 +536,9 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
   const wrapped = (request: Request, ...args: unknown[]): Response | Promise<Response> => {
     const replaced = seatMutationRefusal(request, route, agentSeatWriteRefusal);
     if (replaced) return replaced;
+    if (isTranscriptRead(route, request) || isSeatRead(route, request)) {
+      return targetedRead(route, request, args[0] as Context | undefined, () => invoke(request, ...args));
+    }
     let scope: Scope | null;
     try { scope = requestWorkspaceScope(request); }
     catch { return unavailable(); }
@@ -386,13 +568,12 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
     if (!scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
     return (async () => {
       let projects: (string | null)[];
-      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
+      const read = ["GET", "HEAD"].includes(request.method) || ["/api/attention/needs-you", "/api/prototype-reviews/read", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
       const managerWrite = route === "/api/projects/settings" && request.method === "PUT"
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
       const legatusProject = route === "/api/orchestrator/seat" && request.method === "POST"
         ? localLegatusProject() : null;
-      const rawTranscript = ["/api/log", "/api/logs", "/api/logs/stream", "/api/session", "/api/pipelines/[id]/transcript"].includes(route);
-      const permitted = (project: string | null) => read ? scope!.access(project) !== "none" && (!rawTranscript || memberTranscriptProject(project))
+      const permitted = (project: string | null) => read ? scope!.access(project) !== "none"
         : (scope!.canAct(project) || route === "/api/orchestrator/seat" && request.method === "POST"
           && !!legatusProject && project === legatusProject && scope!.workspaces.length > 0 && scope!.projectFilter.allowed.length > 0)
           && (!managerWrite || ["owner", "manager"].includes(scope!.access(project)));

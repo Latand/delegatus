@@ -53,6 +53,7 @@ mock.module("@/hooks/useLogTail", () => ({
 
 const { MobileFocusView, ChatBarTitle, BUMP_MS } = await import("./MobileFocusView");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
+const { resetConversationEntriesForTests } = await import("../orchestrator/useSeatFile");
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
 import type { MobileNav, MobileNavHost } from "./mobileNav";
 
@@ -81,15 +82,24 @@ const OVERRIDES: Record<string, unknown> = {
   IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } },
   /* Every route the screen reads answers empty; the seat tests below swap
      `seatBody` for a project that has one. */
-  fetch: (async (input: RequestInfo | URL) => {
+  fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (init?.method === "POST") posts.push(url);
+    if (url.startsWith("/api/conversations/entry") && entryStatus !== 200) return new Response(null, { status: entryStatus });
     const body = url.startsWith("/api/orchestrator/seat/status") ? incumbentBody
       : url.startsWith("/api/orchestrator/seat") ? seatBody
-        : {};
+        : url.startsWith("/api/conversations/entry") ? { file: seatEntry, attention: { complete: attentionComplete } }
+          : {};
     /* The seat read also reads its revision header (#4545), so the double carries headers. */
     return { ok: true, status: 200, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body) };
   }) as unknown as typeof fetch,
 };
+/** The seat's conversation, as `GET /api/conversations/entry` answers it. */
+let seatEntry: FileEntry | null = null;
+let entryStatus = 200;
+let attentionComplete = true;
+/** Everything the screen asked a route to do. */
+let posts: string[] = [];
 /** The project's seat, as `GET /api/orchestrator/seat` answers it. */
 let seatBody: unknown = { seat: null, pending: null, exists: false };
 /** Its slower status read, for the sheet's identity block. */
@@ -116,7 +126,11 @@ beforeEach(() => {
   roots = [];
   seatBody = { seat: null, pending: null, exists: false };
   incumbentBody = {};
+  entryStatus = 200;
+  attentionComplete = true;
+  posts = [];
   resetOrchestratorSeatCacheForTests();
+  resetConversationEntriesForTests();
   resetOrchestratorIncumbentCacheForTests();
 });
 afterEach(async () => {
@@ -715,6 +729,7 @@ test("the seat's own conversation reaches the seat from the menu's first row (§
     activity: "live",
     mtime: 9_900,
   });
+  seatEntry = seatFile;
   seatBody = {
     seat: {
       project: "demo", seatEpoch: 3, conversationId: "conv-seat", path: seatFile.path,
@@ -767,6 +782,7 @@ async function mountSeatConversation(): Promise<FileEntry> {
     activity: "idle",
     mtime: Math.floor(Date.now() / 1000) - 30,
   });
+  seatEntry = seatFile;
   seatBody = {
     seat: {
       project: "demo", seatEpoch: 3, conversationId: "conv-seat", path: seatFile.path,
@@ -821,6 +837,7 @@ const composerPlaceholder = () => (dom.document.querySelector("textarea") as unk
 /** Opens the conversation of the seat of `project`, then its ⋯ menu. */
 async function openSeatMenu(project: string): Promise<HTMLButtonElement> {
   const seatFile = entry({ path: "/holder.jsonl", title: "Watch every seat", conversationId: "conv-holder", activity: "idle", project, mtime: Math.floor(Date.now() / 1000) - 30 });
+  seatEntry = seatFile;
   seatBody = {
     seat: {
       project, seatEpoch: 2, conversationId: "conv-holder", path: seatFile.path,
@@ -899,6 +916,61 @@ for (const locale of ["en", "uk"] as const) {
     }
   });
 }
+
+test("the board's row for the seat offers nothing to act with until the entry is open, and keeps the draft", async () => {
+  const draftKey = "llvDraft:conv-seat";
+  for (const [status, state] of [[409, "opening"], [503, "unavailable"], [404, "missing"], [403, "unavailable"]] as const) {
+    entryStatus = status;
+    posts = [];
+    resetConversationEntriesForTests();
+    dom.sessionStorage.setItem(draftKey, "First words");
+    await mountSeatConversation();
+    expect(dom.document.querySelector("[data-seat-not-open]")?.getAttribute("data-seat-not-open")).toBe(state);
+    expect(dom.document.querySelector("textarea")).toBeNull();
+    expect(dom.document.querySelector("[data-composer-send], form")).toBeNull();
+    expect(dom.document.querySelector('[data-mobile2-open="reports"]')).toBeNull();
+    for (const button of dom.document.querySelectorAll('[data-testid="mobile-focused-pane"] button')) flushSync(() => (button as unknown as HTMLButtonElement).click());
+    await settle();
+    expect(posts).toEqual([]);
+    expect(dom.sessionStorage.getItem(draftKey)).toBe("First words");
+    // A refusal also takes the transcript away.
+    expect(dom.document.querySelector("[data-conversation-body]") === null).toBe(status === 403);
+    for (const root of roots) flushSync(() => root.unmount());
+    roots = [];
+    detach?.();
+    dom.document.body.replaceChildren();
+    await settle();
+  }
+});
+
+test("an ordinary pin keeps its composer while the seat cannot be opened", async () => {
+  entryStatus = 403;
+  await mountSeatConversation();
+  const { host } = browser();
+  const nav = createMobileNav(host);
+  for (const root of roots) flushSync(() => root.unmount());
+  roots = [];
+  detach?.();
+  detach = nav.attach();
+  mount(nav, [sibling], sibling.path);
+  await settle();
+  expect(dom.document.querySelector("textarea")).not.toBeNull();
+  expect(dom.document.querySelector("[data-seat-not-open]")).toBeNull();
+});
+
+test("a seat whose attention cannot be read says so, and Check again settles it in place", async () => {
+  attentionComplete = false;
+  await mountSeatConversation();
+  const notice = () => dom.document.querySelector('[data-seat-attention="unavailable"]');
+  expect(notice()).not.toBeNull();
+  const field = dom.document.querySelector("textarea");
+  expect(field).not.toBeNull();
+  attentionComplete = true;
+  flushSync(() => (notice()!.querySelector("button") as unknown as HTMLButtonElement).click());
+  await settle();
+  expect(notice()).toBeNull();
+  expect(dom.document.querySelector("textarea")).toBe(field);
+});
 
 test("a conversation that is not the seat keeps its own title and account tag", async () => {
   const { browserHost } = { browserHost: browser() };

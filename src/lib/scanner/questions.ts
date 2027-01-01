@@ -4,7 +4,7 @@ import { tailRecords, tailRecordsResult } from "./activity";
 import { globalCache } from "./caches";
 import { recordValue, recordsValue, stringValue } from "./json";
 
-type PendingQuestionDraft = Omit<PendingQuestion, "pid">;
+export type PendingQuestionDraft = Omit<PendingQuestion, "pid">;
 
 export const QUESTION_CACHE_NAME = "questions-v5";
 for (const legacyName of ["questions", "questions-v2", "questions-v3", "questions-v4"]) {
@@ -102,51 +102,66 @@ export function recordedToolResult(pathname: string, size: number, mtimeMs: numb
   return null;
 }
 
+/** What a tail says about a question waiting on the operator, whoever hosts it. */
+export interface QuestionReading {
+  draft: PendingQuestionDraft | null;
+  /** The records themselves settle it: the question is in them, or something in
+      them rules out one before the window. */
+  proven: boolean;
+}
+
+/** Claude starts another message only once every tool call of the one before
+    has its result, so a second main-thread message in the window rules out an
+    unanswered call before it. */
+function readQuestion(records: Record<string, unknown>[], pathname: string): QuestionReading {
+  const answered = new Set<string>();
+  const messages = new Set<string>();
+  const absent = { draft: null, proven: true };
+  for (const obj of records.reverse()) {
+    if (isGenuineUserMessage(obj)) return absent;
+    const result = toolResultId(obj);
+    if (result) {
+      answered.add(result);
+      continue;
+    }
+    const message = obj.type === "assistant" && obj.isSidechain !== true ? stringValue(recordValue(obj.message)?.id) : null;
+    if (message) messages.add(message);
+    const use = assistantToolUse(obj);
+    if (!use) continue;
+    if (answered.has(use.id)) return absent;
+    const asked = { toolUseId: use.id, transcriptPath: pathname, askedAt: timestampOf(obj) };
+    if (use.name === "AskUserQuestion") {
+      const questions = recordsValue(use.input.questions).map(normalizeQuestion).filter((item): item is PendingQuestionItem => item !== null);
+      return questions.length ? { draft: { kind: "question", ...asked, questions }, proven: true } : absent;
+    }
+    const plan = stringValue(use.input.plan)?.trim();
+    return plan ? { draft: { kind: "plan", ...asked, plan }, proven: true } : absent;
+  }
+  return { draft: null, proven: messages.size > 1 };
+}
+
+/** The question a transcript tail leaves open, and whether the tail settles it. */
+export function questionReadingFor(entry: FileEntry): QuestionReading & { complete: boolean } {
+  const tail = tailRecordsResult(entry.path, entry.size, entry.mtime * 1000);
+  if (entry.root !== "claude-projects" || !entry.path.endsWith(".jsonl")) return { draft: null, proven: tail.complete, complete: tail.complete };
+  const reading = readQuestion(tail.records, entry.path);
+  return { ...reading, proven: tail.complete && (reading.proven || !tail.prefixTruncated), complete: tail.complete };
+}
+
+/** A question stays open only while a live process waits on it. */
+export function hostedQuestion(entry: FileEntry, draft: PendingQuestionDraft | null): PendingQuestion | null {
+  return draft && entry.proc === "running" && entry.pid !== null ? { ...draft, pid: entry.pid } : null;
+}
+
 export function pendingQuestionFor(entry: FileEntry): PendingQuestion | null {
   if (entry.root !== "claude-projects" || !entry.path.endsWith(".jsonl")) return null;
   const mtimeMs = entry.mtime * 1000;
   const cached = questionCache.get(entry.path);
   let draft = cached?.[0] === entry.size && cached[1] === mtimeMs ? cached[2] : undefined;
-
   if (draft === undefined) {
-    draft = null;
-    const answered = new Set<string>();
-    const tail = tailRecordsResult(entry.path, entry.size, mtimeMs);
-    for (const obj of tail.records.reverse()) {
-      if (isGenuineUserMessage(obj)) break;
-      const result = toolResultId(obj);
-      if (result) {
-        answered.add(result);
-        continue;
-      }
-      const use = assistantToolUse(obj);
-      if (!use) continue;
-      if (answered.has(use.id)) break;
-      if (use.name === "AskUserQuestion") {
-        const questions = recordsValue(use.input.questions).map(normalizeQuestion).filter((item): item is PendingQuestionItem => item !== null);
-        if (!questions.length) break;
-        draft = {
-          kind: "question",
-          toolUseId: use.id,
-          transcriptPath: entry.path,
-          askedAt: timestampOf(obj),
-          questions,
-        };
-        break;
-      }
-      const plan = stringValue(use.input.plan)?.trim();
-      if (!plan) break;
-      draft = {
-        kind: "plan",
-        toolUseId: use.id,
-        transcriptPath: entry.path,
-        askedAt: timestampOf(obj),
-        plan,
-      };
-      break;
-    }
-    if (tail.complete) questionCache.set(entry.path, [entry.size, mtimeMs, draft]);
+    const reading = questionReadingFor(entry);
+    draft = reading.draft;
+    if (reading.complete) questionCache.set(entry.path, [entry.size, mtimeMs, draft]);
   }
-  if (!draft || entry.proc !== "running" || entry.pid === null) return null;
-  return { ...draft, pid: entry.pid };
+  return hostedQuestion(entry, draft);
 }

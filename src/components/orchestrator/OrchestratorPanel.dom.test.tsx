@@ -108,7 +108,8 @@ const feedDependencies = {
 const { OrchestratorPanel, REPORT_LOG_CHAT_MIN_WIDTH, REPORT_LOG_MIN_WIDTH, REPORT_LOG_SPLIT_WIDTH, UNBOUND_STATUS_RETRY_MS } = await import("./OrchestratorPanel");
 const { requestLegatusNeeds, resetDecisionSurfacesForTests } = await import("@/components/decisions/decisionSurface");
 const { requestSeatTickPanel, resetPendingSeatTickPanel } = await import("./openSeatTick");
-const { SEAT_TRANSCRIPT_TIMEOUT_MS } = await import("./useSeatFile");
+const { SEAT_TRANSCRIPT_TIMEOUT_MS, resetConversationEntriesForTests } = await import("./useSeatFile");
+const { setTeamViewForTests } = await import("../team/teamClient");
 const { SEAT_CONFIRM_TTL_MS, requestOrchestratorDraft } = await import("./draftPrefill");
 const { SEAT_BIND_TIMEOUT_MS } = await import("./seatState");
 const { resetMessageProvenanceCacheForTests } = await import("../feed/messageProvenance");
@@ -151,7 +152,10 @@ let incumbentReadDown: boolean;
 /** While set, the seat read waits for it: the durable read that has not landed
     yet after a Confirm (#2006). */
 let seatReadGate: Promise<void> | null;
-let transcriptRead: (signal: AbortSignal | null | undefined) => Promise<Response>;
+let transcriptRead: (signal: AbortSignal | null | undefined, url: string) => Promise<Response>;
+/** The conversations the server knows, read one at a time by id. A mounted
+    board shows the same ones unless a test says otherwise. */
+let serverFiles: FileEntry[];
 const realFetch = globalThis.fetch;
 
 function answer(queue: { status: number; body: Record<string, unknown> | null; throws?: boolean }[]): Response {
@@ -179,7 +183,7 @@ function installFetch(): void {
       const target = new URL(url, "http://localhost").searchParams.get("project");
       return { ok: true, status: 200, json: async () => (target === "atlas" || target === incumbentStatus?.project ? incumbentStatus : { project: target, designated: false, rotation: null, context: null }) } as Response;
     }
-    if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptRead(init?.signal);
+    if (url.startsWith("/api/conversations/entry?")) return transcriptRead(init?.signal, url);
     if (url.startsWith("/api/orchestrator/seat?")) {
       if (seatReadGate) await seatReadGate;
       const target = new URL(url, "http://localhost").searchParams.get("project");
@@ -323,7 +327,14 @@ beforeEach(() => {
   incumbentReads = 0;
   incumbentReadDown = false;
   seatReadGate = null;
-  transcriptRead = async () => Response.json({ conversationId: "conversation_orch", file: null });
+  setTeamViewForTests(null);
+  resetConversationEntriesForTests();
+  serverFiles = [orchestratorFile];
+  transcriptRead = async (_signal, url) => {
+    const id = new URL(url, "http://localhost").searchParams.get("conversationId");
+    const file = serverFiles.find((candidate) => candidate.conversationId === id);
+    return file ? Response.json({ file }) : new Response(null, { status: 404 });
+  };
   runtimePlaneOn = false;
   runtimeSession = null;
   runtimeAnswer = null;
@@ -358,6 +369,7 @@ const settle = async () => {
 };
 
 function mount(files: FileEntry[] = []): HTMLElement {
+  serverFiles = files;
   const host = dom.document.createElement("div");
   dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
@@ -383,12 +395,14 @@ function mountReloadableCatalog(initial: FileEntry[], reloaded: FileEntry[]): HT
   const root = createRoot(host as unknown as HTMLElement);
   roots.add(root);
   let files = initial;
+  serverFiles = initial;
   const render = () => flushSync(() => root.render(
     <OrchestratorPanel project="atlas" projectName="Atlas" projectCwd="/repos/atlas" files={files} onClose={() => undefined} />,
   ));
   const onChanged = () => {
     catalogReloads += 1;
     files = reloaded;
+    serverFiles = reloaded;
     /* A real reload is a fetch, so the answer lands a turn later rather than
        inside the click that asked for it. */
     setTimeout(render, 0);
@@ -405,6 +419,7 @@ function mountReloadableCatalog(initial: FileEntry[], reloaded: FileEntry[]): HT
 function remount(files: FileEntry[] = []): HTMLElement {
   for (const root of roots) flushSync(() => root.unmount());
   roots.clear();
+  resetConversationEntriesForTests();
   dom.document.body.replaceChildren();
   return mount(files);
 }
@@ -412,6 +427,7 @@ function remount(files: FileEntry[] = []): HTMLElement {
 /** One dock's panel across a project switch: the SAME root, the panel re-seated
     under `key={project}` exactly as `OrchestratorDock` mounts it. */
 function mountDock(files: FileEntry[]) {
+  serverFiles = files;
   const host = dom.document.createElement("div");
   dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
@@ -886,7 +902,7 @@ for (const locale of ["en", "uk"] as const) {
       await settle();
       flushSync(() => undefined);
       expect((legatus.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe(locale === "uk" ? "що має зробити Легат?" : "what should Legatus get done?");
-      const project = mount([orchestratorFile]);
+      const project = remount([orchestratorFile]);
       await settle();
       flushSync(() => undefined);
       expect((project.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe(locale === "uk" ? "що зробити в Atlas?" : "what should get done in Atlas?");
@@ -999,6 +1015,7 @@ test("a re-hosted seat binds to its successor transcript through the status read
   incumbentStatus = incumbent({ transcriptPath: "/transcripts/orch.successor.jsonl", liveness: { lifecycle: "running", hostState: "alive", silentForMs: 0 } });
   const successor = { ...orchestratorFile, path: "/transcripts/orch.successor.jsonl", name: "orch.successor.jsonl", conversationId: "conversation_orch_successor" } as FileEntry;
 
+  transcriptRead = async () => Response.json({ file: successor });
   const host = mount([successor]);
   await settle();
   flushSync(() => undefined);
@@ -1017,17 +1034,14 @@ test("a restart-time status read that fails is retried, and the dock binds itsel
      `transcriptPath` is the only thing that can bind the two (#1182). */
   incumbentStatus = incumbent({ transcriptPath: "/transcripts/orch.successor.jsonl", liveness: { lifecycle: "running", hostState: "alive", silentForMs: 0 } });
   const successor = { ...orchestratorFile, path: "/transcripts/orch.successor.jsonl", name: "orch.successor.jsonl", conversationId: "conversation_orch_successor" } as FileEntry;
-  /* The status route is still restarting and the transcript read has no row. */
   incumbentReadDown = true;
-
+  transcriptRead = async () => incumbentReadDown ? new Response(null, { status: 503 }) : Response.json({ file: successor });
   const host = mount([successor]);
   await settle();
   flushSync(() => undefined);
-
   expect(panelState(host)).toBe("live");
-  expect(bindReason(host)).toBe("catalog");
-  expect(host.textContent).toContain("Transcript not found");
-  expect(host.querySelector('[data-orchestrator-badge="missing"]')?.textContent).toContain("transcript missing");
+  expect(bindReason(host)).toBe("surface");
+  expect(host.textContent).not.toContain("Transcript not found");
   const failed = incumbentReads;
   expect(failed).toBeGreaterThan(0);
 
@@ -1095,11 +1109,13 @@ test("a hung transcript read times out with its path and can be rebound", async 
   flushSync(() => undefined);
   jest.useRealTimers();
 
-  expect(bindReason(host)).toBe("catalog");
+  expect(bindReason(host)).toBe("surface");
   expect(signal?.aborted).toBe(true);
-  expect(host.textContent).toContain("Transcript not found");
-  expect(host.querySelector('[data-orchestrator-badge="missing"]')?.textContent).toContain("transcript missing");
-  expect(host.textContent).toContain("/transcripts/orch.jsonl");
+  expect(host.textContent).not.toContain("Transcript not found");
+  /* Nothing is on screen, so nothing says that the transcript is, and one control finds it again. */
+  expect(host.textContent).not.toContain("runtime plane");
+  expect(host.querySelectorAll("[data-orchestrator-rebind]")).toHaveLength(1);
+  transcriptRead = async () => Response.json({ file: orchestratorFile });
   expect(host.textContent).not.toContain("Opening the conversation");
   expect(host.querySelector("[data-orchestrator-rotate]")).not.toBeNull();
   /* Both ways forward, and rotation is neither of them. */
@@ -1118,7 +1134,7 @@ test("a hung transcript read times out with its path and can be rebound", async 
   /* Because Re-bind re-ran the reads the seat is resolved from AND the catalog
      read the conversation itself has to come out of. */
   expect(incumbentReads).toBeGreaterThan(before);
-  expect(catalogReloads).toBe(1);
+  expect(catalogReloads).toBe(0);
   expect(rotatePosts).toHaveLength(0);
   expect(seatPosts).toHaveLength(0);
   expect(spawnPosts).toBe(0);
@@ -1136,6 +1152,7 @@ test("the RUNTIME half of a bounded bind offers the same two ways forward, and R
   runtimeAnswer = hostedSession();
   const running = { ...orchestratorFile, proc: "running", pid: 4242 } as FileEntry;
 
+  transcriptRead = async () => Response.json({ file: running });
   const host = mount([running]);
   await settle();
   flushSync(() => undefined);
@@ -1189,6 +1206,7 @@ test("a cached incumbent retains its context when the transcript lookup misses (
      nothing, and every status read from here fails — so the only thing still
      saying «alive» is the memory. */
   incumbentReadDown = true;
+  transcriptRead = async () => new Response(null, { status: 404 });
   const host = remount([]);
   await settle();
   await settle();
@@ -2156,6 +2174,7 @@ test("the same row without that evidence stays the message it was", async () => 
 });
 
 test("coming back to a project paints its conversation in the first commit, transcript and all", async () => {
+  setTeamViewForTests({ mode: "solo" } as never);
   seatStatus = { seat: activeSeat(), pending: null, exists: true };
   incumbentStatus = incumbent();
   tailLines.set(orchestratorFile.path, [

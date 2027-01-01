@@ -1,7 +1,6 @@
 import { readBackgroundTaskLedger, pendingBackgroundTasks } from "@/lib/pipelines/backgroundTasks";
 import fs from "node:fs";
 import path from "node:path";
-import { activityFactsFromRecords } from "@/lib/lifecycle/agentActivityEvidence";
 import { activityProcessReader, resourceActivityProcessReader } from "@/lib/lifecycle/agentActivityProcesses";
 import { tailRecordsResult } from "./activity";
 import type { FileEntry, ProjectCatalogEntry } from "../types";
@@ -17,21 +16,17 @@ import { loadTasksForList } from "../tasks/store";
 import { waitForStateLock } from "../state/lockWait";
 import { admitScannedConversations, planAdmissions } from "../tasks/membership";
 import { loadPipelinesForProjection } from "../pipelines/store";
-import { activityVerdict, transcriptTurnResult } from "./activity";
 import type { ConversationCatalogEntry } from "./conversationCatalog";
-import { ctxFor } from "./context";
-import { lastAgentWorkAtFor, lastAssistantMessageAtFor, lastTurnFor } from "./turnDuration";
 import { discoverFiles, discoverFilesWithProjectCatalog } from "./discover";
 import { describeFile } from "./describe";
-import { durableServiceTierIndexForPaths, entryEffort, entryEffortResult, entryServiceTier } from "./effort";
+import { durableServiceTierIndexForPaths, entryEffort, entryServiceTier } from "./effort";
+import { bindScannerCaches } from "./fileIdentity";
 import { linkEntries } from "./links";
-import { entryModelsResult } from "./model";
 import { agentProcesses, outputHolders, resourceAgentProcesses, resourceOutputHolders } from "./process";
-import { goalFor, planFor } from "./plan";
 import { pendingQuestionFor } from "./questions";
-import { pendingWakeupFor } from "./wakeup";
 import { assignTranscriptPids, assignTranscriptPidsAsync } from "./transcripts";
 import { scanRootEntries } from "./roots";
+import { hydrateTranscriptFacts } from "./transcriptFacts";
 import { createTranscriptPathCanonicalizer } from "./transcriptIdentity";
 import { observeCodexSubagentTranscripts } from "../runtime/codexSubagentDetection";
 import { machineCpuPressurePollMs } from "../runtime/cpuPressure";
@@ -245,6 +240,7 @@ function refreshEntryIdentity(entry: FileEntry): boolean {
     return false;
   }
   if (!stat.isFile()) return false;
+  if (!entry.path.includes(`${path.sep}subagents${path.sep}`)) bindScannerCaches(entry.path, stat);
   if (stat.size === entry.size && stat.mtimeMs / 1000 === entry.mtime) return true;
   const root = path.resolve(entry.path.slice(0, -entry.name.length));
   const current = describeFile(entry.root, root, entry.path, stat);
@@ -364,44 +360,11 @@ async function listFilesInternal(
   const durableTiers = await durableServiceTierIndexForPaths(entries.map(entry => entry.path));
   const invalidTails = new Set<string>();
   const hydrateEntry = (entry: FileEntry) => {
-    const verdict = activityVerdict(entry.root, entry.path, entry.mtime, entry.size);
-    entry.activity = verdict.state;
-    entry.activityReason = verdict.reason;
-    entry.derivationComplete = verdict.complete;
+    hydrateTranscriptFacts(entry);
     if (entry.engine === "opencode") return;
-    if (entry.path.endsWith(".jsonl") && (entry.engine === "claude" || entry.engine === "codex" || entry.engine === "openclaw" || entry.engine === "copilot" || entry.engine === "antigravity")) {
-      const authoritative = transcriptTurnResult(entry.path, entry.size, entry.mtime * 1000, entry.engine);
-      entry.derivationComplete &&= authoritative.complete;
-      if (authoritative.complete) {
-        entry.authoritativeTurn = authoritative.turn;
-        entry.recoveryReleased = authoritative.recoveryReleased;
-      }
-    }
-    const models = entryModelsResult(entry);
-    entry.model = models.value.display;
-    entry.launchModel = models.value.launch;
-    entry.derivationComplete &&= models.complete;
-    const effort = entryEffortResult(entry);
-    entry.effort = effort.value;
     // Derive this while the shared transcript tail is resident; a second full
     // pass would reread every tail once the bounded cache holds fewer entries.
     entryServiceTier(entry, durableTiers);
-    entry.derivationComplete &&= effort.complete;
-    entry.plan = planFor(entry);
-    entry.goal = goalFor(entry);
-    entry.ctx = ctxFor(entry);
-    entry.lastTurn = lastTurnFor(entry);
-    if (entry.engine === "claude" || entry.engine === "codex") {
-      const tail = tailRecordsResult(entry.path, entry.size, entry.mtime * 1000);
-      if (tail.complete) {
-        const facts = activityFactsFromRecords(tail.records);
-        facts.turnBoundaryVerified = !tail.prefixTruncated || facts.turnBoundaryFound === true;
-        entry.agentActivity = facts;
-      } else entry.agentActivity = { lastRecordAt: null, turnBoundaryVerified: false };
-    }
-    entry.lastAssistantMessageAt = lastAssistantMessageAtFor(entry);
-    entry.lastAgentWorkAt = lastAgentWorkAtFor(entry);
-    entry.pendingWakeup = pendingWakeupFor(entry);
     pendingQuestionFor(entry);
   };
   await forEachEntryYielding(entries, (entry) => {

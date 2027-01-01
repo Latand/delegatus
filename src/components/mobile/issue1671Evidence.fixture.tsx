@@ -1894,6 +1894,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (LAUNCH_SCENE && url.pathname === "/api/accounts") return json({ claude: { active: "main", accounts: [] } });
   if (LAUNCH_SCENE && url.pathname === "/api/roles") return json({}, 404);
+  if (url.pathname === "/api/conversations/entry") {
+    const file = [...(KANBAN || OVERVIEW_SCENE ? kanbanFiles : files), ...(fmTarget ? [fmTarget] : [])]
+      .find((entry) => entry.conversationId === url.searchParams.get("conversationId") || entry.path === url.searchParams.get("path"));
+    return file ? json({ file }) : json({}, 404);
+  }
   if (url.pathname === "/api/files" && OVERVIEW_SCENE) {
     return json({
       files: kanbanFiles, projectCatalog: [...Object.values(OVERVIEW_KEYS), ...Object.keys(SHEET_NAMES)].map((project) => ({ project, ...(SHEET_SCENE ? { displayName: OVERVIEW_NAMES[project] ?? SHEET_NAMES[project] } : {}), conversations: kanbanFiles.filter((entry) => entry.project === project).length, smt: now - 20 })),

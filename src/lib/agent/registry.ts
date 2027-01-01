@@ -8612,6 +8612,11 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** Every id that resolves to this conversation, its canonical id included. */
+  conversationIdsOf(id: string): string[] {
+    return [...this.workerConversationAliases([id]).keys()];
+  }
+
   /** Latest launch directories for worker counting, without registry inventory. */
   workerSeatContexts(ids: readonly string[]): Map<string, { conversationId: string; directories: string[] }> {
     if (this.sqliteStore && (this.sqliteMode === "sqlite" || this.sqliteMode === "read")) return this.sqliteStore.workerSeatContexts(ids);
@@ -13196,6 +13201,65 @@ export class AgentRegistry {
     }, options);
   }
 
+  /** A former path identifies an owner. Only that owner's current published
+      generation can supply bytes. Never enumerate the registry on a cold miss. */
+  conversationEntry(reference: { conversationId: string } | { path: string }) {
+    return this.readKeyed(file => {
+      const canonical = (id: ViewerConversationId) => {
+        const seen = new Set<string>();
+        while (file.conversationAliases[id]) {
+          if (seen.has(id) || seen.size >= 64) throw new RegistryReadError("conversation alias unavailable");
+          seen.add(id);
+          id = file.conversationAliases[id]!;
+        }
+        return id;
+      };
+      const indexed = registryHasPathIndex(file) && this.sqliteStore?.conversationPathsReady();
+      const owner = (path: string) => {
+        if (!indexed) throw new RegistryReadError("conversation paths unavailable");
+        const ids = new Set(registryConversationsForPath(file, path).map(row => canonical(row.id)));
+        if (ids.size > 1) throw new RegistryReadError("ambiguous conversation path");
+        return ids.values().next().value;
+      };
+      // Resolve the retained launch route and its aliases in the same read as
+      // the generation. The second entry read also rechecks the receipt.
+      let id: ViewerConversationId | undefined;
+      if ("path" in reference) id = owner(reference.path);
+      else if (reference.conversationId.startsWith("spawn:")) {
+        const receipt = file.receipts[reference.conversationId.slice(6)];
+        if (!receipt?.conversationId) return { kind: "missing" as const };
+        id = canonical(receipt.conversationId);
+      } else id = canonical(reference.conversationId as ViewerConversationId);
+      const fence = identityMaterializationFence(file);
+      if (!id && "path" in reference) return { kind: "legacy" as const, path: reference.path, allowed: fence.allowsPath(reference.path) };
+      if (!id) throw new RegistryReadError("conversation id unavailable");
+      const row = file.conversations[id];
+      if (!row) {
+        if ("path" in reference) throw new RegistryReadError("missing conversation owner");
+        // A launch owns its id before the conversation it creates is recorded.
+        const launch = Object.values(registryRowsMatching(file, "receipts", "conversationId", [id]))
+          .find(receipt => receipt.state !== "failed" && receipt.state !== "conflicted");
+        return launch ? { kind: "pending" as const, id, ownership: null, profile: clone(launch.launchProfile) } : { kind: "missing" as const };
+      }
+      const generation = row.generations.findLast(item => !row.abandonedContinuityPaths.includes(item.path) && fence.allowsPath(item.path));
+      if (generation && indexed && owner(generation.path) !== id) throw new RegistryReadError("conversation owner changed");
+      const profile = (generation ?? row.generations.at(-1))?.launchProfile ?? null;
+      const known = { id, ownership: row.projectOwnership ?? null, profile };
+      if (!generation) return clone({ kind: "pending" as const, ...known });
+      const recorded = file.entries[sessionKeyId({ engine: row.engine, sessionId: generation.id })];
+      const entry = recorded?.artifactPath === generation.path && !row.supersededBy ? recorded : undefined;
+      const process = entry && entry.status !== "dead" ? entry.structuredHost?.process ?? entry.paneAgent : null;
+      return clone({ kind: "ready" as const, ...known, path: generation.path, nativeId: generation.id,
+        generation: row.generations.indexOf(generation) + 1, engine: row.engine,
+        aliases: [...conversationIdsResolvingTo(file, id)],
+        paths: [...row.generations.map(item => item.path), ...row.continuityPaths],
+        pid: process && processIdentityStatus(process) === "alive" ? process.pid : null,
+        diedAt: entry?.status === "dead" ? entry.updatedAt : null,
+        permission: entry?.status !== "dead" ? entry?.structuredHost?.pendingPermissions?.[0] ?? null : null,
+        memory: entry?.structuredHost?.memory ?? null });
+    }, { skipColdKeyInitialization: true });
+  }
+
   /** One request's aliases, conversation and staged-path receipts, under the
       same keyed read transaction. No lookup or lazy registry row escapes it. */
   sessionTarget(
@@ -16395,14 +16459,22 @@ export async function readAgentSessionTarget(
   fallbackPath: string,
   signal?: AbortSignal,
 ): Promise<{ path: string; unavailable: boolean }> {
-  return waitForStateLock("registry.session.read", () => {
+  return readSessionRegistry("registry.session.read", registry => registry.sessionTarget(conversationId, fallbackPath,
+    { skipColdKeyInitialization: true }), signal);
+}
+
+export function readConversationEntry(reference: { conversationId: string } | { path: string }, signal: AbortSignal) {
+  return readSessionRegistry("conversation.entry", registry => registry.conversationEntry(reference), signal);
+}
+
+function readSessionRegistry<T>(label: string, read: (registry: AgentRegistry) => T, signal?: AbortSignal): Promise<T> {
+  return waitForStateLock(label, () => {
     const registry = stateLockAttempt("registry.session.open", () => {
       registryProcessState.__llvAgentRegistry ??= withViewerOperation("registry.prepare", () => performanceSpans.sync("registry.prepare.open", () =>
         new AgentRegistry(undefined, undefined, undefined, { resolveBackendIdentity: true, deferColdKeyInitialization: true })));
       return registryProcessState.__llvAgentRegistry;
     });
-    return stateLockAttempt("registry.session.read", () => registry.sessionTarget(conversationId, fallbackPath,
-      { skipColdKeyInitialization: true }));
+    return stateLockAttempt(label, () => read(registry));
   }, { signal });
 }
 

@@ -1,9 +1,12 @@
+import type { Stats } from "node:fs";
 import fs from "node:fs/promises";
 
 import { MAX_CHUNK, pathAllowed } from "@/lib/scanner/roots";
 import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 import { readOpenCodeSnapshot } from "@/lib/scanner/opencodeSessions";
 import type { LogChunk } from "@/lib/types";
+
+export type VerifyLogFile = (pathname: string, stat: Stats, before: Stats) => Promise<boolean>;
 
 const NEWLINE = 0x0a;
 
@@ -116,7 +119,7 @@ async function readUtf8Slice(fh: fs.FileHandle, from: number, to: number): Promi
 /** Backward history uses the same byte boundaries as forward polls. `offset`
     and `start` both name the next `before` cursor, including any character
     excluded at this page's leading edge. */
-export async function readHistoryChunk(pathname: string, beforeInput: number, bytes = MAX_CHUNK, allowed: (pathname: string) => boolean = pathAllowed, revision?: string): Promise<LogChunk | null> {
+export async function readHistoryChunk(pathname: string, beforeInput: number, bytes = MAX_CHUNK, allowed: (pathname: string) => boolean = pathAllowed, revision?: string, verifyFile?: VerifyLogFile): Promise<LogChunk | null> {
   if (openCodeSessionId(pathname)) {
     const snapshot = allowed(pathname) ? await readOpenCodeSnapshot(pathname) : null;
     if (!snapshot || (revision !== undefined && snapshot.revision !== revision)) return null;
@@ -137,6 +140,7 @@ export async function readHistoryChunk(pathname: string, beforeInput: number, by
   const fh = await fs.open(pathname, "r");
   try {
     const slice = await readUtf8Slice(fh, from, before);
+    if (verifyFile && !await verifyFile(pathname, await fh.stat(), stat)) return null;
     if (!slice.data) return { offset: before, start: before, size, data: "" };
     return { offset: slice.start, start: slice.start, size, data: slice.data };
   } finally {
@@ -163,7 +167,7 @@ export async function readHistoryChunk(pathname: string, beforeInput: number, by
  * any jump; only a subscriber on a record boundary with ordinary records
  * behind it is jumped to the live window, as before.
  */
-export async function readTailChunk(pathname: string, offsetInput: number, budget = MAX_CHUNK, allowed: (pathname: string) => boolean = pathAllowed, revision?: string): Promise<LogChunk | null> {
+export async function readTailChunk(pathname: string, offsetInput: number, budget = MAX_CHUNK, allowed: (pathname: string) => boolean = pathAllowed, revision?: string, verifyFile?: VerifyLogFile): Promise<LogChunk | null> {
   if (openCodeSessionId(pathname)) {
     const snapshot = allowed(pathname) ? await readOpenCodeSnapshot(pathname) : null;
     if (!snapshot) return null;
@@ -187,7 +191,7 @@ export async function readTailChunk(pathname: string, offsetInput: number, budge
   if (offset > size) offset = 0;
 
   let want = Math.min(MAX_CHUNK, Math.max(0, budget), Math.max(0, size - offset));
-  if (want === 0) return { offset, start: offset, size, data: "" };
+  if (want === 0) return verifyFile && !await verifyFile(pathname, stat, stat) ? null : { offset, start: offset, size, data: "" };
 
   const fh = await fs.open(pathname, "r");
   try {
@@ -211,6 +215,7 @@ export async function readTailChunk(pathname: string, offsetInput: number, budge
       }
     }
     const slice = await readUtf8Slice(fh, offset, offset + want);
+    if (verifyFile && !await verifyFile(pathname, await fh.stat(), stat)) return null;
     return {
       offset: slice.end,
       start: slice.start,

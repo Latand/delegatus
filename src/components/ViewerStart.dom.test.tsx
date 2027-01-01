@@ -90,3 +90,25 @@ test.each(["pending", "visible", "reach", "wrong stamp", "missing stamp"])("a ph
     host.remove();
   }
 });
+
+test.each(["board", "conversation"])("the shell starts identity discovery only for the project board (%s)", async mode => {
+  const project = `dir-${"a".repeat(32)}`;
+  dom.localStorage.setItem("llvProject", project);
+  dom.location.hash = mode === "board" ? "#p=" + project : "#c=other";
+  confirm(owner);
+  const reads: string[] = [];
+  answer = async url => {
+    if (url.startsWith("/api/orchestrator/seat?")) reads.push(url);
+    return new Response(null, { status: 404 });
+  };
+  const host = dom.document.createElement("div");
+  const root = createRoot(host as unknown as HTMLElement);
+  try {
+    flushSync(() => root.render(<ViewerStart />));
+    expect(reads).toEqual(mode === "board" ? [`/api/orchestrator/seat?project=${project}&view=identity`] : []);
+  } finally {
+    flushSync(() => root.unmount());
+    dom.localStorage.removeItem("llvProject");
+    dom.location.hash = "#p=atlas";
+  }
+});

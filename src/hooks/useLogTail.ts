@@ -89,6 +89,13 @@ function writeTailCache(path: string, snapshot: TailSnapshot): void {
   }
 }
 
+/** Drops what this browser kept of one transcript, for a reader who may no
+    longer read it. */
+export function forgetLogTail(path: string): void {
+  tailCache.delete(path);
+  forgetTailSnapshot(path);
+}
+
 export interface LogTailState {
   lines: string[];
   /** Absolute index of `lines[0]` in the tail stream: grows as the cap trims
@@ -250,8 +257,7 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
   const discardRestored = (target: string) => {
     const end = winRef.current.start + winRef.current.lines.length;
     anchorRef.current = "";
-    tailCache.delete(target);
-    forgetTailSnapshot(target);
+    forgetLogTail(target);
     rebaseRef.current = end;
     updateWin(target, { lines: [], start: end });
     offsetRef.current = 0;
@@ -262,10 +268,7 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
   };
 
   const clear = useCallback(() => {
-    if (path) {
-      tailCache.delete(path);
-      forgetTailSnapshot(path);
-    }
+    if (path) forgetLogTail(path);
     updateWin(path, { lines: [], start: 0 });
     resetWindow(path);
   }, [path]);
@@ -289,6 +292,13 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
     hasMoreRef.current = cached?.hasMore ?? false;
     sizeRef.current = cached?.size ?? file?.size ?? 0;
     tickTimeRef.current = cached?.tickTime ?? null;
+    /* Another pane on this transcript can store its tail between the render
+       above and this effect: a seat moving onto the loaded board does. The
+       replay of those rows appends none, so they are shown here. */
+    if (cached && path) {
+      setView((prev) => (prev.path !== path || prev.win === cached.win ? prev
+        : { ...prev, win: cached.win, size: cached.size, hasMore: cached.hasMore, tickTime: cached.tickTime, loading: false }));
+    }
   }, [path]);
 
   /* Forward polling rides the shared log bus: one batched request per tick

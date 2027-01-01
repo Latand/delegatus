@@ -97,3 +97,67 @@ if (prefix && isMainThread) {
   try { fs.writeFileSync(`${prefix}.pid`, String(process.pid)); } catch { /* the gate reads a missing pid as no probe */ }
   setTimeout(tick, INTERVAL_MS).unref();
 }
+
+/* The seat-open case counts every board build this server is asked for and every
+   one it starts. A build enters the queue on its way to the worker, so attempts
+   are counted at the queue's door, where one that is refused, expires or throws
+   still counts. The projection reports each start itself, because a build in the
+   server's own process never enters the queue. Both are booked to the request
+   that asked, or to the server's own schedule. With "hold" a first job keeps the
+   queue busy, and no board can be built. */
+if (prefix && isMainThread && process.env.LLV_CANDIDATE_SEAT_OPEN) {
+  const { AsyncLocalStorage } = await import("node:async_hooks");
+  const http = await import("node:http");
+  const asking = new AsyncLocalStorage<string>();
+  const emit = http.Server.prototype.emit;
+  http.Server.prototype.emit = function (this: import("node:http").Server, event: string | symbol, ...args: unknown[]) {
+    const url = event === "request" ? (args[0] as { url?: string }).url ?? "" : null;
+    const send = () => Reflect.apply(emit, this, [event, ...args]) as boolean;
+    return url === null ? send() : asking.run(url.split("?")[0]!, send);
+  } as typeof emit;
+  const askedBy: Record<string, number> = {};
+  const startedBy: Record<string, number> = {};
+  const { createFilesProjectionQueue } = await import("../app/api/files/projectionQueue");
+  const shared = globalThis as typeof globalThis & {
+    __llvFilesProjectionQueue?: ReturnType<typeof createFilesProjectionQueue>;
+    __llvFilesProjectionWorkerTail?: Promise<void>;
+    __llvFilesBuildStarted?: (kind: "inline" | "worker") => void;
+  };
+  let attempts = 0;
+  const begun = { inline: 0, worker: 0 };
+  const queue = shared.__llvFilesProjectionQueue = createFilesProjectionQueue({
+    maxDepth: 16, maxWaitMs: 30000,
+    tail: { get: () => shared.__llvFilesProjectionWorkerTail, set: value => { shared.__llvFilesProjectionWorkerTail = value; } },
+  });
+  const flush = () => {
+    const { waiting, started, refused, expired } = queue.diagnostics();
+    fs.writeFileSync(prefix + ".board.tmp", JSON.stringify({ attempts, waiting, started, refused, expired, ...begun, askedBy, startedBy }));
+    fs.renameSync(prefix + ".board.tmp", prefix + ".board");
+  };
+  const book = (ledger: Record<string, number>, kind = "") => {
+    const origin = (asking.getStore() ?? "schedule") + kind;
+    ledger[origin] = (ledger[origin] ?? 0) + 1;
+  };
+  shared.__llvFilesBuildStarted = kind => {
+    begun[kind] += 1;
+    book(startedBy, " " + kind);
+    flush();
+  };
+  const run = queue.run.bind(queue);
+  queue.run = build => {
+    attempts += 1;
+    book(askedBy);
+    const pending = run(build);
+    flush();
+    return pending.finally(flush);
+  };
+  if (process.env.LLV_CANDIDATE_SEAT_OPEN === "hold") {
+    void queue.run(async () => {
+      flush();
+      const until = performance.now() + 240000;
+      while (!fs.existsSync(prefix + ".release") && performance.now() < until) await Bun.sleep(50);
+      return { timing: "sentinel" };
+    });
+  }
+  flush();
+}

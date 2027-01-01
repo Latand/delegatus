@@ -1,10 +1,12 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { useEffect, useMemo, useState } from "react";
 
 import { emptyStore } from "@/components/runtime/runtimeModel";
+import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
+import type { BoardProjectStateV1 } from "@/lib/view/types";
 import type { FileEntry } from "@/lib/types";
 
 /*
@@ -50,7 +52,7 @@ const G = globalThis as Record<string, unknown>;
 });
 
 const jsonResponse = (body: unknown, status = 200) => ({
-  ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body),
+  ok: status < 400, status, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body),
 });
 const negotiation = {
   dirs: ["/repo"], cwd: "/repo", spawnTransport: "structured",
@@ -60,6 +62,9 @@ const negotiation = {
   },
 };
 const { resetOrchestratorSeatCacheForTests } = await import("@/components/orchestrator/useOrchestratorSeat");
+const { resetConversationEntriesForTests } = await import("@/components/orchestrator/useSeatFile");
+/** The seat's conversation as its own route answers: a status while there is no transcript to read. */
+let entryAnswer: (conversationId: string) => FileEntry | number = () => 404;
 let rotateSeat: (() => void) | null = null;
 let seatBody: unknown = { exists: false, seat: null, pending: null };
 const OVERRIDES: Record<string, unknown> = {
@@ -78,7 +83,8 @@ const OVERRIDES: Record<string, unknown> = {
   requestAnimationFrame: (cb: (t: number) => void) => setTimeout(() => cb(0), 0) as unknown as number,
   cancelAnimationFrame: (id: number) => clearTimeout(id),
   ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
-  IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } },
+  // The focused pane is visible, so its real log subscription must run.
+  IntersectionObserver: undefined,
   fetch: (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     if (url === "/api/orchestrator/rotate" && init?.method === "POST") {
@@ -87,10 +93,11 @@ const OVERRIDES: Record<string, unknown> = {
     }
     if (url.startsWith("/api/orchestrator/seat")) return jsonResponse(seatBody);
     if (url.startsWith("/api/board")) {
-      return jsonResponse({ board: {
-        schemaVersion: 1, revision: 1, updatedAt: new Date(0).toISOString(), pathAliases: {}, explicitManual: [],
-        prefs: { manual: [], hidden: [], expanded: [], favorites: [], foldedEngineChildIds: [], expandedEngineTrayParentIds: [], viewMode: null, taskPanelOpen: false, seenAt: {} },
-      } });
+      if (init?.method === "PATCH") {
+        const { mutations } = JSON.parse(String(init.body)) as { mutations?: BoardMutationV1[] };
+        board = { ...applyBoardMutations(board, mutations ?? []), revision: board.revision + 1 };
+      }
+      return jsonResponse({ board });
     }
     if (url === "/api/spawn" && init?.method === "POST") {
       return jsonResponse({
@@ -101,6 +108,19 @@ const OVERRIDES: Record<string, unknown> = {
     if (url.startsWith("/api/spawn?")) return jsonResponse(negotiation);
     if (url === "/api/accounts") return jsonResponse({ claude: { active: "main", accounts: [] } });
     if (url === "/api/roles") return jsonResponse({}, 404);
+    if (url === "/api/logs" && init?.body) {
+      const { reqs } = JSON.parse(String(init.body)) as { reqs: { path: string; id: string; offset: number }[] };
+      const message = JSON.stringify({ type: "assistant", timestamp: "2026-11-01T10:00:00.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Successor is ready." }] } }) + "\n";
+      return jsonResponse({ chunks: Object.fromEntries(reqs.map(({ id, path, offset }) => {
+        const data = path === NEW_PATH && !offset ? message : "";
+        return [id, { start: offset, data, size: offset + data.length, offset: offset + data.length }];
+      })) });
+    }
+    if (url.startsWith("/api/conversations/entry?")) {
+      const answer = entryAnswer(new URL(url, "http://localhost").searchParams.get("conversationId") ?? "");
+      return typeof answer === "number" ? jsonResponse({ error: "refused" }, answer) : jsonResponse({ file: answer, attention: { complete: true } });
+    }
     if (url.startsWith("/api/conversations")) return jsonResponse({ items: [], nextCursor: null });
     if (url.startsWith("/api/limits")) return jsonResponse({}, 503);
     return jsonResponse({});
@@ -130,8 +150,7 @@ afterAll(async () => {
   mock.module("@/hooks/useFiles", () => actualFiles);
 });
 
-const PROJECT = "atlas";
-const PREVIOUS_QUESTION = "Which format?";
+const PROJECT = `repo-${"a".repeat(32)}`;
 const DRAFT = "launch-focus-draft";
 const LAUNCH_ID = "launch-2410";
 const NEW_CONVERSATION = "conversation_new_agent";
@@ -155,7 +174,7 @@ const previous = entry({
   lastTurn: { startedAt: (NOW - 900) * 1_000, endedAt: null },
   pendingQuestion: {
     kind: "question", toolUseId: "toolu-format", transcriptPath: "/repo/sessions/previous.jsonl", pid: 4_402,     askedAt: new Date((NOW - 540) * 1_000).toISOString(),
-    questions: [{ question: PREVIOUS_QUESTION, header: "Format", multiSelect: false, options: [] }],
+    questions: [{ question: "Which format?", header: "Format", multiSelect: false, options: [] }],
   },
 } as unknown as Partial<FileEntry> & { path: string });
 const scanned = entry({
@@ -193,10 +212,18 @@ function Host() {
 }
 
 let roots: Root[] = [];
+let board: BoardProjectStateV1;
 beforeEach(() => {
+  // Acknowledge the mutations so reconciliation can settle and React can mount the deferred reader.
+  board = {
+    schemaVersion: 1, revision: 1, updatedAt: new Date(0).toISOString(), pathAliases: {}, explicitManual: [],
+    prefs: { manual: [], hidden: [], expanded: [], favorites: [], foldedEngineChildIds: [], expandedEngineTrayParentIds: [], viewMode: null, taskPanelOpen: false, seenAt: {} },
+  };
   roots = [];
   initialFiles = [previous];
   resetOrchestratorSeatCacheForTests();
+  resetConversationEntriesForTests();
+  entryAnswer = (id) => id === previous.conversationId ? previous : 409;
   rotateSeat = null;
   seatBody = { exists: false, seat: null, pending: null };
   overlayListeners.clear();
@@ -210,8 +237,8 @@ afterEach(async () => { for (const root of roots) flushSync(() => root.unmount()
 
 const q = (root: HTMLElement, selector: string) => root.querySelector(selector) as unknown as HTMLElement | null;
 
-/** The title the phone's conversation screen names, from the pane it mounts. */
-const paneText = (root: HTMLElement) => q(root, '[data-testid="mobile-focused-pane"]')?.textContent ?? "";
+/** The conversation the phone's bar names. */
+const shownTitle = (root: HTMLElement) => q(root, "[data-mobile2-title-text]")?.textContent ?? "";
 
 async function launchFromDraft(): Promise<HTMLElement> {
   dom.sessionStorage.setItem(`llvDrafts:${PROJECT}`, JSON.stringify([DRAFT]));
@@ -240,8 +267,8 @@ test("launching from the draft screen lands on the new agent, never the previous
   /* The draft screen became the conversation: one entry over the board, not
      the conversation pushed over a draft that stays underneath it. */
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: `spawn:${LAUNCH_ID}` }]);
-  expect(q(host, '[data-testid="mobile-focused-pane"]')).not.toBeNull();
-  expect(paneText(host)).not.toContain(PREVIOUS_QUESTION);
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
+  expect(shownTitle(host)).not.toBe(previous.title);
 });
 
 test("the screen follows the conversation when the scanned transcript replaces the provisional card", async () => {
@@ -253,7 +280,7 @@ test("the screen follows the conversation when the scanned transcript replaces t
   flushSync(() => setScanned([previous, scanned]));
   await settle();
 
-  expect(paneText(host)).not.toContain(PREVIOUS_QUESTION);
+  expect(shownTitle(host)).not.toBe(previous.title);
   expect(host.textContent).toContain("The new agent");
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: NEW_PATH });
 });
@@ -278,41 +305,46 @@ test("opening a provisional seat without a draft retains its identity across a s
   roots.push(root);
   flushSync(() => root.render(<Host />));
   const host = container as unknown as HTMLElement;
-  expect(await waitFor(() => q(host, '[data-mobile2-seat-open]') !== null)).toBe(true);
+  expect(await waitFor(() => q(host, '[data-mobile2-seat-tap="conversation"] [data-mobile2-seat-open]') !== null)).toBe(true);
   const row = q(host, '[data-mobile2-seat-open]')!;
   flushSync(() => row.click());
   await settle();
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: provisional.path });
-  expect(host.textContent).toContain("The new seat");
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
   const frames: string[] = [];
-  const observer = new dom.MutationObserver(() => frames.push(paneText(host)));
+  const observer = new dom.MutationObserver(() => frames.push(shownTitle(host)));
   observer.observe(container, { childList: true, subtree: true, characterData: true });
   // The placeholder can disappear one scan before its same-ID transcript arrives.
   flushSync(() => setScanned([previous]));
   await settle();
-  expect(paneText(host)).not.toContain(PREVIOUS_QUESTION);
-  expect(host.textContent).toContain("The new seat");
+  expect(shownTitle(host)).not.toBe(previous.title);
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
+  entryAnswer = () => scanned;
   flushSync(() => setScanned([{ ...previous, mtime: NOW + 100 }, scanned]));
   await settle();
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: NEW_PATH }]);
-  expect(host.textContent).toContain("The new agent");
-  expect(frames.some((frame) => frame.includes(PREVIOUS_QUESTION))).toBe(false);
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
+  expect(frames.includes(previous.title)).toBe(false);
   observer.disconnect();
   // A later deliberate choice is authoritative even while seat polling continues.
   flushSync(() => getMobileNav().replace({ kind: "chat", id: previous.path }));
   await settle();
-  expect(paneText(host)).toContain(PREVIOUS_QUESTION);
+  expect(shownTitle(host)).toBe(previous.title);
   flushSync(() => setScanned([{ ...previous, mtime: NOW + 200 }, { ...scanned }]));
   await settle();
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: previous.path });
 });
 
 
-test("rotation from the conversation menu replaces navigation once and follows the successor without a predecessor frame", async () => {
+for (const held of [true, false]) test(`rotation from the conversation menu replaces navigation once with a ${held ? "held" : "provisional"} board`, async () => {
   const seat = (file: FileEntry) => ({ exists: true, pending: null, seat: { project: PROJECT, seatEpoch: file === previous ? 1 : 2, conversationId: file.conversationId, path: file.path, state: "active", mandate: "Run the board", promptVersion: 44, designatedAt: new Date().toISOString(), intent: { launchId: file === previous ? null : LAUNCH_ID, clientRequestId: "rotation-menu-fixture", mode: "spawn" } } });
   seatBody = seat(previous);
   const provisional = entry({ path: `spawn:${LAUNCH_ID}`, title: "The rotated seat", conversationId: NEW_CONVERSATION });
-  rotateSeat = () => { seatBody = seat(provisional); flushSync(() => setScanned([previous, provisional])); };
+  rotateSeat = () => {
+    seatBody = seat(held ? scanned : provisional);
+    if (held) entryAnswer = id => id === NEW_CONVERSATION ? scanned : previous;
+    else flushSync(() => setScanned([previous, provisional]));
+  };
   getMobileNav().push({ kind: "chat", id: previous.path });
   const container = dom.document.createElement("div"); dom.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element); roots.push(root);
@@ -325,24 +357,137 @@ test("rotation from the conversation menu replaces navigation once and follows t
   await click('[data-mobile2-open="menu"]');
   await click('[data-testid="mobile-menu-seat"]');
   await click('[data-orchestrator-rotate]');
+  using replace = spyOn(getMobileNav(), "replace");
   await click('[data-orchestrator-confirm]');
-  expect(await waitFor(() => host.textContent?.includes("The rotated seat") ?? false)).toBe(true);
-  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: provisional.path }]);
+  const target = held ? NEW_PATH : provisional.path;
+  expect(await waitFor(() => (topScreen(getMobileNav().getState()) as { id?: string }).id === target)).toBe(true);
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: target }]);
+  if (held) expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]')?.textContent?.includes("Successor is ready.") === true)).toBe(true);
+  expect(replace.mock.calls.map(([screen]) => screen)).toEqual([{ kind: "chat", id: target }]);
   const frames: string[] = [];
-  const observer = new dom.MutationObserver(() => frames.push(paneText(host)));
+  const observer = new dom.MutationObserver(() => frames.push(shownTitle(host)));
   observer.observe(container, { childList: true, subtree: true, characterData: true });
+  entryAnswer = () => scanned;
   flushSync(() => setScanned([{ ...previous, mtime: NOW + 100 }, scanned]));
   await settle();
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: NEW_PATH }]);
-  expect(host.textContent).toContain("The new agent");
-  expect(frames.some((frame) => frame.includes(PREVIOUS_QUESTION))).toBe(false);
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
+  expect(frames.includes(previous.title)).toBe(false);
+  if (held) expect(replace).toHaveBeenCalledTimes(1);
   observer.disconnect();
   flushSync(() => root.unmount()); roots = [];
   initialFiles = [previous, scanned];
   const reopened = createRoot(container as unknown as Element); roots.push(reopened);
   flushSync(() => reopened.render(<Host />)); await settle();
-  expect(host.textContent).toContain("The new agent");
-  expect(paneText(host)).not.toContain(PREVIOUS_QUESTION);
+  expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: NEW_PATH });
+  expect(shownTitle(host)).not.toBe(previous.title);
   await click('[data-mobile2-back]');
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "board" });
+});
+
+
+/* The seat's own reads, on the phone's open chat. */
+const SEAT = "conversation_seat";
+const SEAT_PATH = "/repo/sessions/seat.jsonl";
+const seatConversation = entry({ path: SEAT_PATH, title: "Quarterly plans", conversationId: SEAT, generation: 1, mtime: NOW - 864_000 } as Partial<FileEntry> & { path: string });
+const seatRecord = () => ({ exists: true, pending: null, seat: { project: PROJECT, seatEpoch: 1, conversationId: SEAT, path: SEAT_PATH, state: "active",
+  mandate: "Run the board", promptVersion: 44, designatedAt: new Date().toISOString(), intent: { launchId: null, clientRequestId: "seat-chat-fixture", mode: "spawn" } } });
+async function openSeatChat(): Promise<HTMLElement> {
+  seatBody = seatRecord();
+  entryAnswer = () => seatConversation;
+  const container = dom.document.createElement("div");
+  dom.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  roots.push(root);
+  flushSync(() => root.render(<Host />));
+  const host = container as unknown as HTMLElement;
+  expect(await waitFor(() => q(host, '[data-mobile2-seat-tap="conversation"] [data-mobile2-seat-open]') !== null)).toBe(true);
+  flushSync(() => q(host, "[data-mobile2-seat-open]")!.click());
+  await settle();
+  expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: SEAT_PATH });
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"] textarea') !== null)).toBe(true);
+  return host;
+}
+const write = (host: HTMLElement, text: string) => {
+  const textarea = q(host, "textarea") as unknown as HTMLTextAreaElement;
+  const propsKey = Object.keys(textarea).find((key) => key.startsWith("__reactProps$"))!;
+  flushSync(() => (textarea as unknown as Record<string, { onChange: (event: unknown) => void }>)[propsKey]!.onChange({ target: { value: text } }));
+};
+const draft = (host: HTMLElement) => (q(host, "textarea") as unknown as HTMLTextAreaElement | null)?.value ?? null;
+
+for (const stay of [true, false]) test(`rotation elsewhere ${stay ? "moves the open seat" : "keeps a deliberate sibling selection"} before a new catalog row`, async () => {
+  const host = await openSeatChat();
+  if (!stay) flushSync(() => getMobileNav().replace({ kind: "chat", id: previous.path }));
+  seatBody = { ...seatRecord(), seat: { ...seatRecord().seat, seatEpoch: 2, conversationId: NEW_CONVERSATION,
+    predecessorConversationId: SEAT, path: NEW_PATH } };
+  let successorRead = false;
+  entryAnswer = id => {
+    if (id !== NEW_CONVERSATION) return seatConversation;
+    successorRead = true;
+    return scanned;
+  };
+  dom.document.dispatchEvent(new dom.Event("visibilitychange"));
+  expect(await waitFor(() => successorRead)).toBe(true);
+  await settle();
+  if (stay) {
+    expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]')?.textContent?.includes("Successor is ready.") === true)).toBe(true);
+    expect(host.innerHTML).not.toContain(seatConversation.title);
+  } else expect(shownTitle(host)).toBe(previous.title);
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: stay ? NEW_PATH : previous.path }]);
+});
+
+test("the open seat chat goes on at the seat's new path, with its draft, while a sibling is live on the board", async () => {
+  const host = await openSeatChat();
+  write(host, "Half a thought");
+  const frames: string[] = [];
+  const observer = new dom.MutationObserver(() => frames.push(shownTitle(host)));
+  observer.observe(host as never, { childList: true, subtree: true, characterData: true });
+  const moved = "/repo/sessions/seat-resumed.jsonl";
+  entryAnswer = () => ({ ...seatConversation, path: moved, generation: 2 });
+  // The next poll of the visible chat learns of it. No board row does.
+  expect(await waitFor(() => (topScreen(getMobileNav().getState()) as { id?: string }).id === moved, 8_000)).toBe(true);
+  await settle();
+  observer.disconnect();
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: moved }]);
+  expect(await waitFor(() => draft(host) === "Half a thought")).toBe(true);
+  expect(frames.includes(previous.title)).toBe(false);
+}, 12_000);
+
+test("a refusal empties the open seat chat in place, and another conversation still opens", async () => {
+  const host = await openSeatChat();
+  entryAnswer = () => 403;
+  expect(await waitFor(() => q(host, "[data-seat-not-open]") !== null, 8_000)).toBe(true);
+  expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: SEAT_PATH });
+  expect(host.innerHTML).not.toContain("Quarterly plans");
+  expect(q(host, "textarea")).toBeNull();
+  expect(shownTitle(host)).not.toBe(previous.title);
+  flushSync(() => getMobileNav().replace({ kind: "chat", id: previous.path }));
+  await settle();
+  expect(shownTitle(host)).toBe(previous.title);
+  expect(q(host, "[data-seat-not-open]")).toBeNull();
+}, 12_000);
+
+for (const state of ["revoked", "vacant"]) test(`an identity read of ${state} during a full-status outage retires the composer`, async () => {
+  const host = await openSeatChat();
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname !== "/api/orchestrator/seat") return original(input, init);
+      return url.searchParams.get("view") === "identity"
+        ? Response.json({ project: PROJECT, state, seat: null, pending: null, exists: false })
+        : new Response(null, { status: 503 });
+    }) as typeof fetch;
+    // The failed poll retains the last answer. The next one rediscovers it.
+    for (let tick = 0; tick < 2; tick++) {
+      dom.document.dispatchEvent(new dom.Event("visibilitychange"));
+      await settle();
+    }
+    expect(await waitFor(() => q(host, "[data-seat-not-open]") !== null)).toBe(true);
+    expect(q(host, "textarea")).toBeNull();
+    if (state === "revoked") {
+      expect(q(host, "[data-seat-not-open]")!.textContent).toContain("You no longer have access to this conversation.");
+      expect(host.innerHTML).not.toContain(seatConversation.title);
+    } else expect(q(host, "[data-seat-not-open]")!.getAttribute("data-seat-not-open")).toBe("unavailable");
+  } finally { globalThis.fetch = original; }
 });
