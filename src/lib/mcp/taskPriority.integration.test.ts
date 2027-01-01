@@ -2,8 +2,7 @@ import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 /**
  * Task priority through MCP and HTTP: create_task and update_task take it,
  * list_tasks filters by it and carries it in compact rows only when it is not
- * normal, on the indexed read and the in-memory one alike, and both task tools
- * say when to use each level.
+ * normal, on the indexed read and the in-memory one alike.
  */
 import { expect, test } from "bun:test";
 import fs from "node:fs";
@@ -35,7 +34,6 @@ completeOrchestratorSeatIntent({ project: "priority-project", clientRequestId: "
 const { viewerMcpBindings } = await import("./bindings");
 const { createMcpToolService, createViewerMcpServer, SqliteMcpReceiptStore } = await import("./server");
 const { TASKS_FILE, loadTasks } = await import("@/lib/tasks/store");
-const { renderTaskPriorityRule } = await import("@/lib/tasks/priority");
 const { NextRequest } = await import("next/server");
 const { POST } = await import("@/app/api/tasks/route");
 const { PATCH } = await import("@/app/api/tasks/[id]/route");
@@ -132,15 +130,15 @@ test("the in-memory list filters and answers priority the same way", async () =>
   expect((await list({ priority: "normal" })).map((row) => row.id)).toEqual(["t-normal"]);
 });
 
-test("both task tools say when to use each level, and list_tasks names the filter", async () => {
+test("an update without priority keeps a high or low level, and only normal clears it", async () => {
   const p = await protocol();
   try {
-    const { tools } = await p.client.listTools();
-    const describe = (name: string) => tools.find((tool) => tool.name === name)!;
-    expect(describe("create_task").description).toContain(renderTaskPriorityRule());
-    expect(describe("update_task").description).toContain(renderTaskPriorityRule());
-    const property = (name: string, field: string) => (describe(name).inputSchema.properties as Record<string, { description?: string; enum?: string[] }>)[field];
-    expect(property("create_task", "priority")?.description).toContain("high, normal, low");
-    expect(property("update_task", "priority")?.enum).toEqual(["high", "normal", "low"]);
+    for (const priority of ["high", "low"] as const) {
+      const { task } = await p.call("create_task", withTaskDue({ project: "priority-project", text: `Keep the ${priority} level`, priority }));
+      expect((await p.call("update_task", { taskId: task.id, note: "Waiting for a slot" })).ok).toBe(true);
+      expect(stored(task.id).priority).toBe(priority);
+      expect((await p.call("update_task", { taskId: task.id, priority: "normal" })).ok).toBe(true);
+      expect("priority" in stored(task.id)).toBe(false);
+    }
   } finally { await p.close(); }
 });

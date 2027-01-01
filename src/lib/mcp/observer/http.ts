@@ -265,26 +265,33 @@ function actionAudit({ grant, records }: ManagedCall, name: ActionName, args: Re
       ...(name === "pipeline_action" && { action: safe(args.action) }) } });
 }
 
-function registerActions(server: McpServer, call: ManagedCall, tokenHash: string, service: McpToolService, signal: AbortSignal) {
-  const { grant, store } = call;
-  const actor = { memberId: grant.memberId, grantId: grant.id, action: { tokenHash, resource: grant.resource, clientId: grant.clientId } };
+type ActionAnswer = { isError: boolean; content: Array<{ type: "text"; text: string }> };
+
+/** The act scope's tools as a client lists them. The definition snapshot
+    registers through here too, so it cannot drift from what is served. */
+export function registerActionTools(server: McpServer, run: (name: ActionName, args: Record<string, unknown>) => Promise<ActionAnswer>): void {
   for (const name of Object.keys(ACTIONS) as ActionName[]) {
     const tool = ACTIONS[name];
     server.registerTool(name, { description: tool.description, inputSchema: tool.input, annotations: { readOnlyHint: false } },
-      async (input: unknown) => {
-        const args = input as Record<string, unknown>;
-        let result: Record<string, unknown>;
-        let failed = false;
-        try {
-          result = await callAction(name, args, actor, store, service, signal, testDependencies?.actionPorts);
-        } catch (error) {
-          failed = !(error instanceof ActionRefusal);
-          result = { ok: false, code: error instanceof ActionRefusal ? error.code : "action_failed" };
-        }
-        actionAudit(call, name, args, result.ok ? "ok" : failed ? "failed" : "refused", result.code);
-        return { isError: !result.ok, content: [{ type: "text" as const, text: JSON.stringify(redacted(result)) }] };
-      });
+      async (input: unknown) => run(name, input as Record<string, unknown>));
   }
+}
+
+function registerActions(server: McpServer, call: ManagedCall, tokenHash: string, service: McpToolService, signal: AbortSignal) {
+  const { grant, store } = call;
+  const actor = { memberId: grant.memberId, grantId: grant.id, action: { tokenHash, resource: grant.resource, clientId: grant.clientId } };
+  registerActionTools(server, async (name, args) => {
+    let result: Record<string, unknown>;
+    let failed = false;
+    try {
+      result = await callAction(name, args, actor, store, service, signal, testDependencies?.actionPorts);
+    } catch (error) {
+      failed = !(error instanceof ActionRefusal);
+      result = { ok: false, code: error instanceof ActionRefusal ? error.code : "action_failed" };
+    }
+    actionAudit(call, name, args, result.ok ? "ok" : failed ? "failed" : "refused", result.code);
+    return { isError: !result.ok, content: [{ type: "text" as const, text: JSON.stringify(redacted(result)) }] };
+  });
 }
 
 export async function handleObserverMcpRequest(request: Request): Promise<Response> {
