@@ -10,7 +10,7 @@ import { PIPELINES_CHANGED_EVENT, PIPELINES_PATCHED_EVENT } from "@/components/p
 import { SESSION_TITLES_CHANGED_EVENT } from "@/components/session/sessionTitleApi";
 import { TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
-import { ownerReadsWithheld, readTeamAuthority, refreshTeamView, sameReader, subscribeTeamAuthority } from "@/components/team/teamClient";
+import { ownerReadsWithheld, readTeamAuthority, refreshTeamView, sameReader, subscribeTeamAuthority, useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { readConfirmedWorkspaces, readWorkspacesAsked, refreshWorkspaces, subscribeConfirmedWorkspaces, workspacesOvertaken } from "@/components/team/workspacesClient";
 import { noteServedReader } from "@/lib/client/readerEvidence";
 import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
@@ -2633,16 +2633,19 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
   // Catalog requests remain global. Presence has its own cheap HEAD heartbeat
   // because a quiet live runtime stream performs no recurring catalog GET.
   // Members send it too: its refusal is how an open board learns its project is out of reach.
+  // The Overview is no project, so the route refuses it to a member and the answer says nothing.
+  const withheld = useOwnerReadsWithheld();
+  const presenceProject = project === OVERVIEW && withheld ? null : project;
   useEffect(() => {
-    if (!project) return;
+    if (!presenceProject) return;
     const controller = new AbortController();
     let latest = 0;
     const heartbeat = () => {
       if (documentHidden()) return;
       const attempt = ++latest;
-      void fetch(boardPresenceUrl(project), { method: "HEAD", cache: "no-store", signal: controller.signal }).then(response => {
+      void fetch(boardPresenceUrl(presenceProject), { method: "HEAD", cache: "no-store", signal: controller.signal }).then(response => {
         if (controller.signal.aborted || attempt !== latest) return;
-        if (response.status === 403 || response.ok) setDeniedProject(workspaceForbidden(response) ? project : null);
+        if (response.status === 403 || response.ok) setDeniedProject(workspaceForbidden(response) ? presenceProject : null);
       }).catch(() => {});
     };
     heartbeat();
@@ -2653,7 +2656,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       clearInterval(timer);
       document.removeEventListener("visibilitychange", heartbeat);
     };
-  }, [project]);
+  }, [presenceProject]);
   const [data, setData] = useState<FilesData>(() => filesClientCache.readScope(pinnedPath));
   const requestScope = filesApiUrl(undefined, pinnedPath);
   // A pin changes the subscription scope, while runtime turn settlements

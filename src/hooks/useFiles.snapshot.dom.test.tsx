@@ -712,6 +712,87 @@ test("a visible board heartbeats through files HEAD even with live streaming, an
 });
 
 
+test("a member's Overview sends no presence HEAD, while their project and an owner's Overview keep theirs", async () => {
+  const { OVERVIEW } = await import("@/lib/client/projectNameCache");
+  const { WORKSPACE_ERROR_HEADER } = await import("@/lib/team/contract");
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  resetFilesClientCacheForTests(memoryFilesSnapshotStore());
+  const member = memberView("member-a");
+  const owner: TeamView = { ...member, me: { ...member.me!, id: "owner-a", name: "Owner", role: "owner" } };
+  const originalInterval = globalThis.setInterval;
+  const originalClear = globalThis.clearInterval;
+  const heartbeats = new Map<unknown, () => void>();
+  globalThis.setInterval = ((callback: () => void, ms: number) => {
+    const timer = originalInterval(callback, 100_000);
+    if (ms === 15_000) heartbeats.set(timer, callback);
+    return timer;
+  }) as typeof setInterval;
+  globalThis.clearInterval = ((timer: Parameters<typeof clearInterval>[0]) => {
+    heartbeats.delete(timer);
+    originalClear(timer);
+  }) as typeof clearInterval;
+  const heads: string[] = [];
+  let refused = false;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    if (init?.method !== "HEAD") return Response.json(BODY);
+    heads.push(String(input));
+    return refused
+      ? new Response(null, { status: 403, headers: { [WORKSPACE_ERROR_HEADER]: "workspace_forbidden" } })
+      : new Response(null);
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host as unknown as Element);
+  function Board({ project }: { project: string }) { return <span>{String(useFiles(project).accessDenied === true)}</span>; }
+  const show = (project: string) => flushSync(() => root.render(<Board project={project} />));
+  const beat = () => {
+    for (const heartbeat of [...heartbeats.values()]) heartbeat();
+    document.dispatchEvent(new dom.Event("visibilitychange") as unknown as Event);
+  };
+  const overview = `/api/files?project=${OVERVIEW}`;
+  const atlas = "/api/files?project=atlas";
+  try {
+    // A reader nobody has confirmed yet may be a member.
+    setTeamViewForTests(null);
+    show(OVERVIEW);
+    beat();
+    flushSync(() => setTeamViewForTests(member));
+    beat();
+    expect(heads).toEqual([]);
+
+    show("atlas");
+    beat();
+    expect(heads).toEqual([atlas, atlas, atlas]);
+    refused = true;
+    beat();
+    for (let turn = 0; turn < 50 && host.textContent !== "true"; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(host.textContent).toBe("true");
+    show(OVERVIEW);
+    beat();
+    expect(heads).toHaveLength(5);
+    expect(host.textContent).toBe("false");
+
+    refused = false;
+    heads.length = 0;
+    flushSync(() => setTeamViewForTests(owner));
+    expect(heads).toEqual([overview]);
+    beat();
+    expect(heads).toEqual([overview, overview, overview]);
+
+    // Confirming the reader again costs an open project no extra request.
+    show("atlas");
+    heads.length = 0;
+    flushSync(() => setTeamViewForTests(null));
+    flushSync(() => setTeamViewForTests(owner));
+    expect(heads).toEqual([]);
+  } finally {
+    flushSync(() => root.unmount());
+    globalThis.setInterval = originalInterval;
+    globalThis.clearInterval = originalClear;
+  }
+});
+
+
 test("quiet live boards read accepted IDs on the existing health cadence without another catalog or POST", async () => {
   const { setTeamViewForTests } = await import("@/components/team/teamClient");
   const { reservePipelineCreation, usePipelineCreationCards, retryPipelineCreationRead } = await import("./useFiles");
