@@ -20,7 +20,7 @@ Code: `src/components/BurndownPanel.tsx`, geometry in `src/components/burndownPl
 
 A window opens at its first request, so it is placed by the reset moment its readings carried and never on a fixed grid (`fiveHourGrid`).
 
-- `limits_history` samples are `{ t, remaining, resetsAt? }`. A number is the provider's reset moment. `null` is a reading with nothing used and no reset moment: no window was open, so that time is idle. A sample without the field was stored before reset moments were kept, or had usage and no reset moment; its window is unknown and the time is hatched. Nothing is migrated: older rows keep loading and age out after eight days.
+- `limits_history` samples are `{ t, remaining, resetsAt? }`. A number is the provider's reset moment. `null` is a reading with nothing used and no reset moment: no window was open, so that time is idle. A sample without the field was stored before reset moments were kept, or had usage and no reset moment; its window is unknown and the time is hatched. Older rows keep loading. Session readings age out after eight days. The charts still read eight days even when the store retains older weekly readings.
 - Codex transcripts add their own readings with reset moments, and the provider's `usage_limit` refusals.
 - Reset moments within 120 seconds of each other name one window. A window ends early where the next one begins inside it.
 - A gap over 20 minutes between readings is time without data. No window is made up inside it.

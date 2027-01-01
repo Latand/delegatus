@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { historySamples, historySince, readHistory, recordLimitSample, recordLimitSamples, resetLimitsHistoryStoreForTests, RETENTION_S } from "./limitsHistoryStore";
+import { historySamples, historySince, readHistory, recordLimitSample, recordLimitSamples, resetLimitsHistoryStoreForTests, RETENTION_S, weeklyHistorySamples } from "./limitsHistoryStore";
 import { readStateCollectionRevision } from "./state/sqliteStateStore";
 import type { EngineLimits } from "./types";
 
@@ -176,4 +176,121 @@ test("rows written before reset moments were stored still read, and a stored res
     { t: t + 600, remaining: 47 },
     { t: t + 900, remaining: 46, resetsAt: null },
   ]);
+});
+
+const DAY = 86_400;
+const START = 20_000 * DAY;
+
+test("hourly weekly readings keep both sides of resets and the onset of exhaustion", () => {
+  const end = START + 7 * DAY;
+  const readings = [
+    [50, end], [53, end + 21600], // Neither a three-point rise nor exactly six hours counts.
+    [49, end + 21600], [53, end + 21600],
+    [52, end + 21600], [51, end + 21600],
+    [50, end - 1], [49, end + 21600],
+    [0, end + 21600], [0, end + 21600], [0, end + 21600], [0, end + 21600],
+    [0, end + 21600], [0, end + 21600],
+  ] as const;
+  const raw = readings.map(([remaining, resetsAt], i) => {
+    const t = START + 300 * i;
+    recordLimitSample("claude", "a", {
+      ...limits(0, 0), weekly: { usedPercent: 100 - remaining, resetsAt },
+    }, "live", t * 1000);
+    return { t, remaining, resetsAt };
+  });
+  const now = START + 10 * DAY;
+  const kept = [2, 3, 5, 6, 7, 8, 11, 13].map((i) => raw[i]!);
+  // A read while the poller is offline sees the same points as a compacted day.
+  expect(weeklyHistorySamples("claude", "a", now)).toEqual(kept);
+  recordLimitSample("claude", "a", limits(20, 10), "live", now * 1000);
+  resetLimitsHistoryStoreForTests();
+  const recent = [{ t: now, remaining: 90 }];
+  expect(weeklyHistorySamples("claude", "a", now)).toEqual([...kept, ...recent]);
+  expect(historySamples("claude", "a", "weekly", now)).toEqual(recent);
+  expect(readHistory().series).toEqual({ "claude|a|weekly": recent, "claude|a|session": [{ t: now, remaining: 80 }] });
+});
+
+test("fractional weekly readings preserve a four-point reset but exclude a 3.99-point rise", () => {
+  const now = START + 12 * DAY;
+  for (const [id, usedAfter, indices] of [["a", 32.4, [1, 2, 4, 6]], ["b", 32.41, [4, 6]]] as const) {
+    const raw = [35, 36.4, usedAfter, 33, 100, 100, 100].map((used, i) => {
+      const t = START + 300 * i;
+      recordLimitSample("claude", id, limits(0, used), "live", t * 1000);
+      return { t, remaining: 100 - used };
+    });
+    const kept = indices.map((i) => raw[i]!);
+    const offline = weeklyHistorySamples("claude", id, now);
+    recordLimitSample("claude", id, limits(0, 10), "live", now * 1000);
+    resetLimitsHistoryStoreForTests();
+    const reopened = weeklyHistorySamples("claude", id, now);
+    expect({ offline, reopened }).toEqual({ offline: kept, reopened: [...kept, { t: now, remaining: 90 }] });
+  }
+});
+
+test("the eight-day cutoff splits an hour without changing any recent reading or the five-minute gap", () => {
+  const raw = Array.from({ length: 12 }, (_, i) => {
+    const t = START + 300 * i;
+    recordLimitSample("codex", "a", limits(i, i + 1), "live", t * 1000);
+    recordLimitSample("codex", "a", limits(99, 99), "live", (t + 299) * 1000);
+    return { t, remaining: 99 - i };
+  });
+  const now = START + 8 * DAY + 1800;
+  recordLimitSample("codex", "a", limits(45, 50), "live", now * 1000);
+  const recent = [...raw.slice(6), { t: now, remaining: 50 }];
+  expect(RETENTION_S).toBe(8 * DAY);
+  expect(historySamples("codex", "a", "weekly", now)).toEqual(recent);
+  expect(readHistory().series["codex|a|weekly"]).toEqual(recent);
+  expect(weeklyHistorySamples("codex", "a", now)).toEqual([raw[5]!, ...recent]);
+  expect(historySamples("codex", "a", "session", now)).toEqual([
+    ...raw.slice(6).map(({ t, remaining }) => ({ t, remaining: remaining + 1 })), { t: now, remaining: 55 },
+  ]);
+});
+
+test("weekly retention is inclusive through 100 days and isolated by engine, account and attribution", () => {
+  for (const t of [START, START + 100 * DAY]) {
+    for (const engine of ["codex", "claude"] as const) {
+      recordLimitSamples(engine, [
+        { accountId: "a", source: "live", limits: limits(10, engine === "codex" ? 20 : 30) },
+        { accountId: "b", source: "live", limits: limits(15, 40) },
+        { accountId: "c", source: "transcript", limits: limits(20, 45) },
+      ], t * 1000);
+    }
+  }
+  const now = START + 100 * DAY;
+  for (const engine of ["codex", "claude"] as const) {
+    for (const [id, remaining] of [["a", engine === "codex" ? 80 : 70], ["b", 60]] as const) {
+      expect(weeklyHistorySamples(engine, id, now)).toEqual([{ t: START, remaining }, { t: now, remaining }]);
+      expect(weeklyHistorySamples(engine, id, now + 1)).toEqual([{ t: now, remaining }]);
+      expect(weeklyHistorySamples(engine, id, now - 1)).toEqual([{ t: START, remaining }]);
+      expect(readHistory().series[`${engine}|${id}|session`]).toHaveLength(1);
+    }
+  }
+  expect(weeklyHistorySamples("codex", "c", now)).toEqual([]);
+  expect(weeklyHistorySamples("claude", "c", now)).toHaveLength(2);
+  expect(weeklyHistorySamples("codex", "a", NaN)).toEqual([]);
+});
+
+test("even resets every five minutes cannot crowd out day 100 or grow through repeated polls", () => {
+  // Seed the last eight days as an older release would. Every point borders a reset.
+  const dense = Array.from({ length: 8 * 288 }, (_, i) => ({ t: START + 300 * i, remaining: i % 2 ? 80 : 20 }));
+  fs.writeFileSync(path.join(dir, "limits-history.json"), JSON.stringify({
+    version: 1, codexAttributionVersion: 1, series: { "codex|a|weekly": dense },
+  }));
+  const record = (t: number, remaining: number) =>
+    recordLimitSample("codex", "a", { ...limits(0, 100 - remaining), session: null }, "live", t * 1000);
+  const tail = Array.from({ length: 6 * 288 + 1 }, (_, i) => {
+    const t = START + 94 * DAY + 300 * i;
+    const remaining = i % 2 ? 80 : 20;
+    record(t, remaining);
+    return { t, remaining };
+  });
+  const now = START + 100 * DAY;
+  for (let i = 0; i < 500; i++) record(now, 0);
+  resetLimitsHistoryStoreForTests();
+  expect(weeklyHistorySamples("codex", "a", now)).toEqual([...dense, ...tail]);
+  expect(historySamples("codex", "a", "weekly", now)).toEqual(tail);
+  record(now + 101 * DAY, 10);
+  record(START, 50);
+  expect(weeklyHistorySamples("codex", "a", now + 101 * DAY)).toEqual([{ t: now + 101 * DAY, remaining: 10 }]);
+  expect(weeklyHistorySamples("codex", "a", now)).toEqual([]);
 });
