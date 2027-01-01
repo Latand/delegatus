@@ -124,7 +124,11 @@ export function admitOrchestratorRelay(
     : null;
   const gateway = conversationId && !designated && !requester ? deputyAskerOf(request) : null;
   const owner = !designated && !gateway?.ok ? relayPayload : null;
-  const operator = !conversationId && (trustedActor?.kind === "member" || trustedActor?.kind === "operator" || operatorBrowserRequest(request));
+  const operator = !conversationId && (trustedActor?.kind === "member" || trustedActor?.kind === "operator" || operatorBrowserRequest(request))
+    ? trustedActor ?? teamActor(request) : null;
+  if (operator && operator.kind !== "member" && operator.kind !== "operator") {
+    return relayRefused("authority_unreadable", "the relay author could not be verified; retry the same request");
+  }
   /* A replaced seat still hands off to the one that holds its own project now
      (#5490). It holds no authority there: it is a sender, to one recipient. */
   let former: AuthorizedManagerSeat | null = null;
@@ -147,7 +151,7 @@ export function admitOrchestratorRelay(
   }
   let payload: { text: string; origin: MessageOrigin } = seat ? orchestratorRelayPayload(text, seat) : owner ?? { text, origin: gateway?.ok
     ? { kind: "agent" as const, role: "gateway", conversationId: conversationId! }
-    : personMessageOrigin(trustedActor ?? teamActor(request)) };
+    : personMessageOrigin(operator!) };
   let voiceBinding: ReturnType<typeof admittedVoiceBinding> = null;
   if (voice) {
     if (seat || gateway?.ok || owner || !operator) return refused("voice_admission_refused", "voice delegation requires the operator's confirmed proposal");

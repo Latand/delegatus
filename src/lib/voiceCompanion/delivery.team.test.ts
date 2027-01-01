@@ -79,6 +79,21 @@ function request(body: unknown, headers: Record<string, string> = {}) {
   return new NextRequest("http://127.0.0.1/api/conversation-host", { method: "POST", headers: { host: "127.0.0.1", "sec-fetch-site": "same-origin", ...headers }, body: JSON.stringify(body) });
 }
 
+test("losing the relay session after browser verification never attributes a member to the owner", async () => {
+  const { human, session } = fixture();
+  const { MEMBER_COOKIE } = await import("@/lib/team/sessions");
+  const { admitOrchestratorRelay } = await import("@/lib/orchestrator/relay");
+  const { conversationId } = companionDeliveryPaths.recipient(session.project)!;
+  const req = request({}, { cookie: `${MEMBER_COOKIE}=${human.cookie}` });
+  const uncertain = { headers: req.headers, cookies: request({}).cookies };
+  expect(admitOrchestratorRelay(uncertain, session.project, conversationId, "Review", "retry")).toMatchObject({
+    ok: false, reason: "authority_unreadable",
+  });
+  expect(admitOrchestratorRelay(req, session.project, conversationId, "Review", "retry")).toMatchObject({
+    ok: true, origin: { kind: "operator", teammateId: human.member.id },
+  });
+});
+
 test.each(["browser", "connector"] as const)("the %s relay takes its author from the verified caller", async via => {
   const { human, owner, session } = fixture();
   const { MEMBER_COOKIE } = await import("@/lib/team/sessions");
