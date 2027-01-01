@@ -484,6 +484,10 @@ test("only a rotation pinned to its incumbent can retain a fallback binding", ()
   expect(selectProjectAccount({ ...input, bindings: [binding(RESERVED)] })).toEqual({
     kind: "not_allowed", accountId: SPARE, allowedAccountIds: [RESERVED],
   });
+  // The replacement dropped its pin: a list holding only a fallback is still the list.
+  expect(selectProjectAccount({ ...input, incumbentId: null, bindings: [{ ...binding(RESERVED), fallback: true }] })).toEqual({
+    kind: "not_allowed", accountId: SPARE, allowedAccountIds: [RESERVED],
+  });
 });
 
 test("seat replacement requires subscription capacity even with approval to spend credits", () => {
