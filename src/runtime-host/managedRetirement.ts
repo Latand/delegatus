@@ -18,6 +18,8 @@ export interface ManagedRetirementPorts {
   preserveNativeProcesses(owner: ProcessIdentity, id: string): Promise<void>;
   recordBoundary(container: ManagedContainerIdentity): Promise<void>;
   fenceStands(): boolean;
+  /** A lost acknowledgement can leave Docker tearing down the held writer. */
+  stopOutstanding?(): boolean;
   ownerStatus?(owner: ProcessIdentity): "alive" | "dead" | "unverified";
   ownsContainer?(owner: ProcessIdentity, id: string): boolean;
 }
@@ -44,7 +46,8 @@ export async function retireFencedManagedViewer(
   const first = await ports.inspect(candidate.container);
   const matches = (current: ManagedContainerIdentity) => /^[a-f0-9]{64}$/.test(current.id)
     && current.id === first.id && current.image === candidate.image
-    && current.revision === candidate.revision && current.managed === "1";
+    && current.revision === candidate.revision && current.managed === "1"
+    && typeof current.running === "boolean";
   if (!ports.fenceStands() || !matches(first)) throw new Error("managed retirement identity or fence is unavailable");
   if (status(owner) === "dead") return;
   if (status(owner) !== "alive" || !first.running || !belongs(owner, first.id)) {
@@ -67,5 +70,7 @@ export async function retireFencedManagedViewer(
     if (!ports.fenceStands() || !matches(stopped) || stopped.running || status(owner) !== "dead") {
       throw new Error("managed retirement has no positive activation-owner death proof");
     }
-  } finally { resumeRetirementOwner(owner); }
+  } finally {
+    if (!ports.stopOutstanding?.()) resumeRetirementOwner(owner);
+  }
 }

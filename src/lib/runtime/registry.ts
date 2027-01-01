@@ -1,6 +1,7 @@
 import { recordedAgentScope, sameAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { agentScopeBlockers, describeAgentScope, describeProcesses, recordReleasedAgentScope } from "./agentScopeLeftovers";
 import fs from "node:fs";
+import { dirname } from "node:path";
 import { orchestratorSeatStoreSignature } from "@/lib/orchestrator/seatStore";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
 import { agentScopeProcesses, backgroundCommandSpareFor, type BackgroundCommandSpare } from "./backgroundCommandSpare";
@@ -12,6 +13,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { withoutOperationLease } from "@/lib/operationLease";
 import { CODEX_MISSING_ROLLOUT_REASON, isMissingCodexRolloutError } from "./hostEndCause";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
+import { managedListenerHandoff } from "./managedListenerHandoff";
 import { InterruptionJournalBusyError } from "./interruptionObligations";
 import { recordOrphanedSeatCut } from "./orphanedSeatCut";
 import { forgetOrphanedHostGrace, ORPHANED_SEAT_BACKGROUND_GRACE_MS, orphanedHostFirstObservedAt, protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
@@ -1388,6 +1390,14 @@ export async function stopOrphanedStructuredHost(
   const rowKey = sessionKeyId(key);
   const admitted = Date.parse(options.admittedAt ?? "");
   const seat = orphanSeatEvidence(snapshot);
+  // A send or the pipeline controller can enter orphan recovery while the
+  // successor is still reconnecting the old writer's socket. A transient
+  // socket failure cannot authorize terminating a fenced native process.
+  const handoff = key.engine === "codex" ? managedListenerHandoff(dirname(registry.filename), snapshot) : null;
+  if (handoff?.has(rowKey) || handoff?.unverified.has(rowKey)) {
+    return { state: "grace", protectedSeat: seat.protectedSeat, until: null,
+      detail: "the managed update is reconnecting this Codex host" };
+  }
   const refused = async (detail: string): Promise<OrphanedStructuredHostStop> => {
     const now = options.now();
     const observed = await orphanedHostFirstObservedAt(registry.filename, rowKey, engine, now, "stop-refused");
@@ -1661,6 +1671,9 @@ export async function adoptCodexRegistryHosts(
   dependencies: {
     adoptHost?: (sessionId: string, options: CodexAppServerHostOptions) => Promise<CodexAppServerHost>;
     onAdopted?: (item: AdoptedCodexHost) => void;
+    /** A deployment census can require this exact socket even when a
+        delivery would ordinarily allow retiring an unreachable orphan. */
+    reconnectOnly?: { has(key: string): boolean };
     onFailure?: (entry: AgentRegistryEntry, error: unknown) => void;
     claimHost?: (entry: AgentRegistryEntry, owner: ProcessIdentity) => Promise<AgentRegistryEntry | null>;
     /** The ownership check before `adopt`; production resolves the tasks. */
@@ -1696,6 +1709,10 @@ export async function adoptCodexRegistryHosts(
             signalDomain: current.structuredHost.signalDomain, signalBoundary: current.structuredHost.signalBoundary,
             supportProcesses: current.structuredHost.supportProcesses,
           } : undefined;
+        if (!socketOwner && dependencies.reconnectOnly?.has(sessionKeyId(entry.key))) {
+          dependencies.onFailure?.(current, new Error("managed listener socket unavailable during adoption"));
+          return;
+        }
         if (!socketOwner && current.structuredHost.process && processIdentityStatus(current.structuredHost.process) === "alive") {
           if (!settledOrphanWithPendingDelivery(registry, current)
             || !await stopSettledOrphanForPendingDelivery(registry, current, dependencies.orphanStop,
@@ -1719,7 +1736,7 @@ export async function adoptCodexRegistryHosts(
         // Lost stdio is observed until native completion and the ordinary
         // retirement rule. A resume cannot reconnect those pipes.
         if (!claimed?.structuredHost) return;
-        if (!candidate(claimed)) {
+        if (!candidate(claimed) || (!socketOwner && claimed.pendingManagedListenerEpoch === claimed.claimEpoch)) {
           (await registry.deliveryWriteOrBusy({ label: "registry.releaseStructuredHostClaim" }, registry.releaseStructuredHostClaim.bind(registry, entry.key, claimed.claimOwner!, claimed.claimEpoch)));
           return;
         }

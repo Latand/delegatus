@@ -92,8 +92,11 @@ export class StartupRowRetries {
     return row;
   }
 
-  async failed(key: string, reason: StartupRowReason, now = Date.now(), assertActive = () => {}, resolved = false): Promise<StartupRowRetry> {
-    const previous = this.rows.get(key);
+  async failed(key: string, reason: StartupRowReason, now = Date.now(), assertActive = () => {}, resolved = false,
+    freshActivation = false): Promise<StartupRowRetry> {
+    // A new writer that failed to connect owes a real retry. Replace any
+    // old backoff or notice-only receipt atomically, without dropping it first.
+    const previous = freshActivation ? undefined : this.rows.get(key);
     const attempts = Math.min((previous?.attempts ?? 0) + 1, 1_000_000);
     const quarantined = attempts >= QUARANTINE_AFTER;
     const delay = quarantined
@@ -148,7 +151,7 @@ export class StartupRowRetries {
         }
         await withViewerOperation("runtime.startup-row", retry);
       });
-      void this.tail.catch(() => {}); // The caller records and reschedules failures.
+      return this.tail.catch(() => {}); // The caller records and reschedules failures.
     }, Math.max(INITIAL_MS, row.nextAt - Date.now())).unref?.();
   }
 

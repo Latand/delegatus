@@ -114,6 +114,9 @@ services:
       LLV_WHISPER_VENV: /opt/llv-whisper-venv
       LLV_TRANSCRIBE_BACKEND: ${DELEGATUS_TRANSCRIBE_BACKEND:-${LLV_TRANSCRIBE_BACKEND:-}}
       LLV_ALLOW_LEGACY_VIEWER: ${DELEGATUS_ALLOW_LEGACY_VIEWER:-${LLV_ALLOW_LEGACY_VIEWER:-0}}
+      # The predecessor starts the candidate from this snapshot before the
+      # successor adapter takes over. Both must read the same deployment row.
+      LLV_RUNTIME_JOURNAL: ${DELEGATUS_RUNTIME_JOURNAL:-${LLV_RUNTIME_JOURNAL:-${DELEGATUS_CONFIG_DIR:-${LLV_CONFIG_DIR:-${HOME:-/home/user}/.config/delegatus}}/state/runtime-events.sqlite}}
       DELEGATUS_TELEMETRY_OVERRIDE: ${DELEGATUS_TELEMETRY_OVERRIDE:-${LLV_TELEMETRY_OVERRIDE:-${DELEGATUS_TELEMETRY:-${LLV_TELEMETRY:-}}}}
       DO_NOT_TRACK_OVERRIDE: ${DO_NOT_TRACK_OVERRIDE:-${DO_NOT_TRACK:-}}
       LLV_DOCKER_NSENTER_SHIMS: "1"

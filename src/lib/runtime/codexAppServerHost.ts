@@ -17,7 +17,7 @@ import type { AgentMemoryCell } from "./agentMemory";
 import { normalizeNativeQueueObservation } from "./nativeQueueContent";
 import { agentCodexPublicationPolicy } from "@/lib/git/agentPublicationIdentity";
 import { CodexRealtimeTranscript } from "./codexRealtimeTranscript";
-import type { NativeQueueInput } from "./nativeCodexQueue";
+import type { NativeQueuedSubmission, NativeQueueInput } from "./nativeCodexQueue";
 import { StructuredAnswerError, StructuredSendRefusedError } from "./engineHost";
 import type { DeliveryTimingMark, DeliveryTimingObserver, FirstDispatchEvidence } from "./engineHost";
 import { basename } from "node:path";
@@ -240,6 +240,12 @@ export interface CodexAppServerHostOptions {
   assertCurrent?: () => void;
   /** Exact surviving owner admitted under the registry writer claim. */
   socketOwner?: CodexSocketOwner;
+  /** A deployment can need a writer for an idle socket with no work to dispatch. */
+  preserveIdleQueue?: boolean;
+  /** Work that selected the socket can settle during connection setup. */
+  canRecoverIdleQueue?: (nativeHead?: string) => boolean;
+  /** Resolve a prepared add against a complete native observation first. */
+  observeIdleQueue?: (items: readonly NativeQueuedSubmission[]) => Promise<boolean>;
   /** Test seam; production uses the reviewed native socket on current Codex. */
   persistentCallbacks?: boolean;
   serviceTier?: string;
@@ -1938,7 +1944,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
          run already reads it. */
       if (noticeIntoHistory) await provisional.injectRunNotice(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       options.assertCurrent?.();
-      if (threadId && !deliberatelyPaused && threadStatus(result)?.type === "idle") await provisional.recoverIdleNativeQueue();
+      if (threadId && !options.preserveIdleQueue && !deliberatelyPaused && threadStatus(result)?.type === "idle") {
+        await provisional.recoverIdleNativeQueue(options.canRecoverIdleQueue, options.observeIdleQueue);
+      }
       options.assertCurrent?.();
       await provisional.eventSync.through();
       options.assertCurrent?.();
@@ -2150,17 +2158,23 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       its observed head through Codex's atomic idle start; never re-add input.
       Naming the observed submission also prevents a concurrent auto-dispatch
       from making this request consume the next entry instead. */
-  private async recoverIdleNativeQueue(): Promise<void> {
+  private async recoverIdleNativeQueue(canRecover?: CodexAppServerHostOptions["canRecoverIdleQueue"],
+    observe?: CodexAppServerHostOptions["observeIdleQueue"]): Promise<void> {
     const queue = this.nativeQueue?.queue;
     const snapshot = queue?.read();
     const head = snapshot && !snapshot.stale ? snapshot.items?.[0] : null;
     if (!queue || !head || !this.idleQueueRecoveryAllowed()) return;
+    if (observe) {
+      if (!await observe(snapshot!.items!)) return;
+      const current = queue.read();
+      if (current.stale || current.items?.[0]?.id !== head.id || current.items[0].clientUserMessageId !== head.clientUserMessageId) return;
+    }
     try {
       await queue.start(head.id, () => {
         /* NativeCodexQueue invokes this synchronously in its final microtask,
            immediately before calling the transport. Recheck facts that may
            have changed since the observed head and idle snapshot. */
-        if (!this.idleQueueRecoveryAllowed()) throw new NativeQueueNotSubmittedError("thread/queue/start", queue.threadId);
+        if (!this.idleQueueRecoveryAllowed() || canRecover?.(head.id) === false) throw new NativeQueueNotSubmittedError("thread/queue/start", queue.threadId);
       });
     } catch (error) {
       if (error instanceof NativeQueueNotSubmittedError) return;

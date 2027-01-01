@@ -6,7 +6,8 @@ import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 
 import type { RuntimeOperationReceipt, RuntimeStartupOperationCursor, ViewerDeploymentStatus } from "./contracts";
-import { startupPendingOperationPage } from "./startupOperationLedger";
+import type { NativeQueueBinding, NativeQueueRecord } from "./nativeQueueContracts";
+import { activeStartupOperation, startupPendingOperationPage } from "./startupOperationLedger";
 
 export type DeploymentLedgerRead<T> =
   | { state: "ok"; value: T }
@@ -51,6 +52,73 @@ function openLedger(env: NodeJS.ProcessEnv = process.env): Database | null {
        reports that as unreadable rather than as an empty ledger. */
     return null;
   }
+}
+
+function openViewerLedger(directory: string): Database | null {
+  return openLedger({
+    NODE_ENV: process.env.NODE_ENV,
+    LLV_RUNTIME_JOURNAL: process.env.LLV_RUNTIME_JOURNAL?.trim() || join(directory, "runtime-events.sqlite"),
+  });
+}
+
+/** Fetch one observed identity, without paging unrelated queue payloads. */
+export function startupQueueEntry(directory: string, entryId: string): DeploymentLedgerRead<NativeQueueRecord | null> {
+  const db = openViewerLedger(directory);
+  if (!db) return unreadable();
+  try {
+    const row = db.query<{ state_json: string }, [string]>(
+      "SELECT state_json FROM native_queue_entries WHERE entry_id = ?").get(entryId);
+    return { state: "ok", value: row ? parseSqliteJson(row.state_json, db) as NativeQueueRecord : null };
+  } catch { return unreadable(); }
+  finally { db.close(); }
+}
+
+/** A send can be discarded while a managed socket reconnects. Recheck the
+    recipient's receipts immediately before starting the retained queue. */
+export function hasOpenStartupOperation(
+  directory: string, recipients: readonly string[], binding: NativeQueueBinding, operationId?: string, nativeHead?: string,
+): DeploymentLedgerRead<boolean> {
+  const db = openViewerLedger(directory);
+  if (!db) return unreadable();
+  try {
+    // A direct add is already applied when the native queue accepts it.
+    // A mapped send stays queued. Neither a later operation nor a prior
+    // generation can authorize dispatch of the head actually observed.
+    const ids = JSON.stringify(recipients);
+    const queued = db.query<{ present: number }, [string, string, string | null, string | null]>(`
+      SELECT 1 AS present FROM native_queue_entries AS q
+      JOIN operations AS o ON o.operation_id = q.entry_id AND o.conversation_id = q.conversation_id
+      WHERE q.conversation_id IN (SELECT value FROM json_each(?1))
+        AND json_extract(q.state_json, '$.binding.threadId') = ?2
+        AND json_type(q.state_json, '$.binding.accountId') IN ('null', 'text')
+        AND json_extract(q.state_json, '$.binding.accountId') IS ?3
+        AND json_extract(q.state_json, '$.proof') IS NULL
+        AND ((?4 IS NULL AND json_extract(q.state_json, '$.mutationOperationId') IS NOT NULL
+          AND json_extract(q.state_json, '$.state') IN ('admitted', 'uncertain', 'queued'))
+        OR (json_extract(q.state_json, '$.state') = 'queued'
+        AND json_extract(q.state_json, '$.mutationOperationId') IS NULL
+        AND json_extract(q.state_json, '$.nativeSubmissionId') IS NOT NULL
+        AND (?4 IS NULL OR json_extract(q.state_json, '$.nativeSubmissionId') = ?4)
+        AND ((json_extract(o.request_json, '$.kind') = 'native-queue'
+          AND json_extract(o.request_json, '$.action') = 'add'
+          AND json_extract(o.receipt_json, '$.status') = 'applied')
+          OR (json_extract(o.request_json, '$.kind') = 'send'
+          AND json_extract(o.receipt_json, '$.status') = 'queued'))))
+      LIMIT 1`).get(ids, binding.threadId, binding.accountId, nativeHead ?? null);
+    if (nativeHead !== undefined || queued) return { state: "ok", value: !!queued };
+    const row = db.query<{ present: number }, [string, string | null]>(`
+      SELECT 1 AS present FROM operations
+      WHERE conversation_id IN (SELECT value FROM json_each(?))
+        AND (?2 IS NULL OR operation_id = ?2)
+        AND ${activeStartupOperation()}
+        AND json_extract(request_json, '$.kind') != 'kill'
+        AND (json_extract(request_json, '$.kind') != 'reconfigure'
+          OR json_extract(receipt_json, '$.status') = 'applying'
+          OR json_extract(request_json, '$.accountId') IS NULL)
+      LIMIT 1`).get(ids, operationId ?? null);
+    return { state: "ok", value: !!row };
+  } catch { return unreadable(); }
+  finally { db.close(); }
 }
 
 /** A successor Viewer can read active operations while the preceding host
@@ -114,6 +182,46 @@ function deploymentStatus(raw: string, expectedId: string, db: Database): Viewer
   } catch {
     return null;
   }
+}
+
+/** A failed restore can attest a recreation only when Docker's own
+    creation receipt survived. Legacy recovery requires a completed rollback. */
+export function rollbackAtCreation(directory: string, created: number, witnessedCreation = false): ViewerDeploymentStatus | null {
+  const db = openViewerLedger(directory);
+  if (!db) return null;
+  try {
+    const row = db.query<{ deployment_id: string; status_json: string }, [number]>(
+      "SELECT deployment_id, status_json FROM viewer_deployments WHERE active = 0 AND updated_at >= ? ORDER BY updated_at ASC LIMIT 1",
+    ).get(created);
+    if (!row) return null;
+    const status = deploymentStatus(row.status_json, row.deployment_id, db);
+    return (status?.phase === "rolled-back" || (witnessedCreation && status?.phase === "failed")) && status.terminal === true
+      && Date.parse(status.createdAt) <= created && created <= Date.parse(status.updatedAt) ? status : null;
+  } finally { db.close(); }
+}
+
+export function activeLedgerDeployment(directory: string): DeploymentLedgerRead<ViewerDeploymentStatus | null> {
+  const db = openViewerLedger(directory);
+  if (!db) return unreadable();
+  try {
+    const row = db.query<{ deployment_id: string; status_json: string }, []>(
+      "SELECT deployment_id, status_json FROM viewer_deployments WHERE active = 1",
+    ).get();
+    if (!row) return { state: "ok", value: null };
+    const status = deploymentStatus(row.status_json, row.deployment_id, db);
+    if (!status || status.terminal !== false) return unreadable();
+    return { state: "ok", value: status };
+  } catch { return unreadable(); }
+  finally { db.close(); }
+}
+
+/** Only the active deployment can request listener adoption. The release
+ * target, epoch and census also survive ordinary restarts after success. */
+export function activePromotion(directory: string): DeploymentLedgerRead<ViewerDeploymentStatus | null> {
+  const current = activeLedgerDeployment(directory);
+  if (current.state !== "ok") return current;
+  const status = current.value;
+  return { state: "ok", value: status?.phase === "promoting" || status?.phase === "post-promotion-health" ? status : null };
 }
 
 /**

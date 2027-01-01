@@ -252,6 +252,12 @@ export interface StructuredHostColumns {
 
 export { structuredClaimIdentity };
 
+function hasOpenStartupDelivery(file: RegistryFile, conversationId: ViewerConversationId): boolean {
+  const canonical = resolveConversationAlias(file, conversationId);
+  return conversationIdsResolvingTo(file, canonical).some(id =>
+    registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length);
+}
+
 function structuredClaimOwner(identity: ProcessIdentity): string {
   // Upgrade only our own verified token; never stamp a foreign legacy identity
   // with this process's boot domain. Every comparison uses this same encoder.
@@ -309,6 +315,16 @@ export interface AgentRegistryEntry {
   claimEpoch: number;
   claimOwner: string | null;
   pendingAction: "spawn" | "resume" | "handoff" | null;
+  /** A surviving socket is visible before the new writer has connected. */
+  pendingManagedListenerEpoch?: number;
+  /** Provenance for a reconnect that must survive replacement of the Viewer. */
+  managedListenerClaim?: {
+    activation: string;
+    fenceClaim: number;
+    epoch: number;
+    endpoint: string;
+    process: ProcessIdentity;
+  };
   structuredHostOperationId?: string | null;
   /** Migration or stage replacement revoked this generation's writer. Its original custody stays
       recorded until native teardown has accounted for the process tree. */
@@ -802,6 +818,13 @@ const RECONFIGURE_WITHDRAWAL_LIMIT = 20;
 
 /** Phases in which a migration fences deliveries. */
 const IN_FLIGHT_MIGRATION_PHASES: ReadonlySet<ConversationMigration["phase"]> = new Set(["waiting-turn", "requested", "preparing", "successor-starting", "verifying"]);
+
+/** A generation can stay the same throughout a failed account switch.
+ * Its retained input remains subject to the same hold as a newly arriving send. */
+export function accountSwitchHoldsDelivery(conversation: RegistryConversation): boolean {
+  return !!conversation.switchHold || !!(conversation.migration && IN_FLIGHT_MIGRATION_PHASES.has(conversation.migration.phase))
+    || (conversation.reconfigure?.status === "applying" && !!conversation.reconfigure.accountId);
+}
 
 /** Phases a claimed switch may still be cancelled in: nothing has been created for the successor yet. */
 const CANCELLABLE_SWITCH_PHASES: ReadonlySet<ConversationMigration["phase"]> = new Set(["requested", "waiting-turn"]);
@@ -12374,6 +12397,8 @@ export class AgentRegistry {
       allowUnhosted?: boolean;
       /** Reattach this exact native Codex listener after its writer died. */
       reconnectCodex?: { endpoint: string; process: ProcessIdentity };
+      /** Require publication to the delivery controller for a managed update. */
+      managedListener?: { activation: string; fenceClaim: number; epoch: number; endpoint: string; process: ProcessIdentity };
       reclaimUnverifiedOwner?: boolean;
       setupHost?: StructuredHostColumns;
       setupEntry?: Pick<AgentRegistryEntry, "artifactPath" | "cwd" | "accountId" | "launchProfile">;
@@ -12398,11 +12423,9 @@ export class AgentRegistry {
       if (!entry) return refuse("missing-entry");
       if (options.requiredDelivery) {
         const conversation = file.conversations[options.requiredDelivery];
-        const canonical = resolveConversationAlias(file, options.requiredDelivery);
         if (!conversation || conversation.supersededBy || conversation.engine !== key.engine
           || conversation.generations.at(-1)?.id !== key.sessionId
-          || !conversationIdsResolvingTo(file, canonical).some(id =>
-            registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length)) {
+          || !hasOpenStartupDelivery(file, options.requiredDelivery)) {
           return refuse("work-settled");
         }
       }
@@ -12436,6 +12459,13 @@ export class AgentRegistry {
          engine beside it (#2790). Callers that may stop the orphan do so by
          its recorded identity and claim again once it is proven gone. */
       const liveHost = structuredHost.process;
+      const listener = options.managedListener;
+      if (listener && (!options.reconnectCodex || entry.claimEpoch !== listener.epoch
+        || !liveHost || !sameRecordedProcessIdentity(liveHost, listener.process)
+        || !sameRecordedProcessIdentity(options.reconnectCodex.process, listener.process)
+        || structuredHost.endpoint !== listener.endpoint || options.reconnectCodex.endpoint !== listener.endpoint)) {
+        return refuse("live-native");
+      }
       if (liveHost && this.ownerAlive(liveHost)) {
         const reconnect = options.reconnectCodex;
         if (!reconnect || structuredHost.kind !== "codex-app-server"
@@ -12459,6 +12489,16 @@ export class AgentRegistry {
       entry.claimOwner = requestedOwner;
       entry.claimEpoch += 1;
       entry.structuredHost = claimedHost;
+      if (options.managedListener && options.reconnectCodex) {
+        entry.pendingManagedListenerEpoch = entry.claimEpoch;
+        entry.managedListenerClaim = {
+          activation: options.managedListener.activation, fenceClaim: options.managedListener.fenceClaim,
+          epoch: entry.claimEpoch, endpoint: options.reconnectCodex.endpoint, process: options.reconnectCodex.process,
+        };
+      } else {
+        delete entry.pendingManagedListenerEpoch;
+        delete entry.managedListenerClaim;
+      }
       entry.updatedAt = now();
       if (!existing) {
         const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, entry);
@@ -12508,6 +12548,21 @@ export class AgentRegistry {
     });
   }
 
+  /** Only the registered owner can finish its own in-flight reconnect. */
+  publishManagedListener(key: SessionKey, owner: string, epoch: number): boolean {
+    return this.mutate((file) => {
+      const entry = file.entries[sessionKeyId(key)];
+      if (!entry?.structuredHost?.process || entry.claimOwner !== owner || entry.claimEpoch !== epoch
+        || entry.structuredHost.writerClaimEpoch !== epoch || entry.pendingManagedListenerEpoch !== epoch
+        || entry.managedListenerClaim?.epoch !== epoch || entry.managedListenerClaim.endpoint !== entry.structuredHost.endpoint
+        || !sameRecordedProcessIdentity(entry.structuredHost.process, entry.managedListenerClaim.process)
+        || entry.structuredWriterRetired || entry.pendingAction === "handoff") return false;
+      delete entry.pendingManagedListenerEpoch;
+      entry.updatedAt = now();
+      return true;
+    });
+  }
+
   /** Releases a structured writer only while both ownership fences still match. */
   releaseStructuredHostClaim(key: SessionKey, owner: string, claimEpoch: number): boolean {
     invalidateAgentState(this.filename, key);
@@ -12518,6 +12573,7 @@ export class AgentRegistry {
         || entry.claimEpoch !== claimEpoch
         || entry.structuredHost.writerClaimEpoch !== claimEpoch) return false;
       entry.claimOwner = null;
+      delete entry.pendingManagedListenerEpoch;
       entry.updatedAt = now();
       return true;
     });

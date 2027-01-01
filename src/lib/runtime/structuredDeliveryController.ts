@@ -14,6 +14,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { startupHostSnapshot, startupStructuredHostKeys } from "./startupSnapshot";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { runtimeJournalPath } from "./deploymentLedger";
+import { pipelineQueueState } from "./managedListenerHandoff";
 import { verifiedBackgroundWork, type VerifiedBackgroundWorkCache, BACKGROUND_TASK_WAIT_CEILING_MS } from "@/lib/pipelines/backgroundTasks";
 import { AgentTranscriptCache } from "@/lib/agentState/transcript";
 import { registryRowsMatching, registryStartupSelectionUnchanged } from "@/lib/agent/sqliteRegistryStore";
@@ -191,6 +192,32 @@ const TERMINAL_RECONCILIATION_PAGE_SIZE = 16;
 /** One socket frame's worth of acknowledgements (#1612). */
 const TERMINAL_ACKNOWLEDGEMENT_BATCH_SIZE = 128;
 const TERMINAL_RECONCILIATION_SETTLEMENT_BATCH_SIZE = 256;
+
+/** A retained native queue can reach its first dispatch during reconnect,
+ * before this controller registers the host. Use the same live account and
+ * task checks there as for a delivery through the registered adapter. */
+export function assertConversationDispatchAllowed(registry: AgentRegistry, conversationId: string): void {
+  assertPipelineTurnAllowed(conversationId, registry);
+  const conversation = registry.conversation(conversationId as ViewerConversationId);
+  try {
+    assertProactiveTaskExecution(proactiveConversationTaskIds([conversationId], registry), undefined,
+      () => proactiveConversationContext(conversationId, registry, {
+        id: conversation?.generations.at(-1)?.accountId ?? null,
+        engine: conversation?.engine as "claude" | "codex",
+        model: conversation?.generations.at(-1)?.launchProfile.model,
+      }));
+  } catch (error) {
+    if (error instanceof ProactiveExecutionFenced) throw new StructuredSendRefusedError(error.message);
+    throw error;
+  }
+  if (conversation?.engine !== "codex") return;
+  const accountId = conversation.generations.at(-1)?.accountId;
+  const observation = registry.quotaObservations("codex").find(item => item.accountId === accountId);
+  if (accountCreditGuardBlock("codex", accountId, observation?.limits)
+    && !turboCreditExemptFor(conversationProjectKey(conversation.projectOwnership, conversation.generations.at(-1)?.launchProfile), accountId)) {
+    throw new StructuredSendRefusedError("Codex paid-credit guard reached; continue on an allowed account with capacity");
+  }
+}
 
 /* Next standalone can evaluate instrumentation and route handlers in separate
    bundle realms inside one Node process. Realm-local globals cannot carry the
@@ -1127,7 +1154,7 @@ export async function bindStructuredDeliveryQueue(
     return seatRecipientVerdict(conversationIdsResolvingTo(snapshot, lookup.canonicalConversationId(conversationId as ViewerConversationId)),
       id => lookup.canonicalConversationId(id as ViewerConversationId));
   };
-  const authorizeAccountDispatch = (conversationId: string, operationId: string) => {
+  const authorizeAccountDispatch = (conversationId: string, operationId: string, startsRetainedInput = false) => {
     const guard = startupRecipientGuards.get(conversationId);
     if (guard) {
       try {
@@ -1155,26 +1182,35 @@ export async function bindStructuredDeliveryQueue(
         throw new StructuredDispatchDeferredError("recipient startup authority changed before dispatch");
       }
     }
-    assertPipelineTurnAllowed(conversationId, registry);
-    const conversation = registry.conversation(conversationId as ViewerConversationId);
+    // Startup drains pending effects as soon as registration finishes.
+    // Recheck indexed ownership here too: an attempt can name this host by
+    // session or transcript before its membership row has been written.
     try {
-      assertProactiveTaskExecution(proactiveConversationTaskIds([conversationId], registry), undefined,
-        () => proactiveConversationContext(conversationId, registry, {
-          id: conversation?.generations.at(-1)?.accountId ?? null,
-          engine: conversation?.engine as "claude" | "codex",
-          model: conversation?.generations.at(-1)?.launchProfile.model,
-        }));
+      const conversation = registry.conversation(conversationId as ViewerConversationId);
+      const generation = conversation?.generations.at(-1);
+      if (conversation?.engine === "codex" && generation) {
+        const entry = registry.hostEntry({ engine: "codex", sessionId: generation.id });
+        if (entry?.managedListenerClaim && entry.managedListenerClaim.epoch === entry.claimEpoch) {
+          const phase = pipelineQueueState(registry, entry, conversation.id);
+          if (entry.pendingManagedListenerEpoch === entry.claimEpoch) {
+            throw new StructuredDispatchDeferredError("managed listener is waiting for pipeline dispatch authority");
+          }
+          if (phase === "paused") {
+            throw new StructuredSendRefusedError("pipeline attempt is suspended; its controller owns recovery");
+          }
+          // Settlement ends a pending start, releasing its mutation. New
+          // deliveries (including a publication repair to a passed producer)
+          // remain subject to the controller's own admission rules.
+          if (phase === "settled" && startsRetainedInput) {
+            throw new StructuredSendRefusedError("the pipeline attempt settled before native queue dispatch");
+          }
+        }
+      }
     } catch (error) {
-      if (error instanceof ProactiveExecutionFenced) throw new StructuredSendRefusedError(error.message);
-      throw error;
+      if (error instanceof StructuredSendRefusedError || error instanceof StructuredDispatchDeferredError) throw error;
+      throw new StructuredDispatchDeferredError("recipient pipeline ownership is temporarily unavailable");
     }
-    if (conversation?.engine !== "codex") return;
-    const accountId = conversation.generations.at(-1)?.accountId;
-    const observation = registry.quotaObservations("codex").find(item => item.accountId === accountId);
-    if (accountCreditGuardBlock("codex", accountId, observation?.limits)
-      && !turboCreditExemptFor(conversationProjectKey(conversation.projectOwnership, conversation.generations.at(-1)?.launchProfile), accountId)) {
-      throw new StructuredSendRefusedError("Codex paid-credit guard reached; continue on an allowed account with capacity");
-    }
+    assertConversationDispatchAllowed(registry, conversationId);
   };
   const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
   /* A teammate's turn, or their agent's, never runs on an engine that holds the
@@ -1206,7 +1242,7 @@ export async function bindStructuredDeliveryQueue(
       || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry))
       || teammateInputHeldFromNativeQueue(lookup, origin),
     holdsAdd: origin => teammateInputHeldFromNativeQueue(lookup, origin),
-    authorizeDispatch: (conversationId, operationId, origin) => {
+    authorizeDispatch: (conversationId, operationId, origin, action) => {
       if (operationId.startsWith("project-start-message-")) {
         try { assertProjectStartSend(operationId, conversationId, registry); }
         catch { throw new StructuredSendRefusedError("project start authority changed before native dispatch"); }
@@ -1216,7 +1252,7 @@ export async function bindStructuredDeliveryQueue(
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
       assertTelegramFence(conversationId, origin);
-      authorizeAccountDispatch(conversationId, operationId);
+      authorizeAccountDispatch(conversationId, operationId, action === "start" || action === "send-now");
       recordTelegramTurn(conversationId, origin, hostResolver(registry, hosts)(conversationId)?.agentControlState?.().idle);
     },
     dispatchRefused: async (conversationId, operationId, reason) => {
