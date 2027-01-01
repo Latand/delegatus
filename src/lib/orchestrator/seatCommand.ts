@@ -1,3 +1,5 @@
+import { personMessageOrigin } from "@/lib/team/authorship";
+import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { ensureLegatusProject, legatusSeatForProject, localLegatusProject } from "./legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { conversationWorkspaceReach, memberWorkspacePrincipal, type WorkspacePrincipal, type WorkspaceReach } from "@/lib/team/workspacePrincipal";
@@ -155,7 +157,10 @@ function seatWorkspace(project: string, admission: SeatLaunchAdmission | undefin
     const found = conversationWorkspaceReach((id: string) => agentRegistry().conversation(id as `conversation_${string}`), id);
     return found.fromMessage && found.principal && store ? { principal: memberWorkspacePrincipal(store, found.principal.memberId, project), fromMessage: true } : found;
   };
-  if (admission?.workspaceMemberId && store) return { principal: memberWorkspacePrincipal(store, admission.workspaceMemberId, project), fromMessage: false };
+  if (admission?.workspaceMemberId) {
+    if (!store) throw new Error("seat designator is unavailable");
+    return { principal: memberWorkspacePrincipal(store, admission.workspaceMemberId, project), fromMessage: false };
+  }
   if (trigger?.conversationId) {
     const triggered = reach(trigger.conversationId);
     if (triggered.fromMessage) return { principal: admission?.workspace ?? triggered.principal, fromMessage: true };
@@ -215,7 +220,7 @@ export interface SeatCommandDependencies {
   spawn(body: Record<string, unknown>, autonomous?: boolean, admission?: SeatLaunchAdmission): Promise<{ status: number; body: Record<string, unknown> }>;
   /** Deliver the mandate to an existing conversation, idempotent on
       `clientMessageId`. */
-  deliver(input: { conversationId: string; path: string | null; clientMessageId: string; text: string }): Promise<{ ok: boolean; error?: string; outcome?: string }>;
+  deliver(input: MandateDelivery): Promise<{ ok: boolean; error?: string; outcome?: string }>;
   /** Registry-backed eligibility of a conversation offered for adoption. */
   conversationTarget(conversationId: string): ExistingConversationTarget | null;
   /** Start the board maintenance report for a seat epoch that just became
@@ -401,30 +406,37 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
 
-async function deliverMandateInProcess(input: { conversationId: string; path: string | null; clientMessageId: string; text: string }): Promise<{ ok: boolean; error?: string; outcome?: string }> {
+interface MandateDelivery {
+  conversationId: string;
+  path: string | null;
+  clientMessageId: string;
+  text: string;
+  origin: MessageOrigin;
+}
+
+// The pending intent owns both the words and their author, even when a
+// different caller resumes it. Both delivery paths admit agent origins.
+function mandateOrigin(seat: OrchestratorSeat): MessageOrigin {
+  const memberId = seat.workspace?.memberId;
+  if (seat.triggeredBy?.kind === "agent" && seat.triggeredBy.conversationId) {
+    return { kind: "agent", conversationId: seat.triggeredBy.conversationId,
+      ...(memberId ? { teammate: true, teammateId: memberId } : {}) };
+  }
+  return personMessageOrigin(memberId ? { kind: "member", memberId } : { kind: "operator" });
+}
+
+async function deliverMandateInProcess(input: MandateDelivery): Promise<{ ok: boolean; error?: string; outcome?: string }> {
+  const message = { ...input, path: input.path ?? "", images: [] };
   if (structuredHostsEnabled()) {
     const { enqueueStructuredMessage } = await import("@/lib/runtime/structuredMessageDelivery");
-    const structured = await enqueueStructuredMessage({
-      path: input.path ?? "",
-      conversationId: input.conversationId,
-      clientMessageId: input.clientMessageId,
-      text: input.text,
-      images: [],
-    });
+    const structured = await enqueueStructuredMessage(message);
     if (structured) {
       return structured.ok
         ? { ok: true, outcome: "outcome" in structured && typeof structured.outcome === "string" ? structured.outcome : "delivered" }
         : { ok: false, error: structured.error };
     }
   }
-  const outcome = await deliverConversationMessage({
-    pid: null,
-    path: input.path ?? "",
-    conversationId: input.conversationId,
-    clientMessageId: input.clientMessageId,
-    text: input.text,
-    images: [],
-  });
+  const outcome = await deliverConversationMessage({ pid: null, ...message });
   return outcome.ok
     ? { ok: true, outcome: outcome.outcome ?? "delivered" }
     : { ok: false, error: outcome.error };
@@ -1582,6 +1594,7 @@ async function runOrchestratorSeatRequest(
 
     const delivery = await dependencies.deliver({
       conversationId: deliveryTarget.conversationId,
+      origin: mandateOrigin(begun.seat),
       path: deliveryTarget.path,
       /* Derived, never minted: a retry after a lost response reuses the same
          id and the delivery receipts answer it instead of delivering twice. */

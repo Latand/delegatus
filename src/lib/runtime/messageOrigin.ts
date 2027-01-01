@@ -22,6 +22,12 @@ import type { SelectedContextRef } from "@/lib/selection/selectedContext";
 
 export const AUTHOR_ACCESS_LOST = "message-author-access-lost";
 
+export const AUTHOR_NOT_FOUND = "message-author-not-found";
+
+export function authorRefusal(reason?: string | null): reason is typeof AUTHOR_ACCESS_LOST | typeof AUTHOR_NOT_FOUND {
+  return reason === AUTHOR_ACCESS_LOST || reason === AUTHOR_NOT_FOUND;
+}
+
 export interface MessageOrigin {
   kind: "operator" | "agent";
   /** Sender role for agent origins, as attributed server-side at admission.

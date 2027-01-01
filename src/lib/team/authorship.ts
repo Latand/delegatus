@@ -21,6 +21,20 @@ export function admitConversationMember(actor: TeamActor, conversationId: string
   store.admitConversationMember(id, actor.memberId);
 }
 
+/** Older queues recorded only the teammate flag. The submission key is
+ * client-chosen, so a match in another conversation proves nothing. A failed
+ * read returns null. A successful miss leaves the identity absent. */
+export function recoverPersonOrigin(origin: MessageOrigin, conversationId: string, key?: string | null): MessageOrigin | null {
+  if (origin.kind !== "operator" || !origin.teammate || origin.teammateId) return origin;
+  try {
+    const store = existingTeamStore();
+    if (!store) return null;
+    const author = key && store.messageAuthors([key]).get(key);
+    if (!author || author.conversationId !== conversationId || !store.member(author.memberId)) return origin;
+    return { ...origin, teammateId: author.memberId };
+  } catch { return null; }
+}
+
 /** Only a live owner or the person behind this specific admission can
  * withdraw a waiting message. Never use a client-supplied authorship claim. */
 export function canRemoveMessage(actor: TeamActor, origin?: MessageOrigin): boolean {

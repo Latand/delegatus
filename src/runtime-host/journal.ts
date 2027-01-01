@@ -1649,6 +1649,14 @@ export class RuntimeJournal {
          obligation an earlier one took. */
       this.db.query("UPDATE operations SET receipt_json = ?, event_seq = ?, projection_pending = COALESCE(?, projection_pending) WHERE operation_id = ?")
         .run(stableJson(committed), event.seq, completing && (options.awaitProjection === true || discarding) ? this.now() : null, operationId);
+      // Older admissions kept the teammate mark only in the pending
+      // effect. Carry it into the retry source before clearing that effect.
+      // Authorship stays outside the idempotency hash, as on admission.
+      if (completing && status === "failed" && (command.kind === "send" || command.kind === "steer") && !command.origin) {
+        this.db.query(`UPDATE operations SET request_json = json_set(request_json, '$.origin', json_extract(outbox.payload_json, '$.origin'))
+          FROM outbox WHERE operations.operation_id = ? AND outbox.id = ?
+          AND json_extract(outbox.payload_json, '$.origin.teammate') = 1`).run(operationId, `effect:${operationId}`);
+      }
       if (completing || nativeTransition?.phase === "acknowledged" || nativeTransition?.phase === "observed-queued" || nativeTransition?.phase === "proven") this.db.query("UPDATE outbox SET state = 'completed', payload_json = '{}' WHERE id = ?").run(`effect:${operationId}`);
       if (automaticKill && previous.status === "delivering" && status !== "delivering") {
         this.db.query("UPDATE outbox SET state = 'pending' WHERE state = ?").run(`retiring:${operationId}`);

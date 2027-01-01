@@ -266,13 +266,14 @@ async function reconcile(ports: RevocationPorts): Promise<boolean> {
   const assertActive = ports.assertActive ?? (() => {
     if (!viewerReleaseOwnsTraffic()) throw new Error("revocation lost Viewer release authority");
   });
-  let queueError: string | null = null;
-  try { await recheckWaitingMessages(registry, assertActive); }
-  catch { queueError = "waiting messages still need an access check"; }
+  // An unrelated host can take a full queue pass to answer. Start the
+  // member's shutdown immediately and join the pass before confirming it.
+  const queueCheck = recheckWaitingMessages(registry, assertActive)
+    .then(() => null, () => "waiting messages still need an access check");
+  const checked: { id: string; error: string | null }[] = [];
   const deadline = performance.now() + 250;
-  let complete = true;
   for (const revocation of pending) {
-    let error = queueError;
+    let error: string | null = null;
     try {
       assertActive();
       if (!revocation.planned) { plan(store, registry, revocation); revocation.planned = true; }
@@ -285,12 +286,15 @@ async function reconcile(ports: RevocationPorts): Promise<boolean> {
         if (performance.now() >= deadline) break;
       }
     } catch (cause) { error = cause instanceof Error ? cause.message.slice(0, 240) : "revocation unavailable"; }
-    const done = !error && revocation.planned !== false && !store.revocationTargetsPending(revocation.id);
-    store.settleRevocationProgress(revocation.id, done, error, now());
-    complete &&= done;
+    checked.push({ id: revocation.id, error });
     if (performance.now() >= deadline) break;
   }
-  return complete && !store.memberRevocationPending();
+  const queueError = await queueCheck;
+  for (const { id, error } of checked) {
+    const done = !error && !queueError && !store.revocationTargetsPending(id);
+    store.settleRevocationProgress(id, done, error ?? queueError, now());
+  }
+  return !store.memberRevocationPending();
 }
 
 export function startMemberRevocationWorker(): void {

@@ -216,3 +216,20 @@ test.each(["owner", "author", "preparing", "deferred"] as const)("only the owner
     expect(() => journal.nativeQueueTransition(entry.entryId, { phase: "prepared", input: [{ type: "text", text: "waiting" }] })).toThrow();
   } finally { journal.close(); }
 });
+
+test("a legacy held add belongs only to the author stamped for this version and conversation", async () => {
+  const store = teamStore(), owner = claimInstall(store, "Owner", DESKTOP);
+  const author = redeemJoin(store, createInvite(store, owner.member, null).code, "Author", DESKTOP);
+  const journal = makeJournal();
+  setCallerConversationResolverForTests(() => null);
+  try {
+    journal.executeOperation({ ...add("legacy", "queued"), operationId: "held-legacy", kind: "native-queue",
+      action: "add", origin: { kind: "operator", teammate: true } });
+    const remove = { action: "delete", conversationId, binding, expectedRevision: 1, entryId: "held-legacy", idempotencyKey: "withdraw" };
+    expect((await post(remove, journal, author.cookie)).status).toBe(403);
+    store.recordMessageAuthor({ clientMessageId: nativeQueueDeliveryKey("held-legacy", 1), memberId: author.member.id,
+      conversationId, textDigest: null, at: "2026-01-01T00:00:00.000Z" });
+    expect((await post(remove, journal, author.cookie)).status).toBe(200);
+    expect(journal.operationResult("held-legacy")!.receipt.reason).toBe("delivery-discarded");
+  } finally { journal.close(); }
+});

@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
+import { recheckWaitingMessages } from "@/lib/runtime/queuedAuthor";
 import { managedWorkspaceIds, projectReach, workspaceScope } from "@/lib/team/workspaceAccess";
 import type { WorkspacesView } from "@/lib/team/contract";
 import { crossOrigin, readJson, requireMember, requireOwner, teamErrorResponse, teamJson } from "@/lib/team/http";
@@ -51,6 +52,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   try {
     const body = await readJson(req);
     const { workspace, created } = createWorkspace(authed.store, authed.live.member, body as { id: unknown; name: unknown }, requestWorkspaceOptions());
+    if (workspace.projects.length) void recheckWaitingMessages().catch(() => console.error("[team] queued messages await an access check"));
     return teamJson({ workspace }, created ? 201 : 200);
   } catch (error) {
     return teamErrorResponse(error);

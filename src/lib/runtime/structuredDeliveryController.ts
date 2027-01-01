@@ -1482,10 +1482,10 @@ export async function bindStructuredDeliveryQueue(
           ? TEAMMATE_EDIT_HELD : undefined), note, step, settled),
       authorAccess,
       missingSender: id => !lookup(id),
-      withdrawHeldAdd: async operationId => {
+      withdrawHeldAdd: async (operationId, reason) => {
         if (!client.nativeQueueTransition) throw new Error("native queue journal is unavailable");
-        const { receipt } = await client.nativeQueueTransition(operationId, { phase: "seat-withdrawal", reason: AUTHOR_ACCESS_LOST });
-        if (receipt.status !== "failed" || receipt.reason !== AUTHOR_ACCESS_LOST) throw new Error("native queue entry changed");
+        const { receipt } = await client.nativeQueueTransition(operationId, { phase: "seat-withdrawal", reason });
+        if (receipt.status !== "failed" || receipt.reason !== reason) throw new Error("native queue entry changed");
         await settleNativeQueueEntry(registry, { conversationId: receipt.conversationId, entryId: operationId,
           state: "refused", reason: receipt.reason }, progressStore);
       },

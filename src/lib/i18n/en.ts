@@ -1876,6 +1876,7 @@ export const en = {
   "receipt.human.liveContextNotAcknowledged": "The current turn could not confirm context delivery. Your draft is back.",
   "receipt.human.liveContextPlacementUnavailable": "Codex cannot guarantee adding context to the running turn. Your draft is back.",
   "receipt.human.noTurn": "there is no active turn",
+  "receipt.human.authorNotFound": "Not sent. The author of this message could not be identified.",
   "receipt.human.authorAccessLost": "Not sent. The author lost access to this project.",
   "receipt.human.discarded": "Discarded",
   "receipt.human.unsupportedCapability": "Delegatus has no channel for this control here",

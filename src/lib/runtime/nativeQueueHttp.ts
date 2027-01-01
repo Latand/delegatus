@@ -9,7 +9,7 @@ import { agentRegistry, DeliveryReservationConflictError, type AgentRegistry, ty
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, refuseAnonymous, settleMessageAuthor, teamActor } from "@/lib/team";
-import { admitConversationMember, canRemoveMessage, personMessageOrigin } from "@/lib/team/authorship";
+import { admitConversationMember, canRemoveMessage, personMessageOrigin, recoverPersonOrigin } from "@/lib/team/authorship";
 import type { TeamActor } from "@/lib/team/contract";
 import { limitedImageReach } from "@/lib/team/workspaceRoute";
 import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
@@ -67,6 +67,17 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   const client = dependencies.client();
   if (!client?.nativeQueueRead) return NextResponse.json({ error: "native queue journal is unavailable" }, { status: 503 });
   const lookup = (id: string) => (dependencies.registry ?? agentRegistry)().conversation(id as ViewerConversationId);
+  const canRemove = (actor: TeamActor, entry: NativeQueueRecord) => {
+    const origin = entry.versions.find(version => version.revision === entry.revision)?.origin;
+    if (origin?.kind === "operator" && origin.teammate && !origin.teammateId) {
+      const registry = (dependencies.registry ?? agentRegistry)();
+      const owner = registry.deliverySnapshotForOperation(entry.entryId).deliveryOperationOwners[entry.entryId];
+      const key = owner && !owner.directAdmission && entry.revision === 1
+        ? owner.clientMessageId : nativeQueueDeliveryKey(entry.entryId, entry.revision);
+      return canRemoveMessage(actor, recoverPersonOrigin(origin, entry.conversationId, key) ?? origin);
+    }
+    return canRemoveMessage(actor, origin && resolveQueuedAgent(lookup, origin));
+  };
   if (request.method === "GET") {
     const conversationId = request.nextUrl.searchParams.get("conversationId");
     if (!conversationId || !/^conversation_[a-zA-Z0-9_-]+$/.test(conversationId)) return NextResponse.json({ error: "conversationId is invalid" }, { status: 400 });
@@ -75,10 +86,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
         client.nativeQueueRead(conversationId), dependencies.nativeSnapshot?.(conversationId) ?? null,
       ]);
       const actor = teamActor(request);
-      return NextResponse.json({ entries: entries.map(entry => {
-        const origin = entry.versions.find(version => version.revision === entry.revision)?.origin;
-        return { ...entry, canRemoveHeld: canRemoveMessage(actor, origin && resolveQueuedAgent(lookup, origin)) };
-      }), native });
+      return NextResponse.json({ entries: entries.map(entry => ({ ...entry, canRemoveHeld: canRemove(actor, entry) })), native });
     } catch {
       return NextResponse.json({ error: "native queue history is unavailable" }, { status: 503 });
     }
@@ -156,8 +164,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
       if (!entry || entry.conversationId !== conversationId || entry.revision !== expectedRevision || !sameNativeQueueBinding(entry.binding, binding)) {
         return NextResponse.json({ error: "queue entry changed" }, { status: 409 });
       }
-      const origin = entry.versions.find(version => version.revision === entry.revision)?.origin;
-      if (!canRemoveMessage(person, origin && resolveQueuedAgent(lookup, origin))) {
+      if (!canRemove(person, entry)) {
         return NextResponse.json({ error: "only the author or owner may remove this message" }, { status: 403 });
       }
       const removed = (row: NativeQueueRecord) => row.state === "refused" && row.reason === "delivery-discarded";

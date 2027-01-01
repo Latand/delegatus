@@ -33,7 +33,7 @@ import { revokeMember, restoreMember } from "@/lib/team/members";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER } from "./structuredDeliveryQueue";
 import { admitAgentInput, telegramWithheld } from "./telegramAuthority";
-import { AUTHOR_ACCESS_LOST, parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
+import { AUTHOR_ACCESS_LOST, AUTHOR_NOT_FOUND, parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { NextRequest } from "next/server";
 import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
@@ -1816,3 +1816,252 @@ test.each(["final write", "restart"] as const)("Claude revocation at %s keeps th
     }
     expect(f.journal.operationResult("member")?.receipt).toMatchObject({ status: "failed", reason: AUTHOR_ACCESS_LOST });
   }, false, "claude"));
+
+function busyConversation(f: ReturnType<typeof fixture>) {
+  const health = f.host.health.bind(f.host);
+  const state = { busy: true };
+  f.host.health = async () => ({ ...await health(), status: state.busy ? "active" : "idle", activeTurnRef: state.busy ? "busy" : null });
+  return state;
+}
+
+function queueWords(f: ReturnType<typeof fixture>, operationId: string, origin: MessageOrigin) {
+  f.journal.executeOperation({ kind: "send", text: operationId, conversationId: f.conversation.id,
+    operationId, idempotencyKey: "submission-" + operationId, policy: "queue", origin });
+}
+
+test.each(["claude", "codex"] as const)("%s revocation inside the host call before the guarded write", async engine =>
+  withTeamAgents(async f => {
+    const turn = busyConversation(f);
+    const host: EngineHost = f.host;
+    const write = f.host.send.bind(f.host);
+    let checked = false;
+    host.send = async (entry, _first, authorize) => {
+      if (entry.id === "member") {
+        revokeWaitingMember();
+        checked = true;
+      }
+      authorize?.();
+      return write(entry);
+    };
+    await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }], { registry: f.registry, client: f.client, ...quiet });
+    queueWords(f, "member", personMessageOrigin({ kind: "member", memberId: "m_member" }));
+    queueWords(f, "owner", { kind: "operator" });
+    await settleQueue();
+    expect(checked).toBe(false);
+    turn.busy = false;
+    await settleQueue();
+    expect(checked).toBe(true);
+    expect(f.journal.operationResult("member")?.receipt).toMatchObject({ status: "failed", reason: AUTHOR_ACCESS_LOST });
+    expect(f.host.ledger.writes.map(row => row.id)).toEqual(["owner"]);
+  }, false, engine));
+
+test.each(["active", "revoked", "absent", "missing person", "other conversation", "read failed", "retry"] as const)(
+  "a legacy person submission does not strand the next Claude message: %s", async mode => withTeamAgents(async f => {
+    const turn = busyConversation(f), store = teamStore();
+    const key = "submission-legacy";
+    if (mode !== "absent") store.recordMessageAuthor({ clientMessageId: key, memberId: mode === "missing person" ? "m_missing" : "m_member",
+      conversationId: mode === "other conversation" ? "conversation_other" : f.conversation.id,
+      at: "2026-01-02T00:00:00.000Z", textDigest: null });
+    await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }], { registry: f.registry, client: f.client, ...quiet });
+    queueWords(f, "legacy", { kind: "operator", teammate: true });
+    if (mode === "retry") {
+      // The old journal omitted the origin from request_json. Only the
+      // effect carries the mark until settlement.
+      const { Database } = await import("bun:sqlite");
+      const db = new Database(path.join(f.root, "journal.sqlite"));
+      try { db.run("UPDATE operations SET request_json = json_remove(request_json, '$.origin') WHERE operation_id = 'legacy'"); }
+      finally { db.close(); }
+    }
+    if (mode === "revoked" || mode === "retry") revokeWaitingMember();
+    queueWords(f, "owner", { kind: "operator" });
+    if (mode === "read failed") {
+      const read = spyOn(store, "messageAuthors").mockImplementationOnce(() => { throw new Error("unreadable"); });
+      try {
+        await kickStructuredDeliveryQueue();
+        expect(read).toHaveBeenCalled();
+        expect(f.journal.operationResult("legacy")?.receipt.status).toBe("queued");
+      } finally { read.mockRestore(); }
+    }
+    await settleQueue();
+    expect(f.host.ledger.writes).toEqual([]);
+    if (mode === "retry") {
+      store.recordMessageAuthor({ clientMessageId: "new-key", memberId: "m_owner", conversationId: f.conversation.id,
+        at: "2026-01-03T00:00:00.000Z", textDigest: null });
+      const retry = f.journal.retryOperation("legacy", "new-key");
+      await settleQueue();
+      expect(f.journal.operationResult(retry.operationId)?.receipt.reason).toBe(AUTHOR_ACCESS_LOST);
+    }
+    turn.busy = false;
+    await settleQueue();
+    const allowed = mode === "active" || mode === "read failed";
+    expect(f.host.ledger.writes.map(row => row.id)).toEqual(allowed ? ["legacy", "owner"] : ["owner"]);
+    if (allowed) expect(f.host.ledger.writes[0]!.origin?.teammateId).toBe("m_member");
+    else expect(f.journal.operationResult("legacy")?.receipt).toMatchObject({ status: "failed",
+      reason: mode === "revoked" || mode === "retry" ? AUTHOR_ACCESS_LOST : AUTHOR_NOT_FOUND });
+  }, false, "claude"));
+
+test.each(["active", "revoked", "absent"] as const)("legacy Codex add uses the admitted version key: %s", async mode =>
+  withTeamAgents(async (f, agents) => {
+    const a = nativeAgent(f, agents.owner), store = teamStore();
+    await bindStructuredDeliveryQueue([{ key: a.key, host: a.host }], { registry: f.registry, client: f.client, ...quiet });
+    a.person("owner", "busy"); await settleQueue();
+    const binding = { threadId: a.key.sessionId, accountId: "account-a" };
+    f.journal.executeOperation({ kind: "native-queue", action: "add", conversationId: agents.owner, binding,
+      operationId: "legacy", idempotencyKey: "request-key", text: "legacy", origin: { kind: "operator", teammate: true } });
+    if (mode !== "absent") store.recordMessageAuthor({ clientMessageId: "legacy-v1", memberId: "m_member",
+      conversationId: agents.owner, at: "2026-01-02T00:00:00.000Z", textDigest: null });
+    if (mode === "revoked") revokeWaitingMember();
+    a.native("owner", "add", "next"); await settleQueue();
+    a.endTurn(); await settleQueue();
+    if (mode === "active") {
+      expect(store.turnTeammate(agents.owner)).toBe("m_member");
+      a.endTurn(); await settleQueue();
+    } else expect(a.entry("legacy")).toMatchObject({ state: "refused", reason: mode === "absent" ? AUTHOR_NOT_FOUND : AUTHOR_ACCESS_LOST });
+    expect(a.turns).toEqual(mode === "active" ? ["busy", "legacy", "next"] : ["busy", "next"]);
+  }, false));
+
+test.each(["active", "revoked", "no projects", "unreadable", "different member", "unbound"] as const)(
+  "a Legatus first prompt requires its member's live project set: %s", async mode => withTeamAgents(async f => {
+    const { MEMBER_WORKSPACE_SET } = await import("@/lib/team/workspacePrincipal");
+    const { canDiscardOperation } = await import("./queuedAuthor");
+    const artifact = path.join(f.root, "service.jsonl");
+    fs.writeFileSync(artifact, "{}\n");
+    const workspace = { memberId: "m_member", workspaceId: MEMBER_WORKSPACE_SET };
+    const profile = emptyLaunchProfile({ cwd: f.root, project: "legatus:install-fixture",
+      workspace: mode === "unbound" ? undefined : mode === "different member" ? { ...workspace, memberId: "m_other" } : workspace });
+    f.registry.reconcileConversations([{ engine: "codex", path: artifact, accountId: "account-a", launchProfile: profile,
+      turn: { state: "idle", source: "empty", terminalAt: null }, observedAt: "2026-01-01T00:00:00.000Z" }]);
+    const id = f.registry.conversationForPath(artifact)!.id;
+    const a = hostedAgent(f, id), store = teamStore();
+    await bindStructuredDeliveryQueue([{ key: a.key, host: a.host }], { registry: f.registry, client: f.client, ...quiet });
+    const spawn = beginLegacySpawnFixture(f.registry, { engine: "codex", cwd: f.root, launchProfile: { ...profile, workspace } });
+    if (spawn.kind !== "created") throw new Error("spawn refused");
+    const origin = spawnMessageOrigin(spawn.receipt, f.registry)!;
+    expect(origin.teammateId).toBe(workspace.memberId);
+    f.registry.holdDelivery(id, "held", "held", "text", [], null, { operationId: "held", origin });
+    f.journal.executeOperation({ kind: "send", text: "start", operationId: "start", idempotencyKey: "start",
+      conversationId: id, policy: "queue", origin });
+    if (mode === "revoked") revokeWaitingMember();
+    if (mode === "no projects") store.removeWorkspaceMember("w_queue", "m_member");
+    const discard = () => canDiscardOperation({ kind: "member", memberId: "m_member" }, f.registry,
+      f.registry.deliverySnapshotForOperation("held"), "held", id);
+    if (mode === "unreadable") {
+      const failure = spyOn(store, "workspaceMemberships").mockImplementation(() => { throw new Error("unavailable"); });
+      try {
+        await settleQueue();
+        expect(a.written()).toEqual([]);
+        expect(f.journal.operationResult("start")!.receipt.status).toBe("queued");
+        expect(discard()).toBe(false);
+      } finally { failure.mockRestore(); }
+    }
+    const allowed = mode === "active" || mode === "unreadable";
+    expect(discard()).toBe(allowed);
+    await settleQueue();
+    expect(a.written()).toEqual(allowed ? ["start"] : []);
+    if (!allowed) expect(f.journal.operationResult("start")!.receipt.reason).toBe(AUTHOR_ACCESS_LOST);
+  }, false));
+
+test("creating a workspace rechecks journaled and pre-journal messages while Claude is busy", async () =>
+  withTeamAgents(async f => {
+    const { POST } = await import("@/app/api/team/workspaces/route");
+    const { MEMBER_COOKIE, mintSession } = await import("@/lib/team/sessions");
+    const turn = busyConversation(f), store = teamStore(), id = f.conversation.id;
+    const project = conversationProjectKey(f.conversation.projectOwnership, f.conversation.generations.at(-1)!.launchProfile)!;
+    setAgentRegistryForTests(f.registry);
+    try {
+      await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }], { registry: f.registry, client: f.client, ...quiet });
+      const hold = (who: string) => {
+        const origin = personMessageOrigin({ kind: "member", memberId: "m_" + who });
+        queueWords(f, who, origin);
+        return f.registry.holdDelivery(id, who, "held-" + who, "text", [], null, { operationId: "held-" + who, origin });
+      };
+      const member = hold("member"), owner = hold("owner");
+      await settleQueue();
+      expect(f.journal.operationResult("member")!.receipt.status).toBe("queued");
+      const session = mintSession(store, "m_owner", "claim", { surface: "desktop", browser: "chrome" });
+      const result = await POST(new NextRequest("http://localhost/api/team/workspaces", { method: "POST",
+        headers: { host: "localhost", cookie: MEMBER_COOKIE + "=" + session.value, "content-type": "application/json" },
+        body: JSON.stringify({ id: "w_" + "a".repeat(32), name: "Other", projects: [project] }) }));
+      expect(result.status).toBe(201);
+      await settleQueue();
+      expect(f.registry.heldDeliveryById(member.id)).toMatchObject({ state: "failed", error: AUTHOR_ACCESS_LOST });
+      expect(f.registry.heldDeliveryById(owner.id)?.state).toBe(owner.state);
+      expect(f.journal.operationResult("member")!.receipt.reason).toBe(AUTHOR_ACCESS_LOST);
+      expect(f.journal.operationResult("owner")!.receipt.status).toBe("queued");
+      expect(f.host.ledger.writes).toEqual([]);
+      turn.busy = false;
+      await settleQueue();
+      expect(f.host.ledger.writes.map(row => row.id)).toEqual(["owner"]);
+    } finally { setAgentRegistryForTests(null); }
+  }, false, "claude"));
+
+for (const branch of ["direct", "recovered"] as const) test.each(["revoke", "narrow", "replay", "owner", "agent"] as const)(
+  `a ${branch} mandate uses the recorded designator on a busy conversation: %s`, async mode => withTeamAgents(async (f, agents) => {
+    const { executeOrchestratorSeatRequest, productionSeatCommandDependencies } = await import("@/lib/orchestrator/seatCommand");
+    const clientModule = await import("./client");
+    const recovery = await import("./structuredRecovery");
+    const delivery = await import("./structuredMessageDelivery");
+    const turn = busyConversation(f), id = f.conversation.id, generation = f.conversation.generations.at(-1)!;
+    const project = conversationProjectKey(f.conversation.projectOwnership, generation.launchProfile)!;
+    const target = { conversationId: id, project, path: generation.path, cwd: f.root, engine: "claude" as const };
+    const seat = { conversationId: id, clientRequestId: "mandate-request", project, mandate: "Coordinate" };
+    const workspace = { memberId: "m_member", workspaceId: "w_queue" };
+    const client = { ...f.client, ...runtimeJournalClient(f.journal) };
+    setAgentRegistryForTests(f.registry);
+    const clientSpy = spyOn(clientModule, "runtimeHostClient").mockReturnValue(client);
+    const recover = spyOn(recovery, "recoverDeadStructuredConversation").mockResolvedValue({
+      target: null, path: target.path, conversationId: id, spawned: false });
+    const enqueue = spyOn(delivery, "enqueueStructuredMessage");
+    if (branch === "recovered") enqueue.mockResolvedValueOnce(null);
+    try {
+      await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }], { registry: f.registry, client: f.client, ...quiet });
+      projectHostedRestart(f.journal, "claude", id, f.key.sessionId, f.root, target.path);
+      if (mode === "replay" || mode === "revoke") {
+        expect(beginOrchestratorSeatIntent({ ...seat, mode: "existing", workspace }).kind).toBe("begun");
+      }
+      const result = await executeOrchestratorSeatRequest({ ...seat, origin: { kind: "operator" }, workspaceMemberId: "m_owner" },
+        { ...productionSeatCommandDependencies, resolveProject: () => ({ project, displayName: "Queue" }),
+          conversationTarget: () => ({ kind: "eligible", ...target }), startBoardReport: undefined, stampRegistryIdentity: () => {} },
+        mode === "agent" ? { kind: "agent", conversationId: agents.member, seatEpoch: null } : null,
+        mode === "agent" ? { workspace } : { workspaceMemberId: mode === "narrow" ? "m_member" : "m_owner" });
+      expect({ status: result.status, error: result.body.error }).toEqual({ status: 200, error: undefined });
+      expect(enqueue.mock.calls.length).toBe(branch === "direct" ? 1 : 2);
+      const input = enqueue.mock.calls.at(-1)![0];
+      expect(input.origin?.teammateId).toBe(mode === "owner" ? undefined : "m_member");
+      const admission = f.registry.deliveryAdmissionForKey(id, input.clientMessageId!);
+      if (admission.outcome !== "admitted") throw new Error("mandate not admitted");
+      await settleQueue();
+      expect(f.host.ledger.writes).toEqual([]);
+      if (mode === "narrow") teamStore().removeWorkspaceMember("w_queue", "m_member");
+      else if (mode !== "replay") revokeWaitingMember();
+      turn.busy = false;
+      await settleQueue();
+      const allowed = mode === "owner" || mode === "replay";
+      expect(f.host.ledger.writes.length).toBe(allowed ? 1 : 0);
+      if (!allowed) expect(f.journal.operationResult(admission.operationId)?.receipt).toMatchObject({ status: "failed", reason: AUTHOR_ACCESS_LOST });
+    } finally {
+      enqueue.mockRestore(); recover.mockRestore(); clientSpy.mockRestore(); setAgentRegistryForTests(null);
+    }
+  }, false, "claude"));
+
+test("revocation plans shutdown and checks held work before an unrelated send finishes", async () =>
+  withTeamAgents(async f => {
+    const { setStructuredDeliveryKick } = await import("./structuredDeliverySignal");
+    const store = teamStore();
+    const held = f.registry.holdDelivery(f.conversation.id, "pending", "legacy", "text", [], null,
+      { operationId: "legacy", origin: { kind: "operator", teammate: true } });
+    store.recordMessageAuthor({ clientMessageId: "legacy", memberId: "m_member", conversationId: f.conversation.id,
+      at: "2026-01-02T00:00:00.000Z", textDigest: null });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    setStructuredDeliveryKick(() => pending);
+    revokeWaitingMember();
+    const planned = spyOn(store, "markRevocationPlanned");
+    const work = reconcileMemberRevocations({ store, registry: f.registry, client: f.client, assertActive: () => {} });
+    try {
+      expect(planned).toHaveBeenCalledTimes(1);
+      expect(store.memberRevocationPending()).toBe(true);
+    } finally { release(); setStructuredDeliveryKick(null); planned.mockRestore(); await work; }
+    expect(f.registry.heldDeliveryById(held.id)?.error).toBe(AUTHOR_ACCESS_LOST);
+    expect(store.memberRevocationPending()).toBe(false);
+  }, false));

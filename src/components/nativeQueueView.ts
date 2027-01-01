@@ -1,6 +1,6 @@
 import type { SelectedContextRef } from "@/lib/selection/selectedContext";
 import type { NativeQueuedSubmission, NativeQueueSnapshot } from "@/lib/runtime/nativeCodexQueue";
-import { AUTHOR_ACCESS_LOST } from "@/lib/runtime/messageOrigin";
+import { authorRefusal } from "@/lib/runtime/messageOrigin";
 import { heldByDelegatus, type NativeQueueRecord } from "@/lib/runtime/nativeQueueContracts";
 import type { RuntimeSendSettings } from "@/lib/runtime/contracts";
 import type { StructuredImageRef } from "@/lib/runtime/structuredContent";
@@ -196,7 +196,7 @@ export function projectNativeQueue(input: NativeQueueViewInput): NativeQueueView
      "129 messages" above a queue holding one. History belongs to the transcript,
      which is where a delivered message actually appears. */
   const live = input.entries.filter((entry) => !TERMINAL.has(entry.state)
-    || (entry.state === "refused" && entry.reason === AUTHOR_ACCESS_LOST));
+    || (entry.state === "refused" && authorRefusal(entry.reason)));
   const rows: NativeQueueRow[] = live.map((entry) => {
     const version = latestVersion(entry);
     const busy = inFlight.has(entry.entryId) || (!heldByDelegatus(entry) && entry.mutationOperationId !== null && entry.state !== "uncertain");

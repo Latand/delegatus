@@ -136,7 +136,12 @@ export class NativeQueueExecutor {
       return host === this.port.resolveHost(command.conversationId) && current && sameNativeQueueBinding(current, binding)
         && (!this.port.writerClaim || writer === this.port.writerClaim(command.conversationId));
     };
-    const held = command.action === "add" && this.port.holdsAdd?.(version?.origin ?? command.origin) === true;
+    // A legacy add's command has just been joined to its author record.
+    // Only that exact unedited version may take the recovered identity.
+    const origin = command.action === "add" && version?.operationId === command.operationId
+      && version.origin?.kind === "operator" && version.origin.teammate && !version.origin.teammateId
+      && command.origin?.teammateId ? command.origin : version?.origin ?? command.origin;
+    const held = command.action === "add" && this.port.holdsAdd?.(origin) === true;
     if (!host && held && owns()) return "host-gone";
     if ((!host || !native) && rebinding && sameNativeQueueBinding(this.port.binding(command.conversationId) ?? command.binding, binding)) {
       note("awaiting-host", "the account switch's successor has no host yet");
@@ -185,8 +190,8 @@ export class NativeQueueExecutor {
         return current;
       };
       const currentHealth = assertCurrent();
-      if (command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin, command.operationId) && !currentHealth.idle) {
-        this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
+      if (command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, origin, command.operationId) && !currentHealth.idle) {
+        this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, origin);
         note("awaiting-turn", "waiting for the current turn to finish");
         return false;
       }
@@ -210,8 +215,8 @@ export class NativeQueueExecutor {
       await transition({ phase: "prepared", input, ...(rebinding ? { binding } : {}) });
       prepared = true;
       const dispatchHealth = assertCurrent();
-      if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
-      const guardedAdd = command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin, command.operationId);
+      if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, origin);
+      const guardedAdd = command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, origin, command.operationId);
       if (guardedAdd && !dispatchHealth.idle) {
         await transition({ phase: "deferred", reason: "waiting for guarded idle dispatch" });
         return false;
@@ -220,8 +225,8 @@ export class NativeQueueExecutor {
       const authorizeWrite = () => {
         try {
           const current = assertCurrent();
-          if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
-          if (command.action === "add" && (guardedAdd ? !current.idle : this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin, command.operationId))) {
+          if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, origin);
+          if (command.action === "add" && (guardedAdd ? !current.idle : this.port.requiresDispatchGuard?.(command.conversationId, origin, command.operationId))) {
             throw new StructuredDispatchDeferredError("native queue requires guarded idle dispatch");
           }
         } catch (error) {

@@ -293,7 +293,8 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<Record<stri
   const admission = caller.kind === "agent"
     ? { workspace: conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), caller.conversationId) ?? undefined }
     : seatRequestAdmission(req, caller);
-  const result = await executeOrchestratorSeatRequest(body, undefined, null, admission);
+  const result = await executeOrchestratorSeatRequest(body, undefined, caller.kind === "agent"
+    ? { kind: "agent", conversationId: caller.conversationId, seatEpoch: null } : null, admission);
   return NextResponse.json(result.body, { status: result.status });
 }
 

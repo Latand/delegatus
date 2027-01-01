@@ -14,7 +14,9 @@ import { isInterruptionObligationId } from "@/lib/runtime/interruptionObligation
 import { isInterruptedCodexContinuationId } from "@/lib/runtime/recoveryNotices";
 import type { StructuredMessageRequest, StructuredMessageResult } from "@/lib/runtime/structuredMessageDelivery";
 import { existingTeamStore } from "@/lib/team/store";
-import { admitConversationMember, settleMessageAuthor } from "@/lib/team/authorship";
+import { nativeQueueDeliveryKey } from "@/lib/runtime/deliveryDedup";
+import { authorRefusal } from "@/lib/runtime/messageOrigin";
+import { admitConversationMember, recoverPersonOrigin, settleMessageAuthor } from "@/lib/team/authorship";
 import { bindLegatusRelay, earlierRelayBindings, finishRelayPredecessor, finishRelayReservation, legatusSenderAllowed, relayBinding } from "@/lib/monitor/legatusRelay";
 import { relaySeatRevocation } from "./seatStore";
 import { onLegatusRelayChange, onSeatChannelChange } from "./seatChannelSignal";
@@ -141,7 +143,8 @@ async function save(row: SeatChannelRecord, registry: AgentRegistry): Promise<Se
 function stampRedirectAuthor(row: SeatChannelRecord): void {
   if (!row.toConversationId || !row.payload) return;
   const author = row.clientMessageId ? existingTeamStore()?.messageAuthors([row.clientMessageId]).get(row.clientMessageId) : null;
-  if (!author) return;
+  if (!author || author.conversationId !== row.fromConversationId
+    || row.payload.origin?.teammateId && row.payload.origin.teammateId !== author.memberId) return;
   settleMessageAuthor({ actor: { kind: "member", memberId: author.memberId }, clientMessageId: seatRedirectKey(row.fromOperationId),
     conversationId: row.toConversationId, path: null,
     text: `${seatRedirectNote(row.sentAt ?? row.at, row.revokedAt)}\n${row.payload.text}` });
@@ -151,7 +154,10 @@ function stampRedirectAuthor(row: SeatChannelRecord): void {
 }
 function admitRedirectMember(row: SeatChannelRecord): boolean {
   const store = existingTeamStore();
-  const memberId = store?.latestConversationMember(row.fromConversationId);
+  const origin = row.payload?.origin;
+  // Older unmarked sends have only a conversation fence. Never replace
+  // a captured sender with the last person to write to the predecessor.
+  const memberId = origin?.teammate ? origin.teammateId : store?.latestConversationMember(row.fromConversationId);
   if (memberId && store?.member(memberId)?.status !== "active") return false;
   if (memberId && row.toConversationId) admitConversationMember({ kind: "member", memberId }, row.toConversationId);
   return true;
@@ -293,6 +299,13 @@ async function reconcileRevocation(revocation: OrchestratorRevocation, ports: Om
       } else if (!row.payload && sourceOwner?.evidenceText && !sourceOwner.evidenceImageCount) {
         row = { ...row, payload: { text: sourceOwner.evidenceText, origin: sourceOwner.command.origin } };
       }
+      if (row.payload?.origin?.teammate && row.payload.origin.kind === "operator" && !row.payload.origin.teammateId) {
+        const key = nativeEntry && (sourceOwner?.directAdmission || nativeEntry.revision > 1)
+          ? nativeQueueDeliveryKey(nativeEntry.entryId, nativeEntry.revision) : row.clientMessageId;
+        const recovered = recoverPersonOrigin(row.payload.origin, row.fromConversationId, key);
+        if (!recovered) { complete = false; continue; }
+        row = { ...row, payload: { ...row.payload, origin: recovered } };
+      }
       const deliveryId = sourceOwner?.deliveryId ?? held.find(item => item.command.operationId === row.fromOperationId)?.id;
       const readDelivery = () => deliveryId === undefined ? undefined : registry.heldDeliveryById(deliveryId);
       const native = sourceOwner?.directAdmission === "native-queue-add" || Boolean(nativeEntry);
@@ -328,6 +341,15 @@ async function reconcileRevocation(revocation: OrchestratorRevocation, ports: Om
       }
       let withdrawal: SeatWithdrawal;
       if (native && !await ports.withdrawNative?.(row.fromConversationId, row.fromOperationId)) { complete = false; continue; }
+      if (native && client.nativeQueueRead) {
+        // A person or revocation can win the same withdrawal CAS. The
+        // successor must not resurrect a message that already ended.
+        const after = (await client.nativeQueueRead(row.fromConversationId)).find(item => item.entryId === row.fromOperationId);
+        if (after?.state === "refused" && (after.reason === "delivery-discarded" || authorRefusal(after.reason))) {
+          await save({ ...row, outcome: "dropped", reason: after.reason, payload: undefined }, registry);
+          continue;
+        }
+      }
       if (row.outcome === "awaiting-seat") withdrawal = "withdrawn";
       else if (original) {
         if (original.receipt.status === "failed" && original.receipt.reason !== SEND_SEAT_REVOKED_REASON && !native) {

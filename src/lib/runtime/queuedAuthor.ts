@@ -2,11 +2,15 @@ import { agentRegistry, type AgentRegistry, type RegistryFile, type RegistryConv
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
-import { canRemoveMessage } from "@/lib/team/authorship";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { orchestratorSeatForOrUnknown } from "@/lib/orchestrator/seats";
+import { MEMBER_WORKSPACE_SET } from "@/lib/team/workspacePrincipal";
+import { workspaceScope } from "@/lib/team/workspaceAccess";
+import { canRemoveMessage, recoverPersonOrigin } from "@/lib/team/authorship";
 import type { TeamActor } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { projectWorkspace } from "@/lib/team/workspaces";
-import { AUTHOR_ACCESS_LOST, type MessageOrigin } from "./messageOrigin";
+import { AUTHOR_ACCESS_LOST, AUTHOR_NOT_FOUND, type MessageOrigin } from "./messageOrigin";
 import { resolveQueuedAgent } from "./telegramAuthority";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 
@@ -40,8 +44,21 @@ export function queuedAuthorAccess(
     const project = conversationProjectKey(conversation.projectOwnership, generation.launchProfile)
       ?? conversationCatalogEntry(generation.path)?.project;
     if (!project) return "unknown";
-    const workspaceId = projectWorkspace(store, project);
-    const allowed = workspaceId && store.workspaceMemberships(member.id).some(row => row.workspaceId === workspaceId);
+    let allowed: boolean;
+    if (isLegatusProject(project)) {
+      // Only a Legatus bound to this member can use their set of projects.
+      let binding = generation.launchProfile.workspace;
+      if (!binding) {
+        const seats = orchestratorSeatForOrUnknown(project);
+        if (!seats) return "unknown";
+        binding = [seats.pending, seats.active].find(seat => seat?.conversationId === conversation.id)?.workspace;
+      }
+      allowed = binding?.workspaceId === MEMBER_WORKSPACE_SET && binding.memberId === member.id
+        && workspaceScope(store, member.id).projectFilter.allowed.length > 0;
+    } else {
+      const workspaceId = projectWorkspace(store, project);
+      allowed = !!workspaceId && store.workspaceMemberships(member.id).some(row => row.workspaceId === workspaceId);
+    }
     if (store.workspaceAccessRevision() !== revision) return "unknown";
     return allowed ? "allowed" : "denied";
   } catch { return "unknown"; }
@@ -55,7 +72,8 @@ export function canDiscardOperation(actor: TeamActor, registry: AgentRegistry, s
     ?? Object.values(snapshot.heldDeliveries).find(row => row.command.operationId === operationId);
   const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
   const recorded = reservation?.command.origin;
-  const origin = recorded && resolveQueuedAgent(lookup, recorded);
+  const recovered = recorded && reservation && recoverPersonOrigin(recorded, reservation.conversationId, reservation.clientMessageId);
+  const origin = recovered ? resolveQueuedAgent(lookup, recovered) : recorded;
   if (!canRemoveMessage(actor, origin)) return false;
   if (actor.kind !== "member" || existingTeamStore()?.member(actor.memberId)?.role === "owner") return true;
   if (!reservation || !origin?.teammate || recipient && recipient !== reservation.conversationId) return false;
@@ -68,10 +86,17 @@ export function canDiscardOperation(actor: TeamActor, registry: AgentRegistry, s
 export async function recheckWaitingMessages(boundRegistry?: AgentRegistry, assertActive?: () => void): Promise<void> {
   assertActive?.();
   const drain = kickStructuredDeliveryQueue();
-  if (!drain && !boundRegistry) return;
-  await drain;
-  const registry = boundRegistry ?? agentRegistry();
+  await Promise.all([drain, recheckHeldMessages(boundRegistry ?? agentRegistry(), assertActive)]);
+}
+
+async function recheckHeldMessages(registry: AgentRegistry, assertActive?: () => void): Promise<void> {
   const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
+  const refusal = (id: string, origin: MessageOrigin | undefined, key: string | null) => {
+    const recovered = origin && recoverPersonOrigin(origin, id, key);
+    if (!recovered) return null;
+    if (recovered.kind === "operator" && recovered.teammate && !recovered.teammateId) return AUTHOR_NOT_FOUND;
+    return queuedAuthorAccess(lookup, id, recovered) === "denied" ? AUTHOR_ACCESS_LOST : null;
+  };
   const waitDeadlineAt = Date.now() + 5_000;
   let after = "";
   for (;;) {
@@ -79,17 +104,15 @@ export async function recheckWaitingMessages(boundRegistry?: AgentRegistry, asse
     for (const [key, row] of page) {
       after = key;
       if (!row.command.origin?.teammate || row.attempts || row.state === "delivery-uncertain") continue;
-      if (queuedAuthorAccess(lookup, row.conversationId, row.command.origin) !== "denied") continue;
+      if (!refusal(row.conversationId, row.command.origin, row.clientMessageId)) continue;
       assertActive?.();
       await registry.deliveryWriteOrBusy({ label: "delivery.author-access", waitDeadlineAt, operationId: row.command.operationId }, () => {
         assertActive?.();
         const current = registry.heldDeliveryById(key);
         if (!current || current.attempts || (current.state !== "held" && current.state !== "assigned")
           || current.command.operationId !== row.command.operationId) return;
-        const id = current.conversationId;
-        if (queuedAuthorAccess(lookup, id, current.command.origin) === "denied") {
-          registry.recordDeliveryOutcome(key, "failed", AUTHOR_ACCESS_LOST, "lost");
-        }
+        const reason = refusal(current.conversationId, current.command.origin, current.clientMessageId);
+        if (reason) registry.recordDeliveryOutcome(key, "failed", reason, "lost");
       });
     }
     if (page.length < 64) return;

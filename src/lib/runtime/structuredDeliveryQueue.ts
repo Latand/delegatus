@@ -20,7 +20,9 @@ import { parseRuntimeCommand, parseRuntimeIdleKillFence, parseRuntimeKillTargets
 import { withConversationActuation, type ActuationLease } from "@/lib/deliveryActuation";
 import { parseSelectedContextRef, type SelectedContextRef } from "@/lib/selection/selectedContext";
 
-import { AUTHOR_ACCESS_LOST, parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
+import { nativeQueueDeliveryKey } from "./deliveryDedup";
+import { recoverPersonOrigin } from "@/lib/team/authorship";
+import { AUTHOR_ACCESS_LOST, AUTHOR_NOT_FOUND, parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
 import { relayBinding } from "@/lib/monitor/legatusRelay";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
@@ -54,6 +56,8 @@ export interface StructuredDeliveryEffect {
 export type StructuredDeliveryTransition = "queued" | "delivering" | "applying" | "delivered" | "applied" | "answered" | "interrupted" | "failed" | "uncertain";
 
 interface StructuredOperationStatus {
+  idempotencyKey?: string;
+  nativeQueue?: { entryId: string; revision: number };
   kind?: string;
   retirementClaim?: RuntimeRetirementClaim | null;
   status: string;
@@ -104,7 +108,7 @@ export interface StructuredDeliveryQueuePort {
   ): Promise<NativeQueueExecution>;
   authorAccess?(conversationId: string, origin?: MessageOrigin): "allowed" | "denied" | "unknown";
   missingSender?(conversationId: string): boolean;
-  withdrawHeldAdd?(operationId: string): Promise<void>;
+  withdrawHeldAdd?(operationId: string, reason: string): Promise<void>;
   /** Whether an add stays in this queue until the conversation is idle, and
       then opens its own turn, instead of entering Codex's queue. */
   holdsNativeAdd?(origin?: MessageOrigin): boolean;
@@ -2147,6 +2151,24 @@ export class StructuredDeliveryQueue {
       if ((isMessageEffect(effect) || effect.kind === "answer" || (effect.kind === "native-queue" && effect.action === "add"))
         && effect.origin?.teammate && (durable.value?.status === "pending" || durable.value?.status === "queued")
         && !durable.value.deliveryUnverified && durable.value.reason !== "delivery-auto-retry") {
+        let authorMissing = false;
+        if (effect.origin.kind === "operator" && !effect.origin.teammateId) {
+          const receipt = durable.value;
+          // Direct Codex adds record the version key. A send converted to
+          // an add still uses the original browser submission key.
+          let key = receipt.kind === "native-queue" && receipt.nativeQueue
+            ? nativeQueueDeliveryKey(receipt.nativeQueue.entryId, receipt.nativeQueue.revision) : receipt.idempotencyKey;
+          if (receipt.presentationOperationId && receipt.presentationOperationId !== effect.operationId) {
+            const original = await this.checking(lane, effect, "reading the original submission", () => this.readStatus(receipt.presentationOperationId!));
+            if (!original.readable) return this.fenceUnavailable();
+            key = original.value?.idempotencyKey;
+          }
+          const recovered = recoverPersonOrigin(effect.origin, effect.conversationId, key);
+          if (recovered) {
+            effect.origin = recovered;
+            authorMissing = !recovered.teammateId;
+          }
+        }
         const access = this.port.authorAccess?.(effect.conversationId, effect.origin);
         // Preserve the Telegram refusal for an absent agent. A failed
         // membership read on an existing sender must stay retryable.
@@ -2154,13 +2176,14 @@ export class StructuredDeliveryQueue {
           && effect.origin.conversationId && !effect.origin.teammateId && this.port.missingSender?.(effect.origin.conversationId)
           && this.port.telegramFence?.(effect.conversationId, effect.origin);
         if (access === "unknown" && !missing) unknownAuthors.add(effect.operationId);
-        if (access === "denied" || missing) {
+        if (access === "denied" || missing || authorMissing) {
+          const reason = authorMissing ? AUTHOR_NOT_FOUND : missing ? TELEGRAM_HELD_FOR_OWNER : AUTHOR_ACCESS_LOST;
           if (effect.kind === "native-queue") {
             if (!this.port.withdrawHeldAdd) throw new Error("native queue withdrawal unavailable");
-            await this.port.withdrawHeldAdd(effect.operationId);
-            this.settleProgress(effect.operationId, "failed", AUTHOR_ACCESS_LOST);
+            await this.port.withdrawHeldAdd(effect.operationId, reason);
+            this.settleProgress(effect.operationId, "failed", reason);
           } else {
-            await this.transitionUnlessSettled(effect.operationId, "failed", { reason: missing ? TELEGRAM_HELD_FOR_OWNER : AUTHOR_ACCESS_LOST },
+            await this.transitionUnlessSettled(effect.operationId, "failed", { reason },
               { fromStatuses: ["pending", "queued"] });
           }
           continue;

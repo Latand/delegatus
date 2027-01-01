@@ -1,6 +1,6 @@
 "use client";
 
-import { AUTHOR_ACCESS_LOST } from "@/lib/runtime/messageOrigin";
+import { AUTHOR_ACCESS_LOST, AUTHOR_NOT_FOUND } from "@/lib/runtime/messageOrigin";
 import { useEffect, useRef, useState } from "react";
 
 import {
@@ -109,6 +109,7 @@ export interface NativeQueuePanelProps {
 /** The projection names a condition; this is where it becomes words, in the
     operator's own language. */
 function blockedText(blocked: NativeQueueBlocked, t: TFunction): string {
+  if (blocked.code === "refused" && blocked.detail === AUTHOR_NOT_FOUND) return t("receipt.human.authorNotFound");
   if (blocked.code === "refused" && blocked.detail === AUTHOR_ACCESS_LOST) return t("receipt.human.authorAccessLost");
   if (blocked.code === "held") return t("queue.blocked.held");
   const reason = blocked.code === "busy" ? t("queue.blocked.busy")

@@ -1,4 +1,4 @@
-import { AUTHOR_ACCESS_LOST } from "./messageOrigin";
+import { authorRefusal } from "./messageOrigin";
 import { relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
 import { protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
 import { relaySeatRevocation } from "@/lib/orchestrator/seatStore";
@@ -587,7 +587,7 @@ export function journalVerdict(
     return { state: "failed", disposition: "unverified",
       reason: reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION) ? SEND_UNVERIFIED_REASON : reason };
   }
-  if (status === "failed" && reason === AUTHOR_ACCESS_LOST) return { state: "failed", disposition: "lost", reason };
+  if (status === "failed" && authorRefusal(reason)) return { state: "failed", disposition: "lost", reason };
   if (status === "failed" || status === "rejected") {
     const primary = normalizeRuntimeDeliveryFailure(primaryFailure)
       ?? (reason !== SEND_LOST_REASON && reason !== DELIVERY_NEVER_HANDED_OVER && reason !== SEND_DISCARDED_REASON && reason !== SEND_SEAT_REVOKED_REASON
