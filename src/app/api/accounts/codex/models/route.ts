@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { activeCodexAccountId, listCodexAccounts } from "@/lib/accounts/codex";
-import { usableCodexCatalog } from "@/lib/accounts/codexPersistent";
+import { askCliForModeOffer, usableCodexCatalog } from "@/lib/accounts/codexPersistent";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 
 export const runtime = "nodejs";
@@ -15,6 +15,7 @@ export async function GET(request: NextRequest) {
   const accounts = listCodexAccounts().filter(account => (!requested || account.id === requested)
     && (allowed === null || allowed.includes(account.id)));
   if (requested && !accounts.length) return NextResponse.json({ error: "Codex account was not found in the requested pool" }, { status: 404 });
+  await askCliForModeOffer(accounts);
   return NextResponse.json({ accounts: accounts.map(account => ({ id: account.id, label: account.label,
     models: usableCodexCatalog(account.home) })) });
 }

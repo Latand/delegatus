@@ -270,6 +270,7 @@ import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
 import { thermalPolicySection } from "@/lib/runtime/thermalPolicy";
 import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
+import { askCliForModeOffer } from "@/lib/accounts/codexPersistent";
 import { roleLaunchChoices, roleLaunchModes, roleMappingRow, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
 import { listRoles, resolveSpawnRole } from "@/lib/roles/registry";
 import { spawnSizingRefusal } from "@/lib/roles/sizing";
@@ -6275,6 +6276,7 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     if (args.expectedRevision !== undefined) throw new Error("expectedRevision applies to a write; send it with overrides");
     if (args.until !== undefined) throw new Error("until ends a project's row; send it with overrides and project");
     const detail = args.detail === true;
+    if (detail) await askCliForModeOffer(listCodexAccounts());
     const { own, counts } = workerContext();
     const stored = readWorkerLimits();
     const machine = effectiveWorkerLimit("");
@@ -6312,6 +6314,7 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     throw new Error("expectedRevision must be a non-empty revision string");
   }
   if (args.project !== undefined && !text(args.project)) throw new Error("project must be non-empty");
+  await askCliForModeOffer(listCodexAccounts());
   const patch = parseRoleMappingPatch(args.overrides);
   if (typeof patch === "string") throw new McpToolRefusal(patch, { code: "role_presets_invalid", choices: roleLaunchChoices() });
   const project = args.project === undefined ? null : await resolveOrchestratorToolProject(text(args.project), dependencies, false);

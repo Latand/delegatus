@@ -1738,7 +1738,7 @@ async function runOrchestratorSeatRequest(
      mandate, and everything rebuilt from it, never carries it. */
   const spawnText = begun.seat.firstRun ? `${spawnMandate}\n\n${ORCHESTRATOR_FIRST_RUN_DIRECTIVE}` : spawnMandate;
 
-  const spawnFields = ["cwd", "effort", "fast", "serviceTier", "inheritedServiceTier", "accountId", "images", "roleParams", "allowSubagents"] as const;
+  const spawnFields = ["cwd", "effort", "effortBeforePersistent", "fast", "serviceTier", "inheritedServiceTier", "accountId", "images", "roleParams", "allowSubagents"] as const;
   const spawnRuntime = begun.kind === "replay"
     ? {
         ...(begun.seat.engine ? { engine: begun.seat.engine } : {}),
@@ -2331,6 +2331,7 @@ async function runOrchestratorRotation(
       : (rawBody.engine === undefined || rawBody.engine === incumbent.engine) && incumbent.model
         ? { model: incumbent.model } : {}),
     ...(rawBody.effort !== undefined ? { effort: rawBody.effort } : {}),
+    ...(rawBody.effortBeforePersistent !== undefined ? { effortBeforePersistent: rawBody.effortBeforePersistent } : {}),
     ...(rawBody.fast !== undefined ? { fast: rawBody.fast } : {}),
     ...(rawBody.serviceTier !== undefined ? { serviceTier: rawBody.serviceTier } : {}),
     ...(inheritedServiceTier !== undefined ? { inheritedServiceTier } : {}),

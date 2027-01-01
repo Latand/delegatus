@@ -232,6 +232,8 @@ export interface StructuredHostColumns {
   activeTurnRef: string | null;
   /** The effort the running turn was accepted with; absent when nothing named one. */
   activeTurnEffort?: string;
+  /** The model the thread's next turn still has to take; a Viewer that reconnects passes it on. */
+  replacesThreadModel?: string;
   attentionVerified?: boolean;
   agentStateAttention?: { pending: string[]; unverified: boolean };
   agentStateTurnStartedAt?: number | null;
@@ -1621,11 +1623,11 @@ export function serviceTierForSpeed(tier: string | null | undefined, fast: boole
   return tier && fast === (tier !== "default" && tier !== "standard") ? tier : null;
 }
 
-/** The effort a resumed conversation leaves persistent mode with: the one it already
-    keeps, or the ordinary one this resume replaces. */
+/** The effort a resumed conversation leaves persistent mode with: the one this resume
+    names, the one it already keeps, or the ordinary one this resume replaces. */
 function effortBeforeMode(current: LaunchProfile, requested: LaunchProfile): Pick<LaunchProfile, "effortBeforePersistent"> {
   if ((requested.effort ?? current.effort) !== PERSISTENT_EFFORT) return {};
-  const before = current.effort === PERSISTENT_EFFORT ? current.effortBeforePersistent : current.effort ?? requested.effortBeforePersistent;
+  const before = requested.effortBeforePersistent ?? (current.effort === PERSISTENT_EFFORT ? current.effortBeforePersistent : current.effort);
   return before ? { effortBeforePersistent: before } : {};
 }
 
@@ -3503,6 +3505,7 @@ function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
     writerClaimEpoch: Number.isSafeInteger(host.writerClaimEpoch) && (host.writerClaimEpoch ?? -1) >= 0 ? host.writerClaimEpoch! : 0,
     activeTurnRef: typeof host.activeTurnRef === "string" ? host.activeTurnRef : null,
     ...(typeof host.activeTurnRef === "string" && typeof host.activeTurnEffort === "string" ? { activeTurnEffort: host.activeTurnEffort.slice(0, 32) } : {}),
+    ...(typeof host.replacesThreadModel === "string" && host.replacesThreadModel ? { replacesThreadModel: host.replacesThreadModel.slice(0, 128) } : {}),
     attentionVerified: host.attentionVerified ?? Array.isArray(host.pendingAttention),
     ...(host.agentStateAttention && Array.isArray(host.agentStateAttention.pending) && typeof host.agentStateAttention.unverified === "boolean"
       ? { agentStateAttention: { pending: host.agentStateAttention.pending.filter(ref => typeof ref === "string" && ref.length <= 128).slice(0, 32),

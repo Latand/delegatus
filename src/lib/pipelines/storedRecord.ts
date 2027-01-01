@@ -41,11 +41,24 @@ export function restoreStoredModes(record: unknown): void {
     if (row.effortMode === PERSISTENT_EFFORT && row.effort === EFFORT_AFTER_PERSISTENT) row.effort = PERSISTENT_EFFORT;
     delete row.effortMode;
   };
+  /* An older release edits a stage by copying it, mark included, and writes its role anew,
+     without one. So the stage's choice and its role's are one value: a mark on one of the two
+     alone is left over from before that edit, and the ordinary effort beside it stands. */
+  const restoreStage = (stage: Record<string, unknown> | undefined) => {
+    const role = stage?.effectiveRole as Record<string, unknown> | undefined;
+    const marked = (row: Record<string, unknown>) => row.effortMode === PERSISTENT_EFFORT && row.effort === EFFORT_AFTER_PERSISTENT;
+    if (stage && role && typeof role === "object" && stage.effort != null && marked(stage) !== marked(role)) {
+      delete stage.effortMode;
+      delete role.effortMode;
+    }
+    restore(stage);
+    restore(role);
+  };
   const list = (value: unknown) => (Array.isArray(value) ? value : []) as Record<string, unknown>[];
   if (!record || typeof record !== "object") return;
   const pipeline = record as Record<string, unknown>;
   const originals = list(pipeline.legacyReviewConversions).map(conversion => conversion?.original as Record<string, unknown> | undefined);
-  for (const stage of [pipeline, ...originals].flatMap(graph => list(graph?.stages))) { restore(stage); restore(stage?.effectiveRole); }
+  for (const stage of [pipeline, ...originals].flatMap(graph => list(graph?.stages))) restoreStage(stage);
   for (const run of [...list(pipeline.runs), ...originals.map(graph => graph?.run as Record<string, unknown> | undefined)]) for (const attempt of list(run?.attempts)) {
     restore(attempt?.effectiveRole);
     restore(((attempt?.activation as Record<string, unknown> | undefined)?.input as Record<string, unknown> | undefined)?.role);
@@ -192,6 +205,17 @@ function isProviderRecoveries(value: unknown): boolean {
       && ["wait", "continue", "switch", "relaunch", "park"].includes(String(entry.action))
       && isProviderCondition(entry.condition) && typeof entry.summary === "string" && entry.summary.length <= 2000;
   });
+}
+
+function isTurnEndChange(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object") return false;
+  const change = value as Record<string, unknown>;
+  const date = (item: unknown) => typeof item === "string" && Number.isFinite(Date.parse(item));
+  return typeof change.id === "string" && change.id.length > 0 && date(change.requestedAt) && typeof change.toEffort === "string"
+    && ["fromEffort", "stageEffort", "configuredEffort"].every(key => change[key] === null || typeof change[key] === "string")
+    && ["waiting", "applied", "failed", "superseded"].includes(String(change.phase))
+    && (change.settledAt === undefined || date(change.settledAt)) && (change.outcome === undefined || typeof change.outcome === "string");
 }
 
 function isRuntimeSwitches(value: unknown): boolean {
@@ -449,6 +473,7 @@ function isAttempt(value: unknown, index: number): boolean {
     (attempt.reviewedHead === undefined || isNullableString(attempt.reviewedHead)) &&
     isVerdictRecovery(attempt.verdictRecovery) &&
     isRuntimeSwitches(attempt.runtimeSwitches) &&
+    isTurnEndChange(attempt.turnEndChange) &&
     isStageSuspension(attempt.suspension) &&
     (attempt.accountHolds === undefined || Array.isArray(attempt.accountHolds) && attempt.accountHolds.every(isSuspensionHold)) &&
     (attempt.runtimeEvidenceSince === undefined || typeof attempt.runtimeEvidenceSince === "string" && Number.isFinite(Date.parse(attempt.runtimeEvidenceSince))) &&

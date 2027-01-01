@@ -4412,6 +4412,7 @@ async function adoptStructuredHostsPass(
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
             effort: launchProfile?.effort ?? undefined, // for the next turn; the running one keeps its own
+            replacesThreadModel: entry.structuredHost.replacesThreadModel,
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }

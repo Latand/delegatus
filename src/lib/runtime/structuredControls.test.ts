@@ -2233,6 +2233,32 @@ test("a live switch to persistent mode needs the conversation's account to list 
     }
     expect(commands).toHaveLength(1);
     expect(await change({ effort: "high" })).toMatchObject({ status: 202 });
+
+    /* A pick waits for the next message: the mode is asked of the account it goes to. */
+    const lists = createManagedCodexAccount("lists the mode");
+    catalog(lists.home, "high", "persistent");
+    for (const [runsOn, picked, offered] of [["default", older.id, false], [older.id, lists.id, true]] as const) {
+      const moving = structuredConversation({ accountId: runsOn });
+      const { journal, client: waitingClient, commands: sent } = journalClient(`mode-pick-${offered}`);
+      const ask = (operationId: string, reconfiguration: { effort: string; accountId?: string }) =>
+        pickAccount(moving, waitingClient, operationId, { model: "gpt-6.3-astra", fast: false, ...reconfiguration });
+      expect(await ask("pick", { effort: "high", accountId: picked })).toMatchObject({ status: 202 });
+      const toggled = await ask("toggle", { effort: "persistent" });
+      if (offered) {
+        expect(toggled).toMatchObject({ status: 202 });
+        expect(sent.at(-1)).toMatchObject({ operationId: "toggle", effort: "persistent", accountId: picked });
+        // Taking the pick back to an account without the mode would leave the choice nowhere to run.
+        expect(await ask("withdraw", { effort: "persistent", accountId: runsOn })).toMatchObject({ status: 409 });
+        expect(sent).toHaveLength(2);
+      } else {
+        expect(toggled?.status).toBe(409);
+        expect((toggled?.body as { error: string }).error).toContain("gpt-6.3-astra");
+        expect(sent).toHaveLength(1);
+        expect(await ask("withdraw", { effort: "persistent", accountId: runsOn })).toMatchObject({ status: 202 });
+        expect(sent.at(-1)).toMatchObject({ operationId: "withdraw", effort: "persistent" });
+      }
+      journal.close();
+    }
   } finally {
     setCodexCliVersionForTest(null);
     for (const [name, value] of Object.entries(previous)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }

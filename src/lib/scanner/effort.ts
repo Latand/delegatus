@@ -2,9 +2,9 @@ import { yieldToRuntime } from "@/lib/cooperative";
 import type { FileEntry } from "../types";
 import { agentRegistry, RegistryReadError } from "../agent/registry";
 import { headRecordsResult, tailRecordsResult } from "./activity";
-import { observedEffortChoice as effortUnlessMode, PERSISTENT_EFFORT } from "../agent/efforts";
+import { observedEffortChoice as effortUnlessMode } from "../agent/efforts";
 import { globalCache } from "./caches";
-import { openCodexTurnMode } from "./codexTurnMode";
+import { knownCodexTurn, windowCodexTurn } from "./codexTurnMode";
 import { codexTurnEffort, recordValue, recordsValue, stringValue } from "./json";
 import { readArgv } from "./process";
 
@@ -82,22 +82,23 @@ export function entryEffortResult(entry: FileEntry): EntryEffortResult {
   const argv = normalizeEffort(argvEffort(entry));
   if (entry.root === "claude-projects" && argv) return { value: argv, complete: true };
   const mtimeMs = entry.mtime * 1000;
+  const codex = entry.root === "codex-sessions";
+  /* The last turn's own effort, when a read past the window found it. It is what ran, also in
+     a turn that ended; whether it may be taken over is asked where it would be. */
+  const found = codex ? normalizeEffort(knownCodexTurn(entry.path, entry.size)?.effort) : null;
+  if (found) return { value: found, complete: true };
   const cached = effortCache.get(entry.path);
   if (cached?.[0] === entry.size && cached[1] === mtimeMs) return { value: cached[2] ?? argv, complete: true };
   let effort: string | null = null;
   const tail = tailRecordsResult(entry.path, entry.size, mtimeMs);
   let complete = tail.complete;
-  /* A level read from an earlier turn is a fair guess at the present one. Persistent
-     mode is not: it counts only from the newest turn's own context. */
-  const mode = entry.root === "codex-sessions" ? openCodexTurnMode(entry.path, tail.records, tail.prefixTruncated) : null;
-  let modeSettled = mode === "ordinary";
-  for (const obj of tail.records.reverse()) {
-    effort = normalizeEffort(pickEffort(entry, obj));
-    if (effort === PERSISTENT_EFFORT && modeSettled) effort = null;
+  const turn = codex ? windowCodexTurn(tail.records, tail.prefixTruncated) : null;
+  effort = normalizeEffort(turn?.effort);
+  /* A level read from an earlier turn is a fair guess at the last one. Persistent mode is not. */
+  if (!effort) for (const obj of tail.records.reverse()) {
+    effort = effortUnlessMode(normalizeEffort(pickEffort(entry, obj)));
     if (effort) break;
-    if (obj.type === "turn_context") modeSettled = true;
   }
-  if (!effort && mode === "persistent") effort = PERSISTENT_EFFORT;
   if (!effort) {
     const head = headRecordsResult(entry.path, entry.size, mtimeMs);
     complete &&= head.complete;
@@ -106,7 +107,8 @@ export function entryEffortResult(entry: FileEntry): EntryEffortResult {
       if (effort) break;
     }
   }
-  if (complete) effortCache.set(entry.path, [entry.size, mtimeMs, effort]);
+  // A guess is not kept: the read that finds the turn may still be under way.
+  if (complete && (!codex || turn?.resolved || !tail.prefixTruncated)) effortCache.set(entry.path, [entry.size, mtimeMs, effort]);
   return { value: effort ?? argv, complete };
 }
 

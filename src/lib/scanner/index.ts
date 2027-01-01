@@ -1,7 +1,7 @@
 import { readBackgroundTaskLedger, pendingBackgroundTasks } from "@/lib/pipelines/backgroundTasks";
 import fs from "node:fs";
 import path from "node:path";
-import { openCodexTurnMode } from "./codexTurnMode";
+import { codexModeOf, findCodexTurn, knownCodexTurn, requestCodexTurn, windowCodexTurn } from "./codexTurnMode";
 import { activityFactsFromRecords } from "@/lib/lifecycle/agentActivityEvidence";
 import { activityProcessReader, resourceActivityProcessReader } from "@/lib/lifecycle/agentActivityProcesses";
 import { tailRecordsResult } from "./activity";
@@ -70,6 +70,8 @@ function applyProcessState(entry: FileEntry, holders: Map<string, number>) {
  */
 const NO_HOLDERS: Map<string, number> = new Map();
 const ASYNC_BATCH_SIZE = 16;
+/** An idle transcript older than this keeps the effort its window shows. */
+const IDLE_TURN_READ_AGE_MS = 7 * 86_400_000;
 
 async function forEachEntryYielding(entries: FileEntry[], visit: (entry: FileEntry) => void): Promise<void> {
   await forEachCooperatively(entries, visit);
@@ -364,6 +366,7 @@ async function listFilesInternal(
     : NO_HOLDERS;
   const durableTiers = await durableServiceTierIndexForPaths(entries.map(entry => entry.path));
   const invalidTails = new Set<string>();
+  const codexTurnsBeforeWindow = new Set<string>();
   const hydrateEntry = (entry: FileEntry) => {
     const verdict = activityVerdict(entry.root, entry.path, entry.mtime, entry.size);
     entry.activity = verdict.state;
@@ -397,7 +400,11 @@ async function listFilesInternal(
       if (tail.complete) {
         const facts = activityFactsFromRecords(tail.records);
         facts.turnBoundaryVerified = !tail.prefixTruncated || facts.turnBoundaryFound === true;
-        if (entry.engine === "codex" && openCodexTurnMode(entry.path, tail.records, tail.prefixTruncated) === "persistent") facts.persistent = true;
+        if (entry.engine === "codex") {
+          const turn = windowCodexTurn(tail.records, tail.prefixTruncated);
+          if (codexModeOf(turn) === "persistent") facts.persistent = true;
+          if (tail.prefixTruncated && !turn?.resolved) codexTurnsBeforeWindow.add(entry.path); else codexTurnsBeforeWindow.delete(entry.path);
+        }
         entry.agentActivity = facts;
       } else entry.agentActivity = { lastRecordAt: null, turnBoundaryVerified: false };
     }
@@ -431,6 +438,14 @@ async function listFilesInternal(
     if (entry.agentActivity && entry.proc === "running" && entry.pid !== null) {
       entry.agentActivity.workProcesses = await activityProcesses(entry.pid);
       entry.agentActivity.turnStartedAt = entry.lastTurn?.endedAt === null ? entry.lastTurn.startedAt : entry.agentActivity.turnStartedAt;
+    }
+    if (codexTurnsBeforeWindow.has(entry.path)) {
+      /* A live turn's mode decides what its silence means, so its start is read before this
+         scan answers. An idle transcript needs it for display alone and waits for nobody. */
+      const running = entry.proc === "running";
+      if (!running && Date.now() - entry.mtime * 1000 < IDLE_TURN_READ_AGE_MS) requestCodexTurn(entry.path, entry.size);
+      const turn = running ? await findCodexTurn(entry.path, [], true) : knownCodexTurn(entry.path, entry.size);
+      if (entry.agentActivity && codexModeOf(turn) === "persistent") entry.agentActivity.persistent = true;
     }
     /* The transcript clock alone calls an open turn stalled after three minutes. A persistent
        turn sleeps for hours; without its process it still reads stalled. */

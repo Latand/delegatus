@@ -19,6 +19,7 @@ import { sessionOriginFor } from "./pluginAllowlist";
 import type { AgentEngine, ResumeSpec, ResumeSpecOptions } from "./cli";
 import type { IdentityMaterializationFence, SpawnReceipt } from "./registry";
 import type { FileEntry } from "@/lib/types";
+import { PersistentModeUnavailableError } from "@/lib/accounts/codexPersistent";
 import { effortWithoutMode } from "./efforts";
 
 /** Shell-quote a value for the one-line `cd '<cwd>' && …` copy. Kept local so
@@ -111,6 +112,16 @@ export interface AttachResolverDeps {
   launchedWorkerForPath?: (path: string) => LaunchedWorker | null;
 }
 
+/** The command, or why the CLI of the operator's terminal cannot take it: a build without
+    persistent mode would be handed a value it does not know. */
+function specOrRefusal(compose: () => ResumeSpec | null): ResumeSpec | null | Extract<AttachResolution, { ok: false }> {
+  try { return compose(); }
+  catch (error) {
+    if (error instanceof PersistentModeUnavailableError) return { ok: false, error: error.message, status: 409 };
+    throw error;
+  }
+}
+
 /**
  * Resolve the attach command for a transcript path. A Claude subagent has no
  * resumable session of its own, so it walks up its `parent` chain to the root
@@ -137,7 +148,7 @@ export function resolveAttachCommand(path: string, deps: AttachResolverDeps): At
   if (profile?.startContext?.clean) return cleanAttachRefusal();
   const effectiveCwd = profile?.cwd || target.entry.cwd || entry.cwd || null;
   const accountId = deps.accountIdForPath(target.entry.path);
-  const spec = deps.resumeSpecFor(target.entry.root, target.entry.path, {
+  const compose = (): ResumeSpec | null => deps.resumeSpecFor(target.entry.root, target.entry.path, {
     ...(target.entry.engine === "codex" && (profile?.omitSkillsInstructions === true || sessionOriginFor({
       agentRole: target.entry.durableLineage?.role,
       parentConversationId: target.entry.durableLineage?.parentConversationId,
@@ -164,6 +175,9 @@ export function resolveAttachCommand(path: string, deps: AttachResolverDeps): At
        binary must resolve as the host sees it, never the container shim. */
     hostTerminal: true,
   });
+  const composed = specOrRefusal(compose);
+  if (composed && "ok" in composed) return composed;
+  const spec = composed;
   if (!spec) return { ok: false, error: "this conversation cannot be attached", status: 409 };
 
   return {
@@ -235,7 +249,8 @@ export function resolveLaunchAttachCommand(deps: LaunchAttachDeps): AttachResolu
   }
   const home = receipt.accountId ? deps.homeForAccount(receipt.engine, receipt.accountId) : null;
   if (!home) return { ok: false, error: "the launch account is unavailable for a terminal command", status: 409 };
-  const spec = deps.resumeSpecForSession(receipt.engine, receipt.key.sessionId, receipt.cwd, home, {
+  const { sessionId } = receipt.key;
+  const compose = () => deps.resumeSpecForSession(receipt.engine, sessionId, receipt.cwd, home, {
     ...(receipt.engine === "codex" && (receipt.launchProfile.omitSkillsInstructions === true || sessionOriginFor(receipt) === "delegated")
       ? { omitSkillsInstructions: true } : {}),
     model: receipt.launchProfile.model,
@@ -254,6 +269,9 @@ export function resolveLaunchAttachCommand(deps: LaunchAttachDeps): AttachResolu
     /* Destined for the operator's own shell, same as the path flow above. */
     hostTerminal: true,
   });
+  const composed = specOrRefusal(compose);
+  if (composed && "ok" in composed) return composed;
+  const spec = composed;
   if (!spec) return { ok: false, error: "this launch cannot be attached", status: 409 };
   return {
     ok: true,

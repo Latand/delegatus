@@ -1,7 +1,8 @@
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
-import { resumeSpecFor, resumeSpecForSession, type AgentEngine } from "@/lib/agent/cli";
+import { readCodexCliVersion } from "@/lib/accounts/codexCliPersistent";
+import { resolveCodexBinary, resumeSpecFor, resumeSpecForSession, type AgentEngine } from "@/lib/agent/cli";
 import { attachTargetPath, resolveAttachCommand, resolveLaunchAttachCommand, type AttachCommand, type AttachResolution } from "@/lib/agent/attachCommand";
 import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { agentRegistry, identityMaterializationFence } from "@/lib/agent/registry";
@@ -122,6 +123,8 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachComman
   }
 
   try {
+    /* A command in persistent mode is composed only for a CLI that has it. */
+    await readCodexCliVersion({ binary: resolveCodexBinary(true) });
     const registry = agentRegistry();
     const materialization = identityMaterializationFence(registry.readOnlySnapshot());
     /* A launch window uses the synthetic `spawn:<launchId>` path. Resolve it

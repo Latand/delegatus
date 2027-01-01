@@ -4235,6 +4235,12 @@ test("resuming a stopped conversation into persistent mode remembers the effort 
   const resumed = store.beginSpawnRequest({ engine: "codex", cwd: "/repo", accountId: null, conversationId: conversation.id, purpose: "resume-successor",
     launchProfile: emptyLaunchProfile({ cwd: "/repo", model: "gpt-6.3-astra", effort: "persistent" }) });
   expect(new AgentRegistry(store.filename).spawnReceipt(resumed.receipt.launchId)!.launchProfile).toMatchObject({ effort: "persistent", effortBeforePersistent: "max" });
+  // The resume says which level it was switched on from: that one is newer than the durable one.
+  const other = store.ensureConversation("codex", `/sessions/${crypto.randomUUID()}.jsonl`, null);
+  store.updateConversationLaunchProfile(other.id, { model: "gpt-6.3-astra", effort: "max", fast: false });
+  expect(store.beginSpawnRequest({ engine: "codex", cwd: "/repo", accountId: null, conversationId: other.id, purpose: "resume-successor",
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", model: "gpt-6.3-astra", effort: "persistent", effortBeforePersistent: "low" }) })
+    .receipt.launchProfile).toMatchObject({ effort: "persistent", effortBeforePersistent: "low" });
 });
 
 test("a transcript that shows persistent mode puts no conversation in it", () => {

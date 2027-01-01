@@ -5,6 +5,7 @@ import { ownsItsSettlement, registryReceiptsForConversation } from "@/lib/agent/
 import { cancelSeatQuotaOnControl } from "@/lib/monitor/seatQuotaRecovery";
 import { structuredHostsEnabled } from "./flags";
 import { agentRegistry, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type StructuredHostColumns } from "@/lib/agent/registry";
+import { readCodexCliVersion } from "@/lib/accounts/codexCliPersistent";
 import { persistentRefusal } from "@/lib/accounts/codexPersistent";
 import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { reconfigurationFromBody, type AgentReconfiguration } from "@/lib/agent/reconfigure";
@@ -565,12 +566,6 @@ export async function dispatchStructuredControl(
     if (reconfiguration && !reconfiguration.value) {
       return { status: 400, body: { error: reconfiguration.error ?? "invalid configuration" } };
     }
-    if (reconfiguration?.value?.effort === PERSISTENT_EFFORT) {
-      const accountId = reconfiguration.value.accountId ?? generation.accountId;
-      const refusal = persistentRefusal(listCodexAccounts().filter(account => account.id === accountId),
-        conversation.engine, reconfiguration.value.model, PERSISTENT_EFFORT);
-      if (refusal) return { status: 409, body: { error: refusal } };
-    }
     /* #1846: an account pick is the conversation's intended account, and the queue moves the conversation at
        its next engagement. Three consequences are settled here, where every caller's pick arrives. */
     if (reconfiguration?.value) {
@@ -581,12 +576,21 @@ export async function dispatchStructuredControl(
       if (conversation.engine === "antigravity" && named && named !== (generation.accountId ?? "default")) {
         return { status: 409, body: { error: "an Antigravity session uses the host's signed-in account; account changes are not supported", code: "unsupported-capability" } };
       }
+      if (reconfiguration.value.effort === PERSISTENT_EFFORT) await readCodexCliVersion();
       const unsettled = await waitingSwitch(client, registry, conversation.id);
       dependencies.authorizeReconfigure?.();
       if (dependencies.authorizeReconfigure && unsettled && unsettled.operationId !== operationId) {
         return { status: 409, body: { error: "an earlier account switch still owns the conversation" } };
       }
       const waiting = unsettled?.phase === "waiting" ? unsettled : null;
+      /* Persistent mode is asked of the account the next turn runs on: the one this request
+         names, else the one a pick is taking the conversation to. Before anything is withdrawn. */
+      if (reconfiguration.value.effort === PERSISTENT_EFFORT) {
+        const intended = named ?? unsettled?.accountId ?? generation.accountId;
+        const refusal = persistentRefusal(listCodexAccounts().filter(account => account.id === intended),
+          conversation.engine, reconfiguration.value.model, PERSISTENT_EFFORT);
+        if (refusal) return { status: 409, body: { error: refusal } };
+      }
       /* A message already engaged the pick and the conversation is moving: taking it back here would answer
          success while the move carries on. Too late for this route; a claimed switch is cancelled through
          the conversation migration (#1705). */

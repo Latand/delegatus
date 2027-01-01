@@ -73,7 +73,10 @@ export function meaningfulModelProgress(item: Record<string, unknown>): boolean 
     && [item.text, item.summary, item.content].some(content);
 }
 
-export type SilentTurnVerdict = "working" | "ended" | "unverified";
+/** `unverified`: the engine gave no answer. `ambiguous`: it answered that the thread is at
+    work, and nothing it listed says whether this turn is the one. */
+export type SilentTurnVerdict = "working" | "ended" | "unverified" | "ambiguous";
+const AMBIGUOUS_TURN = "the thread is active and its turn history does not name the running turn";
 /** One failed read is no proof that a turn ended; ten in a row are a wedged engine. */
 export const UNVERIFIED_TURN_READS = 10;
 export const UNVERIFIED_TURN_RETRY_MS = 30_000;
@@ -103,6 +106,10 @@ export class TurnSilence {
   /** The effort the engine accepted for a turn. It may be known before the turn's start is observed. */
   private accepted: { turn: string; effort: string } | null = null;
   private unverified = 0;
+  private ambiguous = false;
+  /** When the turn itself was last seen at work. Recorded waits never move it, so a call
+      whose result was lost cannot put the question off for good. */
+  private provenAt = 0;
   private readonly now: () => number;
   private readonly elapsedNow: () => number;
   private readonly bootEpoch: string | null;
@@ -116,8 +123,10 @@ export class TurnSilence {
     hold: (turn: string, reason: string) => void;
     /** Asked before a silent turn is ended. `working`: the engine proved this very
         turn is still its own work, and it gets another window. `unverified`: the
-        engine gave no answer, which ends nothing until it repeats. */
-    stillWorking?: (turn: string, effort: string | null) => Promise<SilentTurnVerdict>;
+        engine gave no answer, which ends nothing until it repeats. `ambiguous` ends
+        nothing and proves nothing, so it is asked again. `held`: recorded work still
+        waits for its end, and only `ended` overrules that record. */
+    stillWorking?: (turn: string, effort: string | null, held: boolean) => Promise<SilentTurnVerdict>;
   }, options: TurnSilenceOptions = {}) {
     this.now = options.now ?? Date.now;
     const bootEpoch = ports.engine === "codex" ? options.elapsedClock?.bootEpoch ?? (!options.now ? systemBootEpoch() : null) : null;
@@ -207,6 +216,7 @@ export class TurnSilence {
       if (this.turn === event.turnId) return;
       this.stop(); this.turn = event.turnId;
       this.resetProgress();
+      this.provenAt = this.progressAt;
       this.activityAt = this.progressWallAt;
       this.checkpoint = checkpointPath(this.ports.engine, this.ports.state().sessionKey);
       try {
@@ -234,6 +244,7 @@ export class TurnSilence {
           // by sequence. Its already applied activity keeps the exact deadline.
           this.progressAt = Math.min(this.progressAt, this.checkpointProgressAt + (this.observedThrough ? 0 : 30_000));
           this.persistedAt = this.checkpointProgressAt;
+          this.provenAt = this.progressAt - TURN_SILENCE_MS;
           this.holding = saved.waiting === true ? "restored wait awaiting ownership verification" : null;
           for (const id of saved.tools) this.tools.add(id);
           for (const id of saved.background) this.background.add(id);
@@ -337,6 +348,8 @@ export class TurnSilence {
   private recordProgress(receipt: CodexSilenceReceipt): void {
     this.revision++;
     this.unverified = 0;
+    this.ambiguous = false;
+    this.provenAt = Math.max(this.provenAt, receipt.elapsedAt);
     if (receipt.elapsedAt < this.checkpointProgressAt) return;
     this.activityAt = this.progressWallAt = receipt.wallAt;
     this.progressAt = Math.max(this.progressAt, receipt.elapsedAt);
@@ -439,17 +452,33 @@ export class TurnSilence {
       : retryAt > this.now() ? "provider retry deadline pending" : null;
     if (waiting) {
       if (this.holding !== waiting) { this.holding = waiting; this.ports.hold(turn, waiting); }
-      this.resetProgress(); this.persist(); this.arm(30_000); return;
+      this.resetProgress(); this.persist();
+      if (this.elapsedNow() - this.provenAt >= TURN_SILENCE_MS) {
+        const verdict = await this.ports.stillWorking?.(turn, this.effortOf(turn), true) ?? "working";
+        if (!this.current() || this.turn !== turn || revision !== this.revision) return;
+        if (verdict === "ended") { this.end(turn); return; }
+        if (verdict === "working") this.provenAt = this.elapsedNow();
+      }
+      this.arm(30_000); return;
     }
     if (this.holding !== null) {
       this.holding = null; this.resetProgress(); this.persist(true); this.arm(); return;
     }
     const remaining = this.deadline() - this.elapsedNow();
     if (remaining > 0) { this.arm(remaining); return; }
-    const verdict = await this.ports.stillWorking?.(turn, this.effortOf(turn)) ?? "ended";
+    const verdict = await this.ports.stillWorking?.(turn, this.effortOf(turn), false) ?? "ended";
     if (!this.current() || this.turn !== turn || revision !== this.revision) return;
-    if (verdict === "working") { this.resetProgress(); this.persist(); this.arm(); return; }
+    if (verdict === "working") { this.ambiguous = false; this.resetProgress(); this.provenAt = this.progressAt; this.persist(); this.arm(); return; }
+    if (verdict === "ambiguous") {
+      // The engine answers, so this is no wedge: the turn stays, unproven, and is asked about again.
+      this.unverified = 0;
+      if (!this.ambiguous) { this.ambiguous = true; this.ports.hold(turn, AMBIGUOUS_TURN); }
+      this.arm(UNVERIFIED_TURN_RETRY_MS); return;
+    }
     if (verdict === "unverified" && ++this.unverified < UNVERIFIED_TURN_READS) { this.arm(UNVERIFIED_TURN_RETRY_MS); return; }
+    this.end(turn);
+  }
+  private end(turn: string): void {
     // All checks and the terminal transition are synchronous: no await can
     // replace the turn or writer between the fence and termination.
     if (this.current() && this.ports.state().activeTurnRef === turn) this.ports.expire(turn, this.lastItemKind);
@@ -458,6 +487,6 @@ export class TurnSilence {
   stop(): void {
     this.cancel?.(); this.cancel = null; this.turn = null; this.revision++; this.persistedAt = null; this.checkpoint = null;
     this.tools.clear(); this.background.clear(); this.sleeps.clear(); this.lastItemKind = null; this.observedThrough = 0;
-    this.overflow = false; this.holding = null;
+    this.overflow = false; this.holding = null; this.ambiguous = false;
   }
 }

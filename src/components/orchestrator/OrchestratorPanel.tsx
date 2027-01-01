@@ -81,7 +81,7 @@ import { useSeatSurface } from "./useSeatSurface";
 import { DecisionColumn, DecisionStripLine, defaultDecisionTab, useOpenDecisionCount, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { takeLegatusNeedsRequest, useDecisionSurface, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
 import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
-import { speedBody } from "@/components/ReasoningControls";
+import { effortBody, speedBody } from "@/components/ReasoningControls";
 
 /* The report log beside the chat (#2146). It first opened at a 720 px seat
    as a 300 px column, which left the chat 420 px; the chat now keeps at least
@@ -492,7 +492,7 @@ export function OrchestratorPanel({
         mandate,
         engine: launch.engine,
         ...(launch.model ? { model: launch.model } : {}),
-        ...(launch.effort ? { effort: launch.effort } : {}),
+        ...effortBody(launch.effort, launch.effortBeforePersistent),
         ...speedBody(launch.engine, launch.speed),
         ...(launch.launchAccountId ? { accountId: launch.launchAccountId } : {}),
         /* The project's own root, resolved by the shell — the operator never
@@ -1078,7 +1078,7 @@ function RotateDraft({
         mandate,
         engine: launch.engine,
         ...(launch.model ? { model: launch.model } : {}),
-        ...(launch.effort ? { effort: launch.effort } : {}),
+        ...effortBody(launch.effort, launch.effortBeforePersistent),
         ...speedBody(launch.engine, launch.speed),
         ...(launch.launchAccountId ? { accountId: launch.launchAccountId } : {}),
       },

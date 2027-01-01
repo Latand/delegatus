@@ -28081,6 +28081,19 @@ describe("Codex persistent mode rendered evidence", () => {
         expect(read.opacity, frame).toBeGreaterThan(0.5);
         cases.push({ state: target, locale, theme, width, frame, mark: read });
       };
+      /* A control says the mode in words: its text has to fit the closed select. */
+      const closedSelect = async (select: Locator) => {
+        const fits = await select.evaluate((element) => {
+          const style = getComputedStyle(element), context = document.createElement("canvas").getContext("2d")!;
+          context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+          const text = (element as HTMLSelectElement).selectedOptions[0]!.textContent!, box = element.getBoundingClientRect();
+          return { text, needs: Math.ceil(context.measureText(text).width), has: Math.floor(element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)),
+            inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, onTop: element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) };
+        });
+        expect(fits).toMatchObject({ text: name, inside: true, onTop: true });
+        expect(fits.has).toBeGreaterThanOrEqual(fits.needs);
+        return fits;
+      };
       const row = phone ? "[data-runtime-persistent]" : '[data-runtime-value="persistent"]';
       const note = phone ? "[data-runtime-persistent] [data-runtime-row-note]" : "[data-runtime-row-note]";
       for (const state of ["off", "on"] as const) {
@@ -28109,18 +28122,32 @@ describe("Codex persistent mode rendered evidence", () => {
           const select = page.locator('[data-mapping-row="builder"] select:has(optgroup)');
           await select.waitFor(); await select.scrollIntoViewIfNeeded();
           expect(await select.evaluate((element) => (element as HTMLSelectElement).selectedOptions[0]?.textContent)).toBe(name);
-          /* The control says the mode in words: its text has to fit the closed select. */
-          const fits = await select.evaluate((element) => {
-            const style = getComputedStyle(element), context = document.createElement("canvas").getContext("2d")!;
-            context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-            const text = (element as HTMLSelectElement).selectedOptions[0]!.textContent!, box = element.getBoundingClientRect();
-            return { text, needs: Math.ceil(context.measureText(text).width), has: Math.floor(element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)),
-              inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, onTop: element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) };
-          });
-          expect(fits).toMatchObject({ text: name, inside: true, onTop: true });
-          expect(fits.has).toBeGreaterThanOrEqual(fits.needs);
+          const fits = await closedSelect(select);
           cases.push({ state: "role-control", locale, theme, width, control: fits });
           await shot(page, "roles", [], []);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      /* The maintainer's picker and a relay target's: the mode is chosen in the control itself, and then its
+         name and its usage line are both in sight, whole and clear of each other. */
+      for (const surface of ["maintainer", "relay"] as const) {
+        const { context, page, pageErrors } = await open(`?scenario=service-tier&persistent=off&surface=${surface}`);
+        try {
+          if (surface === "relay") await page.locator("[data-external-relay-target-fold]").click();
+          const select = page.locator("select:has(optgroup)"), line = page.locator("[data-persistent-note]");
+          await select.waitFor();
+          expect(await select.locator("optgroup").evaluate((group) => [(group as HTMLOptGroupElement).label, group.textContent])).toEqual([hint, name]);
+          expect(await line.count()).toBe(0);
+          await select.selectOption("persistent");
+          await line.waitFor(); await line.scrollIntoViewIfNeeded();
+          const control = await closedSelect(select);
+          const [box, note] = await Promise.all([select.boundingBox(), line.boundingBox()]);
+          const overlap = Math.max(0, Math.min(box!.x + box!.width, note!.x + note!.width) - Math.max(box!.x, note!.x)) * Math.max(0, Math.min(box!.y + box!.height, note!.y + note!.height) - Math.max(box!.y, note!.y));
+          expect(overlap).toBe(0);
+          const onTop = await line.evaluate((element) => { const at = element.getBoundingClientRect(); return element.contains(document.elementFromPoint(at.x + 8, at.y + at.height / 2)); });
+          expect(onTop).toBeTrue();
+          cases.push({ state: `${surface}-control`, locale, theme, width, control, note: { onTop, overlap } });
+          await shot(page, `${surface}-picker`, ["[data-persistent-note]"], [hint]);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
       }

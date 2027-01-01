@@ -5,7 +5,7 @@ import { ArrowUpRight, Check, ChevronRight, LoaderCircle, RotateCcw } from "luci
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type KeyboardEvent, type ReactNode, type SetStateAction } from "react";
 
 import { effortTierLabel } from "@/components/builderCopy";
-import { PersistentGroup } from "@/components/PersistentOption";
+import { PersistentGroup, PersistentNote } from "@/components/PersistentOption";
 import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { EngineMark } from "@/components/EngineMark";
 import { engineWord } from "@/components/kanban/identityMarks";
@@ -1594,6 +1594,7 @@ function AgentPicker({ runtime, maintainer, state, phone }: {
           <PersistentGroup shown={modes.includes(PERSISTENT_EFFORT) || runtime.effort === PERSISTENT_EFFORT} />
         </Select>
       </label>
+      <PersistentNote effort={runtime.effort} />
     </div>
   );
 }

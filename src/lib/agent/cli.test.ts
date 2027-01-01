@@ -1132,12 +1132,40 @@ test("a Codex command runs in persistent mode only by name, whatever Codex's own
     expect(commands({})).toEqual(["high", "high"]);
     const astra = { model: "gpt-6.3-astra", effort: "persistent" };
     expect(commands(astra)).toEqual(["persistent", "persistent"]);
+    /* The account is in the mode. A file above the project belongs to no layer and cannot hide that, and a
+       project Codex may not trust cannot either: the command says the level the project names. */
+    write(path.join(home, "config.toml"), 'model_reasoning_effort = "persistent"\n');
+    fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
+    fs.rmSync(path.join(cwd, ".codex"), { recursive: true });
+    write(path.join(SANDBOX, ".codex/config.toml"), 'model_reasoning_effort = "medium"\n');
+    expect(commands({})).toEqual(["high", "high"]);
+    write(path.join(cwd, ".codex/config.toml"), 'model_reasoning_effort = "medium"\n');
+    expect(commands({})).toEqual(["medium", "medium"]);
+    // A file above the project that names the mode puts nothing in it.
+    write(path.join(home, "config.toml"), 'model_reasoning_effort = "low"\n');
+    write(path.join(SANDBOX, ".codex/config.toml"), 'model_reasoning_effort = "persistent"\n');
+    expect(commands({})).toEqual([null, null]);
+    // The profile one file selects may be defined in another.
+    write(path.join(cwd, ".codex/config.toml"), 'profile = "long"\n');
+    write(path.join(home, "config.toml"), 'model_reasoning_effort = "low"\n[profiles.long]\nmodel_reasoning_effort = "persistent"\n');
+    expect(commands({})).toEqual(["high", "high"]);
+    write(path.join(home, "config.toml"), 'model_reasoning_effort = "persistent"\n[profiles.long]\nmodel_reasoning_effort = "xhigh"\n');
+    expect(commands({})).toEqual(["xhigh", "xhigh"]);
+    fs.rmSync(path.join(SANDBOX, ".codex"), { recursive: true });
     // The catalog may have been written by a newer CLI than the one this command starts.
     setCodexCliVersionForTest("0.176.0");
     expect(() => commands(astra)).toThrow("gpt-6.3-astra");
     setCodexCliVersionForTest("0.180.0"); catalog("high");
     expect(() => commands(astra)).toThrow("gpt-6.3-astra");
     expect(() => resumeSpecForSession("codex", randomUUID(), cwd, home, astra)).toThrow("gpt-6.3-astra");
+    /* The operator's own terminal runs a build of its own: neither a newer catalog nor the
+       Viewer's CLI says what that one takes, and one that gives no version gets no command. */
+    catalog("high", "persistent");
+    const terminal = (version: string | null) => { setCodexCliVersionForTest(version === null ? () => null : version);
+      return () => resumeSpecForSession("codex", randomUUID(), cwd, home, { ...astra, hostTerminal: true })!.command; };
+    expect(terminal("0.176.0")).toThrow("gpt-6.3-astra");
+    expect(terminal(null)).toThrow("gpt-6.3-astra");
+    expect(terminal("0.180.0")()).toContain("model_reasoning_effort=persistent");
   } finally {
     setCodexCliVersionForTest(null);
     if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY; else process.env.LLV_CODEX_BINARY = previousBinary;

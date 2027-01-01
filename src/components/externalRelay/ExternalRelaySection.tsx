@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { effortTierLabel } from "@/components/builderCopy";
 import { EngineRadioGroup } from "@/components/draft/AgentLaunchControls";
 import { EffortScale } from "@/components/EffortPills";
-import { PersistentOption } from "@/components/PersistentOption";
+import { PersistentNote, PersistentOption } from "@/components/PersistentOption";
 import { EngineMark } from "@/components/EngineMark";
 import { BAR_MENU_ROW, BarMenuGroup, BarMoreMenu } from "@/components/ProjectBar";
 import { SettingSwitch } from "@/components/ProjectSettingRow";
@@ -352,9 +352,9 @@ const settingOf = (patch: Partial<Target>): TargetSetting => "project" in patch 
 type TargetWrite = { target: string; setting: TargetSetting };
 
 /** A refused target write, drawn under the control that asked for it. */
-function TargetRefusal({ code }: { code: string }) {
+function TargetRefusal({ code, reason }: { code: string; reason?: string }) {
   const { t } = useLocale();
-  return <div data-external-relay-target-refusal="" className="min-w-0 scroll-my-2">{alertLine(relayErrorText(t, code))}</div>;
+  return <div data-external-relay-target-refusal="" className="min-w-0 scroll-my-2">{alertLine(reason ?? relayErrorText(t, code))}</div>;
 }
 
 type Actions = {
@@ -468,7 +468,7 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
   /** The project the server holds, without a choice still being saved. */
   savedProject: string | null;
   /** This target's refused write, if the last refusal was one of its own. */
-  refusal: { setting: TargetSetting; code: string } | null;
+  refusal: { setting: TargetSetting; code: string; reason?: string } | null;
   /** A clone this page just created: its row is tinted and marked «Новий». */
   fresh?: boolean;
   running: number;
@@ -493,7 +493,7 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
   const name = (key: Parameters<TFunction>[0]) => `${t(key)} · ${target.name}`;
   // A folded row has only its header to show a refusal under.
   const refusedAt = refusal ? (open ? refusal.setting : "route") : null;
-  const refusalUnder = (setting: TargetSetting) => refusal && refusedAt === setting ? <TargetRefusal code={refusal.code} /> : null;
+  const refusalUnder = (setting: TargetSetting) => refusal && refusedAt === setting ? <TargetRefusal code={refusal.code} reason={refusal.reason} /> : null;
   return (
     <div data-external-relay-target={target.id} data-open={open ? "" : undefined} data-fresh={fresh ? "" : undefined} className={`flex min-w-0 flex-col border-t border-border first:border-t-0 ${fresh ? "rounded-control bg-accent-soft/60" : ""} ${open ? "pb-2.5" : ""}`}>
       <div className="flex min-h-9 min-w-0 items-center gap-2 max-sm:min-h-11">
@@ -570,6 +570,7 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
               </Select>
             </div>
           </div>
+          <PersistentNote effort={target.effort} />
           {refusalUnder("run")}
           <SettingLine label={t("externalRelay.target.concurrency")}>
             <Select aria-label={name("externalRelay.target.concurrency")} value={target.concurrency} disabled={actions.busy} className={`w-14 max-sm:w-20 ${PHONE_SELECT}`}
@@ -631,7 +632,7 @@ function RelayCard({ relay: stored, projects = [], status, signedIn, ownerTools,
   const { t, locale } = useLocale();
   const [busy, setBusy] = useState(false);
   /* The last refused write: a target's own carries the control that asked. */
-  const [error, setError] = useState<{ code: string; at: TargetWrite | null } | null>(null);
+  const [error, setError] = useState<{ code: string; reason?: string; at: TargetWrite | null } | null>(null);
   const card = useRef<HTMLDivElement>(null);
   /* A target's refusal is brought into view once, as it arrives; folding rows later leaves the scroll alone. */
   useEffect(() => { if (error?.at) card.current?.querySelector("[data-external-relay-target-refusal]")?.scrollIntoView?.({ block: "nearest" }); }, [error]);
@@ -657,7 +658,7 @@ function RelayCard({ relay: stored, projects = [], status, signedIn, ownerTools,
     setDrawn((held) => (targetId === null ? { ...held, paused: patch.paused } : { ...held, targets: { ...held.targets, [targetId]: { ...held.targets[targetId], ...patch } } }));
     setError(null);
     const result = await call<{ warned?: boolean }>(base, "PATCH", body);
-    if (!result.ok) setError({ code: result.error, at: targetId === null ? null : { target: targetId, setting: settingOf(patch) } });
+    if (!result.ok) setError({ code: result.error, reason: result.reason, at: targetId === null ? null : { target: targetId, setting: settingOf(patch) } });
     else if (result.value.warned) setWarned(true);
     if (result.ok) await onChanged();
     undraw(targetId, patch);
@@ -743,7 +744,7 @@ function RelayCard({ relay: stored, projects = [], status, signedIn, ownerTools,
           {relay.targets.map((target) => (
             <TargetRow key={target.id} relay={relay} target={target} projects={projects} running={status?.running[target.id] ?? 0} signedIn={signedIn} actions={actions}
               savedProject={stored.targets.find((item) => item.id === target.id)?.project ?? null}
-              refusal={refusedTarget?.target === target.id ? { setting: refusedTarget.setting, code: error!.code } : null}
+              refusal={refusedTarget?.target === target.id ? { setting: refusedTarget.setting, code: error!.code, reason: error!.reason } : null}
               open={open === target.id} onOpen={() => setOpen((value) => value === target.id ? null : target.id)} fresh={target.id === freshId} />
           ))}
         </div>

@@ -76,6 +76,12 @@ export function shownEffort(file: { effort?: string | null; turnEffort?: string 
   return file.turnEffort ?? file.effort ?? null;
 }
 
+/** The effort a launch or a resume says the mode replaced, as a caller or a store hands it
+    over: an ordinary level of the model, and only beside the mode itself. */
+export function rememberedEffort(engine: string, model: string | null | undefined, effort: unknown, before: unknown): string | undefined {
+  return effort === PERSISTENT_EFFORT && typeof before === "string" && effortScale(engine, model)?.includes(before) ? before : undefined;
+}
+
 /** The effort a conversation leaves persistent mode with: the one it had before, where the model has it. */
 export function effortAfterPersistent(scale: readonly string[], before?: string | null): string {
   return before && scale.includes(before) ? before : scale.includes(EFFORT_AFTER_PERSISTENT) ? EFFORT_AFTER_PERSISTENT : scale.at(-1)!;

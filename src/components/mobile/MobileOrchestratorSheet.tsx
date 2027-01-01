@@ -73,7 +73,7 @@ import {
   type SeatCardView,
 } from "./orchestratorRowState";
 import { Z } from "@/components/layers";
-import { speedBody } from "@/components/ReasoningControls";
+import { effortBody, speedBody } from "@/components/ReasoningControls";
 
 const BADGE_TONE: Record<SeatBadgeTone, string> = {
   success: "bg-success-soft text-success",
@@ -142,6 +142,8 @@ export interface SeatConfirmPayload {
   engine: LaunchEngine;
   model: string;
   effort: string;
+  /** With persistent mode, the effort it replaced. */
+  effortBeforePersistent?: string;
   speed: SpeedChoice;
   accountId: string;
   /** Replay an EXISTING durable intent by its own key, for a designation whose
@@ -311,6 +313,7 @@ function SeatStatusSheet({
             engine: launch.engine,
             model: launch.model,
             effort: launch.effort,
+            effortBeforePersistent: launch.effortBeforePersistent,
             speed: launch.speed,
             accountId: launch.launchAccountId,
             mandate: pendingMandate || ORCHESTRATOR_SYSTEM_PROMPT,
@@ -524,6 +527,7 @@ function SeatDraftSheet({
       engine: launch.engine,
       model: launch.model,
       effort: launch.effort,
+      effortBeforePersistent: launch.effortBeforePersistent,
       speed: launch.speed,
       accountId: launch.launchAccountId,
       mandate: text,
@@ -806,7 +810,7 @@ function RotateDraft({
         mandate,
         engine: launch.engine,
         ...(launch.model ? { model: launch.model } : {}),
-        ...(launch.effort ? { effort: launch.effort } : {}),
+        ...effortBody(launch.effort, launch.effortBeforePersistent),
         ...speedBody(launch.engine, launch.speed),
         ...(launch.launchAccountId ? { accountId: launch.launchAccountId } : {}),
       },

@@ -3,6 +3,7 @@
 import { Bot, ChevronRight, LoaderCircle, RotateCw, SlidersHorizontal, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { endModeChoice } from "@/components/draft/AgentLaunchControls";
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { seatRole } from "@/lib/roleFrames";
 import { applySpawnedConversationSnapshot } from "@/hooks/useFiles";
@@ -30,6 +31,7 @@ import {
   seatRecoveryLost,
   seatBindPending,
   seatIncidentShows,
+  seatRequestLanded,
   seatRequestSettled,
   vacatedSeatReplacement,
   type SeatBadge as SeatBadgeKind,
@@ -51,7 +53,7 @@ import { readSeatDraftField, seatFlowStorage, writeSeatDraftField } from "./orch
 import { seatCardView, type SeatBadgeTone } from "./orchestratorRowState";
 import { deputyAskLabel, DeputyTwin, liveSeatDeputy } from "../orchestrator/SeatDeputyChip";
 import { PrototypeNoticeChip } from "@/components/prototypeReview/PrototypeNoticeRow";
-import { speedBody } from "@/components/ReasoningControls";
+import { effortBody, speedBody } from "@/components/ReasoningControls";
 import { SeatRecoveryAlarm } from "../orchestrator/SeatRecoveryAlarm";
 import { takeSeatReplaceRequest, useSeatReplaceRequest } from "../orchestrator/seatReplaceRequest";
 
@@ -334,7 +336,9 @@ export function MobileSeatCard({
   useEffect(() => {
     if (inFlight.current) return;
     const stored = readSeatDraftField(project, "requestId");
-    if (stored && seatRequestSettled(status, stored)) writeSeatDraftField(project, "requestId", "");
+    if (!stored || !seatRequestSettled(status, stored)) return;
+    writeSeatDraftField(project, "requestId", "");
+    if (seatRequestLanded(status, stored)) endModeChoice(seatFlowStorage("Draft", project));
   }, [project, status]);
 
   const confirm = useCallback(async (payload: SeatConfirmPayload) => {
@@ -363,7 +367,7 @@ export function MobileSeatCard({
           clientRequestId,
           engine: payload.engine,
           ...(payload.model ? { model: payload.model } : {}),
-          ...(payload.effort ? { effort: payload.effort } : {}),
+          ...effortBody(payload.effort, payload.effortBeforePersistent ?? ""),
           ...speedBody(payload.engine, payload.speed),
           ...(payload.accountId ? { accountId: payload.accountId } : {}),
           ...(projectCwd ? { cwd: projectCwd } : {}),
@@ -385,6 +389,7 @@ export function MobileSeatCard({
          often than mid-request. */
       if (response.ok && body?.ok === true) {
         writeSeatDraftField(project, "requestId", "");
+        endModeChoice(seatFlowStorage("Draft", project));
         /* Instant attach (issue #919's path): the receipt already names the
            durable conversation, so the card goes live — and the sheet hands off
            to the focused pane — now, instead of waiting a poll for the files
@@ -398,6 +403,7 @@ export function MobileSeatCard({
               model: payload.model,
               cwd: projectCwd,
               effort: payload.effort,
+              ...(payload.effortBeforePersistent ? { effortBeforePersistent: payload.effortBeforePersistent } : {}),
               fast: null,
               ...speedBody(payload.engine, payload.speed),
               accountId: payload.accountId,

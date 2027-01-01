@@ -32,7 +32,7 @@ import { EffortScale } from "./EffortPills";
 import { EngineMark } from "./EngineMark";
 import { browserPipelinePorts } from "./kanban/pipelinePorts";
 import type { RuntimeSession } from "./runtime/runtimeModel";
-import { stagePipelineId, stageRunOf, stageSwitchRequest, switchFailureText, switchOpen, switchRefusalText, type StageRun } from "./stageRuntimeSwitch";
+import { stagePipelineId, stageRunOf, stageSwitchRequest, switchFailureText, switchOpen, switchRefusalText, turnEndChangeOf, type StageRun } from "./stageRuntimeSwitch";
 import { pushTaskToast } from "./tasks/taskToast";
 import { engineTintOf } from "./utils";
 import {
@@ -53,7 +53,9 @@ import {
   unlistedModelName,
   writeProfile,
   draftWithEffort,
+  dropResumeSelection,
   dropStoredSelection,
+  resumeSelectionApplied,
   writeResumeProfile,
   type RuntimeDraft,
   type RuntimeProfile,
@@ -246,7 +248,8 @@ export function RuntimePill({
   );
   const stageRoute = stageRun?.live ? stageRun : null;
   const stageSwitch = stageRun?.attempt.runtimeSwitches?.at(-1) ?? null;
-  const stageMoving = switchOpen(stageSwitch) && stageRun?.attempt.state !== "needs_decision";
+  const turnEndChange = turnEndChangeOf(stageRun?.attempt);
+  const stageMoving = (switchOpen(stageSwitch) || turnEndChange?.phase === "waiting") && stageRun?.attempt.state !== "needs_decision";
   const stageFailure = useMemo(
     () => (stageRun ? switchFailureText(t, stageRun, { account: nameOf, effort: (tier) => reasoningTierLabel(t, tier) }) : null),
     [nameOf, stageRun, t],
@@ -320,6 +323,18 @@ export function RuntimePill({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [observedKey, file.path]);
   /* eslint-enable react-hooks/set-state-in-effect */
+
+  /* The choice saved for a resume is spent once the live conversation runs on it, and
+     void once a later choice took. A resume that failed leaves it for the next try. */
+  const seenApplyState = useRef(applyState);
+  useEffect(() => {
+    const took = applyState === "applied" && seenApplyState.current !== "applied";
+    seenApplyState.current = applyState;
+    if (!engine || (pillSurface !== "structured" && pillSurface !== "live-root")) return;
+    if (took || resumeSelectionApplied(file)) dropResumeSelection(file);
+    // The observed runtime and the settled phase are the triggers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [observedKey, file.path, pillSurface, applyState]);
 
   const clearBrowserProfileRollback = useCallback((operationId: string | null = null) => {
     const rollback = rollbackRef.current ?? readBrowserProfileRollback(file);
@@ -410,7 +425,8 @@ export function RuntimePill({
     }
     /* The record the answer carries shows the switch under way and is watched below; with none, the attempt
        already runs on the choice. */
-    setApplyState(switchOpen(stageRunOf(file, answer.pipeline)?.attempt.runtimeSwitches?.at(-1)) ? "idle" : "applied");
+    const attempt = stageRunOf(file, answer.pipeline)?.attempt;
+    setApplyState(switchOpen(attempt?.runtimeSwitches?.at(-1)) || turnEndChangeOf(attempt)?.phase === "waiting" ? "idle" : "applied");
     return true;
   }, [engine, file, t]);
 
@@ -467,18 +483,19 @@ export function RuntimePill({
 
   /* The switch this page watched settle. One that was already over when the
      page opened is only shown, never announced again. */
-  const stageSwitchKey = stageSwitch ? `${stageSwitch.id}|${stageSwitch.phase}|${stageRun?.attempt.state ?? ""}` : null;
+  const followed = turnEndChange ?? stageSwitch;
+  const stageSwitchKey = followed ? `${followed.id}|${followed.phase}|${stageRun?.attempt.state ?? ""}` : null;
   const seenStageSwitch = useRef<string | null>(stageSwitchKey);
   /* eslint-disable react-hooks/set-state-in-effect -- settling the face on the
      switch record the poll brought, the same external-store sync as above. */
   useEffect(() => {
     const seen = seenStageSwitch.current;
     seenStageSwitch.current = stageSwitchKey;
-    if (!stageSwitch || seen === stageSwitchKey || !seen?.startsWith(`${stageSwitch.id}|`)) return;
-    if (stageSwitch.phase === "committed") {
+    if (!followed || seen === stageSwitchKey || !seen?.startsWith(`${followed.id}|`)) return;
+    if (followed.phase === "committed" || followed.phase === "applied") {
       setApplyState("applied");
       pushTaskToast("ok", t("runtimeConfig.applied"));
-    } else if (stageSwitch.phase === "superseded") {
+    } else if (followed.phase === "superseded") {
       setApplyState("idle");
     } else if (stageFailure) {
       liveDraftRef.current = defaults(file);
@@ -658,7 +675,8 @@ export function RuntimePill({
      back to the effort it replaced, which the shown choice carries: this page's own
      while it is unsaved, the server's once it is what the conversation runs. */
   const persistentOn = face.effort === PERSISTENT_EFFORT;
-  const persistentOffered = usePersistentOffer({ engine: engine ?? "", model: face.model, account: runsOnAccount, enabled: open && !persistentOn });
+  // Asked of the account the next message goes to, which a waiting pick may have changed.
+  const persistentOffered = usePersistentOffer({ engine: engine ?? "", model: face.model, account: nextAccount, enabled: open && !persistentOn });
   const keptEffort = useCallback((model: string, { effort: current, effortBeforePersistent }: RuntimeDraft) => {
     const scale = effortScaleForModel(model);
     return engine && acceptsEffort(engine, model, current, scale) ? current

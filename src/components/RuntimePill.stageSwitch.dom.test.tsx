@@ -87,6 +87,8 @@ const realFetch = globalThis.fetch;
 let answerPatch: () => Response = () => new Response("{}", { status: 500 });
 /** What the stage account's Codex tier catalog answers; null is no catalog. */
 let codexCatalog: unknown = null;
+/** What one account's catalog answers instead, by its id. */
+let codexCatalogOf: Record<string, unknown> = {};
 
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 
@@ -108,7 +110,11 @@ beforeEach(() => {
       });
     }
     if (url === "/api/pipelines/p-stage") return answerPatch();
-    if (url.startsWith("/api/accounts/codex/models")) return codexCatalog ? json(codexCatalog) : json({ error: "not found" }, 404);
+    if (url.startsWith("/api/accounts/codex/models")) {
+      const own = codexCatalogOf[new URL(url, "http://localhost").searchParams.get("account") ?? ""];
+      if (own) return json(own);
+      return codexCatalog ? json(codexCatalog) : json({ error: "not found" }, 404);
+    }
     if (url === "/api/conversation-host") return json({ ok: true, operationId: "op-parked" });
     return json({ ok: true });
   }) as typeof fetch;
@@ -116,6 +122,7 @@ beforeEach(() => {
 
 afterEach(() => {
   codexCatalog = null;
+  codexCatalogOf = {};
   globalThis.fetch = realFetch;
   document.body.replaceChildren();
   localStorage.clear();
@@ -582,4 +589,87 @@ test("the mode of a running stage changes at the end of its turn; a level still 
   expect(writes().at(-1)!.body).toMatchObject({ effort: "xhigh", applyNow: true });
   expect(writes().at(-1)!.body).not.toHaveProperty("applyNowCut");
   await act(async () => { again.root.unmount(); });
+});
+
+/* The choice saved for a resume belongs to that one resume. */
+const resumeKey = "llvAgentRuntime:conversation_astra:resume";
+const savedResume = () => JSON.parse(localStorage.getItem(resumeKey) ?? "null");
+async function shown(change: Partial<FileEntry>, surface: "structured" | "resume", runtimeSession?: RuntimeSession) {
+  const host = document.createElement("div"); document.body.append(host);
+  const root = createRoot(host);
+  const render = async (next: Partial<FileEntry>, on: "structured" | "resume", session = runtimeSession) => {
+    await act(async () => { root.render(<><TaskToastHost /><RuntimePill file={astraFile(next)} surface={on} runtimeSession={session} /></>); });
+    await settle();
+  };
+  await render(change, surface);
+  return { host, root, render };
+}
+
+test("persistent mode saved for a resume survives a failed one and is spent by the one that runs it", async () => {
+  localStorage.setItem(resumeKey, JSON.stringify({ model: "gpt-6.3-astra", effort: "persistent", effortBeforePersistent: "xhigh", fast: false }));
+  const page = await shown({ proc: null, effort: "high" }, "resume");
+  // The host came up and died before it ran the choice; the next resume still asks for it.
+  await page.render({ effort: "high" }, "structured");
+  await page.render({ proc: null, effort: "high" }, "resume");
+  expect(savedResume()).toMatchObject({ effort: "persistent" });
+  // A reload finds the conversation running on it.
+  await act(async () => { page.root.unmount(); });
+  const reloaded = await shown({ effort: "persistent", effortBeforePersistent: "xhigh" }, "structured");
+  expect(savedResume()).toBeNull();
+  await reloaded.render({ proc: null, effort: "high" }, "resume");
+  expect(reloaded.host.querySelector("[data-effort-persistent]")).toBeNull();
+  await act(async () => { reloaded.root.unmount(); });
+});
+
+test("a later choice that took voids persistent mode saved for a resume; one that failed does not", async () => {
+  phone = true;
+  localStorage.setItem(resumeKey, JSON.stringify({ model: "gpt-6.3-astra", effort: "persistent", fast: false }));
+  for (const status of ["failed", "applied"] as const) {
+    const page = await shown({ effort: "high" }, "structured");
+    await act(async () => { pill(page.host).click(); });
+    await settle();
+    await choose("Extra High");
+    await page.render({ effort: status === "applied" ? "xhigh" : "high" }, "structured", { ...settled(status), conversationId: "conversation_astra" } as RuntimeSession);
+    expect(savedResume()?.effort ?? null).toBe(status === "failed" ? "persistent" : null);
+    await act(async () => { page.root.unmount(); });
+  }
+});
+
+test.each([["acct-b", true], ["acct-a", false]] as const)("persistent mode is offered by the account the next message goes to (%s)", async (lists, offered) => {
+  for (const id of ["acct-a", "acct-b"]) codexCatalogOf[id] = { accounts: [{ id, label: id, models: [{ slug: "gpt-6.3-astra", tiers: [], efforts: id === lists ? ["high", "persistent"] : ["high"] }] }] };
+  phone = false;
+  // It runs on account A, and a pick of account B waits for the next message.
+  const page = await shown({ effort: "high" }, "structured", { ...settled("applied"), conversationId: "conversation_astra", recentReceipts: [],
+    pendingReconfigure: { operationId: "pick-b", accountId: "acct-b", status: "queued" } } as unknown as RuntimeSession);
+  await act(async () => { pill(page.host).click(); });
+  await settle();
+  expect(modeRow() !== null).toBe(offered);
+  await act(async () => { page.root.unmount(); });
+});
+
+test.each(["applied", "failed", "superseded"] as const)("a stage's mode change is followed to its outcome, not to its admission (%s)", async (phase) => {
+  codexCatalog = astraCatalog("high", "xhigh", "persistent");
+  const lane = (change?: Record<string, unknown>) => {
+    const made = pipeline();
+    made.stages[0]!.effectiveRole = { ...made.stages[0]!.effectiveRole, engine: "codex", model: "gpt-6.3-astra" };
+    Object.assign(made.runs[0]!.attempts[0]!, { effectiveRole: made.stages[0]!.effectiveRole, ...(change ? { turnEndChange: { id: "stage-turn-end-1", requestedAt: "2026-10-05T10:00:00.000Z",
+      fromEffort: "high", toEffort: "persistent", stageEffort: "high", configuredEffort: "high", ...change } } : {}) });
+    return made;
+  };
+  await publish(lane());
+  answerPatch = () => json({ ok: true, pipeline: lane({ phase: "waiting" }), runtimeSwitch: null, appliedNow: "turn-end" });
+  const { host, root } = await openSheet(astraFile({ conversationId: file.conversationId, durableLineage: file.durableLineage, effort: "high" }));
+  await settle();
+  await act(async () => { modeRow()!.click(); });
+  await publish(lane({ phase: "waiting" }));
+  // The turn may run for hours: the choice is shown and still on its way, and nothing says it took.
+  expect(pill(host).getAttribute("aria-busy")).toBe("true");
+  expect(host.textContent).not.toContain(translate("en", "runtimeConfig.applied"));
+  const outcome = "persistent mode is not available for gpt-6.3-astra on this account";
+  await publish(lane({ phase, settledAt: "2026-10-05T18:00:00.000Z", ...(phase === "failed" ? { outcome } : {}) }));
+  expect(pill(host).getAttribute("aria-busy")).toBeNull();
+  expect(host.textContent!.includes(translate("en", "runtimeConfig.applied"))).toBe(phase === "applied");
+  expect(host.textContent!.includes(outcome)).toBe(phase === "failed");
+  if (phase === "failed") expect(pill(host).textContent).not.toContain("Persistent");
+  await act(async () => { root.unmount(); });
 });

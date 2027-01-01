@@ -4763,6 +4763,10 @@ test("persistent mode is launched only by name, on an account that lists it, ove
     const launched = await post(astra);
     expect(launched).toMatchObject({ status: 202, receipt: { accountId: lists.id, launchProfile: { effort: "persistent" } } });
     expect(await post({ ...astra, accountId: lists.id })).toMatchObject({ status: 202, receipt: { launchProfile: { effort: "persistent" } } });
+    // The effort the mode replaced travels with the launch; a level the model lacks, or one beside another effort, does not.
+    expect((await post({ ...astra, effortBeforePersistent: "xhigh" })).receipt?.launchProfile).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+    for (const body of [{ ...astra, effortBeforePersistent: "persistent" }, { ...astra, effortBeforePersistent: 7 }, { ...astra, effort: "high", effortBeforePersistent: "xhigh" }])
+      expect((await post(body)).receipt?.launchProfile.effortBeforePersistent).toBeUndefined();
     for (const [body, status, named] of [
       [{ ...astra, accountId: older.id }, 409, "gpt-6.3-astra"],
       [{ ...astra, model: "gpt-6.2-sol" }, 400, "gpt-6.2-sol"],

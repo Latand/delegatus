@@ -11,7 +11,7 @@ import { scanRootEntries } from "@/lib/scanner/roots";
 import type { Engine, RootKey } from "@/lib/types";
 
 import { activityFactsFromRecords } from "./agentActivityEvidence";
-import { openCodexTurnMode } from "@/lib/scanner/codexTurnMode";
+import { codexModeOf, findCodexTurn } from "@/lib/scanner/codexTurnMode";
 import type { AgentActivityFacts } from "./agentActivity";
 import type { LifecycleTurnState } from "./vocabulary";
 
@@ -153,7 +153,7 @@ export async function readLivenessTranscriptEvidence(
   if (read.integrity !== "complete" || identity === null || identity !== await transcriptFileIdentity(transcriptPath)) return null;
   const turn = turnStateFromRecords(read.records, engine);
   const activityFacts = activityFactsFromRecords(read.records);
-  if (engine === "codex" && openCodexTurnMode(transcriptPath, read.records, read.prefixTruncated === true) === "persistent") activityFacts.persistent = true;
+  if (engine === "codex" && codexModeOf(await findCodexTurn(transcriptPath, read.records, read.prefixTruncated === true)) === "persistent") activityFacts.persistent = true;
   // A native terminal record proves completion without its opening prompt only
   // when the retained blocks also show no outstanding tool call. Claude can
   // split one API message into several records that share `message.id`; a text

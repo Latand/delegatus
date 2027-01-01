@@ -34,8 +34,8 @@ import {
 import { explicitLaunchProfileSandbox, launchProfileCodexSandbox, launchProfileEngineReadOnly, type LaunchProfile } from "@/lib/accounts/migration/contracts";
 import { PersistentModeUnavailableError, persistentRefusal } from "@/lib/accounts/codexPersistent";
 import { codexSubagentArgs } from "./codexSpawnPolicy";
-import { nativeCodexEffort } from "./codexNativeEffort";
-import { effortWithoutMode, PERSISTENT_EFFORT } from "./efforts";
+import { ordinaryCodexEffort } from "./codexNativeEffort";
+import { PERSISTENT_EFFORT } from "./efforts";
 import { codexProcessCleanupArgs, codexProcessCleanupConfig } from "./processCleanupPolicy";
 
 export { ENGINE_EFFORTS, isEngineEffort } from "./efforts";
@@ -97,17 +97,19 @@ export function resolveBinary(name: string): string {
 }
 
 /** The reasoning effort a Codex command names. Persistent mode only by choice and only
-    where this CLI and the account's catalog have it; a launch without a choice is kept
-    out of it even when Codex's own configuration would put it there. */
-function codexCommandEffort(options: Pick<FreshSpecOptions, "effort" | "model" | "replaysAdmission"> & { hostTerminal?: boolean }, home: string, cwd: string, binary: string): string | null {
+    where the account's catalog and the CLI that runs the command have it, the operator's
+    own terminal included; a launch without a choice is kept out of it even when Codex's own
+    configuration could put it there. The caller asks the CLI first (`readCodexCliVersion`):
+    one that was never asked is not taken to have the mode. */
+function codexCommandEffort(options: Pick<FreshSpecOptions, "effort" | "model" | "replaysAdmission">, home: string, cwd: string, binary: string): string | null {
   if (options.effort === PERSISTENT_EFFORT && !options.replaysAdmission) {
-    const refusal = persistentRefusal([{ id: "launch", home }], "codex", options.model, options.effort, options.hostTerminal ? { cli: false } : { fresh: true, binary });
+    const refusal = persistentRefusal([{ id: "launch", home }], "codex", options.model, options.effort, { binary, known: true });
     if (refusal) throw new PersistentModeUnavailableError(refusal);
   }
-  return options.effort || (nativeCodexEffort(home, cwd) === PERSISTENT_EFFORT ? effortWithoutMode(PERSISTENT_EFFORT) : null);
+  return options.effort || ordinaryCodexEffort(home, cwd);
 }
 
-function resolveCodexBinary(hostTerminal = false): string {
+export function resolveCodexBinary(hostTerminal = false): string {
   return process.env.LLV_CODEX_BINARY?.trim() || (hostTerminal ? resolveHostBinary : resolveBinary)("codex");
 }
 

@@ -161,6 +161,7 @@ export function codexHostColumns(state: HostState, writerClaimEpoch: number): St
     writerClaimEpoch,
     activeTurnRef: state.activeTurnRef,
     ...(state.activeTurnEffort ? { activeTurnEffort: state.activeTurnEffort } : {}),
+    ...(state.replacesThreadModel ? { replacesThreadModel: state.replacesThreadModel } : {}),
     attentionVerified: true,
     ...(state.agentStateAttention ? { agentStateAttention: state.agentStateAttention } : {}),
     agentStateTurnStartedAt: state.agentStateTurnStartedAt ?? null,
@@ -325,6 +326,7 @@ function sameMaterialHostState(left: HostState, right: HostState): boolean {
     && left.protocolVersion === right.protocolVersion
     && left.activeTurnRef === right.activeTurnRef
     && (left.activeTurnEffort ?? null) === (right.activeTurnEffort ?? null)
+    && (left.replacesThreadModel ?? null) === (right.replacesThreadModel ?? null)
     && sameStrings(left.pendingAttention, right.pendingAttention)
     && (left.providerRetry?.at ?? null) === (right.providerRetry?.at ?? null)
     && (left.memory?.kills ?? 0) === (right.memory?.kills ?? 0)

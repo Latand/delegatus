@@ -2,8 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { codexCliVersion, setCodexCliVersionForTest, versionHasPersistent } from "./codexCliPersistent";
-import { accountsWithoutPersistent, persistentRefusal, usableCodexCatalog } from "./codexPersistent";
+import { codexCliVersion, readCodexCliVersion, setCodexCliVersionForTest, versionHasPersistent } from "./codexCliPersistent";
+import { accountsWithoutPersistent, launchPersistentRefusal, persistentRefusal, usableCodexCatalog } from "./codexPersistent";
 
 let restoreCli: () => void;
 beforeEach(() => { restoreCli = setCodexCliVersionForTest("0.180.0"); });
@@ -42,7 +42,7 @@ test("the CLI that will run decides beside the catalog, whichever of the two is 
   const catalog = (...efforts: string[]) => fs.writeFileSync(path.join(home, "models_cache.json"),
     JSON.stringify({ models: [{ slug: model, supported_reasoning_levels: efforts.map(effort => ({ effort })) }] }));
   const cli = (version: string) => { restoreCli(); restoreCli = setCodexCliVersionForTest(version); };
-  const refusal = () => persistentRefusal([{ id: "one", home }], "codex", model, "persistent", { fresh: true });
+  const refusal = () => persistentRefusal([{ id: "one", home }], "codex", model, "persistent");
   const offered = () => usableCodexCatalog(home)[0]!.efforts;
   try {
     // A newer CLI wrote the catalog, and then an older one was installed.
@@ -65,15 +65,45 @@ test("the CLI that will run decides beside the catalog, whichever of the two is 
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
-test("a launch asks the executable again; an unreadable version has no persistent mode", () => {
+test("a launch asks the executable again; an unreadable version has no persistent mode", async () => {
   let version: string | null = "0.177.0";
   restoreCli();
   restoreCli = setCodexCliVersionForTest(() => version);
-  expect(codexCliVersion()).toBe("0.177.0");
+  expect(await readCodexCliVersion()).toBe("0.177.0");
   version = "0.170.0";
-  expect(codexCliVersion({ fresh: true })).toBe("0.170.0");
+  expect(await readCodexCliVersion()).toBe("0.177.0");
+  expect(await readCodexCliVersion({ fresh: true })).toBe("0.170.0");
   expect(codexCliVersion()).toBe("0.170.0");
   version = null;
-  expect(versionHasPersistent(codexCliVersion({ fresh: true }))).toBeFalse();
+  expect(versionHasPersistent(await readCodexCliVersion({ fresh: true }))).toBeFalse();
   for (const [value, has] of [["0.176.9", false], ["0.177.0", true], ["0.177.1", true], ["0.180.0", true], ["1.0.0", true], ["unknown", false]] as const) expect(versionHasPersistent(value)).toBe(has);
+});
+
+test.skipIf(process.platform === "win32")("a slow executable is asked once for everybody and holds up nothing else", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-persistent-slow-"));
+  const binary = path.join(root, "codex"), asked = path.join(root, "asked");
+  fs.writeFileSync(binary, `#!/bin/sh\necho x >> "${asked}"\nsleep 1\necho "codex-cli 0.180.0"\n`, { mode: 0o700 });
+  fs.writeFileSync(path.join(root, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "persistent" }] }] }));
+  const account = { id: "one", home: root };
+  restoreCli();
+  restoreCli = setCodexCliVersionForTest(null);
+  try {
+    // Never asked: a choice is left to the launch, and a command is not built on a guess.
+    expect(codexCliVersion({ binary })).toBeUndefined();
+    expect(persistentRefusal([account], "codex", "gpt-6.3-astra", "persistent", { binary })).toBeNull();
+    expect(persistentRefusal([account], "codex", "gpt-6.3-astra", "persistent", { binary, known: true })).toContain("gpt-6.3-astra");
+    const launches = Promise.all([1, 2, 3].map(() => launchPersistentRefusal([account], "codex", "gpt-6.3-astra", "persistent", binary)));
+    // A stop or a steer that arrives meanwhile is a turn of this loop.
+    let longest = 0, settled = false;
+    void launches.then(() => { settled = true; });
+    for (let last = performance.now(); !settled;) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      const now = performance.now();
+      longest = Math.max(longest, now - last);
+      last = now;
+    }
+    expect(await launches).toEqual([null, null, null]);
+    expect(longest).toBeLessThan(500);
+    expect(fs.readFileSync(asked, "utf8").trim().split("\n")).toHaveLength(1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

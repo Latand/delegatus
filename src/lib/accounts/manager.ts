@@ -1,4 +1,5 @@
-import { accountsWithoutPersistent, PersistentModeUnavailableError, persistentRefusal } from "./codexPersistent";
+import { accountsWithoutPersistent, launchPersistentRefusal, PersistentModeUnavailableError, persistentRefusal } from "./codexPersistent";
+import { readCodexCliVersion } from "./codexCliPersistent";
 import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { codexServiceTierRefusal, tierOffers, CodexServiceTierUnavailableError } from "./codexServiceTiers";
 import { accountsCollectionRevision } from "./accountsStore";
@@ -205,6 +206,7 @@ export async function resolveHealthySpawnAccount(
   const candidates = named ? tierAccounts.filter(account => account.id === named)
     : tierAccounts.filter(account => allowed === null || allowed.has(account.id));
   if (engine === "codex" && effort === PERSISTENT_EFFORT) {
+    await readCodexCliVersion({ fresh: true });
     const refusal = candidates.length ? persistentRefusal(candidates, engine, model, effort) : null;
     if (refusal) throw new PersistentModeUnavailableError(refusal);
     selectionInput.unavailableIds = accountsWithoutPersistent(tierAccounts, model!);
@@ -268,7 +270,7 @@ export async function resolveHealthySpawnAccount(
   if (engine === "codex") {
     try {
       const context = contextForSpawn(engine, routed, project);
-      const refusal = persistentRefusal([{ id: context.accountId, home: context.home }], engine, model, effort, { fresh: true });
+      const refusal = await launchPersistentRefusal([{ id: context.accountId, home: context.home }], engine, model, effort);
       if (refusal) throw new PersistentModeUnavailableError(refusal);
       if (appliedTier && serviceTier && !tierOffers([{ id: context.accountId, home: context.home }], serviceTier.model, appliedTier).offering.length) {
         if (serviceTier.required) throw new CodexServiceTierUnavailableError(codexServiceTierRefusal([{ id: context.accountId, home: context.home }], serviceTier.model, appliedTier, context.accountId, "selected"));
@@ -382,9 +384,14 @@ export class ProjectAccountRefusedError extends Error {
   }
 }
 
-/** The accounts that cannot run work at this effort: none, unless it is persistent mode. */
-export function accountsWithoutMode(engine: string, model: string | null | undefined, effort: string | null | undefined): string[] {
-  return engine === "codex" && effort === PERSISTENT_EFFORT ? accountsWithoutPersistent(listCodexAccounts(), model ?? "") : [];
+/** The accounts that cannot run work at this effort: none, unless it is persistent mode.
+    `launchRefuses`: the launch itself asks the CLI and the account, and its refusal names the
+    model, so only the better accounts are singled out here and never all of them. */
+export function accountsWithoutMode(engine: string, model: string | null | undefined, effort: string | null | undefined, options: { launchRefuses?: boolean } = {}): string[] {
+  if (engine !== "codex" || effort !== PERSISTENT_EFFORT) return [];
+  const accounts = listCodexAccounts();
+  const lacking = accountsWithoutPersistent(accounts, model ?? "", options.launchRefuses ? { cli: false } : {});
+  return options.launchRefuses && lacking.length === accounts.length ? [] : lacking;
 }
 
 /**

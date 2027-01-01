@@ -1,3 +1,4 @@
+import { readCodexCliVersion } from "@/lib/accounts/codexCliPersistent";
 import { accountsWithoutPersistent, persistentRefusal } from "@/lib/accounts/codexPersistent";
 import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { agentRegistry } from "@/lib/agent/registry";
@@ -178,6 +179,7 @@ export async function applyConversationMigration(
     /* A conversation in persistent mode moves only where the mode runs; an account
        without it would refuse the next turn however much quota it has. */
     const effort = source.launchProfile.effort;
+    if (effort === PERSISTENT_EFFORT) await readCodexCliVersion();
     const withoutMode = conversation.engine === "codex" && effort === PERSISTENT_EFFORT
       ? accountsWithoutPersistent(accounts, source.launchProfile.model ?? "") : [];
     const eligible = accounts.filter((account) => !withoutMode.includes(account.id));

@@ -8395,7 +8395,7 @@ describe("persistent mode", () => {
     };
     return { clock, turnSilence, pass };
   }
-  type Options = { server?: FakeAppServer; adopt?: boolean; model?: string; effort?: string | null; version?: string; time?: ReturnType<typeof clocked> };
+  type Options = { server?: FakeAppServer; adopt?: boolean; model?: string | null; replacesThreadModel?: string; effort?: string | null; version?: string; time?: ReturnType<typeof clocked> };
   async function persistentHost(threadId: string, options: Options = {}) {
     const time = options.time ?? clocked();
     const server = options.server ?? (options.adopt
@@ -8407,9 +8407,13 @@ describe("persistent mode", () => {
     server.readTurns ??= [turnRow("turn-1")];
     const settings = { cwd: metadataState, eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server), requestTimeoutMs: 5_000,
       readProtocolVersion: () => options.version ?? "0.180.0",
-      model: options.model ?? "gpt-6.3-astra", ...(options.effort === null ? {} : { effort: options.effort ?? "persistent" }), turnSilence: time.turnSilence };
-    const host = options.adopt ? await CodexAppServerHost.adopt(threadId, settings) : await CodexAppServerHost.start(settings);
-    return { host, server, ...time };
+      ...(options.replacesThreadModel ? { replacesThreadModel: options.replacesThreadModel, socketOwner: { endpoint: "codex-unix:/fixture/rpc.sock", process: { pid: 4242, startIdentity: "fixture" } } } : {}),
+      ...(options.model === null ? {} : { model: options.model ?? "gpt-6.3-astra" }), ...(options.effort === null ? {} : { effort: options.effort ?? "persistent" }), turnSilence: time.turnSilence };
+    const reconnect = options.replacesThreadModel ? spyOn(CodexSocketTransport, "reconnect").mockResolvedValue(server as unknown as CodexSocketTransport) : null;
+    try {
+      const host = options.adopt ? await CodexAppServerHost.adopt(threadId, settings) : await CodexAppServerHost.start(settings);
+      return { host, server, ...time };
+    } finally { reconnect?.mockRestore(); }
   }
   const turnStarts = (server: FakeAppServer) => server.requests.filter(request => request.method === "turn/start").map(request => request.params as Record<string, unknown>);
 
@@ -8550,6 +8554,109 @@ describe("persistent mode", () => {
       await host.send({ id: "second", text: "and on" });
       expect(turnStarts(resumed)[1]).not.toHaveProperty("model");
     } finally { await host.release(); }
+  });
+
+  /** The host's own start of a queued entry, which carries no settings of its own. */
+  const withdrawn = async (host: CodexAppServerHost, threadId: string, expectedTurnId: string | null = null, id = "op-withdrawn") => {
+    const entry: NativeQueueRecord = { entryId: id, conversationId: `conversation_${threadId}`, binding: { threadId, accountId: null }, profilePolicy: "thread-at-dispatch", state: "withdrawn", revision: 1,
+      versions: [{ revision: 1, operationId: id, text: "held message", images: [], contentDigest: "sha256:abc" }], clientUserMessageId: id, nativeSubmissionId: null,
+      mutationOperationId: null, dispatchedRevision: null, dispatchedTurnId: null, proof: null, reason: null };
+    entry.versions[0]!.input = await host.nativeQueue!.prepare(entry, entry.versions[0]!);
+    return host.nativeQueue!.sendWithdrawn(entry, expectedTurnId);
+  };
+  const settingsUpdates = (server: FakeAppServer) => server.requests.filter(request => request.method === "thread/settings/update").map(request => request.params);
+  const stopped = (threadId: string, reasoningEffort: string, model?: string) => {
+    const server = new FakeAppServer(threadId, threadId, false, [turnRow("turn-0", "completed")], { type: "idle" });
+    server.threadResponseExtra = { reasoningEffort };
+    if (model) server.threadModel = model;
+    return server;
+  };
+
+  test("a queued message the host starts itself names the chosen effort in both directions, and a steer names none", async () => {
+    for (const [native, chosen] of [["persistent", "high"], ["high", "persistent"]] as const) {
+      const threadId = `persistent-withdrawn-${chosen}`;
+      const server = stopped(threadId, native);
+      const { host } = await persistentHost(threadId, { adopt: true, effort: chosen, server });
+      try {
+        // Entries Codex starts from its own queue run at the thread's settings, so those follow the choice first.
+        expect(settingsUpdates(server)).toMatchObject([{ threadId, effort: chosen }]);
+        expect(await withdrawn(host, threadId)).toEqual({ turnId: "turn-1" });
+        expect(turnStarts(server)).toMatchObject([{ effort: chosen, clientUserMessageId: "op-withdrawn" }]);
+        expect(await host.health()).toMatchObject({ activeTurnEffort: chosen });
+        await withdrawn(host, threadId, "turn-1", "op-steered");
+        expect(server.requests.find(request => request.method === "turn/steer")!.params).not.toHaveProperty("effort");
+      } finally { await host.release(); }
+    }
+  });
+
+  test("a queued message is refused by model name where the mode does not run, and no turn starts", async () => {
+    const server = stopped("persistent-withdrawn-refused", "high", "gpt-6.1-sol");
+    const { host } = await persistentHost("persistent-withdrawn-refused", { adopt: true, model: "gpt-6.1-sol", server });
+    try {
+      await expect(withdrawn(host, "persistent-withdrawn-refused")).rejects.toThrow(/persistent mode is not available for gpt-6\.1-sol/);
+      expect(turnStarts(server)).toEqual([]);
+      expect(settingsUpdates(server)).toEqual([]);
+    } finally { await host.release(); }
+  });
+
+  test("the model a resume chose survives a Viewer restart before the first turn, and is not owed after it", async () => {
+    const threadId = "persistent-owed-model";
+    const first = await persistentHost(threadId, { adopt: true, server: stopped(threadId, "high", "gpt-6.1-sol") });
+    const columns = codexHostColumns(await first.host.health(), 1);
+    expect(columns.replacesThreadModel).toBe("gpt-6.3-astra");
+    await first.host.release();
+    // The process kept its thread on Sol; the Viewer that reconnects knows only what was recorded.
+    const server = stopped(threadId, "high", "gpt-6.1-sol");
+    const { host } = await persistentHost(threadId, { adopt: true, server, model: null, replacesThreadModel: columns.replacesThreadModel });
+    try {
+      await host.send({ id: "bare", text: "go on" });
+      expect(turnStarts(server)).toMatchObject([{ model: "gpt-6.3-astra", effort: "persistent" }]);
+      expect(codexHostColumns(await host.health(), 1)).not.toHaveProperty("replacesThreadModel");
+    } finally { await host.release(); }
+  });
+
+  test("an active thread whose history says nothing about the turn is neither ended nor taken for working", async () => {
+    const silent: [string, (server: FakeAppServer) => void][] = [
+      ["list-fails", server => { server.turnsError = "history is unavailable"; }],
+      ["empty", server => { server.readTurns = []; }],
+      ["stale", server => { server.readTurns = [turnRow("turn-1", "completed")]; }],
+      ["malformed", server => { server.readTurns = [{ status: "inProgress", items: [] } as never]; }],
+    ];
+    for (const [name, silence] of silent) {
+      const threadId = `persistent-ambiguous-${name}`;
+      const { host, server, pass } = await persistentHost(threadId);
+      const events: RuntimeEvent[] = [];
+      const reading = (async () => { for await (const event of host.attach(0)) events.push(event); })();
+      try {
+        await host.send({ id: "go", text: "keep going" });
+        silence(server);
+        await pass(3 * HOUR);
+        expect({ name, ...await host.health() }).toMatchObject({ name, status: "active", activeTurnRef: "turn-1" });
+        // History comes back and names another turn: that is what ends the recorded one.
+        server.turnsError = null;
+        server.readTurns = [turnRow("turn-1", "completed"), turnRow("turn-2")];
+        await pass(HOUR / 60);
+        expect({ name, ...await host.health() }).toMatchObject({ name, status: "active", activeTurnRef: "turn-2" });
+      } finally { await host.release(); await reading; }
+      expect(events.filter(event => event.kind === "item" && (event.item as { reason?: string }).reason === "turn-silence-held")).toHaveLength(1);
+    }
+  });
+
+  test("a call whose result never arrives holds the turn only while Codex still runs it", async () => {
+    for (const outcome of ["ongoing", "idle", "replaced"] as const) {
+      const threadId = `persistent-lost-tool-${outcome}`;
+      const { host, server, clock, pass } = await persistentHost(threadId);
+      try {
+        await host.send({ id: "go", text: "keep going" });
+        server.notify("item/started", { threadId, turnId: "turn-1", startedAtMs: clock.now, item: { type: "commandExecution", id: "long-build", command: "make", status: "inProgress" } });
+        await pass(6 * HOUR);
+        expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: "turn-1" });
+        if (outcome === "idle") server.readStatus = { type: "idle" };
+        if (outcome === "replaced") server.readTurns = [turnRow("turn-1", "completed"), turnRow("turn-2")];
+        await pass(HOUR / 2);
+        expect(await host.health()).toMatchObject(outcome === "idle" ? { status: "dead" } : { status: "active", activeTurnRef: outcome === "replaced" ? "turn-2" : "turn-1" });
+      } finally { await host.release(); }
+    }
   });
 
   test("a CLI older than the mode refuses the turn by model name, whatever the catalog lists", async () => {

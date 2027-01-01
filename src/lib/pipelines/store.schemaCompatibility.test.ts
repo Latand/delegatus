@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { initializeStateCollections } from "@/lib/state/sqliteStateStore";
+import { pipelineJsonForOlderReaders, restoreStoredModes } from "./storedRecord";
 import { buildPipeline, loadPipelines, loadArchivedPipelines, pipelineStateCollectionSeeds,
   pipelineDeliveryLookup, savePipelines, withPipelineMutation,
   checkpointPipelineRollbackMirrorsForDemotion } from "./store";
@@ -264,3 +265,24 @@ test("a stage in persistent mode is stored as an ordinary effort an earlier rele
     console.log(JSON.stringify([row.stages[0].effort, row.stages[0].effectiveRole.effort, row.runs[0].attempts[0].effectiveRole.effort]));`], { env: process.env, encoding: "utf8" });
   expect(JSON.parse(fresh.stdout)).toEqual(["low", "low", "persistent"]);
 }));
+
+test("an earlier release's edit of a persistent stage stands, and only a mark on both the stage and its role restores the mode", () => {
+  const stored = () => {
+    const pipeline = fixture("mode");
+    const stage = pipeline.stages[0]!;
+    stage.effort = "persistent";
+    stage.effectiveRole = { ...stage.effectiveRole, engine: "codex", model: "gpt-6.3-astra", effort: "persistent" } as never;
+    return JSON.parse(pipelineJsonForOlderReaders(JSON.stringify(pipeline)));
+  };
+  const efforts = (record: ReturnType<typeof stored>) => { restoreStoredModes(record); expect(JSON.stringify(record)).not.toContain("effortMode"); return [record.stages[0].effort, record.stages[0].effectiveRole.effort]; };
+  /* That release copies the stage, mark included, and builds the role anew without it. */
+  const edit = (patch: Record<string, unknown>) => { const record = stored(); const [stage] = record.stages; const { effortMode: _mark, ...role } = stage.effectiveRole;
+    record.stages[0] = { ...stage, ...patch, effectiveRole: { ...role, ...patch } }; return record; };
+  expect(efforts(stored())).toEqual(["persistent", "persistent"]);
+  expect(efforts(edit({ effort: "high" }))).toEqual(["high", "high"]);
+  expect(efforts(edit({ model: "gpt-6-astra" }))).toEqual(["high", "high"]);
+  expect(efforts(edit({ effort: "low" }))).toEqual(["low", "low"]);
+  // A stage that never named an effort keeps the one its role recorded.
+  const unnamed = stored(); delete unnamed.stages[0].effort; delete unnamed.stages[0].effortMode;
+  expect(efforts(unnamed)).toEqual([undefined, "persistent"]);
+});

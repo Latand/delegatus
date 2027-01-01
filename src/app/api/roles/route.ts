@@ -5,6 +5,8 @@ import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { ENGINE_MODELS, validateLaunchModel } from "@/lib/agent/models";
 import { effortScale } from "@/lib/agent/efforts";
 import { ROLE_VARIANT_DEFAULTS } from "@/lib/roles/paramConfig";
+import { listCodexAccounts } from "@/lib/accounts/codex";
+import { askCliForModeOffer } from "@/lib/accounts/codexPersistent";
 import { roleLaunchModes, roleModeRefusal } from "@/lib/roles/mcpMapping";
 import { OPERATOR_SETTINGS_WRITER, RoleAuditError } from "@/lib/roles/audit";
 import { changeProjectRoleMapping, changeRoleMapping, loadRoleRegistrySnapshot, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, ROLE_OVERRIDES_SCHEMA_VERSION } from "@/lib/roles/store";
@@ -62,6 +64,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const named = req.nextUrl.searchParams.get("project");
   const project = projectOf(named);
   if (named !== null && !project) return NextResponse.json({ error: "project is required" }, { status: 400 });
+  await askCliForModeOffer(listCodexAccounts());
   return NextResponse.json(await waitForStateLock("roles.read", () => catalog(loadRoleRegistrySnapshotOrDefaults(project ?? ""))));
 }
 
@@ -86,6 +89,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 export async function PUT(req: NextRequest): Promise<NextResponse> {
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
+  await askCliForModeOffer(listCodexAccounts());
   let body: unknown;
   try {
     body = await req.json();

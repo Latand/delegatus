@@ -64,6 +64,8 @@ interface StructuredOperationStatus {
   /** Immutable admission time on current receipts; `at` supports older rows. */
   admittedAt?: string;
   at?: string;
+  /** The one deadline of a switch a turn boundary took, kept across restarts. */
+  settleBy?: string;
   /** The interrupt-and-resend route recorded when this send's delivery began,
       so an executor that did not issue the interrupt still reports it. */
   delivery?: string | null;
@@ -486,7 +488,10 @@ function isRuntimeControlEffect(
 
 function controlSettlementDeadlineAt(receipt: StructuredOperationStatus | null): number | null {
   if (!receipt) return null;
-  const admittedAt = Date.parse(receipt.admittedAt ?? receipt.at ?? "");
+  const settleBy = Date.parse(receipt.settleBy ?? "");
+  if (Number.isFinite(settleBy)) return settleBy;
+  // `applying` without a deadline was written by an earlier release; it began at `at`.
+  const admittedAt = Date.parse((receipt.status === "applying" ? receipt.at : undefined) ?? receipt.admittedAt ?? receipt.at ?? "");
   return Number.isFinite(admittedAt) ? admittedAt + CONTROL_SETTLEMENT_WINDOW_MS : null;
 }
 
@@ -994,8 +999,6 @@ export class StructuredDeliveryQueue {
   };
   private readonly interruptAcknowledged = new Set<string>();
   private readonly refusedSteerTurns = new Map<string, string | null>();
-  /** Settings switches seen waiting: behind a running turn, or since when at a boundary. */
-  private readonly switchTurnWaits = new Map<string, "turn-running" | number>();
   /** Steers and native queued sends whose arrival is observed after their lane ended. */
   private readonly activeSteers = new Map<string, { conversationId: string; turnId: string; settling: Promise<void>;
     /** This host binds each admitted input to durable native identity. */
@@ -2106,6 +2109,8 @@ export class StructuredDeliveryQueue {
     }
     const openEffects: DeliveryEffect[] = [];
     const durableStatuses = new Map<string, StructuredOperationStatus | null>();
+    /** Settings switches whose admission window passed behind the turn that still runs. */
+    const switchesBehindTurn = new Set<string>();
     let nativeReceiptUnavailable = false;
     for (const effect of effects) {
       if (effect.kind === "native-queue" && this.nativeExecutionRetries.get(effect.conversationId)?.ready() === false) {
@@ -2135,7 +2140,6 @@ export class StructuredDeliveryQueue {
         forgetRetirementOperation(effect.operationId);
         this.firstDispatches.delete(effect.operationId);
         this.contendedRecoveries.delete(effect.operationId);
-        this.switchTurnWaits.delete(effect.operationId);
         continue;
       }
       // The acknowledgement may have vanished after journal admission. Recover
@@ -2170,10 +2174,12 @@ export class StructuredDeliveryQueue {
       const expired = isRuntimeControlEffect(effect) && !isParkableSwitch(effect, durable.value)
         ? expiredControlSettlement(effect, durable.value, this.timing.now())
         : null;
-      const behindTurn = isReconfigureEffect(effect) && !isParkableSwitch(effect, durable.value)
-        && await this.switchHasTime(effect);
-      if (expired && !(expired.status === "failed" && behindTurn)) {
-        this.switchTurnWaits.delete(effect.operationId);
+      /* A settings switch is applied at a turn boundary, and a turn can run for hours: until
+         a boundary took it, the time behind that turn is not its own. */
+      const waits = expired?.status === "failed" && isReconfigureEffect(effect) && durable.value?.settleBy === undefined
+        ? await this.switchWaitsForTurn(effect) : null;
+      if (waits === "running") switchesBehindTurn.add(effect.operationId);
+      if (expired && !waits) {
         if (isReconfigureEffect(effect)) {
           await this.transitionReconfigure(effect, expired.status, { reason: expired.reason }, latestSwitch ?? effect);
         } else {
@@ -2213,12 +2219,12 @@ export class StructuredDeliveryQueue {
     // Controls keep their precedence. Only a queued model change yields to
     // live context: ordinary sends still wait for the chosen profile, and an
     // applying switch already owns the writer handoff.
-    const settingsWait = currentReconfigure && !currentReconfigure.accountId
-      && durableStatuses.get(currentReconfigure.operationId)?.status !== "applying";
-    const liveContextBeforeSwitch = settingsWait
+    const switchWaits = currentReconfigure && durableStatuses.get(currentReconfigure.operationId)?.status !== "applying";
+    const liveContextBeforeSwitch = switchWaits && !currentReconfigure.accountId
       ? effects.filter(effect => effect.kind === "inject" && typeof effect.turnId === "string") : [];
-    // The same holds for a steer of the turn the change waits for: it reaches that turn now or never.
-    const steersBeforeSwitch = settingsWait ? await this.steersOfRunningTurn(effects, currentReconfigure.conversationId) : new Set<string>();
+    // The same holds for a steer of the turn the change waits for: it reaches that turn now or
+    // never. An account pick waits too; the steer goes to the account the turn runs on.
+    const steersBeforeSwitch = switchWaits ? await this.steersOfRunningTurn(effects, currentReconfigure.conversationId) : new Set<string>();
     if (liveContextBeforeSwitch.length || steersBeforeSwitch.size) {
       const contextIds = new Set([...liveContextBeforeSwitch.map(effect => effect.operationId), ...steersBeforeSwitch]);
       const priority = (effect: DeliveryEffect) =>
@@ -2227,7 +2233,7 @@ export class StructuredDeliveryQueue {
     }
     /* A pick after a terminal provider turn applies now (#1983). Other idle
        picks retain the next-engagement behavior from #1846. */
-    const engaged = effects.some(isEngagement)
+    const engaged = effects.some(effect => isEngagement(effect) && !steersBeforeSwitch.has(effect.operationId))
       || Boolean(currentReconfigure && this.port.terminalTurn?.(currentReconfigure.conversationId));
     const conversationId = effects[0]?.conversationId;
     const readHold = () => conversationId ? this.port.switchHold?.(conversationId) ?? null : null;
@@ -2511,9 +2517,10 @@ export class StructuredDeliveryQueue {
           ? effects.filter((later) => (later.kind === "send" || later.kind === "steer")
             && pristineJournalAdmission(durableStatuses.get(later.operationId))).map((later) => later.operationId)
           : [];
-        const blocked = await this.drainReconfigure(effect, carriedSends);
+        const blocked = await this.drainReconfigure(effect, carriedSends, durableStatuses.get(effect.operationId)?.settleBy);
         if (blocked) {
-          this.scheduleControlSettlementCheck(durableStatuses.get(effect.operationId) ?? null, effect.operationId);
+          // A switch behind a turn of hours is woken by that turn's end.
+          if (!switchesBehindTurn.has(effect.operationId)) this.scheduleControlSettlementCheck(durableStatuses.get(effect.operationId) ?? null);
           blockRest("switching-accounts");
           return true;
         }
@@ -3907,28 +3914,19 @@ export class StructuredDeliveryQueue {
     throw new StructuredSendRefusedError("stale-turn");
   }
 
-  /** Whether a settings switch still has settlement time. It is applied at a turn
-      boundary, and a turn can run for hours, so the time behind a verified running
-      turn is not its own. Once the turn is over, or when none ran, the ordinary
-      window applies from there, which also ends a switch no writer ever takes. */
-  private async switchHasTime(effect: StructuredReconfigureEffect): Promise<boolean> {
+  /** Where a switch whose admission window passed stands: behind a verified running turn, at
+      a boundary it can be applied at now, or null where nothing says it can still be taken. */
+  private async switchWaitsForTurn(effect: StructuredReconfigureEffect): Promise<"running" | "boundary" | null> {
     let health: Evidence<HostControlFacts>;
     try {
       const host = this.resolveHost(effect.conversationId);
-      if (!host) return false;
+      if (!host) return null;
       health = await this.readHealth(host);
-    } catch { return false; }
-    if (!health.readable) return false;
-    if (health.value.turnId && (health.value.status === "active" || health.value.status === "attention")) {
-      this.switchTurnWaits.set(effect.operationId, "turn-running");
-      return true;
-    }
-    if (health.value.status === "dead" || health.value.status === "unhosted") return false;
-    const now = this.timing.now();
-    const wait = this.switchTurnWaits.get(effect.operationId);
-    const since = typeof wait === "number" ? wait : now;
-    this.switchTurnWaits.set(effect.operationId, since);
-    return now < since + CONTROL_SETTLEMENT_WINDOW_MS;
+    } catch { return null; }
+    if (!health.readable) return null;
+    const { status, turnId } = health.value;
+    if (turnId && (status === "active" || status === "attention")) return "running";
+    return status === "dead" || status === "unhosted" ? null : "boundary";
   }
 
   /** Keep a synchronous registry decision in the same turn as settlement. */
@@ -3945,10 +3943,8 @@ export class StructuredDeliveryQueue {
   /** A blocked control may produce no journal or host event of its own. Keep
       one bounded retry alive so a later pass observes its settlement deadline;
       a control settled in this pass never reaches this helper. */
-  private scheduleControlSettlementCheck(receipt: StructuredOperationStatus | null, operationId?: string): void {
-    const deadlineAt = controlSettlementDeadlineAt(receipt);
-    // A settings switch behind a turn of hours is woken by that turn's end.
-    if (deadlineAt !== null && !(operationId && this.switchTurnWaits.get(operationId) === "turn-running" && this.timing.now() >= deadlineAt)) this.retrySoon();
+  private scheduleControlSettlementCheck(receipt: StructuredOperationStatus | null): void {
+    if (controlSettlementDeadlineAt(receipt) !== null) this.retrySoon();
   }
 
   /** A control held by startup deferral keeps its settlement ceiling. Answers
@@ -4364,12 +4360,14 @@ export class StructuredDeliveryQueue {
   private async transitionReconfigure(
     effect: StructuredReconfigureEffect,
     status: StructuredDeliveryTransition,
-    details?: { turnId?: string | null; reason?: string | null },
+    details?: { turnId?: string | null; reason?: string | null; settleBy?: string },
     retryOwner = effect,
     canContinue: () => boolean = () => true,
   ): Promise<boolean> {
     try {
-      return await this.transitionUnlessSettled(effect.operationId, status, details, undefined, canContinue);
+      const moved = await this.transitionUnlessSettled(effect.operationId, status, details, undefined, canContinue);
+      if (TERMINAL_DELIVERY_STATUSES.has(status)) this.reconfigureRetries.delete(effect.operationId);
+      return moved;
     } catch (error) {
       if (!canContinue()) return false;
       if (status === "applying" && failureReason(error) === MODEL_CHANGE_AWAITS_CONTEXT) throw error;
@@ -4381,7 +4379,7 @@ export class StructuredDeliveryQueue {
     }
   }
 
-  private async drainReconfigure(effect: StructuredReconfigureEffect, carriedSends: readonly string[] = []): Promise<boolean> {
+  private async drainReconfigure(effect: StructuredReconfigureEffect, carriedSends: readonly string[] = [], settleBy?: string): Promise<boolean> {
     const retry = this.reconfigureRetries.get(effect.operationId) ?? new RetryBackoff();
     this.reconfigureRetries.set(effect.operationId, retry);
     if (!retry.ready()) { this.retrySoon(); return true; }
@@ -4407,7 +4405,9 @@ export class StructuredDeliveryQueue {
       if (health.status === "active" || health.status === "attention" || health.turnId) return true;
     }
     try {
-      if (!await this.transitionReconfigure(effect, "applying")) return false;
+      // The first boundary that takes the switch starts its one window; a later attempt keeps it.
+      if (!await this.transitionReconfigure(effect, "applying", {
+        settleBy: settleBy ?? new Date(this.timing.now() + CONTROL_SETTLEMENT_WINDOW_MS).toISOString() })) return false;
     } catch (error) {
       if (failureReason(error) !== MODEL_CHANGE_AWAITS_CONTEXT) throw error;
       this.retrySoon();

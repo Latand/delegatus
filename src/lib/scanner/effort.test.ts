@@ -240,7 +240,8 @@ test("a Codex transcript in persistent mode is read, beside records of every ear
   expect(read("unknown-effort", context({ effort: "warp" }))).toBeNull();
 });
 
-test("persistent mode counts only from the newest turn's own context", () => {
+test("persistent mode counts only from the newest turn's own context", async () => {
+  const { findCodexTurn } = await import("./codexTurnMode");
   const at = (type: string, id: string, payload: Record<string, unknown> = {}) => ({ type: "event_msg", payload: { type, turn_id: id, ...payload } });
   const context = (id: string, effort?: string) => ({ type: "turn_context", payload: { turn_id: id, ...(effort ? { effort } : {}) } });
   const padding = { type: "response_item", payload: { type: "message", text: "x".repeat(2 * 1024 * 1024) } };
@@ -251,7 +252,10 @@ test("persistent mode counts only from the newest turn's own context", () => {
   // Only the head of a long file still shows the earlier choice.
   expect(read("head-only", ...earlier, at("task_started", "two"), context("two"), padding, at("agent_message", "two"))).toBeNull();
   // The open turn's own context left the tail; it is still that turn's.
-  expect(read("rolled", at("task_started", "one"), context("one", "persistent"), padding, at("agent_message", "one"))).toBe("persistent");
+  const rolled = [at("task_started", "one"), context("one", "persistent"), padding, at("agent_message", "one")];
+  expect(read("rolled", ...rolled)).toBeNull();
+  await findCodexTurn(path.join(SANDBOX, ".codex/mode-rolled.jsonl"), [], true);
+  expect(read("rolled", ...rolled)).toBe("persistent");
   // An ordinary level stays the guess it always was.
   expect(read("ordinary", at("task_started", "one"), context("one", "low"), at("task_complete", "one"), at("task_started", "two"), context("two"))).toBe("low");
 });

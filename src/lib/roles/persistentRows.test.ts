@@ -123,4 +123,26 @@ test("a relay target takes persistent mode by the same accounts, and a cloud tar
   expect(await patch({ ...ASTRA, model: "gpt-6.2-sol" })).toEqual([400, null]);
   expect(await patch({ ...ASTRA, engine: "codex-cloud" })).toEqual([400, null]);
   expect(await patch({ engine: "codex-cloud", model: "gpt-6.3-astra", effort: "high" })).toEqual([200, "high"]);
+
+  // A configured target loses its offer: it can be switched off, edited and taken out of the mode, and not chosen again.
+  const write = async (change: Record<string, unknown>) => {
+    const response = await PATCH(new NextRequest(`${origin}/api/external-relay/relays/${relay.id}`, { method: "PATCH",
+      headers: { cookie: `llv_operator=${soloBrowserSession()}`, origin, host: "127.0.0.1:8899", "content-type": "application/json" },
+      body: JSON.stringify({ target: { id: target.id, ...change } }) }), { params: Promise.resolve({ id: relay.id }) });
+    return { status: response.status, ...(await response.json() as { error?: string; reason?: string }), stored: readRelayStore().relays[0]!.targets[0]! };
+  };
+  updateRelayStore(store => ({ ...store, relays: [{ ...structuredClone(relay), targets: [{ ...target, ...ASTRA, enabled: true }] }] }) as never);
+  setCodexCliVersionForTest("0.176.0");
+  try {
+    expect(await write({ enabled: false })).toMatchObject({ status: 200, stored: { enabled: false, effort: "persistent" } });
+    expect(await write({ concurrency: 2 })).toMatchObject({ status: 200, stored: { concurrency: 2 } });
+    for (const change of [{ enabled: true }, { effort: "persistent" }]) {
+      const refused = await write(change);
+      expect(refused).toMatchObject({ status: 400, error: "refused_here", stored: { enabled: false } });
+      expect(refused.reason).toContain("gpt-6.3-astra");
+      expect(refused.reason).toContain("0.176.0");
+    }
+    expect(await write({ effort: null })).toMatchObject({ status: 200, stored: { effort: null } });
+    expect(await write({ enabled: true })).toMatchObject({ status: 200, stored: { enabled: true } });
+  } finally { setCodexCliVersionForTest("0.180.0"); }
 });

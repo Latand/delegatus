@@ -26,3 +26,9 @@ export function PersistentGroup({ shown }: { shown: boolean }) {
     </optgroup>
   );
 }
+
+/** The same line in sight once the mode is chosen, for a picker that shows no mark beside it. */
+export function PersistentNote({ effort }: { effort: string | null | undefined }) {
+  const { t } = useLocale();
+  return effort === PERSISTENT_EFFORT ? <p data-persistent-note="" className="text-caption leading-4 text-muted">{t("reasoningTier.persistentHint")}</p> : null;
+}

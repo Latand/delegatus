@@ -204,6 +204,18 @@ export interface LaunchDraftStorage {
   write(name: string, value: string): void;
 }
 
+const MODE_CHOICE_ENDED_EVENT = "llv:launch-mode-ended";
+
+/** A launch took the stored draft's persistent mode, and the choice ends with it: the
+    next launch from the same fields starts at the effort the mode replaced. A launch
+    whose fate is unknown keeps the choice, so its retry asks for the same thing. */
+export function endModeChoice(storage: LaunchDraftStorage): void {
+  if (storage.read("effort") !== PERSISTENT_EFFORT) return;
+  storage.write("effort", storage.read("effortBeforePersistent"));
+  storage.write("effortBeforePersistent", "");
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(MODE_CHOICE_ENDED_EVENT));
+}
+
 export interface AgentLaunchDraft {
   engine: LaunchEngine;
   model: string;
@@ -266,6 +278,20 @@ export function useAgentLaunchDraft(options: {
     return stored === "fast" || stored === "standard" || stored === "ultrafast" ? stored : "";
   });
   const [accountId, setAccountIdState] = useState(() => read("accountId"));
+  /* A draft still mounted when its launch lands lets go of the mode with the stored fields. */
+  const initialEffort = options.initialEffort || "";
+  const latest = useRef({ storage, effort, initialEffort });
+  useEffect(() => { latest.current = { storage, effort, initialEffort }; });
+  useEffect(() => {
+    const ended = () => {
+      const held = latest.current;
+      if (!held.storage || held.effort !== PERSISTENT_EFFORT || held.storage.read("effort") === PERSISTENT_EFFORT) return;
+      setEffortState(held.storage.read("effort") || held.initialEffort);
+      setEffortBefore("");
+    };
+    window.addEventListener(MODE_CHOICE_ENDED_EVENT, ended);
+    return () => window.removeEventListener(MODE_CHOICE_ENDED_EVENT, ended);
+  }, []);
 
   const setModel = (value: string) => {
     setModelState(value);

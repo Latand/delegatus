@@ -4,7 +4,7 @@ import { effortTierLabel } from "@/components/builderCopy";
 import type { UltraRow } from "@/components/codexTierOffer";
 import { PersistentOption } from "@/components/PersistentOption";
 import { Select } from "@/components/ui/Select";
-import { acceptsEffort, effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, effortScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { listedModels } from "@/lib/agent/models";
 import { useLocale } from "@/lib/i18n";
 import type { CopilotModelEntry } from "@/lib/agent/copilotModels";
@@ -17,6 +17,11 @@ export type SpeedChoice = "" | "fast" | "standard" | "ultrafast";
 export function speedBody(engine: string, speed: SpeedChoice): { fast?: boolean; serviceTier?: string } {
   if (engine !== "codex" || !speed) return {};
   return speed === "ultrafast" ? { serviceTier: "ultrafast" } : { fast: speed === "fast" };
+}
+
+/** The launch body fields an effort choice sends: persistent mode names the effort it replaced. */
+export function effortBody(effort: string, before: string): { effort?: string; effortBeforePersistent?: string } {
+  return effort ? { effort, ...(effort === PERSISTENT_EFFORT && before ? { effortBeforePersistent: before } : {}) } : {};
 }
 
 /**

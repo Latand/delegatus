@@ -272,6 +272,7 @@ export class FakeAppServer extends EventEmitter {
         },
       });
     }
+    if (method === "thread/settings/update") return this.respond(message.id, {});
     if (method === "thread/turns/list") {
       if (!this.paginatedHistory) return this.respondError(message.id, "method not found");
       if (this.turnsError) return this.respondError(message.id, this.turnsError);

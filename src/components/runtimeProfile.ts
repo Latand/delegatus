@@ -305,6 +305,20 @@ export function writeResumeProfile(file: FileEntry, patch: RuntimeProfile): Runt
   return next;
 }
 
+/** Forget the choice saved for the next resume: a conversation that runs on it, or on a
+    choice made after it, must not be put back on it when it is resumed again. */
+export function dropResumeSelection(file: FileEntry): void {
+  try { localStorage.removeItem(resumeKey(file)); } catch { /* opaque origin: nothing was stored */ }
+}
+
+/** Whether a live conversation already runs on the choice saved for its resume. */
+export function resumeSelectionApplied(file: FileEntry): boolean {
+  const saved = savedResumeProfile(file);
+  if (!saved) return false;
+  const own = defaults(file);
+  return saved.model === own.model && saved.effort === file.effort && (file.engine !== "codex" || saved.fast === own.fast);
+}
+
 /** Forget the stored draft and sparse profile: a structured face that shows the
     observed runtime must not leave an older selection riding the next send. */
 export function dropStoredSelection(file: FileEntry): void {
