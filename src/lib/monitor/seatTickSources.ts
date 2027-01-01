@@ -610,7 +610,7 @@ export interface SeatTickSources extends SeatOrderPorts {
   registry: () => ReturnType<typeof agentRegistry>;
   /** The registry's own activity verdict — `agent_activity`'s answer, which is
       the only thing this module is allowed to call a stall. */
-  liveness: (request: { reconcileStructuredIdle?: boolean; project?: string; conversationId?: string; stallAfterMs: number; limit: number }) => Promise<AgentLivenessRecord[]>;
+  liveness: (request: { countUnhosted?: boolean; reconcileStructuredIdle?: boolean; project?: string; conversationId?: string; stallAfterMs: number; limit: number }) => Promise<AgentLivenessRecord[]>;
   /** The lifecycle journal, read whole and paged in-process, so the tick's own
       cursor decides what is unread rather than a cursor that advanced at poll
       time. */
@@ -2692,16 +2692,15 @@ function projectChild(
     return { input: { ...base, status: "terminal", outcome: "finished", terminalAt: settledAt }, turn, hosted, createdAt };
   }
   /* No host anywhere. A settled turn with nothing running it is a worker that
-     finished and whose host was released — the seat's to harvest. An OPEN turn
-     with nothing running it is a stall the registry can see on its own, and
-     it is reported as such, never as finished. A turn the registry never
-     observed is unknown, and stays unknown. */
+     finished and whose host was released — the seat's to harvest. An open
+     turn needs the same bounded liveness read whether or not the registry
+     still holds custody. An unobserved turn stays unknown. */
   if (turn === "idle") {
     return { input: { ...base, status: "terminal", outcome: "finished", terminalAt: settledAt }, turn, hosted, createdAt };
   }
   if (turn === "busy") {
     return {
-      input: { ...base, status: "running", outcome: null, terminalAt: null, activity: { lifecycle: "gone", reason: "host_gone_turn_open", turnState: "busy" } },
+      input: { ...base, status: "running", outcome: null, terminalAt: null },
       turn,
       hosted,
       createdAt,
@@ -2744,7 +2743,7 @@ function accountingGap(gap: string | null): SeatTickChildrenGap | null {
  *   older edge. A predecessor takes a turn when the discovery budget allows. A child discovery already finds terminal enters the poll queue at
  *   its head, so its ledger is read this check.
  * - **Running.** The first {@link RUNNING_PAGE} running tickets are observed,
- *   with a liveness read for a hosted open turn, and the first
+ *   with a liveness read for an open turn, and the first
  *   {@link RUNNING_ROTATE} move to the tail — so consecutive checks overlap and
  *   a stall on the thirteenth child is seen twice in a row like a stall on the
  *   first. A child seen settling — its turn no longer open, its host gone, or
@@ -2961,6 +2960,15 @@ async function childWork(
         else if (migrated.key !== active.key) await discover(migrated);
       }
     }
+    const observeRunning = async (input: SeatTickChildInput, turn: ProjectedChild["turn"] | undefined) => {
+      if (turn !== "busy") return input;
+      try {
+        const [row] = await sources.liveness({ conversationId: input.conversationId, stallAfterMs: policy.stallAfterMs, limit: 1 });
+        return { ...input, activity: activityOf(row) };
+      } catch {
+        return { ...input, activity: null };
+      }
+    };
     const observedRunning = new Set<string>();
     const running = accounting.page("running", RUNNING_PAGE);
     for (const ticket of running) {
@@ -2983,12 +2991,7 @@ async function childWork(
            worker idling at its prompt, which is open work like any other. */
         if (child.input.status !== "running") continue;
       }
-      let input = projected.input;
-      if (projected.turn === "busy" && projected.hosted) {
-        try { input = { ...input, activity: activityOf((await sources.liveness({ conversationId: input.conversationId, stallAfterMs: policy.stallAfterMs, limit: 1 }))[0]) }; }
-        catch { input = { ...input, activity: null }; }
-      }
-      children.push(input);
+      children.push(await observeRunning(projected.input, projected.turn));
       observedRunning.add(child.key);
     }
     await seatTickMutation("rotateRunning", () => accounting.rotateRunning(running.slice(0, RUNNING_ROTATE)));
@@ -3013,7 +3016,8 @@ async function childWork(
       unvisited--;
       // A cold child re-instructed since its last poll contributes immediately.
       if (child.input.status === "running" && !observedRunning.has(child.key)) {
-        children.push(child.input);
+        // A hosted child waits for its place in the bounded running page.
+        children.push(projected?.hosted ? child.input : await observeRunning(child.input, projected?.turn));
         observedRunning.add(child.key);
       }
     }

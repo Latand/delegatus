@@ -62,7 +62,7 @@ export { launchAutonomousConversation as launchMaintenanceConversation } from "@
 export async function maintenanceWorkEvidence(project: string, now: number, sources: SeatTickSources, repoDir: string | null): Promise<TaskWorkEvidence[]> {
   const tasks = sources.tasks().filter(t => canonicalOrchestratorProject(t.project) === project && t.status !== "done");
   const pipelines = sources.pipelines().filter(p => canonicalOrchestratorProject(p.project) === project);
-  const records = await sources.liveness({ project, stallAfterMs: 30 * 60_000, limit: 200 }).catch(() => []);
+  const records = await sources.liveness({ project, countUnhosted: true, stallAfterMs: 30 * 60_000, limit: 200 }).catch(() => []);
   const byId = new Map(records.filter(r => r.conversationId).map(r => [r.conversationId!, r]));
   const byPath = new Map(records.flatMap(r => [r.transcriptPath, ...(r.previousPaths ?? [])].map(path => [path, r] as const)));
   const branches = [...new Set(pipelines.map(p => p.branch).filter(Boolean))];
@@ -82,7 +82,8 @@ export async function maintenanceWorkEvidence(project: string, now: number, sour
     const add = (id: string | null | undefined, via: WorkerEvidence["via"], pipelineId?: string, stageId?: string) => {
       if (!id || workers.some(w => w.conversationId === id && w.via === via)) return;
       const r = byId.get(id);
-      workers.push({ conversationId: id, via, pipelineId, stageId, lifecycle: r?.lifecycle ?? "unknown", lastRecordAt: r?.lastRecordAt ?? null });
+      workers.push({ conversationId: id, via, pipelineId, stageId, lifecycle: r?.lifecycle ?? "unknown",
+        lastRecordAt: r?.lastRecordAt ?? null, ...(r?.reason === "unhosted_transcript_unverified" ? { unverified: true } : {}) });
     };
     task.assignments.forEach(a => add(a.conversationId ?? (a.path ? byPath.get(a.path)?.conversationId : null), "assignment"));
     lanes.forEach(p => p.runs.forEach(r => r.attempts.forEach(a => add(a.conversationId, "stage", p.id, r.stageId))));

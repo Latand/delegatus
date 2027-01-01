@@ -327,7 +327,17 @@ export function composeBoardReport(facts: BoardReportFacts): BoardReport {
   const lanes = new Map(facts.lanes.map((lane) => [lane.id, lane]));
   const openLanes = facts.lanes.filter((lane) => lane.open);
   const agents = (facts.agents ?? []).filter((agent) => agent.conversationId !== facts.seatConversationId);
-  const live = new Set(agents.flatMap((agent) => (agent.conversationId && agent.lifecycle !== "gone" ? [agent.conversationId] : [])));
+  const active = new Set<string>();
+  const live = new Set<string>();
+  const external = new Map<string, string>();
+  for (const agent of agents) {
+    const id = agent.conversationId;
+    if (!id || agent.lifecycle === "gone") continue;
+    active.add(id);
+    if (agent.reason === "unhosted_transcript_progress") external.set(id, "recent transcript activity");
+    else if (agent.reason === "unhosted_transcript_unverified") external.set(id, "transcript activity unverified");
+    else if (agent.reason !== "launch_unproven_expired" && agent.reason !== "host_gone_turn_open") live.add(id);
+  }
   const pullRequests = facts.pullRequests?.ok ? facts.pullRequests.pullRequests : null;
   const listed = new Set<string>();
 
@@ -386,7 +396,7 @@ export function composeBoardReport(facts: BoardReportFacts): BoardReport {
   }
   for (const task of visibleTasks) {
     const taskLanes = task.laneIds.map((id) => lanes.get(id)).filter((lane): lane is ReportLane => Boolean(lane));
-    const running = taskLanes.some((lane) => lane.open) || task.conversationIds.some((id) => live.has(id));
+    const running = taskLanes.some((lane) => lane.open) || task.conversationIds.some((id) => active.has(id));
     if (task.conversationIds.length > 0 && task.conversationIds.every((id) => facts.revokedSeats.has(id))) {
       candidate(task, "seat-card", "held only by a revoked seat");
       continue;
@@ -436,6 +446,7 @@ export function composeBoardReport(facts: BoardReportFacts): BoardReport {
 
   /* 4. Running. */
   const running: string[] = [];
+  for (const [id, activity] of external) running.push(row(`conversation ${id}: ${activity}, no managed host`));
   for (const lane of openLanes) {
     if (listed.has(lane.id) || stuckLanes.has(lane.id)) continue;
     const at = lane.stageId ? ` at ${lane.stageId}` : "";
@@ -459,7 +470,7 @@ export function composeBoardReport(facts: BoardReportFacts): BoardReport {
       idle.push(row(`task ${task.id} [blocked] ${title(task.title)}, blocked ${age(now - Date.parse(task.updatedAt))}`));
       continue;
     }
-    if (taskLanes.some((lane) => lane.open) || task.conversationIds.some((id) => live.has(id))) continue;
+    if (taskLanes.some((lane) => lane.open) || task.conversationIds.some((id) => active.has(id))) continue;
     if (task.status === "inbox") {
       if (!task.noticeRef) queued.push(row(`task ${task.id} [inbox] ${title(task.title)}, waiting ${age(now - Date.parse(task.createdAt))}`));
       continue;

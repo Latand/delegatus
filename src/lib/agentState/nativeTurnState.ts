@@ -42,6 +42,24 @@ function assistantRequestsTool(record: RecordLike): boolean {
   return recordsValue(content).some((part) => stringValue(part.type) === "tool_use");
 }
 
+/** Claude repeats the stop reason on every sibling. A gap in the retained
+ * block indices can hide a tool request, so neither projection may close it. */
+export function claudeOpenMessageIds(records: RecordLike[]): Set<string> {
+  const ids = new Set<string>();
+  const nextBlock = new Map<string, number>();
+  for (const record of records) {
+    if (record.type !== "assistant") continue;
+    const id = stringValue(recordValue(record.message)?.id);
+    if (!id) continue;
+    if (assistantRequestsTool(record)) ids.add(id);
+    if (typeof record.apiBlockIndex === "number") {
+      if (record.apiBlockIndex !== (nextBlock.get(id) ?? 0)) ids.add(id);
+      nextBlock.set(id, record.apiBlockIndex + 1);
+    }
+  }
+  return ids;
+}
+
 /** The stop reasons on an assistant record that END the provider turn, as
     opposed to `tool_use`, which continues it, and a partial record, which
     carries none at all (issue #1792). */
@@ -308,6 +326,9 @@ export function turnStateFromRecords(records: RecordLike[], engine: TranscriptEn
     return { state: "unknown", source: "empty", terminalAt: null };
   }
 
+  const openMessages = claudeOpenMessageIds(records);
+  const closesMessage = (record: RecordLike) => assistantEndsTurn(record)
+    && !openMessages.has(stringValue(recordValue(record.message)?.id) ?? "");
   if (authoritative) {
     let state: TurnState = { state: "unknown", source: "empty", terminalAt: null };
     for (const record of records) {
@@ -322,7 +343,7 @@ export function turnStateFromRecords(records: RecordLike[], engine: TranscriptEn
            session file, so a branch that waits for one leaves every finished
            Claude turn busy for ever — and a send held for the turn to end is
            then held for a turn that ended long ago (issue #1792). */
-        state = assistantEndsTurn(record)
+        state = closesMessage(record)
           ? { state: "terminal", source: "lifecycle", terminalAt: timestamp(record) }
           : { state: "busy", source: "assistant", terminalAt: null };
       }
@@ -341,7 +362,7 @@ export function turnStateFromRecords(records: RecordLike[], engine: TranscriptEn
      severed once its recorded process is gone. */
   for (const record of [...records].reverse()) {
     if (record.type === "assistant") {
-      if (assistantEndsTurn(record)) return { state: "terminal", source: "lifecycle", terminalAt: timestamp(record) };
+      if (closesMessage(record)) return { state: "terminal", source: "lifecycle", terminalAt: timestamp(record) };
       /* The CLI's own no-op that retires a queued prompt follows a turn that
          already ended; the recovery-tail rule finds that turn's boundary. */
       const release = providerAuthoredAssistant(record) ? null : claudeRecoveryTailRelease(records);

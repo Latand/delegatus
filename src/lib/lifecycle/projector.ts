@@ -353,11 +353,13 @@ export function projectLivenessEvents(
         key: `liveness:${subject}:stalled:${marker}`,
         type: "agent_stalled",
         at,
-        summary: record.reason === "host_gone_turn_open"
-          ? `agent host is gone with the turn still open${record.pipeline ? ` while the pipeline reports ${record.pipeline.reportedState}` : ""}`
-          : record.reason === "claude_api_request_stalled"
-            ? `Claude API request unanswered for ${Math.round((record.stalledForMs ?? 0) / 60_000)} min`
-            : `transcript silent for ${Math.round((record.silentForMs ?? 0) / 60_000)} min under a live host`,
+        summary: record.host.state === "unknown"
+          ? "transcript turn remains open without verified progress or a known host"
+          : record.reason === "host_gone_turn_open"
+            ? `agent host is gone with the turn still open${record.pipeline ? ` while the pipeline reports ${record.pipeline.reportedState}` : ""}`
+            : record.reason === "claude_api_request_stalled"
+              ? `Claude API request unanswered for ${Math.round((record.stalledForMs ?? 0) / 60_000)} min`
+              : `transcript silent for ${Math.round((record.silentForMs ?? 0) / 60_000)} min under a live host`,
       });
       continue;
     }
@@ -369,9 +371,11 @@ export function projectLivenessEvents(
         key: `liveness:${subject}:gone:${marker}`,
         type: "agent_gone",
         at,
-        summary: stageStillOpen
-          ? `agent host exited while the pipeline still reports ${record.pipeline!.reportedState}`
-          : "the stalled agent's host has exited",
+        summary: record.host.state === "unknown"
+          ? "transcript turn ended with host ownership unknown"
+          : stageStillOpen
+            ? `agent host exited while the pipeline still reports ${record.pipeline!.reportedState}`
+            : "the stalled agent's host has exited",
       });
       continue;
     }

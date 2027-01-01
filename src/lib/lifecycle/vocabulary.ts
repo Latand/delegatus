@@ -10,7 +10,7 @@ import { hardenedRedact } from "@/lib/view/compactText";
 export const LIFECYCLE_STATES = [
   /** Admitted, no host evidence yet. */
   "starting",
-  /** A host is alive and the turn is progressing. */
+  /** The turn appears active. Check host evidence separately for process ownership. */
   "running",
   /** A host is alive and idle — the agent is awaiting input. */
   "waiting",

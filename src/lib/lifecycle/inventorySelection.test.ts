@@ -107,6 +107,19 @@ test("a runtime-hosted path passes the liveness filter the completed generation 
   expect(selection.entries.map((row) => row.path)).toEqual(["/corpus/viewer/just-launched.jsonl"]);
 });
 
+test("the requested work window admits older uncertain tails behind current owners and excludes completed turns", () => {
+  const now = 1_800_000_000;
+  const files = [
+    entry({ path: "uncertain", mtime: now - 16 * 60, activityReason: "mtime_old" }),
+    entry({ path: "terminal", mtime: now, lastAgentWorkAt: now * 1000, activityReason: "jsonl_turn_completed" }),
+    entry({ path: "expired", mtime: now - 31 * 60, activityReason: "mtime_old" }),
+    entry({ path: "owner", mtime: now - 40 * 60 }),
+  ];
+  const request = { liveOnly: true, hostedPaths: new Set(["owner"]), recentWorkAfterMs: (now - 30 * 60) * 1000 };
+  expect(selectConversationEntries(files, { ...request, limit: 1 })).toMatchObject({ matched: 2, entries: [{ path: "owner" }] });
+  expect(selectConversationEntries(files, { ...request, limit: 2 }).entries.map(row => row.path)).toEqual(["owner", "uncertain"]);
+});
+
 test("the query filter matches title, project and path", () => {
   const files = [
     entry({ path: "/corpus/viewer/a.jsonl", title: "Bound the latency" }),

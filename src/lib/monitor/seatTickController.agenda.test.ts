@@ -2088,7 +2088,39 @@ test("a cold inbox with no children stays quiet, and no heartbeat card is needed
   expect(rig.sent).toEqual([]);
 });
 
-test("a busy child whose host is gone is a stall the registry can see, reported after a second check (#1465)", async () => {
+for (const cold of [true, false]) test(`busy children recheck external work before waking (cold poll: ${cold})`, async () => {
+  const fixture = childFixture(cold ? "external-cold" : "external-running");
+  const title = "external worker";
+  const child = fixture.spawn({ title, turn: cold ? "terminal" : "busy", completedReceipt: true });
+  fixture.seed();
+  if (cold) {
+    await runSeatTickCheck(fixture.project, childRig(fixture).deps);
+    expect(fixture.acknowledged()).toEqual([child.id]);
+    fixture.registry.reconcileConversations([{
+      engine: "claude", path: child.path, accountId: null, launchProfile: emptyLaunchProfile({ cwd: fixture.cwd, title }),
+      turn: { state: "busy", source: "assistant", terminalAt: null }, observedAt: ago(fixture, 1),
+    }]);
+    // New work moves the transcript past the settlement the seat was shown.
+    fs.utimesSync(child.path, new Date(fixture.now), new Date(ago(fixture, 1)));
+  }
+  const check = async (minutes: number, activity: Partial<AgentLivenessRecord>) => {
+    const rig = childRig(fixture, { now: fixture.now + minutes * MINUTE, childActivity: { [child.id]: activity } });
+    const result = await runSeatTickCheck(fixture.project, rig.deps);
+    expect(rig.liveness.filter(read => read.conversationId === child.id)).toHaveLength(1);
+    return result;
+  };
+  for (const [minute, reason] of (["unhosted_transcript_progress", "unhosted_transcript_unverified"] as const).entries()) {
+    const result = await check(minute + 1, { lifecycle: "running", reason, verified: minute === 0 });
+    expect(result?.reasons).not.toContain("stalled");
+    expect(fixture.row().stalledSeen ?? []).not.toContain(`child:${child.id}`);
+  }
+  const expired = { lifecycle: "stalled", reason: "host_gone_turn_open", verified: true } as const;
+  await check(31, expired);
+  expect(fixture.row().stalledSeen).toContain(`child:${child.id}`);
+  expect((await check(32, expired))?.reasons).toContain("stalled");
+});
+
+test("a busy child whose host is gone is reported after a second liveness check (#1465)", async () => {
   const fixture = childFixture("gone-child");
   const child = fixture.spawn({ title: "worker whose host died", turn: "busy", host: "dead" });
   fixture.seed();
@@ -2096,7 +2128,7 @@ test("a busy child whose host is gone is a stall the registry can see, reported 
   const record = await runSeatTickCheck(fixture.project, first.deps);
   /* Open work, so the interval wakes; the stall waits for its second check. */
   expect(record).toMatchObject({ verdict: "wake", reasons: ["interval"] });
-  expect(first.liveness).toEqual([{ conversationId: fixture.seat.conversationId }]);
+  expect(first.liveness).toEqual([{ conversationId: fixture.seat.conversationId }, { conversationId: child.id }]);
   expect(fixture.row().stalledSeen).toEqual([`child:${child.id}`]);
   const second = childRig(fixture, { now: fixture.now + MINUTE });
   const stalled = await runSeatTickCheck(fixture.project, second.deps);

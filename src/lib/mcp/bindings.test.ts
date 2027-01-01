@@ -3035,7 +3035,7 @@ test("project-scoped agent_activity selects from the binding's cached catalog an
   let handedCatalog: CompletedGenerationRead | null = null;
   const files = [
     activityRow({ path: "/corpus/viewer/live.jsonl", activity: "live", activityReason: "jsonl_turn_stalled", conversationId: "conversation_selected" }),
-    activityRow({ path: "/corpus/viewer/idle.jsonl" }),
+    activityRow({ path: "/corpus/viewer/idle.jsonl", mtime: (now - 60 * 60_000) / 1000 }),
     activityRow({ path: "/corpus/other/live.jsonl", project: "other", activity: "live", activityReason: "jsonl_turn_stalled" }),
   ];
   /* The completed generation the board path reads. A fresh whole-corpus sweep
@@ -3062,10 +3062,12 @@ test("project-scoped agent_activity selects from the binding's cached catalog an
       ...productionLivenessSources({ completedFileScan: (handedCatalog = catalog?.completedFileScan ?? null) ?? cachedCatalogRead }),
       now: () => now,
       probe: { now: () => now, pidAlive: () => false, processIdentity: () => null },
-      registrySnapshot: () => ({ entries: {}, conversations: {} }),
+      registrySnapshot: () => ({ entries: {}, conversations: {}, receipts: { launch: {
+        launchId: "launch", state: "starting", conversationId: "conversation_selected", artifactPath: "/corpus/viewer/live.jsonl",
+      } } }),
       pipelines: () => [],
       describeTranscript: async () => null,
-      // Keep this unhosted launch inside the starting grace; expired launches are excluded by liveOnly.
+      // Keep this unproven launch inside the starting grace; expired launches are excluded by liveOnly.
       transcriptEvidence: async () => ({ turn: "busy", lastRecordTs: now - 60_000 }),
       listFiles: async () => { freshSweeps += 1; return files; },
     }),

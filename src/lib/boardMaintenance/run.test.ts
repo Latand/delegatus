@@ -379,6 +379,10 @@ test("production observation distinguishes failed receipts, dead hosts, idle tur
   const sources = { ...h.sources, registry: () => ({ spawnReceiptForClientAttempt: () => receipt }) as never, liveness: async () => [activity] as never };
   expect((await observeMaintenanceRun(run, sources)).state).toBe("ended");
   activity = { ...activity, reason: "provider_throttled", lifecycle: "waiting" }; expect((await observeMaintenanceRun(run, sources)).state).toBe("running");
+  for (const reason of ["unhosted_transcript_progress", "unhosted_transcript_unverified"]) {
+    activity = { ...activity, reason, lifecycle: "running", host: { state: "gone" } };
+    expect((await observeMaintenanceRun(run, sources)).state).toBe("running");
+  }
   activity = { ...activity, reason: "host_gone_turn_open", lifecycle: "stalled", host: { state: "gone" } }; expect((await observeMaintenanceRun(run, sources)).failure?.kind).toBe("host-died");
   receipt = { ...receipt, state: "failed", error: "fixture launch failed" }; expect((await observeMaintenanceRun(run, sources)).failure?.kind).toBe("launch-failed");
 });

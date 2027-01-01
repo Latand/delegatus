@@ -2755,7 +2755,7 @@ function replayChildren(name: string, cases: { title: string; unobserved?: boole
   return { registry, cwd, project: projectForCwd(cwd)!, seatId, successorId, now: NOW, workers };
 }
 
-test("each kind of child is classified from the snapshot alone (#1465)", async () => {
+test("open children use targeted liveness and settled children use the registry (#1465)", async () => {
   const fixture = childRegistry("classify");
   const running = fixture.spawn({ title: "running worker", turn: "busy", host: "live" });
   const idleHosted = fixture.spawn({ title: "idle worker with a host", turn: "idle", host: "idle" });
@@ -2769,7 +2769,11 @@ test("each kind of child is classified from the snapshot alone (#1465)", async (
   const livenessCalls: { project?: string; conversationId?: string; stallAfterMs: number }[] = [];
   const input = await childGather(fixture, {
     livenessCalls,
-    childRows: { [running.id]: livenessRow({ conversationId: running.id, lifecycle: "running", reason: "host_alive_turn_active", pipeline: null }) },
+    childRows: {
+      [running.id]: livenessRow({ conversationId: running.id, lifecycle: "running", reason: "host_alive_turn_active", pipeline: null }),
+      [gone.id]: livenessRow({ conversationId: gone.id, lifecycle: "stalled", reason: "host_gone_turn_open",
+        host: { state: "gone", kind: "structured", pid: 4242 }, pipeline: null }),
+    },
   });
   const byId = new Map(input.children.map((child) => [child.conversationId, child]));
   expect(byId.get(running.id)).toMatchObject({ status: "running", outcome: null, title: "running worker", activity: { lifecycle: "running", reason: "host_alive_turn_active" } });
@@ -2777,7 +2781,7 @@ test("each kind of child is classified from the snapshot alone (#1465)", async (
   expect(byId.get(finished.id)).toMatchObject({ status: "terminal", outcome: "finished", terminalAt: new Date(fixture.now - 20 * MINUTE_MS).toISOString() });
   expect(byId.get(released.id)).toMatchObject({ status: "terminal", outcome: "finished" });
   expect(byId.get(released.id)!.terminalAt).not.toBeNull();
-  expect(byId.get(gone.id)).toMatchObject({ status: "running", activity: { lifecycle: "gone", reason: "host_gone_turn_open", turnState: "busy" } });
+  expect(byId.get(gone.id)).toMatchObject({ status: "running", activity: { lifecycle: "stalled", reason: "host_gone_turn_open", turnState: "busy" } });
   expect(byId.get(failed.id)).toMatchObject({ status: "terminal", outcome: "failed", title: "failed launch" });
   expect(byId.get(reserved.id)).toMatchObject({ status: "terminal", outcome: "failed" });
   expect(byId.get(unknownTurn.id)).toMatchObject({ status: "unknown" });
@@ -2785,9 +2789,10 @@ test("each kind of child is classified from the snapshot alone (#1465)", async (
      the abandoned reservation has its own terminal failure. */
   expect(input.childrenUnavailable).toBe("child-unplaced");
   expect(input.state.childrenGap).toMatchObject({ gap: "child-unplaced", attempts: 1, reported: false });
-  /* Liveness is asked by id, for the hosted open turns only: the stall the
-     registry can see itself and the settled turns cost no read. */
-  expect(livenessCalls).toEqual([{ conversationId: running.id, stallAfterMs: DEFAULT_SEAT_TICK_POLICY.stallAfterMs }]);
+  expect(livenessCalls).toHaveLength(2);
+  for (const child of [running, gone]) {
+    expect(livenessCalls).toContainEqual({ conversationId: child.id, stallAfterMs: DEFAULT_SEAT_TICK_POLICY.stallAfterMs });
+  }
 });
 
 test("a fresh launch inside its admission lease is a running child even before a host is recorded (#1465)", async () => {

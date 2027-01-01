@@ -395,7 +395,7 @@ async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number)
   const root = (directory(seatCwd) ? repositoryRootForPath(seatCwd!) : null) ?? recordedProjectRoot(project) ?? newestRepoDir;
 
   const reportLanes = projectLanes.map(reportLaneFrom);
-  const livenessWork = agentLivenessSnapshot({ project, liveOnly: true, stallAfterMs: DEFAULT_SEAT_TICK_POLICY.stallAfterMs, limit: 200 }, productionLivenessSources())
+  const livenessWork = agentLivenessSnapshot({ project, liveOnly: true, countUnhosted: true, stallAfterMs: DEFAULT_SEAT_TICK_POLICY.stallAfterMs, limit: 200 }, productionLivenessSources())
     .then((answer) => answer.conversations, () => "unreadable" as const);
   const [liveness, github, needsRead] = await Promise.all([
     withDeadline(livenessWork, deadlineMs, clock),

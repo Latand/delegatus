@@ -127,13 +127,13 @@ export function identityAlive(identity: ProcessIdentity | null | undefined, prob
 /** Recorded launch custody and host processes, without applying an age rule.
     Settlement releases the admission owner; a recorded host can still work. */
 export function receiptProcessEvidence(receipt: SpawnReceipt, probe: LivenessProbe):
-  { state: "alive"; process: ProcessIdentity } | { state: "gone" } | null {
+  { state: "alive"; process: ProcessIdentity } | { state: "gone"; recordedProcess: boolean } | null {
   const open = OPEN_RECEIPT_STATES.has(receipt.state);
   const processes = [open ? receipt.admissionOwner : null, receipt.verifiedHost?.agent, receipt.pane?.panePid]
     .filter((identity): identity is ProcessIdentity => !!identity && Number.isInteger(identity.pid) && identity.pid > 0);
   const live = processes.find((identity) => identityAlive(identity, probe));
   if (live) return { state: "alive", process: live };
-  return processes.length || !open ? { state: "gone" } : null;
+  return processes.length || !open ? { state: "gone", recordedProcess: processes.length > 0 } : null;
 }
 
 function withinGrace(timestamp: string | null | undefined, probe: LivenessProbe): boolean {

@@ -1,5 +1,5 @@
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -533,3 +533,230 @@ test("real service uses keyed reads and replays only changed selection rows on a
   console.log(`Indexed 10000-card service: keyed task reads remain one per requested ID; list_tasks skips task BoardSelection`);
   } finally { BoardSelection.prototype.page = originalPage; process.env.LLV_STATE_DIR = previousState; }
 }, 90_000);
+
+test("agent_activity accounts separately for unhosted progress, unreadable tails and abandoned turns", async () => {
+  const now = Date.parse("2026-01-02T00:00:00Z");
+  const files = ["active", "torn", "stale", "managed"].map(name => ({
+    name, path: path.join(sandbox, `${name}.jsonl`), conversationId: `conversation_${name}`, project: "activity-board",
+    engine: "codex", title: name, kind: "session", mtime: now / 1000, size: 100,
+    activity: name === "active" ? "stalled" : "live", lastAgentWorkAt: name === "active" ? now - 240_000 : null,
+  }));
+  const entries = Object.fromEntries(files.map(file => [file.name, {
+    key: { engine: "codex", sessionId: file.name }, artifactPath: file.path,
+    status: file.name === "managed" ? "live" : "unhosted", host: null,
+    structuredHost: file.name === "managed" ? { process: { pid: 100, startIdentity: "fixture" } } : null,
+  }]));
+  const active = files[0]!;
+  const torn = files[1]!;
+  fs.writeFileSync(torn.path, "{");
+  fs.utimesSync(torn.path, now / 1000, (now - 604) / 1000);
+  torn.mtime = (now - 900_000) / 1000;
+  const conversations = { [active.conversationId]: { id: active.conversationId, generations: [{ path: active.path }] } };
+  const bindings = viewerMcpBindings(undefined, undefined, {
+    ...productionDomainDependencies,
+    livenessSources: () => ({
+      now: () => now, probe: { now: () => now, pidAlive: () => true, processIdentity: () => "fixture" },
+      registrySnapshot: () => ({ entries, conversations }), pipelines: () => [],
+      listFiles: async () => files,
+      describeTranscript: async (file: string) => file === active.path ? { ...active, mtimeMs: now } : null,
+      transcriptEvidence: async (_engine: string, file: string) => {
+        if (file.endsWith("/torn.jsonl")) return null;
+        const lastRecordTs = now - (file.endsWith("/stale.jsonl") ? 600_000 : 240_000);
+        return { turn: "busy", lastRecordTs, activityFacts: { lastRecordAt: lastRecordTs, lastAgentWorkAt: lastRecordTs } };
+      },
+    }), refreshLifecycleJournal: () => ({ appended: 0, skipped: 0, throttled: false }),
+  } as never);
+  for (const full of [true, false]) {
+    const targeted = await bindings.agent_activity({ conversationId: active.conversationId, liveOnly: true, full });
+    expect(targeted).toMatchObject({ count: 0, excludedGoneCount: 0, excludedProgressCount: 1, excludedUnverifiedCount: 0 });
+    const live = await bindings.agent_activity({ liveOnly: true, full });
+    expect(live).toMatchObject({ count: 1, excludedGoneCount: 1, excludedProgressCount: 1, excludedUnverifiedCount: 1,
+      stalledCount: 0, stalledConfirmedCount: 0, conversations: [{ conversationId: "conversation_managed" }] });
+    const all = await bindings.agent_activity({ liveOnly: true, includeGone: true, full });
+    expect(all).toMatchObject({ count: 4, excludedGoneCount: 0, excludedProgressCount: 0, excludedUnverifiedCount: 0,
+      stalledCount: 1, stalledConfirmedCount: 1, conversations: expect.arrayContaining([
+        expect.objectContaining({ reason: "unhosted_transcript_progress", verified: true, lifecycle: "running" }),
+        expect.objectContaining({ reason: "unhosted_transcript_unverified", verified: false, lifecycle: "running" }),
+      ]) });
+  }
+});
+
+test("scanner candidates reach compact and full activity counts and the maintenance project query", async () => {
+  const { activityVerdict } = await import("@/lib/scanner/activity");
+  const { lastAgentWorkAtFor } = await import("@/lib/scanner/turnDuration");
+  const { readLivenessTranscriptEvidence } = await import("@/lib/lifecycle/transcript");
+  const { agentLivenessSnapshot } = await import("@/lib/lifecycle/liveness");
+  const { maintenanceWorkEvidence } = await import("@/lib/boardMaintenance/run");
+  const { workEvidenceLines } = await import("@/lib/boardMaintenance/evidence");
+  const now = Date.parse("2026-12-01T00:00:00Z");
+  const project = "repo-0123456789abcdef0123456789abcdef";
+  const file = path.join(sandbox, "scanner.jsonl");
+  const conversationId = "conversation_scanner";
+  const record = (type: string, age: number, output = "") => JSON.stringify({
+    type: type.startsWith("function_") ? "response_item" : "event_msg", timestamp: new Date(now - age).toISOString(),
+    payload: { type, call_id: "one", name: "check", output },
+  });
+  let engine: "codex" | "copilot" = "codex";
+  function scan(age: number, ...records: string[]) {
+    const mtime = (now - age) / 1000;
+    fs.writeFileSync(file, records.join("\n") + "\n");
+    fs.utimesSync(file, mtime, mtime);
+    const size = fs.statSync(file).size;
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const root = engine === "codex" ? "codex-sessions" : "copilot-sessions";
+      const verdict = activityVerdict(root, file, mtime, size);
+      const row = { path: file, title: "fixture", project, conversationId, root, engine,
+        activity: verdict.state, activityReason: verdict.reason, mtime, size } as import("@/lib/types").FileEntry;
+      row.lastAgentWorkAt = lastAgentWorkAtFor(row);
+      return row;
+    } finally { clock.mockRestore(); }
+  }
+  const clipped = record("function_call_output", 30_000, "x".repeat(300_000));
+  let row = scan(30_000, clipped);
+  expect(row.activityReason).toBe("mtime_recent");
+  expect(row.lastAgentWorkAt == null).toBe(true);
+  const inputs: import("@/lib/lifecycle/liveness").AgentLivenessSources = {
+    now: () => now, probe: { now: () => now, pidAlive: () => false, processIdentity: () => null },
+    registrySnapshot: () => ({ entries: {}, conversations: {
+      [conversationId]: { id: conversationId, generations: [{ path: file }] },
+    } }) as never,
+    pipelines: () => [], listFiles: async () => [row], transcriptEvidence: readLivenessTranscriptEvidence,
+    describeTranscript: async () => ({ path: file, engine, project, title: "fixture", conversationId,
+      mtimeMs: fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0, activity: null, activityReason: null }),
+  };
+  const bindings = viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies,
+    livenessSources: () => inputs, refreshLifecycleJournal: () => ({ appended: 0, skipped: 0, throttled: false }),
+  } as never);
+  const counts = async (progress: number, unverified: number, gone: number) => {
+    for (const full of [true, false]) for (const target of [{}, { conversationId }]) {
+      expect(await bindings.agent_activity({ liveOnly: true, full, ...target })).toMatchObject({
+        count: 0, stalledConfirmedCount: 0, excludedGoneCount: gone, excludedProgressCount: progress, excludedUnverifiedCount: unverified,
+      });
+    }
+  };
+  await counts(0, 1, 0);
+  row = scan(900_000, record("function_call", 900_000));
+  row.activity = "live"; // The prior generation still lists this path as live.
+  fs.appendFileSync(file, "{");
+  fs.utimesSync(file, now / 1000, (now - 604) / 1000);
+  await counts(0, 1, 0);
+  fs.utimesSync(file, now / 1000, (now - 900_000) / 1000);
+  await counts(0, 0, 1);
+  fs.unlinkSync(file);
+  expect((await agentLivenessSnapshot({}, inputs)).conversations[0]?.lifecycle).toBe("gone");
+
+  row = scan(900_000, record("task_complete", 900_000));
+  expect(row.activityReason).toBe("jsonl_turn_completed");
+  const checkBoundary = async (lifecycle: string, turnState: string, verified: boolean, stalledConfirmedCount = 0) => {
+    for (const full of [false, true]) for (const target of [{ project }, { conversationId }]) {
+      expect(await bindings.agent_activity({ ...target, full })).toMatchObject({ count: 1, stalledConfirmedCount,
+        conversations: [{ lifecycle, turnState, verified }] });
+    }
+  };
+  await checkBoundary("gone", "idle", true);
+  fs.appendFileSync(file, record("task_started", 700) + "\n{");
+  fs.utimesSync(file, now / 1000, (now - 604) / 1000);
+  await checkBoundary("running", "unknown", false);
+  fs.utimesSync(file, now / 1000, (now - 900_000) / 1000);
+  await checkBoundary("gone", "unknown", false);
+  fs.unlinkSync(file);
+  await checkBoundary("gone", "unknown", false);
+
+  const maintenance = () => maintenanceWorkEvidence(project, now, {
+    tasks: () => [{ id: "fixture", status: "assigned", project, assignments: [{ conversationId }] }], pipelines: () => [],
+    liveness: async (query: import("@/lib/lifecycle/liveness").AgentLivenessRequest) =>
+      (await agentLivenessSnapshot({ ...query, liveOnly: true }, inputs)).conversations,
+  } as never, null);
+  for (const minutes of [14, 16, 31]) {
+    const age = minutes * 60_000;
+    row = scan(age, record("function_call_output", age, "x".repeat(300_000)), record("token_count", age));
+    expect(row.activityReason).toBe(minutes < 15 ? "mtime_recent" : "mtime_old");
+    for (const full of [true, false]) for (const target of [{}, { conversationId }]) {
+      expect(await bindings.agent_activity({ liveOnly: true, full, stallAfterMs: 30 * 60_000, ...target })).toMatchObject({
+        count: 0, excludedProgressCount: 0, excludedUnverifiedCount: minutes < 30 ? 1 : 0,
+        excludedGoneCount: minutes > 30 && "conversationId" in target ? 1 : 0,
+      });
+    }
+    const evidence = await maintenance();
+    if (minutes > 30) expect(evidence).toEqual([]);
+    else {
+      expect(evidence).toMatchObject([{ verdict: "quiet", lastWorkAt: null }]);
+      expect(workEvidenceLines(evidence, now)[0]).toContain(`unverified), transcript ${minutes} min ago`);
+    }
+  }
+  const start = record("task_started", 2_000_000);
+  const undated = JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "one" } });
+  row = scan(240_000, start, undated);
+  expect(row.activityReason).toBe("jsonl_turn_stalled");
+  await counts(0, 1, 0);
+  expect(await maintenance()).toMatchObject([{ verdict: "quiet", lastWorkAt: null }]);
+  row = scan(1_900_000, start, undated);
+  expect(await maintenance()).toEqual([]);
+  expect(await bindings.agent_activity({ project, liveOnly: true })).toMatchObject({
+    count: 0, excludedProgressCount: 0, excludedUnverifiedCount: 0, excludedGoneCount: 0,
+  });
+  for (const { records, stallAfterMs, uncertain, futureOnly } of [
+    { records: [record("function_call", 90_000)], stallAfterMs: 60_000 },
+    { records: [start, record("function_call", 900_000), record("token_count", 604)] },
+    { records: [start, record("task_complete", 604)] },
+    { records: [record("function_call", -1000)], uncertain: true, futureOnly: true },
+    { records: [record("token_count", 604)], uncertain: true },
+  ]) {
+    row = scan(604, ...records);
+    // A stale generation can still select the path after the turn has ended.
+    row.activity = "live";
+    for (const full of [true, false]) for (const target of [{}, { conversationId }]) {
+      expect(await bindings.agent_activity({ liveOnly: true, full, ...target, stallAfterMs })).toMatchObject({
+        count: 0, excludedProgressCount: 0, excludedGoneCount: uncertain ? 0 : 1, excludedUnverifiedCount: uncertain ? 1 : 0,
+      });
+    }
+    if (futureOnly) {
+      expect((await agentLivenessSnapshot({}, inputs)).conversations[0]).toMatchObject({ lastRecordAt: null, silentForMs: null });
+    }
+  }
+  row = scan(604, record("task_started", 3_000_000), record("function_call", 2_400_000), record("token_count", 604));
+  const stalled = await maintenance();
+  expect(stalled).toMatchObject([{ verdict: "quiet", lastWorkAt: null }]);
+  expect(workEvidenceLines(stalled, now)[0]).toContain("stalled, transcript 0 min ago");
+  row = scan(240_000, start, record("function_call_output", 240_000));
+  expect(row.activityReason).toBe("jsonl_turn_stalled");
+  await counts(1, 0, 0);
+  const proof = await maintenance();
+  expect(proof[0]?.verdict).toBe("working");
+  expect(workEvidenceLines(proof, now)[0]).toContain("running, transcript 4 min ago");
+  row = scan(1_900_000, start, record("function_call_output", 1_900_000));
+  expect(await maintenance()).toEqual([]);
+  row = scan(604, start, record("function_call", 700), record("task_complete", 604));
+  expect(await maintenance()).toEqual([]);
+  row = scan(30_000, clipped, record("token_count", 1000));
+  expect(await maintenance()).toMatchObject([{ verdict: "quiet", lastWorkAt: null }]);
+  for (const age of [604, 660_000]) {
+    row = age === 604 ? scan(age, start, record("task_complete", age)) : scan(age, clipped);
+    expect(await bindings.agent_activity({ liveOnly: true })).toMatchObject({ count: 0, excludedUnverifiedCount: 0, excludedProgressCount: 0 });
+  }
+
+  engine = "copilot";
+  const native = (type: string, age: number, data = {}) => JSON.stringify({ type, data, timestamp: new Date(now - age).toISOString() });
+  const prompt = native("user.message", 800_000);
+  for (const age of [604, 240_000, 660_000]) {
+    row = scan(age, prompt, native("tool.execution_start", age));
+    expect(row.activityReason).toBe(age < 180_000 ? "jsonl_turn_open" : "jsonl_turn_stalled");
+    for (const full of [true, false]) for (const target of [{ project }, { conversationId }]) {
+      expect(await bindings.agent_activity({ ...target, liveOnly: true, full })).toMatchObject({
+        count: 0, stalledConfirmedCount: 0, excludedProgressCount: age < 600_000 ? 1 : 0,
+        excludedUnverifiedCount: 0, excludedGoneCount: age >= 600_000 && "conversationId" in target ? 1 : 0,
+      });
+    }
+    await checkBoundary(age < 600_000 ? "running" : "stalled", "busy", true, age < 600_000 ? 0 : 1);
+  }
+  row = scan(604, prompt, native("assistant.message", 800, { toolRequests: [{}] }), native("assistant.turn_end", 604));
+  await counts(1, 0, 0);
+  // Work before the latest prompt belongs to the previous turn.
+  row = scan(604, prompt, native("tool.execution_complete", 900), native("assistant.turn_end", 800), native("user.message", 604));
+  await checkBoundary("stalled", "busy", true, 1);
+  for (const terminal of ["abort", "assistant.turn_end"]) {
+    row = scan(604, prompt, native("tool.execution_complete", 900), native("assistant.message", 800), native(terminal, 604));
+    await checkBoundary("gone", "idle", true);
+  }
+});

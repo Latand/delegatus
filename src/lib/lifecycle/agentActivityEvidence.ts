@@ -1,39 +1,57 @@
+import { copilotTurnWindow } from "@/lib/scanner/copilotNative";
 import { emptyBackgroundTaskLedger, foldBackgroundTaskRecords, pendingBackgroundTasks } from "@/lib/pipelines/backgroundTasks";
 import { recordValue, recordsValue } from "@/lib/scanner/json";
-import { lastTurnFromRecords } from "@/lib/scanner/turnDuration";
+import { classifyTurnRecord, turnRecordTimestamp } from "@/lib/turnRecords";
+import { claudeOpenMessageIds } from "@/lib/agentState/nativeTurnState";
+import { isAgentWorkRecord } from "@/lib/scanner/turnDuration";
 import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
 import { checkCommand, waitShapedCall, type AgentActivityFacts } from "./agentActivity";
 
 /** Native tool identities keep concurrent calls and their results separate. */
-export function activityFactsFromRecords(records: Record<string, unknown>[], nowMs = Date.now()): AgentActivityFacts {
+export function activityFactsFromRecords(records: Record<string, unknown>[], nowMs = Date.now(), engine?: "claude" | "codex" | "copilot"): AgentActivityFacts {
   const calls = new Map<string, { call: NonNullable<AgentActivityFacts["openCall"]>; at: number }>();
   const taskLabels = new Map<string, string>();
-  const recordTimes = records.map(record => Date.parse(String(record.timestamp ?? ""))).filter(Number.isFinite);
+  const recordTimes = records.map(record => Date.parse(String(record.timestamp ?? ""))).filter(at => Number.isFinite(at) && at <= nowMs);
   const lastRecordAt = recordTimes.reduce<number | null>((latest, at) => Math.max(latest ?? 0, at), null);
-  const codex = records.some(record => record.type === "response_item" || record.type === "event_msg");
-  const opening = records.find(record => {
-    const payload = recordValue(record.payload);
-    return payload?.type === "task_started" || payload?.type === "function_call" || payload?.type === "custom_tool_call"
-      || recordsValue(recordValue(record.message)?.content).some(part => part.type === "tool_use");
-  });
-  const openingAt = Date.parse(String(opening?.timestamp ?? ""));
-  // A retained call predates the process it launched, even when the prompt
-  // that opened the turn has scrolled out of the bounded tail.
-  const lastTurn = lastTurnFromRecords(records, codex);
-  let turnStartedAt = lastTurn?.endedAt === null
-    ? lastTurn.startedAt
-    : !lastTurn && Number.isFinite(openingAt) ? openingAt : null;
-  const initialTurnStartedAt = turnStartedAt;
-  let currentRecords = lastTurn?.endedAt !== null
-    ? lastTurn ? [] : records
-    : initialTurnStartedAt === null ? records : records.filter(record => Date.parse(String(record.timestamp ?? "")) >= initialTurnStartedAt);
-  let turnBoundaryFound = !!lastTurn && lastTurn.endedAt === null;
-  if (codex) {
+  const codex = engine ? engine === "codex" : records.some(record => record.type === "response_item" || record.type === "event_msg");
+  let currentRecords = records;
+  let turnStartedAt: number | null = null;
+  let turnBoundaryFound = false;
+  let stopContradicted = false;
+  if (engine === "copilot") {
+    currentRecords = records.slice(copilotTurnWindow(records).start);
+    turnBoundaryFound = currentRecords[0]?.type === "user.message";
+    if (turnBoundaryFound) turnStartedAt = turnRecordTimestamp(currentRecords[0]?.timestamp);
+  } else if (!codex) {
+    const tools = claudeOpenMessageIds(records);
+    let start = 0;
+    for (const [index, record] of records.entries()) {
+      const facts = classifyTurnRecord(record, false);
+      const message = recordValue(record.message);
+      const toolBlock = facts.assistantRecord && facts.closes && (
+        (typeof message?.id === "string" && tools.has(message.id))
+        || recordsValue(message?.content).some(part => part.type === "tool_use"));
+      if (toolBlock) stopContradicted = true;
+      else if (facts.closes || facts.fails || facts.starts || facts.assistantRecord) stopContradicted = false;
+      if (facts.fails || (facts.closes && !toolBlock)) {
+        start = index + 1;
+        turnBoundaryFound = false;
+        turnStartedAt = null;
+      } else if (facts.starts && !turnBoundaryFound) {
+        // Record order separates successive turns even on a coarse or skewed clock.
+        start = index;
+        turnBoundaryFound = true;
+        turnStartedAt = facts.timestampMs;
+      }
+    }
+    currentRecords = records.slice(start);
+  } else {
     let latestStart = -1;
     for (let index = 0; index < records.length; index += 1) {
       const record = records[index]!;
       const type = recordValue(record.payload)?.type;
-      if (["task_started", "turn_started", "user_message"].includes(String(type))) {
+      if (["task_started", "turn_started", "user_message"].includes(String(type))
+        || (latestStart < 0 && classifyTurnRecord(record, true).starts)) {
         latestStart = index;
       }
     }
@@ -49,6 +67,15 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
       turnStartedAt = Number.isFinite(startedAt) ? startedAt : null;
     }
   }
+  if (!turnBoundaryFound) {
+    // A retained call can bound the process it launched even after clipping.
+    const opening = currentRecords.find(record => {
+      const type = recordValue(record.payload)?.type;
+      return type === "function_call" || type === "custom_tool_call"
+        || recordsValue(recordValue(record.message)?.content).some(part => part.type === "tool_use");
+    });
+    turnStartedAt = turnRecordTimestamp(opening?.timestamp);
+  }
   let recentWait: AgentActivityFacts["recentWait"] = null;
   const complete = (id: unknown, at: number) => {
     if (typeof id !== "string") return;
@@ -60,8 +87,20 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
     }
     calls.delete(id);
   };
+  let lastAgentWorkAt: number | null = null;
+  let undatedWork = false;
   for (const record of currentRecords) {
     const at = Date.parse(String(record.timestamp ?? ""));
+    const work = engine === "copilot"
+      ? record.type === "assistant.message" || record.type === "tool.execution_start" || record.type === "tool.execution_complete"
+      : isAgentWorkRecord(record, codex);
+    if (work) {
+      if (typeof record.timestamp !== "string" || !Number.isFinite(at)) undatedWork = true;
+      else if (at <= nowMs) {
+        lastAgentWorkAt = Math.max(lastAgentWorkAt ?? at, at);
+        undatedWork = false;
+      }
+    }
     const payload = recordValue(record.payload);
     if (payload?.type === "function_call" || payload?.type === "custom_tool_call") {
       let input: Record<string, unknown> = {};
@@ -81,5 +120,5 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
   }
   const openCall = [...calls.values()].sort((a,b) => b.at - a.at).find(p => waitShapedCall(p.call))?.call ?? [...calls.values()].at(-1)?.call ?? null;
   const background = pendingBackgroundTasks(foldBackgroundTaskRecords(emptyBackgroundTaskLedger(), currentRecords), nowMs).filter(t => t.kind !== "wakeup").map(task => ({ id: task.id, description: taskLabels.get(task.id) ?? null }));
-  return { lastRecordAt, turnStartedAt, turnBoundaryFound, openCall, recentWait, background };
+  return { lastRecordAt, lastAgentWorkAt, undatedWork, ...(stopContradicted ? { stopContradicted } : {}), turnStartedAt, turnBoundaryFound, openCall, recentWait, background };
 }

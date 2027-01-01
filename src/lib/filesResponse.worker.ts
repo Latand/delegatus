@@ -43,6 +43,7 @@ function workerRequest(value: unknown): FilesResponseWorkerRequest | SeatSourceW
     && record(value.scan) && typeof value.scan.snapshotFile === "string" && typeof value.scan.epoch === "string" && Number.isInteger(value.scan.generation)
     && typeof value.query.stallAfterMs === "number" && Number.isFinite(value.query.stallAfterMs)
     && Number.isInteger(value.query.limit) && (value.query.limit as number) >= 1 && (value.query.limit as number) <= 200
+    && (value.query.countUnhosted === undefined || typeof value.query.countUnhosted === "boolean")
     && (value.query.reconcileStructuredIdle === undefined || typeof value.query.reconcileStructuredIdle === "boolean")
     && (value.query.project === undefined || typeof value.query.project === "string")
     && (value.query.conversationId === undefined || typeof value.query.conversationId === "string")) return value as unknown as SeatSourceWorkerRequest;
