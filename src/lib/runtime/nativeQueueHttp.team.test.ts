@@ -191,6 +191,9 @@ test.each(["owner", "author", "preparing", "deferred"] as const)("only the owner
       idempotencyKey: "withdraw", origin: { kind: "operator", teammateId: author.member.id }, canRemoveHeld: true };
     expect((await post(remove, journal)).status).toBe(401);
     expect((await post(remove, journal, other.cookie)).status).toBe(403);
+    setCallerConversationResolverForTests(() => "conversation_agent");
+    try { expect((await post(remove, journal, author.cookie, { [VIEWER_SPAWN_CAPABILITY_HEADER]: "a".repeat(43) })).status).toBe(403); }
+    finally { setCallerConversationResolverForTests(() => null); }
     expect((await post({ ...remove, expectedRevision: 2 }, journal, owner.cookie)).status).toBe(409);
     expect(journal.nativeQueueRead(conversationId)[0]!.state).toBe("admitted");
     if (mode === "preparing" || mode === "deferred") {

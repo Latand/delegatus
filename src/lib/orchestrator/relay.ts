@@ -1,3 +1,6 @@
+import { personMessageOrigin } from "@/lib/team/authorship";
+import { teamActor } from "@/lib/team/actor";
+import type { TeamActor } from "@/lib/team/contract";
 import { currentSeat } from "./seatChannel";
 import type { NextRequest } from "next/server";
 
@@ -87,17 +90,17 @@ export function orchestratorRelayPayload(text: string, seat: AuthorizedManagerSe
 /** A seat relay grants no designation or operator authority. Resolve its author
  * from the request capability and durable seats, never a caller-supplied role.
  * The shared conversation-host handlers apply this on both HTTP paths.
- * `inProcessPerson` is set only by `conversationHostPOST` after it rechecked the
+ * `trustedActor` is set only by `conversationHostPOST` after it rechecked the
  * operator or member an in-process caller (voice delivery) passed as its actor;
  * no header or body can set it. */
 export function admitOrchestratorRelay(
-  request: Pick<NextRequest, "headers">,
+  request: Pick<NextRequest, "headers" | "cookies">,
   project: string,
   recipient: string | undefined,
   text: string,
   clientMessageId?: string,
   voice?: { sessionId: string; proposalId: string },
-  inProcessPerson = false,
+  trustedActor?: TeamActor,
   expectedRequesterRequestId?: unknown,
 ): RelayAdmission {
   const refused = (code: string, error: string, status = 403): RelayAdmission => ({ ok: false, status, code, error });
@@ -121,7 +124,7 @@ export function admitOrchestratorRelay(
     : null;
   const gateway = conversationId && !designated && !requester ? deputyAskerOf(request) : null;
   const owner = !designated && !gateway?.ok ? relayPayload : null;
-  const operator = !conversationId && (inProcessPerson || operatorBrowserRequest(request));
+  const operator = !conversationId && (trustedActor?.kind === "member" || trustedActor?.kind === "operator" || operatorBrowserRequest(request));
   /* A replaced seat still hands off to the one that holds its own project now
      (#5490). It holds no authority there: it is a sender, to one recipient. */
   let former: AuthorizedManagerSeat | null = null;
@@ -144,14 +147,14 @@ export function admitOrchestratorRelay(
   }
   let payload: { text: string; origin: MessageOrigin } = seat ? orchestratorRelayPayload(text, seat) : owner ?? { text, origin: gateway?.ok
     ? { kind: "agent" as const, role: "gateway", conversationId: conversationId! }
-    : { kind: "operator" as const } };
+    : personMessageOrigin(trustedActor ?? teamActor(request)) };
   let voiceBinding: ReturnType<typeof admittedVoiceBinding> = null;
   if (voice) {
     if (seat || gateway?.ok || owner || !operator) return refused("voice_admission_refused", "voice delegation requires the operator's confirmed proposal");
     try { voiceBinding = admittedVoiceBinding({ ...voice, project: canonicalOrchestratorProject(project), recipient, key: clientMessageId?.slice(0, 128).trim(), text }); }
     catch { return refused("voice_evidence_unavailable", "the confirmed proposal could not be read", 503); }
     if (!voiceBinding) return refused("voice_admission_refused", "the voice send does not match a confirmed proposal", 409);
-    payload = { text, origin: { kind: "operator", channel: "voice-delegatus" } };
+    payload = { text, origin: { ...payload.origin, channel: "voice-delegatus" } };
   }
   const resolved = resolveOrchestratorRelay(project, recipient, payload, text, clientMessageId, seat ?? undefined, voiceBinding);
   // Recover the frozen recipient before comparing report custody. A retry may

@@ -52,6 +52,7 @@ import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import type { SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import { effectiveClaudePermissionMode, resolveAntigravityBinary, resolveCopilotBinary, type AgentEngine, type ResumeSpec } from "@/lib/agent/cli";
+import { personMessageOrigin } from "@/lib/team/authorship";
 import { isRegistryWriterBusyError, RegistryWriterBusyError, conversationIdsResolvingTo, identityMaterializationFence, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt, type StructuredSetupCleanupEvidence, type StructuredHostColumns, type StructuredHostClaimDecision } from "@/lib/agent/registry";
 import { sessionKey, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { forEachStartupBatch } from "./startupWork";
@@ -2962,11 +2963,14 @@ async function defaultBindHost(
  * from the parent conversation (named by its role when the registry knows one).
  * Legacy receipts without a depth stay unattributed — the feed must not guess.
  */
-function spawnMessageOrigin(receipt: SpawnReceipt, registry: AgentRegistry): MessageOrigin | undefined {
+export function spawnMessageOrigin(receipt: SpawnReceipt, registry: AgentRegistry): MessageOrigin | undefined {
   const membership = registry.readOnlySnapshot().memberships[receipt.conversationId]
     ?.find((entry) => entry.kind === "pipeline" || entry.kind === "flow");
   if (membership) return delegatusMessageOrigin(membership.kind, receipt.explicitProject ?? receipt.launchProfile.project, receipt.cwd);
-  if (receipt.delegationDepth === 0) return { kind: "operator" };
+  if (receipt.delegationDepth === 0) {
+    const memberId = receipt.launchProfile.workspace?.memberId;
+    return personMessageOrigin(memberId ? { kind: "member", memberId } : { kind: "operator" });
+  }
   if (receipt.delegationDepth === null || receipt.delegationDepth === undefined) return undefined;
   return agentMessageOrigin(registry.readOnlySnapshot(), receipt.parentConversationId, receipt.parentConversationId
     ? registry.conversation(receipt.parentConversationId)?.agentRole : null);

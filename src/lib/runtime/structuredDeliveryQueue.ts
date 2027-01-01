@@ -103,6 +103,7 @@ export interface StructuredDeliveryQueuePort {
     settled?: () => Promise<Evidence<boolean>>,
   ): Promise<NativeQueueExecution>;
   authorAccess?(conversationId: string, origin?: MessageOrigin): "allowed" | "denied" | "unknown";
+  missingSender?(conversationId: string): boolean;
   withdrawHeldAdd?(operationId: string): Promise<void>;
   /** Whether an add stays in this queue until the conversation is idle, and
       then opens its own turn, instead of entering Codex's queue. */
@@ -2143,18 +2144,23 @@ export class StructuredDeliveryQueue {
       // Visit all queued authors before a busy head, a switch or a missing
       // host can stop the lane. The journal fences both paths against a
       // concurrent hand-over. A later write checks live access again.
-      if ((isMessageEffect(effect) || (effect.kind === "native-queue" && effect.action === "add"))
+      if ((isMessageEffect(effect) || effect.kind === "answer" || (effect.kind === "native-queue" && effect.action === "add"))
         && effect.origin?.teammate && (durable.value?.status === "pending" || durable.value?.status === "queued")
         && !durable.value.deliveryUnverified && durable.value.reason !== "delivery-auto-retry") {
         const access = this.port.authorAccess?.(effect.conversationId, effect.origin);
-        if (access === "unknown") unknownAuthors.add(effect.operationId);
-        if (access === "denied") {
+        // Preserve the Telegram refusal for an absent agent. A failed
+        // membership read on an existing sender must stay retryable.
+        const missing = access === "unknown" && effect.kind === "answer" && effect.origin.kind === "agent"
+          && effect.origin.conversationId && !effect.origin.teammateId && this.port.missingSender?.(effect.origin.conversationId)
+          && this.port.telegramFence?.(effect.conversationId, effect.origin);
+        if (access === "unknown" && !missing) unknownAuthors.add(effect.operationId);
+        if (access === "denied" || missing) {
           if (effect.kind === "native-queue") {
             if (!this.port.withdrawHeldAdd) throw new Error("native queue withdrawal unavailable");
             await this.port.withdrawHeldAdd(effect.operationId);
             this.settleProgress(effect.operationId, "failed", AUTHOR_ACCESS_LOST);
           } else {
-            await this.transitionUnlessSettled(effect.operationId, "failed", { reason: AUTHOR_ACCESS_LOST },
+            await this.transitionUnlessSettled(effect.operationId, "failed", { reason: missing ? TELEGRAM_HELD_FOR_OWNER : AUTHOR_ACCESS_LOST },
               { fromStatuses: ["pending", "queued"] });
           }
           continue;
@@ -4914,6 +4920,12 @@ export class StructuredDeliveryQueue {
         throw new StructuredAnswerError("attention changed before dispatch", "unavailable");
       }
       if (effect.kind === "answer") {
+        const access = this.port.authorAccess?.(effect.conversationId, effect.origin);
+        if (access === "unknown") return deferControl("message author access is unavailable");
+        if (access === "denied") {
+          await this.transitionUnlessSettled(effect.operationId, "failed", { reason: AUTHOR_ACCESS_LOST }, { fromStatuses: ["delivering"] });
+          return { blocked: false, terminated: false };
+        }
         if (this.port.telegramFence?.(effect.conversationId, effect.origin)) throw new StructuredSendRefusedError(TELEGRAM_HELD_FOR_OWNER);
         hostCallStarted = true;
         await host.answer(effect.attentionId!, effect.resolution);

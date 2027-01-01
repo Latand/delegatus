@@ -1,4 +1,6 @@
-import { NextResponse } from "next/server";
+import { teamActor } from "@/lib/team/actor";
+import { canDiscardOperation } from "@/lib/runtime/queuedAuthor";
+import { NextRequest, NextResponse } from "next/server";
 import { agentRegistry } from "@/lib/agent/registry";
 import { deliveryProgressView } from "@/lib/runtime/deliveryProgressView";
 import { operationConversation, operationText, operatorMessageDelivery } from "@/lib/runtime/operatorMessageDelivery";
@@ -58,7 +60,11 @@ async function workspaceGET(request: Request): Promise<NextResponse> {
       if (!resolve || [...recipients].some(id => current.access(resolve(id)) === "none")) return workspaceDenied();
     }
   }
-  return NextResponse.json({ ...view, operatorMessages, ...(textOnly ? { texts } : {}) }, { headers: { "cache-control": "private, no-store" } });
+  const actor = teamActor(request instanceof NextRequest ? request : new NextRequest(request.url, { headers: request.headers }));
+  const removable = !keys.length && params.get("progressOnly") === "1"
+    ? operationIds.filter(id => canDiscardOperation(actor, registry, registry.deliverySnapshotForOperation(id), id))
+    : undefined;
+  return NextResponse.json({ ...view, operatorMessages, removable, ...(textOnly ? { texts } : {}) }, { headers: { "cache-control": "private, no-store" } });
 }
 
 export const GET = workspaceRoute("/api/runtime/delivery-progress", workspaceGET);

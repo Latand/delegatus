@@ -184,7 +184,7 @@ function rowActions(
       : { actions: [], blocked: { code: "withdrawn-running" } };
   }
   if (!entry.nativeSubmissionId) return { actions: [], blocked: { code: "unacknowledged" } };
-  return { actions: ["edit", "delete", "move", "send-now"], blocked: null };
+  return { actions: entry.canRemoveHeld === false ? ["edit", "move", "send-now"] : ["edit", "delete", "move", "send-now"], blocked: null };
 }
 
 export function projectNativeQueue(input: NativeQueueViewInput): NativeQueueView {

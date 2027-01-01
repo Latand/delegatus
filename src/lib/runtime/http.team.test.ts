@@ -8,6 +8,10 @@ import { NextRequest } from "next/server";
 
 import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
+import { setAgentRegistryForTests } from "@/lib/agent/registry";
+import { teamGate } from "@/lib/team/gate";
+import { grantQueueWorkspace } from "@/test-helpers/queueWorkspace";
+import { GET as progress } from "@/app/api/runtime/delivery-progress/route";
 import { messageSenders } from "@/lib/team";
 import { claimInstall, createInvite, redeemJoin } from "@/lib/team/members";
 import { MEMBER_COOKIE } from "@/lib/team/sessions";
@@ -266,17 +270,51 @@ test("ordinary discard uses the author of the reserved command, ignoring a forge
   try {
     projectHostedRestart(f.journal, "claude", f.conversation.id, f.key.sessionId, f.root, f.conversation.generations.at(-1)!.path, "running");
     const client = runtimeJournalClient(f.journal);
-    for (const [id, actor] of [["by-owner", owner], ["by-author", author]] as const) {
+    setAgentRegistryForTests(f.registry);
+    grantQueueWorkspace(f.root, owner.member.id, author.member.id);
+    const at = "2026-01-02T00:00:00.000Z";
+    store.putWorkspaceMember("w_queue", other.member.id, "member", owner.member.id, at);
+    for (const [id, actor] of [["by-author", author], ["by-owner", owner]] as const) {
       const origin = { kind: "operator", teammate: true, teammateId: author.member.id } as const;
       f.registry.holdDelivery(f.conversation.id, id, id, "text", [], null, { operationId: id, origin });
       f.journal.executeOperation({ kind: "send", text: id, idempotencyKey: id, operationId: id,
         policy: "queue", conversationId: f.conversation.id, origin });
-      const discard = (cookie: string) => handleRuntimeDiscard(request({ origin }, { cookie: `${MEMBER_COOKIE}=${cookie}` }), id,
-        { ...dependencies([]), client: () => client, registry: () => f.registry, kick: () => {} });
-      expect((await discard(other.cookie)).status).toBe(403);
+      const route = (cookie: string, operation: string = id, method = "DELETE") => new NextRequest(`http://127.0.0.1/api/runtime/operations/${operation}`, {
+        method, headers: { host: "127.0.0.1", cookie: `${MEMBER_COOKIE}=${cookie}` },
+        ...(method === "DELETE" ? { body: JSON.stringify({ origin, canRemove: true, conversationId: f.conversation.id }) } : {}),
+      });
+      const gate = (req: NextRequest) => teamGate(req, { bearerAuthenticated: false });
+      const discard = async (cookie: string, operation: string = id) => {
+        const req = route(cookie, operation);
+        const response = gate(req) ?? await handleRuntimeDiscard(req, operation,
+          { ...dependencies([]), client: () => client, registry: () => f.registry, kick: () => {} });
+        return { status: response.status, body: await response.json() };
+      };
+      for (const method of ["GET", "POST", "HEAD"]) expect(gate(route(author.cookie, id, method))?.status).toBe(403);
+      for (const who of [author, other, owner]) {
+        const req = new NextRequest(`http://127.0.0.1/api/runtime/delivery-progress?operationId=${id}&progressOnly=1`,
+          { headers: route(who.cookie).headers });
+        const response = gate(req) ?? await progress(req);
+        expect(await response.json()).toMatchObject({ removable: who === other ? [] : [id] });
+      }
+      const missing = await discard(other.cookie, "missing");
+      expect(missing.status).toBe(404);
+      expect(await discard(other.cookie)).toEqual(missing);
+      setCallerConversationResolverForTests(() => "conversation_agent");
+      const agentRequest = route(author.cookie);
+      agentRequest.headers.set("x-llv-spawn-capability", "a".repeat(43));
+      try {
+        const denied = await handleRuntimeDiscard(agentRequest, id,
+          { ...dependencies([]), client: () => client, registry: () => f.registry, kick: () => {} });
+        expect({ status: denied.status, body: await denied.json() }).toEqual(missing);
+      } finally { setCallerConversationResolverForTests(null); }
+      if (actor === owner) {
+        store.removeWorkspaceMember("w_queue", author.member.id);
+        expect(await discard(author.cookie)).toEqual(missing);
+      }
       expect(f.journal.operationResult(id)?.receipt.status).toBe("queued");
       expect((await discard(actor.cookie)).status).toBe(200);
       expect(f.journal.operationResult(id)?.receipt.reason).toBe("delivery-discarded");
     }
-  } finally { await f.cleanup(); }
+  } finally { setAgentRegistryForTests(null); await f.cleanup(); }
 });

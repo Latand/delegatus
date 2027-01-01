@@ -61,6 +61,22 @@ function senderMember(lookup: ConversationLookup, origin: MessageOrigin | undefi
   } catch { return UNREADABLE_SENDER; }
 }
 
+/** Older admissions and an unavailable sender read carry only the durable
+ * sender id. Resolve those again without replacing a known author. */
+export function resolveQueuedAgent(lookup: ConversationLookup, origin: MessageOrigin): MessageOrigin {
+  if (origin.kind !== "agent" || !origin.conversationId || !origin.teammate || origin.teammateId) return origin;
+  try {
+    const store = existingTeamStore();
+    if (!store) return origin;
+    const id = senderMember(lookup, origin, store);
+    if (id === UNREADABLE_SENDER) return origin;
+    if (id) return { ...origin, teammateId: id };
+    const owner = { ...origin };
+    delete owner.teammate;
+    return owner;
+  } catch { return origin; }
+}
+
 /** Whether a person other than the owner, or an agent working for one, wrote it. */
 export function isTeammateInput(lookup: ConversationLookup, origin: MessageOrigin | undefined): boolean {
   if (origin?.teammate) return true;
@@ -79,17 +95,20 @@ export function isTeammateInput(lookup: ConversationLookup, origin: MessageOrigi
  * delivered then. An installation seat's own authority stands whoever writes.
  */
 export function admitAgentInput<T extends MessageOrigin | undefined>(lookup: ConversationLookup, origin: T, targetId: string | null | undefined): T {
-  if (origin?.kind !== "agent" || !isTeammateInput(lookup, origin)) return origin;
-  const marked = { ...origin, teammate: true as const };
+  if (origin?.kind !== "agent" || !origin.conversationId) return origin;
   let store: TeamStore | null;
-  // An unreadable team store already withholds the connector everywhere.
-  try { store = existingTeamStore(); } catch { return marked; }
-  const memberId = origin.teammate ? origin.teammateId : store && senderMember(lookup, origin, store);
+  try { store = existingTeamStore(); } catch { return { ...origin, teammate: true }; }
+  if (!store) return origin;
+  const memberId = origin.teammateId ?? senderMember(lookup, origin, store);
+  if (!memberId) return origin;
   const target = targetId ? lookup(targetId)?.id : null;
-  if (store && memberId && target && target !== lookup(origin.conversationId!)?.id && telegramWithheld(lookup, target, true)) {
+  const sender = lookup(origin.conversationId);
+  // A missing sender withholds Telegram permanently. A transient read on
+  // a known sender is retried before delivery without poisoning the target.
+  if (target && target !== sender?.id && (memberId !== UNREADABLE_SENDER || !sender) && telegramWithheld(lookup, target, true)) {
     store.admitConversationMember(target, memberId);
   }
-  return memberId && memberId !== UNREADABLE_SENDER ? { ...marked, teammateId: memberId } : marked;
+  return memberId === UNREADABLE_SENDER ? { ...origin, teammate: true } : { ...origin, teammate: true, teammateId: memberId };
 }
 
 /** Whether an input must stay out of Codex's own queue. Codex starts a retained

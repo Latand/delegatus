@@ -22,7 +22,7 @@ import { nativeQueueDeliveryKey } from "./deliveryDedup";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
 import { agentMessageOrigin } from "./agentMessageAuthor";
 import { settleNativeQueueEntry } from "./nativeQueueSettlement";
-import { admitAgentInput } from "./telegramAuthority";
+import { admitAgentInput, resolveQueuedAgent } from "./telegramAuthority";
 import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { ownedDeliveryProgressStore, recordDeliveryIngress, type DeliveryProgressRecord } from "./deliveryProgress";
@@ -66,6 +66,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   if (!dependencies.enabled()) return NextResponse.json({ error: "structured hosts are disabled" }, { status: 503 });
   const client = dependencies.client();
   if (!client?.nativeQueueRead) return NextResponse.json({ error: "native queue journal is unavailable" }, { status: 503 });
+  const lookup = (id: string) => (dependencies.registry ?? agentRegistry)().conversation(id as ViewerConversationId);
   if (request.method === "GET") {
     const conversationId = request.nextUrl.searchParams.get("conversationId");
     if (!conversationId || !/^conversation_[a-zA-Z0-9_-]+$/.test(conversationId)) return NextResponse.json({ error: "conversationId is invalid" }, { status: 400 });
@@ -75,9 +76,8 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
       ]);
       const actor = teamActor(request);
       return NextResponse.json({ entries: entries.map(entry => {
-        if (!heldByDelegatus(entry)) return entry;
         const origin = entry.versions.find(version => version.revision === entry.revision)?.origin;
-        return { ...entry, canRemoveHeld: canRemoveMessage(actor, origin) };
+        return { ...entry, canRemoveHeld: canRemoveMessage(actor, origin && resolveQueuedAgent(lookup, origin)) };
       }), native });
     } catch {
       return NextResponse.json({ error: "native queue history is unavailable" }, { status: 503 });
@@ -113,7 +113,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
       catch { agentOrigin = { kind: "agent", role: "agent", conversationId: person.conversationId }; }
     }
     if (person.kind === "agent") {
-      agentOrigin = admitAgentInput(id => agentRegistry().conversation(id as ViewerConversationId), agentOrigin, null);
+      agentOrigin = admitAgentInput(lookup, agentOrigin, null);
     }
     body = { ...payload, origin: person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : agentOrigin };
     if (Array.isArray(payload.images) && payload.images.some((image) => image && typeof image === "object" && "base64" in image)) {
@@ -157,7 +157,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
         return NextResponse.json({ error: "queue entry changed" }, { status: 409 });
       }
       const origin = entry.versions.find(version => version.revision === entry.revision)?.origin;
-      if (!canRemoveMessage(person, origin)) {
+      if (!canRemoveMessage(person, origin && resolveQueuedAgent(lookup, origin))) {
         return NextResponse.json({ error: "only the author or owner may remove this message" }, { status: 403 });
       }
       const removed = (row: NativeQueueRecord) => row.state === "refused" && row.reason === "delivery-discarded";

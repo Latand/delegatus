@@ -546,7 +546,7 @@ function RowControls({
           data-testid="native-queue-delete"
           aria-label={t("queue.delete")}
           onClick={() => void run({ action: "delete", entryId: row.entryId, expectedRevision: row.revision })}
-          className="rounded-control border border-border px-1.5 py-0.5 text-caption text-danger hover:bg-danger/10"
+          className="min-h-11 rounded-control border border-border px-1.5 py-0.5 text-caption text-danger hover:bg-danger/10 sm:min-h-0"
         >
           {t("queue.delete")}
         </button>

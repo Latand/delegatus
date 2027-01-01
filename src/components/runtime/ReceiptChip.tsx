@@ -5,6 +5,7 @@ import { Clock3 } from "lucide-react";
 import { Badge, type BadgeTone } from "@/components/ui/Badge";
 import { useLocale, type TFunction } from "@/lib/i18n";
 
+import { AUTHOR_ACCESS_LOST } from "@/lib/runtime/messageOrigin";
 import { describeReceiptFailure } from "./deliveryNotice";
 import { deliveryWaitText, type DeliveryWait } from "./deliveryWait";
 import { humanReceiptReasonKey, receiptIsTerminal, SWITCH_WAIT_REASONS, type ReceiptStatus, type RuntimeReceipt, runtimeReceiptIsAutomaticRetirement } from "./runtimeModel";
@@ -112,7 +113,7 @@ export function ReceiptChip({ receipt, wait = null, actionsDisabled = false, onR
         {...(failed || uncertain ? { role: "status", "aria-live": "polite" as const } : {})}
       >
         {parked ? <Clock3 className="mr-1 h-3 w-3" aria-hidden /> : null}
-        {failed ? <span className="min-w-0 truncate">{label}</span> : label}
+        {failed ? <span className={receipt.reason === AUTHOR_ACCESS_LOST ? "min-w-0 whitespace-normal leading-snug" : "min-w-0 truncate"}>{label}</span> : label}
       </Badge>
       {switchReason ? (
         <span data-receipt-switch-reason role="status" aria-live="polite" className="basis-full min-w-0 whitespace-normal break-words font-normal">{switchReason}</span>

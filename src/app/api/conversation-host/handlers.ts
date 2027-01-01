@@ -258,7 +258,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       typeof body.text === "string" ? body.text : "",
       typeof body.clientMessageId === "string" ? body.clientMessageId : undefined,
       voiceBinding ? { sessionId: voiceBinding.sessionId as string, proposalId: voiceBinding.proposalId as string } : undefined,
-      inProcessPerson, body.requesterRequestId);
+      trustedActor, body.requesterRequestId);
     if (!admitted.ok) {
       return NextResponse.json({ error: admitted.error, code: admitted.code, ...(admitted.reason ? { reason: admitted.reason } : {}), admission: "refused" }, { status: admitted.status });
     }

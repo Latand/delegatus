@@ -146,6 +146,7 @@ export type ConversationWindowCase =
   | "delivery-stalled"
   | "delivery-check-card"
   | "held-author"
+  | "held-claude"
   | "consumed-delivery"
   | "unconfirmed-acknowledged"
   | "unconfirmed-delivery"
@@ -1485,7 +1486,7 @@ function consumedQueueEntry(id: string, proven: boolean): NativeQueueRecord {
   };
 }
 
-function ConsumedDeliveryFixture({ heldAuthor = false }: { heldAuthor?: boolean }) {
+function ConsumedDeliveryFixture({ heldAuthor = false, claude = false }: { heldAuthor?: boolean; claude?: boolean }) {
   const uk = params.get("lang") === "uk";
   const { t } = useLocale();
   const [proven, setProven] = useState(false);
@@ -1521,6 +1522,11 @@ function ConsumedDeliveryFixture({ heldAuthor = false }: { heldAuthor?: boolean 
     mutationOperationId: refused ? null : id, canRemoveHeld: !refused, reason: refused ? "message-author-access-lost" : null,
     versions: [{ revision: 1, operationId: id, text, images: [], contentDigest: id, origin: { kind: "operator", teammate: true } }],
   });
+  const ordinary: RuntimeReceipt[] = [
+    { ...unknown("refused"), at: "2026-01-02T00:00:02.000Z", text: uk ? "Онови звіт." : "Update the report.", reason: "message-author-access-lost", resend: "safe" },
+    { ...unknown("waiting"), at: "2026-01-02T00:00:00.000Z", text: uk ? "Перевір підсумки." : "Check the totals.", status: "queued", reason: null, resend: undefined },
+    { ...unknown("peer"), at: "2026-01-02T00:00:01.000Z", text: uk ? "Зістав суми." : "Compare the amounts.", status: "queued", reason: null, resend: undefined },
+  ];
   const view = heldAuthor ? projectNativeQueue({
     turn: "running", activeTurnId: "turn-live",
     entries: [held("refused", uk ? "Онови звіт за тиждень." : "Update the weekly report.", true),
@@ -1534,6 +1540,7 @@ function ConsumedDeliveryFixture({ heldAuthor = false }: { heldAuthor?: boolean 
   });
   return (
     <div data-evidence-case="consumed-delivery" data-proven={proven ? "" : undefined} className="flex h-dvh flex-col bg-canvas px-4 py-6 text-primary">
+      {heldAuthor && <div className="text-label font-semibold text-muted">{claude ? "Claude" : "Codex"}</div>}
       <div data-evidence-transcript className="my-3 flex min-h-0 flex-1 items-start justify-start overflow-hidden">
         <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface border border-border px-4 py-2.5">{heldAuthor
           ? uk ? "Перевіряю таблицю витрат…" : "Checking the expenses table…" : "Ready for the next task."}</div>
@@ -1565,11 +1572,12 @@ function ConsumedDeliveryFixture({ heldAuthor = false }: { heldAuthor?: boolean 
           <span className="flex min-w-0 items-center gap-1"><span ref={setChipSlot} data-receipts-chip-slot="" className="contents" /></span>
         )}
         over={isMobile ? { hidden: receiptsOpen, voice: <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />, side: null } : undefined}
-        queuePanel={<NativeQueuePanel view={view} unresolved={[]} error={null} thread={{ model: null, effort: null }}
+        queuePanel={claude ? null : <NativeQueuePanel view={view} unresolved={[]} error={null} thread={{ model: null, effort: null }}
           cardId="conversation_consumed" mintKey={() => "consumed-edit"} submit={async () => ({ ok: true })} onRefresh={() => {}} t={t} />}
         receiptsHidden={!receiptsDrawn}
         receiptsMinHeight={receiptsOpen ? receiptsFirstRowSpace : null}
-        receipts={<RuntimeComposerReceipts receipts={heldAuthor ? [] : [unknown("unknown-send"), consumed]}
+        receipts={<RuntimeComposerReceipts receipts={claude ? ordinary : heldAuthor ? [] : [unknown("unknown-send"), consumed]}
+          {...(claude ? { removable: new Set(["waiting"]), session: { host: "hosted", turn: "running" } as const, nowMs: Date.parse(ordinary[0]!.at) + 60_000 } : {})}
           onRetry={() => {}} onEdit={() => {}} onDiscard={() => {}}
           chipMount={chipSlot} onOpenChange={setReceiptsOpen} onRegionChange={setReceiptsDrawn}
           onFirstRowSpace={setReceiptsFirstRowSpace} />}
@@ -1955,6 +1963,7 @@ function Fixture({ id }: { id: ConversationWindowCase }) {
   const { t } = useLocale();
   if (id === "delivery-settlement") return <DeliverySettlementFixture />;
   if (id === "delivery-check-card") return <DeliveryCheckCardFixture />;
+  if (id === "held-claude") return <ConsumedDeliveryFixture heldAuthor claude />;
   if (id === "held-author") return <ConsumedDeliveryFixture heldAuthor />;
   if (id === "consumed-delivery") return <ConsumedDeliveryFixture />;
   if (id === "unconfirmed-acknowledged") return <UnconfirmedAcknowledgedFixture />;

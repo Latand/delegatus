@@ -488,6 +488,7 @@ export function RuntimeComposerReceipts({
   localRecoveryKeys = NO_DISMISSED,
   onRecheck,
   progress: pinnedProgress,
+  removable,
   chipMount,
   onOpenChange,
   onRegionChange,
@@ -535,6 +536,7 @@ export function RuntimeComposerReceipts({
   /** What the delivery queue recorded each unsettled message is waiting on
       (incident 2026-10-06). Production reads it itself; a test pins it. */
   progress?: ReadonlyMap<string, DeliveryProgressRecord>;
+  removable?: ReadonlySet<string>;
   /** Where the at-rest chip goes (operator, 2026-10-11): «Not delivered: N»
       in the composer's own row, and nothing above the input field until the
       operator opens the list. Absent, the notice line itself is the at-rest
@@ -608,6 +610,8 @@ export function RuntimeComposerReceipts({
     .map((receipt) => receipt.operationId);
   const polledProgress = useDeliveryProgress(unsettledOperations, !pinnedProgress && !pinnedNow && unsettledOperations.length > 0);
   const progress = pinnedProgress ?? polledProgress.records;
+  const mayDiscard = (receipt: RuntimeReceipt) => receipt.status !== "queued" && receipt.status !== "pending"
+    || (removable ?? polledProgress.removable).has(receipt.operationId);
   /* Each read re-renders the row, and the record is measured from it; a
      pinned clock stays pinned. */
   const progressNow = pinnedNow ? now : Math.max(now, polledProgress.readAt);
@@ -666,7 +670,7 @@ export function RuntimeComposerReceipts({
       {alternateRetry(receipt)
         ? <button type="button" data-receipt-uncertain-retry disabled={actionsDisabled} className={`${uncertainButtonClass} hover:border-accent/45`} onClick={() => onRetry(receipt, "uncertain")}>{t("runtime.receipt.retry")}</button>
         : <button type="button" disabled={actionsDisabled} className={`${uncertainButtonClass} hover:border-accent/45`} onClick={() => onRecheck?.(receipt)}>{t("composer.payloadRecheck")}</button>}
-      {onDiscard ? <button type="button" data-receipt-discard disabled={actionsDisabled || handoverActive(receipt)} title={handoverActive(receipt) ? t("composer.deliveryDiscardHandover") : undefined} className={`${uncertainButtonClass} hover:text-danger`} onClick={() => onDiscard(receipt)}>{t("runtime.receipt.discard")}</button> : null}
+      {onDiscard && mayDiscard(receipt) ? <button type="button" data-receipt-discard disabled={actionsDisabled || handoverActive(receipt)} title={handoverActive(receipt) ? t("composer.deliveryDiscardHandover") : undefined} className={`${uncertainButtonClass} hover:text-danger`} onClick={() => onDiscard(receipt)}>{t("runtime.receipt.discard")}</button> : null}
     </> : null
   );
 
@@ -695,7 +699,7 @@ export function RuntimeComposerReceipts({
       } : null,
       retryLost: offered && !id.startsWith(UNCONFIRMED_RECEIPT_PREFIX)
         ? () => feedHandlers.current.get(id)?.retryLost() : undefined,
-      discard: offered && onDiscard ? {
+      discard: offered && onDiscard && mayDiscard(receipt) ? {
         disabled: actionsDisabled || handover,
         reason: handover ? t("composer.deliveryDiscardHandover") : null,
         run: () => feedHandlers.current.get(id)?.discard(),
@@ -827,19 +831,16 @@ export function RuntimeComposerReceipts({
     ? `${disclosureLabel}. ${noticeLine}${noticeAttemptLabel ? `. ${noticeAttemptLabel}` : ""}`
     : `${disclosureLabel}. ${receiptSummaryLabel}`;
 
-  /* Send-latency slice 3: routine delivery bookkeeping is no longer a second
-     status surface. While every attempt is simply moving — admitted, queued
-     behind a turn, being handed over — the message's OWN row carries the one
-     progress affordance and its disclosure carries this evidence, so nothing
-     is painted beside the composer. The stack comes back for exactly what the
-     operator has to decide about: a settled failure, or a delivery whose fate
-     nobody can establish — the recovery controls for an unknown outcome act on
-     the journal's own operation and have no equivalent on the message row. */
-  const needsDecision = Boolean(notice) || problemReceipts.length > 0 || unknownReceipts.length > 0;
+  /* The feed carries routine progress. Open the list for failures, unknown
+     outcomes and waits the viewer can end by withdrawing a message. */
+  const waitingCount = onDiscard ? attemptGroups.filter(group => waitFor(group)?.phase === "awaiting-turn"
+    && isRetryableReceipt(group.current) && mayDiscard(group.current)).length : 0;
+  const waitingOnly = !notice && !problemReceipts.length && !unknownReceipts.length;
+  const needsDecision = !waitingOnly || waitingCount > 0;
   const shown = Boolean((visibleAttempts.length || textlessRows.length) && needsDecision);
   /* The messages the chip counts: one per message owed a decision, however
      many attempts it took. */
-  const decisionCount = attemptGroups.filter((group) => deliveryProblem(group.current.status)
+  const decisionCount = waitingOnly ? waitingCount : attemptGroups.filter((group) => deliveryProblem(group.current.status)
     || receiptHasUnknownFate(group.current) || uncertainOperationIds.has(group.current.operationId)).length + textlessRows.length;
   /* The same messages, those whose fate nobody knows. When they are ALL of
      them and the chip is yellow, «Not delivered» would claim more than the
@@ -918,7 +919,7 @@ export function RuntimeComposerReceipts({
        so the control is gated on the same question. Without this an
        injection parked `queued` behind a dead host crosses the
        uncertain wait threshold, renders Discard, and answers 409. */
-    const discardable = serverBacked
+    const discardable = serverBacked && mayDiscard(receipt)
       && isRetryableReceipt(receipt)
       && receipt.reason !== "delivery-discarded"
       && (exitable || (pending && wait?.phase === "awaiting-turn") || (failed && receipt.resend === "verify-first"));
@@ -1192,6 +1193,7 @@ export function RuntimeComposerReceipts({
     ...textlessRows.map((bucket) => ({ settled: chipNamesState && retrySafely(bucket[0]!), node: textlessRow(bucket) })),
   ].sort((left, right) => Number(right.settled) - Number(left.settled)).map((row) => row.node);
 
+  const chipLabel = t(waitingOnly ? "runtime.receipt.pendingCount" : chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount });
   const chip = chipMount && shown ? createPortal(
     <>
       <button
@@ -1200,18 +1202,18 @@ export function RuntimeComposerReceipts({
         ref={chipRef}
         aria-expanded={detailsOpen}
         aria-controls={listId}
-        aria-label={t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmedAria" : "runtime.receipt.chipAria", { count: decisionCount })}
+        aria-label={waitingOnly ? summaryAriaLabel : t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmedAria" : "runtime.receipt.chipAria", { count: decisionCount })}
         onClick={() => {
           /* A phone hides the line this chip sits in while the list is open,
              so focus goes into the list and comes back to the chip on close. */
           if (!detailsOpen && isMobile) phoneFocus.current = "enter";
           setDetailsOpen((open) => !open);
         }}
-        title={t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}
+        title={chipLabel}
         className="fld-word"
       >
         <CircleAlert aria-hidden />
-        <span className="sr-only">{t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}</span>
+        <span className="sr-only">{chipLabel}</span>
         <span aria-hidden className="tabular-nums">{decisionCount}</span>
         <ChevronRight className={`transition-transform duration-150 motion-reduce:transition-none ${detailsOpen ? "rotate-90" : "-rotate-90"}`} aria-hidden />
       </button>
@@ -1240,7 +1242,7 @@ export function RuntimeComposerReceipts({
                behind its sticky header and ends in a closed frame, never cut
                flat at the field (operator, 2026-10-12). */
             className={`group min-h-0 w-full min-w-0 shrink rounded-control border border-border ${
-              detailsOpen ? `overflow-y-auto overscroll-contain ${unknownReceipts.length ? "max-h-[18rem]" : "max-h-[12rem]"} ` : ""
+              detailsOpen ? `overflow-y-auto overscroll-contain ${unknownReceipts.length || waitingCount ? "max-h-[18rem]" : "max-h-[12rem]"} ` : ""
             }${
               notice ? noticeUnknown ? "border-l-2 border-l-warning " : "border-l-2 border-l-danger " : ""
             }bg-sunken/55 text-caption text-secondary`}
@@ -1267,7 +1269,7 @@ export function RuntimeComposerReceipts({
                       chip beside the field is on screen and names the state. */}
                   {isMobile ? (
                     <span className="min-w-0 flex-1 truncate text-label font-semibold text-primary" data-receipts-header-count aria-hidden>
-                      {t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}
+                      {chipLabel}
                     </span>
                   ) : <span className="min-w-0 flex-1" aria-hidden />}
                   {/* Read, never drawn: the chip beside the field names the state. */}
@@ -5227,7 +5229,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const heldSwitchReceipt = displayedRuntimeReceipts.find(receipt => receipt.status === "queued"
     && receipt.reason && SWITCH_WAIT_REASONS.has(receipt.reason));
   const heldSwitchHint = heldSwitchReceipt?.reason ? t(humanReceiptReasonKey(heldSwitchReceipt.reason)!) : null;
-  const unownedRuntimeReceipts = displayedRuntimeReceipts.filter((receipt) => !rowOwnedKeys.has(receipt.idempotencyKey));
+  // While the host is busy the feed shows progress, but only the queue
+  // offers withdrawal. Keep that action reachable for this tab's sends too.
+  const unownedRuntimeReceipts = displayedRuntimeReceipts.filter(receipt => !rowOwnedKeys.has(receipt.idempotencyKey)
+    || receipt.status === "queued" && !receiptHasUnknownFate(receipt) && isRetryableReceipt(receipt));
 
   const editRuntimeReceipt = (receipt: RuntimeReceipt) => {
     if (busy || voiceSending || !receipt.text) return;

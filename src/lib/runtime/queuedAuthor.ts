@@ -1,9 +1,13 @@
-import { agentRegistry, type AgentRegistry, type RegistryConversation } from "@/lib/agent/registry";
+import { agentRegistry, type AgentRegistry, type RegistryFile, type RegistryConversation } from "@/lib/agent/registry";
+import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
+import { canRemoveMessage } from "@/lib/team/authorship";
+import type { TeamActor } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { projectWorkspace } from "@/lib/team/workspaces";
 import { AUTHOR_ACCESS_LOST, type MessageOrigin } from "./messageOrigin";
+import { resolveQueuedAgent } from "./telegramAuthority";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 
 /** Use the author captured before admission, even after a later message,
@@ -15,6 +19,8 @@ export function queuedAuthorAccess(
   origin?: MessageOrigin,
 ): "allowed" | "denied" | "unknown" {
   if (!origin?.teammate) return "allowed";
+  origin = resolveQueuedAgent(lookup, origin);
+  if (!origin.teammate) return "allowed";
   if (!origin.teammateId) {
     return origin.kind === "agent" && !origin.conversationId
       && (origin.role === "runtime-host" || origin.role === "startup-recovery" || origin.role === "turbo")
@@ -41,6 +47,21 @@ export function queuedAuthorAccess(
   } catch { return "unknown"; }
 }
 
+/** Shared by the progress projection and DELETE. Only the server reservation
+ * can bind a member to both this operation and its actual recipient. */
+export function canDiscardOperation(actor: TeamActor, registry: AgentRegistry, snapshot: RegistryFile,
+  operationId: string, recipient?: string): boolean {
+  const reservation = snapshot.deliveryOperationOwners[operationId]
+    ?? Object.values(snapshot.heldDeliveries).find(row => row.command.operationId === operationId);
+  const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
+  const recorded = reservation?.command.origin;
+  const origin = recorded && resolveQueuedAgent(lookup, recorded);
+  if (!canRemoveMessage(actor, origin)) return false;
+  if (actor.kind !== "member" || existingTeamStore()?.member(actor.memberId)?.role === "owner") return true;
+  if (!reservation || !origin?.teammate || recipient && recipient !== reservation.conversationId) return false;
+  return queuedAuthorAccess(lookup, reservation.conversationId, origin) === "allowed";
+}
+
 /** The journal owns attempted sends. An account switch can also hold
  * untouched reservations before journal admission. Page only open work
  * and recheck each candidate under the registry writer. */
@@ -50,6 +71,7 @@ export async function recheckWaitingMessages(boundRegistry?: AgentRegistry, asse
   if (!drain && !boundRegistry) return;
   await drain;
   const registry = boundRegistry ?? agentRegistry();
+  const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
   const waitDeadlineAt = Date.now() + 5_000;
   let after = "";
   for (;;) {
@@ -57,7 +79,7 @@ export async function recheckWaitingMessages(boundRegistry?: AgentRegistry, asse
     for (const [key, row] of page) {
       after = key;
       if (!row.command.origin?.teammate || row.attempts || row.state === "delivery-uncertain") continue;
-      if (queuedAuthorAccess(() => registry.conversation(row.conversationId), row.conversationId, row.command.origin) !== "denied") continue;
+      if (queuedAuthorAccess(lookup, row.conversationId, row.command.origin) !== "denied") continue;
       assertActive?.();
       await registry.deliveryWriteOrBusy({ label: "delivery.author-access", waitDeadlineAt, operationId: row.command.operationId }, () => {
         assertActive?.();
@@ -65,7 +87,7 @@ export async function recheckWaitingMessages(boundRegistry?: AgentRegistry, asse
         if (!current || current.attempts || (current.state !== "held" && current.state !== "assigned")
           || current.command.operationId !== row.command.operationId) return;
         const id = current.conversationId;
-        if (queuedAuthorAccess(() => registry.conversation(id), id, current.command.origin) === "denied") {
+        if (queuedAuthorAccess(lookup, id, current.command.origin) === "denied") {
           registry.recordDeliveryOutcome(key, "failed", AUTHOR_ACCESS_LOST, "lost");
         }
       });

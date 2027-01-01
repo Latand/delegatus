@@ -85,6 +85,11 @@ test("a teammate's message Delegatus holds is not described as waiting for Codex
   expect(view({ entries: [base], native: { threadId: "thread-1", items: [], stale: false } }).notice).toEqual({ code: "pending", count: 1 });
 });
 
+test("a peer may not remove an entry Codex already holds", () => {
+  const projected = view({ entries: [entry({ entryId: "a", canRemoveHeld: false })] });
+  expect(projected.rows[0]!.actions).not.toContain("delete");
+});
+
 test("a dispatched entry can no longer be changed by anything", () => {
   const projected = view({
     entries: [entry({ entryId: "a", dispatchedRevision: 1, dispatchedTurnId: "turn-1", state: "dispatching" })],

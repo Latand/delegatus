@@ -1920,7 +1920,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "receipt.human.liveContextNotAcknowledged": "Поточний хід не підтвердив доставку контексту. Чернетку відновлено.",
   "receipt.human.liveContextPlacementUnavailable": "Codex не може гарантувати додавання контексту до активного ходу. Чернетку відновлено.",
   "receipt.human.noTurn": "немає активного ходу",
-  "receipt.human.authorAccessLost": "Не надіслано. Автор більше не має доступу до цього проєкту.",
+  "receipt.human.authorAccessLost": "Не надіслано. Автор втратив доступ до проєкту.",
   "receipt.human.discarded": "Відкинуто",
   "receipt.human.unsupportedCapability": "Delegatus не має каналу для цієї команди тут",
   "receipt.human.compactSentUnobserved": "надіслано — Delegatus не зміг підтвердити завершення стискання",

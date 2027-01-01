@@ -79,12 +79,28 @@ function request(body: unknown, headers: Record<string, string> = {}) {
   return new NextRequest("http://127.0.0.1/api/conversation-host", { method: "POST", headers: { host: "127.0.0.1", "sec-fetch-site": "same-origin", ...headers }, body: JSON.stringify(body) });
 }
 
+test.each(["browser", "connector"] as const)("the %s relay takes its author from the verified caller", async via => {
+  const { human, owner, session } = fixture();
+  const { MEMBER_COOKIE } = await import("@/lib/team/sessions");
+  const { grantQueueWorkspace } = await import("@/test-helpers/queueWorkspace");
+  grantQueueWorkspace(root, owner.member.id, human.member.id);
+  teamStore().insertWorkspaceProject({ project: session.project, workspaceId: "w_queue", addedBy: owner.member.id, addedAt: "2026-01-02T00:00:00.000Z" });
+  const { conversationId } = companionDeliveryPaths.recipient(session.project)!;
+  const body = { conversationId, orchestratorRelayProject: session.project, clientMessageId: "relay-test",
+    text: "Review", origin: { kind: "operator" }, memberId: owner.member.id };
+  const response = via === "browser"
+    ? await mountedPOST(request(body, { "content-type": "application/json", cookie: `${MEMBER_COOKIE}=${human.cookie}` }))
+    : await conversationHostPOST(request(body), { actor: { kind: "member", memberId: human.member.id } });
+  if (!response.ok) throw new Error(await response.text());
+  expect(delivered.map(row => row.origin)).toEqual([{ kind: "operator", teammate: true, teammateId: human.member.id }]);
+});
+
 test("the actual host handler stamps the stored starting member, sends once, and keeps voice origin and steer-or-queue", async () => {
   const f = fixture();
   expect(await f.admission.delegate(f.session.id, "voice-call", "live-turn", "Review the plan")).toEqual({ state: "sent", status: "delivered" });
   const held = Object.values(f.admission.session(f.session.id).proposals)[0];
   expect(delivered).toHaveLength(1);
-  expect(delivered[0]).toMatchObject({ origin: { kind: "operator", channel: "voice-delegatus" }, policy: "steer-or-queue" });
+  expect(delivered[0]).toMatchObject({ origin: { kind: "operator", channel: "voice-delegatus", teammate: true, teammateId: f.human.member.id }, policy: "steer-or-queue" });
   expect(messageSenders([held.delivery!.clientMessageId])[held.delivery!.clientMessageId]).toMatchObject({ memberId: f.human.member.id, name: "Member" });
   expect(f.store.events({ actions: ["message.sent"], limit: 10 })).toMatchObject([{ actor: { kind: "member", memberId: f.human.member.id } }]);
   await f.admission.confirm(f.session.id, { proposalId: held.proposal.proposalId, decision: "send", via: "tap" });

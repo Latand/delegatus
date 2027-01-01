@@ -220,7 +220,7 @@ export function teamGate(request: NextRequest, context: TeamGateContext, nowMs =
         if (!scope.workspaces.length) return NextResponse.redirect(new URL("/team", request.url), 307);
         return null;
       }
-      const decision = workspaceRouteDecision(pathname);
+      const decision = workspaceRouteDecision(pathname, request.method);
       if (decision === "team") return null; // Each team handler checks its own member/owner/manager role.
       if ((decision === "project" || decision === "collection") && scope.workspaces.length) return null;
       return workspaceRefusal();

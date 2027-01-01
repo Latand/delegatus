@@ -11,7 +11,7 @@ import type { LaunchProfile } from "@/lib/accounts/migration/contracts";
 import { messageOriginRole, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import type { StructuredImageRef } from "@/lib/runtime/structuredContent";
 import type { RuntimeImageUpload } from "@/lib/runtime/runtimeImageStore";
-import { admitConversationMember } from "@/lib/team/authorship";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import { requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { TeamError } from "@/lib/team/members";
 
@@ -143,8 +143,8 @@ const defaultStore = {
 
 /** The ask's author as the delivery ledger records it (#1117): the operator's
     own words, or an agent message carrying the role the route admitted. */
-export function deputyDeliveryOrigin(origin: DeputyAskOrigin): MessageOrigin {
-  if (origin.kind === "operator") return { kind: "operator" };
+export function deputyDeliveryOrigin(origin: DeputyAskOrigin, memberId?: string): MessageOrigin {
+  if (origin.kind === "operator") return personMessageOrigin(memberId ? { kind: "member", memberId } : { kind: "operator" });
   const role = messageOriginRole(origin.role);
   return { kind: "agent", ...(role ? { role } : {}) };
 }

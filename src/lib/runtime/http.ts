@@ -17,7 +17,8 @@ import { operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
 import { recordOperatorMessageAdmission } from "@/lib/suggestions/store";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, recordConversationEvent, refuseAnonymous, settleMessageAuthor, teamActor, type PriorSubmission } from "@/lib/team";
-import { admitConversationMember, canRemoveMessage, personMessageOrigin } from "@/lib/team/authorship";
+import { canDiscardOperation } from "./queuedAuthor";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import { limitedImageReach } from "@/lib/team/workspaceRoute";
 import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { agentMessageOrigin } from "./agentMessageAuthor";
@@ -750,20 +751,17 @@ export async function handleRuntimeDiscard(
     if (!current.readable) return NextResponse.json({ error: current.reason, retryable: true }, { status: 503 });
     if (!current.value) return NextResponse.json({ error: "operation not found" }, { status: 404 });
     let operation = current.value;
+    const registry = (dependencies.registry ?? agentRegistry)();
+    const presentationOperationId = operation.receipt.presentationOperationId ?? operation.operationId;
+    const snapshot = registry.deliverySnapshotForOperation(presentationOperationId);
+    if (!canDiscardOperation(teamActor(request), registry, snapshot, presentationOperationId, operation.receipt.conversationId)) {
+      return NextResponse.json({ error: "operation not found" }, { status: 404 });
+    }
     if (operation.receipt.kind !== "send" && operation.receipt.kind !== "steer") {
       return NextResponse.json({ error: "runtime operation does not support discard" }, { status: 409 });
     }
     if (!operation.receipt.conversationId.startsWith("conversation_")) {
       return NextResponse.json({ error: "runtime operation has no delivery reservation" }, { status: 409 });
-    }
-    const registry = (dependencies.registry ?? agentRegistry)();
-    const presentationOperationId = operation.receipt.presentationOperationId ?? operation.operationId;
-    const snapshot = registry.deliverySnapshotForOperation(presentationOperationId);
-    const owner = snapshot.deliveryOperationOwners[presentationOperationId];
-    const origin = owner?.command.origin ?? Object.values(snapshot.heldDeliveries)
-      .find(row => row.command.operationId === presentationOperationId)?.command.origin;
-    if (!canRemoveMessage(teamActor(request), origin)) {
-      return NextResponse.json({ error: "only the author or owner may remove this message" }, { status: 403 });
     }
     const deliveryRecord = sendReceiptFor(snapshot, presentationOperationId);
     const settleDelivered = async () => {

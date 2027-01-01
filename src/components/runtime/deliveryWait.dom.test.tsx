@@ -220,11 +220,24 @@ test("#1213 an admitted message waiting for a turn boundary says so, with the el
   view.cleanup();
 });
 
+test("a busy queue opens for a removable send alone and never offers to discard a peer's", () => {
+  const view = mount(<RuntimeComposerReceipts
+    receipts={[receipt({}), receipt({ operationId: "peer", idempotencyKey: "peer", text: "Other request" })]}
+    session={BUSY} nowMs={at(60_000)} removable={new Set(["op-1213"])}
+    onEdit={noop} onRetry={noop} onDiscard={noop} />);
+  const details = open(view.host);
+  expect(details.querySelector('[data-operation="op-1213"] [data-receipt-discard]')).not.toBeNull();
+  expect(details.querySelector('[data-operation="peer"]')).not.toBeNull();
+  expect(details.querySelector('[data-operation="peer"] [data-receipt-discard]')).toBeNull();
+  view.cleanup();
+});
+
 test("#1213 a delivery unconfirmed past the bound is terminal and explains itself", () => {
   const actions: string[] = [];
   const view = mount(
     <RuntimeComposerReceipts
       receipts={[receipt({ status: "queued" })]}
+      removable={new Set(["op-1213"])}
       nowMs={at(PAST_BOUND_MS)}
       session={BUSY}
       onRetry={(_receipt, mode) => actions.push(`retry:${mode}`)}
