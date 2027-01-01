@@ -481,6 +481,10 @@ function restartCloud(mode: string, h: ReturnType<typeof harness>) {
 test("a process restart during reconciliation spends its sole recovery admission and can be resolved after another restart", async () => {
   const { h, fake } = await interruptedSubmission();
   try {
+    // A complete journal would prove the session by itself (#5784).
+    const record = lane(), journal = record.runs[0]!.attempts.at(-1)!.cloud!.claudeSubmission!;
+    delete journal.lastToken; delete journal.complete;
+    savePipelines([record]);
     const interrupted = restartCloud("claude-recovery-interrupt", h);
     expect(interrupted.status, interrupted.stderr).toBe(0);
     expect(attempt().cloud?.submissionRecovery?.state).toBe("running");

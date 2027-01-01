@@ -14,6 +14,15 @@ if (process.argv[3] === "hold-settings-lock") {
     process.stdout.write("locked\n");
     try { await released; } finally { clearTimeout(watchdog); process.stdin.pause(); }
   });
+} else if (process.argv[3] === "action") {
+  // A control action from another process: argv is the time and the request.
+  const { defaultPipelinePorts, patchPipeline } = await import("../engine");
+  const { registerPipelineTick } = await import("../controllerSignal");
+  registerPipelineTick(async () => {});
+  const ports = defaultPipelinePorts();
+  ports.now = () => process.argv[4]!;
+  const { error } = await patchPipeline(pipeline!.id, JSON.parse(process.argv[5]!), ports);
+  process.stdout.write(JSON.stringify({ error: error ?? null }));
 } else if (process.argv[3]?.startsWith("claude-recovery-")) {
   if (!cloud || !pipeline) throw new Error("cloud attempt missing after restart");
   const { defaultPipelinePorts, tickPipelines } = await import("../engine");
@@ -165,8 +174,9 @@ if (process.argv[3] === "hold-settings-lock") {
       throw new HostedEnvironmentOffline();
     };
   }
+  const { tickPipelinesController } = await import("../controllerPass");
   for (let pass = 0; pass < Number(process.argv[7] ?? 2); pass++) {
-    await tickPipelines([], ports);
+    await (process.argv[8] === "scheduled" ? tickPipelinesController : tickPipelines)([], ports);
     await settlePipelineControllerJobs();
   }
   process.stdout.write(JSON.stringify({ state: findPipelineRecord(pipeline.id)?.state, exports: container.calls.exports }));

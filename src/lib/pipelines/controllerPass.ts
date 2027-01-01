@@ -8,7 +8,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { assertOperationLease, awaitLeasedOperation, currentOperationLease, observedPortMethod, OperationLeaseExpiredError } from "@/lib/operationLease";
 import type { FileEntry } from "@/lib/types";
 import { admitQueuedPipelineCreations } from "./creationQueue";
-import { tickPipelines, defaultPipelinePorts, type PipelinePorts } from "./engine";
+import { tickPipelines, defaultPipelinePorts, heldCloudTaskDueAt, type PipelinePorts } from "./engine";
 import { deferredControllerCapacityLanes, pipelineControllerJobLanes, reportProvisioningPhase, retryControllerCapacityRead, takeControllerCapacityGrants, waitForPipelineControllerJob, takePipelineControllerJobChanges } from "./controllerJobs";
 import { withControllerPipelineScope } from "./controllerScope";
 import { requestPipelineTick } from "./controllerSignal";
@@ -131,6 +131,8 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           if (provisionRetry > now) due = Math.min(due, provisionRetry);
           const jobDue = fresh ? provisioningDueAt(fresh) : undefined;
           if (jobDue !== undefined) due = Math.min(due, jobDue);
+          const cloudDue = fresh ? heldCloudTaskDueAt(fresh, now) : undefined;
+          if (cloudDue !== undefined) due = Math.min(due, cloudDue);
           for (const ref of refs) {
             const run = fresh?.runs[ref.run], attempt = run?.attempts[ref.attempt];
             if (run?.stageId !== ref.stageId || !attempt || attempt.n !== ref.n) continue;

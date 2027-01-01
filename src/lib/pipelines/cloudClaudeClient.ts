@@ -449,9 +449,9 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
       } };
       try {
         if (!input.claudeSubmission) return { state: "unknown", reason: "The interrupted submission has no saved nonce; the vendor cannot look up the controller's attempt identity" };
-        const receipt = await submit(bounded, true);
-        bounded.assertCurrent();
-        return { state: "found", receipt };
+        /* A verified receipt is handed over whatever happened to the job's
+           authority since; the engine checks that before acting on it. */
+        return { state: "found", receipt: await submit(bounded, true) };
       } catch (error) {
         // A failed read, empty list or missing event has no absence guarantee.
         // These two are named: this version cannot rebuild that input on any later attempt.
@@ -582,20 +582,28 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
       sessionId = await startRun({ ...shared, taskId: input.environmentId, nonce, journaled: !!journal, auth });
     }
     input.assertCurrent();
-    if (journal) { journal.sessionId = sessionId; await save(); }
+    let lastToken = "";
+    if (journal) journal.sessionId = sessionId;
     const receipt = (): CloudSubmissionReceipt => ({ taskId: sessionId!, taskUrl: `https://claude.ai/code/${sessionId!.replace(/^cse_/, "session_")}`,
       thread: { threadId: sessionId!, turnId: journal?.lastToken ?? lastToken } });
-    let lastToken = "";
+    /* Recovery runs once. Proof of the last input is the receipt, so a journal
+       write that is refused or fenced after it must not discard that proof. */
+    const saveProof = async () => { await save().catch(() => {}); };
+    if (recovering && journal!.complete) return receipt();
+    if (journal) await save();
     // A send persisted as in-flight is read back, never repeated. A missing
     // event cannot prove that the CLI left nothing queued.
     if (recovering && journal?.sending) {
       const pending = journal.sending;
       const events = await eventsBack(input.account, input.signal, sessionId, found => found.some(event => event.type === "user" && sha256(userText(event) ?? "") === pending.digest), fence);
-      input.assertCurrent();
-      if (!events.some(event => event.type === "user" && sha256(userText(event) ?? "") === pending.digest)) throw new HostedCloudError("Claude Cloud in-flight input has no visible receipt", "invalid");
+      const arrived = events.some(event => event.type === "user" && sha256(userText(event) ?? "") === pending.digest);
+      const proof = arrived && !!pending.final && !!pending.token;
+      if (!proof) input.assertCurrent();
+      if (!arrived) throw new HostedCloudError("Claude Cloud in-flight input has no visible receipt", "invalid");
       journal.sent.push(pending.digest);
       if (pending.final && pending.token) { journal.lastToken = pending.token; journal.complete = true; }
       delete journal.sending;
+      if (proof) { await saveProof(); return receipt(); }
       await save();
     }
     if (journal?.complete) return receipt();
@@ -611,11 +619,12 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
         journal.sending = { digest, ...(token ? { token } : {}), ...(final ? { final } : {}) }; await save();
       }
       await deliver({ ...shared, sessionId: sessionId!, text, arrived });
-      input.assertCurrent();
+      const proof = recovering && !!final && !!token;
+      if (!proof) input.assertCurrent();
       if (journal) {
         journal.sent.push(digest); delete journal.sending;
         if (final && token) { journal.lastToken = token; journal.complete = true; }
-        await save();
+        await (proof ? saveProof() : save());
       }
     };
     for (const command of [`/model ${input.model}`, ...(input.reasoningEffort ? [`/effort ${input.reasoningEffort}`] : [])]) {
@@ -644,6 +653,13 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     if (bound.state !== "completed") throw new HostedCloudError("Claude Cloud final message is not bound to the last input part", "invalid");
     return bound;
   }
+}
+
+/** The receipt a complete journal proves without another read: its session took the last input part. */
+export function journaledClaudeReceipt(journal: CloudStageSubmitInput["claudeSubmission"]): CloudSubmissionReceipt | null {
+  if (!journal?.complete || !journal.sessionId || !journal.lastToken || journal.sending) return null;
+  return { taskId: journal.sessionId, taskUrl: `https://claude.ai/code/${journal.sessionId.replace(/^cse_/, "session_")}`,
+    thread: { threadId: journal.sessionId, turnId: journal.lastToken } };
 }
 
 function sessionOf(input: CloudTaskAccess): { sessionId: string; token: string } {

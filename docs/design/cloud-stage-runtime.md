@@ -464,9 +464,28 @@ turn goes on and the lane's detail says so. `resume` returns the lane to
 `running` with the same `cloud` record, so the stage job reads the same task and
 submits nothing. A host stop that an earlier release recorded on a cloud attempt
 is removed on the next controller visit, and a resume accepted behind it takes
-effect. From a paused lane only `override-stage` to another runtime followed by
-`retry-stage` gives a known task up. Without a task id both `retry-stage` and
-`skip-stage` are refused, because a task may already be running.
+effect. From a paused lane only `override-stage` with `runtime: "local"` followed
+by `retry-stage` gives a known task up: the remote turn cannot be stopped, so
+another cloud runtime would pay for a second one beside it. That retry creates
+attempt N+1 at once, bound to the local runtime; a later edit of the stage
+applies from the attempt after it. An attempt whose remote turn was confirmed
+failed, or that submitted nothing, is left the same way. Without a task id both
+`retry-stage` and `skip-stage` are refused once a submission may have left,
+because a task may already be running.
+
+A diff that is being applied, or is applied, sits in the worktree the next
+attempt would use. `retry-stage` on another runtime is then refused, from a
+paused and from a parked lane. The attempt settles on `resume`, or on
+`retry-stage` with its own runtime after a park; the task can be given up after
+the worktree is clean again at the head it started from.
+
+A receipt outlives the pause that fences its job. The first receipt of a
+submission is stored on the same attempt even if the pause lands between the
+last check and the write. The one Claude recovery hands over a session it has
+proven, and a saved journal that is complete proves its session after a restart
+without another lookup; anything less stays unknown. A paused or parked Codex
+writer is visited again when its next export read is due, or after 30 seconds if
+that read could not start, and not after the 15 minutes of a resting lane.
 
 **Time limits.** The export's duration grows with the patch: a measured live
 export of 132 KB took 31 s, 28 s of it in 44 sequential reads of 3,072 bytes.
