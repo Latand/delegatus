@@ -69,6 +69,32 @@ test("stream propagates visitor failures and can reopen afterwards", async () =>
   await expect(empty.store.scan("thread", () => {})).rejects.toThrow("empty record");
 });
 
+test("journal replay waits for each acknowledgement and resumes at a short or long suffix", async () => {
+  const f = fixture(Array.from({ length: 1500 }, (_, i) => line(i + 1)).join("\n"));
+  try {
+    const seen: number[] = [];
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const pending = f.store.scanAfter("thread", 3, async e => {
+      seen.push(e.seq);
+      if (e.seq === 4) {
+        entered.resolve();
+        await gate.promise;
+        throw new Error("journal refused");
+      }
+    });
+    await entered.promise;
+    try { expect(seen).toEqual([4]); }
+    finally { gate.resolve(); }
+    await expect(pending).rejects.toThrow("journal refused");
+    seen.length = 0;
+    expect(await f.store.scanAfter("thread", 1498, async e => { seen.push(e.seq); })).toBe(1500);
+    expect(seen).toEqual([1499, 1500]);
+    fs.appendFileSync(f.filename, "\n" + line(1502) + "\n");
+    await expect(f.store.scanAfter("thread", 1500, () => {})).rejects.toThrow("sequence gap after 1500");
+  } finally { fs.rmSync(f.directory, { recursive: true, force: true }); }
+});
+
 test("a replaced or truncated prefix refuses the read; concurrent append stays outside the snapshot", async () => {
   for (const change of ["replace", "truncate", "append"]) {
     const f = fixture(`${line(1)}\n${line(2)}\n`);

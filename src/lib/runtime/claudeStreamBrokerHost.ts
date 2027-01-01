@@ -4248,7 +4248,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.rejectPending(new Error("Claude stream host released"));
     this.emit({ kind: "session-status", status: "unhosted" });
     if (this.ledgerFailed) this.notifyStateListeners();
-    this.closeSubscribers();
+    this.eventSync.closeStream(this.subscribers);
     this.memoryCell?.close();
     const cleanup = this.releaseCleanup;
     this.releaseCleanup = null;
@@ -4279,7 +4279,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.attentions.clear();
     this.rejectPending(error);
     this.emit({ kind: "session-status", status: "dead" });
-    this.closeSubscribers();
+    this.eventSync.closeStream(this.subscribers);
     void this.startTermination();
   }
 
@@ -4294,7 +4294,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     if (this.released) {
       this.notifyStateListeners();
-      this.closeSubscribers();
+      this.eventSync.closeStream(this.subscribers);
       return;
     }
     if (this.dead) {
@@ -4308,7 +4308,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.attentions.clear();
     this.rejectPending(error);
     this.notifyStateListeners();
-    this.closeSubscribers();
+    this.eventSync.closeStream(this.subscribers);
     void this.startTermination();
   }
 
@@ -4456,13 +4456,6 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.settlePendingCompactions(
       new StructuredCompactError(CLAUDE_COMPACT_UNOBSERVED_REASON, "unverified"),
     );
-  }
-
-  private closeSubscribers(): void {
-    for (const subscriber of this.subscribers) {
-      subscriber.closed = true;
-      subscriber.wake?.();
-    }
   }
 
   private notifyStateListeners(): void {

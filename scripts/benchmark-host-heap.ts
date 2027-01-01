@@ -4,6 +4,8 @@
  * BUN_JSC_logGC=true and check stderr for FullCollection between markers.
  * --keyed-control replaces the last interval's snapshot with the equivalent
  * operation lookup. Requires a controller that already uses keyed host reads.
+ * --finished emits terminal states after the backlog drains, then measures
+ * reachable hosts before explicit controller cleanup (including on main).
  * --snapshot traces one host on a smaller registry to bound graph memory.
  * Use the same script on both revisions, in a fresh process each time. */
 import assert from "node:assert/strict";
@@ -17,10 +19,11 @@ import type { HostState } from "../src/lib/runtime/engineHost";
 import { readHeapSnapshot, readHeapSnapshotStrings } from "./heap-snapshot-top";
 
 const steady = process.argv.includes("--steady");
+const finished = process.argv.includes("--finished");
 const trace = process.argv.includes("--snapshot");
 const attribute = process.argv.includes("--attribute");
 const keyedControl = process.argv.includes("--keyed-control");
-assert(!(steady && trace));
+assert([steady, trace, finished].filter(Boolean).length <= 1);
 assert(!attribute || steady);
 assert(!keyedControl || attribute);
 const root = fs.mkdtempSync(path.join(tmpdir(), "host-heap-"));
@@ -113,7 +116,7 @@ function traceObservers() {
 
 const hold = Promise.withResolvers<void>();
 const registered: number[] = [];
-const hosts: WeakRef<object>[] = [];
+const hosts: WeakRef<{ finish(): void }>[] = [];
 let waiting = 0, completed = 0, windowBytes = 0, snapshots = 0;
 const read = registry.readOnlySnapshot.bind(registry);
 registry.readOnlySnapshot = () => { snapshots++; return read(); };
@@ -140,18 +143,27 @@ async function register(i: number) {
   }
   windowBytes += window.heapAttribution().windowBytes;
   const listeners = new Set<(state: HostState) => void>();
+  const subscribers = new Set<RuntimeEventSubscriber>();
   const host = Object.assign(new FakeEngineHost(), {
+    finish() {
+      for (const listener of listeners) listener({ ...initial, status: "dead", pid: null, processStartIdentity: null, eventCursor: burst });
+      for (const subscriber of subscribers) {
+        subscriber.closed = true;
+        subscriber.wake?.();
+      }
+      subscribers.clear();
+    },
     onStateChange(listener: (state: HostState) => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    attach: (after: number) => attachRuntimeEvents(after, { window: () => window.events, ledger: () => [], subscribers: new Set() }),
+    attach: (after: number) => attachRuntimeEvents(after, { window: () => window.events, ledger: () => [], subscribers }),
   });
   await publishStructuredDeliveryHost({ key: key(i), host });
   registered.push(i);
+  const initial: HostState = await host.health();
   if (!i) return;
   hosts.push(new WeakRef(host));
-  const initial = await host.health();
   for (let eventCursor = 1; eventCursor <= burst; eventCursor++) {
     // Model the fresh protocol diagnostics a Codex host emits on each
     // notification while the first changed projection awaits its append.
@@ -171,6 +183,14 @@ async function register(i: number) {
 }
 
 // Keep only ids in the harness. Even one saved detach closure owns its host.
+function finishAll() {
+  for (const ref of hosts) {
+    const host = ref.deref();
+    assert(host);
+    host.finish();
+  }
+}
+
 async function closeAll() {
   while (registered.length) assert(await releaseStructuredDeliveryHost(key(registered.pop()!)));
   windowBytes = 0;
@@ -181,21 +201,26 @@ async function closeAll() {
 let warmHeap: number;
 let firstWaiting: { heap: number; hosts: number } | undefined;
 let previousHeap: number;
-async function sample(phase: "warm" | "waiting" | "drained" | "closed") {
+async function sample(phase: "warm" | "waiting" | "drained" | "finished" | "closed") {
   const usedBeforeGC = process.memoryUsage().heapUsed;
   for (let i = 0; i < 3; i++) { await Bun.sleep(0); Bun.gc(true); }
   const heap = heapSize();
   const { objectTypeCounts: counts } = heapStats();
   const live = structuredDeliveryHeapCounts();
-  assert.equal(live.attachments, registered.length);
-  assert.equal(live.hosts, registered.length);
+  assert.equal(live.attachments, live.hosts);
+  if (phase !== "finished") assert.equal(live.hosts, registered.length);
   if (phase === "warm") warmHeap = heap;
   if (phase === "waiting") firstWaiting ??= { heap, hosts: live.hosts };
   const waitingBytesPerHost = phase === "waiting" && firstWaiting && live.hosts > firstWaiting.hosts
     ? Math.round((heap - firstWaiting.heap) / (live.hosts - firstWaiting.hosts)) : null;
-  const freedBytes = phase === "drained" || phase === "closed" ? previousHeap - heap : null;
+  const freedBytes = phase === "drained" || phase === "finished" || phase === "closed" ? previousHeap - heap : null;
   previousHeap = heap;
-  const reachableHosts = live.hosts ? undefined : hosts.filter(ref => ref.deref()).length;
+  const reachableHosts = live.hosts && phase !== "finished" ? undefined : hosts.filter(ref => ref.deref()).length;
+  if (phase === "finished") {
+    assert.equal(live.pendingPublishChains, 0);
+    assert.equal(reachableHosts, live.hosts);
+    windowBytes = windowBytes * live.hosts / hosts.length;
+  }
   console.log(JSON.stringify({ phase, ...live, windowBytes, usedBeforeGC, heap, warmDeltaBytes: heap - warmHeap, reachableHosts,
     waitingBytesPerHost, freedBytes, freedBytesPerHost: freedBytes === null ? null : Math.round(freedBytes / hosts.length),
     strings: counts.string, objects: counts.Object, promises: counts.Promise, snapshots, elapsedMs: Math.round(performance.now()) }));
@@ -315,7 +340,7 @@ async function steadyHosts() {
 }
 
 try {
-  console.log({ bun: Bun.version, utc: new Date().toISOString(), burst: steady ? 8 : burst, trace, steady });
+  console.log({ bun: Bun.version, utc: new Date().toISOString(), burst: steady ? 8 : burst, trace, steady, finished });
   seed();
   await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true,
     watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
@@ -334,6 +359,11 @@ try {
     hold.resolve();
     await sample("drained");
     assert.equal(completed, limit);
+    if (finished) {
+      finishAll();
+      await sample("finished");
+      if (!structuredDeliveryHeapCounts().hosts) registered.length = 0;
+    }
     await closeAll();
     await sample("closed");
   }
