@@ -1,4 +1,3 @@
-import { serveProvisioningFixture } from "./verify-provisioning-release.mjs";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -317,6 +316,7 @@ async function runPipelineSmoke(port, repoDirectory, baseRef, child, output) {
     task: "packed structured pipeline",
     repoDir: repoDirectory,
     baseRef,
+    publication: "internal",
     autoStart: false,
     stages: [{
       id: "run",
@@ -601,12 +601,77 @@ export async function smokeMcp(command, args, options, timeoutMs = startupTimeou
   }
 }
 
+async function smokeAdmission(bun, standalone, env) {
+  const options = { cwd: standalone, env: { ...env, LLV_GATE_LOCK_DIR: path.join(env.TMPDIR, "slots"),
+    DELEGATUS_AGENT_CPU: "off", LLV_GATE_RUNNER: "off" } };
+  await command("bash", ["scripts/gate-slot.sh", "true"], options);
+  if (process.platform === "linux") {
+    const launcher = await command(bun, ["-e", `
+      const { installedGateAdmissionEnv } = await import(process.argv[1]);
+      const { LLV_GATE_BUN } = installedGateAdmissionEnv();
+      if (!LLV_GATE_BUN) throw new Error("Missing installed admission launcher");
+      process.stdout.write(LLV_GATE_BUN);
+    `, path.join(root, "src/lib/runtime/agentSignalSandbox.ts")], options);
+    await command("bash", ["../gate/gate-slot.sh", "--", "true"], {
+      ...options, env: { ...options.env, LLV_GATE_BUN: launcher },
+    });
+  }
+}
+
+async function smokeArchive(bun, standalone, env, tarball) {
+  const options = { cwd: standalone, env };
+  await command(bun, ["-e", `
+    const { requireProvenanceNode, savePackageArchive } = await import("./bin/package-archive.mjs");
+    await requireProvenanceNode();
+    const file = Bun.file(process.argv[1]);
+    const hash = require("node:crypto").createHash("sha512");
+    for await (const chunk of file.stream()) hash.update(chunk);
+    const digest = hash.digest();
+    const saved = await savePackageArchive(file.stream(), process.env.TMPDIR,
+      digest.toString("hex"), "sha512-" + digest.toString("base64"), AbortSignal.timeout(45000));
+    try {
+      if (Bun.file(saved.path).size !== file.size) throw new Error("Incomplete npm archive");
+    } finally { await saved.remove(); }
+  `, tarball], options);
+  await command(bun, ["-e", `
+    const { requireProvenanceNode } = await import("./bin/package-archive.mjs");
+    await requireProvenanceNode().then(() => { throw new Error("Missing Node accepted"); },
+      error => { if (!error.message.includes("needs Node.js")) throw error; });
+  `], { ...options, env: { ...env, PATH: env.TMPDIR } });
+}
+
+// Damage only the disposable installation, after it has passed the healthy checks.
+async function smokeBrokenWorker(bun, standalone, env, revision) {
+  const port = await availablePort();
+  const worker = path.join(standalone, ".next/server/mcp-task-worker.js");
+  await writeFile(worker, 'require("./missing-worker-module");\n');
+  const child = spawn(bun, ["server.js"], {
+    cwd: standalone, env: { ...env, PORT: String(port), HOSTNAME: "127.0.0.1", LLV_STRUCTURED_HOSTS: "off" },
+    stdio: "ignore",
+  });
+  try {
+    const deadline = Date.now() + startupTimeoutMs;
+    while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+      const response = await fetch(`http://127.0.0.1:${port}/api/ready?revision=${revision}`,
+        { signal: AbortSignal.timeout(2000) }).catch(() => null);
+      if (response) {
+        const reason = await response.text();
+        if (response.status === 503 && reason === "The MCP task worker could not start. Reinstall Delegatus.") return;
+        if (response.status !== 503 || reason) throw new Error(`Broken MCP worker returned HTTP ${response.status} without the expected repair advice`);
+      }
+      await delay(200);
+    }
+    throw new Error("Broken MCP worker never reported its readiness failure");
+  } finally { await stop(child); }
+}
+
+
 async function main() {
-  const mcpAssetsOnly = process.argv.includes("--mcp-assets");
+  const releaseSmoke = process.argv.includes("--mcp-assets");
   const tarballArgument = process.argv[process.argv.indexOf("--mcp-assets") + 1];
-  const suppliedTarball = mcpAssetsOnly && tarballArgument ? path.resolve(tarballArgument) : null;
+  const suppliedTarball = releaseSmoke && tarballArgument ? path.resolve(tarballArgument) : null;
   if (!suppliedTarball && !existsSync(standaloneServer)) {
-    if (mcpAssetsOnly) throw new Error("npm package smoke requires a standalone build; run node scripts/prepack.mjs first.");
+    if (releaseSmoke) throw new Error("npm package smoke requires a standalone build; run node scripts/prepack.mjs first.");
     console.log("SKIP npm package smoke: run node scripts/prepack.mjs first.");
     return;
   }
@@ -665,6 +730,7 @@ async function main() {
     const nodeRuntime = process.env.LLV_NODE_EXECUTABLE || "node";
     await writeFile(fakeCodex, fakeCodexSource());
     await chmod(fakeCodex, 0o700);
+    await writeFile(path.join(homeDirectory, ".codex/auth.json"), "{}");
     await command("git", ["init", "-b", "main"], { cwd: repoDirectory, env: { PATH: runtimePath, HOME: homeDirectory } });
     await command("git", [
       "-c", "user.name=Package Smoke",
@@ -674,7 +740,7 @@ async function main() {
     const baseRef = await command("git", ["rev-parse", "HEAD"], { cwd: repoDirectory, env: { PATH: runtimePath, HOME: homeDirectory } });
     const port = await availablePort();
     const runtimeEnvironment = {
-      PATH: runtimePath,
+      PATH: path.dirname(fakeCodex) + path.delimiter + runtimePath,
       HOME: homeDirectory,
       XDG_CONFIG_HOME: configDirectory,
       LLV_STATE_DIR: stateDirectory,
@@ -687,6 +753,10 @@ async function main() {
       NODE_ENV: "production",
     };
     const standalone = path.join(extractedPackage, "dist", "standalone");
+    const { gitHead } = JSON.parse(await readFile(path.join(extractedPackage, "package.json"), "utf8"));
+    await smokeAdmission(bunRuntime, standalone, runtimeEnvironment);
+    await smokeArchive(bunRuntime, standalone, runtimeEnvironment, tarball);
+    console.log("npm package smoke: gate admission and archive checks passed.");
     const moduleCount = await auditPackagedEntryImports(extractedPackage);
     console.log(`npm package smoke: ${moduleCount} packaged entry modules have resolvable imports.`);
     const assetCount = await auditStandaloneAssets(root, extractedPackage);
@@ -723,7 +793,8 @@ async function main() {
 
     const safeOutput = () => scrubOutput(output, tempDirectory);
     await waitForOk(port, "/api/files", server, safeOutput);
-    console.log("npm package smoke: /api/files returned 200.");
+    await waitForOk(port, `/api/ready?revision=${gitHead}`, server, safeOutput);
+    console.log("npm package smoke: /api/files and worker readiness returned 200.");
     const report = path.join(stateDirectory, "evidence", "agents", "package-smoke", "report.html");
     const heading = "<h1>Packaged evidence report</h1>";
     await mkdir(path.dirname(report), { recursive: true });
@@ -746,20 +817,22 @@ async function main() {
       throw new Error(`packed audio cue failed: status ${cue.status}, type ${cue.headers["content-type"]}`);
     }
     console.log("npm package smoke: /audio/cues/tool-tick-1.mp3 returned audio bytes.");
+    const { serveProvisioningFixture } = await import("./verify-provisioning-release.mjs");
     const provisioned = await serveProvisioningFixture({ root: standalone, bun: bunRuntime, standalone: true, temporaryRoot: tempDirectory });
     console.log(`npm package smoke: ${provisioned.workerEntry} emitted ready and consumed its verified graph under ${provisioned.runtime}.`);
-    if (mcpAssetsOnly) return;
-    const resourceResponse = await waitForOk(port, "/api/resources", server, safeOutput);
-    assertHealthyResourceDiagnostic(resourceResponse.headers["x-llv-resource-phases"]);
-    console.log("npm package smoke: /api/resources returned a healthy worker diagnostic; observing worker health.");
-    const observationDeadline = Date.now() + observationMs;
-    while (Date.now() < observationDeadline) {
-      if (server.exitCode !== null || server.signalCode !== null) {
-        throw new Error(`standalone server exited during smoke observation: ${safeOutput()}`);
+    if (!releaseSmoke) {
+      const resourceResponse = await waitForOk(port, "/api/resources", server, safeOutput);
+      assertHealthyResourceDiagnostic(resourceResponse.headers["x-llv-resource-phases"]);
+      console.log("npm package smoke: /api/resources returned a healthy worker diagnostic; observing worker health.");
+      const observationDeadline = Date.now() + observationMs;
+      while (Date.now() < observationDeadline) {
+        if (server.exitCode !== null || server.signalCode !== null) {
+          throw new Error(`standalone server exited during smoke observation: ${safeOutput()}`);
+        }
+        const failure = workerFailure(safeOutput());
+        if (failure) throw new Error(`worker failure during smoke observation: ${failure}`);
+        await delay(250);
       }
-      const failure = workerFailure(safeOutput());
-      if (failure) throw new Error(`worker failure during smoke observation: ${failure}`);
-      await delay(250);
     }
     await stop(server);
     server = undefined;
@@ -802,6 +875,8 @@ async function main() {
     console.log("npm package smoke: CLI runtime host restarted with a new supervised generation.");
     await runPipelineSmoke(cliPort, repoDirectory, baseRef, server, safeOutput);
     await stopCliAndVerifyHost(server, restartedRuntimeHost, safeOutput);
+    server = undefined;
+    await smokeBrokenWorker(bunRuntime, standalone, runtimeEnvironment, gitHead);
     console.log("npm package smoke passed: direct and CLI launches stayed healthy; the packed structured pipeline completed; Ctrl-C stopped its host.");
   } finally {
     if (server) await stop(server);

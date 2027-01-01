@@ -1,7 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import fs from "node:fs/promises";
-import { join } from "node:path";
+import { requireProvenanceNode, savePackageArchive } from "../../../bin/package-archive.mjs";
 import { bundleFromJSON, type SerializedBundle as Bundle } from "@sigstore/bundle";
 import { getTrustedRoot } from "@sigstore/tuf";
 import { Verifier } from "@sigstore/verify";
@@ -41,10 +39,14 @@ async function verifyWithNode(bundle: Bundle, options: VerifyOptions): Promise<v
 export type VerifiedArchive = { path: string; remove: () => Promise<void> };
 
 /** Bounded reads share one deadline; redirects cannot change the registry authority. */
-async function read(url: string, max: number, fetcher: typeof fetch, signal: AbortSignal): Promise<Buffer> {
+async function download(url: string, fetcher: typeof fetch, signal: AbortSignal) {
   const response = await fetcher(url, { signal, redirect: "error", credentials: "omit" });
   if (!response.ok || !response.body) throw new Error("npm provenance data is unavailable");
-  const reader = response.body.getReader();
+  return response.body;
+}
+
+async function read(url: string, max: number, fetcher: typeof fetch, signal: AbortSignal): Promise<Buffer> {
+  const reader = (await download(url, fetcher, signal)).getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -65,6 +67,7 @@ export async function verifiedPackageArchive(version: string, target: string, di
   fetcher: typeof fetch = fetch, verifyBundle: Verification = verifyWithNode): Promise<VerifiedArchive> {
   try {
     if (!/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(version) || !/^[a-f0-9]{40}$/.test(target)) throw new Error("invalid release identity");
+    if (verifyBundle === verifyWithNode) await requireProvenanceNode();
     const signal = AbortSignal.timeout(45_000);
     const metadata = JSON.parse((await read(`${registry}/delegatus-cli/${version}`, 1024 * 1024, fetcher, signal)).toString());
     if (metadata.name !== "delegatus-cli" || metadata.version !== version || metadata.gitHead !== target) throw new Error("package revision changed");
@@ -88,13 +91,8 @@ export async function verifiedPackageArchive(version: string, target: string, di
     await verifyBundle(bundle, { certificateIssuer: "https://token.actions.githubusercontent.com",
       certificateIdentityURI: `${repository}/.github/workflows/publish.yml@${ref}`, tlogThreshold: 1, ctLogThreshold: 1, timeout: 5000, retry: 0 });
     signal.throwIfAborted();
-    const archive = await read(`${registry}/delegatus-cli/-/delegatus-cli-${version}.tgz`, 64 * 1024 * 1024, fetcher, signal);
-    const digest = createHash("sha512").update(archive).digest();
-    if (digest.toString("hex") !== subject[0].digest.sha512 || metadata.dist.integrity !== `sha512-${digest.toString("base64")}`) throw new Error("package archive does not match its signed provenance");
-    signal.throwIfAborted();
-    const file = join(directory, `verified-${randomUUID()}.tgz`);
-    await fs.writeFile(file, archive, { mode: 0o600, flag: "wx" });
-    return { path: file, remove: () => fs.rm(file, { force: true }) };
+    const body = await download(`${registry}/delegatus-cli/-/delegatus-cli-${version}.tgz`, fetcher, signal);
+    return await savePackageArchive(body, directory, subject[0].digest.sha512, metadata.dist.integrity, signal);
   } catch (error) {
     const reason = error instanceof Error ? error.message : "verification failed";
     throw new Error(`Update refused: npm provenance verification failed (${reason})`);
