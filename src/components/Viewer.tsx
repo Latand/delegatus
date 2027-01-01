@@ -303,7 +303,7 @@ function ViewerApp() {
   /* The interface language is the operator's, and agents write reports and
      board task text in it, so the server learns it from here once per load
      (docs/design/orchestrator-reports.md §4.2). */
-  useEffect(() => { void syncOperatorLocale(); }, []);
+  useEffect(() => { if (ownerReads) void syncOperatorLocale(); }, [ownerReads]);
   /* This tree only ever renders in the browser (the server draws the boot
      shell), so the first frame already stands on the hash or the stored
      project: no Overview frame before the project, no restore effect. */
@@ -357,7 +357,7 @@ function ViewerApp() {
   /* The relay's chats (relay-slice3.md §4) are listed with the other
      conversations: each paired service whose chats hold one is an entry of the
      sidebar under its name, and its leaf lists them (RelayChats.tsx). */
-  const relayChats = useRelayChats();
+  const relayChats = useRelayChats(ownerReads);
   const railCatalog = useMemo(() => {
     const relays = relayChatsCatalog(relayChats);
     return relays.length ? [...projectCatalog, ...relays] : projectCatalog;
@@ -2289,13 +2289,13 @@ function ViewerApp() {
       <ArtifactPreviewHost mobile={isMobile} />
       {/* #1876: the setup guide. Opens by itself on a first run and from the
           menus' "Setup guide" and "Agent mapping" rows. */}
-      <OnboardingHost projects={guideProjects} currentProject={project === OVERVIEW ? null : project} onCreateProject={createProject} />
+      {ownerReads && <OnboardingHost projects={guideProjects} currentProject={project === OVERVIEW ? null : project} onCreateProject={createProject} />}
       {/* #2166 §3.8: the interface walk, once when the first seat turns live and from the menu's "Interface walk", which names what it lacks instead of opening the guide. */}
-      <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />
+      {ownerReads && <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />}
       {/* #2007: the Update surface, opened from the menus' "Update" row. */}
       {ownerReads && <SelfUpdateHost />}
       <LinkedSettingsHost />
-      <TelemetrySettingsHost />
+      {ownerReads && <TelemetrySettingsHost />}
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
       <LateSettingsWindow project={project === OVERVIEW ? null : project} />
       {/* Role memory's rules window, opened from the board's ⋯ and from a stage report's rule line. */}
@@ -2317,12 +2317,12 @@ function ViewerApp() {
           operator turns it on in the settings. It talks about the project in view,
           on the phone the project of the screen on top, and stays mounted across
           screens and sheets; a tap on Talk is the only thing that starts a conversation. */}
-      <VoiceCompanionHost project={dashboardProject === OVERVIEW ? null : dashboardProject} mobile={isMobile} />
+      {ownerReads && <VoiceCompanionHost project={dashboardProject === OVERVIEW ? null : dashboardProject} mobile={isMobile} />}
       {/* A voice timer's toast shows on every screen. ProjectDashboard mounts its own host; these screens have none. */}
       {!liftedProject && (project === OVERVIEW || relayIdOfChatsProject(project)) ? <TaskToastHost floating /> : null}
       {/* Staging instances (#659) announce themselves on every device; prod
           renders nothing. Top-center, clear of both corner anchors. */}
-      <StagingBadge />
+      {ownerReads && <StagingBadge />}
       {/* A Back/Forward entry or pasted deep link whose conversation never
           resolves (issues #866, P1 #c= bounce): says so and STAYS — the notice
           survives until a navigation, a successful resolution, or its dismiss

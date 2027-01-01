@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterAll, afterEach, beforeEach, expect, jest, mock, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
 import { act } from "react";
@@ -25,6 +26,7 @@ import type { FileEntry } from "@/lib/types";
  * exactly once per confirmation no matter how the reply goes.
  */
 
+soloReader();
 const dom = new HappyWindow();
 /* Observers stay silent unless a test hands one a size (`resizePanel`). */
 const resizeObservers = new Set<TestResizeObserver>();

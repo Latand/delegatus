@@ -1,6 +1,9 @@
 // Restartable API for the board driver. Keep the sessions and tasks on disk
 // across starts, and give the scanner an empty, deterministic inventory.
-import nextServer, { NextRequest } from "next/server";
+import { NextRequest } from "next/server";
+import { memberFiles } from "@/app/api/files/memberFiles";
+import { HEAD } from "@/app/api/files/route";
+import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { GET as team } from "@/app/api/team/route";
 import { GET as workspaces } from "@/app/api/team/workspaces/route";
 import { POST } from "@/app/api/tasks/route";
@@ -9,9 +12,8 @@ import { setFileScanRunnerForTests } from "@/lib/scanner/scanCache";
 
 // This isolated Bun server owns the response scheduler. A cold board can
 // serve a plain summary and schedule its board encoding for the next turn.
-const after: typeof nextServer.after = task => { if (typeof task === "function") setImmediate(() => void task()); };
-Object.assign(nextServer, { after });
-const { GET: files, HEAD } = await import("@/app/api/files/route");
+const files = workspaceRoute("/api/files", (request: Request) =>
+  memberFiles(request, work => { setImmediate(() => void work()); }), true);
 
 setFileScanRunnerForTests(async () => ({ files: [], projectCatalog: [{ project: "atlas", conversations: 0, smt: 1 }], complete: true }));
 const server = Bun.serve({

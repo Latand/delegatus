@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
@@ -7,6 +8,7 @@ import { setLocale } from "@/lib/i18n";
 
 import { DraftAgentPane, setDraftCwd } from "./DraftAgentPane";
 
+soloReader();
 const dom = new Window();
 Object.assign(globalThis, {
   window: dom,
@@ -196,7 +198,7 @@ test("the ukrainian locale words the pill's default tier and its account line", 
   const host = mount("uk-account-draft");
   await settle();
 
-  expect(pill(host).title).toContain("Claude · Opus 5.5 · Типово");
+  expect(pill(host).title).toContain("Claude · Opus 5.6 · Типово");
   click(pill(host));
   expect(popover("[data-runtime-popover-account]")!.textContent).toBe("стартує на anna");
 });
@@ -420,7 +422,8 @@ const NO_POOL: PoolView = { project: "proj", engines: { claude: { pool: "none", 
 
 async function asTeam(role: "owner" | "member" | null): Promise<void> {
   const { setTeamViewForTests } = await import("@/components/team/teamClient");
-  setTeamViewForTests(role ? { mode: "team", me: { id: "m_1", name: "Person", color: "teal", initials: "P", role, status: "active", telegram: null }, members: [], methods: {} } as never : null);
+  if (!role) return soloReader();
+  setTeamViewForTests({ mode: "team", me: { id: "m_1", name: "Person", color: "teal", initials: "P", role, status: "active", telegram: null }, members: [], methods: {} } as never);
 }
 afterEach(async () => { await asTeam(null); });
 

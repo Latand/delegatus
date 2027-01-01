@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
 import { useState } from "react";
@@ -26,6 +27,7 @@ import type { FileEntry } from "@/lib/types";
  * successor's conversation.
  */
 
+soloReader();
 const dom = new HappyWindow({ innerWidth: 390, innerHeight: 844 });
 class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
 Object.assign(globalThis, {

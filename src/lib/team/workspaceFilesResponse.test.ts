@@ -58,13 +58,20 @@ test("scoped validators avoid decoding unchanged operator JSON and leave the enc
   expect(JSON.parse(text).archivedProjects).toEqual(["alpha"]);
   const etag = first.headers.get("etag")!;
   expect(etag).not.toBe(sourceEtag);
-  const second = await respond(request(etag), scope, after);
+  const queued: Array<() => Promise<void>> = [];
+  const defer = (work: () => Promise<void>) => { queued.push(work); };
+  const second = await respond(request(etag), scope, defer);
+  expect(validators).toEqual([null]);
+  await queued.shift()!();
   expect(second.status).toBe(304);
   expect(await second.text()).toBe("");
   expect(validators).toEqual([null, sourceEtag]);
   expect(parses).toBe(1);
   sourceEtag = '"source-two"';
-  const third = await respond(request(etag), scope, after);
+  const third = await respond(request(etag), scope, defer);
+  expect(validators).toEqual([null, '"source-one"']);
+  expect(parses).toBe(1);
+  await queued.shift()!();
   // Changes outside this member's projection still validate as unchanged.
   expect(third.status).toBe(304);
   for (const response of [first, third]) {
@@ -213,6 +220,9 @@ test("a scanner cap warning and its stale status reach 200 and 304 answers, then
   expect(unchanged.headers.get("x-llv-files-cache")).toBe("stale");
   // Only the two known names pass; nothing else a scanner reports does.
   diagnostics = { "x-llv-files-warning": "unrecognized-warning-text", "x-llv-files-cache": "stale" };
+  const queued: Array<() => Promise<void>> = [];
+  await respond(request(etag), scope, work => queued.push(work));
+  await queued.shift()!();
   const hostile = await respond(request(etag), scope, after);
   expect(hostile.headers.get("x-llv-files-warning")).toBeNull();
   expect(hostile.headers.get("x-llv-files-cache")).toBeNull();
@@ -293,4 +303,38 @@ test("a member's bytes never answer another scope that reads the same source", a
   const [a, b] = await Promise.all((["a", "b"] as const).map(async session => sent(await respond(request(session), scopes[session], after))));
   expect(JSON.parse(gunzipSync(a.bytes).toString()).projectDisplayNames).toEqual({ alpha: "a".repeat(2048) });
   expect(JSON.parse(gunzipSync(b.bytes).toString()).projectDisplayNames).toEqual({ beta: "foreign" });
+});
+
+test("conditional reads share a deferred refresh and recheck access before using it", async () => {
+  const scope = scopeFor(["alpha"]);
+  let current = scope;
+  let reads = 0;
+  let pending = Promise.withResolvers<Response>();
+  const respond = createWorkspaceFilesResponder(async () => ++reads === 1
+    ? Response.json(board, { headers: { etag: '"first"' } }) : pending.promise, () => current);
+  const url = "http://localhost/api/files?view=summary";
+  const first = await respond(new Request(url), scope, after);
+  const poll = new Request(url, { headers: { "if-none-match": first.headers.get("etag")! } });
+  const queued: Array<() => Promise<void>> = [];
+  const read = () => respond(poll, scope, work => queued.push(work));
+  expect((await read()).status).toBe(304);
+  const refreshing = queued.shift()!();
+  expect((await read()).status).toBe(304);
+  await queued.shift()!();
+  expect(reads).toBe(2);
+  current = scopeFor([]);
+  pending.resolve(Response.json(board, { headers: { etag: '"revoked"' } }));
+  await refreshing;
+  expect((await read()).status).toBe(403);
+  await queued.shift()!();
+  expect(reads).toBe(2);
+  current = scope;
+  pending = Promise.withResolvers<Response>();
+  expect((await read()).status).toBe(304);
+  const retry = queued.shift()!();
+  pending.resolve(Response.json({ ...board, projectDisplayNames: { alpha: "changed", beta: "foreign" } }, { headers: { etag: '"next"' } }));
+  await retry;
+  const changed = await read();
+  expect(changed.status).toBe(200);
+  expect((await changed.json()).projectDisplayNames).toEqual({ alpha: "changed" });
 });

@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
 import { flushSync } from "react-dom";
@@ -14,6 +15,7 @@ import { setLocale } from "@/lib/i18n";
  * per-engine account catalog.
  */
 
+soloReader();
 const dom = new HappyWindow();
 Object.assign(globalThis, {
   window: dom,

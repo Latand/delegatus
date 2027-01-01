@@ -54,7 +54,7 @@ export function useRelayChats(enabled = true): RelayChatsPayload | null {
     const timer = window.setInterval(() => void read(), POLL_MS);
     return () => { active = false; window.clearInterval(timer); };
   }, [enabled]);
-  return payload;
+  return enabled ? payload : null;
 }
 
 const answeredAt = (answer: RelayAnswerRow) => Date.parse(answer.finishedAt ?? answer.startedAt) / 1000;

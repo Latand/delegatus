@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -15,6 +16,7 @@ import { installActEnv } from "@/test-helpers/actEnv";
  * its account rows.
  */
 
+soloReader();
 const dom = new Window();
 installActEnv();
 Object.assign(globalThis, {

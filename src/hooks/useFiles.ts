@@ -37,8 +37,8 @@ import { getRuntimeBus, isRuntimeUiEnabled, type RuntimeFrame } from "./runtimeB
 /** The universal fallback cadence — also the only source for legacy sessions. */
 const POLL_MS = 10_000;
 // A member's session stream excludes installation-wide files.revision events.
-// Two conditional reads fit inside five seconds even if one sees a stale build.
-const MEMBER_POLL_MS = 1_500;
+// A conditional answer schedules the refresh that the next poll observes.
+const MEMBER_POLL_MS = 1_000;
 function memberBoard() {
   const { view, signInRequired } = readTeamAuthority();
   return !signInRequired && view?.mode === "team" && view.me?.role === "member";

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { accountWeeklyLeft, WeeklyMeter, weeklyLeftAria, weeklyLeftHint } from "@/components/accountWeekly";
 import { ultraRowOf, useCodexTierOffer } from "@/components/codexTierOffer";
 import { ReasoningControls, type SpeedChoice } from "@/components/ReasoningControls";
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { engineTintOf } from "@/components/utils";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -130,8 +131,10 @@ export const CATALOG_REFRESH_EVENT = "llv:launch-accounts-refresh";
     answers, and null forever if it never does (the selector simply stays out
     of the way, exactly as the board draft has always behaved). */
 export function useLaunchAccountCatalog(): LaunchAccountCatalog | null {
+  const withheld = useOwnerReadsWithheld();
   const [catalog, setCatalog] = useState<LaunchAccountCatalog | null>(null);
   useEffect(() => {
+    if (withheld) return;
     let cancelled = false;
     const read = () => {
       void fetch("/api/accounts")
@@ -147,8 +150,8 @@ export function useLaunchAccountCatalog(): LaunchAccountCatalog | null {
       cancelled = true;
       window.removeEventListener(CATALOG_REFRESH_EVENT, read);
     };
-  }, []);
-  return catalog;
+  }, [withheld]);
+  return withheld ? null : catalog;
 }
 
 /**

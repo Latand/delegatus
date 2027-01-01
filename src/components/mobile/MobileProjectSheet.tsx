@@ -1,5 +1,6 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { Archive, Check, ChevronRight, Crown, Folder, FolderPlus, Hand, Layers, Loader2, MessageSquarePlus, MoreHorizontal, TriangleAlert, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
@@ -177,6 +178,7 @@ export function MobileProjectSheet({
   projectCwds,
   system,
 }: MobileProjectSheetProps) {
+  const ownerReads = !useOwnerReadsWithheld();
   const { t } = useLocale();
   /* The Legatus screen stands where the Overview is drawn; while it is up, Overview is not the page. */
   const overviewShown = selected === OVERVIEW && !system?.legatusSelected;
@@ -371,7 +373,7 @@ export function MobileProjectSheet({
       title={t("mobile2.projects.title")}
       onClose={onClose}
       tall
-      footer={<div data-project-footer="" className="-mx-4 -mb-1.5 -mt-2.5 min-w-0 flex-1"><ResourcesFooter /></div>}
+      footer={<div data-project-footer="" className="-mx-4 -mb-1.5 -mt-2.5 min-w-0 flex-1">{ownerReads && <ResourcesFooter />}</div>}
     >
       <ProjectRows>
         {workspace && counts ? (

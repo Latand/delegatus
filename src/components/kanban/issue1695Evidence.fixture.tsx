@@ -3799,7 +3799,7 @@ class StreamEventSource extends QuietEventSource {
       // The real runtime route sends a named heartbeat every 15 seconds while
       // quiet. A slow CPU-throttled mount can outlast the client's 20-second
       // watchdog before the driver starts streaming its measured events.
-      if (PROJECT_DERIVATION) this.heartbeatTimer = window.setInterval(() => {
+      if (PROJECT_DERIVATION || liveBoard) this.heartbeatTimer = window.setInterval(() => {
         for (const listener of this.heartbeats) listener({ data: "{}" });
       }, 15_000);
     }

@@ -202,7 +202,7 @@ test("the live timer follows the reader, coalesces slow member reads and restore
   expect([catalogReads, healthReads]).toEqual([1, 1]);
 
   reader("member");
-  expect(period).toBe(1500);
+  expect(period).toBe(1000);
   const memberTick = tick!;
   const pending = Promise.withResolvers<Response>();
   const started = Promise.withResolvers<void>();

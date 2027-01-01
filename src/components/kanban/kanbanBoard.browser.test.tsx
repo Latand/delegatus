@@ -59279,7 +59279,10 @@ describe("live workspace board", () => {
     };
     try {
       api = await start();
-      const [writer, reader] = await Promise.all([open(owner), open(member)]);
+      // Prime the plain summary before the owner's first board-protocol read.
+      const reader = await open(member);
+      const writer = await open(owner);
+      const started = performance.now();
       const requests = (page: Page) => page.evaluate(() => (window as Board).liveBoard.requests);
       const nextRead = () => reader.waitForResponse(r => r.url().includes("/api/files?view=summary")
         && Boolean(r.request().headers()["if-none-match"]), { timeout: 5000 });
@@ -59323,10 +59326,18 @@ describe("live workspace board", () => {
       expect(unchanged.status()).toBe(304);
       expect(failures).toEqual([]);
       expect(await reader.locator(`.card[data-id="task:${foreign}"]`).count()).toBe(0);
-      const ownerOnly = /^\/api\/(streams|files\?view=storage-health|self-update\/events|view\/presence|attention(?:\?|$))/;
-      expect((await requests(reader)).filter(url => ownerOnly.test(url))).toEqual([]);
+      await reader.waitForTimeout(Math.max(0, 65_000 - (performance.now() - started)));
+      const { workspaceRouteDecision } = await import("@/lib/team/workspaceRoutes");
+      const ownerOnly = (request: string) => {
+        const url = new URL(request, server.base);
+        return url.pathname.startsWith("/api/") && (workspaceRouteDecision(url.pathname) === "owner"
+          || (url.pathname === "/api/files" && url.searchParams.get("view") === "storage-health"));
+      };
+      expect((await requests(reader)).filter(ownerOnly)).toEqual([]);
       const calls = await requests(writer);
-      for (const path of ["/api/files?view=storage-health", "/api/self-update/events", "/api/view/presence", "/api/attention?"]) {
+      for (const path of ["/api/files?view=storage-health", "/api/self-update/events", "/api/view/presence", "/api/attention?",
+        "/api/external-relay/conversations", "/api/accounts", "/api/account-project-bindings", "/api/resources", "/api/limits", "/api/telegram",
+        "/api/onboarding", "/api/telemetry", "/api/staging", "/api/operator/settings", "/api/voice-companion/settings"]) {
         expect(calls.some(url => url.startsWith(path)), path).toBe(true);
       }
     } finally {
