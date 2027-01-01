@@ -220,6 +220,15 @@ async function settle(root: Root, element: React.ReactElement, rounds = 4): Prom
   }
 }
 
+// MobileFocusView defers the reader until after the title bar paints.
+// Timer turns alone do not ensure React has committed that render.
+async function focusedPath(host: HTMLElement) {
+  const deadline = performance.now() + 4000;
+  const selector = '[data-testid="mobile-focused-pane"] [data-link-path]';
+  while (!host.querySelector(selector) && performance.now() < deadline) await Bun.sleep(5);
+  return host.querySelector(selector)?.getAttribute("data-link-path");
+}
+
 async function mount(files: FileEntry[]): Promise<{ host: HTMLElement; root: Root; rerender: (next: FileEntry[]) => Promise<void> }> {
   const host = dom.document.createElement("div");
   dom.document.body.append(host);
@@ -532,7 +541,7 @@ for (const timing of ["before", "after"] as const) {
     expect(seatPosts()).toHaveLength(1);
     expect(sheet(host)).toBeNull();
     expect(card(host).getAttribute("data-mobile2-seat-state")).toBe("live");
-    expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')?.getAttribute("data-link-path")).toBe("/other.jsonl");
+    expect(await focusedPath(host)).toBe("/other.jsonl");
   });
 }
 
@@ -540,7 +549,7 @@ test("a created seat hands the phone off from the sheet into the standard focus 
   const files = [conversation({}), orchestrator];
   const { host, root } = await mount(files);
   /* Default focus is the newer conversation, not the orchestrator. */
-  expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')!.getAttribute("data-link-path")).toBe("/other.jsonl");
+  expect(await focusedPath(host)).toBe("/other.jsonl");
 
   flushSync(() => openButton(host).click());
   await settle(root, view(files), 2);
@@ -555,7 +564,7 @@ test("a created seat hands the phone off from the sheet into the standard focus 
   /* The sheet is gone and the phone is IN the conversation — the standard
      mobile surface, not a second chat inside the sheet. */
   expect(sheet(host)).toBeNull();
-  expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')!.getAttribute("data-link-path")).toBe("/orchestrator.jsonl");
+  expect(await focusedPath(host)).toBe("/orchestrator.jsonl");
   expect(host.querySelector('[data-testid="bounded-mobile-composer"]')).not.toBeNull();
   expect(card(host).getAttribute("data-mobile2-seat-state")).toBe("live");
   expect(card(host).getAttribute("data-mobile2-seat-tap")).toBe("conversation");
@@ -571,12 +580,12 @@ test("tapping a live seat opens its conversation in the standard conversation sc
   const { host, root } = await mount(files);
   expect(card(host).getAttribute("data-mobile2-seat-state")).toBe("live");
   expect(card(host).getAttribute("data-mobile2-seat-shape")).toBe("seat");
-  expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')!.getAttribute("data-link-path")).toBe("/other.jsonl");
+  expect(await focusedPath(host)).toBe("/other.jsonl");
 
   flushSync(() => openButton(host).click());
   await settle(root, view(files), 2);
   expect(sheet(host)).toBeNull();
-  expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')!.getAttribute("data-link-path")).toBe("/orchestrator.jsonl");
+  expect(await focusedPath(host)).toBe("/orchestrator.jsonl");
   expect(host.querySelector('[data-testid="bounded-mobile-composer"]')).not.toBeNull();
 });
 

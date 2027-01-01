@@ -317,7 +317,9 @@ test("conditional reads share a deferred refresh and recheck access before using
   const poll = new Request(url, { headers: { "if-none-match": first.headers.get("etag")! } });
   const queued: Array<() => Promise<void>> = [];
   const read = () => respond(poll, scope, work => queued.push(work));
-  expect((await read()).status).toBe(304);
+  const held = read();
+  expect(reads).toBe(1);
+  expect((await held).status).toBe(304);
   const refreshing = queued.shift()!();
   expect((await read()).status).toBe(304);
   await queued.shift()!();
