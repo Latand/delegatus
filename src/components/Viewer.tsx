@@ -348,7 +348,7 @@ function ViewerApp() {
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
   /* Crown/create curation (server-durable): the optimistic client seam plus
      the overlay entries for projects created before the next catalog poll. */
-  const { crownedProjects, toggleCrown, createProject, createdCatalog } = useProjectCuration(serverCrownedProjects, polledProjectCatalog);
+  const { crownedProjects, toggleCrown, createProject, createdCatalog } = useProjectCuration(serverCrownedProjects, polledProjectCatalog, projectAliases);
   const projectCatalog = useMemo(
     () => (createdCatalog.length ? [...polledProjectCatalog, ...createdCatalog] : polledProjectCatalog),
     [polledProjectCatalog, createdCatalog],

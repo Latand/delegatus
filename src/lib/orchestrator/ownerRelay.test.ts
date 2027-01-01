@@ -907,13 +907,14 @@ for (const cloudTarget of [false, true]) for (const pairedProject of ["project-b
   }, 20000);
 }
 
-async function requesterRun(sender: ReturnType<typeof actor>) {
+async function requesterRun(sender: ReturnType<typeof actor>, project: string | null = "project-b") {
+  const { storedRequesterEntry } = await import("@/lib/externalRelay/trustedRequesters");
   ownerRun(sender);
   const addedAt = "2026-10-01T00:00:00.000Z";
-  const entry = { id: "requester", kind: "requester" as const, key: "u1", project: "project-b",
+  const entry = { id: "requester", kind: "requester" as const, key: "u1", project,
     label: "Trusted person", addedAt, source: "board" as const };
   updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, targets: relay.targets.map(target => ({
-    ...target, ownerTier: undefined, project: entry.project, requesters: { revision: 1, entries: [entry] },
+    ...target, ownerTier: undefined, project, requesters: { revision: 1, entries: [storedRequesterEntry(entry)] },
   })) })) }));
   const deadlineAt = Date.now() + 60_000;
   const runDir = await fs.promises.mkdtemp(path.join(root, "requester-lease-"));
@@ -931,6 +932,27 @@ function revokeRequester() {
     ...target, requesters: { revision: 2, entries: [] },
   })) })) }));
 }
+
+test("a projectless requester cannot send to any local or linked seat or decide an owner form", async () => {
+  const { linkedRelayCaller } = await import("./relay");
+  const sender = actor();
+  await requesterRun(sender, null);
+  expect(liveOwnerRelayConversation(sender.id)).toBe(true);
+  const { service } = toolsFor(sender);
+  for (const project of ["project-a", "project-b"]) {
+    const seat = actor(project);
+    const args = { ...relayArgs(`unassigned-${project}`), project };
+    expect(await service.callTool("send_message_to_orchestrator", args)).toMatchObject({ ok: false, code: "orchestrator_relay_refused" });
+    expect((await orchestratorPOST(request(sender.capability, {
+      ...args, conversationId: seat.id, clientMessageId: args.clientRequestId,
+    }))).status).toBe(403);
+    expect(linkedRelayCaller(sender.id, project, args.text)).toBeNull();
+  }
+  expect(await service.callTool("legatus_decide", {
+    clientRequestId: "unassigned-form", reviewId: `pr_${"a".repeat(32)}`, skip: true,
+  })).toMatchObject({ ok: false, code: "legatus_seat_required" });
+  expect(delivered).toEqual([]);
+});
 
 test("trusted requester handoffs are delivered to the granted project on the MCP and HTTP paths", async () => {
   const sender = actor(); const own = actor("project-b"); const other = actor("project-a");

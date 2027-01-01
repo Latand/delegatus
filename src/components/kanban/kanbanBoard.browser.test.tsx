@@ -56419,7 +56419,7 @@ describe("relay requester enrolment on the board", () => {
               },
             });
           }, lang);
-          const project = "Workshop";
+          const project = width === 1000 ? "Workshop" : null;
           const label = lang === "uk" ? "Рецензент збірки" : "Build reviewer";
           const scope = { relay: "fixture-relay", target: "fixture-clone" };
           const target = { id: scope.target, name: "Workshop clone", answered_by: "install", fallback: "none",
@@ -56442,7 +56442,8 @@ describe("relay requester enrolment on the board", () => {
               operation: { action: "confirm", ...scope, entryId: "fixture-proposed" }, targetName: target.name, project, label,
               status: "candidate", candidate: { name: "Demo participant", chatTitle: "Workshop group", at } });
             if (req.method() === "POST") {
-              const { confirmed, operation } = req.postDataJSON();
+              const { confirmed, operation, project: submitted } = req.postDataJSON();
+              expect(submitted).toBe(project);
               expect(confirmed).toBe(true);
               if (operation.action === "start_enrolment") {
                 expect(operation.label).toBe(label);
@@ -56522,10 +56523,22 @@ describe("relay requester enrolment on the board", () => {
           await frame("2-code");
           status = "candidate";
           await panel.getByText("Demo participant", { exact: false }).waitFor();
+          const pending = panel.locator('[data-requester-pending="candidate"]');
+          const pendingText = await pending.innerText();
           await frame("3-candidate");
           await panel.getByRole("button", { name: action("confirm") }).click();
           await panel.getByText(translate(lang, "externalRelay.requesters.reach"), { exact: true }).waitFor();
           expect(await panel.getByRole("alertdialog").locator("[data-requester-candidate]").textContent()).toContain("Demo participant · Workshop group");
+          if (project === null) {
+            const confirmation = panel.getByRole("alertdialog");
+            await confirmation.getByText(translate(lang, "externalRelay.requesters.unassigned"), { exact: false }).waitFor();
+            expect(await panel.locator("[data-requester-time]").count()).toBe(1);
+            expect(await panel.getByText(translate(lang, "externalRelay.requesters.verify"), { exact: true }).count()).toBe(1);
+            await frame("confirm-without-project");
+            await confirmation.getByRole("button", { name: translate(lang, "common.cancel") }).click();
+            expect(await pending.innerText()).toBe(pendingText);
+            await panel.getByRole("button", { name: action("confirm") }).click();
+          }
           await panel.getByRole("alertdialog").getByRole("button", { name: action("confirm") }).click();
           await panel.getByText(label, { exact: true }).waitFor();
           await frame("4-entries");
@@ -56558,7 +56571,7 @@ describe("relay requester enrolment on the board", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
-      expect(readings).toHaveLength(84);
+      expect(readings).toHaveLength(84 + 8);
     } finally {
       await browser.close();
       server.stop();
@@ -59366,4 +59379,110 @@ describe("agent attention while writing", () => {
       }
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
+});
+
+describe("project removal", () => {
+  browserTest("a created project without conversations, two conversations and a failed catalog request", async () => {
+    const { createManualProject, projectCurationSnapshot } = await import("@/lib/projects/curation");
+    const { GET } = await import("@/app/api/conversations/route");
+    const { POST } = await import("@/app/api/log/project-delete/route");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "garden-"));
+    const created = createManualProject("Garden", root);
+    if (!created.ok) throw new Error(created.code);
+    const { project, displayName } = created.entry;
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "project-removal");
+    fs.mkdirSync(out, { recursive: true });
+    const files = [1, 2].map(n => ({
+      project, projectName: displayName, path: `/sessions/garden-${n}.jsonl`, title: `Garden ${n}`,
+      root: "claude-projects", engine: "claude", kind: "session", fmt: "claude", parent: null,
+      activity: "idle", proc: null, mtime: 1_780_000_000, size: 128,
+    }));
+    const listed = () => projectCurationSnapshot().manualProjects.some(row => row.project === project);
+    const longName = "W".repeat(80);
+    let name = displayName;
+    let fail = false;
+    let items = files;
+    const server = await serveEvidenceFixture(path.join(root, "assets"), undefined, {
+      "/api/files": () => Response.json({ files: items, pipelines: [], tasks: [], flows: [], workflows: [],
+        projectCatalog: listed() ? [{ project, displayName: name, registered: true, projectRoot: "/work/garden", conversations: items.length, smt: 1_780_000_000 }] : [],
+        projectCwds: { [project]: "/work/garden" }, systemHealth: {} }),
+      "/api/log/project-delete": (request: Request) => POST(new NextRequest(request)),
+      "/api/tasks": { tasks: [] },
+      "/api/orchestrator/seat": { seat: null, previous: [], pending: null, all: { conversationIds: [], paths: [] } },
+      "/api/conversations": (request: Request) => fail ? new Response(null, { status: 503 })
+        : items.length ? Response.json({ revision: "fixture", items, nextCursor: null, total: items.length })
+        : GET(new NextRequest(request)),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const width of [1280, 835, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        for (const state of ["empty", "conversations", "unavailable", "long", ...(width === 390 ? [] : ["header"])]) {
+          if (!listed()) expect(createManualProject("Garden", root).ok).toBe(true);
+          fail = state === "unavailable";
+          const header = state === "header";
+          name = state === "long" || header ? longName : displayName;
+          items = state === "empty" || name === longName ? [] : files;
+          const phone = width === 390;
+          const tag = `${width}-${theme}-${lang}-${state}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=project-names#p=${project}`,
+            { width, height: 844 }, theme, lang, "reduce", phone, 1, new Date("2026-10-01T00:00:00Z"));
+          try {
+            if (header) {
+              await openBoardMenu(page, "project");
+              await page.locator("[data-project-delete]").click();
+            } else if (phone) {
+              await page.locator("[data-mobile2-open='projects']").first().click();
+              await page.locator(`[data-mobile2-project-menu='${project}']`).click();
+            } else {
+              await page.locator(`[data-rail-row='${project}']`).hover();
+              await page.locator(`[data-rail-row-menu='${project}']`).click();
+            }
+            if (!header) await page.locator("[data-row-menu-item='delete']").click();
+            const panel = header ? page.locator("[data-bar-more-menu]") : page.locator("[data-row-menu-page='delete']");
+            const ready = panel.locator("[data-row-menu-confirm='delete']:enabled");
+            const error = panel.locator("[data-row-menu-error]");
+            await ready.or(error).first().waitFor();
+            await page.evaluate(() => document.fonts.ready);
+            if (name === longName) {
+              const question = panel.locator(header ? "strong" : "[data-row-menu-question]");
+              expect(await question.textContent()).toContain(longName);
+              const bounds = await panel.boundingBox();
+              const text = await question.evaluate(element => {
+                const range = document.createRange();
+                range.selectNodeContents(element);
+                return range.getBoundingClientRect().toJSON();
+              });
+              if (!bounds || text.left < bounds.x || text.right > bounds.x + bounds.width ||
+                  text.top < bounds.y || text.bottom > bounds.y + bounds.height) failures.push(tag + " question overflows");
+            }
+            const frame = header ? panel : phone ? page.locator("[data-mobile2-sheet='projects']") : page.locator("[data-row-menu]");
+            await frame.screenshot({ path: path.join(out, tag + ".png"), animations: "disabled" });
+            if (fail) {
+              expect(await error.innerText()).toContain(translate(lang, "trash.projectLoadFailed"));
+              const retry = panel.locator("[data-project-retry]");
+              if (await retry.count()) {
+                fail = false;
+                await retry.click();
+                await ready.waitFor();
+              } else failures.push(tag + " missing retry");
+            } else if (!(await ready.count())) failures.push(tag + " " + await panel.innerText());
+            else {
+              expect(await panel.innerText()).toContain(translate(lang, "trash.folderStays"));
+              if (state === "empty") {
+                const done = page.waitForResponse(response => response.url().endsWith("/api/log/project-delete"));
+                await ready.click();
+                expect((await done).status()).toBe(200);
+                expect(listed()).toBe(false);
+                await page.waitForFunction(() => location.hash === "");
+                if (!phone) await page.locator(`[data-rail-row='${project}']`).waitFor({ state: "detached" });
+              }
+            }
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(root, { recursive: true, force: true }); }
+  }, 240_000);
 });

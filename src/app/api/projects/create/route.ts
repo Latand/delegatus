@@ -12,7 +12,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { isWorkspaceId, MEMBER_REQUIRED_CODE } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { requestWorkspaceScope } from "@/lib/team/workspaceRoute";
-import { knownProjectRows, placeCreatedProject } from "@/lib/team/workspaces";
+import { knownProjectRows, placeCreatedProject, workspaceDirectory } from "@/lib/team/workspaces";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -116,10 +116,33 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const store = existingTeamStore();
   let result: ReturnType<typeof createProjectByName>;
   if (root.trim()) {
-    result = createManualProject(name, root, existing, {
+    const bind = () => createManualProject(name, root, existing, {
       createMissingRoot: record?.createRoot === true,
       allowedRoots,
+      admitPlacement(project) {
+        if (!store) return workspaceId === null;
+        const held = workspaceDirectory(store, { resolve }).workspaceOf(project);
+        if (held !== null) return held === workspaceId;
+        if (workspaceId === null) return true;
+        const actor = scope && store.member(scope.memberId);
+        if (!actor) return false;
+        placeCreatedProject(store, actor, project, workspaceId, { resolve });
+        return true;
+      },
     });
+    // Serialize the placement check with moves. Roll back any new placement
+    // when the registration cannot be written.
+    if (store) {
+      try {
+        result = store.transaction(() => {
+          const created = bind();
+          if (!created.ok && created.code === "STORE_ERROR") throw new Error("project registration failed");
+          return created;
+        });
+      } catch {
+        return NextResponse.json({ error: "STORE_ERROR" }, { status: 500, headers });
+      }
+    } else result = bind();
   } else {
     for (const row of store?.workspaceProjectRows() ?? []) existing.add(resolve(row.project));
     result = createProjectByName(name, {
@@ -131,13 +154,14 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     });
   }
   if (!result.ok) {
+    if (result.code === "WORKSPACE_CONFLICT") return refused();
     const { ok: _ok, code, ...details } = result;
     return NextResponse.json(
       { error: code, ...details },
       { status: FAILURE_STATUS[code] ?? 500, headers },
     );
   }
-  if (workspaceId !== null) {
+  if (workspaceId !== null && !root.trim()) {
     /* Only another process can revoke the role this late. The project then stays
        Unassigned and visible to the owner: nothing is rolled back. */
     const actor = scope ? store?.member(scope.memberId) : null;
