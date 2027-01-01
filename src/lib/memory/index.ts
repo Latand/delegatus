@@ -1,3 +1,4 @@
+import { attributeTurn, usefulness, type OutcomeTurn } from "./outcomes";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { performanceSpans } from "@/lib/performanceSpans";
@@ -67,6 +68,7 @@ function displayPath(filename: string): string {
 
 const legatusOpen = `channel='search' AND outcome='opened' AND substr(request_id,1,8)='legatus:' AND substr(request_id,73,1)=':'`;
 const memoryIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS memory_turn_offers ON memory_offers(conversation_id, request_id, channel)`,
   `CREATE INDEX IF NOT EXISTS memory_legatus_open ON memory_offers(conversation_id, memory_id, substr(request_id,9,64)) WHERE ${legatusOpen}`,
   `CREATE INDEX IF NOT EXISTS memory_entries_source ON memory_entries(engine, sourceKind, sourcePath)`,
   `CREATE INDEX IF NOT EXISTS memory_entries_kind ON memory_entries(engine, kind)`,
@@ -140,6 +142,7 @@ export class MemoryIndex {
 
   private removeSource(filename: string) {
     const db = this.database();
+    db.query("DELETE FROM memory_ranges WHERE source = ?").run(filename);
     db.query("DELETE FROM memory_fts WHERE id IN (SELECT id FROM memory_entries WHERE sourcePath = ?)").run(filename);
     db.query("DELETE FROM memory_entries WHERE sourcePath = ?").run(filename);
     db.query("DELETE FROM memory_files WHERE path = ?").run(filename);
@@ -171,6 +174,15 @@ export class MemoryIndex {
           memory_id TEXT NOT NULL, request_id TEXT NOT NULL, conversation_id TEXT,
           at TEXT NOT NULL, channel TEXT NOT NULL, score REAL, outcome TEXT, outcome_at TEXT,
           PRIMARY KEY (memory_id, request_id)
+        );
+        CREATE TABLE IF NOT EXISTS memory_ranges (
+          source TEXT, first_line INTEGER, last_line INTEGER, memory_id TEXT, basename TEXT,
+          PRIMARY KEY(source, first_line, memory_id), UNIQUE(basename, source, first_line, memory_id)
+        );
+        CREATE TABLE IF NOT EXISTS memory_event_claims (event_key TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS memory_signals (
+          memory_id TEXT, conversation TEXT, request TEXT, signal TEXT,
+          PRIMARY KEY(memory_id, conversation, request, signal)
         );
         CREATE TABLE IF NOT EXISTS memory_terminal_deliveries (
           id TEXT PRIMARY KEY, conversation TEXT, digest TEXT, origin TEXT, request TEXT, transcript TEXT, offset INTEGER
@@ -234,7 +246,7 @@ export class MemoryIndex {
         }
         const { identity, previous } = performanceSpans.sync("memory.refresh", () => ({
           identity: JSON.stringify([stat.size, stat.mtimeMs, stat.ctimeMs, source.project, source.sourceKind, source.engine, source.loadedByDefault,
-            ["codex_memory", "codex_summary", "rollout_summary"].includes(source.sourceKind) ? nativeResolution : null]),
+            ["codex_memory", "codex_summary", "rollout_summary"].includes(source.sourceKind) ? nativeResolution : null, "line-ranges-v1"]),
           previous: db.query<{ identity: string }, [string]>("SELECT identity FROM memory_files WHERE path = ?").get(source.path),
         }));
         if (previous?.identity === identity) { result.filesSkipped++; continue; }
@@ -244,6 +256,7 @@ export class MemoryIndex {
         result.filesRead++;
         const entries = performanceSpans.sync("memory.refresh", () =>
           [...new Map(parseMemory(source, content).map(entry => [entry.anchor, entry])).values()]);
+        const lineCount = content.split("\n").length;
         await write(() => performanceSpans.sync("memory.refresh", () => db.transaction(() => {
           this.removeSource(source.path);
           for (const entry of entries) {
@@ -255,6 +268,7 @@ export class MemoryIndex {
             if (source.sourceKind === "claude_index" && source.loadedByDefault === false) flags.push("deferred_index");
             const date = entry.writtenAt ? Date.parse(entry.writtenAt) : NaN;
             db.query("INSERT INTO memory_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(id, source.engine, entry.kind, entry.project ? "project" : "global", entry.project ? canonicalProject(entry.project) : null, source.path, source.sourceKind, title, summary, body, Number.isFinite(date) ? new Date(date).toISOString() : stat.mtime.toISOString(), JSON.stringify(flags));
+            db.query("INSERT INTO memory_ranges VALUES (?, ?, ?, ?, ?)").run(source.path, entry.firstLine ?? 1, entry.lastLine ?? lineCount, id, path.basename(source.path));
             const searchableBody = entry.keywords ? clean(entry.body + "\n" + entry.keywords, 2048) : body;
             db.query("INSERT INTO memory_fts VALUES (?, ?, ?, ?)").run(id, title, summary, searchableBody);
           }
@@ -376,7 +390,6 @@ export class MemoryIndex {
     const recordOpened = () => {
       const at = new Date().toISOString();
       db.query("INSERT OR IGNORE INTO memory_offers VALUES (?, ?, ?, ?, 'search', NULL, 'opened', ?)").run(resolvedId, ledgerKey, conversationId, at, at);
-      db.query("UPDATE memory_offers SET outcome = 'opened', outcome_at = ? WHERE memory_id = ? AND conversation_id = ? AND channel = 'inject' AND outcome IS NULL").run(at, resolvedId, conversationId);
     };
     const opened = { ...item, sourcePath: displayPath(item.sourcePath), flags: parseSqliteJson(item.flags, this.database()) as string[] };
     const citationRequiresWholeBody = reader === "legatus" && item.sourceKind === "role_rule";
@@ -942,46 +955,12 @@ export class MemoryIndex {
       .all(conversation).map(row => row.request);
   }
 
-  recordCitations(conversation: string, assistantText: string) {
-    this.hookDatabase(db => {
-      const block = assistantText.match(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/)?.[0];
-      if (!block) return;
-      const citations = [...block.matchAll(/^([^<>\n]+?):(\d+)(?:-(\d+))?\|note=/gm)];
-      const pending = db.query<MemoryItem, [string]>(`SELECT DISTINCT e.* FROM memory_entries e JOIN memory_offers o ON o.memory_id = e.id
-        WHERE o.conversation_id = ? AND o.channel = 'inject' AND (o.outcome IS NULL OR o.outcome != 'cited')`).all(conversation);
-      const sources = new Map<string, { lines: number; bullets: Map<string, Array<[number, number]>> } | null>();
-      const deadline = performance.now() + 50;
-      for (const memory of pending) {
-        // Outcomes are optional: never spend an operator's hook budget replaying
-        // old citations. Already cited offers were removed by the query above.
-        if (performance.now() > deadline) break;
-        const matches = citations.filter(c => memory.sourcePath === c[1] || memory.sourcePath.endsWith("/" + c[1]));
-        if (!matches.length) continue;
-        if (!sources.has(memory.sourcePath)) {
-          let source: { lines: number; bullets: Map<string, Array<[number, number]>> } | null = null;
-          try {
-            if (fsSync.statSync(memory.sourcePath).size <= 4 * 1024 * 1024) {
-              const lines = fsSync.readFileSync(memory.sourcePath, "utf8").split("\n");
-              const bullets = new Map<string, Array<[number, number]>>();
-              for (let i = 0; i < lines.length; i++) {
-                if (!/^[-*] /.test(lines[i])) continue;
-                const key = byteBound(hardenedRedact(lines[i].slice(2)), 400);
-                let last = i;
-                while (last + 1 < lines.length && /^\s+\S/.test(lines[last + 1])) last++;
-                bullets.set(key, [...(bullets.get(key) ?? []), [i + 1, last + 1]]);
-              }
-              source = { lines: lines.length, bullets };
-            }
-          } catch { /* a stale or unavailable source has no cheap citation proof */ }
-          sources.set(memory.sourcePath, source);
-        }
-        const source = sources.get(memory.sourcePath);
-        if (!source) continue;
-        const ranges = memory.sourceKind === "claude_memory" ? [[1, source.lines]] : source.bullets.get(memory.summary.split("\n")[0]) ?? [];
-        if (!ranges.some(([first, last]) => matches.some(c => Number(c[2]) <= last && Number(c[3] ?? c[2]) >= first))) continue;
-        db.query("UPDATE memory_offers SET outcome = 'cited', outcome_at = ? WHERE conversation_id = ? AND memory_id = ? AND channel = 'inject'").run(new Date().toISOString(), conversation, memory.id);
-      }
-    });
+  recordTurn(turn: OutcomeTurn) {
+    this.hookDatabase(db => db.transaction(() => attributeTurn(db, turn))());
+  }
+
+  usefulness(id: string) {
+    return usefulness(this.database(), id);
   }
 
   close() { this.db?.close(); this.db = undefined; }

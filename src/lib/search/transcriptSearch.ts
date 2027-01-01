@@ -398,6 +398,11 @@ function openWriterDatabase(): Database {
       );
     `);
     migrateSearchSchema(db);
+    // Coalesce changed journals for local outcome attribution. An older
+    // helper can acknowledge only the exact revision it inspected.
+    db.exec(`CREATE TABLE IF NOT EXISTS transcript_memory_pending (
+      revision INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL, from_byte INTEGER NOT NULL
+    )`);
     db.exec(`CREATE TABLE IF NOT EXISTS transcript_checkpoints (
       path TEXT PRIMARY KEY REFERENCES transcript_files(path) ON DELETE CASCADE,
       identity TEXT NOT NULL,
@@ -948,6 +953,7 @@ function removeTranscript(db: Database, pathname: string): void {
   db.query("DELETE FROM transcript_messages_fts WHERE rowid IN (SELECT id FROM transcript_messages WHERE transcript_path = ?)")
     .run(pathname);
   db.query("DELETE FROM transcript_messages WHERE transcript_path = ?").run(pathname);
+  db.query("DELETE FROM transcript_memory_pending WHERE path = ?").run(pathname);
   db.query("DELETE FROM transcript_files WHERE path = ?").run(pathname);
 }
 
@@ -997,7 +1003,7 @@ export async function indexTranscriptSources(
         // engine changes and same-size rewrites rebuild from byte zero.
         const incremental = !!(checkpoint && current && source.size > current.size && current.engine === source.engine);
         const cursor: TranscriptCheckpoint = incremental ? checkpoint! : { byteOffset: 0, lineNumber: 1, messageIndex: 0, recent: [] };
-        const startMessageIndex = cursor.messageIndex;
+        const startMessageIndex = cursor.messageIndex, startByte = cursor.byteOffset;
         const readMessages = options.readMessages ?? ((input: TranscriptIndexSource) => readTranscriptMessages(input, file!, cursor));
         performanceSpans.sync("transcript.index", () => {
           filesRead += 1;
@@ -1070,6 +1076,11 @@ export async function indexTranscriptSources(
           db.query("DELETE FROM transcript_messages WHERE transcript_path = ? AND message_index >= ?").run(source.path, messageIndex);
           db.query("UPDATE transcript_search_sequence SET last_id = ? WHERE singleton = 1").run(lastId);
           db.query("UPDATE transcript_files SET messages_count = ? WHERE path = ?").run(messageIndex, source.path);
+          if (file && (source.engine === "codex" || source.engine === "claude")) {
+            db.query(`INSERT INTO transcript_memory_pending(path, from_byte) VALUES (?, ?)
+              ON CONFLICT(path) DO UPDATE SET revision=excluded.revision,
+                from_byte=min(transcript_memory_pending.from_byte, excluded.from_byte)`).run(source.path, startByte);
+          }
           db.exec("COMMIT");
           messagesIndexed += messageIndex - startMessageIndex;
         });
@@ -1867,4 +1878,36 @@ export function searchTranscripts(options: TranscriptSearchOptions): TranscriptS
   } finally {
     steps.return(undefined as never);
   }
+}
+
+/** Called only in the leased memory helper, after source refresh. No read
+ * transaction spans journal parsing or a write to the memory ledger. */
+export function consumeMemoryJournals(visit: (file: string, engine: "claude" | "codex", size: number, fromByte: number) => void) {
+  const filename = statePath("transcript-search.sqlite");
+  if (!fs.existsSync(filename)) return;
+  const Database = sqliteDatabase();
+  const db = observeSqlite(new Database(filename, { strict: true }), "transcript-search");
+  try {
+    db.exec("PRAGMA busy_timeout = 250");
+    if (!db.query("SELECT 1 FROM sqlite_master WHERE name='transcript_memory_pending'").get()) return;
+    const pending = db.query<{ revision: number; from_byte: number; path: string; engine: "claude" | "codex"; size: number }, []>(`
+      SELECT p.revision,p.from_byte,p.path,f.engine,f.size FROM transcript_memory_pending p
+      JOIN transcript_files f ON f.path=p.path ORDER BY p.revision LIMIT 64`).all();
+    const deadline = performance.now() + 5000;
+    let failed = false;
+    for (const row of pending) {
+      if (performance.now() > deadline) break;
+      try { visit(row.path, row.engine, row.size, row.from_byte); }
+      catch {
+        // Preserve the failed revision for retry behind its peers. Keep
+        // paths and exception text out of the helper response.
+        failed = true;
+        db.query(`INSERT OR REPLACE INTO transcript_memory_pending(path, from_byte)
+          SELECT path, from_byte FROM transcript_memory_pending WHERE revision=? AND path=?`).run(row.revision, row.path);
+        continue;
+      }
+      db.query("DELETE FROM transcript_memory_pending WHERE revision=? AND path=?").run(row.revision, row.path);
+    }
+    if (failed) throw Error("memory outcome attribution deferred");
+  } finally { db.close(); }
 }

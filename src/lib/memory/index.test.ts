@@ -712,7 +712,7 @@ test("a contended derivative never holds hook claims or ledger writes behind SQL
     for (const run of [
       () => index.claimHook("locked-conversation", "new-turn"),
       () => index.recordInjection(candidates, "new-turn", "locked-conversation"),
-      () => index.recordCitations("locked-conversation", "<oai-mem-citation>\nlocked.md:3-3|note=[widget rule]\n</oai-mem-citation>"),
+      () => index.recordTurn({ conversation: "locked-conversation", request: "original-turn", engine: "codex", replies: ["<oai-mem-citation>\nlocked.md:3-3|note=[widget rule]\n</oai-mem-citation>"] }),
     ]) {
       busyTimeouts.length = 0;
       expect(run).toThrow();
@@ -763,10 +763,13 @@ test("injection candidates deduplicate both engines and exclude foreign projects
     expect(index.offers(candidates[0].id)).toMatchObject([{ channel: "inject", score: .8 }]);
     expect((await index.injectionCandidates("widget", "project-a", "codex", "conversation-fixture"))).toEqual([]);
     (await index.open(candidates[0].id, "open-fixture", "conversation-fixture"));
+    expect(index.offers(candidates[0].id).find(offer => offer.channel === "inject")!.outcome).toBeNull();
+    const turn = { conversation: "conversation-fixture", request: "turn-fixture", engine: "codex" as const };
+    index.recordTurn({ ...turn, searches: [{ id: candidates[0].id, request: "open-fixture" }], replies: [] });
     expect(index.offers(candidates[0].id).find(offer => offer.channel === "inject")!.outcome).toBe("opened");
-    index.recordCitations("conversation-fixture", `The identifier ${candidates[0].id} is available.`);
+    index.recordTurn({ ...turn, replies: [`The identifier ${candidates[0].id} is available.`] });
     expect(index.offers(candidates[0].id).find(offer => offer.channel === "inject")!.outcome).toBe("opened");
-    index.recordCitations("conversation-fixture", "<oai-mem-citation>\n<citation_entries>\ncross.md:7-8|note=[cache rule]\n</citation_entries>\n</oai-mem-citation>");
+    index.recordTurn({ ...turn, replies: ["<oai-mem-citation>\n<citation_entries>\ncross.md:7-8|note=[cache rule]\n</citation_entries>\n</oai-mem-citation>"] });
     expect(index.offers(candidates[0].id).find(offer => offer.channel === "inject")!.outcome).toBe("cited");
     expect(index.turnOffers("conversation-fixture").map(offer => offer.title).sort()).toEqual(["Widget cache"]);
   } finally { index.close(); }
@@ -794,7 +797,7 @@ test("both engines compete for thirty bounded candidate places", async () => {
     expect((await index.injectionCandidates("widget", "project-a", "claude", "candidate-fixture"))).toHaveLength(30);
   } finally { index.close(); }
 });
-test("citation accounting reads a large source once for a long offer ledger", async () => {
+test("citation accounting reuses indexed lines without reopening a large source for a long offer ledger", async () => {
   const index = functionalIndex();
   const source = fixture("bulk.md", "v1\n## User preferences\n" + Array.from({ length: 1000 }, (_, i) => `- Widget key${i} value${i} guard${i}.\n  ${(`filler${i} `).repeat(320)}\n`).join(""));
   try {
@@ -810,8 +813,9 @@ test("citation accounting reads a large source once for a long offer ledger", as
     const block = "<oai-mem-citation>\n<citation_entries>\nbulk.md:3-3|note=[widget rule]\n</citation_entries>\n</oai-mem-citation>";
     const read = spyOn(fs, "readFileSync");
     try {
-      index.recordCitations("bulk-conversation", block);
-      expect(read.mock.calls.filter(([filename]) => filename === source)).toHaveLength(1);
+      const offset = entries.findIndex(e => e.summary.startsWith("Widget key0 "));
+      index.recordTurn({ conversation: "bulk-conversation", request: `turn-${offset - offset % 15}`, engine: "codex", replies: [block] });
+      expect(read.mock.calls.filter(([filename]) => filename === source)).toHaveLength(0);
     } finally { read.mockRestore(); }
     const first = (await index.search({ query: "key0", limit: 1 })).items[0];
     expect(index.offers(first.id)[0].outcome).toBe("cited");

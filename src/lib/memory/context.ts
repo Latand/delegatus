@@ -6,7 +6,7 @@ import { claudeMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
 import { memoryIndex } from "./service";
 import { cleanEnvelope } from "./selection";
 
-interface MemoryTurn { role: string; text: string; citationText?: string }
+interface MemoryTurn { role: string; text: string }
 
 /** A bounded prefix for the opening request and the existing bounded tail reader. */
 export function memoryTurnContext(filename: string, engine: "claude" | "codex", latest: string, conversation?: string) {
@@ -46,11 +46,7 @@ export function memoryTurnContext(filename: string, engine: "claude" | "codex", 
     const recent: MemoryTurn[] = page.records.reverse().map(r => {
       // Keep the full envelope for selection.contextView to separate UI-owned
       // context from operator text without losing the supplied transcript ref.
-      const turn: MemoryTurn = { role: roleFor(r.role, r.text, r.sourceId, r.seq), text: r.text };
-      // The reader already bounds transcript work. Keep only a bounded tail
-      // for local outcome accounting, outside the serialized Jev context.
-      if (r.role === "assistant") Object.defineProperty(turn, "citationText", { value: (r.sourceText ?? r.text).slice(-16000), enumerable: false });
-      return turn;
+      return { role: roleFor(r.role, r.text, r.sourceId, r.seq), text: r.text };
     });
     if (recent.at(-1)?.role === "user" && cleanEnvelope(recent.at(-1)!.text) === cleanEnvelope(latest)) recent.pop();
     return opening ? [opening, ...recent.filter(r => r.text !== opening.text)] : recent;
