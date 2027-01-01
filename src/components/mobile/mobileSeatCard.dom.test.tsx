@@ -224,7 +224,17 @@ async function mount(files: FileEntry[]): Promise<{ host: HTMLElement; root: Roo
   dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
   roots.add(root);
-  flushSync(() => root.render(view(files)));
+  // The title commits first. Finish the deferred reader before the seat
+  // updates below can interrupt it with another synchronous render.
+  const globals = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const previous = globals.IS_REACT_ACT_ENVIRONMENT;
+  globals.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    await act(async () => { flushSync(() => root.render(view(files))); });
+  } finally {
+    if (previous === undefined) delete globals.IS_REACT_ACT_ENVIRONMENT;
+    else globals.IS_REACT_ACT_ENVIRONMENT = previous;
+  }
   await settle(root, view(files));
   return {
     host: host as unknown as HTMLElement,

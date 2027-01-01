@@ -361,7 +361,7 @@ export const SHOTS: ReadmeShot[] = [
     requiredText: ["Orchestrator", "workers ", "Reports", "Take the open harbor-api work", "it waits in Needs you with two related questions", "Retry policy for failed webhook deliveries", "Sent to Telegram"],
     /* A seat nothing hosts reads as finished, with the resume banner. */
     absentText: ["Decisions", "tmux", "Untitled task", "resume ·", "has not reported anything yet", "finished", "has finished its run"],
-    /* The demo seat's conversation is not in the agent registry, so the
+    /* The demo conversation has no launch profile naming a model, so the
        header has no model to size the context window by and would show a
        bare byte estimate; a real seat shows its share of the window. */
     /* The seat's resize grip straddles its bottom edge, half over the board
@@ -530,7 +530,7 @@ export function buildCaptureEnvironment(root: string, source = process.env): Nod
     LLV_ACCOUNT_QUOTA_DISABLED: "1",
     LLV_REAPER_ENABLED: "0",
     /* The seat-tick monitor sweeps once as the server boots and again every
-       few minutes. The demo seat's conversation is not in the agent registry,
+       few minutes. The demo seat has no live agent with a Viewer MCP grant,
        so every sweep reads its Viewer MCP as unverified and files the alarm
        card «Orchestrator seat cannot use its Viewer MCP» in Inbox. Whether a
        frame shows that card then depends on whether the first sweep, a few

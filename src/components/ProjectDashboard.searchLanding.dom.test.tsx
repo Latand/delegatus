@@ -4,8 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
 
 import { emptyStore } from "@/components/runtime/runtimeModel";
+import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
 import { translate } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
+import type { BoardProjectStateV1 } from "@/lib/view/types";
 
 /*
  * Issue #1054 review, HIGH — "find, open, continue" stopped at open.
@@ -65,20 +67,11 @@ let mobile = false;
   addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent() { return false; },
 });
 
-let boardRevision = 1;
-let boardPrefs: Record<string, unknown> = {};
+let board: BoardProjectStateV1;
 /** Every presentation write the board received — the assertion that the saved
     preference is never clobbered by a landing. */
 let presentationWrites: Array<"scheme" | "list" | null> = [];
 
-const emptyPrefs = () => ({
-  manual: [], hidden: [], expanded: [], favorites: [], foldedEngineChildIds: [],
-  expandedEngineTrayParentIds: [], viewMode: null, taskPanelOpen: false,
-});
-const boardState = () => ({
-  schemaVersion: 1, revision: boardRevision, updatedAt: new Date(0).toISOString(),
-  pathAliases: {}, explicitManual: [], prefs: { ...emptyPrefs(), ...boardPrefs },
-});
 const jsonResponse = (body: unknown) => ({
   ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body),
 });
@@ -105,19 +98,20 @@ const OVERRIDES: Record<string, unknown> = {
     if (url.startsWith("/api/board")) {
       if (init?.method === "PATCH") {
         const body = JSON.parse(String(init.body)) as {
-          patch?: Record<string, unknown>;
-          mutations?: Array<{ kind: string; viewMode?: "scheme" | "list" | null }>;
+          patch?: Partial<BoardProjectStateV1["prefs"]>;
+          mutations?: BoardMutationV1[];
         };
         for (const mutation of body.mutations ?? []) {
           if (mutation.kind === "set-presentation" && mutation.viewMode !== undefined) {
             presentationWrites.push(mutation.viewMode ?? null);
-            boardPrefs.viewMode = mutation.viewMode;
           }
         }
-        if (body.patch) boardPrefs = { ...boardPrefs, ...body.patch };
-        boardRevision += 1;
+        // Echo the reconciled roots too. Returning the old rows on every PATCH
+        // keeps the dashboard reconciling while the phone reader waits to render.
+        const next = applyBoardMutations(board, body.mutations ?? []);
+        board = { ...next, prefs: { ...next.prefs, ...body.patch }, revision: board.revision + 1 };
       }
-      return jsonResponse({ board: boardState() });
+      return jsonResponse({ board });
     }
     if (url.startsWith("/api/conversations")) return jsonResponse({ items: [], nextCursor: null });
     return jsonResponse({});
@@ -174,9 +168,12 @@ let roots: Root[] = [];
 beforeEach(() => {
   roots = [];
   mobile = false;
-  boardRevision = 1;
   /* The operator's saved face: «Список». */
-  boardPrefs = { viewMode: "list" };
+  board = {
+    schemaVersion: 1, revision: 1, updatedAt: new Date(0).toISOString(), pathAliases: {}, explicitManual: [],
+    prefs: { manual: [], hidden: [], expanded: [], favorites: [], foldedEngineChildIds: [],
+      expandedEngineTrayParentIds: [], viewMode: "list", taskPanelOpen: false, seenAt: {} },
+  };
   presentationWrites = [];
   dom.document.body.replaceChildren();
   dom.sessionStorage.clear();
@@ -221,6 +218,7 @@ test("desktop: a search landing opens the conversation with its composer on the 
   expect(listShown(host)).toBe(false);
   /* The durable preference was never rewritten — the override is view state. */
   expect(presentationWrites).toEqual([]);
+  expect(board.prefs.viewMode).toBe("list");
 });
 
 test("phone: the same landing renders the focused chat, not the catalog list", async () => {
@@ -235,6 +233,7 @@ test("phone: the same landing renders the focused chat, not the catalog list", a
   expect(await waitFor(() => composer(host) !== null)).toBe(true);
   expect(listShown(host)).toBe(false);
   expect(presentationWrites).toEqual([]);
+  expect(board.prefs.viewMode).toBe("list");
 });
 
 test("phone: a plain focus jump does NOT commandeer the view — only a resolver landing does", async () => {

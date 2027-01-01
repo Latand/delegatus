@@ -660,7 +660,9 @@ export async function seedDemoOrchestrator(layout: DemoLayout & { files: Record<
   const { ids, now, stateDir, files } = layout;
   const project = ids["harbor-api"];
   const file = files[ORCHESTRATOR_CONVERSATION]!;
-  const conversationId = `conversation_${demoSessionId("orchestrator-seat")}`;
+  // The seat opens by registry identity before the board lists its transcript.
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const { id: conversationId } = agentRegistry().ensureConversation("claude", file.path, "default");
   const designatedAt = iso(now - 51 * 60_000);
   const seat = {
     project,

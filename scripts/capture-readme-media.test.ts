@@ -149,7 +149,7 @@ test("normal README captures ignore an ambient TMPDIR nested under HOME", () => 
   }
 });
 
-test("the complete README capture seed finishes in a fresh process and private state", () => {
+test("the complete README capture seed finishes in a fresh process and private state", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "readme-seed-test-"));
   const env = buildCaptureEnvironment(root);
   for (const dir of [env.HOME!, env.TMPDIR!, env.XDG_CONFIG_HOME!, env.LLV_STATE_DIR!]) fs.mkdirSync(dir, { recursive: true });
@@ -163,6 +163,13 @@ test("the complete README capture seed finishes in a fresh process and private s
     const capture = fs.readdirSync(env.TMPDIR!).find(name => name.startsWith("llv-readme-") && name !== "llv-readme-latest")!;
     const state = path.join(env.TMPDIR!, capture, "home/.config/agent-log-viewer/state");
     expect(fs.existsSync(path.join(state, "state.sqlite"))).toBe(true);
+    const { seats } = JSON.parse(fs.readFileSync(path.join(state, "orchestrator-seats.json"), "utf8"));
+    const [seat] = Object.values(seats) as { conversationId: string; path: string }[];
+    const { AgentRegistry } = await import("@/lib/agent/registry");
+    const registry = new AgentRegistry(path.join(state, "agent-registry.json"), undefined, undefined, { resolveBackendIdentity: true });
+    try {
+      expect(registry.conversationEntry({ conversationId: seat!.conversationId })).toMatchObject({ kind: "ready", path: seat!.path });
+    } finally { registry.close(); }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
