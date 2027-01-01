@@ -592,6 +592,10 @@ test(`a seat redirect keeps the admitted sender (owner ${owner}, member revoked 
   const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
   const { admitConversationMember, personMessageOrigin } = await import("@/lib/team/authorship");
   const store = teamStore();
+  // This case owns the withdrawal. Pause the fixture executor as well as
+  // its enqueue kick so no watchdog can settle the source between reads.
+  const { bindStructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliveryController");
+  await bindStructuredDeliveryQueue([], { client: null });
   const memberId = "m_member_redirect";
   store.insertMember({ id: memberId, name: "Member", role: "member", status: "active", color: "teal", telegram: null,
     createdAt: AT, createdBy: "claim", revokedAt: null });

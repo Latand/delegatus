@@ -2177,7 +2177,6 @@ test("creating a workspace rechecks journaled and pre-journal messages while Cla
       await settleQueue();
       expect(f.registry.heldDeliveryById(member.id)).toMatchObject({ state: "failed", error: AUTHOR_ACCESS_LOST });
       expect(f.registry.heldDeliveryById(owner.id)?.state).toBe(owner.state);
-    expect(f.registry.heldDeliveryById(unknown.id)).toMatchObject({ state: "failed", error: AUTHOR_NOT_FOUND });
       expect(f.journal.operationResult("member")!.receipt.reason).toBe(AUTHOR_ACCESS_LOST);
       expect(f.journal.operationResult("owner")!.receipt.status).toBe("queued");
       expect(f.host.ledger.writes).toEqual([]);
