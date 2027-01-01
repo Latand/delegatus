@@ -90,6 +90,17 @@ test("the helper refusal parser preserves only requested permission keys", () =>
   });
 });
 
+test.each([
+  ["credential_backend_unavailable", "secret-tool"],
+  ["credential_store_locked", "Unlock"],
+  ["app_not_registered", "app-register"],
+])("helper %s has its own actionable recovery", (code, recovery) => {
+  const error = appConnectHelperRefusal(`Delegatus: ${code}\n`, {});
+  expect(error.code).toBe(code!);
+  expect(error.message).toContain(recovery!);
+  expect(error.message).not.toBe(code!);
+});
+
 test("the real helper refuses a confirmed store when the canonical slug resolves to another repository id", async () => {
   const f = fixture();
   f.fake.set({ installed: true, covered: true });
@@ -618,6 +629,7 @@ test("real helper child permission race flows through the service, restart and e
   fs.writeFileSync(credentialFile, JSON.stringify([[CONNECT_SOURCE, f.initialItem]]), { mode: 0o600 });
   const fixtureModule = fileURLToPath(new URL("./appConnect.fixture.ts", import.meta.url));
   fs.writeFileSync(preload, `import fs from 'node:fs'; import {createPublicKey} from 'node:crypto'; import {fakeAppConnection,CONNECT_TARGET} from ${JSON.stringify(fixtureModule)};
+    Object.defineProperty(process,'platform',{value:'linux'});
     const pem=fs.readFileSync(${JSON.stringify(keyFile)},'utf8'), fake=fakeAppConnection(CONNECT_TARGET,{pem,publicKey:createPublicKey(pem)});
     const permissions={contents:'write',pull_requests:'write',metadata:'read',...(process.env.CONNECT_FAKE_GRANT_ISSUES==='1'?{issues:'write'}:{})};
     fake.set({installed:true,covered:true,permissions,registrationPermissions:permissions});

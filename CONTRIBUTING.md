@@ -236,9 +236,14 @@ alias the operator defined with `gh alias set` is not expanded.
   installation. Child-command diagnostics are withheld.
 
 The App's registration and its verified installation id live in the operator's
-encrypted Secret Service collection, as one item with the attributes
-`service=delegatus-github-app` and `repository=<owner/name>`; the helper reads
-it with `secret-tool`. Credentials stay out of state and logs, and a token
+encrypted store: macOS Keychain (service `delegatus-github-app`, account
+`owner/name`) or Linux Secret Service (attributes `service=delegatus-github-app`
+and `repository=<owner/name>`). The helper uses the system JavaScript bridge with Keychain interaction disabled
+on macOS (`security` resolves only the explicit default path), and `secret-tool`
+on Linux. Automatic first registration is macOS-only and refuses existing
+credentials; Linux setup remains manual. To bootstrap the first repository, follow
+[first registration](docs/guide/accounts-and-roles.md#register-the-first-github-app).
+Credentials stay out of state and logs, and a token
 exists only in the memory and environment of the process that asked for it.
 `forge-app-tokens.ndjson` in Delegatus state records each mint, credential use
 for a git push, and revocation result with its time, purpose (`git push`, `gh`

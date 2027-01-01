@@ -183,10 +183,10 @@ describe("which repositories the engine writes to as the App", () => {
 });
 
 test.skipIf(process.platform === "win32")("negative control: the real helper facing an empty credential store refuses in plain words", async () => {
-  const bin = path.join(root, "bin");
-  fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(path.join(bin, "secret-tool"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-  const error = await mintForgeAppToken(REPO, { ...source, PATH: `${bin}${path.delimiter}${process.env.PATH}` }).catch((caught: unknown) => caught);
+  const empty = fs.mkdtempSync(path.join(root, "empty-"));
+  const fixture = caseSensitiveAppFixture(empty);
+  fs.writeFileSync(path.join(empty, "secret-tool"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  const error = await mintForgeAppToken(REPO, fixture.source).catch((caught: unknown) => caught);
   expect(error).toBeInstanceOf(ForgeAppWriteRefused);
   expect((error as Error).message).toBe("Delegatus refused this GitHub write to acme/widgets: no GitHub App credential is available for it. "
     + "Agents and pipelines write to GitHub only as the Delegatus GitHub App and never with a person's credentials, so nothing was sent. "
