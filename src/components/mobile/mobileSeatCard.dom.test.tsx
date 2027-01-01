@@ -102,6 +102,10 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.startsWith("/api/orchestrator/seat")) {
     return new Response(JSON.stringify(seatAnswer), { status: 200, headers: { "content-type": "application/json" } });
   }
+  if (url.startsWith("/api/account-project-bindings?")) {
+    const policy = { restricted: false, allowed: [] };
+    return Response.json({ engines: { claude: policy, codex: policy } });
+  }
   if (url.startsWith("/api/accounts")) {
     return new Response(JSON.stringify({ claude: claudeAccounts, codex: { active: "", accounts: [] } }), {
       status: 200, headers: { "content-type": "application/json" },
