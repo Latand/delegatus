@@ -6648,7 +6648,9 @@ export class AgentRegistry {
       /* Lazy: an initialised store never reads the JSON (#1870). */
       initialSnapshot: () => readFile(filename, storage.mcpGrantPolicy),
       verifyImport: (source, imported) => verifyRegistryImport(source, imported, storage.onRegistryImportVerify),
-      normalize: (value, mode) => normalizeRegistry(value, storage.mcpGrantPolicy, mode),
+      normalize: storage.mcpGrantPolicy
+        ? (value, mode) => normalizeRegistry(value, storage.mcpGrantPolicy, mode)
+        : normalizeRegistry,
       mcpGrantPolicy: storage.mcpGrantPolicy,
       onCreditGuardChange: () => this.invalidateAccountCreditGuard(),
       onWriterWait: (duration) => {
