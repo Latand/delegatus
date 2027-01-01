@@ -1772,7 +1772,7 @@ export function RuntimeSheet({
         </SheetSection>
 
         {persistent ? (
-          <div className="mb-2" data-runtime-persistent>
+          <div className="mb-2 border-t border-border pt-2" data-runtime-persistent>
             <SheetRow role="switch" label={t("reasoningTier.persistent")} note={t("reasoningTier.persistentHint")} checked={persistent.on}
               disabled={effortLocked} reason={effortLocked ? lockReason : undefined} onSelect={persistent.toggle} />
           </div>
@@ -1838,12 +1838,17 @@ function DeliveryRow({ action, onClose }: { action: SendMenuAction; onClose: () 
         <span className="block text-body text-primary">{action.label}</span>
         {action.description ? <span className="block text-label leading-snug text-secondary">{action.description}</span> : null}
       </span>
-      {setting ? (
-        <span aria-hidden className={`relative inline-flex h-6 w-10 shrink-0 rounded-full transition-colors ${action.checked ? "bg-accent" : "bg-muted"}`}>
-          <span className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-card transition-[left] ${action.checked ? "left-[19px]" : "left-[3px]"}`} />
-        </span>
-      ) : null}
+      {setting ? <SwitchTrack on={action.checked!} /> : null}
     </button>
+  );
+}
+
+/** The track every switch of the sheet draws, in both of its states. */
+function SwitchTrack({ on }: { on: boolean }) {
+  return (
+    <span aria-hidden data-runtime-switch={on ? "on" : "off"} className={`relative inline-flex h-6 w-10 shrink-0 rounded-full transition-colors ${on ? "bg-accent" : "bg-muted"}`}>
+      <span className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-card transition-[left] ${on ? "left-[19px]" : "left-[3px]"}`} />
+    </span>
   );
 }
 
@@ -2132,7 +2137,7 @@ function SheetRow({
       data-runtime-sheet-row
       data-runtime-sheet-value={value}
       className={`flex min-h-11 w-full items-center gap-2 rounded-control px-2 text-left text-body hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50 aria-disabled:opacity-50 ${
-        checked ? "text-primary" : "text-secondary"
+        checked || role === "switch" ? "text-primary" : "text-secondary"
       }`}
     >
       <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -2143,7 +2148,7 @@ function SheetRow({
           <span className="shrink-0 text-label font-semibold text-accent" data-runtime-sheet-pending>{pending}</span>
           <Loader2 className="h-4 w-4 shrink-0 animate-spin text-accent motion-reduce:animate-none" aria-hidden />
         </>
-      ) : checked ? <Check className="h-4 w-4 shrink-0 text-accent" aria-hidden /> : null}
+      ) : role === "switch" ? <SwitchTrack on={checked} /> : checked ? <Check className="h-4 w-4 shrink-0 text-accent" aria-hidden /> : null}
     </button>
     {/* Outside the button, so the reason keeps full contrast while the row is dimmed. */}
     {note ? <span id={noteId} role="none" className="-mt-1 block px-2 pb-1.5 text-label leading-snug text-muted" data-runtime-row-note>{note}</span> : null}

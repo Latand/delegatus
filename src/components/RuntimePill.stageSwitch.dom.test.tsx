@@ -486,6 +486,7 @@ for (const mobile of [true, false]) test(`persistent mode is a switch beside the
   await settle();
   expect(modeRow()?.getAttribute("aria-checked")).toBe("false");
   expect(document.body.textContent).toContain(translate("en", "reasoningTier.persistentHint"));
+  if (mobile) expect(modeRow()!.querySelector('[data-runtime-switch="off"]')).not.toBeNull();
   expect(modeRow()!.closest('[role="radiogroup"], [role="group"]')).toBeNull();
   await act(async () => { modeRow()!.click(); });
   await settle();
@@ -496,6 +497,7 @@ for (const mobile of [true, false]) test(`persistent mode is a switch beside the
   expect(face.querySelector("[data-effort-pills]")).toBeNull();
   if (!mobile) await act(async () => { face.click(); });
   expect(modeRow()?.getAttribute("aria-checked")).toBe("true");
+  if (mobile) expect(modeRow()!.querySelector('[data-runtime-switch="on"]')).not.toBeNull();
   await act(async () => { modeRow()!.click(); });
   await settle();
   expect(reconfigured()).toEqual(["persistent", "xhigh"]);

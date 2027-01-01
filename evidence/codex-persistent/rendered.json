@@ -3,29 +3,10 @@
   "cases": [
     {
       "state": "off",
-      "locale": "en",
-      "theme": "light",
-      "width": 1280,
-      "frame": "persistent-off-en-light-1280.png",
-      "measured": [
-        {
-          "selector": "[data-runtime-value=\"persistent\"]",
-          "whole": true,
-          "text": "Persistent"
-        },
-        {
-          "selector": "[data-runtime-row-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
-    },
-    {
-      "state": "off",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-off-uk-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-off-uk-light-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-value=\"persistent\"]",
@@ -40,11 +21,30 @@
       ]
     },
     {
+      "state": "off",
+      "locale": "en",
+      "theme": "light",
+      "width": 1440,
+      "frame": "persistent-off-en-light-1440.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
       "state": "pill",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-pill-uk-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-pill-uk-light-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-pill]",
@@ -57,8 +57,8 @@
       "state": "pill",
       "locale": "en",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-pill-en-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-pill-en-light-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-pill]",
@@ -69,29 +69,10 @@
     },
     {
       "state": "on",
-      "locale": "uk",
-      "theme": "light",
-      "width": 1280,
-      "frame": "persistent-on-uk-light-1280.png",
-      "measured": [
-        {
-          "selector": "[data-runtime-value=\"persistent\"]",
-          "whole": true,
-          "text": "Постійний"
-        },
-        {
-          "selector": "[data-runtime-row-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
-      "state": "on",
       "locale": "en",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-on-en-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-on-en-light-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-value=\"persistent\"]",
@@ -106,16 +87,45 @@
       ]
     },
     {
+      "state": "on",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1440,
+      "frame": "persistent-on-uk-light-1440.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
       "state": "controls",
       "locale": "en",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-controls-en-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-controls-en-light-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-pill]",
           "whole": true,
           "text": "6.3-Astra · Persistent→ default"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
         }
       ]
     },
@@ -123,13 +133,23 @@
       "state": "controls",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-controls-uk-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-controls-uk-light-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-pill]",
           "whole": true,
           "text": "6.3-Astra · Постійний→ default"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
         }
       ]
     },
@@ -137,7 +157,7 @@
       "state": "role-control",
       "locale": "en",
       "theme": "light",
-      "width": 1280,
+      "width": 1440,
       "control": {
         "text": "Persistent",
         "needs": 59,
@@ -150,7 +170,7 @@
       "state": "role-control",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
+      "width": 1440,
       "control": {
         "text": "Постійний",
         "needs": 62,
@@ -161,42 +181,119 @@
     },
     {
       "state": "roles",
-      "locale": "uk",
+      "locale": "en",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-roles-uk-light-1280.png",
-      "measured": []
+      "width": 1440,
+      "frame": "persistent-roles-en-light-1440.png",
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
     },
     {
       "state": "roles",
-      "locale": "en",
-      "theme": "light",
-      "width": 1280,
-      "frame": "persistent-roles-en-light-1280.png",
-      "measured": []
-    },
-    {
-      "state": "maintainer-control",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
+      "width": 1440,
+      "frame": "persistent-roles-uk-light-1440.png",
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "guide-control",
+      "locale": "en",
+      "theme": "light",
+      "width": 1440,
       "control": {
-        "text": "Постійний",
-        "needs": 61,
-        "has": 114,
+        "text": "Persistent",
+        "needs": 59,
+        "has": 82,
         "inside": true,
         "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
       }
     },
     {
+      "state": "guide",
+      "locale": "en",
+      "theme": "light",
+      "width": 1440,
+      "frame": "persistent-guide-en-light-1440.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "guide-control",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1440,
+      "control": {
+        "text": "Постійний",
+        "needs": 62,
+        "has": 82,
+        "inside": true,
+        "onTop": true
+      }
+    },
+    {
+      "state": "guide",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1440,
+      "frame": "persistent-guide-uk-light-1440.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "en",
+      "theme": "light",
+      "width": 1440,
+      "frame": "persistent-controls-off-en-light-1440.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra→ default"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1440,
+      "frame": "persistent-controls-off-uk-light-1440.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra→ default"
+        }
+      ]
+    },
+    {
       "state": "maintainer-control",
       "locale": "en",
       "theme": "light",
-      "width": 1280,
+      "width": 1440,
       "control": {
         "text": "Persistent",
         "needs": 57,
@@ -213,8 +310,8 @@
       "state": "maintainer-picker",
       "locale": "en",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-maintainer-picker-en-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-maintainer-picker-en-light-1440.png",
       "measured": [
         {
           "selector": "[data-persistent-note]",
@@ -224,11 +321,28 @@
       ]
     },
     {
+      "state": "maintainer-control",
+      "locale": "uk",
+      "theme": "light",
+      "width": 1440,
+      "control": {
+        "text": "Постійний",
+        "needs": 61,
+        "has": 114,
+        "inside": true,
+        "onTop": true
+      },
+      "note": {
+        "onTop": true,
+        "overlap": 0
+      }
+    },
+    {
       "state": "maintainer-picker",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-maintainer-picker-uk-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-maintainer-picker-uk-light-1440.png",
       "measured": [
         {
           "selector": "[data-persistent-note]",
@@ -241,7 +355,7 @@
       "state": "relay-control",
       "locale": "en",
       "theme": "light",
-      "width": 1280,
+      "width": 1440,
       "control": {
         "text": "Persistent",
         "needs": 57,
@@ -255,10 +369,24 @@
       }
     },
     {
+      "state": "relay-picker",
+      "locale": "en",
+      "theme": "light",
+      "width": 1440,
+      "frame": "persistent-relay-picker-en-light-1440.png",
+      "measured": [
+        {
+          "selector": "[data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
       "state": "relay-control",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
+      "width": 1440,
       "control": {
         "text": "Постійний",
         "needs": 61,
@@ -273,24 +401,10 @@
     },
     {
       "state": "relay-picker",
-      "locale": "en",
-      "theme": "light",
-      "width": 1280,
-      "frame": "persistent-relay-picker-en-light-1280.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
-    },
-    {
-      "state": "relay-picker",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-relay-picker-uk-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-relay-picker-uk-light-1440.png",
       "measured": [
         {
           "selector": "[data-persistent-note]",
@@ -301,14 +415,15 @@
     },
     {
       "state": "card",
-      "locale": "uk",
+      "locale": "en",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-card-uk-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-card-en-light-1440.png",
       "mark": {
-        "name": "Постійний",
+        "name": "Persistent",
+        "whole": true,
         "box": [
-          770.9,
+          718.9,
           454.8,
           14,
           14
@@ -325,14 +440,15 @@
     },
     {
       "state": "card",
-      "locale": "en",
+      "locale": "uk",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-card-en-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-card-uk-light-1440.png",
       "mark": {
-        "name": "Persistent",
+        "name": "Постійний",
+        "whole": true,
         "box": [
-          770.9,
+          718.9,
           454.8,
           14,
           14
@@ -351,13 +467,14 @@
       "state": "stage-chip",
       "locale": "en",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-stage-chip-en-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-stage-chip-en-light-1440.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
         "box": [
-          602,
-          497.1,
+          550,
+          475.1,
           14,
           14
         ],
@@ -375,13 +492,14 @@
       "state": "stage-chip",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-stage-chip-uk-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-stage-chip-uk-light-1440.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
-          602,
-          497.1,
+          550,
+          475.1,
           14,
           14
         ],
@@ -399,10 +517,11 @@
       "state": "header",
       "locale": "en",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-header-en-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-header-en-light-1440.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
         "box": [
           769.3,
           98,
@@ -420,13 +539,28 @@
       }
     },
     {
+      "state": "header-text",
+      "locale": "en",
+      "theme": "light",
+      "width": 1440,
+      "frame": "persistent-header-text-en-light-1440.png",
+      "measured": [
+        {
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
+          "whole": true,
+          "text": "gpt-6.3-astraPersistent"
+        }
+      ]
+    },
+    {
       "state": "header",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-header-uk-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-header-uk-light-1440.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
           796,
           98,
@@ -447,8 +581,8 @@
       "state": "header-text",
       "locale": "uk",
       "theme": "light",
-      "width": 1280,
-      "frame": "persistent-header-text-uk-light-1280.png",
+      "width": 1440,
+      "frame": "persistent-header-text-uk-light-1440.png",
       "measured": [
         {
           "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
@@ -458,44 +592,11 @@
       ]
     },
     {
-      "state": "header-text",
-      "locale": "en",
-      "theme": "light",
-      "width": 1280,
-      "frame": "persistent-header-text-en-light-1280.png",
-      "measured": [
-        {
-          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
-          "whole": true,
-          "text": "gpt-6.3-astraPersistent"
-        }
-      ]
-    },
-    {
-      "state": "off",
-      "locale": "en",
-      "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-off-en-dark-1280.png",
-      "measured": [
-        {
-          "selector": "[data-runtime-value=\"persistent\"]",
-          "whole": true,
-          "text": "Persistent"
-        },
-        {
-          "selector": "[data-runtime-row-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
-    },
-    {
       "state": "off",
       "locale": "uk",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-off-uk-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-off-uk-dark-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-value=\"persistent\"]",
@@ -510,11 +611,30 @@
       ]
     },
     {
+      "state": "off",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-off-en-dark-1440.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
       "state": "pill",
       "locale": "uk",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-pill-uk-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-pill-uk-dark-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-pill]",
@@ -527,8 +647,8 @@
       "state": "pill",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-pill-en-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-pill-en-dark-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-pill]",
@@ -539,29 +659,10 @@
     },
     {
       "state": "on",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-on-uk-dark-1280.png",
-      "measured": [
-        {
-          "selector": "[data-runtime-value=\"persistent\"]",
-          "whole": true,
-          "text": "Постійний"
-        },
-        {
-          "selector": "[data-runtime-row-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
-      "state": "on",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-on-en-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-on-en-dark-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-value=\"persistent\"]",
@@ -576,16 +677,21 @@
       ]
     },
     {
-      "state": "controls",
+      "state": "on",
       "locale": "uk",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-controls-uk-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-on-uk-dark-1440.png",
       "measured": [
         {
-          "selector": "[data-runtime-pill]",
+          "selector": "[data-runtime-value=\"persistent\"]",
           "whole": true,
-          "text": "6.3-Astra · Постійний→ default"
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
         }
       ]
     },
@@ -593,34 +699,55 @@
       "state": "controls",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-controls-en-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-controls-en-dark-1440.png",
       "measured": [
         {
           "selector": "[data-runtime-pill]",
           "whole": true,
           "text": "6.3-Astra · Persistent→ default"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-controls-uk-dark-1440.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний→ default"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
         }
       ]
     },
     {
       "state": "role-control",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 1280,
-      "control": {
-        "text": "Постійний",
-        "needs": 62,
-        "has": 82,
-        "inside": true,
-        "onTop": true
-      }
-    },
-    {
-      "state": "role-control",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
+      "width": 1440,
       "control": {
         "text": "Persistent",
         "needs": 59,
@@ -631,42 +758,132 @@
     },
     {
       "state": "roles",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-roles-en-dark-1440.png",
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "role-control",
       "locale": "uk",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-roles-uk-dark-1280.png",
-      "measured": []
+      "width": 1440,
+      "control": {
+        "text": "Постійний",
+        "needs": 62,
+        "has": 82,
+        "inside": true,
+        "onTop": true
+      }
     },
     {
       "state": "roles",
-      "locale": "en",
-      "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-roles-en-dark-1280.png",
-      "measured": []
-    },
-    {
-      "state": "maintainer-control",
       "locale": "uk",
       "theme": "dark",
-      "width": 1280,
+      "width": 1440,
+      "frame": "persistent-roles-uk-dark-1440.png",
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "guide-control",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1440,
       "control": {
-        "text": "Постійний",
-        "needs": 61,
-        "has": 114,
+        "text": "Persistent",
+        "needs": 59,
+        "has": 82,
         "inside": true,
         "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
       }
     },
     {
+      "state": "guide",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-guide-en-dark-1440.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "guide-control",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1440,
+      "control": {
+        "text": "Постійний",
+        "needs": 62,
+        "has": 82,
+        "inside": true,
+        "onTop": true
+      }
+    },
+    {
+      "state": "guide",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-guide-uk-dark-1440.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "en",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-controls-off-en-dark-1440.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra→ default"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-controls-off-uk-dark-1440.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra→ default"
+        }
+      ]
+    },
+    {
       "state": "maintainer-control",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
+      "width": 1440,
       "control": {
         "text": "Persistent",
         "needs": 57,
@@ -681,24 +898,10 @@
     },
     {
       "state": "maintainer-picker",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-maintainer-picker-uk-dark-1280.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
-      "state": "maintainer-picker",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-maintainer-picker-en-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-maintainer-picker-en-dark-1440.png",
       "measured": [
         {
           "selector": "[data-persistent-note]",
@@ -708,14 +911,14 @@
       ]
     },
     {
-      "state": "relay-control",
+      "state": "maintainer-control",
       "locale": "uk",
       "theme": "dark",
-      "width": 1280,
+      "width": 1440,
       "control": {
         "text": "Постійний",
         "needs": 61,
-        "has": 98,
+        "has": 114,
         "inside": true,
         "onTop": true
       },
@@ -725,10 +928,24 @@
       }
     },
     {
+      "state": "maintainer-picker",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-maintainer-picker-uk-dark-1440.png",
+      "measured": [
+        {
+          "selector": "[data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
       "state": "relay-control",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
+      "width": 1440,
       "control": {
         "text": "Persistent",
         "needs": 57,
@@ -743,42 +960,60 @@
     },
     {
       "state": "relay-picker",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-relay-picker-uk-dark-1280.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
-      "state": "relay-picker",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-relay-picker-en-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-relay-picker-en-dark-1440.png",
       "measured": [
         {
           "selector": "[data-persistent-note]",
           "whole": true,
           "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "relay-control",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1440,
+      "control": {
+        "text": "Постійний",
+        "needs": 61,
+        "has": 98,
+        "inside": true,
+        "onTop": true
+      },
+      "note": {
+        "onTop": true,
+        "overlap": 0
+      }
+    },
+    {
+      "state": "relay-picker",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-relay-picker-uk-dark-1440.png",
+      "measured": [
+        {
+          "selector": "[data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
         }
       ]
     },
     {
       "state": "card",
-      "locale": "uk",
+      "locale": "en",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-card-uk-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-card-en-dark-1440.png",
       "mark": {
-        "name": "Постійний",
+        "name": "Persistent",
+        "whole": true,
         "box": [
-          770.9,
+          718.9,
           454.8,
           14,
           14
@@ -794,15 +1029,41 @@
       }
     },
     {
-      "state": "card",
+      "state": "stage-chip",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-card-en-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-stage-chip-en-dark-1440.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
         "box": [
-          770.9,
+          550,
+          475.1,
+          14,
+          14
+        ],
+        "icon": [
+          14,
+          14
+        ],
+        "inside": true,
+        "opacity": 1,
+        "onTop": true,
+        "contrast": 6.51
+      }
+    },
+    {
+      "state": "card",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-card-uk-dark-1440.png",
+      "mark": {
+        "name": "Постійний",
+        "whole": true,
+        "box": [
+          718.9,
           454.8,
           14,
           14
@@ -821,37 +1082,14 @@
       "state": "stage-chip",
       "locale": "uk",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-stage-chip-uk-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-stage-chip-uk-dark-1440.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
-          602,
-          497.1,
-          14,
-          14
-        ],
-        "icon": [
-          14,
-          14
-        ],
-        "inside": true,
-        "opacity": 1,
-        "onTop": true,
-        "contrast": 6.51
-      }
-    },
-    {
-      "state": "stage-chip",
-      "locale": "en",
-      "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-stage-chip-en-dark-1280.png",
-      "mark": {
-        "name": "Persistent",
-        "box": [
-          602,
-          497.1,
+          550,
+          475.1,
           14,
           14
         ],
@@ -867,50 +1105,13 @@
     },
     {
       "state": "header",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-header-uk-dark-1280.png",
-      "mark": {
-        "name": "Постійний",
-        "box": [
-          796,
-          98,
-          14,
-          14
-        ],
-        "icon": [
-          14,
-          14
-        ],
-        "inside": true,
-        "opacity": 1,
-        "onTop": true,
-        "contrast": 14.76
-      }
-    },
-    {
-      "state": "header-text",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-header-text-uk-dark-1280.png",
-      "measured": [
-        {
-          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
-          "whole": true,
-          "text": "gpt-6.3-astraПостійний"
-        }
-      ]
-    },
-    {
-      "state": "header",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-header-en-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-header-en-dark-1440.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
         "box": [
           769.3,
           98,
@@ -931,8 +1132,8 @@
       "state": "header-text",
       "locale": "en",
       "theme": "dark",
-      "width": 1280,
-      "frame": "persistent-header-text-en-dark-1280.png",
+      "width": 1440,
+      "frame": "persistent-header-text-en-dark-1440.png",
       "measured": [
         {
           "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
@@ -942,21 +1143,41 @@
       ]
     },
     {
-      "state": "off",
-      "locale": "en",
-      "theme": "light",
-      "width": 768,
-      "frame": "persistent-off-en-light-768.png",
+      "state": "header",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-header-uk-dark-1440.png",
+      "mark": {
+        "name": "Постійний",
+        "whole": true,
+        "box": [
+          796,
+          98,
+          14,
+          14
+        ],
+        "icon": [
+          14,
+          14
+        ],
+        "inside": true,
+        "opacity": 1,
+        "onTop": true,
+        "contrast": 14.76
+      }
+    },
+    {
+      "state": "header-text",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 1440,
+      "frame": "persistent-header-text-uk-dark-1440.png",
       "measured": [
         {
-          "selector": "[data-runtime-value=\"persistent\"]",
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
           "whole": true,
-          "text": "Persistent"
-        },
-        {
-          "selector": "[data-runtime-row-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "gpt-6.3-astraПостійний"
         }
       ]
     },
@@ -976,6 +1197,25 @@
           "selector": "[data-runtime-row-note]",
           "whole": true,
           "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-off-en-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-value=\"persistent\"]",
+          "whole": true,
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
         }
       ]
     },
@@ -1009,25 +1249,6 @@
     },
     {
       "state": "on",
-      "locale": "uk",
-      "theme": "light",
-      "width": 768,
-      "frame": "persistent-on-uk-light-768.png",
-      "measured": [
-        {
-          "selector": "[data-runtime-value=\"persistent\"]",
-          "whole": true,
-          "text": "Постійний"
-        },
-        {
-          "selector": "[data-runtime-row-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
-      "state": "on",
       "locale": "en",
       "theme": "light",
       "width": 768,
@@ -1046,16 +1267,21 @@
       ]
     },
     {
-      "state": "controls",
+      "state": "on",
       "locale": "uk",
       "theme": "light",
       "width": 768,
-      "frame": "persistent-controls-uk-light-768.png",
+      "frame": "persistent-on-uk-light-768.png",
       "measured": [
         {
-          "selector": "[data-runtime-pill]",
+          "selector": "[data-runtime-value=\"persistent\"]",
           "whole": true,
-          "text": "6.3-Astra · Постійний→ default"
+          "text": "Постійний"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
         }
       ]
     },
@@ -1070,6 +1296,40 @@
           "selector": "[data-runtime-pill]",
           "whole": true,
           "text": "6.3-Astra · Persistent→ default"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-controls-uk-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний→ default"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
         }
       ]
     },
@@ -1101,36 +1361,113 @@
     },
     {
       "state": "roles",
-      "locale": "en",
-      "theme": "light",
-      "width": 768,
-      "frame": "persistent-roles-en-light-768.png",
-      "measured": []
-    },
-    {
-      "state": "roles",
       "locale": "uk",
       "theme": "light",
       "width": 768,
       "frame": "persistent-roles-uk-light-768.png",
-      "measured": []
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
     },
     {
-      "state": "maintainer-control",
+      "state": "roles",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-roles-en-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "guide-control",
       "locale": "en",
       "theme": "light",
       "width": 768,
       "control": {
         "text": "Persistent",
-        "needs": 57,
-        "has": 114,
+        "needs": 59,
+        "has": 82,
         "inside": true,
         "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
       }
+    },
+    {
+      "state": "guide-control",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "control": {
+        "text": "Постійний",
+        "needs": 62,
+        "has": 82,
+        "inside": true,
+        "onTop": true
+      }
+    },
+    {
+      "state": "guide",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-guide-uk-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "guide",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-guide-en-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-controls-off-en-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra→ default"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-controls-off-uk-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra→ default"
+        }
+      ]
     },
     {
       "state": "maintainer-control",
@@ -1150,18 +1487,21 @@
       }
     },
     {
-      "state": "maintainer-picker",
+      "state": "maintainer-control",
       "locale": "en",
       "theme": "light",
       "width": 768,
-      "frame": "persistent-maintainer-picker-en-light-768.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
+      "control": {
+        "text": "Persistent",
+        "needs": 57,
+        "has": 114,
+        "inside": true,
+        "onTop": true
+      },
+      "note": {
+        "onTop": true,
+        "overlap": 0
+      }
     },
     {
       "state": "maintainer-picker",
@@ -1174,6 +1514,20 @@
           "selector": "[data-persistent-note]",
           "whole": true,
           "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "maintainer-picker",
+      "locale": "en",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-maintainer-picker-en-light-768.png",
+      "measured": [
+        {
+          "selector": "[data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
         }
       ]
     },
@@ -1241,12 +1595,13 @@
     },
     {
       "state": "card",
-      "locale": "uk",
+      "locale": "en",
       "theme": "light",
       "width": 768,
-      "frame": "persistent-card-uk-light-768.png",
+      "frame": "persistent-card-en-light-768.png",
       "mark": {
-        "name": "Постійний",
+        "name": "Persistent",
+        "whole": true,
         "box": [
           474.9,
           454.8,
@@ -1265,39 +1620,16 @@
     },
     {
       "state": "card",
-      "locale": "en",
-      "theme": "light",
-      "width": 768,
-      "frame": "persistent-card-en-light-768.png",
-      "mark": {
-        "name": "Persistent",
-        "box": [
-          474.9,
-          454.8,
-          14,
-          14
-        ],
-        "icon": [
-          14,
-          14
-        ],
-        "inside": true,
-        "opacity": 1,
-        "onTop": true,
-        "contrast": 4.8
-      }
-    },
-    {
-      "state": "stage-chip",
       "locale": "uk",
       "theme": "light",
       "width": 768,
-      "frame": "persistent-stage-chip-uk-light-768.png",
+      "frame": "persistent-card-uk-light-768.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
-          306,
-          503.1,
+          474.9,
+          454.8,
           14,
           14
         ],
@@ -1319,6 +1651,32 @@
       "frame": "persistent-stage-chip-en-light-768.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
+        "box": [
+          306,
+          503.1,
+          14,
+          14
+        ],
+        "icon": [
+          14,
+          14
+        ],
+        "inside": true,
+        "opacity": 1,
+        "onTop": true,
+        "contrast": 4.8
+      }
+    },
+    {
+      "state": "stage-chip",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-stage-chip-uk-light-768.png",
+      "mark": {
+        "name": "Постійний",
+        "whole": true,
         "box": [
           306,
           503.1,
@@ -1343,32 +1701,9 @@
       "frame": "persistent-header-en-light-768.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
         "box": [
           501.3,
-          50,
-          14,
-          14
-        ],
-        "icon": [
-          14,
-          14
-        ],
-        "inside": true,
-        "opacity": 1,
-        "onTop": true,
-        "contrast": 14.77
-      }
-    },
-    {
-      "state": "header",
-      "locale": "uk",
-      "theme": "light",
-      "width": 768,
-      "frame": "persistent-header-uk-light-768.png",
-      "mark": {
-        "name": "Постійний",
-        "box": [
-          528,
           50,
           14,
           14
@@ -1396,6 +1731,31 @@
           "text": "gpt-6.3-astraPersistent"
         }
       ]
+    },
+    {
+      "state": "header",
+      "locale": "uk",
+      "theme": "light",
+      "width": 768,
+      "frame": "persistent-header-uk-light-768.png",
+      "mark": {
+        "name": "Постійний",
+        "whole": true,
+        "box": [
+          528,
+          50,
+          14,
+          14
+        ],
+        "icon": [
+          14,
+          14
+        ],
+        "inside": true,
+        "opacity": 1,
+        "onTop": true,
+        "contrast": 14.77
+      }
     },
     {
       "state": "header-text",
@@ -1479,25 +1839,6 @@
     },
     {
       "state": "on",
-      "locale": "en",
-      "theme": "dark",
-      "width": 768,
-      "frame": "persistent-on-en-dark-768.png",
-      "measured": [
-        {
-          "selector": "[data-runtime-value=\"persistent\"]",
-          "whole": true,
-          "text": "Persistent"
-        },
-        {
-          "selector": "[data-runtime-row-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
-    },
-    {
-      "state": "on",
       "locale": "uk",
       "theme": "dark",
       "width": 768,
@@ -1516,16 +1857,21 @@
       ]
     },
     {
-      "state": "controls",
+      "state": "on",
       "locale": "en",
       "theme": "dark",
       "width": 768,
-      "frame": "persistent-controls-en-dark-768.png",
+      "frame": "persistent-on-en-dark-768.png",
       "measured": [
         {
-          "selector": "[data-runtime-pill]",
+          "selector": "[data-runtime-value=\"persistent\"]",
           "whole": true,
-          "text": "6.3-Astra · Persistent→ default"
+          "text": "Persistent"
+        },
+        {
+          "selector": "[data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
         }
       ]
     },
@@ -1540,6 +1886,67 @@
           "selector": "[data-runtime-pill]",
           "whole": true,
           "text": "6.3-Astra · Постійний→ default"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "controls",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-controls-en-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Persistent→ default"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "role-control",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "control": {
+        "text": "Постійний",
+        "needs": 62,
+        "has": 82,
+        "inside": true,
+        "onTop": true
+      }
+    },
+    {
+      "state": "roles",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-roles-uk-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
         }
       ]
     },
@@ -1562,10 +1969,16 @@
       "theme": "dark",
       "width": 768,
       "frame": "persistent-roles-en-dark-768.png",
-      "measured": []
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
     },
     {
-      "state": "role-control",
+      "state": "guide-control",
       "locale": "uk",
       "theme": "dark",
       "width": 768,
@@ -1578,41 +1991,71 @@
       }
     },
     {
-      "state": "roles",
+      "state": "guide",
       "locale": "uk",
       "theme": "dark",
       "width": 768,
-      "frame": "persistent-roles-uk-dark-768.png",
-      "measured": []
+      "frame": "persistent-guide-uk-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
     },
     {
-      "state": "maintainer-control",
+      "state": "guide-control",
       "locale": "en",
       "theme": "dark",
       "width": 768,
       "control": {
         "text": "Persistent",
-        "needs": 57,
-        "has": 114,
+        "needs": 59,
+        "has": 82,
         "inside": true,
         "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
       }
     },
     {
-      "state": "maintainer-picker",
+      "state": "guide",
       "locale": "en",
       "theme": "dark",
       "width": 768,
-      "frame": "persistent-maintainer-picker-en-dark-768.png",
+      "frame": "persistent-guide-en-dark-768.png",
       "measured": [
         {
-          "selector": "[data-persistent-note]",
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
           "whole": true,
           "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-controls-off-uk-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra→ default"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-controls-off-en-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra→ default"
         }
       ]
     },
@@ -1648,14 +2091,14 @@
       ]
     },
     {
-      "state": "relay-control",
+      "state": "maintainer-control",
       "locale": "en",
       "theme": "dark",
       "width": 768,
       "control": {
         "text": "Persistent",
         "needs": 57,
-        "has": 98,
+        "has": 114,
         "inside": true,
         "onTop": true
       },
@@ -1665,11 +2108,11 @@
       }
     },
     {
-      "state": "relay-picker",
+      "state": "maintainer-picker",
       "locale": "en",
       "theme": "dark",
       "width": 768,
-      "frame": "persistent-relay-picker-en-dark-768.png",
+      "frame": "persistent-maintainer-picker-en-dark-768.png",
       "measured": [
         {
           "selector": "[data-persistent-note]",
@@ -1710,52 +2153,35 @@
       ]
     },
     {
-      "state": "card",
+      "state": "relay-control",
       "locale": "en",
       "theme": "dark",
       "width": 768,
-      "frame": "persistent-card-en-dark-768.png",
-      "mark": {
-        "name": "Persistent",
-        "box": [
-          474.9,
-          454.8,
-          14,
-          14
-        ],
-        "icon": [
-          14,
-          14
-        ],
+      "control": {
+        "text": "Persistent",
+        "needs": 57,
+        "has": 98,
         "inside": true,
-        "opacity": 1,
+        "onTop": true
+      },
+      "note": {
         "onTop": true,
-        "contrast": 6.51
+        "overlap": 0
       }
     },
     {
-      "state": "stage-chip",
+      "state": "relay-picker",
       "locale": "en",
       "theme": "dark",
       "width": 768,
-      "frame": "persistent-stage-chip-en-dark-768.png",
-      "mark": {
-        "name": "Persistent",
-        "box": [
-          306,
-          503.1,
-          14,
-          14
-        ],
-        "icon": [
-          14,
-          14
-        ],
-        "inside": true,
-        "opacity": 1,
-        "onTop": true,
-        "contrast": 6.51
-      }
+      "frame": "persistent-relay-picker-en-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
     },
     {
       "state": "card",
@@ -1765,6 +2191,7 @@
       "frame": "persistent-card-uk-dark-768.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
           474.9,
           454.8,
@@ -1789,6 +2216,57 @@
       "frame": "persistent-stage-chip-uk-dark-768.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
+        "box": [
+          306,
+          503.1,
+          14,
+          14
+        ],
+        "icon": [
+          14,
+          14
+        ],
+        "inside": true,
+        "opacity": 1,
+        "onTop": true,
+        "contrast": 6.51
+      }
+    },
+    {
+      "state": "card",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-card-en-dark-768.png",
+      "mark": {
+        "name": "Persistent",
+        "whole": true,
+        "box": [
+          474.9,
+          454.8,
+          14,
+          14
+        ],
+        "icon": [
+          14,
+          14
+        ],
+        "inside": true,
+        "opacity": 1,
+        "onTop": true,
+        "contrast": 6.51
+      }
+    },
+    {
+      "state": "stage-chip",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-stage-chip-en-dark-768.png",
+      "mark": {
+        "name": "Persistent",
+        "whole": true,
         "box": [
           306,
           503.1,
@@ -1807,50 +2285,13 @@
     },
     {
       "state": "header",
-      "locale": "en",
-      "theme": "dark",
-      "width": 768,
-      "frame": "persistent-header-en-dark-768.png",
-      "mark": {
-        "name": "Persistent",
-        "box": [
-          501.3,
-          50,
-          14,
-          14
-        ],
-        "icon": [
-          14,
-          14
-        ],
-        "inside": true,
-        "opacity": 1,
-        "onTop": true,
-        "contrast": 14.76
-      }
-    },
-    {
-      "state": "header-text",
-      "locale": "en",
-      "theme": "dark",
-      "width": 768,
-      "frame": "persistent-header-text-en-dark-768.png",
-      "measured": [
-        {
-          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
-          "whole": true,
-          "text": "gpt-6.3-astraPersistent"
-        }
-      ]
-    },
-    {
-      "state": "header",
       "locale": "uk",
       "theme": "dark",
       "width": 768,
       "frame": "persistent-header-uk-dark-768.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
           528,
           50,
@@ -1882,23 +2323,75 @@
       ]
     },
     {
-      "state": "off",
+      "state": "header",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-header-en-dark-768.png",
+      "mark": {
+        "name": "Persistent",
+        "whole": true,
+        "box": [
+          501.3,
+          50,
+          14,
+          14
+        ],
+        "icon": [
+          14,
+          14
+        ],
+        "inside": true,
+        "opacity": 1,
+        "onTop": true,
+        "contrast": 14.76
+      }
+    },
+    {
+      "state": "header-text",
+      "locale": "en",
+      "theme": "dark",
+      "width": 768,
+      "frame": "persistent-header-text-en-dark-768.png",
+      "measured": [
+        {
+          "selector": "[data-kanban-reader=\"conversation_links-impl\"] .ch-model",
+          "whole": true,
+          "text": "gpt-6.3-astraPersistent"
+        }
+      ]
+    },
+    {
+      "state": "off-switch",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "drawn": {
+        "state": "off",
+        "pressed": "false",
+        "size": [
+          40,
+          24
+        ],
+        "rule": true,
+        "outside": true
+      }
+    },
+    {
+      "state": "off-switch",
       "locale": "en",
       "theme": "light",
       "width": 390,
-      "frame": "persistent-off-en-light-390.png",
-      "measured": [
-        {
-          "selector": "[data-runtime-persistent]",
-          "whole": true,
-          "text": "PersistentKeeps working on its own for hours and can use much of the limit"
-        },
-        {
-          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
+      "drawn": {
+        "state": "off",
+        "pressed": "false",
+        "size": [
+          40,
+          24
+        ],
+        "rule": true,
+        "outside": true
+      }
     },
     {
       "state": "off",
@@ -1916,6 +2409,25 @@
           "selector": "[data-runtime-persistent] [data-runtime-row-note]",
           "whole": true,
           "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "off",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-off-en-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-persistent]",
+          "whole": true,
+          "text": "PersistentKeeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
         }
       ]
     },
@@ -1948,23 +2460,36 @@
       ]
     },
     {
-      "state": "on",
+      "state": "on-switch",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "drawn": {
+        "state": "on",
+        "pressed": "true",
+        "size": [
+          40,
+          24
+        ],
+        "rule": true,
+        "outside": true
+      }
+    },
+    {
+      "state": "on-switch",
       "locale": "uk",
       "theme": "light",
       "width": 390,
-      "frame": "persistent-on-uk-light-390.png",
-      "measured": [
-        {
-          "selector": "[data-runtime-persistent]",
-          "whole": true,
-          "text": "ПостійнийПрацює самостійно годинами й може витратити багато ліміту"
-        },
-        {
-          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
+      "drawn": {
+        "state": "on",
+        "pressed": "true",
+        "size": [
+          40,
+          24
+        ],
+        "rule": true,
+        "outside": true
+      }
     },
     {
       "state": "on",
@@ -1986,6 +2511,25 @@
       ]
     },
     {
+      "state": "on",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-on-uk-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-persistent]",
+          "whole": true,
+          "text": "ПостійнийПрацює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "[data-runtime-persistent] [data-runtime-row-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
       "state": "controls",
       "locale": "en",
       "theme": "light",
@@ -1996,6 +2540,16 @@
           "selector": "[data-runtime-pill]",
           "whole": true,
           "text": "6.3-Astra · Persistent"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
         }
       ]
     },
@@ -2010,6 +2564,43 @@
           "selector": "[data-runtime-pill]",
           "whole": true,
           "text": "6.3-Astra · Постійний"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "role-control",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "control": {
+        "text": "Постійний",
+        "needs": 83,
+        "has": 302,
+        "inside": true,
+        "onTop": true
+      }
+    },
+    {
+      "state": "roles",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-roles-uk-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
         }
       ]
     },
@@ -2027,33 +2618,100 @@
       }
     },
     {
-      "state": "role-control",
-      "locale": "uk",
-      "theme": "light",
-      "width": 390,
-      "control": {
-        "text": "Постійний",
-        "needs": 83,
-        "has": 302,
-        "inside": true,
-        "onTop": true
-      }
-    },
-    {
       "state": "roles",
       "locale": "en",
       "theme": "light",
       "width": 390,
       "frame": "persistent-roles-en-light-390.png",
-      "measured": []
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
     },
     {
-      "state": "roles",
+      "state": "guide-control",
       "locale": "uk",
       "theme": "light",
       "width": 390,
-      "frame": "persistent-roles-uk-light-390.png",
-      "measured": []
+      "control": {
+        "text": "Постійний",
+        "needs": 81,
+        "has": 119,
+        "inside": true,
+        "onTop": true
+      }
+    },
+    {
+      "state": "guide",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-guide-uk-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "guide-control",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "control": {
+        "text": "Persistent",
+        "needs": 76,
+        "has": 119,
+        "inside": true,
+        "onTop": true
+      }
+    },
+    {
+      "state": "guide",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-guide-en-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "uk",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-controls-off-uk-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-controls-off-en-light-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra"
+        }
+      ]
     },
     {
       "state": "maintainer-control",
@@ -2187,6 +2845,7 @@
       "frame": "persistent-phone-card-uk-light-390.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
           124.5,
           276.5,
@@ -2211,6 +2870,7 @@
       "frame": "persistent-stage-chip-uk-light-390.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
           52,
           251.3,
@@ -2235,33 +2895,10 @@
       "frame": "persistent-phone-card-en-light-390.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
         "box": [
           124.5,
           276.5,
-          14,
-          14
-        ],
-        "icon": [
-          14,
-          14
-        ],
-        "inside": true,
-        "opacity": 1,
-        "onTop": true,
-        "contrast": 4.8
-      }
-    },
-    {
-      "state": "stage-chip",
-      "locale": "en",
-      "theme": "light",
-      "width": 390,
-      "frame": "persistent-stage-chip-en-light-390.png",
-      "mark": {
-        "name": "Persistent",
-        "box": [
-          52,
-          251.3,
           14,
           14
         ],
@@ -2283,9 +2920,36 @@
       "frame": "persistent-phone-row-uk-light-390.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
+        "line": "чекає · 17 хв тому·6.3-Astra",
         "box": [
-          256.1,
+          231.3,
           596.8,
+          14,
+          14
+        ],
+        "icon": [
+          14,
+          14
+        ],
+        "inside": true,
+        "opacity": 1,
+        "onTop": true,
+        "contrast": 4.8
+      }
+    },
+    {
+      "state": "stage-chip",
+      "locale": "en",
+      "theme": "light",
+      "width": 390,
+      "frame": "persistent-stage-chip-en-light-390.png",
+      "mark": {
+        "name": "Persistent",
+        "whole": true,
+        "box": [
+          52,
+          251.3,
           14,
           14
         ],
@@ -2307,8 +2971,10 @@
       "frame": "persistent-phone-row-en-light-390.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
+        "line": "waiting · 17m ago·6.3-Astra",
         "box": [
-          239.1,
+          225.3,
           596.8,
           14,
           14
@@ -2331,6 +2997,7 @@
       "frame": "persistent-header-uk-light-390.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
           300,
           28,
@@ -2355,6 +3022,7 @@
       "frame": "persistent-header-en-light-390.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
         "box": [
           300,
           28,
@@ -2369,6 +3037,38 @@
         "opacity": 1,
         "onTop": true,
         "contrast": 4.33
+      }
+    },
+    {
+      "state": "off-switch",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "drawn": {
+        "state": "off",
+        "pressed": "false",
+        "size": [
+          40,
+          24
+        ],
+        "rule": true,
+        "outside": true
+      }
+    },
+    {
+      "state": "off-switch",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "drawn": {
+        "state": "off",
+        "pressed": "false",
+        "size": [
+          40,
+          24
+        ],
+        "rule": true,
+        "outside": true
       }
     },
     {
@@ -2411,6 +3111,20 @@
     },
     {
       "state": "pill",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-pill-uk-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra · Постійний"
+        }
+      ]
+    },
+    {
+      "state": "pill",
       "locale": "en",
       "theme": "dark",
       "width": 390,
@@ -2424,18 +3138,36 @@
       ]
     },
     {
-      "state": "pill",
+      "state": "on-switch",
       "locale": "uk",
       "theme": "dark",
       "width": 390,
-      "frame": "persistent-pill-uk-dark-390.png",
-      "measured": [
-        {
-          "selector": "[data-runtime-pill]",
-          "whole": true,
-          "text": "6.3-Astra · Постійний"
-        }
-      ]
+      "drawn": {
+        "state": "on",
+        "pressed": "true",
+        "size": [
+          40,
+          24
+        ],
+        "rule": true,
+        "outside": true
+      }
+    },
+    {
+      "state": "on-switch",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "drawn": {
+        "state": "on",
+        "pressed": "true",
+        "size": [
+          40,
+          24
+        ],
+        "rule": true,
+        "outside": true
+      }
     },
     {
       "state": "on",
@@ -2486,6 +3218,16 @@
           "selector": "[data-runtime-pill]",
           "whole": true,
           "text": "6.3-Astra · Persistent"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
         }
       ]
     },
@@ -2500,21 +3242,18 @@
           "selector": "[data-runtime-pill]",
           "whole": true,
           "text": "6.3-Astra · Постійний"
+        },
+        {
+          "selector": "#launch-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        },
+        {
+          "selector": "#stage-note",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
         }
       ]
-    },
-    {
-      "state": "role-control",
-      "locale": "en",
-      "theme": "dark",
-      "width": 390,
-      "control": {
-        "text": "Persistent",
-        "needs": 79,
-        "has": 302,
-        "inside": true,
-        "onTop": true
-      }
     },
     {
       "state": "role-control",
@@ -2530,12 +3269,31 @@
       }
     },
     {
+      "state": "role-control",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "control": {
+        "text": "Persistent",
+        "needs": 79,
+        "has": 302,
+        "inside": true,
+        "onTop": true
+      }
+    },
+    {
       "state": "roles",
       "locale": "en",
       "theme": "dark",
       "width": 390,
       "frame": "persistent-roles-en-dark-390.png",
-      "measured": []
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
     },
     {
       "state": "roles",
@@ -2543,7 +3301,112 @@
       "theme": "dark",
       "width": 390,
       "frame": "persistent-roles-uk-dark-390.png",
-      "measured": []
+      "measured": [
+        {
+          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "guide-control",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "control": {
+        "text": "Persistent",
+        "needs": 76,
+        "has": 119,
+        "inside": true,
+        "onTop": true
+      }
+    },
+    {
+      "state": "guide-control",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "control": {
+        "text": "Постійний",
+        "needs": 81,
+        "has": 119,
+        "inside": true,
+        "onTop": true
+      }
+    },
+    {
+      "state": "guide",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-guide-en-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Keeps working on its own for hours and can use much of the limit"
+        }
+      ]
+    },
+    {
+      "state": "guide",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-guide-uk-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-controls-off-en-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra"
+        }
+      ]
+    },
+    {
+      "state": "controls-off",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-controls-off-uk-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-runtime-pill]",
+          "whole": true,
+          "text": "6.3-Astra"
+        }
+      ]
+    },
+    {
+      "state": "maintainer-control",
+      "locale": "uk",
+      "theme": "dark",
+      "width": 390,
+      "control": {
+        "text": "Постійний",
+        "needs": 81,
+        "has": 142,
+        "inside": true,
+        "onTop": true
+      },
+      "note": {
+        "onTop": true,
+        "overlap": 0
+      }
     },
     {
       "state": "maintainer-control",
@@ -2563,21 +3426,18 @@
       }
     },
     {
-      "state": "maintainer-control",
+      "state": "maintainer-picker",
       "locale": "uk",
       "theme": "dark",
       "width": 390,
-      "control": {
-        "text": "Постійний",
-        "needs": 81,
-        "has": 142,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
+      "frame": "persistent-maintainer-picker-uk-dark-390.png",
+      "measured": [
+        {
+          "selector": "[data-persistent-note]",
+          "whole": true,
+          "text": "Працює самостійно годинами й може витратити багато ліміту"
+        }
+      ]
     },
     {
       "state": "maintainer-picker",
@@ -2594,20 +3454,6 @@
       ]
     },
     {
-      "state": "maintainer-picker",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 390,
-      "frame": "persistent-maintainer-picker-uk-dark-390.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
       "state": "relay-control",
       "locale": "uk",
       "theme": "dark",
@@ -2615,6 +3461,23 @@
       "control": {
         "text": "Постійний",
         "needs": 81,
+        "has": 152,
+        "inside": true,
+        "onTop": true
+      },
+      "note": {
+        "onTop": true,
+        "overlap": 0
+      }
+    },
+    {
+      "state": "relay-control",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "control": {
+        "text": "Persistent",
+        "needs": 76,
         "has": 152,
         "inside": true,
         "onTop": true
@@ -2639,23 +3502,6 @@
       ]
     },
     {
-      "state": "relay-control",
-      "locale": "en",
-      "theme": "dark",
-      "width": 390,
-      "control": {
-        "text": "Persistent",
-        "needs": 76,
-        "has": 152,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
       "state": "relay-picker",
       "locale": "en",
       "theme": "dark",
@@ -2677,6 +3523,32 @@
       "frame": "persistent-phone-card-uk-dark-390.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
+        "box": [
+          124.5,
+          276.5,
+          14,
+          14
+        ],
+        "icon": [
+          14,
+          14
+        ],
+        "inside": true,
+        "opacity": 1,
+        "onTop": true,
+        "contrast": 6.51
+      }
+    },
+    {
+      "state": "phone-card",
+      "locale": "en",
+      "theme": "dark",
+      "width": 390,
+      "frame": "persistent-phone-card-en-dark-390.png",
+      "mark": {
+        "name": "Persistent",
+        "whole": true,
         "box": [
           124.5,
           276.5,
@@ -2701,33 +3573,10 @@
       "frame": "persistent-stage-chip-uk-dark-390.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
           52,
           251.3,
-          14,
-          14
-        ],
-        "icon": [
-          14,
-          14
-        ],
-        "inside": true,
-        "opacity": 1,
-        "onTop": true,
-        "contrast": 6.51
-      }
-    },
-    {
-      "state": "phone-card",
-      "locale": "en",
-      "theme": "dark",
-      "width": 390,
-      "frame": "persistent-phone-card-en-dark-390.png",
-      "mark": {
-        "name": "Persistent",
-        "box": [
-          124.5,
-          276.5,
           14,
           14
         ],
@@ -2749,6 +3598,7 @@
       "frame": "persistent-stage-chip-en-dark-390.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
         "box": [
           52,
           251.3,
@@ -2773,8 +3623,10 @@
       "frame": "persistent-phone-row-uk-dark-390.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
+        "line": "чекає · 17 хв тому·6.3-Astra",
         "box": [
-          256.1,
+          231.3,
           596.8,
           14,
           14
@@ -2797,8 +3649,10 @@
       "frame": "persistent-phone-row-en-dark-390.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
+        "line": "waiting · 17m ago·6.3-Astra",
         "box": [
-          239.1,
+          225.3,
           596.8,
           14,
           14
@@ -2821,6 +3675,7 @@
       "frame": "persistent-header-uk-dark-390.png",
       "mark": {
         "name": "Постійний",
+        "whole": true,
         "box": [
           300,
           28,
@@ -2845,6 +3700,7 @@
       "frame": "persistent-header-en-dark-390.png",
       "mark": {
         "name": "Persistent",
+        "whole": true,
         "box": [
           300,
           28,

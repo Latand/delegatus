@@ -6,7 +6,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { replaceRoleCatalog, type RoleCatalogItem } from "@/components/DraftAgentPane";
 import { EngineMark } from "@/components/EngineMark";
 import type { AccountOption } from "@/hooks/useEngineAccounts";
-import { PersistentOption } from "@/components/PersistentOption";
+import { PersistentNote, PersistentOption } from "@/components/PersistentOption";
 import { effortToken } from "@/components/reasoningTier";
 import { clampEffortToScale, effortScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, listedModels } from "@/lib/agent/models";
@@ -660,6 +660,7 @@ function RowControls({ row, config, shipped, own, project, scope, moved, reset, 
         <div data-settings-unit="" className="flex [&>div]:flex-1">{engineControl}</div>
         <div data-settings-unit="" className="flex flex-col">{modelSelect}</div>
         <div data-settings-unit="" className="flex flex-col">{effortSelect}</div>
+        <PersistentNote effort={config.effort} />
         {blocked}
         {nudgeLine}
       </div>
@@ -683,10 +684,10 @@ function RowControls({ row, config, shipped, own, project, scope, moved, reset, 
           </span>
         )}
       </div>
-      {absent || nudgeLine ? (
+      {absent || nudgeLine || config.effort === PERSISTENT_EFFORT ? (
         <div className={`grid ${grid} items-start pt-1`}>
           <span />
-          <span className={`${dense ? "col-span-3" : "col-span-4"} flex min-w-0 flex-col gap-0.5`}>{blocked}{nudgeLine}</span>
+          <span className={`${dense ? "col-span-3" : "col-span-4"} flex min-w-0 flex-col gap-0.5`}>{blocked}<PersistentNote effort={config.effort} />{nudgeLine}</span>
         </div>
       ) : null}
     </div>

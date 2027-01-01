@@ -24,7 +24,7 @@ import { codexAttentionActions, projectCodexAttentionActions } from "@/lib/runti
 import { questionsResolution } from "@/components/runtime/ConversationAttention";
 import type { RuntimeAttention } from "@/components/runtime/runtimeModel";
 import { SystemBlock } from "@/components/navigation/SystemBlock";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { nativeAssociationForm } from "@/lib/attention/nativeAssociationForm";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
 import { appConnectForm } from "@/lib/forge/appConnectForm";
@@ -43,6 +43,7 @@ import { lessonRequestLines, renderLearnedRules } from "@/lib/memory/roleRender"
 import { taskReferencePrelude } from "@/lib/selection/selectedContext";
 import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { AgentMappingTable } from "@/components/onboarding/AgentMappingTable";
+import { EMPTY_ROLES_SESSION, RolesStep } from "@/components/onboarding/RolesStep";
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { ROLE_VARIANT_DEFAULTS } from "@/lib/roles/paramConfig";
 import { RuntimePill } from "@/components/RuntimePill";
@@ -6666,7 +6667,7 @@ function SpeedSeatScene() {
   return <RuntimePill file={file} surface="structured" runtimeSettings={{ perTurnEffort: true, perTurnModel: false }} />;
 }
 /* Persistent mode (`service-tier&persistent=on|off`): the conversation's pill on Astra, and with
-   `&surface=controls` the launch, stage and draft controls. On the board, `?persistent=1` puts
+   `&surface=controls` the launch, stage and draft controls, with `&surface=guide` the setup guide's roles. On the board, `?persistent=1` puts
    every Codex conversation and stage in the mode (`PERSISTENT_BOARD`). */
 if (["maintainer", "relay"].includes(SPEED_PARAMS.get("surface") ?? "") && SPEED_PARAMS.has("persistent")) {
   /* The two pickers on their real reads. Each keeps the choice it is sent, as the server does. */
@@ -6696,12 +6697,20 @@ function PersistentMaintainerScene() {
   const state = useSeatTickDraft(read);
   return <div className={phone ? "w-full" : "w-[360px]"}><SeatTickBody project="atlas" projectName="Atlas" read={read} state={state} surface={phone ? "mobile" : "desktop"} actions={null} page="maintenance" /></div>;
 }
+/* The setup guide's Roles step, whose builder row is in the mode. */
+function PersistentGuideScene() {
+  const [session, setSession] = useState(EMPTY_ROLES_SESSION);
+  const action = useRef<(() => Promise<boolean>) | null>(null);
+  const signedIn = { connected: true, account: null };
+  return <div className="w-full max-w-[560px]"><RolesStep statuses={{ claude: signedIn, codex: signedIn, antigravity: { connected: false, account: null } }} settled phone={innerWidth < 640} session={session} onSession={setSession} actionRef={action} /></div>;
+}
 function PersistentScene({ on }: { on: boolean }) {
   const effort = on ? "persistent" : "xhigh";
   const launch = useAgentLaunchDraft({ storage: { read: (name) => ({ engine: "codex", model: "gpt-6.3-astra", effort, accountId: "default" } as Record<string, string>)[name] ?? "", write: () => {} } });
   const [stageDraft, setStageDraft] = useState({ model: "gpt-6.3-astra", effort, fast: false });
   if (SPEED_PARAMS.get("surface") === "maintainer") return <PersistentMaintainerScene />;
   if (SPEED_PARAMS.get("surface") === "relay") return <div className="w-full max-w-[560px]"><ExternalRelaySection /></div>;
+  if (SPEED_PARAMS.get("surface") === "guide") return <PersistentGuideScene />;
   if (SPEED_PARAMS.get("surface") !== "controls") {
     const file: FileEntry = { ...searchVer2, engine: "codex", root: "codex-sessions", durableLineage: undefined, model: "gpt-6.3-astra", effort, effortBeforePersistent: on ? "xhigh" : undefined, fast: false, serviceTier: null };
     return <RuntimePill file={file} surface="structured" runtimeSettings={{ perTurnEffort: true, perTurnModel: false }} />;

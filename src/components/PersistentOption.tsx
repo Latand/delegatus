@@ -27,8 +27,9 @@ export function PersistentGroup({ shown }: { shown: boolean }) {
   );
 }
 
-/** The same line in sight once the mode is chosen, for a picker that shows no mark beside it. */
+/** The same line in sight once the mode is chosen, for a picker that shows no mark beside it. It takes a
+    line of its own among wrapping controls and never widens them. */
 export function PersistentNote({ effort }: { effort: string | null | undefined }) {
   const { t } = useLocale();
-  return effort === PERSISTENT_EFFORT ? <p data-persistent-note="" className="text-caption leading-4 text-muted">{t("reasoningTier.persistentHint")}</p> : null;
+  return effort === PERSISTENT_EFFORT ? <span data-persistent-note="" className="block w-0 min-w-full text-caption leading-4 text-muted">{t("reasoningTier.persistentHint")}</span> : null;
 }

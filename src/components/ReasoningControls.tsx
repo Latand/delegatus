@@ -2,7 +2,7 @@
 
 import { effortTierLabel } from "@/components/builderCopy";
 import type { UltraRow } from "@/components/codexTierOffer";
-import { PersistentOption } from "@/components/PersistentOption";
+import { PersistentNote, PersistentOption } from "@/components/PersistentOption";
 import { Select } from "@/components/ui/Select";
 import { acceptsEffort, effortScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { listedModels } from "@/lib/agent/models";
@@ -130,6 +130,7 @@ export function ReasoningControls({
           ) : null}
         </Select>
       ) : null}
+      <PersistentNote effort={effort} />
     </>
   );
 }

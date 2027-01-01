@@ -4,7 +4,7 @@ import { Check, Loader2 } from "lucide-react";
 import { useMemo } from "react";
 
 import { effortTierLabel } from "@/components/builderCopy";
-import { PersistentOption } from "@/components/PersistentOption";
+import { PersistentNote, PersistentOption } from "@/components/PersistentOption";
 import { Select } from "@/components/ui/Select";
 import { effortScale } from "@/lib/agent/efforts";
 import { listedModels } from "@/lib/agent/models";
@@ -110,6 +110,7 @@ export function RuntimeControlsView({
         {applyBusy ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <Check className="h-3 w-3" aria-hidden />}
         {t("runtimeConfig.apply")}
       </button>
+      <PersistentNote effort={draft.effort} />
     </div>
   );
 }

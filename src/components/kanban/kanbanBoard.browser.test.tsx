@@ -28054,6 +28054,8 @@ describe("Codex persistent mode rendered evidence", () => {
         await found.waitFor({ state: "attached", timeout: 15_000 });
         await found.evaluate(async (element) => {
           element.scrollIntoView({ block: "center", inline: "nearest" });
+          /* A person cannot scroll a clipped line, so it is read from its start. */
+          for (let node = element.parentElement; node; node = node.parentElement) if (["hidden", "clip"].includes(getComputedStyle(node).overflowX)) node.scrollLeft = 0;
           await document.fonts.ready;
           for (let same = 0, last = ""; same < 3;) {
             await new Promise((done) => requestAnimationFrame(done));
@@ -28069,13 +28071,24 @@ describe("Codex persistent mode rendered evidence", () => {
           const behind: string[] = []; let opacity = 1;
           for (let node: Element | null = element; node; node = node.parentElement) { behind.unshift(getComputedStyle(node).backgroundColor); opacity *= Number(getComputedStyle(node).opacity); }
           const [a, c] = [light(over(behind)), light(over([...behind, getComputedStyle(element).color]))].sort((x, y) => y - x);
-          return { name: element.getAttribute("aria-label"), box: [box.x, box.y, box.width, box.height].map((value) => Math.round(value * 10) / 10), icon: [icon.width, icon.height],
+          let whole = true;
+          const row = element.closest('[data-mobile2-row="conversation"]'), phrase = row?.querySelector("[data-mobile2-phrase]");
+          const range = document.createRange(); if (phrase) range.selectNodeContents(phrase);
+          for (const [start, rects] of [[element, [box]], ...(phrase ? [[phrase, [...range.getClientRects()]]] : [])] as [Element, DOMRect[]][]) {
+            for (let node = start.parentElement; node; node = node.parentElement) {
+              const overflow = getComputedStyle(node).overflowX;
+              if (overflow === "visible") continue;
+              const clip = node.getBoundingClientRect();
+              if (["hidden", "clip"].includes(overflow) && node.scrollLeft !== 0 || rects.some((rect) => rect.left < clip.left - 0.1 || rect.right > clip.right + 0.1)) whole = false;
+            }
+          }
+          return { name: element.getAttribute("aria-label"), whole, line: row ? element.parentElement!.textContent : undefined, box: [box.x, box.y, box.width, box.height].map((value) => Math.round(value * 10) / 10), icon: [icon.width, icon.height],
             inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, opacity,
             onTop: element.contains(document.elementFromPoint(icon.x + icon.width / 2, icon.y + icon.height / 2)), contrast: Math.round((a! + 0.05) / (c! + 0.05) * 100) / 100 };
         });
         const frame = `persistent-${target}-${locale}-${theme}-${width}.png`;
         await page.screenshot({ path: path.join(out, frame) });
-        expect(read, frame).toMatchObject({ name, inside: true, onTop: true });
+        expect(read, frame).toMatchObject({ name, whole: true, inside: true, onTop: true });
         expect(Math.min(...read.icon), frame).toBeGreaterThanOrEqual(12);
         expect(read.contrast, frame).toBeGreaterThanOrEqual(3);
         expect(read.opacity, frame).toBeGreaterThan(0.5);
@@ -28091,7 +28104,8 @@ describe("Codex persistent mode rendered evidence", () => {
             inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, onTop: element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) };
         });
         expect(fits).toMatchObject({ text: name, inside: true, onTop: true });
-        expect(fits.has).toBeGreaterThanOrEqual(fits.needs);
+        /* The native arrow stands inside the select's content box. */
+        expect(fits.has - 18, JSON.stringify(fits)).toBeGreaterThanOrEqual(fits.needs);
         return fits;
       };
       const row = phone ? "[data-runtime-persistent]" : '[data-runtime-value="persistent"]';
@@ -28106,6 +28120,16 @@ describe("Codex persistent mode rendered evidence", () => {
           await pill.click();
           await page.locator(row).waitFor();
           await page.locator(note).scrollIntoViewIfNeeded();
+          if (phone) {
+            /* The sheet draws the mode as a switch in both states, under a rule that ends the reasoning levels. */
+            const drawn = await page.locator(row).evaluate((element) => {
+              const track = element.querySelector("[data-runtime-switch]")!, box = track.getBoundingClientRect(), levels = element.previousElementSibling!;
+              return { state: track.getAttribute("data-runtime-switch"), pressed: element.querySelector('[role="switch"]')!.getAttribute("aria-checked"), size: [box.width, box.height],
+                rule: parseFloat(getComputedStyle(element).borderTopWidth) > 0, outside: levels.getAttribute("role") === "radiogroup" && levels.getBoundingClientRect().bottom <= element.getBoundingClientRect().top };
+            });
+            expect(drawn).toEqual({ state, pressed: String(state === "on"), size: [40, 24], rule: true, outside: true });
+            cases.push({ state: `${state}-switch`, locale, theme, width, drawn });
+          }
           await shot(page, state, [row, note], [name, hint]);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -28117,14 +28141,29 @@ describe("Codex persistent mode rendered evidence", () => {
           expect(await page.locator("optgroup").evaluateAll((groups) => groups.map((group) => [(group as HTMLOptGroupElement).label, group.textContent]))).toEqual([[hint, name], [hint, name]]);
           const chosen = await page.locator('select:has(optgroup)').evaluateAll((selects) => selects.map((select) => (select as HTMLSelectElement).selectedOptions[0]?.textContent));
           expect(chosen).toEqual([name, name]);
-          await shot(page, "controls", ["[data-runtime-pill]"], [name]);
+          const notes = page.locator("[data-persistent-note]");
+          expect(await notes.allTextContents()).toEqual([hint, hint]);
+          await notes.evaluateAll((lines) => { lines[0]!.id = "launch-note"; lines[1]!.id = "stage-note"; });
+          await shot(page, "controls", ["[data-runtime-pill]", "#launch-note", "#stage-note"], [name, hint]);
           await page.goto(`${server.base}?scenario=service-tier&persistent=on&mapping=1`);
           const select = page.locator('[data-mapping-row="builder"] select:has(optgroup)');
           await select.waitFor(); await select.scrollIntoViewIfNeeded();
           expect(await select.evaluate((element) => (element as HTMLSelectElement).selectedOptions[0]?.textContent)).toBe(name);
           const fits = await closedSelect(select);
           cases.push({ state: "role-control", locale, theme, width, control: fits });
-          await shot(page, "roles", [], []);
+          await shot(page, "roles", ['[data-mapping-row="builder"] [data-persistent-note]'], [hint]);
+          expect(await page.locator("[data-persistent-note]").count()).toBe(1);
+          await page.goto(`${server.base}?scenario=service-tier&persistent=on&surface=guide`);
+          const guide = page.locator('[data-roles-row="builder"]');
+          await guide.waitFor();
+          const toggle = guide.locator("[data-roles-row-toggle]");
+          if (await toggle.count()) await toggle.click();
+          cases.push({ state: "guide-control", locale, theme, width, control: await closedSelect(guide.locator("select:has(optgroup)")) });
+          await shot(page, "guide", ['[data-roles-row="builder"] [data-persistent-note]'], [hint]);
+          await page.goto(`${server.base}?scenario=service-tier&persistent=off&surface=controls`);
+          await page.locator("optgroup").first().waitFor({ state: "attached" });
+          expect(await page.locator("[data-persistent-note]").count()).toBe(0);
+          await shot(page, "controls-off", ["[data-runtime-pill]"], []);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
       }
@@ -28172,7 +28211,7 @@ describe("Codex persistent mode rendered evidence", () => {
       }
     };
     try {
-      for (const width of [1280, 768, 390]) for (const theme of ["light", "dark"] as const) {
+      for (const width of [1440, 768, 390]) for (const theme of ["light", "dark"] as const) {
         await Promise.all((["en", "uk"] as const).map((locale) => run(width, theme, locale)));
       }
       fs.mkdirSync("evidence/codex-persistent", { recursive: true });
