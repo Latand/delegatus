@@ -61,17 +61,26 @@ export async function relayAnswerOp(conversationId:string,args:unknown) {
     if(scrub(button.url)!==button.url || !scrub(button.text).trim()) throw new ExternalRelayError("button_invalid");
     button.text=scrub(button.text);
   }
+  const attachments = (value.attachments ?? []).map(ref => ({ ...ref, caption: scrub(ref.caption ?? "") }));
+  const mediaRefs = attachments.flatMap(ref => ref.media_ref ? [ref.media_ref] : []);
+  if (mediaRefs.length) {
+    if (!caps.media) throw new ExternalRelayError("media_not_negotiated");
+    if (!entry.media) throw new ExternalRelayError("media_ref_unavailable");
+    // A newer revision can still need the same in-flight photo.
+    await entry.media.prepareAttachments(mediaRefs, () => {
+      if (!available()) throw new ExternalRelayError("relay_answer_unavailable");
+    }, () => sequence === entry.sequence);
+    if (!available() || sequence !== entry.sequence) return null;
+  }
   const mediaSources: OwnerMediaSource[] = [];
-  const refs: LocalAttachment[] = (value.attachments??[]).map(ref=>{
-    const caption=scrub(ref.caption??"");
+  const refs: LocalAttachment[] = attachments.map(ref=>{
     if(ref.media_ref !== undefined) {
-      if(!caps.media) throw new ExternalRelayError("media_not_negotiated");
       const file=entry.media?.attachment(ref.media_ref);
       if(!file?.snapshot) throw new ExternalRelayError("media_ref_unavailable");
       mediaSources.push({path:file.path,...file.snapshot});
-      return {...ref,path:file.path,caption};
+      return {...ref,path:file.path};
     }
-    return {...ref,path:ref.path!,caption};
+    return {...ref,path:ref.path!};
   });
   const files=await stageOwnerAttachments(refs,entry.runDir,caps,drops,undefined,undefined,entry.signal,mediaSources);
   try {

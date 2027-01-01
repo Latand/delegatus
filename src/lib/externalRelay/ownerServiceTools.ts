@@ -40,13 +40,22 @@ export function openOwnerServiceTools(relay: PairedRelay, target: RelayTargetSet
   const signal = AbortSignal.any([lease.signal, closed.signal]);
   let open = true;
   let conversationReady: (() => boolean) | undefined;
-  const check = async () => {
-    if (!await authorize()) { open = false; closed.abort(); await media?.dispose(); }
+  // Disposal waits for in-flight downloads. A download's own guard can
+  // revoke the adapter immediately and leave disposal to the outer caller.
+  const check = async (downloading = false) => {
+    if (!await authorize()) {
+      open = false; closed.abort();
+      if (!downloading) await media?.dispose();
+    }
     signal.throwIfAborted();
   };
   const loop = createToolLoop(relay, request, { signal, deadlineAt: lease.deadlineAt, verificationBudget: lease.verificationBudget, lose: lease.lose, beforeSend: check, ack: async () => {
     await check(); const acknowledged = await lease.ack(); await check(); return acknowledged;
-  } }, { ...runtime, seedMediaRefs: media?.seedRefs ?? runtime.seedMediaRefs, seedRefusal: media?.seedRefusal ?? runtime.seedRefusal, sleep: async (ms, sleepSignal) => {
+  } }, { ...runtime, seedMediaRefs: media?.seedRefs ?? runtime.seedMediaRefs, seedRefusal: media?.seedRefusal ?? runtime.seedRefusal,
+    deferredSeeds: media ? {
+      has: media.deferredSeeds.has,
+      fetch: (ref, signal) => media.deferredSeeds.fetch(ref, signal, () => check(true)),
+    } : runtime.deferredSeeds, sleep: async (ms, sleepSignal) => {
     await check(); await (runtime.sleep ?? toolSleep)(ms, sleepSignal); await check();
   } });
   const described = new Set<string>();

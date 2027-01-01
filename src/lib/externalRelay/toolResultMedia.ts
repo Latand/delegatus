@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ExternalRelayError } from "./client";
 import { prepareInboundMedia, previewImageContent, type InboundFile } from "./mediaInput";
-import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, maxInputMediaTotalBytes, normalizeInputMediaDescriptor, validateMediaInput, type InputMedia, type MediaRequest } from "./mediaInputValidation";
+import { hasInboundMedia, hasVideoMedia, inboundMediaMime, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, maxInputMediaTotalBytes, normalizeInputMediaDescriptor, validateMediaInput, type InputMedia, type MediaRequest } from "./mediaInputValidation";
 import type { PairedRelay } from "./store";
 import { canonical, type ToolProjection } from "./toolLoop";
 
@@ -21,7 +21,10 @@ const object = (value: unknown): value is Record<string, unknown> => !!value && 
 /** Request-local files, shared byte budget with inbound originals, and no URL path.
  * Only already authorized read projections enter here; no tool output is stored. */
 export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "credential">, request: MediaRequest, runDir: string,
-  options: Parameters<typeof prepareInboundMedia>[3], inbound?: Pick<Awaited<ReturnType<typeof prepareInboundMedia>>, "files" | "dispose">) {
+  options: Parameters<typeof prepareInboundMedia>[3] & { authorizeInbound?: () => void },
+  inbound?: Pick<Awaited<ReturnType<typeof prepareInboundMedia>>, "files" | "dispose"> & {
+    skipped?: { ref: string; reason: string }[];
+  }) {
   const initialFiles = inbound?.files ?? [];
   const lifetime = new AbortController();
   options = { ...options, signal: AbortSignal.any([options.signal, lifetime.signal]) };
@@ -45,7 +48,8 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
   }
   const seedRefs = new Set(initialFiles.filter(file => isInboundImage(file.mime_type)).map(file => file.ref));
   const hasSeed = seedRefs.has.bind(seedRefs);
-  seedRefs.has = ref => !disposed && !options.signal.aborted && hasSeed(ref) && now() < options.deadlineAt && (expiry.get(ref) ?? 0) > now();
+  const requestClosed = () => disposed || options.signal.aborted || now() >= options.deadlineAt;
+  seedRefs.has = ref => !requestClosed() && hasSeed(ref) && (expiry.get(ref) ?? 0) > now();
   const availableFiles = new Map(initialFiles.map(file => [file.ref, file]));
   const inboundRefs = new Set(initialFiles.map(file => file.ref));
   const resultRefs = new WeakMap<ToolProjection, PreviewRef[]>();
@@ -55,27 +59,104 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
   const owned: { dispose: () => Promise<void> }[] = inbound ? [inbound] : [];
   const processed = new WeakSet<ToolProjection>();
   const check = () => { options.signal.throwIfAborted(); options.authorize(); if (disposed) throw new ExternalRelayError("media_unavailable", 422); if (now() >= options.deadlineAt) throw new ExternalRelayError("lease_lost", 409); };
+  // validateMediaInput already counted these refs and reserved their bytes
+  // above. Fetching one uses no additional tool-result slot.
+  const originals = new Map(initial.map(item => [item.ref, item]));
+  const pending = new Map<string, Promise<void>>();
+  const lateRefusals = new Map<string, string>();
+  function refusal(ref: string) {
+    const item = originals.get(ref);
+    if ((expiry.get(ref) ?? Infinity) <= now()) return "media_ref_expired";
+    const skipped = inbound?.skipped?.find(row => row.ref === ref);
+    if (skipped) return skipped.reason;
+    if (lateRefusals.has(ref)) return lateRefusals.get(ref);
+    if (item && item.availability !== "ready") return item.availability === "unsupported_type" ? "unsupported_media_type" : item.availability;
+  }
+  function deferred(ref: string) {
+    const item = originals.get(ref);
+    return item?.availability === "ready" && isInboundImage(inboundMediaMime(item, request.features)) && !availableFiles.has(ref) && !refusal(ref);
+  }
+  async function download(ref: string, authorize: () => void, authorizeDownload?: () => Promise<void>) {
+    const source = inbound;
+    const item = originals.get(ref)!;
+    const projection: MediaRequest = { request_id: request.request_id, lease_id: request.lease_id, features: request.features,
+      input: { respond_to: "inbound", conversation: [{ id: "inbound", reply_to: null, media: [item] }], documents: [] } };
+    const guard = () => {
+      check(); options.authorizeInbound?.(); authorize();
+      if (source !== inbound) throw new ExternalRelayError("media_ref_unavailable", 422);
+      if ((expiry.get(ref) ?? 0) <= now()) throw new ExternalRelayError("media_ref_expired", 422);
+    };
+    const prepared = await prepareInboundMedia(relay, projection, runDir, {
+      ...options, seenMessageIds: undefined, skipRejected: false, authorize: guard, authorizeDownload,
+    }).catch(error => {
+      guard();
+      if (error instanceof ExternalRelayError && (error.code === "too_large" || error.code === "unsupported_media_type"))
+        lateRefusals.set(ref, error.code);
+      if (error instanceof ExternalRelayError && error.code !== "lease_lost" && !safeCauses.has(error.code))
+        throw new ExternalRelayError("media_ref_unavailable", 422);
+      throw error;
+    });
+    try {
+      guard();
+      const file = prepared.files[0];
+      if (!file?.snapshot || file.ref !== ref || !isInboundImage(file.mime_type)) throw new ExternalRelayError("media_ref_unavailable", 422);
+      owned.push(prepared);
+      inboundRefs.add(ref);
+      availableFiles.set(ref, file);
+      seedRefs.add(ref);
+    } catch (error) { await prepared.dispose(); throw error; }
+  }
+  async function resolve(ref: string, authorize: () => void, authorizeDownload?: () => Promise<void>) {
+    check(); authorize();
+    if (!deferred(ref)) return;
+    let task = pending.get(ref);
+    if (!task) {
+      task = download(ref, authorize, authorizeDownload).finally(() => pending.delete(ref));
+      pending.set(ref, task);
+    }
+    await task;
+    check(); authorize();
+  }
+  function attachment(ref: string) {
+    check();
+    const reason = refusal(ref);
+    if (reason) throw new ExternalRelayError(reason, 422);
+    const file = availableFiles.get(ref);
+    if (!file?.snapshot) throw new ExternalRelayError("media_ref_unavailable", 422);
+    return file;
+  }
   return {
     files, seedRefs: seedRefs as ReadonlySet<string>,
+    deferredSeeds: {
+      has: (ref: string) => !frameRefs.has(ref) && deferred(ref),
+      fetch: (ref: string, signal: AbortSignal, authorizeDownload?: () => Promise<void>) =>
+        resolve(ref, () => signal.throwIfAborted(), authorizeDownload),
+    },
+    attachment,
+    async prepareAttachments(refs: string[], authorize: () => void, current: () => boolean) {
+      for (const ref of refs) if (!deferred(ref)) attachment(ref);
+      for (const ref of refs) {
+        if (!current()) return;
+        await resolve(ref, authorize);
+      }
+    },
     replaceInbound(next: NonNullable<typeof inbound>) {
       check();
+      inbound = next;
       for (const ref of inboundRefs) {
         availableFiles.delete(ref); seedRefs.delete(ref); previews.delete(ref);
       }
       inboundRefs.clear();
       for (const file of next.files) {
+        lateRefusals.delete(file.ref);
         inboundRefs.add(file.ref); availableFiles.set(file.ref, file);
         if (isInboundImage(file.mime_type)) seedRefs.add(file.ref);
       }
       owned.push(next);
     },
-    seedRefusal(ref: string) { return frameRefs.has(ref) ? "video_frame_seed_unsupported" : "media_ref_unavailable_or_expired"; },
-    attachment(ref: string) {
-      check();
-      if ((expiry.get(ref) ?? Infinity) <= now()) throw new ExternalRelayError("media_ref_expired", 422);
-      const file = availableFiles.get(ref);
-      if (!file?.snapshot) throw new ExternalRelayError("media_ref_unavailable", 422);
-      return file;
+    seedRefusal(ref: string) {
+      if (frameRefs.has(ref)) return "video_frame_seed_unsupported";
+      return refusal(ref) ?? (requestClosed() ? "lease_lost" : "media_ref_unavailable_or_expired");
     },
     async collect(results: readonly ToolProjection[]) {
       for (const result of results) {
@@ -243,6 +324,8 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
     dispose() {
       return disposing ??= (async () => {
       disposed = true; lifetime.abort();
+      await Promise.allSettled(pending.values());
+      lateRefusals.clear();
       previews.clear(); seedRefs.clear(); frameRefs.clear(); videoRefs.clear(); availableFiles.clear(); seen.clear(); outcomes.clear(); expiry.clear(); files.length = 0;
       for (const prepared of owned.splice(0)) await prepared.dispose();
       })();

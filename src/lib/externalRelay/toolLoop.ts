@@ -30,7 +30,7 @@ export const PAGE_READ_TOOL: import("./protocol").ExternalRelayTool = {
 };
 export const roundTools = (request: ExternalRelayRequest, pageRead = false) =>
   [...callableTools(request), ...(pageRead && request.delivery !== "guest" ? [PAGE_READ_TOOL] : [])];
-type LoopResolution = ActionResolution & { page?: PageReadResult };
+type LoopResolution = ActionResolution & { page?: PageReadResult; refusedBeforeExecution?: boolean };
 
 /** get_message reads only messages this request already names: a row in its
  * conversation, a reply_to on one of those rows, or a reply_to returned by an
@@ -85,7 +85,8 @@ export type ToolProjection = {
 };
 export type ToolLoopRuntime = { pageRead?: boolean; pageReader?: PageReader; sleep?: (ms: number, signal: AbortSignal) => Promise<void>; now?: () => number; monotonicNow?: () => number; onUnknownFeature?: () => Promise<unknown>;
   /** Successful read-image downloads owned by this request's media collector. */
-  seedMediaRefs?: ReadonlySet<string>; seedRefusal?: (ref: string) => string };
+  seedMediaRefs?: ReadonlySet<string>; seedRefusal?: (ref: string) => string;
+  deferredSeeds?: { has: (ref: string) => boolean; fetch: (ref: string, signal: AbortSignal) => Promise<void> } };
 export async function toolSleep(ms: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
@@ -135,15 +136,55 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
     catch (error) { if (lease.signal.aborted || !rejectionCode) throw error; }
   };
   const callsLeft = () => terminal ? 0 : Math.max(0, Math.min(remaining, 16 - sent));
-  async function send(body: ReturnType<typeof callBody>, tool: string): Promise<ActionResolution> {
+  // Preflight the complete list before any download. Dispatch still requires
+  // every ref to be in the downloaded set, including after lease and DNS waits.
+  const deferred = runtime.deferredSeeds;
+  const candidates = deferred ? {
+    has: (ref: string) => runtime.seedMediaRefs?.has(ref) || deferred.has(ref),
+  } : runtime.seedMediaRefs;
+  const seedRefusal = (refs: unknown, available: typeof candidates) => {
+    const refused = Array.isArray(refs) && refs.find(ref => typeof ref === "string" && !available?.has(ref));
+    return typeof refused === "string" ? runtime.seedRefusal?.(refused) ?? "media_ref_unavailable_or_expired" : "seed_refs_invalid";
+  };
+  async function send(body: ReturnType<typeof callBody>, tool: string): Promise<LoopResolution> {
+    const seeds = body.arguments?.seed_media_refs;
+    // Keep a local refusal distinguishable from a service response with the same code.
+    const invalidSeed = seeds ? new ExternalRelayError("invalid_arguments", 400) : undefined;
+    const seedsValid = () => !body.arguments || admittedSeedMedia(request, body.arguments, runtime.seedMediaRefs, now());
     const checkSeeds = () => {
-      if ("arguments" in body && !admittedSeedMedia(request, body.arguments ?? {}, runtime.seedMediaRefs, now()))
-        throw new ExternalRelayError("media_ref_expired", 400);
+      if (invalidSeed && !seedsValid()) throw invalidSeed;
     };
     const beforeSend = async () => { checkSeeds(); await lease.beforeSend?.(); checkSeeds(); };
-    if (!await lease.ack()) { lease.lose(); lease.signal.throwIfAborted(); }
+    if (!await lease.ack()) {
+      lease.lose(); lease.signal.throwIfAborted();
+      if (seeds) throw new ExternalRelayError("lease_lost", 409);
+    }
     lease.signal.throwIfAborted();
-    try { checkSeeds(); } catch { return { result: null, code: "media_ref_expired", output: "The image ref expired before the call was sent." }; }
+    let seedDispatched = false;
+    const seedDenied = (output: string): LoopResolution => {
+      if (output === "lease_lost") throw new ExternalRelayError("lease_lost", 409);
+      // Release the action's reservation only before its first POST.
+      if (!seedDispatched) sent--;
+      return { result: null, code: "invalid_arguments", output, refusedBeforeExecution: true };
+    };
+    // Without a collector, admittedSeedMedia checks the original expiry directly.
+    const seedFailure = () => seedDenied(runtime.seedMediaRefs ? seedRefusal(seeds, runtime.seedMediaRefs) : "media_ref_expired");
+    if (deferred && Array.isArray(seeds)) {
+      for (const ref of seeds) {
+        if (runtime.seedMediaRefs?.has(ref)) continue;
+        if (!deferred.has(ref)) return seedDenied(runtime.seedRefusal?.(ref) ?? "media_ref_unavailable");
+        await lease.beforeSend?.();
+        callSignal.throwIfAborted();
+        try { await deferred.fetch(ref, callSignal); }
+        catch (error) {
+          callSignal.throwIfAborted();
+          if (!(error instanceof ExternalRelayError) || error.code === "lease_lost") throw error;
+          return seedDenied(["too_large", "unsupported_media_type", "media_ref_expired", "media_unavailable", "download_deadline"].includes(error.code)
+            ? error.code : "media_ref_unavailable");
+        }
+      }
+    }
+    if (invalidSeed && !seedsValid()) return seedFailure();
     const action = effectOf(tool) === "action";
     const verifyingRead = action && Object.hasOwn(actionOutcomeReads, tool) ? actionOutcomeReads[tool] : undefined;
     const owner = ownerToolsEnabled && isOwnerTool(tools.find((item) => item.name === tool)!);
@@ -258,16 +299,21 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
             return unknown(lastUnknown);
           if (now() >= receiptDeadline) return unknown(lastUnknown);
         }
-        if (action) {
+        const markSent = () => {
           if (owner) possibleOwnerActions.add(body.call_id);
           else actionSent = true;
-        }
+        };
+        if (action && !seeds) markSent();
         const response = await relayCall(relay.api_base, `/requests/${encodeURIComponent(request.request_id)}/tool-calls`, "POST", body,
           relay.credential, { timeoutMs: 30_000, maxBytes: 65_536, signal: callSignal, beforeSend: async () => {
             if (reconciling && now() >= receiptDeadline) throw new ExternalRelayError("verification_deadline", 409);
             await beforeSend();
             if (reconciling && now() >= receiptDeadline) throw new ExternalRelayError("verification_deadline", 409);
-          }, prepareBody: () => { checkSeeds(); return body; } });
+          }, prepareBody: () => {
+            checkSeeds();
+            if (action && seeds) { seedDispatched = true; markSent(); }
+            return body;
+          } });
         if (reconciling && now() >= receiptDeadline) return unknown(lastUnknown);
         if (rejectionCode) return refused(rejectionCode);
         const parsed = toolCallResultSchema.safeParse(response.body);
@@ -317,6 +363,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         return { result };
       } catch (error) {
         if (lease.signal.aborted) throw error;
+        if (invalidSeed && error === invalidSeed && !ambiguous) return seedFailure();
         if (isUnknownFeatureRefusal(error)) await runtime.onUnknownFeature?.();
         if (rejectionCode) return refused(rejectionCode);
         if (error instanceof ExternalRelayError) {
@@ -362,7 +409,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
     const readsSettled = new Promise<void>((resolve) => { releaseReads = resolve; });
     // Reserve the action identity immediately, but release its send only after reads settle.
     const scheduled = calls.map((call, index) => {
-      const local = (code: string, output = "") => ({ call, local: true, body: null, task: Promise.resolve<ActionResolution>({ result: null, code, output }) });
+      const local = (code: string, output = "") => ({ call, local: true, body: null, task: Promise.resolve<LoopResolution>({ result: null, code, output }) });
       if (index >= allowance) return local("too_many_calls");
       if (!tools.some((tool) => tool.name === call.tool)) return local("not_permitted");
       let logical: Parameters<typeof callBody>[1];
@@ -383,10 +430,9 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
             ? (properties as Record<string, unknown>).seed_media_refs : undefined;
           if (!seedSchema || typeof seedSchema !== "object" || Array.isArray(seedSchema) || (seedSchema as Record<string, unknown>).type !== "array")
             return local("invalid_arguments", "seed_refs_not_advertised");
-          if (!admittedSeedMedia(request, args as Record<string, unknown>, runtime.seedMediaRefs, now())) {
+          if (!admittedSeedMedia(request, args as Record<string, unknown>, candidates, now())) {
             const refs = (args as Record<string, unknown>).seed_media_refs;
-            const refused = Array.isArray(refs) && refs.find(ref => typeof ref === "string" && !runtime.seedMediaRefs?.has(ref));
-            return local("invalid_arguments", typeof refused === "string" ? runtime.seedRefusal?.(refused) ?? "media_ref_unavailable_or_expired" : "seed_refs_invalid");
+            return local("invalid_arguments", seedRefusal(refs, candidates));
           }
         }
         logical = { tool: call.tool, arguments: args as Record<string, unknown> };
@@ -405,7 +451,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
           if (action) {
             await readsSettled;
             lease.signal.throwIfAborted();
-            if (rejectionCode || callsLeft() === 0) return { result: null, code: "too_many_calls", output: "" };
+            if (rejectionCode || callsLeft() === 0) return { result: null, code: "too_many_calls", output: "", refusedBeforeExecution: true };
             sent++;
           }
           onToolState?.(true);
@@ -433,7 +479,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
     const projections = new Map<number, ToolProjection>();
     const rows = new Map<number, RelayToolCallRecord>();
     function project(index: number, value: Awaited<typeof scheduled[number]["task"]>) {
-      const { call, local, body } = scheduled[index]!;
+      const { call, body } = scheduled[index]!;
+      const local = scheduled[index]!.local || value.refusedBeforeExecution === true;
       const action = effectOf(call.tool) === "action";
       const raw = value.result;
       const page = "page" in value ? value.page as PageReadResult | undefined : undefined;
@@ -464,8 +511,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         status, output, truncated,
         ...(page?.refusal ? { refusal: page.refusal } : {}),
         ...(action ? { effect: "action" as const } : {}),
-        ...(action && call.tool === "change_chat_rights" && !withheld && !value.unknown && raw?.status === "denied"
-          && raw.code === "not_permitted" && raw.reason_code ? { refused_before_execution: true as const } : {}),
+        ...(action && (local || call.tool === "change_chat_rights" && !withheld && !value.unknown && raw?.status === "denied"
+          && raw.code === "not_permitted" && raw.reason_code) ? { refused_before_execution: true as const } : {}),
         ...(value.outcome ? { outcome: value.outcome } : {}),
         ...(action && raw && "unknown" in value && value.unknown ? { execution_unknown: true as const } : {}),
         ...(action && raw?.delivered ? { delivered: true as const } : {}),

@@ -12,7 +12,7 @@ import { reserveDiskSpace } from "./diskBudget";
 import type { FileHandle } from "node:fs/promises";
 import type { PairedRelay } from "./store";
 
-import { hasLargeMedia, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, maxInputMediaTotalBytes, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type MediaRequest } from "./mediaInputValidation";
+import { hasLargeMedia, inboundMediaMime, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, maxInputMediaTotalBytes, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type MediaRequest } from "./mediaInputValidation";
 export { hasInboundMedia, validateMediaInput } from "./mediaInputValidation";
 const MiB = 1024 * 1024;
 // A 1 MiB claim can expand sevenfold through prompt '<' escaping and JSONL
@@ -229,6 +229,8 @@ export async function writeInboundAgentInput(files: readonly InboundFile[], prom
 }
 export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | "credential">, request: MediaRequest, runDir: string,
   options: { signal: AbortSignal; deadlineAt: number; authorize: () => void; seenMessageIds?: ReadonlySet<string>; now?: () => number; pdfValidation?: { workerEntry?: string; memoryLimitMb?: number }; skipRejected?: boolean;
+    /** Recheck a tool's live binding after resolving the media destination. */
+    authorizeDownload?: () => Promise<void>;
     /** Test seam for the large-media free-space check. */ freeBytes?: (directory: string) => Promise<number>;
     /** Test seam for a download's timer, given its budget in milliseconds. */ timer?: (ms: number) => AbortSignal;
     /** Test seam for the writer of a downloaded original. */ writeStream?: (handle: FileHandle, destination: string) => NodeJS.WritableStream;
@@ -249,8 +251,7 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
     const video = isVideoMedia;
     const large = hasLargeMedia(request);
     const totalLimit = maxInputMediaTotalBytes(request.features);
-    const mimeOf = (media: (typeof refs)[number]) => anyDocument && media.kind === "document" || video(media)
-      ? media.mime_type!.split(";")[0]!.trim().toLowerCase() : media.mime_type!;
+    const mimeOf = (media: (typeof refs)[number]) => inboundMediaMime(media, request.features)!;
     const basenames = new Map(refs.filter(media => media.availability === "ready").map((media, index) => [media.ref,
       anyDocument && media.kind === "document" && media.filename ? boundedBasename(documentBasename(media.filename))
         : `${index}${Object.hasOwn(extensions, media.mime_type!) ? extensions[media.mime_type!] : video(media) ? videoExtensions[mimeOf(media)] ?? ".video" : ".bin"}`]));
@@ -343,7 +344,7 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
                     catch (error) { if (downloadSignal.aborted) throw error; if (error instanceof ExternalRelayError) throw error; fail("unsupported_media_type", 415); }
                   }
                 } finally { await handle.close().catch(() => {}); }
-              }, { signal: downloadSignal, beforeSend: check, preparing: largeTransfer });
+              }, { signal: downloadSignal, beforeSend: check, authorizeDownload: options.authorizeDownload, preparing: largeTransfer });
               break;
             } catch (error) {
               // The file is not ready yet: wait as told, within this file's budget.
