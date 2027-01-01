@@ -154,7 +154,7 @@ test("quota observations keep advancing for Claude and Codex while inventory is 
         provenance: { source: "live", reason: null, staleSince: null }, observedAt: now } as never;
     },
   };
-  const quota = new QuotaController(registry, quotaProbe, "quota-progress", () => sampledAt);
+  const quota = new QuotaController(registry, quotaProbe, "quota-progress", () => sampledAt, undefined, async () => {});
   const committed = new Map<string, Set<string>>();
   const bothCommitted = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const realCommit = registry.recordQuotaEvaluation.bind(registry);
@@ -180,7 +180,8 @@ test("quota observations keep advancing for Claude and Codex while inventory is 
       }
       // Completion of the scheduler's original work releases the engine owner.
       await new Promise<void>(resolve => setImmediate(resolve));
-      sampledAt += 1_000;
+      // Both accounts are idle. Inventory must still be stalled at their next scheduled probe.
+      sampledAt += 30 * 60_000;
     }
   } finally {
     capture.mockRestore(); stop(); inventoryRelease.resolve(); await inventoryPass; registry.close();

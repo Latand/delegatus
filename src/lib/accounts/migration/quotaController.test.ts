@@ -1035,10 +1035,10 @@ test("a signed-out active Claude account is marked for login while every other a
       current += 5 * 60_000;
     }
     expect(statusReads).toEqual(["account-a", "account-a", "account-a"]);
-    // The failing account keeps its last reading, marked as carried forward.
+    // The first failure keeps the last live reading and reports the failed attempt.
     expect(registry.snapshot().quotaObservations.claude["account-c"]).toMatchObject({ authenticated: true,
       observedAt: "2026-12-18T18:50:00.000Z", limits: { weekly: { usedPercent: 40 } },
-      provenance: { source: "cache", reason: "quota-probe-failed" } });
+      provenance: { source: "live", reason: "quota-probe-failed" } });
     // Observation alone never moves work between accounts.
     expect(registry.engineRouting("claude").revision).toBe(routing);
     expect(Object.values(registry.snapshot().migrationIntents)).toHaveLength(0);

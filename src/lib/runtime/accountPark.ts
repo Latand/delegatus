@@ -1,5 +1,5 @@
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
-import { AUTO_BALANCE_FRESH_MS } from "@/lib/accounts/migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, quotaFreshMs } from "@/lib/accounts/migration/quotaPolicy";
 import { providerThrottleAdmission } from "@/lib/limitsThrottle";
 import { rateLimitFromQuotaObservation } from "@/lib/rateLimit";
 import type { LimitsProvenance } from "@/lib/types";
@@ -57,7 +57,7 @@ export interface AccountParkSources {
  * freshness horizon after the reading was taken. `rateLimitFromQuotaObservation`
  * only reports this exhaustion while `effectiveRemaining` still answers, and
  * that answer requires BOTH the observation and its auth check to be inside
- * `AUTO_BALANCE_FRESH_MS` — so the earlier of the two is when this park ends
+ * the observation’s freshness horizon, so the earlier of the two is when this park ends
  * unless a fresh reading renews it. Both parse finite here, because an
  * exhaustion the caller is holding could not have been reported otherwise.
  */
@@ -70,7 +70,7 @@ function unknownResetRecheckAt(observation: DurableQuotaObservation, now: number
      reading renews it. The `now + 1` floor keeps the deadline strictly ahead of
      the caller, because a deadline already reached leaves the wait behind and
      becomes the same decision re-made on every tick. */
-  return new Date(Math.max(now + 1, evidenceFrom + UNKNOWN_RESET_RECHECK_MS + 1)).toISOString();
+  return new Date(Math.max(now + 1, evidenceFrom + quotaFreshMs(observation.provenance) + 1)).toISOString();
 }
 
 /**
