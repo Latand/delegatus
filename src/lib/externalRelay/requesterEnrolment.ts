@@ -20,7 +20,7 @@ type Approval = { approvedBy: string; session: string; canStart: boolean };
 type Authorize = (store: RelayStore) => Approval;
 type Candidate = { key: string; name: string; chat: string; chatTitle: string | null; at: string; message: string };
 type Pending = Location & {
-  id: string; project: string; credential: string; revision: number; label: string;
+  id: string; project: string | null; credential: string; revision: number; label: string;
   session: string; codeDigest: string; expires: number; actor: EntryActor;
   candidate?: Candidate; contested?: true; auditedExpiry?: true; timer?: ReturnType<typeof setTimeout>;
 };
@@ -113,7 +113,6 @@ function checkedOperation(input: RequesterOperation, view: ReturnType<typeof cur
   const item = pendingFor(input, view.relay);
   if (input.action === "start_enrolment") {
     if (!approval.canStart) throw problem("owner_required", 403);
-    if (!view.project) throw problem("project_required", 400);
     if (item) throw problem("enrolment_pending");
     if (pending.size >= 256) throw problem("enrolment_limit");
     const entries = requesterEntries(view.relay, view.target);
@@ -208,7 +207,7 @@ export async function applyRequesterOperation(command: Command, authorize: Autho
     if (operation.action === "start_enrolment") {
       const code = `DLG-${randomBytes(6).toString("hex").toUpperCase()}`;
       const enrolment: Pending = { relay: operation.relay, target: operation.target, id: randomUUID(),
-        project: view.project!, credential: view.relay.credential, revision, label: operation.label, session: approval.session,
+        project: view.project, credential: view.relay.credential, revision, label: operation.label, session: approval.session,
         codeDigest: digest(code), expires: Date.now() + VALID_MS, actor };
       await auditPending(enrolment, "start_enrolment", actor, revision);
       check();

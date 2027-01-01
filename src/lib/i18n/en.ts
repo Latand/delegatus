@@ -663,7 +663,6 @@ export const en = {
   "externalRelay.requesters.empty": "No trusted requesters",
   "externalRelay.requesters.label": "Person’s label",
   "externalRelay.requesters.signIn": "Sign in with the paired owner’s Telegram account to add a person.",
-  "externalRelay.requesters.noProject": "Set a project to add a person.",
   "externalRelay.requesters.unassigned": "No project",
   "externalRelay.requesters.share": "Share this code with the person. Ask them to reply to the clone in the group, using @ to mention the clone.",
   "externalRelay.requesters.otherSession": "An enrolment is already waiting in another owner session. Finish it there; after {time} it can be closed here.",

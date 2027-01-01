@@ -333,6 +333,7 @@ export function ownerRelayHandoff(text: string, conversationId: string, project?
   const request = turn.request;
   if (!request || typeof request.text !== "string" || (request.requestText !== null && typeof request.requestText !== "string")) return { payload: null, requester };
   const entry = turn.entry;
+  if (entry?.tier === "requester" && entry.project === null) return { payload: null, requester: true };
   const forward = entry?.tier === "owner" ? turn.context?.forward : undefined;
   const context = forward ? forwardedMessagesText(forward.messages) : `Relay context:\n${text}`;
   const directive = entry?.tier === "requester"
