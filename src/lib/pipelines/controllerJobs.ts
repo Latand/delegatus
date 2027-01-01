@@ -296,7 +296,7 @@ export function pipelineControllerJobLanes(): string[] {
  * This owner holds only scheduling custody. The existing executors retain
  * their kernel locks, inherited child descriptors and durable receipts until
  * every child and checkpoint settles, including after a phase deadline. */
-export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity: (wait: Promise<void>) => Promise<void>, takeExportSlot: () => boolean) => Promise<unknown>, version: () => Promise<string>, kind: JobKind = "settlement"): boolean {
+export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity: (wait: Promise<void>, signal?: AbortSignal) => Promise<void>, takeExportSlot: () => boolean) => Promise<unknown>, version: () => Promise<string>, kind: JobKind = "settlement"): boolean {
   assertOperationLease();
   const identity = key(id, kind);
   // Publishers can wait on CPU admission for minutes. Settlement and
@@ -326,16 +326,23 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
     resumeWaitingJobs();
     return true;
   };
-  const waitOutsideCapacity = async (wait: Promise<void>) => {
+  let finished = false;
+  const waitOutsideCapacity = async (wait: Promise<void>, signal?: AbortSignal) => {
     // Keep scheduling custody while a repository predecessor owns the work.
     // Its completion must reacquire capacity before this job can execute again.
     active.delete(identity);
     resumeWaitingJobs();
     try { await wait; }
     finally {
-      await new Promise<void>(resolve => {
-        resumes.set(identity, resolve);
+      // A caller that gave up stops queueing: it only has its outcome to
+      // record. A job that already ended must not take a slot again.
+      if (!finished) await new Promise<void>(resolve => {
+        const resume = () => { signal?.removeEventListener("abort", abandon); resolve(); };
+        const abandon = () => { if (resumes.delete(identity)) { active.add(identity); resume(); } };
+        resumes.set(identity, resume);
+        signal?.addEventListener("abort", abandon, { once: true });
         resumeWaitingJobs();
+        if (signal?.aborted) abandon();
       });
     }
   };
@@ -360,6 +367,8 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
     })))
     .catch(error => console.error("[pipelines] controller job failed; durable intent retained", error))
     .finally(() => {
+      finished = true;
+      resumes.delete(identity);
       jobs.delete(identity);
       active.delete(slot);
       resumeWaitingJobs();

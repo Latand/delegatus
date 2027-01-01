@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type WebSocket from "ws";
 import { signInMemory } from "./cloudSignIns";
-import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, CodexSignedOutError, CodexSignInUnnamedError, hostedCloudDependencies, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
+import { CLOUD_CONNECT_MAX_WAITS, DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, CodexSignedOutError, CodexSignInUnnamedError, hostedCloudDependencies, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
 import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedRpcRefusal, HostedSignedOut, HostedSubmitterUnknown } from "./cloudHostedErrors";
 import { createCloudTranscriptReader } from "./cloudTranscript";
 import type { Pipeline } from "./types";
@@ -813,6 +813,172 @@ test("deferred registry connect waits on the same environment before one work tu
   expect(f.frames.at(-1)?.method).toBe("turn/start");
 });
 
+test("a container that answers after more than 40 refusals gets exactly one work turn", async () => {
+  let waits = 0, commands = 0;
+  const f = fixture({ waitForEnvironment: async () => { waits++; } });
+  f.respond((frame, socket) => {
+    if (frame.method === "command/exec" && ++commands < 100) {
+      socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } });
+      return;
+    }
+    return f.original(frame, socket);
+  });
+  const result = await f.client.submit(f.input);
+  expect(result.taskId).toBe(thread.id);
+  expect(waits).toBe(99);
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(100);
+  expect(f.frames.filter(frame => frame.method === "thread/start")).toHaveLength(1);
+  expect(f.frames.filter(frame => frame.method === "turn/start")).toHaveLength(1);
+});
+
+// Written out, so the test does not inherit a wrong constant from the client.
+const TWENTY_MINUTES = 1_200_000;
+
+/** A frozen clock the test moves, and the bound's own timer, fired by hand. */
+function connectClock() {
+  let elapsed = 0, fire: (() => void) | undefined;
+  const real = globalThis.setTimeout;
+  const clock = spyOn(performance, "now").mockImplementation(() => elapsed);
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number, ...rest: unknown[]) => {
+    if (ms === TWENTY_MINUTES) fire = run;
+    return real(run, ms, ...rest);
+  }) as typeof setTimeout);
+  return { advance: (ms: number) => { elapsed += ms; }, expire: () => { elapsed = TWENTY_MINUTES; fire?.(); },
+    restore: () => { clock.mockRestore(); timer.mockRestore(); } };
+}
+
+test.each(["sleep", "reply", "late success"] as const)("the connect wait ends at twenty minutes across a %s", async seam => {
+  const clock = connectClock();
+  try {
+    let commands = 0;
+    const f = fixture({ waitForEnvironment: async () => { if (seam === "sleep") clock.advance(TWENTY_MINUTES + 2_000); } });
+    f.respond((frame, socket) => {
+      if (frame.method !== "command/exec") return f.original(frame, socket);
+      if (++commands === 1) {
+        clock.advance(TWENTY_MINUTES - 1_000);
+        socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } });
+        return;
+      }
+      if (seam === "reply") { queueMicrotask(clock.expire); return; }
+      if (seam === "late success") clock.advance(2_000);
+      return f.original(frame, socket);
+    });
+    const error = await f.client.submit(f.input).catch(error => error);
+    expect(error).toBeInstanceOf(CloudSubmissionNotStartedError);
+    // Only a last answer of "offline" proves the container never connected.
+    expect(error.environmentFailure).toBe(seam === "sleep" ? "environment_offline" : undefined);
+    if (seam !== "sleep") expect(error.category).toBe("unavailable");
+    expect(commands).toBe(seam === "sleep" ? 1 : 2);
+    expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
+    expect(f.sockets.every(socket => socket.readyState === 3)).toBe(true);
+  } finally { clock.restore(); }
+});
+
+test.each([
+  ["superseded", "sleep"], ["superseded", "reply"], ["cancelled", "sleep"], ["cancelled", "reply"],
+] as const)("a %s lane ends a connect wait held on a %s", async (loss, seam) => {
+  let commands = 0;
+  const lose = () => { if (loss === "superseded") f.supersede(); else f.abort.abort(); };
+  const f = fixture({ waitForEnvironment: () => {
+    if (seam !== "sleep") return Promise.resolve();
+    queueMicrotask(lose);
+    return new Promise<void>(() => {});
+  } });
+  f.respond((frame, socket) => {
+    if (frame.method !== "command/exec") return f.original(frame, socket);
+    if (++commands === 1) { socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } }); return; }
+    queueMicrotask(lose);
+  });
+  const error = await f.client.submit(f.input).catch(error => error);
+  expect(error).toBeInstanceOf(CloudSubmissionNotStartedError);
+  expect(error.environmentFailure).toBeUndefined();
+  expect(commands).toBe(seam === "sleep" ? 1 : 2);
+  expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
+  expect(f.sockets.every(socket => socket.readyState === 3)).toBe(true);
+}, 4_000);
+
+test.each(["resumes", "is superseded while queued"] as const)("four starting containers leave the settlement slots free, and a lane that %s gives its slot back", async outcome => {
+  const { startPipelineControllerJob, settlePipelineControllerJobs, PIPELINE_CONTROLLER_MAX_JOBS } = await import("./controllerJobs");
+  const gate = () => { let open!: () => void; const held = new Promise<void>(resolve => { open = resolve; }); return { held, open }; };
+  const starting = gate(), peers = gate();
+  let waiting = 0;
+  const lanes = Array.from({ length: PIPELINE_CONTROLLER_MAX_JOBS }, (_, n) => {
+    let connected = false;
+    const f = fixture({ waitForEnvironment: async () => { waiting++; await starting.held; connected = true; } });
+    f.respond((frame, socket) => {
+      if (frame.method === "command/exec" && !connected) { socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } }); return; }
+      return f.original(frame, socket);
+    });
+    let result: unknown;
+    expect(startPipelineControllerJob(`cloud-connect-${outcome}-${n}`, async waitOutsideCapacity => {
+      result = await f.client.submit({ ...f.input, waitOutsideCapacity }).catch(error => error);
+    }, async () => "unchanged")).toBe(true);
+    return { f, result: () => result };
+  });
+  const until = async (done: () => boolean) => { for (let i = 0; i < 400 && !done(); i++) await new Promise(resolve => setTimeout(resolve, 5)); expect(done()).toBe(true); };
+  const start = (id: string) => startPipelineControllerJob(id, () => peers.held, async () => "unchanged");
+  try {
+    await until(() => waiting === PIPELINE_CONTROLLER_MAX_JOBS);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) expect(start(`peer-${outcome}-${n}`)).toBe(true);
+    starting.open();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    // Every slot is taken by a peer: no turn starts until one is free again.
+    expect(lanes.some(lane => lane.f.frames.some(frame => frame.method === "turn/start"))).toBe(false);
+    if (outcome === "resumes") peers.open();
+    else for (const lane of lanes) lane.f.supersede();
+    await until(() => lanes.every(lane => lane.result() !== undefined));
+    for (const lane of lanes) expect(lane.f.frames.filter(frame => frame.method === "turn/start")).toHaveLength(outcome === "resumes" ? 1 : 0);
+  } finally { starting.open(); peers.open(); await settlePipelineControllerJobs(); }
+  // Nothing leaked: the whole pool is free again.
+  const after = gate();
+  for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) expect(startPipelineControllerJob(`after-${outcome}-${n}`, () => after.held, async () => "unchanged")).toBe(true);
+  after.open(); await settlePipelineControllerJobs();
+}, 8_000);
+
+test("a job that gives up its outside wait stops queueing for a slot, and one that ended takes none back", async () => {
+  const { startPipelineControllerJob, settlePipelineControllerJobs, PIPELINE_CONTROLLER_MAX_JOBS } = await import("./controllerJobs");
+  const gate = () => { let open!: () => void; const held = new Promise<void>(resolve => { open = resolve; }); return { held, open }; };
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const wait = gate(), peers = gate(), left = gate(), after = gate(), waiting = gate(), leftEnded = gate(), abort = new AbortController();
+  let resumed = false;
+  try {
+    expect(startPipelineControllerJob("outside-abandoned", async outside => {
+      const held = outside(wait.held, abort.signal); waiting.open(); await held; resumed = true;
+    }, async () => "unchanged")).toBe(true);
+    await waiting.held;
+    for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) expect(startPipelineControllerJob(`outside-peer-${n}`, () => peers.held, async () => "unchanged")).toBe(true);
+    wait.open(); await settle();
+    expect(resumed).toBe(false);
+    abort.abort(); await settle();
+    expect(resumed).toBe(true);
+    peers.open(); await settlePipelineControllerJobs();
+
+    // This job ends while its outside wait is still running.
+    expect(startPipelineControllerJob("outside-left", async outside => { void outside(left.held).finally(leftEnded.open); }, async () => "unchanged")).toBe(true);
+    await settlePipelineControllerJobs();
+    left.open(); await settle(); await leftEnded.held;
+    for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) expect(startPipelineControllerJob(`outside-after-${n}`, () => after.held, async () => "unchanged")).toBe(true);
+  } finally { wait.open(); peers.open(); left.open(); after.open(); abort.abort(); await settlePipelineControllerJobs(); }
+}, 8_000);
+
+test("cancellation ends a connect wait at once, without the periodic authority check", async () => {
+  const real = globalThis.setInterval;
+  const interval = spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms?: number, ...rest: unknown[]) =>
+    real(ms === 1_000 ? () => {} : run, ms, ...rest)) as typeof setInterval);
+  try {
+    const f = fixture({ waitForEnvironment: () => { queueMicrotask(() => f.abort.abort()); return new Promise<void>(() => {}); } });
+    f.respond((frame, socket) => {
+      if (frame.method !== "command/exec") return f.original(frame, socket);
+      socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } });
+    });
+    const error = await f.client.submit(f.input).catch(error => error);
+    expect(error).toBeInstanceOf(CloudSubmissionNotStartedError);
+    expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(1);
+    expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
+  } finally { interval.mockRestore(); }
+}, 4_000);
+
 test.each(["exhausted", "cancelled", "superseded"] as const)("deferred registry connect %s never starts a turn", async outcome => {
   let waits = 0;
   const f = fixture({ waitForEnvironment: async signal => {
@@ -828,8 +994,8 @@ test.each(["exhausted", "cancelled", "superseded"] as const)("deferred registry 
   const error = await f.client.submit(f.input).catch(error => error);
   expect(error).toBeInstanceOf(CloudSubmissionNotStartedError);
   expect(error.environmentFailure).toBe(outcome === "exhausted" ? "environment_offline" : undefined);
-  expect(waits).toBe(outcome === "exhausted" ? 40 : 1);
-  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(outcome === "exhausted" ? 41 : 1);
+  expect(waits).toBe(outcome === "exhausted" ? CLOUD_CONNECT_MAX_WAITS : 1);
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(outcome === "exhausted" ? CLOUD_CONNECT_MAX_WAITS + 1 : 1);
   expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
   expect(f.sockets.every(socket => socket.readyState === 3)).toBe(true);
 });
@@ -864,7 +1030,7 @@ test("a known offline cause with private diagnostic detail retries without publi
   const error = await f.client.submit(f.input).catch(error => error);
   expect(error.environmentFailure).toBe("environment_offline");
   expect(error.message).not.toContain("private-header"); expect(error.message).not.toContain("private-body");
-  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(41);
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(CLOUD_CONNECT_MAX_WAITS + 1);
   expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
 });
 

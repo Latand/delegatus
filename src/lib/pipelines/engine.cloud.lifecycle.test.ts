@@ -7,7 +7,7 @@ import { pipelineControllerJobLanes, settlePipelineControllerJobs } from "./cont
 import { setCodexCloudEnvironmentId, setPipelineStageRuntime, reserveCloudStageAccount } from "@/lib/projects/settings";
 
 import { HostedCloudError } from "./cloudHostedErrors";
-import { CloudSubmissionNotStartedError, createHostedCloudStageClient } from "./cloudHostedClient";
+import { CloudSubmissionNotStartedError, CLOUD_CONNECT_MAX_WAITS, createHostedCloudStageClient } from "./cloudHostedClient";
 
 import { stubCloudBackend } from "./cloudEnvironment.fixture";
 
@@ -887,7 +887,7 @@ test.each([true, false])("a refused connect removes binding readiness and never 
     let waits = 0;
     h.ports.cloudClient = createHostedCloudStageClient({ ...backend.dependencies, waitForEnvironment: async () => { waits++; } });
     for (let i = 0; i < 8 && lane().state !== "needs_decision"; i++) await step(h);
-    expect(waits).toBe(offline ? 40 : 0);
+    expect(waits).toBe(offline ? CLOUD_CONNECT_MAX_WAITS : 0);
     expect(h.spawnInputs).toHaveLength(0);
     expect(attempt().cloud).toMatchObject({ phase: "failed", taskId: null, submissionUnresolved: false });
     expect(attempt().cloud?.fallback).toBeUndefined();
@@ -897,7 +897,7 @@ test.each([true, false])("a refused connect removes binding readiness and never 
     expect(backend.calls.filter(call => call.method === "thread/start")).toHaveLength(1);
     expect(backend.calls.some(call => call.method === "turn/start")).toBe(false);
   } finally { backend.stop(); }
-}, 15_000); // The offline case exercises all 40 connect waits and their authority checks.
+}, 180_000); // The offline case exercises every connect wait and its authority checks: about a minute.
 
 test("a stage with a ready binding survives deferred registry connect and passes in Cloud", async () => {
   const { h } = await fixture({ enabled: false, accountId: "connect-success" });
@@ -909,10 +909,21 @@ test("a stage with a ready binding survives deferred registry connect and passes
     const record = await provisionHostedProject(h);
     backend.setHead(record.lastPassedCommit);
     let waits = 0;
+    const admitted: boolean[] = [];
     h.ports.cloudClient = createHostedCloudStageClient({ ...backend.dependencies, waitForEnvironment: async () => {
+      if (waits === 0) {
+        // While this container starts, the whole settlement pool serves others.
+        await new Promise(resolve => setImmediate(resolve));
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        const jobs = await import("./controllerJobs");
+        for (let n = 0; n < jobs.PIPELINE_CONTROLLER_MAX_JOBS; n++) admitted.push(jobs.startPipelineControllerJob(`connect-peer-${n}`, () => held, async () => "unchanged"));
+        release();
+      }
       if (++waits === 8) delete replies["command/exec"];
     } });
     await submitted(h, "00000000-0000-0000-0000-000000000000");
+    expect(admitted).toEqual([true, true, true, true]);
     await step(h); await step(h);
     expect(waits).toBe(8);
     expect(attempt().verdict?.status).toBe("pass");
