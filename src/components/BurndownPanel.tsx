@@ -3,11 +3,12 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type HTMLAttributes, type ReactNode, type RefObject } from "react";
 
 import { buildSeries, burndownForAccount, burndownSegments, computePace, GAP_S, gridSegments, WINDOW_SECONDS, type BurndownSegments, type GridSegment, type PaceProjection, type WindowKey } from "@/lib/burndown";
+import type { MonthPayload } from "@/lib/burndownMonth";
 import { getLocale, useLocale, type TFunction } from "@/lib/i18n";
 import { handleOverlayEscape } from "@/lib/overlay";
 import type { BurndownPayload, BurndownSeries, EngineLimits, FiveHourGrid, LimitHit, LimitSample } from "@/lib/types";
 
-import { axisMarks, centredInside, chartXRange, idealSamples, labelSpot, levelAt, linePoints, lineRange, pathOf, PLOT_H, PLOT_W, plotScale, type PlotBox, type PlotPoint, type PlotScale } from "./burndownPlot";
+import { axisMarks, centredInside, chartXRange, idealSamples, labelSpot, levelAt, linePoints, lineRange, pathOf, PLOT_H, PLOT_W, plotScale, rangeScale, type PlotBox, type PlotPoint, type PlotScale } from "./burndownPlot";
 import { X } from "./icons";
 import { formatResetEta, windowLabel } from "./rateLimit";
 import { TooltipBubble, type BubblePosition } from "./TooltipBubble";
@@ -619,6 +620,128 @@ function LegendItem({ mark, text }: { mark: ReactNode; text: string }) {
   return <span className="flex items-center gap-1 whitespace-nowrap">{mark}{text}</span>;
 }
 
+/** The month is loaded only while its tab is open. The response names its
+    owner even when this panel was reopened during the request. */
+function MonthView({ engine, accountId, tint, hatchId }: Pick<MonthPayload, "engine" | "accountId"> & { tint: string; hatchId: string }) {
+  const { t } = useLocale();
+  const [data, setData] = useState<MonthPayload | "failed" | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`/api/limits/history?engine=${engine}&account=${encodeURIComponent(accountId)}&view=month`, { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(String(response.status));
+        const month: MonthPayload = await response.json();
+        if (!controller.signal.aborted) setData(month.engine === engine && month.accountId === accountId ? month : "failed");
+      })
+      .catch(() => { if (!controller.signal.aborted) setData("failed"); });
+    return () => controller.abort();
+  }, [engine, accountId]);
+
+  if (!data || data === "failed") {
+    return <div className="py-6 text-center text-xs text-muted">{t(data ? "burndown.failed" : "burndown.loading")}</div>;
+  }
+  return <MonthChart data={data} tint={tint} hatchId={hatchId} />;
+}
+
+function MonthChart({ data, tint, hatchId }: { data: MonthPayload; tint: string; hatchId: string }) {
+  const { t } = useLocale();
+  const { from, to, windows, gaps } = data;
+  const [ref, { width }] = useSize("month", { width: PLOT_W, height: PLOT_H });
+  const compact = width < 510;
+  const height = compact ? 144 : PLOT_H;
+  const scale = rangeScale(from, to, width, height);
+  const { x } = scale;
+  const past = "var(--color-muted)";
+  const ink = `color-mix(in srgb, var(--color-primary) 20%, ${tint})`;
+  const current = windows.find((week) => week.current);
+  const day = (at: number) => dayOf(new Date(at * 1000));
+  const dates: number[] = [];
+  const monday = new Date(from * 1000);
+  monday.setHours(0, 0, 0, 0);
+  monday.setDate(monday.getDate() + (8 - monday.getDay()) % 7);
+  for (; monday.getTime() < to * 1000; monday.setDate(monday.getDate() + 7)) {
+    const at = monday.getTime() / 1000;
+    if (x(at) >= 26 && x(at) <= width - 26) dates.push(at);
+  }
+  const reset = (early: boolean) => early ? "var(--color-warning)" : past;
+  const columns = compact ? "grid-cols-[minmax(0,1.4fr)_1fr_54px]" : "grid-cols-[142px_1fr_54px_2.8fr]";
+  const row = `grid items-center gap-x-2 px-1.5 ${columns}`;
+  return (
+    <div className="text-xs tabular-nums">
+      <div className="flex gap-2 text-[11px] leading-none text-muted">
+        <div className="flex w-8 flex-col justify-between text-right" style={{ height }}><span>100%</span><span>50%</span><span>0%</span></div>
+        <div ref={ref} className="min-w-0 flex-1">
+          <svg width={width} height={height} role="img" aria-label={t("burndown.month.chart")}>
+            <defs><HatchPattern id={hatchId} /></defs>
+            {current ? <rect x={x(current.start)} width={x(current.end) - x(current.start)} height={height} fill={tint} opacity={0.09} /> : null}
+            {gaps.map((gap) => <rect key={gap.from} data-burndown-nodata="" x={x(gap.from)} width={x(gap.to) - x(gap.from)} height={height} fill={`url(#${hatchId})`} />)}
+            {[0.5, height / 2, height - 0.5].map((y) => <line key={y} x2={width} y1={y} y2={y} className="stroke-border" />)}
+            {windows.map((week) => {
+              const color = week.current ? ink : past;
+              const stroke = week.current ? 2.25 : 1.6;
+              const { last } = week;
+              return (
+                <g key={week.start}>
+                  {week.reset && week.end >= from && week.end <= to ? (
+                    <line data-month-reset={week.early ? "early" : "planned"} x1={x(week.end)} x2={x(week.end)} y2={height}
+                      stroke={reset(week.early)} strokeWidth={1.5} strokeDasharray={week.early ? "4 3" : undefined} />
+                  ) : null}
+                  {week.runs.map((run) => run.length === 1 ? (
+                    <Dot key={run[0]!.t} at={scale.hold(run[0]!.t, run[0]!.remaining, 3.5)} r={2} color={color} />
+                  ) : (
+                    <path key={run[0]!.t} d={pathOf(linePoints(scale, run, stroke))} stroke={color} strokeWidth={stroke} strokeLinejoin="round" fill="none" />
+                  ))}
+                  {week.exhaustedAt !== null && week.exhaustedAt >= from ? (
+                    <Dot at={scale.hold(week.exhaustedAt, 0, 5)} r={DOT_R} color="var(--color-danger)" data-burndown-hit="" />
+                  ) : week.current && last.t >= from && last.remaining > 0 ? <Dot at={scale.hold(last.t, last.remaining, 5)} r={DOT_R} color={ink} /> : null}
+                </g>
+              );
+            })}
+          </svg>
+          <div className="relative h-6">
+            {dates.map((at) => <span key={at} className="absolute top-1.5 -translate-x-1/2" style={{ left: x(at) }}>{day(at)}</span>)}
+          </div>
+        </div>
+      </div>
+      <div className="mb-2 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-muted">
+        {current ? <LegendItem mark={<LegendKey kind="current" color={ink} />} text={t("burndown.month.current")} /> : null}
+        {windows.some((week) => !week.current) ? <LegendItem mark={<LegendKey kind="past" color={past} />} text={t("burndown.month.past")} /> : null}
+        {[false, true].map((early) => windows.some((week) => week.reset && week.early === early) ? (
+          <LegendItem key={String(early)} mark={<svg width="8" height="12" aria-hidden><line x1="4" x2="4" y2="12" stroke={reset(early)} strokeWidth="1.5" strokeDasharray={early ? "4 3" : undefined} /></svg>}
+            text={t(early ? "burndown.month.earlyKey" : "burndown.month.reset")} />
+        ) : null)}
+        {gaps.length ? <LegendItem mark={<GridKey kind="nodata" hatchId={hatchId} />} text={t("burndown.grid.keyNoData")} /> : null}
+      </div>
+      {windows.length ? <div className={`${row} border-t border-border py-1 text-[11px] text-muted`}>
+        <span>{t("burndown.month.week")}</span><span className="col-span-2 text-right">{t("burndown.month.used")}</span>
+      </div> : null}
+      {windows.slice().reverse().map((week) => {
+        const used = Math.round(100 - week.remaining);
+        const hit = week.exhaustedAt !== null;
+        const color = hit ? "var(--color-danger)" : week.current ? ink : past;
+        const { last } = week;
+        const note = week.exhaustedAt !== null ? t("burndown.month.hit", { at: fmtMoment(week.exhaustedAt, to, true) })
+          : week.incomplete ? t("burndown.month.last", { pct: Math.round(last.remaining), at: fmtReadingMoment(last.t, to) })
+          : t("burndown.month.left", { pct: 100 - used });
+        return (
+          <div key={week.start} data-month-row="" className={`${row} rounded-md py-1 leading-4 ${week.current ? "font-semibold" : ""}`}
+            style={week.current ? { background: `color-mix(in srgb, ${tint} 9%, transparent)` } : undefined}>
+            <span>{day(week.start)} – {day(week.end)}</span>
+            <span className="h-1.5 overflow-hidden rounded-full bg-border"><span className="block h-full" style={{ width: `${used}%`, background: color }} /></span>
+            <span className="text-right">{used} %</span>
+            <span className={`flex flex-wrap gap-x-1 font-normal text-muted ${compact ? "col-span-3" : ""}`}>
+              <span className={hit ? "font-semibold text-danger" : ""}>{note}</span>
+              {week.incomplete && !hit ? <span>{t("burndown.month.unknown")}</span> : null}
+              {week.current && week.end > last.t ? <span>· {t("burndown.month.until", { at: fmtMoment(week.end, to, true) })}</span> : null}
+              {week.early ? <span>· {t("burndown.month.early")}</span> : null}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /** Floating burndown panel for one account of one engine, anchored off the rail
     like the cleanup panel: ideal-pace vs remaining quota for the 5h and weekly
     windows. Any listed account opens it, active or not. The chart always draws;
@@ -652,7 +775,7 @@ export function BurndownPanel({
   const { t, locale } = useLocale();
   const [data, setData] = useState<BurndownPayload | null>(null);
   const [failed, setFailed] = useState(false);
-  const [picked, setPicked] = useState<WindowKey | null>(null);
+  const [picked, setPicked] = useState<WindowKey | "month" | null>(null);
   const [now] = useState(() => Math.round(Date.now() / 1000));
   const [gridPick, setGridPick] = useState<number | null>(null);
   const plotRef = useRef<HTMLDivElement>(null);
@@ -692,11 +815,11 @@ export function BurndownPanel({
   const ownershipPending = Boolean(data && !stampedForAccount);
   const loading = !failed && (!data || ownershipPending);
   // The weekly tab opens first, unless this plan reports no weekly window.
-  const window: WindowKey = picked ?? (engineData?.weekly.windowUnreported && !engineData.session.windowUnreported ? "session" : "weekly");
+  const window = picked ?? (engineData?.weekly.windowUnreported && !engineData.session.windowUnreported ? "session" : "weekly");
   // Each tab is named by the horizon its own series carries, so a plan whose
   // "5h" window is really a weekly one is never labelled 5h (issue #606).
-  const tabLabel = (key: WindowKey) => windowLabel(t, key, engineData ? engineData[key].windowSeconds / 60 : null);
-  const series = loading ? null : engineData ? engineData[window] : readingSeries(reading, window, now);
+  const tabLabel = (key: WindowKey | "month") => key === "month" ? t("burndown.month") : windowLabel(t, key, engineData ? engineData[key].windowSeconds / 60 : null);
+  const series = loading || window === "month" ? null : engineData ? engineData[window] : readingSeries(reading, window, now);
   const tint = engineTintOf(engine).color;
   const segments = series && !series.windowUnreported ? burndownSegments(series, now) : null;
   const observed = segments?.kind === "fresh" || segments?.kind === "partial";
@@ -834,22 +957,23 @@ export function BurndownPanel({
       }}
       className={`fixed ${Z.modal} flex flex-col border border-border bg-card shadow-2 ${sheet
         ? "inset-x-0 bottom-0 max-h-[85dvh] w-full overflow-y-auto rounded-t-[12px] border-b-0 pb-[env(safe-area-inset-bottom)]"
+        : window === "month" ? "bottom-3 left-1/2 max-h-[calc(100dvh-24px)] w-[calc(100vw-16px)] -translate-x-1/2 rounded-[12px] sm:absolute sm:bottom-1 sm:left-full sm:ml-2 sm:w-[min(636px,calc(100vw-100%-16px))] sm:translate-x-0"
         : "bottom-3 left-1/2 w-[min(430px,calc(100vw-16px))] -translate-x-1/2 rounded-[12px] sm:absolute sm:bottom-1 sm:left-full sm:ml-2 sm:translate-x-0"}`}
     >
-      <header className="flex items-center gap-2 border-b border-border px-3 py-2">
+      <header className={`flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 ${sheet ? "max-[365px]:flex-wrap max-[365px]:gap-y-1" : ""}`}>
         <span className="min-w-0 truncate text-[12.5px] font-bold" style={{ color: tint }}>{who}</span>
-        <span className="text-[11px] text-muted">{t("burndown.title")}</span>
+        <span className="hidden text-[11px] text-muted sm:inline">{t("burndown.title")}</span>
         {plan ? <span className="truncate text-[10px] text-muted">{plan}</span> : null}
-        <div className="ml-auto flex items-center gap-1">
+        <div className={`ml-auto flex shrink-0 items-center gap-1 ${sheet ? "max-[365px]:w-full max-[365px]:justify-between" : ""}`}>
           <div className="flex rounded-[8px] border border-border p-0.5" role="tablist" aria-label={t("burndown.windowAria")}>
-            {(["weekly", "session"] as const).map((key) => (
+            {(["weekly", "session", "month"] as const).map((key) => (
               <button
                 key={key}
                 type="button"
                 role="tab"
                 aria-selected={window === key}
                 onClick={() => { setPicked(key); setGridPick(null); }}
-                className={`rounded-[6px] px-2 py-0.5 text-[10.5px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${window === key ? "bg-sunken text-primary" : "text-muted hover:text-primary"}`}
+                className={`${sheet ? "min-h-11 min-w-11" : ""} whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${window === key ? "bg-sunken text-primary" : "text-muted hover:text-primary"}`}
               >
                 {tabLabel(key)}
               </button>
@@ -860,14 +984,16 @@ export function BurndownPanel({
             type="button"
             aria-label={t("burndown.close")}
             onClick={onClose}
-            className="rounded-[6px] p-1 text-muted hover:bg-canvas hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+            className={`grid place-items-center rounded-[6px] p-1 text-muted hover:bg-canvas hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${sheet ? "size-11" : ""}`}
           >
             <X className="h-3.5 w-3.5" aria-hidden />
           </button>
         </div>
       </header>
-      <div className="px-3 py-2.5">
-        {loading ? (
+      <div className={`px-3 py-2.5 ${window === "month" ? "overflow-y-auto overscroll-contain" : ""}`}>
+        {window === "month" ? (
+          <MonthView key={`${engine}:${accountId}`} engine={engine} accountId={accountId} tint={tint} hatchId={hatchId} />
+        ) : loading ? (
           <div className="py-6 text-center text-[12px] text-muted">{t("burndown.loading")}</div>
         ) : series?.windowUnreported ? (
           // A precise reason beats a blank chart: the engine reports no window
