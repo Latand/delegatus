@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
@@ -149,6 +150,7 @@ const inWindow = (selector: string) => document.querySelector<HTMLElement>(`[dat
 const section = (id: string) => document.querySelector<HTMLElement>(`[data-settings-section-row='${id}']`);
 
 for (const lang of ["en", "uk"] as const) test(`${lang}: at rest, three cells and three rows; Settings shows memory's state and opens the one window on its sections`, async () => {
+  soloReader();
   setLocale(lang);
   let closed = 0;
   const host = await mount(<HeaderMenuPanel project="atlas" onClose={() => { closed += 1; }} />);
@@ -167,6 +169,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: at rest, three cells an
 });
 
 for (const lang of ["en", "uk"] as const) test(`${lang}: Settings closes the menu and the window holds every entry of the old page, in sections, with a page's back row`, async () => {
+  soloReader();
   setLocale(lang);
   let closed = 0;
   const host = await mount(<><HeaderMenuPanel project="atlas" onClose={() => { closed += 1; }} /><SettingsWindowHost project="atlas" /></>);

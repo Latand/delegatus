@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
@@ -82,6 +83,7 @@ function seed() {
   new CompanionStorage().updateSettings({ backend: "codex" });
 }
 beforeEach(() => {
+  soloReader();
   saved = Object.fromEntries(variables.map((name) => [name, process.env[name]]));
   for (const name of variables) delete process.env[name];
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openai-services-dom-"));
