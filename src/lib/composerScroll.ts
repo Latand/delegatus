@@ -55,6 +55,18 @@ export function keyboardInset(layoutHeight: number, visual: VisualViewportSize |
   return Math.max(0, layoutHeight - visibleViewportHeight(layoutHeight, visual));
 }
 
+/** How far a browser with the on-screen keyboard up has panned the visible area
+    down the layout viewport, in px. Safari pans to reach the caret and keeps
+    the pan when the keyboard then changes height or the pictures sheet closes,
+    so a column that ends at the visible height ends that much above the
+    keyboard, with its first row out of sight. Never more than the keyboard's
+    overlap, which is all the room there is to pan through, and zero under a
+    pinch zoom, whose pan is the operator's own. */
+export function keyboardPan(layoutHeight: number, visual: (VisualViewportSize & { offsetTop?: number }) | null | undefined): number {
+  if (!visual || Math.abs(visual.scale - 1) > 0.01) return 0;
+  return Math.min(keyboardInset(layoutHeight, visual), Math.max(0, Math.round(visual.offsetTop ?? 0)));
+}
+
 /* The cap of a composer whose conversation has no measured height. */
 export const COMPOSER_MAX_PX = 160;
 /* ONE RULE FOR THE ROOM ABOVE THE INPUT (#1629). The composer's box holds two

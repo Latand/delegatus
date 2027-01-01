@@ -273,6 +273,123 @@ test("OpenAI: the typed draft stays editable in the field while live words are s
   expect(submitted).toEqual([]); expect(composer.status).toBeNull();
 });
 
+test("the next partial keeps a new caret and accepts typing inside the previous utterance", async () => {
+  mount("openai", true);
+  type("abc");
+  await composer.dictation.start(); await tick();
+  const ws = Socket.latest!; ws.open();
+  const el = field();
+  el.focus();
+  phrase(); turn(ws, "first", "hello"); await settleReact();
+  expect(el.value).toBe("abc hello");
+  el.setSelectionRange(5, 5);
+  for (let i = 0; i < 4; i++) audio();
+  delta(ws, "second", "world"); await settleReact();
+  expect(el.value).toBe("abc hello world");
+  expect([el.selectionStart, el.selectionEnd]).toEqual([5, 5]);
+  type(el.value.slice(0, el.selectionStart) + "!" + el.value.slice(el.selectionEnd));
+  expect(draft()).toBe("abc h!ello");
+  expect(el.value).toBe("abc h!ello world");
+  composer.dictation.discard();
+});
+
+test.each(["partial", "commit", "commit with selection", "changed preview"])("a spoken %s waits for the IME to finish the draft", async kind => {
+  mount("openai", true);
+  type("abc");
+  await composer.dictation.start(); await tick();
+  const ws = Socket.latest!; ws.open();
+  const el = field();
+  el.focus();
+  const send = (name: string) => flushSync(() => el.dispatchEvent(new dom.Event(name) as unknown as Event));
+  const preview = kind === "changed preview" ? " hel" : "";
+  if (preview) {
+    for (let i = 0; i < 4; i++) audio();
+    delta(ws, "first", "hel"); await settleReact();
+    expect(el.value).toBe("abc hel");
+    el.setSelectionRange(3, 3);
+  }
+  send("compositionstart");
+  el.value = "abcに" + preview;
+  el.setSelectionRange(4, 4);
+  send("input");
+  if (kind.startsWith("commit")) { phrase(); turn(ws, "first", "hello"); }
+  else if (preview) delta(ws, "first", "lo");
+  else {
+    for (let i = 0; i < 4; i++) audio();
+    delta(ws, "first", "hello");
+  }
+  await settleReact();
+  expect([el.value, el.selectionStart, el.selectionEnd]).toEqual(["abcに" + preview, 4, 4]);
+  el.value = "abc日" + preview;
+  if (!preview) send("input");
+  expect(el.value).toBe("abc日" + preview);
+  const start = kind === "commit with selection" ? 1 : 4;
+  el.setSelectionRange(start, 4, "backward");
+  el.scrollTop = 23;
+  send("compositionend");
+  await settleReact();
+  expect(el.value).toBe("abc日 hello");
+  expect([el.selectionStart, el.selectionEnd, el.selectionDirection, el.scrollTop]).toEqual([start, 4, "backward", 23]);
+  expect(draft()).toBe(kind.startsWith("commit") ? "abc日 hello" : "abc日");
+  composer.dictation.discard();
+});
+
+test.each([0, 9])("IME completion keeps a blank line and a selection of length %i before final speech", async length => {
+  phone = true;
+  mount("openai", true);
+  const beginning = "A long draft with words. ".repeat(20).trim();
+  type(beginning);
+  await composer.dictation.start(); await tick();
+  const ws = Socket.latest!; ws.open();
+  const el = field();
+  el.focus();
+  const send = (name: string) => flushSync(() => el.dispatchEvent(new dom.Event(name) as unknown as Event));
+  send("compositionstart");
+  el.value = beginning + "に\n\n";
+  send("input");
+  phrase(); turn(ws, "first", "hello");
+  await settleReact();
+  expect(el.value).toBe(beginning + "に\n\n");
+  const composed = beginning + "日\n\n";
+  el.value = composed;
+  send("input");
+  el.setSelectionRange(composed.length - length, composed.length, length ? "backward" : "none");
+  el.scrollTop = 73;
+  send("compositionend");
+  await settleReact();
+  expect(el.value).toBe(composed + "hello");
+  expect(draft()).toBe(el.value);
+  expect([el.selectionStart, el.selectionEnd, el.selectionDirection, el.scrollTop])
+    .toEqual([composed.length - length, composed.length, length ? "backward" : "none", 73]);
+  composer.dictation.discard();
+});
+
+test("live words and their commit keep a backward selection up to the draft boundary", async () => {
+  mount("openai", true);
+  flushSync(() => composer.setText("Typed first.   "));
+  await composer.dictation.start(); await tick();
+  const ws = Socket.latest!;
+  ws.open();
+  const el = field();
+  el.focus();
+  el.setSelectionRange(3, 12, "backward");
+  const selection = () => [el.selectionStart, el.selectionEnd, el.selectionDirection];
+  for (let i = 0; i < 4; i++) audio();
+  for (const part of ["One", " two", " three"]) {
+    delta(ws, "item-1", part);
+    await settleReact();
+    expect(selection()).toEqual([3, 12, "backward"]);
+  }
+  expect(el.value).toBe("Typed first.   One two three");
+  for (let i = 0; i < 7; i++) audio(0);
+  ws.emit({ type: "input_audio_buffer.committed", item_id: "item-1", previous_item_id: null });
+  ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-1", transcript: "One, two, three." });
+  await settleReact();
+  expect(el.value).toBe("Typed first.   One, two, three.");
+  expect(selection()).toEqual([3, 12, "backward"]);
+  await composer.dictation.stop();
+});
+
 test("OpenAI: Stop with the socket held open past the drain deadline uploads the unfinished turn once and appends it after the typed draft and earlier turns", async () => {
   mount("openai");
   batchAnswer = () => Response.json({ text: "recovered tail" });

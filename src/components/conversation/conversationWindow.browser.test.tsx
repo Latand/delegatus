@@ -9175,3 +9175,116 @@ describe("figures in the feed", () => {
     await run("defaultBrowser", (driver, browser, server) => driver.measureDefaultBrowser(browser, server));
   }, 900_000);
 });
+
+describe("delivery before the transcript catches up", () => {
+  const views = [["board", 1440, 900], ["phone", 390, 844], ["tablet", 768, 900], ["wide", 1280, 800], ["desktop", 1440, 900]] as const;
+  const message = {
+    en: "Please check why the search lane stopped after the last update. Compare the latest result with the previous run and tell me which checks are still waiting. Keep the current draft open until the release is ready.",
+    uk: "Перевір, чому робота над пошуком зупинилася після оновлення. Порівняй останній результат із попереднім запуском і напиши, які перевірки ще чекають. Залиш чернетку відкритою до виходу оновлення.",
+  };
+  type Host = Window & { llvHost: { settle(s: string): void; echo(): void } };
+  browserTest("a long send stays in the conversation with no duplicate over the field", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? os.tmpdir(), "delivery", process.env.LLV_EVIDENCE_PHASE ?? "current");
+    fs.mkdirSync(out, { recursive: true });
+    const readings: Record<string, unknown> = {};
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const board of [false, true]) {
+        const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-"));
+        const server = await serveEvidenceFixture(bundle, board ? undefined : FIXTURE);
+        try {
+          for (const [view, width, height] of views) {
+            if ((view === "board") !== board) continue;
+            for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const)
+              for (const engine of ["codex", "claude"]) for (const outcome of ["accepted", "lost", "unknown"]) {
+                const tag = [view, lang, theme, engine].join("-");
+                const query = board ? "scenario=seat-noise&case=" + (engine === "claude" ? "ii" : "v") : "case=lifecycle&frame=bounded";
+                const { context, page, pageErrors } = await openFixture(browser,
+                  `${server.base}?${query}&delivered&lang=${lang}&engine=${engine}&outcome=${outcome}`,
+                  { width, height }, theme, lang, "reduce", view === "phone", 1, new Date("2026-10-12T12:15:00Z"));
+                try {
+                  page.setDefaultTimeout(10000);
+                  const scope = page.locator(board ? "[data-kanban-seat] [data-orchestrator-conversation]" : "[data-evidence-case=lifecycle]");
+                  const row = scope.locator("[data-log-feed-scroller] [data-own-message]").filter({ hasText: message[lang] });
+                  const field = scope.locator("textarea");
+                  const capture = async (state: string) => {
+                    const name = tag + "-" + state;
+                    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+                    expect(await row.count()).toBe(1);
+                    const reading = await row.evaluate((node, text) => {
+                      const feed = node.closest("[data-log-feed-scroller]")!.getBoundingClientRect();
+                      const walker = document.createTreeWalker(node.querySelector("[data-user-bubble]")!, NodeFilter.SHOW_TEXT);
+                      while (walker.nextNode()) {
+                        if (!walker.currentNode.textContent?.includes(text)) continue;
+                        const range = document.createRange();
+                        range.selectNodeContents(walker.currentNode);
+                        const lines = [...range.getClientRects()];
+                        return { lines: lines.length, width: feed.width, bottom: lines.at(-1)?.bottom, key: node.getAttribute("data-row-key"),
+                          visible: lines.every(r => r.height > 0 && r.width > 0 && r.left >= Math.max(0, feed.left) - 1
+                            && r.right <= Math.min(innerWidth, feed.right) + 1 && r.top >= Math.max(0, feed.top) - 1
+                            && r.bottom <= Math.min(innerHeight, feed.bottom) + 1) };
+                      }
+                      throw new Error("Missing message text");
+                    }, message[lang]);
+                    readings[name] = reading;
+                    await page.screenshot({ path: path.join(out, name + ".png") });
+                    expect(reading.key).toBeTruthy();
+                    expect(reading.lines).toBeGreaterThan(0);
+                    expect(reading.visible).toBe(true);
+                    expect(reading.bottom!).toBeLessThanOrEqual((await field.boundingBox())!.y);
+                    if (board) expect(reading.width).toBeLessThanOrEqual(360);
+                    expect(await scope.locator("[data-delivery-echo], [data-testid=composer-deliveries]").count()).toBe(0);
+                    if (state === "delivered" || state === "echo") {
+                      expect(await row.locator("[data-line-target], [data-send-again]").count()).toBe(0);
+                      await field.click({ trial: true });
+                    }
+                    return reading.key;
+                  };
+                  await field.fill(message[lang]);
+                  await scope.locator('button[type="submit"]').click();
+                  await row.locator(`[data-operator-delivery="${outcome}"]`).waitFor();
+                  const key = await capture(outcome);
+                  const button = row.locator(outcome === "lost" ? "[data-send-again]" : "[data-line-target]");
+                  const target = await button.boundingBox();
+                  expect(target).toBeTruthy();
+                  expect(target!.y).toBeGreaterThanOrEqual(0);
+                  expect(target!.y + target!.height).toBeLessThanOrEqual((await field.boundingBox())!.y);
+                  expect(target!.x).toBeGreaterThanOrEqual(0);
+                  expect(target!.x + target!.width).toBeLessThanOrEqual(width);
+                  readings[tag + "-" + outcome + "-target"] = target;
+                  await button.click({ trial: true });
+                  if (outcome !== "lost") {
+                    await button.click();
+                    const action = page.locator(outcome === "unknown" ? "[data-outbox-check]" : "[data-outbox-interrupt]");
+                    await action.click({ trial: true });
+                    readings[tag + "-" + outcome + "-action"] = await action.boundingBox();
+                    if (view === "phone") await page.locator("[data-mobile2-close]").click();
+                    else await page.keyboard.press("Escape");
+                  }
+                  if (outcome === "accepted") {
+                    await page.evaluate(() => (window as unknown as Host).llvHost.settle("delivered"));
+                    await row.locator("[data-operator-delivery=confirmed]").waitFor({ state: "attached" });
+                    expect(await capture("delivered")).toBe(key);
+                    await page.evaluate(() => (window as unknown as Host).llvHost.echo());
+                    await row.locator("[data-outbox-entry]").waitFor({ state: "detached" });
+                    expect(await capture("echo")).toBe(key);
+                  }
+                  expect(pageErrors).toEqual([]);
+                } catch (error) {
+                  console.error(tag, outcome, pageErrors, await page.locator("[data-operator-delivery]").evaluateAll(nodes => nodes.map(n => n.outerHTML.slice(0, 400))));
+                  await page.screenshot({ path: path.join(out, "failure.png") });
+                  throw error;
+                } finally { await context.close(); }
+              }
+          }
+        } finally {
+          server.stop();
+          fs.rmSync(bundle, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings));
+      await browser.close();
+    }
+  }, 900_000);
+});

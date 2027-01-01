@@ -11,6 +11,7 @@ import { TimelineBox } from "@/components/feed/timeline/surface";
 import { UserMessageRow } from "@/components/feed/UserMessageRow";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { useMeAsSender } from "@/components/team/teamClient";
+import { useFullDeliveryText } from "@/hooks/useFullDeliveryText";
 import { useCoarsePointer } from "@/hooks/useCoarsePointer";
 import { refreshRuntime } from "@/hooks/useRuntime";
 import { useDeliveryProgress } from "@/hooks/useDeliveryProgress";
@@ -175,7 +176,11 @@ export function ConversationMessageRow({
       progress: pendingOperation ? progress.records.get(pendingOperation) ?? null : null,
     })
     : null;
-  const text = entry?.textAttachment ? entry.textAttachment.text
+  const summary = entry?.receiptSummary && !canonical && entry.operationId ? entry.text : "";
+  const full = useFullDeliveryText(entry?.operationId ?? "", summary);
+  const text = entry?.receiptSummary && canonical ? canonical.text
+    : summary ? full.whole ? full.text : full.text.trimEnd() + "…"
+    : entry?.textAttachment ? entry.textAttachment.text
     : entry?.text.trim() ? entry.text : canonical?.text ?? entry?.text ?? "";
   const selectedContext = canonical?.selectedContext ?? entry?.selectedContext ?? null;
   const attachments = entry ? entry.images + (entry.files ?? 0) : 0;

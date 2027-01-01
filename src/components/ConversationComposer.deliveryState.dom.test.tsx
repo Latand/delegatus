@@ -2,8 +2,7 @@
  * Issue #264 — delivery state without badge clutter.
  *
  * Successful deliveries render NO persistent chrome (the feed bubble is the
- * receipt, bridged by a quiet self-clearing echo line while the transcript
- * lags), failures render once inline with Retry/Edit/Dismiss, and a dismissal
+ * receipt even while the transcript lags), failures render once inline with Retry/Edit/Dismiss, and a dismissal
  * persists per conversation across a composer remount.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -13,6 +12,7 @@ import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
+import { runtimePresentationReceipt, terminalRetryOperationId } from "@/lib/runtime/contracts";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
 import type { FileEntry } from "@/lib/types";
@@ -60,7 +60,10 @@ function publishRuntimeView(next: RuntimeSessionView | null): void {
 }
 import {
   enqueueOutbox,
+  nextDispatch,
   publishTranscriptEchoes,
+  transcriptEchoBindings,
+  visibleOutbox,
   readOutbox,
   resetOutboxForTests,
   updateOutbox,
@@ -164,11 +167,12 @@ test("the standalone receipt stack excludes automatic lifecycle operations in ev
 
 const structuredRuntimeView = (
   liveTurn: { turnId: string; text: string } | null,
+  engine: "codex" | "claude" = "codex",
 ): RuntimeSessionView => ({
   session: {
     conversationId: "conv-quiet",
-    sessionKey: { engine: "codex", sessionId: "conv-quiet" },
-    hostKind: "codex-app-server",
+    sessionKey: { engine, sessionId: "conv-quiet" },
+    hostKind: engine === "codex" ? "codex-app-server" : "claude-broker",
     host: "hosted",
     turn: liveTurn ? "running" : "idle",
     provenance: "structured",
@@ -341,79 +345,102 @@ test("a dismissed failure stays dismissed across a composer remount", async () =
   await act(async () => second.root.unmount());
 });
 
-test("a delivered send shows one quiet echo line that clears when the exact bubble lands in the feed", async () => {
-  setLocale("uk");
-  mockTargets();
-  const delivered = receipt({ operationId: "op-echo", status: "delivered", text: "я хочу стрілочками переміщатися" });
-  publishReceipts([delivered]);
-
-  // Transcript older than the delivery: the echo bridges the feed lag.
-  const { host, root } = await renderInto(<ConversationComposer file={file(1)} />);
-  const echo = host.querySelector("[data-delivery-echo]") as HTMLElement;
-  expect(echo).toBeTruthy();
-  expect(echo.textContent).toContain("я хочу стрілочками переміщатися");
-  expect(echo.textContent).toContain(translate("uk", "composer.deliveredEcho"));
-  // No green pill anywhere: the delivered state renders no Badge chrome.
-  expect(host.querySelector("[data-receipt-status]")).toBeNull();
-  expect(host.querySelector("[data-runtime-receipt-stack]")).toBeNull();
-
-  // The exact transcript bubble is authoritative even when its mtime predates
-  // the final delivered receipt.
-  await settle(() => publishTranscriptEchoes("conv-quiet", new Map([[delivered.text!, 1]])));
-  expect(host.querySelector("[data-delivery-echo]")).toBeNull();
-  await act(async () => root.unmount());
-});
-
-test("a streaming assistant reply retires its delivering outbox bubble", async () => {
-  mockTargets();
-  const responding = receipt({
-    operationId: "turn-replied",
-    idempotencyKey: "key-replied",
-    status: "delivering",
-    turnId: null,
-    text: "the assistant is answering this",
+for (const engine of ["codex", "claude"] as const) {
+  test.each(["live turn", "cold tab"])("%s before the delayed " + engine + " record keeps one row", async source => {
+    mockTargets();
+    const card = "conv-quiet";
+    const text = "the assistant is answering this ".repeat(12);
+    const responding = receipt({
+      operationId: "operation-replied", idempotencyKey: "key-replied",
+      at: "2026-07-18T10:00:00.000Z", status: source === "cold tab" ? "delivered" : "delivering",
+      turnId: engine === "codex" ? "native-turn" : null, text,
+    });
+    const id = responding.idempotencyKey;
+    const at = Date.parse(responding.at);
+    if (source === "live turn") {
+      enqueueOutbox(card, { id, text, images: 0, at });
+      updateOutbox(card, id, { state: "delivering" });
+    }
+    publishReceipts([responding, receipt({ operationId: "foreign", conversationId: "other" })]);
+    publishRuntimeView(structuredRuntimeView(null, engine));
+    const { host, root } = await renderInto(<ConversationComposer file={{ ...file(1), engine }} />);
+    try {
+      const row = { id: "native-record", text, submissionId: id };
+      const visible = (records: typeof row[] = []) => {
+        const bound = transcriptEchoBindings(card, records);
+        return visibleOutbox(readOutbox(card), new Map(), at + 900_000, null, at + 60_000, new Set(bound.values()));
+      };
+      if (source === "live turn") {
+        expect(visible()[0]?.state).toBe("delivering");
+        await settle(() => publishRuntimeView(structuredRuntimeView({
+          turnId: responding.turnId ?? responding.operationId, text: "streaming reply",
+        }, engine)));
+        expect(readOutbox(card)[0]!.responseStartedAt).toBeNumber();
+        expect(visible()).toHaveLength(1);
+        await settle(() => publishReceipts([{ ...responding, status: "delivered", revision: 2 }]));
+      }
+      expect(visible()).toMatchObject([{ id, text, state: "delivered" }]);
+      expect(nextDispatch(readOutbox(card))).toBeNull();
+      expect(host.querySelector("[data-testid=composer-deliveries]")).toBeNull();
+      expect(visible([{ ...row, submissionId: "another" }])).toHaveLength(1);
+      expect([...transcriptEchoBindings(card, [row]).values()]).toEqual([id]);
+      expect(visible([row])).toEqual([]);
+      await settle(() => publishTranscriptEchoes(card, [row]));
+      expect(visible()).toEqual([]);
+      expect(nextDispatch(readOutbox(card))).toBeNull();
+    } finally { await act(async () => root.unmount()); }
   });
-  enqueueOutbox("conv-quiet", {
-    id: responding.idempotencyKey,
-    text: responding.text!,
-    images: 0,
-    at: Date.parse(responding.at),
-  });
-  updateOutbox("conv-quiet", responding.idempotencyKey, { state: "delivering" });
-  publishReceipts([responding]);
-  publishRuntimeView(structuredRuntimeView(null));
+}
 
-  const { root } = await renderInto(<ConversationComposer file={file(1)} />);
-  expect(readOutbox("conv-quiet")[0]).toMatchObject({ state: "delivering" });
-
-  await settle(() => publishRuntimeView(structuredRuntimeView({
-    turnId: responding.operationId,
-    text: "streaming reply",
-  })));
-  expect(readOutbox("conv-quiet")[0]).toMatchObject({
-    id: responding.idempotencyKey,
-    state: "delivered",
-  });
-  expect(readOutbox("conv-quiet")[0]!.responseStartedAt).toBeNumber();
-  await act(async () => root.unmount());
-});
-
-test("dismissing the echo hides it immediately and persistently", async () => {
-  mockTargets();
-  publishReceipts([receipt({ operationId: "op-echo-dismiss", status: "delivered", text: "quiet now" })]);
-
-  const { host, root } = await renderInto(<ConversationComposer file={file(1)} />);
-  const echo = host.querySelector("[data-delivery-echo]") as HTMLElement;
-  const dismiss = echo.querySelector("button") as HTMLButtonElement;
-  expect(dismiss.getAttribute("aria-label")).toBe(translate("en", "runtime.receipt.dismiss"));
-  await settle(() => dismiss.click());
-  expect(host.querySelector("[data-delivery-echo]")).toBeNull();
-  await act(async () => root.unmount());
-
-  const again = await renderInto(<ConversationComposer file={file(1)} />);
-  expect(again.host.querySelector("[data-delivery-echo]")).toBeNull();
-  await act(async () => again.root.unmount());
-});
+for (const engine of ["codex", "claude"] as const) {
+  test.each(["raw", "projected", "second retry", "foreign", "unsettled", "echo first"])(
+    engine + " fresh tab resolves a confirmed retry by its operation (%s)", async mode => {
+      const card = "conv-quiet";
+      const operationId = "original-operation";
+      const id = "original-submission";
+      const parent = mode === "second retry" ? terminalRetryOperationId(operationId) : operationId;
+      const leaf = terminalRetryOperationId(parent);
+      const attempt = {
+        ...receipt({ operationId: leaf, idempotencyKey: "new-attempt", at: "2026-07-18T10:00:00.000Z" }),
+        retryOfOperationId: parent, presentationOperationId: operationId, presentationRevision: 4,
+      };
+      const shown = mode === "raw" ? attempt : runtimePresentationReceipt(attempt);
+      const calls: string[] = [];
+      const record = { id: "operator-row", submissionId: id, text: "message" };
+      const { promise, resolve } = Promise.withResolvers<Response>();
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        if (!String(input).startsWith("/api/runtime/operations/")) return Response.json({});
+        calls.push((init?.method ?? "GET") + " " + String(input));
+        return promise;
+      }) as typeof fetch;
+      publishReceipts([shown]);
+      publishRuntimeView(structuredRuntimeView(null, engine));
+      const { host, root } = await renderInto(<ConversationComposer file={{ ...file(1), engine }} />);
+      try {
+        expect(calls).toEqual(["GET /api/runtime/operations/" + leaf]);
+        if (mode === "echo first") await settle(() => publishTranscriptEchoes(card, [record]));
+        await settle(() => resolve(Response.json({ receipt: mode === "unsettled" ? attempt : receipt({
+          operationId: leaf, idempotencyKey: id, conversationId: mode === "foreign" ? "another" : card,
+          text: null, at: attempt.at,
+        }) })));
+        await settle(() => publishReceipts([shown]));
+        const visible = () => visibleOutbox(readOutbox(card), new Map(), Date.parse(attempt.at) + 60_000);
+        if (["unsettled", "foreign", "echo first"].includes(mode)) {
+          expect(visible()).toEqual([]);
+          return;
+        }
+        expect(visible()).toMatchObject([{ id, text: attempt.text, operationId: leaf, state: "delivered" }]);
+        expect(host.querySelector("[data-testid=composer-deliveries]")).toBeNull();
+        expect(nextDispatch(readOutbox(card))).toBeNull();
+        await settle(() => publishTranscriptEchoes(card, [{ ...record, submissionId: "new-attempt" }]));
+        expect(visible()).toHaveLength(1);
+        await settle(() => publishTranscriptEchoes(card, [record]));
+        expect(visible()).toEqual([]);
+        expect(calls).toHaveLength(1);
+      } finally { await act(async () => root.unmount()); }
+    },
+  );
+}
 
 test("visual acceptance: the delivery surfaces hold at desktop and 390px in both locales", async () => {
   /* No pixel browser in CI — acceptance is structural: the classes that carry
@@ -436,13 +463,8 @@ test("visual acceptance: the delivery surfaces hold at desktop and 390px in both
       ]);
       const { host, root } = await renderInto(<ConversationComposer file={file(1)} />);
 
-      // Success: one quiet echo line, truncated, never a Badge pill.
-      const echo = host.querySelector("[data-delivery-echo]") as HTMLElement;
-      const echoText = echo.querySelector("span[title]") as HTMLElement;
-      expect(echoText.className).toContain("truncate");
-      expect(echoText.className).toContain("max-w-[85%]");
-      const echoDismiss = echo.querySelector("button") as HTMLElement;
-      if (mobile) expect(echoDismiss.className).toContain("h-11 w-11");
+      expect(host.querySelector("[data-delivery-echo], [data-testid=composer-deliveries]")).toBeNull();
+      expect(host.textContent).not.toContain("довге доставлене повідомлення");
 
       // Failure: one disclosure whose row wraps actions under the text at 390px.
       const stack = host.querySelector("[data-runtime-receipt-stack]") as HTMLElement;

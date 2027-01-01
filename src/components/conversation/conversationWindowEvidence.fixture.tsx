@@ -1,5 +1,6 @@
 "use client";
 
+import { deliveryResponse } from "./fixtures/delivery.fixture";
 import { StagePlaceholderPane } from "@/components/pipelines/StagePlaceholderPane";
 import { MobilePipelineScreen } from "@/components/mobile/MobilePipelineScreen";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
@@ -602,7 +603,7 @@ const LIFE_SESSION = () => ({
       imageInput: { supported: true },
       runtimeSettings: { perTurnEffort: true, perTurnModel: false },
     },
-    activeTurnId: null,
+    activeTurnId: params.has("delivered") ? "turn-1" : null,
   },
   uiState: {},
   attentions: [],
@@ -743,6 +744,10 @@ function installFakeTransport(): void {
   const realFetch = globalThis.fetch.bind(globalThis);
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    if (params.has("delivered")) {
+      const response = deliveryResponse(new URL(url, location.origin), init, LIFE_CARD, fakeHost.engine);
+      if (response) return response;
+    }
     if (url.startsWith("/api/log/provenance")) {
       /* The review's own probe: the join held open for as long as the
          scenario says, so nothing about the row may depend on it arriving. */
@@ -1158,8 +1163,13 @@ function mountLifecycle(root: HTMLElement, scene: ReactNode = <LifecycleFixture 
       loadOlder: async () => 0, prependGen: 0,
     }),
   });
+  if (params.has("delivered")) {
+    fakeHost.engine = params.get("engine") === "claude" ? "claude" : "codex";
+    fakeHost.turn = "running";
+    lifecycleRevision = 1;
+  }
   installFakeComposerHost();
-  fakeHost.lines = [LIFE_OPENING];
+  fakeHost.lines = [lifeOpening()];
   (window as unknown as { llvHost: LifecycleControls }).llvHost = lifecycleControls();
   createRoot(root).render(scene);
 }

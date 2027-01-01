@@ -45,7 +45,7 @@ const mobileViewport = false;
 import { ConversationComposer } from "./ConversationComposer";
 import { OutboxBubbles, useOutboxRowActions } from "./conversation/OutboxBubbles";
 import { messageRowRecovery } from "./conversation/rowRecovery";
-import { readOutbox, resetOutboxForTests, retryOutbox, useOutbox } from "./conversation/outbox";
+import { OUTBOX_LIMIT, readOutbox, resetOutboxForTests, retryOutbox, useOutbox, visibleOutbox, publishTranscriptEchoes } from "./conversation/outbox";
 import { capabilitiesFor } from "./agentCapabilities";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
 
@@ -395,6 +395,32 @@ test("saved delivery proof wins over a later admitted lookup without its receipt
   });
 });
 
+test("a confirmed attachment survives byte release in a tab with every queue slot occupied", async () => {
+  await scenario("attachment", async fixture => {
+    const { conversationId, key } = fixture;
+    flushSync(() => fixture.root.render(null));
+    sessionStorage.clear();
+    resetOutboxForTests();
+    const held = Array.from({ length: OUTBOX_LIMIT }, (_, n) => ({
+      id: `pending-${n}`, text: "waiting", at: n, images: 0, state: "failed" as const,
+    }));
+    sessionStorage.setItem(`llvOutbox:${conversationId}`, JSON.stringify(held));
+    fixture.publish([{ ...fixture.state.receipt!, at: "2026-07-18T10:00:00.000Z", text: "summary" }]);
+    fixture.render();
+    await until(() => readOutbox(conversationId).some(item => item.id === key && item.state === "delivered"));
+    const ref = { conversationId, key };
+    for (let n = 0; n < 250 && await composerSubmissionPayloads.restore(ref); n++) await sleep(4);
+    expect(await composerSubmissionPayloads.restore(ref)).toBeNull();
+    const visible = () => visibleOutbox(readOutbox(conversationId), new Map(), Date.now());
+    expect(visible().filter(item => item.id === key)).toMatchObject([
+      { text: "Synthetic confirmed message", state: "delivered", images: 1 },
+    ]);
+    publishTranscriptEchoes(conversationId, [{ id: "native", text: "Synthetic confirmed message", submissionId: key }]);
+    expect(visible()).toEqual(held);
+    expect(fixture.state.sends).toBe(1);
+  });
+});
+
 test("a payload restored in a new tab binds bare admission for operation recovery", async () => {
   await scenario("attachment", async fixture => {
     sessionStorage.clear();
@@ -428,9 +454,9 @@ test("a payload restored in a new tab binds bare admission for operation recover
     expect(restored).toBeNull();
     expect(admissionReads).toBeGreaterThan(0);
     expect(operationReads).toBeGreaterThan(0);
-    expect(fixture.state.sends).toBe(1);
-    expect(fixture.host.querySelectorAll("[data-delivery-echo]")).toHaveLength(1);
-    expect(fixture.host.querySelector("[data-delivery-echo]")?.textContent).toContain("Synthetic confirmed message");
+    await fixture.delivered();
+    expect(fixture.host.querySelector("[data-delivery-echo]")).toBeNull();
+    expect(fixture.host.querySelector("[data-message-row]")?.textContent).toContain("Synthetic confirmed message");
     expect((fixture.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("Draft from the new tab");
     expect(fixture.host.textContent).not.toContain(translate("uk", "composer.deliveryUnconfirmed"));
   });

@@ -13,6 +13,7 @@ import type { SelectedContextRef } from "@/lib/selection/selectedContext";
 import type { NativeQueueCommand } from "./nativeQueueContracts";
 import type { MessageOrigin } from "./messageOrigin";
 import type { RuntimeImageCapability, StructuredImageRef } from "./structuredContent";
+export { terminalRetryOperationId } from "./deliveryDedup";
 export { LIVE_CONTEXT_NOT_ACKNOWLEDGED, LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "./injectionReasons";
 
 export const RUNTIME_SCHEMA_VERSION = 1;
@@ -107,15 +108,6 @@ export const MODEL_CHANGE_AWAITS_CONTEXT = "model change is waiting for current-
  * of its own has to be bounded by this number, and the only way to keep them
  * bounded by the SAME number is for there to be one.
  */
-/** The operation id the runtime journal gives the new attempt of a terminal
-    operation: deterministic, so the Viewer writes the attempt's owner row and
-    record under it before the retry command leaves the process
-    (docs/design/delivery-progress-and-drain.md, A2). The journal computes the
-    same id itself; a test pins the two together. */
-export function terminalRetryOperationId(operationId: string): string {
-  return `retry_${createHash("sha256").update(operationId).digest("hex")}`;
-}
-
 export const RUNTIME_IDEMPOTENCY_KEY_LIMIT = 200;
 
 /** Whether the runtime journal would admit an operation under this key. The

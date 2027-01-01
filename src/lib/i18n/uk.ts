@@ -1714,7 +1714,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "composer.ingressStop.outcome-unknown": "передачу перервано",
   "composer.ingressStop.idempotency-conflict": "інше повідомлення має той самий ключ",
   "composer.admissionLookupUnknown": "Досі невідомо, чи повідомлення надіслане. Повторно нічого не надсилали; перевірте ще раз за мить.",
-  "composer.outboxFull": "Черга повідомлень заповнена: усі записи ще не вирішено. Спершу повторіть, відновіть або видаліть одне з них; чернетку збережено.",
+  "composer.outboxFull": "Черга повідомлень заповнена. Дочекайтеся оновлення розмови або перевірте повідомлення в черзі. Чернетку збережено.",
   "composer.runtimePill": "Модель і міркування — застосується до наступного повідомлення",
   // Чернетки відповідей, які менеджер пропонує під своїм повідомленням (#1202)
   "composer.reasoningGroup": "Міркування",
@@ -1763,7 +1763,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "composer.deliveryDiscardHandover": "Повідомлення передається агенту. Відкидання стане доступним, коли передача завершиться.",
   "composer.deliveryRetryFailed": "Не вдалося повторити доставку. Повідомлення збережено. Перевірте його стан перед наступною спробою.",
   "composer.receiptFailed": "не доставлено",
-  "composer.deliveredEcho": "Доставлено — зʼявиться у стрічці",
   "composer.retrySend": "Надіслати ще раз",
   "composer.placeholderRelay": "написати — передам через кореневу сесію…",
   "composer.placeholderSpawn": "промпт — агент запуститься…",

@@ -184,3 +184,48 @@ test("the insert appends to what is already typed and clears the last status (#1
   expect(spies.field.value).toBe("already typed spoken words");
   expect(composer!.status).toBeNull();
 });
+
+test("an insert leaves a selection in the draft as it was, direction included, and one moved since alone", () => {
+  const { field } = mountComposer();
+  Object.defineProperty(dom.document, "activeElement", { configurable: true, get: () => field });
+  try {
+    field.setSelectionRange(2, 6, "backward");
+    flushSync(() => composer!.insertSpoken("spoken words"));
+    flushFrames();
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([2, 6, "backward"]);
+    flushSync(() => composer!.insertSpoken("and more"));
+    field.setSelectionRange(1, 3, "forward");
+    flushFrames();
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 3, "forward"]);
+    expect(field.value).toBe("already typed spoken words and more");
+  } finally {
+    delete (dom.document as unknown as Record<string, unknown>).activeElement;
+  }
+});
+
+test.each(["blur", "compositionstart", "wheel", "pointerdown", "input"])("a later %s cancels the dictation frame", event => {
+  const { field, focusCalls } = mountComposer();
+  flushSync(() => composer!.insertSpoken("spoken words"));
+  field.dispatchEvent(new Event(event));
+  field.scrollTop = 23;
+  flushFrames();
+  expect(focusCalls).toEqual([]);
+  expect(field.scrollTop).toBe(23);
+});
+
+test("a replacement field and a newer draft each invalidate the spoken insert", () => {
+  const { field, focusCalls } = mountComposer();
+  flushSync(() => composer!.insertSpoken("first"));
+  const value = field.value;
+  flushSync(() => { composer!.setText("edited"); composer!.setText(value); });
+  flushFrames();
+  expect(focusCalls).toEqual([]);
+  flushSync(() => composer!.insertSpoken("second"));
+  const other = document.createElement("textarea");
+  other.value = field.value;
+  document.body.append(other);
+  flushSync(() => composer!.attachInput(other));
+  flushFrames();
+  expect(document.activeElement).not.toBe(other);
+  expect(focusCalls).toEqual([]);
+});

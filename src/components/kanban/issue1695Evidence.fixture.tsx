@@ -28,7 +28,9 @@ import { appConnectForm } from "@/lib/forge/appConnectForm";
 import type { AppConnectRow } from "@/lib/forge/appConnectTypes";
 import { issueReportPreviewText } from "@/lib/issueReports/previewText";
 import type { IssueReportFinding } from "@/lib/issueReports/scrub";
-import { enqueueOutbox, OUTBOX_LIMIT, readOutbox, seedLaunchOutbox, updateOutbox } from "@/components/conversation/outbox";
+import { deliveryResponse } from "@/components/conversation/fixtures/delivery.fixture";
+import { deliveryDedupToken } from "@/lib/runtime/deliveryDedup";
+import { enqueueOutbox, outboxReceiptPatch, OUTBOX_LIMIT, readOutbox, seedLaunchOutbox, updateOutbox } from "@/components/conversation/outbox";
 import { DeputyBlock } from "@/components/conversation/DeputyBlock";
 import { SeatDeputyChip } from "@/components/orchestrator/SeatDeputyChip";
 import type { SeatDeputyView } from "@/lib/orchestrator/deputyView";
@@ -987,6 +989,29 @@ if (SEAT_NOISE) {
   }
   else if (NOISE_CASE === "iv") seatOn("codex", "gpt-5.6-sol", "low", "iv-old");
   else if (NOISE_CASE === "v") seatOn("codex", "gpt-5.6-sol", "high", "v");
+}
+const SEAT_DELIVERED = SEAT_NOISE && new URLSearchParams(location.search).has("delivered");
+let seatEcho = "";
+const seatRecordId = ["bf809831", "369d", "4712", "821a", "271daab62621"].join("-");
+if (SEAT_DELIVERED) {
+  localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ collapsed: {}, placement: "side", width: 360 }));
+  const card = orchestrator.conversationId!;
+  const entry = () => readOutbox(card)[0]!;
+  Object.assign(window, { llvHost: {
+    settle() {
+      const row = entry();
+      const receipt = { ...row.deliveryReceipt!, revision: 2, status: "delivered" as const };
+      seatUndeliveredReceipts = [receipt];
+      updateOutbox(card, row.id, outboxReceiptPatch(row, receipt.status, receipt, Date.now())!);
+    },
+    echo() {
+      const { text, id } = entry();
+      seatEcho = (orchestrator.engine === "codex"
+        ? line(0, { type: "event_msg", payload: { type: "user_message",
+          message: `<!-- llv:structured-user dedup=${deliveryDedupToken("operation-" + id)} -->\n${text}` } })
+        : line(0, { type: "user", uuid: seatRecordId, promptSource: "sdk", message: { role: "user", content: text } })) + "\n";
+    },
+  } });
 }
 /* The first-message cases (p: a plain spawn's prompt, s: a seat's mandate with Confirm pressed, f: a failed launch).
    The raw recovery envelope rides in `error` on every pending step on purpose: the window must not print it. The
@@ -3161,7 +3186,7 @@ function transcriptOf(pathname: string): string {
       return `${[
         rollout(8 * MIN, { type: "user_message", message: "Keep the search fix moving." }),
         rollout(2 * MIN, { type: "agent_message", message: "Search: the verifier passed on the second attempt. Nothing needs you." }),
-      ].join("\n")}\n`;
+      ].join("\n")}\n` + seatEcho;
     }
     return `${[
       asked(8 * MIN, "Keep the search fix moving."),
@@ -3172,7 +3197,7 @@ function transcriptOf(pathname: string): string {
       ...tool(4 * MIN, "toolu_seat_update_task", "mcp__viewer__update_task", { taskId: SEAT_TASK_ID, status: "assigned" }),
       ...tool(3 * MIN, "toolu_seat_shell", "Bash", { command: SEAT_SHELL, description: "Check the worktree" }),
       said(2 * MIN, "Search: the verifier passed on the second attempt. Nothing needs you."),
-    ].join("\n")}\n`;
+    ].join("\n")}\n` + seatEcho;
   }
   if (VOICE && file === orchestrator) {
     const codex = file.engine === "codex";
@@ -5081,6 +5106,15 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (answer) return answer;
   }
   const url = new URL(String(input), location.origin);
+  if (SEAT_DELIVERED) {
+    const card = orchestrator.conversationId!;
+    const response = deliveryResponse(url, init, card, orchestrator.engine);
+    if (response) return response;
+    if (url.pathname === "/api/log/provenance") {
+      const key = readOutbox(card)[0]?.id;
+      return json({ messages: key ? { [seatRecordId]: { origin: "operator", submissionId: key } } : {}, occurrences: [] });
+    }
+  }
   if (url.pathname === "/api/activity/year") return serverFetch(input, init);
   if (CLOUD_PAIR && (url.pathname === "/api/logs" || url.pathname.endsWith("/transcript"))) return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")
@@ -6024,7 +6058,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const bytes = new TextEncoder().encode(data);
       const size = bytes.length;
       /* The first-message window reads a transcript that grows: the route answers from the caller's offset, as the real one does. */
-      if ((FIRST_MESSAGE || FEED_RECOVERY || FEED_CONTINUITY || VOICE || DECISIONS) && req.offset > 0 && req.offset < size) return [req.id, { data: new TextDecoder().decode(bytes.slice(req.offset)), start: req.offset, offset: size, size }];
+      if ((SEAT_DELIVERED || FIRST_MESSAGE || FEED_RECOVERY || FEED_CONTINUITY || VOICE || DECISIONS) && req.offset > 0 && req.offset < size) return [req.id, { data: new TextDecoder().decode(bytes.slice(req.offset)), start: req.offset, offset: size, size }];
       return [req.id, { data: req.offset >= size ? "" : data, start: 0, offset: size, size }];
     })) });
   }

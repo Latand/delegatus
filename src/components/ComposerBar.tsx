@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 
 import { Loader2, Mic, Play, X } from "@/components/icons";
 import { ArrowUp, type LucideIcon } from "lucide-react";
-import { useAutosizePinned } from "@/hooks/useAutosizePinned";
+import { readingBack, restoreScroll, useAutosizePinned } from "@/hooks/useAutosizePinned";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { COMPOSER_FIELD_RESIZE_EVENT, watchComposerFocus } from "@/lib/composerFocus";
 import { composeLiveField } from "@/lib/composerLiveOverlay";
@@ -37,9 +37,8 @@ import { Z } from "@/components/layers";
  * (`setFieldText` maps the edited value back to the draft).
  */
 function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "defaultValue" | "ref"> & { composer: UseComposerReturn }) {
-  const { subscribeText, getText, attachInput, autosize, dictation } = composer;
-  const draft = useSyncExternalStore(subscribeText, getText, getText);
-  const value = composeLiveField(draft, dictation.liveText);
+  const { subscribeText, getFieldValue, takeSpokenInsert, attachInput, autosize, dictation } = composer;
+  const value = useSyncExternalStore(subscribeText, getFieldValue, getFieldValue);
   const fieldRef = useRef<HTMLTextAreaElement | null>(null);
   const liveShown = useRef(false);
   const focusWatch = useRef<{ document: Document; stop: () => void } | null>(null);
@@ -60,15 +59,24 @@ function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttribu
     const el = fieldRef.current;
     const live = Boolean(dictation.liveText) || liveShown.current;
     liveShown.current = Boolean(dictation.liveText);
+    // Consume this transition even when the final words match the preview.
+    // The next partial can arrive on the same revision with a new caret.
+    const insert = takeSpokenInsert();
     if (!el || el.value === value) return;
     // Unfinished dictated words change while the operator may be editing the
     // draft in front of them: a caret inside the text both values share stays put.
-    const keep = live && el.ownerDocument.activeElement === el
-      && Math.max(el.selectionStart, el.selectionEnd) <= sharedPrefix(el.value, value)
-      ? [el.selectionStart, el.selectionEnd] as const : null;
+    const editing = insert
+      ? insert.afterComposition || el.selectionStart !== el.selectionEnd || el.selectionEnd < insert.draftEnd
+      : live;
+    const keep = editing && el.ownerDocument.activeElement === el
+      && el.selectionEnd <= sharedPrefix(el.value, value)
+      ? [el.selectionStart, el.selectionEnd, el.selectionDirection] as const : null;
+    const top = keep || ((live || insert) && readingBack(el)) ? el.scrollTop : null;
     el.value = value;
-    if (keep) el.setSelectionRange(keep[0], keep[1]);
-  }, [value, dictation.liveText, autosize.field]);
+    if (keep) el.setSelectionRange(...keep);
+    if (top !== null && keep && insert?.afterComposition) restoreScroll(el, top, true);
+    else if (top !== null) el.scrollTop = top;
+  }, [value, dictation.liveText, autosize.field, takeSpokenInsert]);
   useLayoutEffect(() => {
     const el = fieldRef.current;
     const view = el?.ownerDocument.defaultView;
@@ -446,9 +454,10 @@ export function ComposerBar({
      straight back out of recall so navigation never fights editing. */
   const [historyIndex, setHistoryIndex] = useState(-1);
   const imageSendBlocked = imageDisabled && attachments.images.length > 0;
-  /* An attachment still decoding (or one that failed to read) blocks Send with a
-     visible reason, so no image is silently dropped mid-read (issue #419). */
-  const attachmentBlockedReason = attachments.hasReading
+  // The phone already dims pending photos. Keep their announcement out of
+  // the measured lines below the tools so a read cannot lift the field.
+  const readingPhotos = isMobile && !attachments.hasFiles && attachments.hasReading;
+  const attachmentBlockedReason = attachments.hasReading && !readingPhotos
     ? t(attachments.hasFiles ? "attach.blockedReading" : "img.blockedReading")
     : attachments.hasError
       ? t(attachments.hasFiles ? "attach.blockedFailed" : "img.blockedFailed")
@@ -877,6 +886,9 @@ export function ComposerBar({
           </div>
           {tools}
         </div></div>
+        {isMobile && !onAttachFiles && !sendBlocked ? (
+          <span role="status" aria-live="polite" className="sr-only">{readingPhotos ? t("img.blockedReading") : null}</span>
+        ) : null}
       </div>
       <div className="fld-lines" ref={measureExtra}>
         {/* A blocked Send explains itself inline (issue #499): the tooltip is

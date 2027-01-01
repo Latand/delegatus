@@ -5,12 +5,13 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExterna
 import { useImageAttachments } from "@/components/imageAttachments";
 import { usePhoneVoiceLive } from "@/components/voiceCompanion/phoneVoiceStore";
 import { performVoiceSend } from "@/hooks/composerVoiceSend";
+import { fieldInteraction, readingBack } from "@/hooks/useAutosizePinned";
 import { useDictation } from "@/hooks/useDictation";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useMeasuredHeight } from "@/hooks/useMeasuredHeight";
 import { usePhoneField } from "@/hooks/usePhoneField";
-import { cardComposerCeiling, keyboardInset, PHONE_LINE_PX, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
-import { draftFromLiveField } from "@/lib/composerLiveOverlay";
+import { cardComposerCeiling, caretAtEnd, keyboardInset, keyboardPan, PHONE_LINE_PX, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
+import { composeLiveField, draftFromLiveField, speechPrefix } from "@/lib/composerLiveOverlay";
 import { getLocale, translate } from "@/lib/i18n";
 import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
@@ -46,7 +47,22 @@ function useViewportHeight(active: boolean): number {
  * visualViewport, desktop — so every other layout is byte-identical.
  */
 export function useKeyboardInset(): number {
-  return useSyncExternalStore(subscribeViewport, () => keyboardInset(window.innerHeight, window.visualViewport), () => 0);
+  return useSyncExternalStore(subscribePan, () => keyboardInset(window.innerHeight, window.visualViewport), () => 0);
+}
+
+// A pan can move the visible area without changing the keyboard's height.
+function subscribePan(onChange: () => void) {
+  const stop = subscribeViewport(onChange);
+  const visual = window.visualViewport;
+  visual?.addEventListener("scroll", onChange);
+  return () => {
+    stop();
+    visual?.removeEventListener("scroll", onChange);
+  };
+}
+
+export function useKeyboardPan(): number {
+  return useSyncExternalStore(subscribePan, () => keyboardPan(window.innerHeight, window.visualViewport), () => 0);
 }
 
 export interface ComposerStatus {
@@ -172,10 +188,26 @@ export function useComposer({ initialText, persistText, submit, disabled = false
      edit read from the field becomes the draft without them; an edit that
      changed them is refused (false), because the provider still owns them. */
   const liveTextRef = useRef("");
-  const setFieldText = (value: string): boolean => {
-    const next = draftFromLiveField(value, liveTextRef.current);
-    if (next === null) return false;
-    setText(next);
+  // During composition the field still contains the overlay it started with.
+  // Keep committed speech in the draft (including for recovery and remounts)
+  // while each new IME input replaces only the part the keyboard owns.
+  const lastInsert = useRef<{ revision: number; draftEnd: number; afterComposition?: boolean } | null>(null);
+  const composition = useRef<{ value: string; live: string; spoken: string; draft: string } | null>(null);
+  const setFieldText = (value: string, finished = false): boolean => {
+    const ime = composition.current;
+    if (ime) ime.value = value;
+    if (finished) composition.current = null;
+    const next = draftFromLiveField(value, ime?.live ?? liveTextRef.current, ime?.draft ?? draft.current);
+    if (next === null) {
+      if (ime) for (const listener of textListeners.current) listener();
+      return !!ime && !finished;
+    }
+    // The IME owned the field when the words arrived. The first render
+    // allowed to show them is this final revision, including its end caret.
+    if (finished && ime && (ime.spoken || ime.live !== liveTextRef.current)) {
+      lastInsert.current = { revision: draftRevision.current + 1, draftEnd: next.length, afterComposition: true };
+    }
+    setText(ime ? composeLiveField(next, ime.spoken) : next);
     return true;
   };
   /* The draft as a render input for the owner: only whether there is any text,
@@ -231,14 +263,16 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     inputRef.current = el;
     setField(el);
     if (!el) return;
-    let composing = false;
-    const onCompositionStart = () => { composing = true; };
-    const onInput = () => { if (composing) setTextRef.current(el.value); };
-    const onCompositionEnd = () => { composing = false; setTextRef.current(el.value); };
+    const onCompositionStart = () => {
+      composition.current = { value: el.value, live: liveTextRef.current, spoken: "", draft: textRef.current };
+    };
+    const onInput = () => { if (composition.current) setTextRef.current(el.value); };
+    const onCompositionEnd = () => setTextRef.current(el.value, true);
     el.addEventListener("compositionstart", onCompositionStart);
     el.addEventListener("input", onInput);
     el.addEventListener("compositionend", onCompositionEnd);
     detachInput.current = () => {
+      composition.current = null;
       el.removeEventListener("compositionstart", onCompositionStart);
       el.removeEventListener("input", onInput);
       el.removeEventListener("compositionend", onCompositionEnd);
@@ -255,15 +289,26 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     uploadProject,
   });
 
+  const takeSpokenInsert = useCallback(() => {
+    const insert = lastInsert.current;
+    lastInsert.current = null;
+    return insert?.revision === draftRevision.current ? insert : null;
+  }, []);
   const insertSpoken = (spoken: string) => {
     /* An operator editing inside the typed draft while dictation continues
        keeps the caret there; the words are appended after it. */
     const field = inputRef.current;
-    const editing = field && field.ownerDocument.activeElement === field
-      && Math.max(field.selectionStart, field.selectionEnd) < draft.current.trimEnd().length
-      ? [field.selectionStart, field.selectionEnd] as const : null;
-    const prefix = draft.current ? draft.current.trimEnd() + " " : "";
-    setText(prefix + spoken);
+    const active = field?.ownerDocument.activeElement;
+    const editing = field && active === field && (field.selectionStart !== field.selectionEnd
+      || field.selectionEnd < draft.current.length);
+    const interaction = field && fieldInteraction(field);
+    const prefix = speechPrefix(draft.current);
+    const next = prefix + spoken;
+    const revision = draftRevision.current + 1;
+    const ime = composition.current;
+    if (ime) ime.spoken = composeLiveField(ime.spoken, spoken);
+    lastInsert.current = { revision, draftEnd: draft.current.length };
+    setText(next);
     setStatus(null);
     /* After the state-driven value updates, drop the caret at the end and
        scroll the newest words into view — an insert always follows the text,
@@ -275,13 +320,11 @@ export function useComposer({ initialText, persistText, submit, disabled = false
        chunk yanked the operator's viewport back up — off the Stop control they
        had just scrolled down to reach. The field's own scrollTop below shows
        the newest words without moving anything outside the textarea. */
-    requestAnimationFrame(() => {
+    if (field && !editing && interaction !== null) requestAnimationFrame(() => {
       const el = inputRef.current;
-      if (!el) return;
-      if (editing && el === field && el.ownerDocument.activeElement === el) {
-        el.setSelectionRange(editing[0], editing[1]);
-        return;
-      }
+      if (el !== field || !el.isConnected || draftRevision.current !== revision || el.value !== next
+        || el.ownerDocument.activeElement !== active || fieldInteraction(el) !== interaction || readingBack(el)
+        || !caretAtEnd(el.selectionStart, el.selectionEnd, next.length)) return;
       el.focus({ preventScroll: true });
       const end = el.value.length;
       el.setSelectionRange(end, end);
@@ -336,6 +379,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     scope: dictationScope,
   });
   useLayoutEffect(() => { liveTextRef.current = dictation.liveText; });
+  const getFieldValue = () => composition.current?.value ?? composeLiveField(draft.current, dictation.liveText);
 
   /* How tall the field may be. On the desktop it grows with its text up to what
      the conversation's share leaves inside the composer's own box. On the phone
@@ -376,7 +420,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
      pins to the bottom on every update so the latest spoken words stay visible;
      while typing it pins only when the caret is at the end. */
   const autosize = useMemo(
-    () => ({ active: viewActive, field, maxPx, minPx, pinned: Boolean(dictation.liveText) }),
+    () => ({ active: viewActive, field, maxPx, minPx, pinned: Boolean(dictation.liveText), liveTail: dictation.liveText.length }),
     [viewActive, field, maxPx, minPx, dictation.liveText],
   );
 
@@ -433,8 +477,10 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     hasText,
     textRef,
     draftRevision,
+    takeSpokenInsert,
     subscribeText,
     getText,
+    getFieldValue,
     setText,
     /* Applies an edit read from the field, which may show dictation's
        unfinished words after the draft; false when the edit changed them. */

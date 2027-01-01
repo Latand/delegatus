@@ -9,7 +9,7 @@ import { accountIdFromPath } from "@/lib/accounts/badge";
 import { useIntendedAccount } from "@/lib/accounts/intendedAccount";
 import { useAccountName } from "@/hooks/useEngineAccounts";
 import { useBoardState } from "@/hooks/useBoardState";
-import { useKeyboardInset } from "@/hooks/useComposer";
+import { useKeyboardInset, useKeyboardPan } from "@/hooks/useComposer";
 import { useNowSeconds } from "@/hooks/useNowSeconds";
 import { useRuntimeSelector, useRuntimeSessionForConversation } from "@/hooks/useRuntime";
 import { selectionInOrder, viewBus } from "@/hooks/viewPresenceBus";
@@ -220,6 +220,9 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
      bottom — the composer's picker/send controls included. Padding the overlap
      away keeps the whole column inside the visible area. */
   const kbInset = useKeyboardInset();
+  // Safari can leave the viewport panned after the photo picker closes.
+  // Keep the column the same height and move both edges with the viewport.
+  const pan = useKeyboardPan();
   const nav = useMobileNavStore();
   const navState = useMobileNav();
   /* Offline is screen-level (§4.2): every conversation shows the last state
@@ -818,7 +821,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
       className="relative flex h-full max-h-[100dvh] min-h-0 min-w-0 max-w-[100dvw] flex-1 flex-col overflow-hidden overflow-x-clip"
       onTouchStart={onTouchStart}
       onTouchEnd={onTouchEnd}
-      style={kbInset > 0 ? { paddingBottom: kbInset } : undefined}
+      style={kbInset > 0 ? { paddingTop: pan || undefined, paddingBottom: kbInset - pan || undefined } : undefined}
     >
       <MobileShell
         screen={activeEntry ? "chat" : "board"}
@@ -856,6 +859,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
       {renameToken > 0 && activeFile ? (
         <div
           data-testid="mobile-rename-slot"
+          style={pan ? { top: pan } : undefined}
           className="fixed inset-x-0 top-0 z-[55] h-[52px] pointer-events-none [&>[data-session-title-editor]]:pointer-events-auto [&>span:not([data-session-title-editor])]:hidden"
         >
           <SessionTitle
