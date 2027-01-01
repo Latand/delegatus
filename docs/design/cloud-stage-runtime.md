@@ -458,6 +458,16 @@ lane that still owns its task: not closed, not hidden, not abandoned, with its
 account still in the project pool. It watches until 24 hours after the stage
 wait limit.
 
+**Pause and resume (#5784).** A cloud attempt has no host on this machine, so a
+pause with `stopNow` records no host stop (`attempt.suspension`): the remote
+turn goes on and the lane's detail says so. `resume` returns the lane to
+`running` with the same `cloud` record, so the stage job reads the same task and
+submits nothing. A host stop that an earlier release recorded on a cloud attempt
+is removed on the next controller visit, and a resume accepted behind it takes
+effect. From a paused lane only `override-stage` to another runtime followed by
+`retry-stage` gives a known task up. Without a task id both `retry-stage` and
+`skip-stage` are refused, because a task may already be running.
+
 **Time limits.** The export's duration grows with the patch: a measured live
 export of 132 KB took 31 s, 28 s of it in 44 sequential reads of 3,072 bytes.
 Compression and larger chunks reduce the reads. Each step (the setup, then every

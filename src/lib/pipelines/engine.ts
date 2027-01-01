@@ -12521,6 +12521,15 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
 
 async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
+  // Earlier controllers recorded a host stop on a turn that runs in the cloud,
+  // and a resume waited for that host forever (#5784). The task kept its own
+  // custody throughout, so the accepted resume reattaches to it.
+  if (attempt.suspension && runsOnlyInCloud(attempt)) {
+    const resumed = pipeline.state === "paused" && !!attempt.suspension.resumeRequestedAt;
+    delete attempt.suspension;
+    if (resumed) { pipeline.state = pipeline.pausedState ?? "running"; pipeline.pausedState = null; pipeline.stateDetail = null; }
+    await persist();
+  }
   if (stage.kind === "run" && attempt.suspension && !attempt.report && !attempt.verdict) {
     const suspension = attempt.suspension;
     if (pipeline.state === "needs_decision" && !suspension.retryRequestedAt
@@ -13617,6 +13626,33 @@ function unresolvedClaudeSubmission(stage: PipelineStage, attempt: PipelineStage
   return attemptCloudRuntime(stage, attempt) === "claude-cloud" && !!cloud && !cloud.taskId && !cloud.fallback
     && !cloud.submissionAbandoned && (cloud.phase === "submitting" || cloud.submissionUnresolved === true
       || cloud.submissionUnresolved === undefined && cloud.phase !== "reserved" && !!(cloud.accountId || attempt.accountId));
+}
+
+/** The attempt's turn runs in the cloud and never had a host on this machine to
+ * stop, suspend or recover. */
+function runsOnlyInCloud(attempt: PipelineStageAttempt | null | undefined): boolean {
+  return !!attempt?.cloud && !attempt.cloud.fallback
+    && !attempt.launchId && !attempt.conversationId && !attempt.sessionId && !attempt.agentPath && !attempt.paneId;
+}
+
+/** Why retry-stage or skip-stage can do nothing for a cloud attempt of a running
+ * or paused lane, and the way on. Null when the action may go ahead: a retry of
+ * a paused lane whose stage has left the runtime that owns a known task. */
+function activeCloudActionRefusal(pipeline: Pipeline, stage: PipelineStage | null, attempt: PipelineStageAttempt | null,
+  action: "retry-stage" | "skip-stage"): string | null {
+  const paused = pipeline.state === "paused";
+  if (!paused && pipeline.state !== "running" || stage?.kind !== "run" || !attempt || attempt.verdict || !runsOnlyInCloud(attempt)) return null;
+  const { taskId, patch } = attempt.cloud!, label = cloudLabel(attemptCloudRuntime(stage, attempt));
+  const next = paused ? "Resume the lane first" : "Wait for the attempt to settle";
+  if (!ownsCloudExecution(attempt)) return `${action} needs a stage awaiting a decision, and the lane is ${pipeline.state}. ${next}`;
+  if (!taskId) return `attempt ${attempt.n} has no task id from ${label} yet, so a task may already be running there and ${action} could start work beside it. ${next}; an outcome that stays unknown parks the stage for a decision`;
+  const moved = (stage.runtime ?? "local") !== attemptCloudRuntime(stage, attempt);
+  const held = `attempt ${attempt.n} still holds ${label} task ${taskId}, so ${action} does nothing while the lane is ${pipeline.state}. `;
+  if (paused && moved && patch?.applying) return `${held}Its diff is already being applied to the lane worktree; resume the lane to finish that`;
+  if (paused && moved && action === "retry-stage") return null;
+  const giveUp = moved ? "retry-stage" : "override-stage runtime=local and then retry-stage";
+  return held + (paused ? `To take its result, resume the lane. To give the task up and start a new attempt, use ${giveUp}`
+    : `Wait for its result. To give the task up and start a new attempt, pause the lane, then use ${moved ? giveUp : "override-stage runtime=local and retry-stage"}`);
 }
 
 function attemptCloudRuntime(stage: PipelineStage, attempt: PipelineStageAttempt): CloudRuntime {
@@ -19343,13 +19379,15 @@ function expectedStageRefusal(pipeline: Pipeline, req: PatchPipelineRequest, ret
   if (req.expectedStageId === undefined) return null;
   const pendingRetry = req.action === "retry-stage" && ["running", "paused"].includes(pipeline.state)
     && pipeline.cursor?.state === "pending" && unstartedPendingAttempt(currentAttempt(pipeline, pipeline.cursor.stageId));
+  const held = pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId);
+  const pausedCloud = req.action === "retry-stage" && pipeline.state === "paused" && runsOnlyInCloud(held) && !held!.verdict;
   const stopping = req.action === "pause" && req.stopNow && pipeline.state === "running"
     && pipeline.cursor?.state === "running" && currentAttempt(pipeline, pipeline.cursor.stageId)?.state === "running";
   const waiting = stopping || req.action !== "pause" && pipeline.state === "needs_decision" || (req.action === "retry-stage"
     && (pipeline.state === "running" && ["running", "spawning"].includes(pipeline.cursor?.state ?? "")
       || pipeline.state === "paused" && (pipeline.cursor?.state === "spawning"
         || resumeSettling(pipeline, pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId))))
-    && ["running", "spawning"].includes(currentAttempt(pipeline, pipeline.cursor!.stageId)?.state ?? "")) || pendingRetry || retryPublication
+    && ["running", "spawning"].includes(currentAttempt(pipeline, pipeline.cursor!.stageId)?.state ?? "")) || pendingRetry || pausedCloud || retryPublication
     ? pipeline.cursor?.stageId ?? null : null;
   if (waiting !== req.expectedStageId) {
     const repair = pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId)?.publicationRepair : undefined;
@@ -22392,7 +22430,13 @@ async function applyPipelinePatch(
         if (flow && flow.state !== "paused" && flow.state !== "closed") ports.patchFlow(flow.id, "pause", undefined, actor);
       }
       if (attempt?.suspension) delete attempt.suspension.resumeRequestedAt;
-      if (req.stopNow === true && pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running") {
+      if (req.stopNow === true && pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running" && runsOnlyInCloud(attempt)) {
+        // There is no host here to stop, and the remote turn cannot be stopped.
+        // Recording a stop would make resume wait for that host (#5784).
+        const label = cloudLabel(attemptCloudRuntime(stage, attempt)), { taskId } = attempt.cloud!;
+        pipeline.stateDetail = [pauseResumeDetail("paused", pipeline.pause?.actor ?? null),
+          taskId ? `${label} task ${taskId} cannot be stopped from here and keeps running; resume takes its result` : null].filter(Boolean).join("; ") || null;
+      } else if (req.stopNow === true && pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running") {
         // A resident writer can still launch tools even if the runtime
         // reports no active turn. Do not wait on a remote read to stop it.
         let working = true;
@@ -22519,6 +22563,20 @@ async function applyPipelinePatch(
       }
       const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList());
       if (elsewhere) return elsewhere;
+      const activeCloud = activeCloudActionRefusal(pipeline, stage, attempt, "retry-stage");
+      if (activeCloud) return { error: activeCloud, status: 409 };
+      if (stage && attempt?.cloud?.taskId && pipeline.state === "paused" && !attempt.verdict && runsOnlyInCloud(attempt)) {
+        // The stage left the runtime that owns this task. End the pause as the
+        // park an explicit retry gives the task up from, below. Nothing is
+        // stored until that retry commits, and the new generation withdraws a
+        // read that is still in flight.
+        attempt.state = "failed"; attempt.completedAt ??= ports.now();
+        parkPipelineState(pipeline, `${cloudLabel(attemptCloudRuntime(stage, attempt))} task given up by retry-stage while the lane was paused`, attempt);
+        setCursorState(pipeline, stage.id, "pending");
+        delete pipeline.pause;
+        pipeline.resumedAt = ports.now();
+        pipeline.controlGeneration = crypto.randomUUID();
+      }
       if (!attempt && !explicitReceiptRetry && pipeline.state === "needs_decision" && pipeline.provisioningJob?.status === "parked") {
         const job = pipeline.provisioningJob;
         pipeline.state = "provisioning";
@@ -22705,10 +22763,8 @@ async function applyPipelinePatch(
         }
         if (storedCalls === undefined && attempt.spawnCalls !== undefined) await persist();
       }
-      // A released cloud-only task never had a local host to suspend or recover.
-      const releasedCloudOnly = attempt?.cloud?.submissionAbandoned && !attempt.cloud.fallback
-        && !attempt.launchId && !attempt.conversationId && !attempt.sessionId && !attempt.agentPath && !attempt.paneId;
-      if (!releasedCloudOnly && !unreservedSpawnRetry && stage?.kind === "run" && attempt && !terminalCloudRejection && !attempt.report && !attempt.verdict
+      // A cloud-only attempt never had a local host to suspend or recover.
+      if (!runsOnlyInCloud(attempt) && !unreservedSpawnRetry && stage?.kind === "run" && attempt && !terminalCloudRejection && !attempt.report && !attempt.verdict
         && (["running", "needs_decision"].includes(pipeline.state) || resumeSettling(pipeline, attempt))
         && (attempt.suspension || stageAccountBlocked(pipeline, attempt, ports))) {
         if (attempt.state === "failed" && attempt.suspension) {
@@ -23304,6 +23360,8 @@ async function applyPipelinePatch(
       if (pipeline.runs.some((run) => run.attempts.some((item) => item.activation))) {
         return { error: "the original stage activation is still reconciling", status: 409 };
       }
+      const activeCloud = activeCloudActionRefusal(pipeline, stage, attempt, "skip-stage");
+      if (activeCloud) return { error: activeCloud, status: 409 };
       const expectation = expectedStageRefusal(pipeline, req);
       if (expectation) return expectation;
       if (acceptedSha !== undefined && req.stageId !== undefined && req.stageId !== stage?.id) {
