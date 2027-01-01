@@ -38,13 +38,27 @@ journal, lock file or rollout settings file.
 
 ## Engine limits
 
+Codex and Claude accept a complete learned-rule block of up to **262,144
+UTF-8 bytes** (256 KiB), including headings, separators and the footer.
+The limit applies to fresh and frozen blocks. A larger block stops launch
+before an engine starts or a new selection is saved. Review the active set
+and retry. Standing orders and other launch guidance are separate. The
+Claude transport threshold below applies to the combined prompt.
+
+A fresh Codex receipt waits until the exact learned section appears in native
+developer input. On reconnect, both startup and explicit recovery resolve
+the eligible set again, including a frozen attempt. A required refresh has
+to appear in history before manual dispatch or idle queue recovery. A
+failure leaves the original queue item in place. Changing adjacent
+instructions alone does not append another copy of the learned rules.
+
 Codex can receive a current developer instruction when it resumes. This
 supersedes earlier learned-rule blocks. Previous messages remain part of
 the conversation. A socket reconnection keeps the existing process and
 its queue. When history is unavailable, the host checks prior confirmed
 Codex delivery for this conversation and its aliases. A missing or locked
-ledger cannot establish delivery. The host can start without confirming
-the new input. When earlier delivery is established, an idle host tries
+ledger cannot establish delivery. An ordinary conversation with no new
+rules can reopen without credit when earlier rules cannot be established. When earlier delivery is established, an idle host tries
 to supersede it. If verification fails, no new turn starts. Restore
 history access or enable memory and retry the connection. A fresh
 conversation is also possible. Check the retained queue before resending.
@@ -74,7 +88,10 @@ a process environment that is already running.
 
 The previous bounded selector is available through the previous build.
 Before restoring it, run the following command against an absolute path
-to a consistent copy, keeping the output private.
+to a consistent, standalone copy, keeping the output private. Use a SQLite
+backup or a checkpointed database with no sidecars. Inventory opens the
+copy in immutable mode and refuses a neighboring WAL, SHM or journal.
+Never remove sidecars to make a copy pass.
 
 ```sh
 bun scripts/role-memory-preflight.ts "$STATE_COPY"

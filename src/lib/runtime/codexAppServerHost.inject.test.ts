@@ -285,18 +285,19 @@ function writeTurn(server: InjectAppServer, messages: { role: string; text: stri
 // A retained process keeps its native queue across Viewer connections.
 // Simulate an acknowledged developer update that never reached the rollout,
 // followed by the next connection receiving the very same queue head.
-for (const retry of ["manual", "queued", "queued after re-enable"]) {
+for (const retry of ["manual", "queued", "queued after re-enable", "queued after confirmed withdrawal"]) {
   test.skipIf(process.platform === "win32")(`retained socket verifies withdrawal before ${retry} dispatch`, async () => {
     const queued = retry !== "manual";
-    const reenable = retry === "queued after re-enable";
+    const restore = retry === "queued after confirmed withdrawal";
+    const reenable = restore || retry === "queued after re-enable";
     const root = scratchRoot();
     chmodSync(root, 0o700);
     const socket = join(root, "rpc.sock");
     const server = new InjectAppServer(root, INVENTED_THREAD_ID, "0.180.0");
     writeTurn(server, [{ role: "developer", text: memoryForResume }]);
-    server.persistOnInject = false;
+    server.persistOnInject = restore;
     server.resumeIdle = true;
-    if (queued) server.retained.push({ id: "head", clientUserMessageId: "same-client", input: [{ type: "text", text: "continue" }] });
+    if (queued && !restore) server.retained.push({ id: "head", clientUserMessageId: "same-client", input: [{ type: "text", text: "continue" }] });
     const listener = Bun.serve({
       unix: socket,
       fetch(request, http) { return http.upgrade(request) ? undefined : new Response(null, { status: 400 }); },
@@ -320,6 +321,7 @@ for (const retry of ["manual", "queued", "queued after re-enable"]) {
       signalProcess: (_pid: number, signal: NodeJS.Signals) => { signals.push(signal); },
       // Test both a stale option and the ordinary reconnect without a new profile.
       ...(queued ? {} : { developerInstructions: memoryForResume }),
+      ...(restore && !process.env.LLV_ROLE_MEMORY ? { roleMemoryBlock: memoryForResume } : {}),
     }, true);
     let host: CodexAppServerHost | undefined;
     const starts = () => server.requests.filter(r => r.method === "turn/start" || r.method === "thread/queue/start");
@@ -327,8 +329,15 @@ for (const retry of ["manual", "queued", "queued after re-enable"]) {
       const failure = await adopt().then(open => { host = open; return null; }, error => error);
       if (!queued && host) await host.send({ id: "manual", text: "continue" });
       expect(starts().map(r => r.method)).toEqual([]);
-      expect(failure).toBeInstanceOf(Error);
-      expect(String(failure)).toContain("could not verify removal of previous learned rules");
+      if (restore) {
+        expect(failure).toBeNull();
+        expect(readFileSync(server.rolloutPath, "utf8")).toContain("No learned rules are in force");
+        await host!.detachForViewerRestart();
+        server.retained.push({ id: "head", clientUserMessageId: "same-client", input: [{ type: "text", text: "continue" }] });
+      } else {
+        expect(failure).toBeInstanceOf(Error);
+        expect(String(failure)).toContain("could not verify removal of previous learned rules");
+      }
       expect(server.retained.map(r => r.id)).toEqual(queued ? ["head"] : []);
       expect(signals).toEqual([]);
       server.persistOnInject = true;
@@ -338,7 +347,11 @@ for (const retry of ["manual", "queued", "queued after re-enable"]) {
       expect(starts().map(r => r.method)).toEqual([queued ? "thread/queue/start" : "turn/start"]);
       const methods = server.requests.map(request => request.method);
       expect(receiptReads).toBe(0);
-      expect(methods.filter(name => name === "thread/inject_items")).toHaveLength(reenable ? 1 : 2);
+      expect(methods.filter(name => name === "thread/inject_items")).toHaveLength(reenable && !restore ? 1 : 2);
+      if (restore) {
+        const history = readFileSync(server.rolloutPath, "utf8");
+        expect(history.lastIndexOf("Current fixture practice.")).toBeGreaterThan(history.lastIndexOf("No learned rules are in force"));
+      }
       expect(methods.lastIndexOf("thread/inject_items")).toBeLessThan(methods.indexOf(starts()[0].method));
       if (queued) expect(starts()[0].params.queuedSubmissionId).toBe("head");
       expect(server.retained).toHaveLength(0);
@@ -383,17 +396,19 @@ test("only the latest developer role snapshot proves delivery after adoption", a
   } finally { await second.release(); }
 });
 
-test.each(["refused", "unflushed"] as const)("a resume refresh that is %s keeps the host available and leaves the receipt unconfirmed", async mode => {
-  const server = new InjectAppServer(scratchRoot());
+test.each(["refused", "unflushed"] as const)("required refresh refuses %s updates before queue recovery", async mode => {
+  const server = new InjectAppServer(scratchRoot(), INVENTED_THREAD_ID, "0.180.0");
   writeTurn(server);
+  server.resumeIdle = true;
+  server.retained.push({ id: "head", clientUserMessageId: "same-client", input: [{ type: "text", text: "continue" }] });
   if (mode === "refused") server.injectErrorCode = -32601;
   else server.persistOnInject = false;
-  const host = await startHost(server, { developerInstructions: memoryForResume }, true);
-  try {
-    expect(server.requests.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
-    expect(host.roleMemoryUnconfirmed).toBe(true);
-    expect(server.requests.some(r => TURN_MUTATIONS.includes(r.method))).toBe(false);
-  } finally { await host.release(); }
+  const outcome = await startHost(server, { developerInstructions: memoryForResume }, true)
+    .then(async host => { await host.release(); return "opened"; }, error => String(error));
+  expect(server.requests.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+  expect(server.requests.filter(r => r.method === "thread/queue/start")).toHaveLength(0);
+  expect(server.retained.map(item => item.id)).toEqual(["head"]);
+  expect(outcome).toContain("could not verify the required learned rules");
 });
 
 test("a withdrawn final block stops admission when the empty directive cannot be verified", async () => {

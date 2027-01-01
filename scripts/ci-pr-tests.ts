@@ -234,7 +234,7 @@ async function runPullRequestTests(root: string, head: string, base: string, sha
     // Shards run on separate machines. The native job's install is absent
     // here, so the comparator needs its own fixture for both revisions.
     const pin = injectionTestPin(files);
-    if (pin) env.LLV_CODEX_BINARY = await codexFixture(root, scratch, pin, Date.now() + 5 * 60_000, env);
+    if (pin) env.LLV_GATE_INJECTION_CODEX = await codexFixture(root, scratch, pin, Date.now() + 5 * 60_000, env);
     env[TEST_RUNNER_CAP_ENV] = String(shardRunnerCap(files, env[TEST_RUNNER_CAP_ENV]));
     if (files.length && (await touchedTests(root, base, files, { env, requireComplete: true })).introduced.length) return 1;
     return 0;

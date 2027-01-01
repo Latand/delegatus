@@ -45,7 +45,7 @@ import { accountManager } from "@/lib/accounts/manager";
 import { claudeSettingsPath } from "@/lib/accounts/claude";
 import { claudeValidityFromLimitRead } from "@/lib/accounts/spawnHealth";
 import { explicitLaunchProfileSandbox, launchProfileEngineReadOnly, type LaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { learnedRulesForLaunchProfile, memoryStartIdentity } from "@/lib/memory/roleLaunch";
+import { codexLaunchMemory, learnedRulesForLaunchProfile, memoryStartIdentity } from "@/lib/memory/roleLaunch";
 import { confirmMemoryDelivery, priorCodexRules, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
@@ -107,7 +107,7 @@ import { roleMemoryRevisionToken, ROLE_MEMORY_CHANGED_MESSAGE } from "@/lib/memo
 import { cleanerAttemptMayStart } from "@/lib/cleaner/store";
 
 export type SpawnedStructuredHost = EngineHost & {
-  /** A resumed thread can be usable even if its memory refresh could not be verified. */
+  /** Withhold credit while the native host still needs input evidence. */
   readonly roleMemoryUnconfirmed?: boolean;
   /** Effective MCP transport when account config constrained the preference. */
   readonly viewerMcpTransport?: "stdio" | "http" | null;
@@ -2774,6 +2774,7 @@ export async function claudeStructuredHostOptions(
   validateTelegramGrant?: TelegramGrantCheck,
   agentRole?: string | null,
   onMemoryPrepared?: (receipt: MemoryDeliveryReceipt) => void,
+  resume = false,
 ) {
   const profile = input.spec.launchProfile ?? {} as LaunchProfile;
   const launchPaths = claudeHostLaunchPaths(input.account);
@@ -2786,7 +2787,7 @@ export async function claudeStructuredHostOptions(
     operatorDecisionForms: operatorDecisionFormsRequired(agentRole, input.spec.transcript),
     startContext: profile.startContext,
     cleanMemory: profile.cleanMemory === true,
-    appendSystemPrompt: await learnedRulesForLaunchProfile(profile, input.receipt && input.registry ? { engine: "claude", ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.account.claudeProvider) } : undefined, onMemoryPrepared),
+    appendSystemPrompt: await learnedRulesForLaunchProfile(profile, input.receipt && input.registry ? { engine: "claude", resume, ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.account.claudeProvider) } : undefined, onMemoryPrepared),
     mcpServers: profile.mcpServers,
     validateTelegramGrant,
     ...(profile.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
@@ -2893,7 +2894,7 @@ export async function defaultStartHost(
       ...(profile.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
       omitSkillsInstructions: profile.omitSkillsInstructions === true || sessionOriginFor(input.receipt) === "delegated",
       priorCodexRules: priorCodexRules(input.registry, input.receipt.conversationId),
-      developerInstructions: await learnedRulesForLaunchProfile(profile, { engine: "codex", ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env, nativeMemoryEnabled }, onMemoryPrepared),
+      ...await codexLaunchMemory(profile, { engine: "codex", resume: !!resumeSessionId, ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env, nativeMemoryEnabled }, onMemoryPrepared),
       mcpServers: profile.mcpServers,
       validateTelegramGrant,
       /* Plugin grant from the durable profile (issue #687): present only for
@@ -2921,7 +2922,7 @@ export async function defaultStartHost(
   }
   const form = structuredClaudeLaunchForm(input);
   const options = {
-    ...await claudeStructuredHostOptions(input, { env, host: access.host }, initialEventCursor, validateTelegramGrant, input.receipt.agentRole, onMemoryPrepared),
+    ...await claudeStructuredHostOptions(input, { env, host: access.host }, initialEventCursor, validateTelegramGrant, input.receipt.agentRole, onMemoryPrepared, form.kind === "resume"),
     ...engineProcess.claude,
     assertCurrent: () => assertMemoryPreparedStartCurrent(input),
     ...(memoryCell ? { memoryCell } : {}),

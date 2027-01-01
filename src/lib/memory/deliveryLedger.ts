@@ -1,6 +1,5 @@
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { engineMemoryOff } from "@/lib/memory/source";
-import { roleMemoryEnabled } from "./settings";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -37,6 +36,8 @@ export interface MemoryEngineStart {
   home?: string;
   env?: NodeJS.ProcessEnv;
   captureContext?: boolean;
+  /** Resuming an engine can preserve a previous prompt even after its selector disappears. */
+  resume?: boolean;
   /** Effective native-memory decision resolved by the launch policy. */
   nativeMemoryEnabled?: boolean;
   /** Fallback used by the native Claude spawn policy when home settings are absent. */
@@ -211,7 +212,7 @@ export async function prepareDeliveryLedgerIndexes(options: { workerStartedBarri
 /** One owner, no module cache: rows, private content-addressed copies and their
  * eviction commit together. Readers page by sequence. No ledger content is
  * included in prompts, known values, or public API responses. */
-export async function recordMemoryDelivery(start: MemoryEngineStart, clean: boolean, select: () => Selection | undefined): Promise<{ block: string | undefined; receipt: MemoryDeliveryReceipt }> {
+export async function recordMemoryDelivery(start: MemoryEngineStart, clean: boolean, select: () => Selection | undefined, options: { waitMs?: number } = {}): Promise<{ block: string | undefined; receipt: MemoryDeliveryReceipt }> {
   return withViewerOperation("memory.engine-start", async () => {
     await prepareDeliveryLedgerIndexes();
     const directory = statePath("role-memory");
@@ -249,7 +250,7 @@ export async function recordMemoryDelivery(start: MemoryEngineStart, clean: bool
             // Claude may reuse its original prompt even after the current
             // set becomes empty. Startup cannot confirm either a new block
             // or withdrawal of the previous one.
-            if (start.engine === "claude" && (selection || (!clean && !roleMemoryEnabled()))) {
+            if (start.engine === "claude" && (start.resume || selection || (!clean && start.resume === undefined))) {
               row.pendingObservation = "claude-input";
             }
             const body = JSON.stringify(row);
@@ -282,7 +283,7 @@ export async function recordMemoryDelivery(start: MemoryEngineStart, clean: bool
           } catch (error) { db.exec("ROLLBACK"); throw error; }
         } finally { db.close(); }
       });
-    });
+    }, options);
   });
 }
 

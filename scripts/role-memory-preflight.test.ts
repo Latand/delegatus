@@ -54,3 +54,20 @@ test("incomplete or malformed data cannot produce an empty inventory", () => {
     expect(() => inspectMemoryCopy(file)).toThrow();
   });
 });
+
+test("a checkpointed WAL backup keeps exactly its original directory contents", () => {
+  fixture((file, db) => {
+    db.exec("PRAGMA journal_mode=WAL");
+    db.query("INSERT INTO state_rows VALUES(?,?,?)").run("role_memory_selection", JSON.stringify(["lane", "run", 1]),
+      JSON.stringify({ pipelineId: "lane", stageId: "run", attempt: 1, block: "ї".repeat(12_001) }));
+    expect(() => inspectMemoryCopy(file)).toThrow("standalone backup");
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const destination = fs.mkdtempSync(path.join(path.dirname(file), "backup #"));
+    const copy = path.join(destination, "state.sqlite");
+    fs.copyFileSync(file, copy);
+    const before = fs.readFileSync(copy);
+    expect(inspectMemoryCopy(copy).oversized).toMatchObject([{ bytes: 24_002 }]);
+    expect(fs.readdirSync(destination)).toEqual(["state.sqlite"]);
+    expect(fs.readFileSync(copy)).toEqual(before);
+  });
+});

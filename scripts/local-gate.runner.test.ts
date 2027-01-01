@@ -692,12 +692,28 @@ test("the remote comparator supplies the pinned Codex program only for native in
     const args = remote(file);
     expect(args).toContain("--codex");
     expect(args[args.indexOf("--codex") + 1]).toBe(SUPPORTED_CODEX_VERSIONS[0]!);
-    expect(args.slice(args.indexOf("--") + 1)).toEqual(["env", `LLV_CODEX_BINARY=${REMOTE_CODEX}`, "bun", "scripts/local-gate-tests.ts", file]);
+    expect(args.slice(args.indexOf("--") + 1)).toEqual(["env", `LLV_GATE_INJECTION_CODEX=${REMOTE_CODEX}`, "bun", "scripts/local-gate-tests.ts", file]);
     expect(args.join(" ")).not.toContain("/private/local-program");
   }
   const fake = remote("./src/lib/runtime/codexAppServerHost.inject.test.ts");
   expect(fake).not.toContain("--codex");
   expect(fake.join(" ")).not.toContain("LLV_CODEX_BINARY");
+});
+
+test("mixed comparison files receive the injection fixture only for the two native suites", async () => {
+  const { comparisonFileEnvironment } = await import("./local-gate-tests");
+  const scratch = mkdtempSync(path.join(tmpdir(), "comparison-files-"));
+  try {
+    const env: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_GATE_INJECTION_CODEX: "/fixture/codex" };
+    for (const arm of ["head", "baseline"]) {
+      for (const name of ["injectCli", "integration", "injectResponses", "inject"]) {
+        const file = "src/lib/runtime/codexAppServerHost." + name + ".test.ts";
+        const child = comparisonFileEnvironment(path.join(scratch, arm, name), env, file);
+        expect(child.LLV_GATE_INJECTION_CODEX).toBeUndefined();
+        expect(child.LLV_CODEX_BINARY).toBe(["injectCli", "injectResponses"].includes(name) ? "/fixture/codex" : undefined);
+      }
+    }
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
 });
 
 test("runtime and native steps take their tools, slots, projects and build hand-off to the test machine", () => {

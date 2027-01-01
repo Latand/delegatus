@@ -11,14 +11,18 @@ refuses to open. It makes no claim that an engine used the instructions.
 `MemoryDelivery` before returning the engine instructions. Production callers
 supply `MemoryEngineStart`: engine, durable conversation id, account home,
 working directory, environment, and pipeline/stage/attempt when durable
-membership provides it. A ledger failure refuses the start. A rule-store
-failure retains the existing empty-delivery fallback and records that empty
-set. Clean and role-free starts also get a row. Reconnection to a surviving
-Codex process keeps its original delivery and creates no start row.
+membership provides it. A required set that cannot be read, recorded or
+delivered whole stops the launch. The learned section has a 262,144-byte
+UTF-8 limit. Clean and role-free starts also prepare an empty selection.
+An ordinary Codex resume with no automatic input can continue unconfirmed
+if its ledger is unavailable. Reconnecting to an eligible retained socket
+prepares the current or frozen selection without capturing native files
+from an account that has already started.
 
 Producers are the fresh/resumed builders in `runtime/structuredSpawn.ts`, the
-boot adoption builders in `runtime/startup.ts`, and both successor builders
-in `accounts/migration/provider.ts`. Each engine start goes through one of
+boot and reconnect builders in `runtime/startup.ts` and
+`runtime/structuredRecovery.ts`, and both successor builders in
+`accounts/migration/provider.ts`. Each engine start goes through one of
 these builders. Launch profiles and receipts retain their text-free selector;
 no ledger fields are added to those launch contracts. Optional `applied` and
 `misled` ids on MCP lesson answers are checked against this attempt and
@@ -58,19 +62,19 @@ its version rows; timestamps cannot distinguish same-instant rewrites.
 No rule text or explanation is duplicated into the ledger. Existing rule
 egress checks and known-value sources keep their current contracts.
 
-A resumed Codex host checks the latest developer block in its saved history.
-If a nonempty refresh cannot be observed, its receipt stays unconfirmed.
-A surviving Codex socket retains its original launch and honors the same
-off switch. The ordinary path needs no lookup of prior receipts. When
-history is unavailable, the latest confirmed Codex delivery for the
-conversation and its aliases can establish that earlier rules exist.
-No evidence leaves the host usable and the new input unconfirmed. A
-known withdrawal must be verified before dispatch.
+A new Codex thread waits for matching developer input in its rollout
+before confirming learned rules. A thread acknowledgement or an abandoned
+launch leaves the prepared receipt unconfirmed. A resumed host checks
+the latest developer block independently of other launch guidance. A
+required update must be verified before a turn starts, including on a
+surviving socket. If history is unavailable during withdrawal, a confirmed
+Codex delivery for the conversation or an alias establishes prior use.
+An unknown prior set leaves ordinary conversations available without credit.
 
-Claude startup can acknowledge initialization before the model sees its
-input. A prepared Claude selection or a request to turn learned memory
-off for an ordinary conversation carries `pendingObservation` set to
-`claude-input`. Neither receives automatic delivery or usage credit.
+Claude can retain its original prompt after a resume, even when the new
+profile has no selector. Every resumed receipt and every prepared Claude
+selection carries `pendingObservation` set to `claude-input`. Initialization
+alone gives no learned-rule credit.
 See [engine limits](../verification/role-memory-rollout.md).
 
 Native inputs are captured immediately before selection: Codex

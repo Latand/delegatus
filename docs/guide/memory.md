@@ -28,6 +28,8 @@ A new agent with automatic memory receives all active rules it can read.
 These include its role in the current project, its role across projects,
 the project and the machine. Sharing preferences and clean launches still
 apply. Reviewers, verifiers, issue reporters and curators stay clean.
+If the complete learned rules exceed 256 KiB of UTF-8 text, Delegatus
+stops the launch. Review the active rules before trying again.
 
 An existing stage keeps its first selection when it resumes. A deleted
 rule drops out. A new attempt gets the current set. Large sets use more

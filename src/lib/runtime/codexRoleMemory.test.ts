@@ -2,7 +2,7 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { carriesRoleMemory, codexMemoryEvidence } from "./codexRoleMemory";
+import { carriesRoleMemory, codexMemoryEvidence, legacyRoleMemoryBlock } from "./codexRoleMemory";
 
 const block = "Learned rules (Delegatus role memory): 1 role\nCurrent memory.";
 const message = (text: string, role = "developer") => ({ type: "message", role, content: [{ type: "input_text", text }] });
@@ -49,4 +49,11 @@ test("a large prior tool result does not hide the latest developer block", async
   expect(await codexMemoryEvidence(file, block, true)).toBe("refresh");
   append(message(block));
   expect(await codexMemoryEvidence(file, block, true)).toBe("current");
+});
+
+test("an adjacent order cannot become part of a compact role refresh or quote proof of delivery", async () => {
+  const section = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Check each record.";
+  expect(legacyRoleMemoryBlock("Seat orders.\n\n" + section + "\n\nLaunch guidance.")).toBe(section);
+  append(message("An example mentions " + section));
+  expect(await codexMemoryEvidence(file, section, true)).toBe("refresh");
 });

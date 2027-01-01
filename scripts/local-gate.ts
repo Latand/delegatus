@@ -630,7 +630,7 @@ export function dgRunRoute(step: string, command: readonly string[], stepEnv: Re
   // their host changes. Give both sides the same pinned binary in the job.
   const pin = step === "touched tests" || step === "Linux tests" ? injectionTestPin(command) : undefined;
   const codex = needs.codex ?? pin;
-  if (pin) forwarded.push(`LLV_CODEX_BINARY=${REMOTE_CODEX}`);
+  if (pin) forwarded.push(`LLV_GATE_INJECTION_CODEX=${REMOTE_CODEX}`);
   const toolRoot = route.root && path.resolve(route.root) !== TOOL_ROOT ? TOOL_ROOT : undefined;
   const sent = command.map(arg => toolRoot && arg.startsWith(`${toolRoot}${path.sep}`) && route.root && existsSync(path.join(route.root, path.relative(toolRoot, arg)))
     ? path.relative(toolRoot, arg) : arg);

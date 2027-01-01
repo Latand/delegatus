@@ -35,7 +35,7 @@ async function until(predicate: () => boolean, timeout = 10_000) {
 function sse(type: string, data: object) {
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 }
-async function fixture(developerInstructions?: string) {
+async function fixture(developerInstructions?: string, memory: Pick<CodexAppServerHostOptions, "roleMemoryBlock" | "onRoleMemoryObserved"> = {}) {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "inj-real-"));
   const model = "fixture-model";
   const requests: Array<{ body: { input?: unknown[] } }> = [];
@@ -88,7 +88,7 @@ plugins = false
   const env: NodeJS.ProcessEnv = { NODE_ENV: "test", PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TMPDIR: path.join(root, "t"), LANG: "C.UTF-8" };
 
   const hostOptions: CodexAppServerHostOptions = {
-    developerInstructions,
+    developerInstructions, ...memory,
     cwd,
     binary: codexBinary,
     codexHome,
@@ -330,7 +330,7 @@ test("real Codex supersedes old guidance with an empty directive on stop and res
       expect(body.split(stopped).length - 1).toBe(n ? 1 : 0);
       if (off) expect(body.lastIndexOf(stopped)).toBeGreaterThan(body.lastIndexOf(marker));
       else expect(body.lastIndexOf(marker)).toBeGreaterThan(body.lastIndexOf(stopped));
-      expect(host.roleMemoryUnconfirmed).toBe(false);
+      await until(() => !host.roleMemoryUnconfirmed);
     }
     expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(2);
   } finally {
@@ -368,6 +368,72 @@ for (const retained of [false, true]) test(`real Codex refuses a stale resume be
   }
 }, 75_000 + 2 * STARTUP_ALLOWANCE_MS);
 
+test("real Codex credits a prepared fresh receipt only after matching native input", async () => {
+  const { codexLaunchMemory } = await import("@/lib/memory/roleLaunch");
+  const { leaveSeatLessons } = await import("@/lib/memory/roleStore");
+  const { memoryDeliveries } = await import("@/lib/memory/deliveryLedger");
+  const project = "native-delivery";
+  const conversationId = "conversation_native_delivery";
+  leaveSeatLessons({
+    source: { origin: "seat", project, roleId: "orchestrator", fixRound: false, conversationId },
+    lessons: [{ scope: "role", rule: "Check each record before using it.", why: "A stale record was used." }],
+    now: "2026-10-16T00:00:00.000Z",
+  });
+  const memory = await codexLaunchMemory({ learnedRules: { project, roleId: "orchestrator" } },
+    { engine: "codex", conversationId, cwd: process.cwd(), nativeMemoryEnabled: false });
+  const confirmed = () => memoryDeliveries().find(row => row.delivery.conversationId === conversationId)?.delivery.confirmed;
+  const f = await fixture(memory.roleMemoryBlock!, memory);
+  try {
+    expect(f.host.roleMemoryUnconfirmed).toBe(true);
+    expect(confirmed()).toBe(false);
+    f.releaseFirst();
+    await f.host.send({ id: "first", text: "initial turn" });
+    await until(() => f.requests.length === 1 && !f.host.roleMemoryUnconfirmed);
+    expect(JSON.stringify(f.requests[0]!.body)).toContain("Check each record before using it.");
+    expect(confirmed()).toBe(true);
+  } finally { await f.stop(); }
+}, 60_000 + STARTUP_ALLOWANCE_MS);
+
+test.each([true, false])("real Codex keeps the same learned block once when adjacent guidance changes (separate section %s)", async separate => {
+  const rule = "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Check each record.";
+  const f = await fixture(rule + "\n\nEarlier guidance.", separate ? { roleMemoryBlock: rule } : {});
+  let host = f.host;
+  try {
+    f.releaseFirst();
+    await host.send({ id: "first", text: "initial turn" });
+    await until(() => f.requests.length === 1 && f.notes.some(note => note.method === "turn/completed"));
+    await host.release();
+    host = await f.resume({ developerInstructions: rule + "\n\nChanged guidance." });
+    await host.send({ id: "second", text: "next turn" });
+    await until(() => f.requests.length === 2);
+    expect(JSON.stringify(f.requests[1]!.body).split(JSON.stringify(rule).slice(1, -1))).toHaveLength(2);
+    expect(f.rpcOut.filter(row => row.method === "thread/inject_items")).toHaveLength(0);
+  } finally {
+    await host.release().catch(() => {});
+    await f.stop();
+  }
+}, 60_000 + 2 * STARTUP_ALLOWANCE_MS);
+
+test("real Codex refuses a required refresh before manual dispatch on a previously empty thread", async () => {
+  const f = await fixture();
+  try {
+    f.releaseFirst();
+    await f.host.send({ id: "first", text: "initial turn" });
+    await until(() => f.requests.length === 1 && f.notes.some(note => note.method === "turn/completed"));
+    await f.host.release();
+    f.refuseMemory();
+    const outcome = await f.resume({ developerInstructions: "Learned rules (Delegatus role memory): 1 role\n- [r_000000000000000a] Required." })
+      .then(async host => {
+        try { await host.send({ id: "second", text: "next turn" }); }
+        finally { await host.release(); }
+        return "opened";
+      }, error => String(error));
+    expect(f.rpcOut.filter(row => row.method === "turn/start")).toHaveLength(1);
+    expect(f.requests).toHaveLength(1);
+    expect(outcome).toContain("could not verify the required learned rules");
+  } finally { await f.stop(); }
+}, 60_000 + 2 * STARTUP_ALLOWANCE_MS);
+
 test("real Codex starts with no automatic rule or historical withdrawal when memory is off", async () => {
   const previous = process.env.LLV_ROLE_MEMORY;
   process.env.LLV_ROLE_MEMORY = "off";
@@ -399,7 +465,7 @@ for (const previous of ["absent", "shorter"] as const) test(`real Codex refreshe
         await host.release();
         host = await f.resume({ developerInstructions: full });
       }
-      expect(host.roleMemoryUnconfirmed).toBe(false);
+      expect(host.roleMemoryUnconfirmed).toBe(n === 0 && previous === "shorter");
       expect(f.requests).toHaveLength(n);
       await host.send({ id: "read-instructions-" + n, text: "fixture turn " + n });
       await until(() => f.requests.length === n + 1 && f.notes.filter(note => note.method === "turn/completed").length >= n + 1);

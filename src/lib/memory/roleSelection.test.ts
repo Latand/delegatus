@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { learnedRulesForLaunchProfile } from "./roleLaunch";
+import { codexLaunchMemory, learnedRulesForLaunchProfile } from "./roleLaunch";
 import { memoryDeliveries, type MemoryEngineStart } from "./deliveryLedger";
 import { deleteRule, roleMemoryCollection } from "./roleStore";
 import type { RoleMemoryRule } from "./roleTypes";
@@ -42,6 +42,25 @@ test("a resumed attempt receives its first block after a rewrite", async () => {
   const resumed = await learnedRulesForLaunchProfile(profile, input());
   expect(resumed).toBe(first);
   expect(memoryDeliveries()[1].delivery.rules).toEqual([{ id, hash: digest(firstText) }]);
+});
+
+test("retained Codex recovery restores the frozen selection after a stop and honors later deletion", async () => {
+  const first = await learnedRulesForLaunchProfile(profile, input());
+  const previous = process.env.LLV_ROLE_MEMORY;
+  const reconnect = () => codexLaunchMemory(profile, { ...input(), resume: true }, undefined, true);
+  try {
+    rewrite();
+    process.env.LLV_ROLE_MEMORY = "off";
+    expect((await reconnect()).roleMemoryBlock).toBeNull();
+    delete process.env.LLV_ROLE_MEMORY;
+    expect(first).toContain(firstText);
+    expect((await reconnect()).roleMemoryBlock).toBe(first ?? null);
+    deleteRule(id, NOW);
+    expect((await reconnect()).roleMemoryBlock).not.toContain(firstText);
+    expect(memoryDeliveries().map(row => row.delivery.rules.length)).toEqual([1, 1, 0]);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+  }
 });
 
 test.each(["curator move", "budget archive", "curator merge"])("a %s leaves the frozen block intact on adoption or migration", async change => {
@@ -114,7 +133,7 @@ test("an unresolved frozen version is withdrawn without substituting its current
 test("a fresh process replays the frozen block after a rewrite and account change", async () => {
   const first = await learnedRulesForLaunchProfile(profile, input());
   rewrite();
-  const script = `import { learnedRulesForLaunchProfile } from ${JSON.stringify(path.join(import.meta.dir, "roleLaunch.ts"))};
+  const script = `import { codexLaunchMemory, learnedRulesForLaunchProfile } from ${JSON.stringify(path.join(import.meta.dir, "roleLaunch.ts"))};
 import { createHash } from 'node:crypto';
 const block = await learnedRulesForLaunchProfile(${JSON.stringify(profile)}, ${JSON.stringify({ ...input(), engine: "claude", home: path.join(root, "successor-home") })});
 if (createHash('sha256').update(block).digest('hex') !== ${JSON.stringify(digest(first!))}) throw Error('frozen block changed');`;
@@ -136,7 +155,7 @@ test("concurrent first starts in separate processes keep one block", async () =>
   const children = markers.map(marker => Bun.spawn([process.execPath, "-e", `
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { learnedRulesForLaunchProfile } from ${JSON.stringify(path.join(import.meta.dir, "roleLaunch.ts"))};
+import { codexLaunchMemory, learnedRulesForLaunchProfile } from ${JSON.stringify(path.join(import.meta.dir, "roleLaunch.ts"))};
 fs.writeFileSync(${JSON.stringify(marker)}, 'ready');
 await Bun.stdin.text();
 const block = await learnedRulesForLaunchProfile(${JSON.stringify(profile)}, ${JSON.stringify(input())});

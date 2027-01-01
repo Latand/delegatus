@@ -180,16 +180,16 @@ test("clean profiles and the kill switch exclude rules on every engine start", a
   finally { delete process.env.LLV_ROLE_MEMORY; }
 });
 
-test("an unreadable store logs the failure and starts without rules", async () => {
+test("an unreadable store stops a full agent launch without exposing the store diagnostic", async () => {
   const previous = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(sandbox, "unreadable");
   fs.mkdirSync(process.env.LLV_STATE_DIR);
   fs.writeFileSync(path.join(process.env.LLV_STATE_DIR, "state.sqlite"), "broken fixture database");
-  const warn = spyOn(console, "warn").mockImplementation(() => {});
   try {
-    expect(await learnedRulesForLaunchProfile({ learnedRules: { project: "delivery-trial", roleId: "builder" } })).toBeUndefined();
-    expect(warn).toHaveBeenCalled();
-  } finally { process.env.LLV_STATE_DIR = previous; warn.mockRestore(); }
+    await expect(learnedRulesForLaunchProfile({ learnedRules: { project: "delivery-trial", roleId: "builder" } }))
+      .rejects.toThrow("complete learned rules could not be read");
+    expect(await learnedRulesForLaunchProfile({ cleanMemory: true })).toBeUndefined();
+  } finally { process.env.LLV_STATE_DIR = previous; }
 });
 
 const LEARNED_RULES_MAX_BYTES = 24_000;
@@ -252,9 +252,9 @@ test("all production host start sites go through the declared option builders", 
   const runtime = path.resolve(import.meta.dir, "../runtime");
   const declared = new Map([
     // Fresh launches also pass memory to the Antigravity host.
-    ["structuredSpawn.ts", 3], ["startup.ts", 2], ["../accounts/migration/provider.ts", 2],
+    ["structuredSpawn.ts", 3], ["startup.ts", 3], ["structuredRecovery.ts", 1], ["../accounts/migration/provider.ts", 2],
   ]);
-  for (const [file, count] of declared) expect((fs.readFileSync(path.join(runtime, file), "utf8").match(/await learnedRulesForLaunchProfile\(/g) ?? []).length).toBe(count);
+  for (const [file, count] of declared) expect((fs.readFileSync(path.join(runtime, file), "utf8").match(/await (?:learnedRulesForLaunchProfile|codexLaunchMemory)\(/g) ?? []).length).toBe(count);
   const callers: { file: string; count: number }[] = [];
   const hostNames = new Set(["ClaudeStreamBrokerHost", "CodexAppServerHost"]);
   const wrapperNames = new Set(["startCodexStructuredHost", "startClaudeStructuredHost"]);
@@ -289,7 +289,6 @@ test("all production host start sites go through the declared option builders", 
     { file: "agentState/restart.fixture.ts", count: 1 },
     { file: "runtime/registry.ts", count: 4 },
     { file: "runtime/startupRecipient.fixture.ts", count: 1 },
-    // Reconnecting a verified live socket keeps its original delivery.
     { file: "runtime/structuredRecovery.ts", count: 1 },
     { file: "runtime/structuredSpawn.ts", count: 4 },
   ]);

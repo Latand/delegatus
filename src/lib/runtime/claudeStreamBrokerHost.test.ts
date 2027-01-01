@@ -130,7 +130,7 @@ test("fresh and resumed Claude carry learned rules once in the append channel", 
   }
 });
 
-test.each(["start", "resume", "refuse", "malformed", "exit", "legacy", "unknown", "no-config"] as const)(
+test.each(["start", "resume", "refuse", "malformed", "array", "missing", "null", "flat", "timeout", "exit", "legacy", "unknown", "invalid-version", "no-config"] as const)(
   "Claude %s initializes a large role prompt before admitting input", async mode => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "claude-full-"));
     const words = "Перевір назву й текст. ".repeat(4600);
@@ -138,10 +138,11 @@ test.each(["start", "resume", "refuse", "malformed", "exit", "legacy", "unknown"
     const child = new FakeClaude(new RecordingDeliveryLedger());
     const captured: { args?: string[]; options?: SpawnOptionsWithoutStdio } = {};
     const init = Promise.withResolvers<unknown>();
-    const version = mode === "legacy" ? "2.1.100" : mode === "unknown" ? undefined : "2.1.358";
+    const version = mode === "legacy" ? "2.1.100" : mode === "unknown" ? undefined : mode === "invalid-version" ? "3.preview" : "2.1.358";
     const options = {
       cwd, claudeConfigDir: mode === "no-config" ? undefined : cwd, appendSystemPrompt: words,
-      eventStore: new MemoryEventStore(), readTranscript: () => [], requestTimeoutMs: 2000,
+      eventStore: new MemoryEventStore(), readTranscript: () => [], requestTimeoutMs: mode === "timeout" ? 100 : 2000,
+      signalProcess: (_pid: number, signal: NodeJS.Signals) => { child.kill(signal); },
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version }),
       spawnProcess: fakeSpawn(child, captured),
     };
@@ -150,7 +151,7 @@ test.each(["start", "resume", "refuse", "malformed", "exit", "legacy", "unknown"
     try {
       const opening = mode === "resume" ? ClaudeStreamBrokerHost.adopt(crypto.randomUUID(), options)
         : ClaudeStreamBrokerHost.start(options);
-      if (!version || mode === "legacy") {
+      if (!version || mode === "legacy" || mode === "invalid-version") {
         await expect(opening).rejects.toThrow("requires a verified Claude Code version");
         expect(captured.args).toBeUndefined();
         return;
@@ -162,10 +163,13 @@ test.each(["start", "resume", "refuse", "malformed", "exit", "legacy", "unknown"
       expect(JSON.stringify(captured)).not.toContain("Перевір");
       expect(child.inputs.map(message => message.request)).toEqual([{ subtype: "initialize", appendSystemPrompt: words }]);
       if (mode === "exit") child.kill("SIGKILL");
-      else child.emitJson({ type: "control_response", response: { request_id: requestId,
-        ...(mode === "refuse" ? { subtype: "error", error: words } : mode === "malformed" ? {} : { subtype: "success", response: {} }) } });
-      if (mode === "refuse" || mode === "malformed" || mode === "exit") {
-        const error = await opening.then(() => null, error => error);
+      else if (mode === "flat") child.emitJson({ type: "control_response", request_id: requestId, subtype: "success" });
+      else if (mode !== "timeout") child.emitJson({ type: "control_response", response: { request_id: requestId,
+        ...(mode === "refuse" ? { subtype: "error", error: words } : mode === "malformed" ? {} : { subtype: "success",
+          response: mode === "array" ? [] : mode === "missing" ? undefined : mode === "null" ? null : {} }) } });
+      if (!["start", "resume", "no-config"].includes(mode)) {
+        const error = await opening.then(value => { host = value; return null; }, error => error);
+        expect(child.signals.length).toBeGreaterThan(0);
         expect(String(error)).toContain("could not initialize full role memory");
         expect(String(error)).not.toContain("Перевір");
         expect(child.inputs).toHaveLength(1);

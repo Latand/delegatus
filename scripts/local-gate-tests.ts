@@ -6,7 +6,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, rea
 import path from "node:path";
 import { decodeXML } from "entities";
 import { SaxesParser } from "saxes";
-import { gateInputSnapshot, gateTemporaryRoot, ISOLATED_DIRECTORY_KEYS, isolatedEnvironment, SUPERVISOR_MARGIN_MS } from "./local-gate";
+import { gateInputSnapshot, gateTemporaryRoot, ISOLATED_DIRECTORY_KEYS, injectionTestPin, isolatedEnvironment, SUPERVISOR_MARGIN_MS } from "./local-gate";
 import { cacheDirectory, checkInputEnvironment, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { decisiveRefusal } from "../src/lib/pipelines/publication";
 import { registrationFingerprints } from "./test-registration-evidence";
@@ -881,6 +881,15 @@ export function confirmedFileCleanup(input: { platform: string; exitCode: number
     && !input.output.includes("no reachable systemd user manager");
 }
 const fileRunnerPath = (env: NodeJS.ProcessEnv) => `${path.dirname(process.execPath)}${path.delimiter}${env.PATH ?? ""}`;
+/** Head, baseline and confirmation runs all build the child environment here. */
+export function comparisonFileEnvironment(root: string, inherited: NodeJS.ProcessEnv, file: string) {
+  const env = isolatedEnvironment(root, inherited);
+  const binary = env.LLV_GATE_INJECTION_CODEX;
+  delete env.LLV_GATE_INJECTION_CODEX;
+  if (binary && injectionTestPin([file])) env.LLV_CODEX_BINARY = binary;
+  return env;
+}
+
 async function runFiles(root: string, files: readonly string[], sandbox: string, inherited: NodeJS.ProcessEnv, label: string, options: FileRunOptions): Promise<TestRun> {
   const started = performance.now(), failures: TestSite[] = [], passed: TestSite[] = [], completed: string[] = [];
   const { now, budgets } = options;
@@ -901,7 +910,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       throw new BudgetExhausted(`${label}: remaining run budget cannot fit a full file and its cleanup; ${results.filter(run => run?.completed.length).length} of ${files.length} pending files completed`);
     }
     const privateRoot = recordGateSandbox(mkdtempSync(path.join(sandbox, "test-")));
-    const env = isolatedEnvironment(privateRoot, inherited);
+    const env = comparisonFileEnvironment(privateRoot, inherited, file);
     env[DESCENDANT_TEST_SLOTS_ENV] = String(reservedSlots - 1);
     env[DESCENDANT_TEST_ROOT_ENV] = privateRoot;
     // HOME is private before this Bun process starts. The preload verifies it

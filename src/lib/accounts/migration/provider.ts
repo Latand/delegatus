@@ -1,8 +1,7 @@
 import { createInterface } from "node:readline";
-import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
+import { codexLaunchMemory, learnedRulesForLaunchProfile, memoryStartIdentity, storedRoleMemoryProfile } from "@/lib/memory/roleLaunch";
 import { confirmMemoryDelivery, priorCodexRules, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { stageGitEnvironment } from "@/lib/runtime/stageGitEnvironment";
-import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
@@ -534,7 +533,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
     const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.target.home, false, input.profile.cleanMemory === true);
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
     const memoryIdentity = memoryStartIdentity(input.registry, input.conversationId, input.receipt.path);
-    const developerInstructions = await learnedRulesForLaunchProfile(input.profile, { engine: "codex", ...memoryIdentity, cwd: input.profile.cwd, home: input.target.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; });
+    const memory = await codexLaunchMemory(input.profile, { engine: "codex", resume: true, ...memoryIdentity, cwd: input.profile.cwd, home: input.target.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; });
     if (input.ownsOperation && !await input.ownsOperation()
       || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during memory preparation");
     assertAdoptionCurrent();
@@ -550,7 +549,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
       omitSkillsInstructions: input.profile.omitSkillsInstructions === true || sessionOriginFor(migrating ?? {}) === "delegated",
       /* The source path: a seat stays designated under it until the move settles. */
       launchedWorker: launchedWorkerFromRecords(migrating, null, migrating?.generations.at(-1)?.path ?? input.receipt.path),
-      developerInstructions,
+      ...memory,
       fileAuthCredentials: input.target.kind === "managed",
       model: input.profile.model ?? undefined,
       effort: input.profile.effort ?? undefined,
@@ -715,7 +714,7 @@ async function publishClaudeSuccessorHost(
     );
     const launchPaths = claudeHostLaunchPaths(input.target);
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
-    const appendSystemPrompt = await learnedRulesForLaunchProfile(input.profile, { engine: "claude", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, home: input.target.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.target.claudeProvider) }, receipt => { memoryDelivery = receipt; });
+    const appendSystemPrompt = await learnedRulesForLaunchProfile(input.profile, { engine: "claude", resume: true, ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, home: input.target.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.target.claudeProvider) }, receipt => { memoryDelivery = receipt; });
     if (input.ownsOperation && !await input.ownsOperation()
       || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during memory preparation");
     host = await ClaudeStreamBrokerHost.adopt(input.receipt.nativeId, {
@@ -1696,21 +1695,9 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
       const conversation = input.conversationId
         ? registry.conversation(input.conversationId as ViewerConversationId)
         : null;
-      const memoryRole = conversation?.agentRole === "orchestrator" || conversation?.agentRole === "maintainer" || conversation?.agentRole === "legatus"
-        ? conversation.agentRole
-        : null;
-      const seatMembership = conversation
-        ? registry.readOnlySnapshot().memberships[conversation.id]?.find(row => row.kind === "orchestrator" && row.role === memoryRole)
-        : null;
-      const seatProject = seatMembership?.containerId ?? null;
-      const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? input.launchProfile.project;
-      const profile = readOnlyRoleProfile(conversation?.agentRole, input.engine, roleMemoryProfileForIdentity(
-        input.launchProfile,
-        memoryRole,
-        memoryProject,
-        Boolean(seatMembership && seatMembership.containerId === memoryProject),
-        storedOperatorRoot(conversation, conversation ? registry.readOnlySnapshot().memberships[conversation.id] : undefined),
-      ) ?? input.launchProfile);
+      const memberships = conversation ? registry.conversationMemberships(conversation.id) : undefined;
+      const profile = readOnlyRoleProfile(conversation?.agentRole, input.engine,
+        storedRoleMemoryProfile(input.launchProfile, conversation, memberships) ?? input.launchProfile);
       const publicationInput = {
         receipt,
         target,

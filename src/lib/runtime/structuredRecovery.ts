@@ -53,7 +53,8 @@ import { cpuPriorityEnv } from "./cpuPriority";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { CodexAppServerHost } from "./codexAppServerHost";
-import { priorCodexRules } from "@/lib/memory/deliveryLedger";
+import { codexLaunchMemory, memoryStartIdentity, storedRoleMemoryProfile } from "@/lib/memory/roleLaunch";
+import { confirmMemoryDelivery, priorCodexRules, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { claudeApiRequestHasTerminalReceipt } from "./claudeStreamBrokerHost";
 import { hostProviderRetryAt } from "@/lib/limitsThrottle";
 import { processLaunchedAt } from "./liveness";
@@ -746,9 +747,16 @@ async function recoverCandidate(
               request.admissionGuard?.(current.key);
               authorize();
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
+              const profile = storedRoleMemoryProfile(current.spec.launchProfile, registry.conversation(current.conversationId),
+                registry.conversationMemberships(current.conversationId));
+              let memoryDelivery: MemoryDeliveryReceipt | undefined;
+              const memory = await codexLaunchMemory(profile, {
+                engine: "codex", resume: true, ...memoryStartIdentity(registry, current.conversationId), cwd: current.spec.cwd,
+              }, value => { memoryDelivery = value; }, true);
+              authorize();
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
                 priorCodexRules: priorCodexRules(registry, current.conversationId),
-                startContext: current.spec.launchProfile?.startContext,
+                ...memory, cleanMemory: profile?.cleanMemory, startContext: profile?.startContext,
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",
                 ...(current.spec.launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
@@ -766,6 +774,7 @@ async function recoverCandidate(
                 memoryCell: structuredHostCell(registry, "codex", sessionKeyId(current.key), current.conversationId),
               });
               await bindCodexHostPersistence(registry, current.key, host, claim.claimOwner, claim.claimEpoch);
+              if (!host.roleMemoryUnconfirmed) await confirmMemoryDelivery(memoryDelivery);
               const owns = async () => {
                 authorize();
                 return registry.ownsStructuredHostClaim(current!.key, claim.claimOwner!, claim.claimEpoch)

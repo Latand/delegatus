@@ -7,6 +7,16 @@ export function carriesRoleMemory(text: string | undefined): text is string {
   return !!text && (text.startsWith(LEARNED_RULES_HEADING) || text.includes("\n\n" + LEARNED_RULES_HEADING));
 }
 
+/** Older callers supplied only the composed string. A compact snapshot
+ * consists of a heading and contiguous rule lines. Multi-section snapshots
+ * from the launch builder carry their own exact identity. */
+export function legacyRoleMemoryBlock(text: string | undefined): string | null {
+  if (!carriesRoleMemory(text)) return null;
+  const section = text.startsWith(LEARNED_RULES_HEADING) ? text : text.slice(text.indexOf("\n\n" + LEARNED_RULES_HEADING) + 2);
+  const split = section.indexOf("\n\n");
+  return split > 0 && section.slice(0, split).includes("\n- [") ? section.slice(0, split) : section;
+}
+
 const WINDOW = 2 * 1024 * 1024;
 export const CLEARED_ROLE_MEMORY = LEARNED_RULES_HEADING + ": No learned rules are in force for this run.";
 const heading = Buffer.from(LEARNED_RULES_HEADING);
@@ -21,7 +31,7 @@ function developerBlock(message: unknown, expected: string): Evidence | undefine
     // Codex can surround the launch block with other instruction sections.
     // A prefix of the previous wording cannot stand for a shorter rule.
     const at = part.text.lastIndexOf(expected);
-    if (at < 0) return "refresh";
+    if (at < 0 || (at > 0 && part.text[at - 1] !== "\n")) return "refresh";
     const rest = part.text.slice(at + expected.length);
     if (rest.includes(LEARNED_RULES_HEADING)) return "refresh";
     return !rest || rest.startsWith("\n\n") ? "current" : "refresh";

@@ -131,7 +131,7 @@ test.each(["full", "restricted"] as const)(`startup replays durable Codex sandbo
   }
 });
 
-test.each([false, true])("startup socket adoption preserves skills policy (delegated=%s)", async (delegated) => {
+test.each([false, true])("startup socket adoption prepares current rules and preserves skills policy (delegated=%s)", async (delegated) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-skills-"));
   const socket = path.join(directory, "rpc.sock");
   const server = net.createServer(connection => connection.end());
@@ -139,8 +139,16 @@ test.each([false, true])("startup socket adoption preserves skills policy (deleg
   fs.chmodSync(directory, 0o700); fs.chmodSync(socket, 0o600);
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const key = { engine: "codex" as const, sessionId: "skills-socket" };
+  const project = "socket-" + String(delegated);
+  const { leaveSeatLessons } = await import("@/lib/memory/roleStore");
+  const rule = "Verify retained work before continuing.";
+  leaveSeatLessons({
+    source: { origin: "seat", project, roleId: "orchestrator", fixRound: false, conversationId: "conversation_socket" },
+    lessons: [{ scope: "role", rule, why: "A previous connection was interrupted." }],
+    now: "2026-10-16T00:00:00.000Z",
+  });
   registry.upsert({ key, artifactPath: path.join(directory, "rollout.jsonl"), cwd: directory, accountId: null,
-    launchProfile: emptyLaunchProfile({ cwd: directory, omitSkillsInstructions: delegated, mcpServers: ["viewer"], plugins: [] }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, learnedRules: { project, roleId: "orchestrator" }, omitSkillsInstructions: delegated, mcpServers: ["viewer"], plugins: [] }),
     status: "idle", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null,
     structuredHost: { kind: "codex-app-server", endpoint: `codex-unix:${socket}`, process: captureProcessIdentity(process.pid)!,
       eventCursor: 0, protocolVersion: "fixture", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
@@ -152,6 +160,7 @@ test.each([false, true])("startup socket adoption preserves skills policy (deleg
       adopt: async (store, optionsFor) => {
         const options = await optionsFor(store.readOnlySnapshot().entries["codex:skills-socket"]!);
         expect(options.omitSkillsInstructions).toBe(delegated);
+        expect(options.roleMemoryBlock).toContain(rule);
         expect(options.mcpServers).toEqual(["viewer"]);
         expect(options.plugins).toEqual([]);
         observed = true;

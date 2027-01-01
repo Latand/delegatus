@@ -1725,7 +1725,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         // fields. Provider accounts skip the subscription's version probe.
         const version = auth.version ?? (options.providerAccount ? await claudeCliVersion(binary, env, options.cwd) : null);
         const [major, minor, patch] = version?.split(".").map(Number) ?? [];
-        if (!(major > 2 || major === 2 && (minor > 1 || minor === 1 && patch >= 358))) {
+        if (!version || !/^\d+\.\d+\.\d+$/.test(version) || !(major > 2 || major === 2 && (minor > 1 || minor === 1 && patch >= 358))) {
           throw new Error("Full role memory requires a verified Claude Code version (2.1.358 or later). No turn was dispatched.");
         }
       }
@@ -3576,7 +3576,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (!pending) return;
       clearTimeout(pending.timer);
       this.pendingControls.delete(requestId);
-      if (pending.requireSuccess && response.subtype !== "success") pending.reject(new Error("Claude initialization was not acknowledged"));
+      if (pending.requireSuccess && (response === message || response.subtype !== "success"
+        || !record(response.response) || "error" in response)) {
+        pending.reject(new Error("Claude initialization was not acknowledged"));
+      }
       else if (response.subtype === "error") pending.reject(new Error(`Claude control request failed: ${safeError(response.error ?? "unknown error")}`));
       else {
         if (pending.interruptTurnId) this.interruptedTurns.add(pending.interruptTurnId);

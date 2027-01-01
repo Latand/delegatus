@@ -21,9 +21,8 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { readOnlyRoleProfile } from "@/lib/agent/readOnlyRole";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
-import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
+import { codexLaunchMemory, learnedRulesForLaunchProfile, memoryStartIdentity, storedRoleMemoryProfile } from "@/lib/memory/roleLaunch";
 import type { MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
-import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import fs from "node:fs";
 import { recordedHostHeld } from "@/lib/recordedChecks/store";
@@ -3262,7 +3261,7 @@ export async function claudeStartupHostOptions(
     operatorDecisionForms: operatorDecisionFormsRequired(agentRole, entry.artifactPath),
     startContext: entry.launchProfile?.startContext,
     cleanMemory: entry.launchProfile?.cleanMemory === true,
-    appendSystemPrompt: await learnedRulesForLaunchProfile(entry.launchProfile, identity ? { engine: "claude", ...identity, cwd: entry.cwd, home: owner?.home, env: access.env, claudeSettingsPath: launchPaths?.spawnPolicyBaseSettingsPath, providerAccount: Boolean(owner?.claudeProvider) } : undefined, receipt => { memoryDelivery = receipt; }),
+    appendSystemPrompt: await learnedRulesForLaunchProfile(entry.launchProfile, identity ? { engine: "claude", resume: true, ...identity, cwd: entry.cwd, home: owner?.home, env: access.env, claudeSettingsPath: launchPaths?.spawnPolicyBaseSettingsPath, providerAccount: Boolean(owner?.claudeProvider) } : undefined, receipt => { memoryDelivery = receipt; }),
     memoryDelivery,
     mcpServers: entry.launchProfile?.mcpServers ?? ["viewer"],
     mcpStatePath: launchPaths?.mcpStatePath,
@@ -4390,20 +4389,12 @@ async function adoptStructuredHostsPass(
             assertActive();
             return registry.ensureConversation(entry.key.engine, entry.artifactPath, entry.accountId);
           })));
-        const memoryRole = conversation?.agentRole === "orchestrator" || conversation?.agentRole === "maintainer" || conversation?.agentRole === "legatus"
-          ? conversation.agentRole
-          : null;
-        const memberships = conversation ? startupHostSnapshot(registry, entry.key, true).memberships[conversation.id] : undefined;
-        const seatMembership = memberships?.find(row => row.kind === "orchestrator" && row.role === memoryRole) ?? null;
-        const seatProject = seatMembership?.containerId ?? null;
-        const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? entry.launchProfile?.project;
-        const launchProfile = readOnlyRoleProfile(conversation?.agentRole, "codex", roleMemoryProfileForIdentity(
-          entry.launchProfile,
-          memoryRole,
-          memoryProject,
-          Boolean(seatMembership && seatMembership.containerId === memoryProject),
-          storedOperatorRoot(conversation, memberships),
-        )) ?? undefined;
+        const memberships = startupHostSnapshot(registry, entry.key, true).memberships[conversation.id];
+        const launchProfile = readOnlyRoleProfile(conversation.agentRole, "codex",
+          storedRoleMemoryProfile(entry.launchProfile, conversation, memberships));
+        const start = { engine: "codex" as const, resume: true, ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd };
+        let memoryDelivery: MemoryDeliveryReceipt | undefined;
+        const prepared = (value: MemoryDeliveryReceipt) => { memoryDelivery = value; };
         const owner = resolveCodexOwner(entry);
         const omitSkillsInstructions = launchProfile?.omitSkillsInstructions === true || sessionOriginFor(conversation) === "delegated";
         const stageEnvironment = { ...startupEnvironment, ...await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd) };
@@ -4411,6 +4402,7 @@ async function adoptStructuredHostsPass(
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
+            ...await codexLaunchMemory(launchProfile, start, prepared, true), memoryDelivery,
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }
@@ -4422,7 +4414,6 @@ async function adoptStructuredHostsPass(
           () => tempOwnerForConversation(registry, conversation.id, sessionKeyId(entry.key), stageEnvironment.LLV_STAGE_GIT_RECEIPT),
         );
         const nativeMemoryEnabled = await codexNativeMemoryEnabled(owner?.home, launchProfile?.allowSubagents ?? false, launchProfile?.cleanMemory === true);
-        let memoryDelivery: MemoryDeliveryReceipt | undefined;
         const options = {
           cwd: entry.cwd,
           codexHome: owner?.home,
@@ -4439,7 +4430,7 @@ async function adoptStructuredHostsPass(
           omitSkillsInstructions,
           nativeMemoryEnabled,
           ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
-          developerInstructions: await learnedRulesForLaunchProfile(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }),
+          ...await codexLaunchMemory(launchProfile, { ...start, home: owner?.home, env: access.env, nativeMemoryEnabled }, prepared),
           memoryDelivery,
           mcpServers: launchProfile?.mcpServers ?? ["viewer"],
           validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id,
@@ -4489,20 +4480,8 @@ async function adoptStructuredHostsPass(
             assertActive();
             return registry.ensureConversation(entry.key.engine, entry.artifactPath, entry.accountId);
           })));
-        const memoryRole = conversation?.agentRole === "orchestrator" || conversation?.agentRole === "maintainer" || conversation?.agentRole === "legatus"
-          ? conversation.agentRole
-          : null;
-        const memberships = conversation ? startupHostSnapshot(registry, entry.key, true).memberships[conversation.id] : undefined;
-        const seatMembership = memberships?.find(row => row.kind === "orchestrator" && row.role === memoryRole) ?? null;
-        const seatProject = seatMembership?.containerId ?? null;
-        const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? entry.launchProfile?.project;
-        const launchProfile = roleMemoryProfileForIdentity(
-          entry.launchProfile,
-          memoryRole,
-          memoryProject,
-          Boolean(seatMembership && seatMembership.containerId === memoryProject),
-          storedOperatorRoot(conversation, memberships),
-        ) ?? undefined;
+        const memberships = startupHostSnapshot(registry, entry.key, true).memberships[conversation.id];
+        const launchProfile = storedRoleMemoryProfile(entry.launchProfile, conversation, memberships);
         const claudeOwner = resolveClaudeOwner(entry);
         const guard = await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd);
         const options = {

@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 /** Private inventory for a possible downgrade. Read one consistent snapshot.
  * No service imports, live discovery, global settings or launch operations. */
-import { Database } from "bun:sqlite";
+import { constants, Database } from "bun:sqlite";
 import { isAbsolute } from "node:path";
-import { statSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { existsSync, statSync } from "node:fs";
 import type { RoleMemorySelection } from "../src/lib/memory/roleSelection";
 
 // Pin the previous reader's limit even if future selectors change it.
@@ -15,7 +16,11 @@ function requireField(ok: boolean): asserts ok { if (!ok) throw Error("unexpecte
 const identifier = (s: unknown) => typeof s === "string" && s.length > 0 && s.length <= 512 && !Array.from(s).some(c => c.charCodeAt(0) < 32);
 export function inspectMemoryCopy(filename: string) {
   if (!isAbsolute(filename) || !statSync(filename).isFile()) throw Error("expected an absolute path to the backup");
-  const db = new Database(filename, { readonly: true, strict: true });
+  // Immutable reads ignore uncheckpointed pages. Require a standalone backup.
+  if (["-wal", "-shm", "-journal"].some(suffix => existsSync(filename + suffix))) throw Error("expected a standalone backup");
+  const uri = pathToFileURL(filename);
+  uri.search = "mode=ro&immutable=1";
+  const db = new Database(uri.href, constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW);
   try {
     db.exec("PRAGMA query_only=ON; BEGIN");
     const collections = db.query<{ collection: string; schema_version: number }, []>(
