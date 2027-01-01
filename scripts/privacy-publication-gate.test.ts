@@ -24,6 +24,7 @@ import {
   commitMessageAddressReview,
   commitMessageFindings,
   formatPrivacyReport,
+  transcriptGuidance,
   mergeBoundaryReview,
   sensitiveClasses,
   TRUSTED_TELEGRAM_VENDOR_EXEMPT_FINDING_CLASSES,
@@ -3505,6 +3506,7 @@ exec "$LLV_TEST_REAL_GIT" "$@"
       "provenance_invalid: 1",
       "resource_identifier: 1",
       "transcript_content: 1",
+      transcriptGuidance,
       "",
     ].join("\n"));
     expect(output).not.toContain(syntheticAddress);
@@ -3652,6 +3654,7 @@ exec "$LLV_TEST_REAL_GIT" "$@"
       "provenance_missing: 1",
       "resource_identifier: 1",
       "transcript_content: 1",
+      transcriptGuidance,
       "",
     ].join("\n"));
     expect(requests).toHaveLength(6);
@@ -4770,7 +4773,7 @@ describe("commitMessageFindings", () => {
     expect(body.attributable).toEqual([forgeRole]);
   });
 
-  test("ignores resource_identifier and transcript_content classes", async () => {
+  test("ignores the resource_identifier class", async () => {
     const repo = await gitRepo();
     const uuid = ["550e8400", "e29b", "41d4", "a716", "446655440000"].join("-");
     await commit(repo, `fix: handle ${uuid} correctly`);
