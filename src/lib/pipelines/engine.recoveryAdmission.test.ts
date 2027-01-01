@@ -535,6 +535,48 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
 });
 
 
+test.each((["exhausted", "unavailable"] as const).flatMap(kind => (["named", "stored with the key", "renamed since"] as const).map(form => ({ kind, form }))))
+("an unlaunched $kind refusal resumes when its text is $form", async ({ kind, form }) => {
+  const { recordProjectRemote, persistProjectAliases } = await import("@/lib/projects/aliases");
+  // A key per case: the names a case stores stay for the file.
+  const digit = `${(kind === "exhausted" ? 1 : 4) + ["named", "stored with the key", "renamed since"].indexOf(form)}`;
+  const project = `repo-${digit.repeat(32)}`, shown = `lantern-shop (repo-${digit.repeat(8)})`;
+  recordProjectRemote({ project, canonicalRemote: "github.com/example/lantern-shop" });
+  const h = harness();
+  await create(h.ports, [{ id: "plan", kind: "run", engine: "codex", model: "gpt-5.6-sol",
+    role: { roleId: "builder" }, prompt: "Build {{task}}", next: null }] as never);
+  savePipelines([{ ...loadPipelines()[0]!, project }]);
+  let available = false;
+  const refusal = kind === "exhausted" ? { kind, resetsAt: null, allowedAccountIds: [LIMITED_ACCOUNT] } : { kind, allowedAccountIds: [LIMITED_ACCOUNT] };
+  h.ports.allowedAccountIds = () => available ? [LIMITED_ACCOUNT, SPARE_ACCOUNT] : [LIMITED_ACCOUNT];
+  h.ports.resolveProjectSpawn = () => available
+    ? { kind: "available", account: { engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!,
+      transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } } : refusal;
+  h.ports.accountRecovered = () => false;
+  const spawn = h.ports.spawnAgent;
+  h.ports.spawnAgent = async (input, reserved) => {
+    if (!available) throw new ProjectAccountRefusedError(refusal, "codex", project);
+    return spawn(input, reserved);
+  };
+  await tickPipelines([], h.ports);
+  const parked = loadPipelines()[0]!;
+  expect(parked.state).toBe("needs_decision");
+  expect(parked.stateDetail).toContain(`for project ${shown} (`);
+  if (form === "stored with the key") {
+    const text = parked.stateDetail!.replaceAll(shown, project);
+    parked.stateDetail = text;
+    parked.runs[0]!.attempts[0]!.error = text;
+    savePipelines([parked]);
+  } else if (form === "renamed since") persistProjectAliases([{ source: project, target: project, displayName: "Harbor" }]);
+  h.advanceWallClock(1000);
+  available = true;
+  for (let tick = 0; tick < 4; tick++) await tickPipelines([], h.ports);
+  expect(h.spawnInputs).toHaveLength(1);
+  // A capacity refusal keeps its exhausted pool out of the new admission.
+  if (kind === "exhausted") expect(h.spawnInputs[0]!.unavailableAccountIds).toContain(LIMITED_ACCOUNT);
+});
+
+
 test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authentication"] as const).map(kind => ({ engine, kind }))))
 ("unlaunched $engine $kind recovery fences a stale refused source through spawn", async ({ engine, kind }) => {
   const h = harness();

@@ -200,6 +200,20 @@ test.each(["owner", "source", "arrays"] as const)("a changed input %s during a s
   expect((await probePipelineStageHostTermination(f.target, input)).terminated).toBeFalse();
 });
 
+// The file already owns the gate. A second gate can wait for this file's
+// portable supervisor to exit. Bun's preload still admits and owns each worker.
+async function restartWorker(phase: number, sqliteFile?: string) {
+  const child = Bun.spawn([process.execPath, "test", "src/lib/pipelines/unconfirmedHosts.test.ts",
+    "--test-name-pattern", "^restart worker$"], {
+    env: { ...process.env, LLV_STATE_DIR: root, LLV_HOST_RECONCILE_WORKER: "1",
+      LLV_HOST_RECONCILE_PHASE: String(phase), LLV_TERMINATION_SQLITE_RESTART: sqliteFile ? "1" : "0",
+      LLV_TERMINATION_SQLITE_FILE: sqliteFile },
+    stdout: "pipe", stderr: "pipe",
+  });
+  const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  expect(code, stdout + stderr).toBe(0);
+}
+
 test.skipIf(worker)("SQLite proof survives peer writes and process restart", async () => {
   const { f, record } = retainedHistory(840);
   const unrelated = host(841, { pid: MISSING_PID, startIdentity: "unrelated" });
@@ -214,12 +228,7 @@ test.skipIf(worker)("SQLite proof survives peer writes and process restart", asy
   const version = sqlite.livenessConversationIdentity({ conversationId: f.target.conversationId })!.version;
   expect(sqlite.recordStructuredTerminationSurvivors(unrelated.key, { pid: MISSING_PID, startIdentity: "unrelated" }, [])).toBeTrue();
   expect(sqlite.livenessConversationIdentity({ conversationId: f.target.conversationId })!.version).toBe(version);
-  const child = Bun.spawn(["bash", process.env.LLV_TEST_GATE_WRAPPER ?? path.resolve("scripts/gate-slot.sh"), process.execPath,
-    "test", "src/lib/pipelines/unconfirmedHosts.test.ts", "--test-name-pattern", "^restart worker$"], {
-    env: { ...process.env, LLV_STATE_DIR: root, LLV_HOST_RECONCILE_WORKER: "1",
-      LLV_TERMINATION_SQLITE_RESTART: "1", LLV_HOST_RECONCILE_PHASE: "40" }, stdout: "pipe", stderr: "pipe" });
-  const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  expect({ code, stdout: code ? stdout : "", stderr: code ? stderr : "" }).toEqual({ code: 0, stdout: "", stderr: "" });
+  await restartWorker(40, "restart-proof.sqlite");
   expect(loadPipelines()[0]!.unconfirmedHosts).toBeUndefined();
   expect(laneFinish(loadPipelines()[0]!).finished).toBeTrue();
 });
@@ -475,11 +484,7 @@ test.serial("generation preparation and scopes share the tick budget and resume 
   expect(persisted.progress?.generationNext).toBe(2); // The new owner starts the entire traversal again.
   record.hostTerminationProofs = { [proofKey]: persisted.progress! };
   savePipelines([record]);
-  const child = Bun.spawn(["bash", process.env.LLV_TEST_GATE_WRAPPER ?? path.resolve("scripts/gate-slot.sh"), process.execPath,
-    "test", "src/lib/pipelines/unconfirmedHosts.test.ts", "--test-name-pattern", "^restart worker$"], {
-    env: { ...process.env, LLV_HOST_RECONCILE_WORKER: "1", LLV_HOST_RECONCILE_PHASE: "30" }, stdout: "pipe", stderr: "pipe" });
-  const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  expect({ code, stdout: code ? stdout : "", stderr: code ? stderr : "" }).toEqual({ code: 0, stdout: "", stderr: "" });
+  await restartWorker(30);
   expect(loadPipelines()[0]!.unconfirmedHosts).toBeUndefined();
   expect(laneFinish(loadPipelines()[0]!).finished).toBeTrue();
 });
@@ -585,6 +590,9 @@ test("a foreign launch waiter does not hold delivered exit proof for the origina
   const original = host(31, { pid: MISSING_PID, startIdentity: "original-exited" });
   const snapshot = structuredClone(registry.readOnlySnapshot());
   const entry = snapshot.entries[sessionKeyId(original.key)]!;
+  // The legacy spawn fixture leaves the operation unbound. The survivor
+  // belongs to the original launch until the replacement takes over below.
+  entry.structuredHostOperationId = original.target.launchId;
   entry.pendingHostExits = [{ process: captureProcessIdentity(process.pid), launchId: "replacement-launch" }];
   writeRegistry(snapshot);
   const { binding } = await claimIdleStop(terminalIdleStopKey(original.target), {
@@ -602,7 +610,7 @@ test("a foreign launch waiter does not hold delivered exit proof for the origina
   delete entry.structuredTerminationSurvivors;
   writeRegistry(snapshot);
   const withUnknownOriginal = await probePipelineStageHostTermination(original.target, {
-    owner: "unknown-original-proof", identities: [{ pid: process.pid, startIdentity: "unknown-original-start" }],
+    owner: "unknown-original-proof", identities: [{ pid: process.pid, startIdentity: null }],
     parkedRefusalStop: { binding, delivered: true },
   });
   expect(withUnknownOriginal.terminated).toBeFalse();
@@ -673,7 +681,14 @@ test("a later awaited host observation renews earlier termination proofs", async
 });
 
 test.skipIf(process.env.LLV_HOST_RECONCILE_WORKER !== "1")("restart worker", async () => {
-  for (let pass = 0; pass < 5; pass++) await tickPipelinesController([], ports());
+  const p = ports();
+  if (process.env.LLV_HOST_RECONCILE_PHASE === "30") {
+    // Continue the generation fixture's scope observations across restart.
+    p.stageHostTermination = (target, input) => probePipelineStageHostTermination(target, {
+      ...input, scopeState: async unit => /^delegatus-agent-generation-0[0-5]\.scope$/.test(unit) ? "not-found" : "unknown",
+    });
+  }
+  for (let pass = 0; pass < 5; pass++) await tickPipelinesController([], p);
 });
 
 test.skipIf(process.platform !== "linux")("hidden live pids and an unavailable proc view cannot prove absence", () => {
@@ -801,10 +816,7 @@ test.skipIf(worker)("large retained trees persist bounded proof progress through
   expect(loadPipelines()[0]!.unconfirmedHosts).toHaveLength(1);
   writeRegistry(snapshot);
   await tickPipelinesController([], ports());
-  const child = Bun.spawn(["bash", process.env.LLV_TEST_GATE_WRAPPER ?? path.resolve("scripts/gate-slot.sh"), process.execPath, "test", "src/lib/pipelines/unconfirmedHosts.test.ts", "--test-name-pattern", "^restart worker$"], {
-    env: { ...process.env, LLV_HOST_RECONCILE_WORKER: "1", LLV_HOST_RECONCILE_PHASE: "20" }, stdout: "pipe", stderr: "pipe" });
-  const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  expect({ code, stdout: code ? stdout : "", stderr: code ? stderr : "" }).toEqual({ code: 0, stdout: "", stderr: "" });
+  await restartWorker(20);
   expect(loadPipelines()[0]!.unconfirmedHosts).toBeUndefined();
   expect(loadPipelines()[0]!.hostTerminationProofs).toBeUndefined();
   expect(laneFinish(loadPipelines()[0]!).finished).toBeTrue();
@@ -813,6 +825,8 @@ test.skipIf(worker)("large retained trees persist bounded proof progress through
 test.skipIf(process.env.LLV_HOST_RECONCILE_WORKER === "1")("bounded windows pass a live prefix and resume in a fresh process", async () => {
   const hosts = Array.from({ length: 40 }, (_, index) => host(100 + index, index < 16 ? captureProcessIdentity(process.pid)
     : { pid: MISSING_PID, startIdentity: "old-start" }));
+  // Updating the previous fixture's row would retain its attempt cursor.
+  savePipelines([]);
   savePipelines([lane(hosts)]);
   const p = ports();
   let probes = 0;
@@ -821,10 +835,7 @@ test.skipIf(process.env.LLV_HOST_RECONCILE_WORKER === "1")("bounded windows pass
   expect(probes).toBeLessThanOrEqual(16);
   expect(loadPipelines()[0]!.unconfirmedHosts).toHaveLength(40);
   for (let phase = 0; phase < 8; phase++) {
-    const child = Bun.spawn(["bash", process.env.LLV_TEST_GATE_WRAPPER ?? path.resolve("scripts/gate-slot.sh"), process.execPath, "test", "src/lib/pipelines/unconfirmedHosts.test.ts", "--test-name-pattern", "^restart worker$"], {
-      env: { ...process.env, LLV_HOST_RECONCILE_WORKER: "1", LLV_HOST_RECONCILE_PHASE: String(phase + 1) }, stdout: "pipe", stderr: "pipe" });
-    const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-    expect({ code, stdout: code ? stdout : "", stderr: code ? stderr : "" }).toEqual({ code: 0, stdout: "", stderr: "" });
+    await restartWorker(phase + 1);
   }
   const final = loadPipelines()[0]!;
   expect(final.unconfirmedHosts?.map(host => host.attempt)).toEqual(hosts.slice(0, 16).map(({ target }) => target.attempt));
@@ -1010,16 +1021,7 @@ test.each(["off", "sqlite"] as const)("alternate owners page through restart and
     for (let tick = 0; tick < 3; tick++) await tickPipelinesController([], ports());
     const proof = Object.values(loadPipelines()[0]!.hostTerminationProofs!)[0]!;
     expect(proof.generationNext).toBeGreaterThan(9);
-    const restart = async () => {
-      const worker = Bun.spawn(["bash", process.env.LLV_TEST_GATE_WRAPPER ?? path.resolve("scripts/gate-slot.sh"), process.execPath,
-        "test", "src/lib/pipelines/unconfirmedHosts.test.ts", "--test-name-pattern", "^restart worker$"], {
-        env: { ...process.env, LLV_STATE_DIR: root, LLV_HOST_RECONCILE_WORKER: "1",
-          LLV_TERMINATION_SQLITE_RESTART: backend === "sqlite" ? "1" : "0",
-          LLV_TERMINATION_SQLITE_FILE: "owners-restart-proof.sqlite", LLV_HOST_RECONCILE_PHASE: "50" },
-        stdout: "pipe", stderr: "pipe" });
-      const [code, stdout, stderr] = await Promise.all([worker.exited, new Response(worker.stdout).text(), new Response(worker.stderr).text()]);
-      expect({ code, stdout: code ? stdout : "", stderr: code ? stderr : "" }).toEqual({ code: 0, stdout: "", stderr: "" });
-    };
+    const restart = () => restartWorker(50, backend === "sqlite" ? "owners-restart-proof.sqlite" : undefined);
     await restart();
     expect(loadPipelines()[0]!.unconfirmedHosts).toHaveLength(1);
     expect(laneFinish(loadPipelines()[0]!).finished).toBeFalse();

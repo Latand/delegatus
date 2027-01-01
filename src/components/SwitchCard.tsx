@@ -3,7 +3,8 @@
 import { CornerDownRight } from "lucide-react";
 
 import { X } from "@/components/icons";
-import { projectDisplayName } from "@/lib/displayNames";
+import { cachedProjectName } from "@/lib/client/projectNameCache";
+import { projectLabel } from "@/lib/displayNames";
 import { translate, useLocale, type Locale } from "@/lib/i18n";
 import type { ProviderThrottleState } from "@/lib/limitsThrottle";
 import type { FileEntry } from "@/lib/types";
@@ -135,7 +136,7 @@ export function SwitchCard({ file, title, project, currentProject, descendants, 
           }`}
           title={project}
         >
-          {projectDisplayName(project, file.projectName)}
+          {projectLabel(t, project, file.projectName, cachedProjectName(project))}
         </span>
       </div>
       {/* Content row: the title keeps its two lines whatever the card's

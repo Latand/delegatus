@@ -123,6 +123,22 @@ test("a stage naming an account outside the project's allowed set is refused, an
   expect(result.pipeline).toBeUndefined();
 });
 
+test("an account a project does not allow is refused with the project's name, at creation and on the stage", async () => {
+  const { recordProjectRemote } = await import("@/lib/projects/aliases");
+  const project = `repo-${"8".repeat(32)}`;
+  recordProjectRemote({ project, canonicalRemote: "github.com/example/lantern-shop" });
+  const ports = (allowed: string[] | null) => ({ ...portsAllowing(allowed), projectForCwd: () => project });
+  const create = (account: string | undefined, allowed: string[] | null) => createPipelineFromRequest(draft(account), ports(allowed), { allowOperatorDraftWithoutLineage: true });
+  const drafted = await create(undefined, [RESERVED]);
+  const override = (allowed: string[]) => patchPipeline(drafted.pipeline!.id, { action: "override-stage", stageId: "build", account: SPARE }, ports(allowed));
+  for (const allowed of [[RESERVED], []]) {
+    for (const refused of [await create(SPARE, allowed), await override(allowed)]) {
+      expect(refused.error).toContain("project lantern-shop (repo-88888888) ");
+      expect(refused.error).not.toContain(project);
+    }
+  }
+});
+
 test("an unbound project accepts any named account, exactly as before", async () => {
   const result = await createPipelineFromRequest(draft(SPARE), portsAllowing(null), {
     allowOperatorDraftWithoutLineage: true,

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { expect, test } from "bun:test";
+import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
 import { NextRequest } from "next/server";
 
 test("canonical voice persona transcripts are discoverable through files and readable through log", async () => {
@@ -40,14 +41,9 @@ test("canonical voice persona transcripts are discoverable through files and rea
     }),
   ].join("\n") + "\n");
 
-  const previous = {
-    state: process.env.LLV_STATE_DIR,
-    codex: process.env.LLV_CODEX_HOME,
-    claude: process.env.LLV_CLAUDE_HOME,
-  };
+  const previousState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(isolated, "state");
-  process.env.LLV_CODEX_HOME = codexHome;
-  process.env.LLV_CLAUDE_HOME = path.join(isolated, "claude");
+  const restoreHomes = setTestAccountHomes({ codex: codexHome, claude: path.join(isolated, "claude") });
   try {
     const [{ GET: filesGet }, { GET: logGet }] = await Promise.all([
       import("@/app/api/files/route"),
@@ -68,12 +64,9 @@ test("canonical voice persona transcripts are discoverable through files and rea
     expect(logBody.data).toContain(itemId);
     expect(logBody.data).toContain(persona);
   } finally {
-    if (previous.state === undefined) delete process.env.LLV_STATE_DIR;
-    else process.env.LLV_STATE_DIR = previous.state;
-    if (previous.codex === undefined) delete process.env.LLV_CODEX_HOME;
-    else process.env.LLV_CODEX_HOME = previous.codex;
-    if (previous.claude === undefined) delete process.env.LLV_CLAUDE_HOME;
-    else process.env.LLV_CLAUDE_HOME = previous.claude;
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
+    restoreHomes();
     fs.rmSync(isolated, { recursive: true, force: true });
   }
 });

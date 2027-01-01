@@ -1,3 +1,4 @@
+import { readableAccountRefusal } from "@/lib/accounts/projectBindings";
 import type { ProcessIdentity } from "@/lib/processIdentity";
 import type { PipelineCheckoutPlan } from "./git";
 import type { Pipeline } from "./types";
@@ -146,8 +147,29 @@ export function provisioningStepView(pipeline: Pick<Pipeline, "state" | "provisi
     ...(reason && /^[a-z][a-z-]{1,63}$/.test(reason) ? { reason } : {}) };
 }
 
-/** Write authority and native evidence stay in the registry. */
-export function publicProvisioningPipeline(pipeline: Pipeline): Pipeline {
+/** The lane with every account refusal naming its project. A lane that holds
+    no keyed refusal is returned as it is. */
+function withReadableRefusals(pipeline: Pipeline): Pipeline {
+  const stateDetail = pipeline.stateDetail && readableAccountRefusal(pipeline.stateDetail);
+  let changed = stateDetail !== pipeline.stateDetail;
+  const runs = pipeline.runs?.map(run => {
+    let named = false;
+    const attempts = (run.attempts ?? []).map(attempt => {
+      const error = attempt.error && readableAccountRefusal(attempt.error);
+      if (error === attempt.error) return attempt;
+      named = true;
+      return { ...attempt, error };
+    });
+    if (named) changed = true;
+    return named ? { ...run, attempts } : run;
+  });
+  return changed ? { ...pipeline, stateDetail, runs } : pipeline;
+}
+
+/** Write authority and native evidence stay in the registry, and a refusal
+    names its project. */
+export function publicProvisioningPipeline(record: Pipeline): Pipeline {
+  const pipeline = withReadableRefusals(record);
   if (!Object.hasOwn(pipeline, "provisioningJob") && !Object.hasOwn(pipeline, "lastProvisioningInterruption")) return pipeline;
   const rest = { ...pipeline };
   delete rest.provisioningJob;

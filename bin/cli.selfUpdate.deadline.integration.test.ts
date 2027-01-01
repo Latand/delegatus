@@ -509,6 +509,7 @@ test.each([
   { ending: "crash", status: 3 },
   { ending: "restart request", status: 75 },
   { ending: "stop", status: 137 },
+  { ending: "agent drain", status: 0 },
 ])("a forwarded replacement that outlived its handoff deadline ends the launcher: $ending", async ({ ending, status }) => {
   const fixture = install(), settledFile = path.join(fixture.root, "handoff-settled");
   const releaseFile = path.join(fixture.root, "replacement-exit"), pidFile = path.join(fixture.root, "replacement.pid");
@@ -516,7 +517,12 @@ test.each([
   writeFileSync(path.join(replacement.dir, "bin/cli.mjs"), `
     import { existsSync, writeFileSync } from "node:fs";
     const handoffProtocol = "delegatus-checkout-launcher-v2";
-    process.on("SIGTERM", () => {});
+    process.on("SIGTERM", () => {
+      if (${ending === "agent drain"}) {
+        process.send({ kind: "delegatus-launcher-stopping-agents" });
+        setTimeout(() => process.exit(0), 3000);
+      }
+    });
     writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
     process.send({ kind: "delegatus-launcher-healthy" });
     setInterval(() => { if (existsSync(${JSON.stringify(releaseFile)})) process.exit(${status}); }, 25);
@@ -524,9 +530,15 @@ test.each([
   const pointer = pointerFile(fixture); mkdirSync(path.dirname(pointer), { recursive: true });
   writeFileSync(pointer, JSON.stringify({ ...replacement, checkoutHead: fixture.first }));
   const budgets = path.join(fixture.checkout, "bin/launcher-deadline.mjs");
-  writeFileSync(budgets, readFileSync(budgets, "utf8")
+  // An ordinary stop is killed after 2.5 s here, an announced agent drain keeps
+  // its full stop budget, so a replacement draining for 3 s tells them apart.
+  const shortened = readFileSync(budgets, "utf8")
     .replace(/TERMINAL_BOOTSTRAP_TIMEOUT_MS = [^;]+;/, `TERMINAL_BOOTSTRAP_TIMEOUT_MS = ${HANDOFF_BUDGET_MS};`)
-    .replace("STOP_TIMEOUT_MS = 10_000", "STOP_TIMEOUT_MS = 500"));
+    .replace("const STOP_TIMEOUT_MS = 10_000", "const STOP_TIMEOUT_MS = 500")
+    .replace("const RELAY_DRAIN_MS = 60_000", "const RELAY_DRAIN_MS = 500");
+  expect(shortened).toContain("const STOP_TIMEOUT_MS = 500");
+  expect(shortened).toContain("const RELAY_DRAIN_MS = 500");
+  writeFileSync(budgets, shortened);
   const entry = path.join(fixture.checkout, "bin/cli.mjs"), source = readFileSync(entry, "utf8");
   const seam = "const settled = () => {\n      startupSettled = true;";
   expect(source).toContain(seam);
@@ -538,7 +550,7 @@ test.each([
     await until(() => existsSync(settledFile) && existsSync(pidFile), HANDOFF_BUDGET_MS);
     await Bun.sleep(HANDOFF_BUDGET_MS + 100);
     expect(parent.exitCode).toBeNull();
-    if (ending === "stop") parent.kill("SIGTERM");
+    if (ending === "stop" || ending === "agent drain") parent.kill("SIGTERM");
     else writeFileSync(releaseFile, "exit");
     expect(await Promise.race([exited, Bun.sleep(5000).then(() => "unresolved")])).toBe(status);
     expect(isAlive(Number(readFileSync(pidFile, "utf8")))).toBe(false);

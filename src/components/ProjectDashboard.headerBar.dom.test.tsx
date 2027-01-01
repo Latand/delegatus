@@ -437,13 +437,19 @@ test("the bar holds no view switch: the Board is the one desktop view", async ()
   expect(groups).toEqual(["where", "status", "find", "create", "trail", "panels", "more"]);
 });
 
-test("the recent agents are the panel group's last segment: an icon with its name, and the list under it", async () => {
+const panelSegments = (panels: Element) => Array.from(panels.children).map((child) =>
+  child.hasAttribute("data-orchestrator-toggle") ? "orchestrator"
+    : child.hasAttribute("data-bar-recent") ? "recent"
+      : child.hasAttribute("data-board-timeline-toggle") ? "timeline" : child.tagName,
+);
+
+test("the recent agents open their list from a named icon between Orchestrator and Timeline", async () => {
   const host = mount();
   expect(await waitFor(() => host.querySelector("[data-kanban-board]") !== null)).toBe(true);
   await settle();
 
   const panels = bar(host).querySelector('[data-bar-group="panels"]') as HTMLElement;
-  expect(Array.from(panels.children).map((child) => child.hasAttribute("data-orchestrator-toggle") ? "orchestrator" : child.hasAttribute("data-bar-recent") ? "recent" : child.tagName)).toEqual(["orchestrator", "recent"]);
+  expect(panelSegments(panels)).toEqual(["orchestrator", "recent", "timeline"]);
   const toggle = panels.querySelector("[data-bar-recent-toggle]") as HTMLElement;
   /* A quiet icon: no words in the row, its name in the tooltip and for assistive technology. */
   expect(text(toggle)).toBe("");
@@ -822,7 +828,7 @@ test("no Tasks panel control in the row and no task panel on the board, even whe
     await settle();
     const inBar = bar(host);
     expect(inBar.querySelector("[data-task-panel-toggle]")).toBeNull();
-    expect(Array.from((inBar.querySelector('[data-bar-group="panels"]') as HTMLElement).children).map((child) => child.hasAttribute("data-orchestrator-toggle") ? "orchestrator" : child.hasAttribute("data-bar-recent") ? "recent" : child.tagName)).toEqual(["orchestrator", "recent"]);
+    expect(panelSegments(inBar.querySelector('[data-bar-group="panels"]')!)).toEqual(["orchestrator", "recent", "timeline"]);
     expect(host.querySelector("[data-task-panel], .kb-aside")).toBeNull();
     expect(text(inBar)).not.toContain(en["tasks.panelTitle"]);
     expect(inBar.hasAttribute("data-bar-wrap")).toBe(false);
@@ -1067,4 +1073,33 @@ test("`/` and `u` keep their meaning on the Viewer's controls the bar brought in
   } finally {
     dom.removeEventListener("keydown", viewer as never);
   }
+});
+
+test("the header retries a failed read and confirms an empty project", async () => {
+  const previous = globalThis.fetch;
+  let reads = 0;
+  let body: unknown;
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).startsWith("/api/conversations?")) return ++reads === 1
+      ? new Response(null, { status: 503 }) : Response.json({ revision: "seen", items: [], nextCursor: null });
+    if (String(input) === "/api/log/project-delete") {
+      body = JSON.parse(String(init?.body));
+      return Response.json({ ok: true, deleted: 0 });
+    }
+    return previous(input, init);
+  }) as typeof fetch;
+  try {
+    const host = mount([]);
+    await settle();
+    const menu = openMore(host);
+    click(menu.querySelector("[data-project-delete]"));
+    await settle();
+    expect(text(menu)).toContain(en["trash.projectLoadFailed"]);
+    click(menu.querySelector("[data-project-retry]"));
+    await settle();
+    expect(text(menu)).not.toContain(en["trash.projectLoadFailed"]);
+    click(menu.querySelector("[data-row-menu-confirm='delete']"));
+    await settle();
+    expect(body).toEqual({ project: PROJECT, revision: "seen", paths: [] });
+  } finally { globalThis.fetch = previous; }
 });

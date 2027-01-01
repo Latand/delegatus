@@ -120,10 +120,13 @@ test("a rebuilt tip inherits no receipt when the tip it replaces had none", asyn
   expect(s.remoteRef(`refs/heads/${s.state().branch}`)).toBe("");
 }, 60_000);
 
-test.each(["no receipt", "forged receipt", "forged receipt, extra commit"])("a hand-made commit pushed to a merge-batch branch is refused: %s", async mode => {
+test.each(["batch", "merge-batch"].flatMap(prefix =>
+  ["no receipt", "forged receipt", "forged receipt, extra commit"].map(mode => [prefix, mode] as const)
+))("a hand-made commit pushed to a %s branch is refused: %s", async (prefix, mode) => {
+  const branch = HAND_MADE_BRANCH.replace("merge-batch", prefix);
   const s = await stage();
   const work = join(s.root, "hand-made");
-  expect((await s.stageGit(s.lane, "worktree", "add", "-b", HAND_MADE_BRANCH, work, "origin/main")).code).toBe(0);
+  expect((await s.stageGit(s.lane, "worktree", "add", "-b", branch, work, "origin/main")).code).toBe(0);
   if (mode === "forged receipt, extra commit") {
     expect((await s.stageGit(work, "fetch", "origin", "refs/pull/12/head")).code).toBe(0);
     expect((await s.stageGit(work, "merge", "--squash", s.head)).code).toBe(0);
@@ -137,15 +140,15 @@ test.each(["no receipt", "forged receipt", "forged receipt, extra commit"])("a h
   expect(existsSync(join(s.contract.receipt, "commits", tip))).toBe(true);
   if (mode !== "no receipt") {
     mkdirSync(join(s.contract.receipt, "batches"));
-    writeFileSync(s.receiptFile(tip), `branch ${HAND_MADE_BRANCH}\nmain ${git(work, ["rev-parse", "origin/main"])}\nmember 12 ${s.head}\n`);
+    writeFileSync(s.receiptFile(tip), `branch ${branch}\nmain ${git(work, ["rev-parse", "origin/main"])}\nmember 12 ${s.head}\n`);
     await s.stageGit(work, "fetch", "origin", "refs/pull/12/head");
   }
-  const push = await s.stageGit(work, "push", "origin", `${tip}:refs/heads/${HAND_MADE_BRANCH}`);
+  const push = await s.stageGit(work, "push", "origin", `${tip}:refs/heads/${branch}`);
   expect(push.code).not.toBe(0);
   expect(push.output).toContain(`stage push refused: commit ${tip}`);
   expect(push.output).toContain(mode === "no receipt" ? "no passing gate receipt"
     : mode === "forged receipt" ? "differs from the reviewed head of #12" : "carries commits outside its members");
-  expect(s.remoteRef(`refs/heads/${HAND_MADE_BRANCH}`)).toBe("");
+  expect(s.remoteRef(`refs/heads/${branch}`)).toBe("");
   expect(await s.contract.settle()).toMatchObject({ ok: false, error: expect.stringContaining("stage push refused") });
 }, 60_000);
 

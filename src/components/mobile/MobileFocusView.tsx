@@ -2,7 +2,7 @@
 
 import { GLOBAL_RUNTIME_GATES } from "@/hooks/runtimeSubscriptions";
 import { Cloud, ScrollText } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 
 import { taskRelationsByPath } from "@/components/tasks/taskRelations";
 import { accountIdFromPath } from "@/lib/accounts/badge";
@@ -13,7 +13,7 @@ import { useKeyboardInset } from "@/hooks/useComposer";
 import { useNowSeconds } from "@/hooks/useNowSeconds";
 import { useRuntimeSelector, useRuntimeSessionForConversation } from "@/hooks/useRuntime";
 import { selectionInOrder, viewBus } from "@/hooks/viewPresenceBus";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectLabel } from "@/lib/displayNames";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { useLocale } from "@/lib/i18n";
@@ -29,7 +29,7 @@ import { DraftAgentPane } from "@/components/DraftAgentPane";
 import { dropLegacyWorkflowDrafts } from "@/components/workflows/workflowModel";
 import { RoundDeck } from "@/components/flows/RoundDeck";
 import { useServerReach } from "@/hooks/serverReach";
-import { BoardRowsSkeleton } from "../skeletons";
+import { BoardRowsSkeleton, FeedSkeleton } from "../skeletons";
 import { MIN_TRANSCRIPT_SHARE } from "./chatBudget";
 import { ChatEngineMark } from "./chatEngineMark";
 import { paneState, type PaneState } from "@/components/paneState";
@@ -625,7 +625,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   };
 
   /* ── The bar's title cell ──────────────────────────────────────────────── */
-  const displayName = projectDisplayName(project, projectName);
+  const displayName = projectLabel(t, project, projectName);
   /* The role frame: the seat's conversation is the orchestrator (Legatus on
      Legatus's own seat), a stage attempt wears its stage's role, a review
      deck is a review. */
@@ -742,7 +742,9 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
     return boardSheet?.(name, close) ?? null;
   };
 
-  const leaf = activeNode ? (
+  // Give the title bar a paint before mounting an already downloaded reader and composer.
+  const showReader = useDeferredValue(true, false);
+  const leaf = activeNode && !showReader ? <FeedSkeleton /> : activeNode ? (
     /* One conversation, edge to edge under the bar: no pane header (the bar's
        title cell IS it), no strip, no docked tray — §3.4 spends 0 px here.
        The seat's own conversation keeps one line under the bar while

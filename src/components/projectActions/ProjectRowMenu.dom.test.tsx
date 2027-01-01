@@ -359,7 +359,7 @@ describe("crown, archive, delete", () => {
       if (exit === "cancel") await click(menu()!.querySelector("[data-row-menu-cancel]"));
       else await key(document.activeElement, "Escape");
       expect(menu()?.getAttribute("data-row-menu-view")).toBe("rest");
-      await act(async () => { release({ status: 200, body: { items: [file("atlas")], nextCursor: null } }); });
+      await act(async () => { release({ status: 200, body: { revision: "seen", items: [file("atlas")], nextCursor: null } }); });
       await settle();
       expect(menu()?.getAttribute("data-row-menu-view")).toBe("rest");
       expect(requests.some(request => request.method === "POST")).toBe(false);
@@ -448,7 +448,7 @@ describe("crown, archive, delete", () => {
   test("Delete counts the conversations, asks, then deletes those paths and leaves the selected project", async () => {
     const conversations = [file("atlas", { path: "/sessions/atlas-1.jsonl" }), file("atlas", { path: "/sessions/atlas-2.jsonl" })];
     answerFor = (url, method) => {
-      if (url.startsWith("/api/conversations")) return { status: 200, body: { items: conversations, nextCursor: null } };
+      if (url.startsWith("/api/conversations")) return { status: 200, body: { revision: "seen", items: conversations, nextCursor: null } };
       if (method === "POST") return { status: 200, body: { ok: true, deleted: 2 } };
       return { status: 404, body: {} };
     };
@@ -459,14 +459,14 @@ describe("crown, archive, delete", () => {
     expect(menu()!.textContent).toContain(t("rail.row.deleteBody", { count: 2 }));
     expect(requests.some((request) => request.method === "POST")).toBe(false);
     await click(menu()!.querySelector("[data-row-menu-confirm='delete']"));
-    expect(requests.at(-1)).toEqual({ url: "/api/log/project-delete", method: "POST", body: { project: "atlas", paths: ["/sessions/atlas-1.jsonl", "/sessions/atlas-2.jsonl"] } });
+    expect(requests.at(-1)).toEqual({ url: "/api/log/project-delete", method: "POST", body: { project: "atlas", revision: "seen", paths: ["/sessions/atlas-1.jsonl", "/sessions/atlas-2.jsonl"] } });
     expect(menu()).toBeNull();
     expect(selected).toEqual(["__overview__"]);
   });
 
-  test("a refused delete stays on its page with how many were left", async () => {
+  test("a refused delete stays on its page with the refusal", async () => {
     answerFor = (url, method) => {
-      if (url.startsWith("/api/conversations")) return { status: 200, body: { items: [file("atlas")], nextCursor: null } };
+      if (url.startsWith("/api/conversations")) return { status: 200, body: { revision: "seen", items: [file("atlas")], nextCursor: null } };
       if (method === "POST") return { status: 403, body: { error: "path not allowed" } };
       return { status: 404, body: {} };
     };
@@ -474,7 +474,7 @@ describe("crown, archive, delete", () => {
     await click(host.querySelector("[data-rail-row-menu='atlas']"));
     await click(menu()!.querySelector("[data-row-menu-item='delete']"));
     await click(menu()!.querySelector("[data-row-menu-confirm='delete']"));
-    expect(menu()!.querySelector("[data-row-menu-error]")?.textContent).toBe(t("trash.notDeleted", { failed: 1, total: 1 }));
+    expect(menu()!.querySelector("[data-row-menu-error]")?.textContent).toBe(t("trash.projectDeleteFailed"));
     expect(selected).toEqual([]);
   });
 });
@@ -592,4 +592,37 @@ describe("this project and the other machines", () => {
       dom.document.body.replaceChildren();
     }
   });
+});
+
+test("a created project without conversations can leave the list", async () => {
+  answerFor = (_, method) => ({ status: 200, body: method === "POST" ? { ok: true, deleted: 0 } : { revision: "seen", items: [], nextCursor: null } });
+  const host = await render({ files: [], projectCatalog: [{ ...catalog[0]!, conversations: 0 }] });
+  await click(host.querySelector("[data-rail-row-menu='atlas']"));
+  await click(menu()!.querySelector("[data-row-menu-item='delete']"));
+  expect(menu()!.textContent).not.toContain(t("trash.projectLoadFailed"));
+  const confirm = menu()!.querySelector<HTMLButtonElement>("[data-row-menu-confirm='delete']")!;
+  expect(confirm.disabled).toBe(false);
+  await click(confirm);
+  expect(requests.at(-1)?.body).toEqual({ project: "atlas", revision: "seen", paths: [] });
+  expect(selected).toEqual(["__overview__"]);
+});
+
+test("a refused empty deletion keeps the selected row and explains the designated seat", async () => {
+  answerFor = (_, method) => method === "POST" ? { status: 409, body: { code: "PROJECT_SEAT" } } : { status: 200, body: { revision: "seen", items: [] } };
+  const host = await render({ files: [], projectCatalog: [{ ...catalog[0]!, conversations: 0 }] });
+  await click(host.querySelector("[data-rail-row-menu='atlas']"));
+  await click(menu()!.querySelector("[data-row-menu-item='delete']"));
+  await click(menu()!.querySelector("[data-row-menu-confirm='delete']"));
+  expect(menu()!.textContent).toContain(t("trash.projectSeat"));
+  expect(selected).toEqual([]);
+});
+
+for (const native of [true, false]) test(`a retained project explains why it stays (native=${native})`, async () => {
+  answerFor = () => ({ status: 200, body: { revision: "seen", items: native ? [file("atlas", { root: "opencode-sessions" })] : [] } });
+  const host = await render({ files: [], projectCatalog: [{ ...catalog[0]!, conversations: native ? 1 : 0, ...(!native ? { hasTasks: true as const } : {}) }] });
+  await click(host.querySelector("[data-rail-row-menu='atlas']"));
+  await click(menu()!.querySelector("[data-row-menu-item='delete']"));
+  expect(menu()!.textContent).toContain(t(native ? "trash.keepSessions" : "trash.keepWork"));
+  expect(menu()!.textContent).not.toContain(t("rail.row.deleteTitle", { name: "Atlas" }));
+  expect(menu()!.querySelector("[data-row-menu-confirm='delete']:disabled")).toBeTruthy();
 });

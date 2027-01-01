@@ -105,6 +105,7 @@ describe("monitor board cards", () => {
 describe("the standing tick notice card", () => {
   const input = {
     project: "atlas",
+    nameOf: (project: string) => project,
     detail: "wakes for this project are set to one every 30 minute(s)",
     reason: "a release afternoon",
     until: "2026-10-01T09:24:00.000Z",

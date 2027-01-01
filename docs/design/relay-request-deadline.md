@@ -439,8 +439,12 @@ holds the request in the gate. Three endings:
    the existing listeners in order, including Next's exit handler. With no
    handler it exits 143. A listener added later still runs at once.
    Neither stop path allows the Viewer to rearm. In `bin/cli.mjs`,
-   `stopChild` allows 60 s before SIGKILL for the Viewer and runtime host
-   when the installation has relay state. Other children keep two seconds.
+   `stopChild` allows the Viewer 60 s before SIGKILL when the installation
+   has relay state, and the runtime host 30 s: its standby claims wait 5 s
+   plus 15 s for transport, and one busy completion takes up to 5 s. Other
+   children keep two seconds. A full stop runs the Viewer's drain, the agent
+   stop and the host's drain one after another within 110 s
+   (`FULL_STOP_TIMEOUT_MS`), inside the login service's 120 s limit.
 4. **The process dies without either** (crash, SIGKILL). Held requests vanish
    without a completion, and the service posts its generic error at its
    deadline. Durable holds are under Deferred.

@@ -8,6 +8,7 @@ import { getLocale, translate } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 import type { LogChunk } from "@/lib/types";
 
+import { LINK_RESULT_EVENT, previewTicket } from "@/components/links/openLinkedSettings";
 import { subscribeLog } from "./logBus";
 import { forgetTailSnapshot, persistTailSnapshot, restoreTailSnapshot, resumableSnapshot, type TailSnapshot } from "./logTailStore";
 
@@ -109,6 +110,8 @@ export interface LogTailState {
   loadOlder: () => Promise<number>;
   /** Increments on every prepend, for scroll anchoring. */
   prependGen: number;
+  /** For supplied lines: changes when lines already given say something else at the same place, so the feed parses them anew. */
+  wording?: string;
 }
 
 /** What the hook renders for one transcript, tagged with that transcript's
@@ -382,6 +385,12 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
           const parts = data.split("\n");
           tailRef.current = parts.pop() ?? "";
           const complete = parts.map((line) => line.trim()).filter(Boolean);
+          if (healthyChunk.current && !resumed && !chunk.reset && data.includes("linkPreview")) {
+            for (const line of complete) {
+              const ticket = previewTicket(line);
+              if (ticket) window.dispatchEvent(new window.CustomEvent(LINK_RESULT_EVENT, { detail: { ticket, path: target } }));
+            }
+          }
           if (offsetRef.current === 0) {
             const rebase = rebaseRef.current;
             rebaseRef.current = null;

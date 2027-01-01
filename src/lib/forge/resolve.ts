@@ -1,5 +1,6 @@
 import type { ListLane } from "@/lib/pipelines/archiveList";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { laneHasUnpublishedChanges } from "@/lib/pipelines/taskFinish";
 import { recordedProjectRemote } from "@/lib/projects/aliases";
 import type { TaskWorkLinkContext } from "@/lib/tasks/commands";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -73,6 +74,17 @@ export function pipelineWorkLinks(
   recorded: (project: string) => string | null = recordedProjectRemote,
 ): ResolvedWorkLinks {
   return resolvePipelineLinks(pipeline, pipelineRepository(pipeline, recorded), cache);
+}
+
+/** Project external publication without inventing a controller receipt.
+    A merged link proves publication only for the head the forge observed. */
+export function withBoardPublication(pipeline: Pipeline, cache?: ForgeCacheView, resolved?: ResolvedWorkLinks): Pipeline {
+  if (!laneHasUnpublishedChanges(pipeline)) return pipeline;
+  const view = cache ?? forgeCacheView();
+  const { links } = resolved ?? pipelineWorkLinks(pipeline, view);
+  const delivered = links.some(link => link.kind === "pr" && link.state === "merged"
+    && view.repository(link.repository)?.pr(link.number)?.headRefOid === pipeline.lastPassedCommit);
+  return delivered ? { ...pipeline, boardPublishedHead: pipeline.lastPassedCommit } : pipeline;
 }
 
 /** Whether a pipeline is associated with a specific PR, including every

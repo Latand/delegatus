@@ -221,3 +221,24 @@ test("a catalog catch-up during idle heartbeats still rejects a later truncated 
   mount(at(size - 1));
   expect(dom.document.querySelector("output")?.textContent).toBe("");
 });
+
+test("only a live, complete link result opens review, never the first, reset or restored transcript", async () => {
+  const file = entry("/sessions/project-a/link.jsonl");
+  const ticket = "b".repeat(32);
+  const line = JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: JSON.stringify({ linkPreview: ticket }) } }) + "\n";
+  const seen: unknown[] = [];
+  const listener = (event: Event) => seen.push((event as CustomEvent).detail);
+  window.addEventListener("delegatus:link-result", listener);
+  try {
+    mount(file);
+    const sub = await waitForSubscriber(file.path);
+    const send = (start: number, data: string, reset?: true) => deliver(sub, { start, data, reset, offset: start + data.length, size: start + data.length });
+    send(0, line);
+    send(0, line, true);
+    expect(seen).toEqual([]);
+    send(line.length, line.slice(0, -2));
+    expect(seen).toEqual([]);
+    send(2 * line.length - 2, line.slice(-2));
+    expect(seen).toEqual([{ path: file.path, ticket }]);
+  } finally { window.removeEventListener("delegatus:link-result", listener); }
+});

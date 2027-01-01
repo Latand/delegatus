@@ -7,6 +7,7 @@ import { headOf, ReleasePointer } from "./release";
 import type { ModeDecision } from "./mode";
 import type { InstallAction } from "./types";
 import { sameProcess } from "./pid";
+import { checkManagerSubmission } from "../../../bin/restart-intent.mjs";
 import { prepareLauncherCredentials } from "../../../bin/launcher-credentials.mjs";
 import { SERVICE_UNIT, serviceUnitFromComponent, unitRunsLauncher as provesService } from "../../../bin/launcher-service-proof.mjs";
 
@@ -219,7 +220,7 @@ export interface ServiceRecovery { file: string; entry: string; bun: string }
 export function runInstallAction(action: InstallAction, run: (args: string[]) => void = args => {
   // eslint-disable-next-line no-restricted-syntax -- Legacy user-service recovery action invoked from serving self-update controls.
   const result = spawnSync(args[0]!, args.slice(1), { stdio: "ignore", timeout: 10_000 });
-  if (result.status !== 0) throw new Error("The user service manager did not accept the launcher action");
+  checkManagerSubmission(result);
 }, recovery?: ServiceRecovery, owner?: { root: string; launcherPid?: number },
   proven: (unit: string, root: string, launcherPid?: number) => boolean = unitRunsLauncher): void {
   if (!action.button || !action.unit || !SERVICE_UNIT.test(action.unit)

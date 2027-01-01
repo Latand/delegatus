@@ -1,3 +1,4 @@
+import os from "node:os";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import dns from "node:dns/promises";
 import fs from "node:fs";
@@ -30,7 +31,7 @@ import * as ownerRun from "./ownerRun";
 import { relayAnswerOp } from "./ownerAnswer";
 import { readAnswerRecord } from "./answers";
 import { endRequesterLease, openRequesterLease, requesterLeaseActive, requesterLeaseWriter } from "./requesterLease";
-import { ownerRelayAuthorized, ownerRelayAuthorizedAsync, ownerRelayHandoff, ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized, ownerRelayTargetMatches } from "./ownerAuthority";
+import { linkedOwnerRelayAllowed, ownerLateDeliveryAllowed, ownerRelayAuthorized, ownerRelayAuthorizedAsync, ownerRelayHandoff, ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized, ownerRelayTargetMatches } from "./ownerAuthority";
 import { openOwnerServiceTools, relayServiceToolsOp } from "./ownerServiceTools";
 import { refreshRelayTargets } from "./poller";
 import { selectOwnerDestination } from "./ownerDestination";
@@ -761,6 +762,105 @@ test("the same MCP executor loses owner relay treatment after an independent tea
     store.updateMember({ ...store.owner()!, telegram: { ...link, userId: "303" } });
     expect((await create("After owner relink"))?.status).toBe("inbox");
   } finally { await executor.close(); dropRun(requestId); }
+});
+
+test("two owner chats keep their launch, seat and late delivery rights across projectless membership changes", async () => {
+  const relay = paired([{ ...target, project: null, ownerTier: true }]);
+  setRelays(relay);
+  const actor = { surface: "board" as const, approvedBy: "operator" };
+  const account = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "codex", accountId: "fixture", kind: "managed", home: process.env.HOME!, transcriptRoot: process.env.HOME!, env: { NODE_ENV: "test" } } });
+  const wire = spyOn(client, "relayCall").mockResolvedValue({ status: 200, body: { status: "ok" } } as never);
+  const check = async (id: string, chat: "private" | "group", tier: "owner" | "requester") => {
+    const current = readRelayStore().relays[0]!;
+    const raw = request(id);
+    raw.chat = { key: `fixture_chat_key_${chat}`, type: chat };
+    raw.input.respond_to = raw.input.conversation[0]!.id = id;
+    if (tier === "requester") raw.input.conversation[0]!.reply_to = "during_group";
+    if (tier === "owner") {
+      raw.input.requester.is_owner = true;
+      raw.input.requester.key = raw.input.conversation[0]!.author.key = "owner";
+    }
+    expect(requestSchema.parse(raw).chat).toEqual(raw.chat);
+    const conversation = `conversation_${id}`;
+    const launch = mock(async (_body: Record<string, unknown>) => ({ status: 202, body: { conversationId: conversation, initialMessage: "delivered" } }));
+    const observations: unknown[] = [];
+    account.mockClear();
+    const result = await runClaimedRequest(current, raw, undefined, { leaseWorker: false, ownerPorts: {
+      launch, stop: async () => {}, observe: async () => {
+        const run = readRunLedger().runs.find(row => row.requestId === id)!;
+        const handoff = ownerRelayHandoff("Work", conversation);
+        observations.push({ entry: run.ownerTurn?.entry, late: ownerLateDeliveryAllowed(run),
+          local: [project, otherProject].map(to => ownerRelayTargetMatches(conversation, to, null)),
+          linked: linkedOwnerRelayAllowed(conversation, otherProject), payload: !!handoff.payload, quote: !!handoff.linkedText });
+        return { state: "ended", finalText: relayReply("Done") };
+      },
+    } });
+    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done" } });
+    expect(account.mock.calls[0]?.slice(0, 5)).toEqual(["codex", null, [], null, target.model]);
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(launch.mock.calls[0]?.[0]).toMatchObject({ cwd: os.homedir(), accountId: "fixture" });
+    const owner = tier === "owner";
+    expect(observations).toMatchObject([{ entry: { tier, project: null }, late: owner, local: [owner, owner],
+      linked: owner, payload: owner, quote: owner }]);
+  };
+  const owners = async (phase: string) => {
+    for (const chat of ["private", "group"] as const) await check(`${phase}_${chat}`, chat, "owner");
+  };
+  try {
+    await owners("before");
+    await addTrustedRequester(relay.id, target.id, 0, entry, actor);
+    await owners("during");
+    await check("trusted_no_project", "group", "requester");
+    const grant = readRelayStore().relays[0]!.targets[0]!.requesters!.entries.find(item => item.kind === "requester")!;
+    await removeTrustedRequester(relay.id, target.id, 1, grant.id, actor);
+    await owners("after");
+  } finally { account.mockRestore(); wire.mockRestore(); fs.rmSync(trustedRequesterAuditFile(), { force: true }); }
+});
+
+test("projectless grants suspend on routing, resume on clearing and revoke individually", async () => {
+  const relay = paired([{ ...target, project: null, ownerTier: true }]);
+  setRelays(relay);
+  const actor = { surface: "board" as const, approvedBy: "operator" };
+  const first = request("first");
+  const second = request("second");
+  second.input.requester.key = second.input.conversation[0]!.author.key = "u2";
+  const evaluate = (raw: ReturnType<typeof ownerRequest>) => {
+    const fresh = readRelayStore().relays[0]!;
+    return elevatedRequesterFor(fresh, fresh.targets[0]!, raw, [fresh])?.entry;
+  };
+  const route = (project: string | null) => updateRelayStore(store => ({ ...store,
+    relays: store.relays.map(row => ({ ...row, targets: row.targets.map(t => ({ ...t, project })) })) }));
+  try {
+    await addTrustedRequester(relay.id, target.id, 0, entry, actor);
+    await addTrustedRequester(relay.id, target.id, 1, { key: "u2", label: "Second" }, actor);
+    const original = evaluate(first)!;
+    expect(original).toMatchObject({ tier: "requester", project: null });
+    expect(evaluate(second)).toMatchObject({ tier: "requester", project: null });
+    const stranger = request("stranger");
+    stranger.input.requester.key = stranger.input.conversation[0]!.author.key = "u3";
+    const anonymous = request("anonymous");
+    anonymous.input.requester.is_anonymous_admin = true;
+    const guest = request("guest");
+    guest.answer.progress = "none";
+    guest.input.requester.can_restrict_members = false;
+    for (const raw of [stranger, anonymous, { ...guest, delivery: "guest" as const },
+      { ...first, input: { ...first.input, requester: undefined } }]) expect(evaluate(requestSchema.parse(raw))).toBeUndefined();
+    expect(requestSchema.safeParse({ ...first, input: { ...first.input, requester: { ...first.input.requester, key: "" } } }).success).toBe(false);
+    const stored = readRelayStore().relays[0]!.targets[0]!.requesters!.entries.find(item => item.id === original.id)!;
+    expect(stored.project).toBeTruthy();
+    route(stored.project);
+    expect(evaluate(first)).toBeUndefined();
+    route(project);
+    expect(evaluate(first)).toBeUndefined();
+    expect(evaluate(second)).toBeUndefined();
+    route(null);
+    expect(evaluate(first)).toEqual(original);
+    await removeTrustedRequester(relay.id, target.id, 2, original.id, actor);
+    expect(evaluate(first)).toBeUndefined();
+    expect(evaluate(second)?.tier).toBe("requester");
+    expect(evaluate(ownerRequest())?.tier).toBe("owner");
+  } finally { fs.rmSync(trustedRequesterAuditFile(), { force: true }); }
 });
 
 test("first entry write preserves the legacy grant and audits it once", async () => {

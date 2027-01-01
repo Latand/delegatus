@@ -12,8 +12,15 @@ export const STOP_TIMEOUT_MS = 10_000;
 // Leave room for its busy completion and local cleanup before escalation.
 export const RELAY_DRAIN_MS = 60_000;
 export const SHUTDOWN_TIMEOUT_MS = RELAY_DRAIN_MS + 2 * STOP_TIMEOUT_MS;
-export function childStopGraceMs(stateDirectory) {
-  return stateDirectory && existsSync(join(stateDirectory, "external-relay")) ? RELAY_DRAIN_MS : 2_000;
+// The runtime host's standby claims with a 5 s wait. Its 15 s of transport
+// and one 5 s busy completion end well inside this.
+export const STANDBY_DRAIN_MS = 30_000;
+// A full stop runs in sequence: the Viewer drains the relay, then the agents
+// stop (at most about 15 s), then the runtime host drains its standby. It has
+// to end inside the login service's 120 s stop timeout.
+export const FULL_STOP_TIMEOUT_MS = RELAY_DRAIN_MS + STANDBY_DRAIN_MS + 20_000;
+export function childStopGraceMs(stateDirectory, drainMs = RELAY_DRAIN_MS) {
+  return stateDirectory && existsSync(join(stateDirectory, "external-relay")) ? drainMs : 2_000;
 }
 export const RUNTIME_HOST_STARTUP_CEILING_MS = 300_000;
 export const VIEWER_PAGE_CHECK_TIMEOUT_MS = 90_000;

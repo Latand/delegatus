@@ -94,7 +94,7 @@ test.each(["owner", "unverifiable", "expired", "valid"] as const)("legacy handof
     expect(liveOwnerRelayRequest(conversation)?.tier).toBe(lease === "owner" ? "owner" : authorized ? "requester" : undefined);
     const handoff = ownerRelayHandoff("Work context", conversation);
     expect(handoff.requester).toBe(lease !== "owner");
-    expect(!!handoff.payload).toBe(authorized);
+    expect(!!handoff.payload).toBe(lease === "owner");
     const authorize = () => ownerRelayAuthorized(f.relay.id, "fixture-clone", requestId);
     expect(await completeRelayRequest(f.relay, requestId, body, () => Date.now() + 5000, authorize))
       .toMatchObject({ delivery: "accepted" });

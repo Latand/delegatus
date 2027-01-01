@@ -210,6 +210,7 @@ function isStageSuspension(value: unknown): boolean {
   const dated = (time: unknown) => typeof time === "string" && Number.isFinite(Date.parse(time));
   return (suspension.reason === "pause" || suspension.reason === "account") && typeof suspension.detail === "string"
     && dated(suspension.requestedAt)
+    && (suspension.resumeRequestedAt === undefined || dated(suspension.resumeRequestedAt))
     && (suspension.stoppedAt === undefined || dated(suspension.stoppedAt))
     && (suspension.stopRevision === undefined || Number.isSafeInteger(suspension.stopRevision) && (suspension.stopRevision as number) >= 0)
     && (suspension.operatorStoppedAt === undefined || dated(suspension.operatorStoppedAt))
@@ -261,6 +262,7 @@ function isPublicationTextRepair(value: unknown): boolean {
   if (value === undefined) return true;
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const repair = value as Record<string, unknown>;
+  const replacement = repair.replacement as Record<string, unknown> | undefined;
   return typeof repair.sha === "string" && /^[0-9a-f]{40}$/i.test(repair.sha)
     && (repair.pullRequestHead === undefined || typeof repair.pullRequestHead === "string" && /^[0-9a-f]{40}$/i.test(repair.pullRequestHead))
     && typeof repair.stageId === "string" && typeof repair.detail === "string"
@@ -272,6 +274,9 @@ function isPublicationTextRepair(value: unknown): boolean {
     && (repair.reportSeq === null || Number.isSafeInteger(repair.reportSeq))
     && typeof repair.requestedAt === "string" && Number.isFinite(Date.parse(repair.requestedAt))
     && (repair.delivered === undefined || typeof repair.delivered === "boolean")
+    && (repair.producerUnavailable === undefined || repair.producerUnavailable === true)
+    && (replacement === undefined || Boolean(replacement && Number.isSafeInteger(replacement.epoch) && Number(replacement.epoch) > 0
+      && typeof replacement.summary === "string" && replacement.summary.trim() && replacement.summary.length <= 2000))
     && (repair.answeredAt === undefined || typeof repair.answeredAt === "string" && Number.isFinite(Date.parse(repair.answeredAt)));
 }
 
@@ -938,6 +943,7 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
       && typeof delivery.pendingPullRequestRefresh.summary === "string" && delivery.pendingPullRequestRefresh.summary.length <= 60 * 1024
       && (delivery.pendingPullRequestRefresh.kind === undefined || delivery.pendingPullRequestRefresh.kind === "review-pass"
         || delivery.pendingPullRequestRefresh.kind === "fix-review")
+      && (delivery.pendingPullRequestRefresh.summarySource === undefined || delivery.pendingPullRequestRefresh.summarySource === "stage-summary")
       && (delivery.pendingPullRequestRefresh.nextAttemptAt === undefined || Number.isFinite(Date.parse(delivery.pendingPullRequestRefresh.nextAttemptAt)))))
     && (delivery.pendingFirstPullRequest === undefined || Boolean(delivery.pendingFirstPullRequest
       && Number.isSafeInteger(delivery.pendingFirstPullRequest.epoch) && delivery.pendingFirstPullRequest.epoch === delivery.epoch
@@ -1052,6 +1058,17 @@ function isMergeRefresh(value: unknown): boolean {
 export function isPipelineMerge(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const merge = value as Record<string, unknown>;
+  const audit = merge.explicitAdmission as import("./types").MergeAdmissionAudit | undefined;
+  if (audit !== undefined) {
+    if (!audit || typeof audit.at !== "string" || !Number.isFinite(Date.parse(audit.at))
+      || typeof audit.beforeSetting !== "boolean"
+      || !(audit.actor?.kind === "operator" || audit.actor?.kind === "seat" && typeof audit.actor.conversationId === "string" && audit.actor.conversationId)) return false;
+    const review = audit.review;
+    if (review !== undefined && (!review || typeof review.conversationId !== "string" || !review.conversationId
+      || typeof review.buildConversationId !== "string" || !review.buildConversationId
+      || typeof review.at !== "string" || !Number.isFinite(Date.parse(review.at)) || !Number.isSafeInteger(review.epoch)
+      || typeof review.head !== "string" || !/^[0-9a-f]{40}$/i.test(review.head) || review.head !== merge.reviewedHead)) return false;
+  }
   const retry = merge.authorRetry as Record<string, unknown> | undefined;
   return MERGE_STATES.has(String(merge.state))
     && (retry === undefined || Boolean(retry && typeof retry.repository === "string" && retry.repository

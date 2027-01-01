@@ -5,6 +5,8 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { operatorMessageDelivery } from "@/lib/runtime/operatorMessageDelivery";
+import { deliveryProgressPath, DeliveryProgressStore } from "@/lib/runtime/deliveryProgress";
 import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
 import { relayTaskBody, telegramReplyBody } from "@/lib/bridge/directive";
@@ -69,6 +71,97 @@ function service(caller: string | null, extra: Partial<typeof productionDomainDe
   const tools = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, dependencies), new MemoryMcpReceiptStore()), dependencies);
   return (args: Record<string, unknown> = {}) => tools.callTool("record_operator_decision", { clientRequestId: `decision-${++requests}`, ...decision, ...args });
 }
+
+test("a week of agent traffic preserves the operator receipt, window and decision", async () => {
+  const operationId = "op-typed";
+  const progress = new DeliveryProgressStore(deliveryProgressPath());
+  const copied = "We should remove the navigation bar.";
+  say(seat, "suggestion", copied, { kind: "agent" });
+  say(seat, "paste", copied + "\n> Drop the footer.\nKeep the toolbar.");
+  say(seat, "alternative", "Keep the toolbar.");
+  say(seat, "typed", decision.quote);
+  progress.note(operationId, seat, { waitReason: "queued", originalKey: "typed", admittedAt: AT });
+  setSystemTime(Date.parse(AT) + 22_000);
+  progress.settle(operationId, "delivered", null);
+  progress.close();
+  for (let i = 1; i <= 205; i++) {
+    setSystemTime(Date.parse(AT) + i * 60_000);
+    say(seat, "agent-" + i, "Report ready " + i, { kind: "agent" });
+  }
+  setSystemTime(Date.parse(AT) + 7 * 86400_000);
+  closeAgentRegistryForTests();
+  const registry = agentRegistry();
+  registry.compactDeliveryReservations();
+  const owners = registry.recentTerminalDeliveryOwners(seat as `conversation_${string}`);
+  const answer = await viewerMcpBindings().message_receipt({ operationId }).catch(() => null);
+  const window = await operatorMessageDelivery(registry, [{ conversationId: seat, submissionId: "typed", operationId }]);
+  const recorded = await service(seat)();
+  expect({
+    receipt: answer?.state, window: window[0]?.state, recorded: recorded.ok,
+    owner: owners.some(row => row.command.operationId === operationId),
+    agents: owners.filter(row => row.command.origin?.kind === "agent").length,
+    reservation: !!Object.values(registry.deliverySnapshotForOperation(operationId).heldDeliveries).length,
+  }).toEqual({ receipt: "delivered", window: "confirmed", recorded: true, owner: true, agents: 200, reservation: true });
+  expect(await service(seat)({ quote: copied })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  expect(await service(seat)({ quote: "Drop the footer" })).toMatchObject({ ok: false, code: "quote_in_quoted_block" });
+  expect(await service(seat)({ quote: "Keep the toolbar" })).toMatchObject({ ok: false, code: "quote_ambiguous" });
+  expect(rows()).toMatchObject([{ quote: decision.quote, message_ref: operationId }]);
+  expect(await service(seat)({ quote: "Report ready 205" })).toMatchObject({ ok: false, code: "quote_agent_authored" });
+}, 60_000);
+
+test("both pastes of an agent sentence are refused across compaction and reloads", async () => {
+  const own = "Keep the search field above the list of results.";
+  const quote = "Move the navigation bar below the main search field.";
+  const tick = (second: number) => setSystemTime(Date.parse(AT) + second * 1000);
+  say(seat, "answer", own);
+  tick(1);
+  say(seat, "echo", own, { kind: "agent" });
+  tick(2);
+  say(seat, "suggestion", quote, { kind: "agent" });
+  tick(3);
+  say(seat, "first", quote);
+  for (let i = 0; i < 200; i++) {
+    tick(4 + i);
+    say(seat, "report-" + i, "The latest report is number " + i, { kind: "agent" });
+  }
+  closeAgentRegistryForTests();
+  const owners = agentRegistry().recentTerminalDeliveryOwners(seat as `conversation_${string}`);
+  expect(owners.filter(owner => owner.command.origin?.kind === "agent")).toHaveLength(200);
+  expect(owners.some(owner => ["op-suggestion", "op-echo"].includes(owner.command.operationId))).toBe(false);
+  tick(204);
+  say(seat, "second", quote);
+  tick(205);
+  say(seat, "after-echo", own);
+  closeAgentRegistryForTests();
+  const call = service(seat);
+  const first = await call({ quote, messageRef: "op-first" });
+  const second = await call({ quote, messageRef: "op-second" });
+  const repeated = { ok: false, code: "quote_repeats_agent" };
+  expect({ first, second, decisions: rows() }).toMatchObject({ first: repeated, second: repeated, decisions: [] });
+  expect(await call({ quote: own, messageRef: "op-after-echo" })).toMatchObject(repeated);
+  expect(await call({ quote: own, messageRef: "op-answer" })).toMatchObject({ ok: true, recorded: "new" });
+  expect(rows()).toMatchObject([{ quote: own, message_ref: "op-answer", answered_by: "operator" }]);
+}, 60_000);
+
+test("exhausted relay evidence refuses later attribution and preserves earlier answers", async () => {
+  const before = "Place the toolbar beside the search box.";
+  const after = "Show the results in a single column.";
+  say(seat, "before", before);
+  // Seven distinct relays supply more than 32,768 different five-word sequences.
+  for (let i = 0; i < 207; i++) {
+    setSystemTime(Date.parse(AT) + (i + 1) * 1000);
+    const text = i < 7 ? Array.from({ length: 5000 }, (_, j) => i * 5000 + j).join(" ") : "Report " + i;
+    say(seat, "report-" + i, text, { kind: "agent" });
+  }
+  closeAgentRegistryForTests();
+  setSystemTime(Date.parse(AT) + 208_000);
+  say(seat, "after", after);
+  closeAgentRegistryForTests();
+  const call = service(seat);
+  expect(await call({ quote: after })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  expect(rows()).toEqual([]);
+  expect(await call({ quote: before })).toMatchObject({ ok: true, recorded: "new" });
+}, 60_000);
 
 test("a designated seat records the operator's words with a link the server built", async () => {
   say(seat, "typed", "Fine.\nTake the  second\nlayout, then ship.");
@@ -231,3 +324,45 @@ test("before the Viewer has prepared the table the call stays retryable under th
   db.close();
   expect(await refused(binding(seat, { held: { seat, project: PROJECT } })(decision))).toMatchObject({ code: "decisions_table_unavailable", status: 503, retryable: true, nextAction: "retry-same-key" });
 });
+
+test("message_receipt reads an already compacted delivery from the progress file", async () => {
+  const operationId = "compacted-send";
+  const progress = new DeliveryProgressStore(deliveryProgressPath());
+  progress.backfillEnded({ operationId, conversationId: seat, originalKey: "typed", kind: "send",
+    admittedAt: AT, settledAt: AT, state: "delivered", reason: null });
+  progress.close();
+  expect(await viewerMcpBindings().message_receipt({ operationId })).toMatchObject({
+    operationId, conversationId: seat, state: "delivered", resend: "not-needed",
+  });
+});
+
+test("shared five-word openings cannot crowd out the exact copied instruction", async () => {
+  const opening = "Please move the primary navigation";
+  const copied = opening + " away from the top.";
+  const own = opening + " below the search box.";
+  for (let i = 0; i < 100; i++) {
+    setSystemTime(Date.parse(AT) + i * 1000);
+    say(seat, "suggestion-" + i, opening + " north, variant " + i, { kind: "agent" });
+  }
+  setSystemTime(Date.parse(AT) + 100_000);
+  say(seat, "source", copied, { kind: "agent" });
+  setSystemTime(Date.parse(AT) + 101_000);
+  say(seat, "paste", copied);
+  say(seat, "original", own);
+  for (let i = 0; i < 100; i++) {
+    setSystemTime(Date.parse(AT) + 102_000 + i * 1000);
+    say(seat, "later-" + i, "Later report " + i, { kind: "agent" });
+  }
+  closeAgentRegistryForTests();
+  agentRegistry().compactDeliveryReservations();
+  expect(await service(seat)({ quote: copied })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  expect(await service(seat)({ quote: "away from the top" })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  for (let i = 100; i < 201; i++) {
+    setSystemTime(Date.parse(AT) + 102_000 + i * 1000);
+    say(seat, "later-" + i, "Later report " + i, { kind: "agent" });
+  }
+  closeAgentRegistryForTests();
+  expect(agentRegistry().hasDeliveryOperation("op-source")).toBe(false);
+  expect(await service(seat)({ quote: copied })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  expect(await service(seat)({ quote: own })).toMatchObject({ ok: true });
+}, 90_000);

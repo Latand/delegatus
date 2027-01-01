@@ -27,7 +27,7 @@ test("duplicate assertion matching requires parsed registration evidence for ord
 
   const missingEvidence = compareTests(run(ambiguousBase, []), run(ambiguousHead, []));
   expect(missingEvidence.introduced).toEqual(ambiguousHead);
-  const parsed = (sites: TestSite[]) => sites.map(site => ({ ...site, registrationFingerprint: "shared rows" }));
+  const parsed = (sites: TestSite[]) => sites.map(site => ({ ...site, registrationFingerprint: "shared rows", sourceLine: 10 }));
   const equivalent = compareTests(run(parsed(ambiguousBase), []), run(parsed(ambiguousHead), []));
   expect(equivalent.preexisting).toHaveLength(2);
   expect(equivalent.introduced).toHaveLength(0);

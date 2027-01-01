@@ -12,8 +12,6 @@ import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { Workflow } from "@/lib/workflows/types";
 
-import { requestFilesRefresh } from "@/lib/filesEvents";
-
 import { createErrorText, FolderPreview, useCreateTarget, useDirectorySuggestions, WorkspaceChoice } from "../createProjectParts";
 import { DirectoryPicker } from "../DirectoryPicker";
 import { ProjectActionsSheetBody } from "../projectActions/ProjectActionsSheet";
@@ -181,9 +179,9 @@ export function MobileProjectSheet({
   /* The Legatus screen stands where the Overview is drawn; while it is up, Overview is not the page. */
   const overviewShown = selected === OVERVIEW && !system?.legatusSelected;
   const summaries = useMemo(
-    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, workingAgentCounts(files, now))
+    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, workingAgentCounts(files, now), t)
       .filter(({ project }) => !isLegatusProject(project)),
-    [files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts],
+    [files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, t],
   );
   /* A chosen workspace narrows the list before the crowned, rest and archive
      split, as the rail does. */
@@ -341,7 +339,7 @@ export function MobileProjectSheet({
       <MobileSheet name="projects" title={menuSummary.displayName} onClose={() => back()}>
         <ProjectActionsSheetBody
           key={project}
-          target={{ project, name: menuSummary.displayName, root: roots.get(project) ?? null, crowned: crownedProjects.has(project), archived: archivedProjects.has(project), working: working.has(project) }}
+          target={{ project, name: menuSummary.displayName, registered: menuSummary.registered, hasWork: menuSummary.hasWork, root: roots.get(project) ?? null, crowned: crownedProjects.has(project), archived: archivedProjects.has(project), working: working.has(project) }}
           view={workspace?.view ?? null}
           rights={projectRights(workspace?.view, project)}
           actions={actions}
@@ -351,7 +349,6 @@ export function MobileProjectSheet({
           onDone={back}
           onDeleted={(deleted) => {
             setMenuFor((current) => current === project ? null : current);
-            requestFilesRefresh();
             if (currentSelection.current === deleted) onSelect(OVERVIEW);
           }}
         />

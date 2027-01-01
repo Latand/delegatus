@@ -2,7 +2,8 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import type { Root } from "react-dom/client";
 
-import { laneRowsFor, type LaneRow } from "@/lib/links/laneFeed";
+import { decodeLaneRow, laneRowsFor, type LaneRow } from "@/lib/links/laneFeed";
+import { laneState } from "@/components/kanban/cardState";
 import { buildPipeline } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -94,6 +95,27 @@ const STATES: Array<[Pipeline["state"], string | undefined, string | null]> = [
   ["completed", undefined, null],
   ["closed", undefined, null],
 ];
+
+test("the receiving card and lane follow the owner's publication wait without sharing revisions", () => {
+  const source = pipeline("completed", [{ id: "build", role: "builder", next: null, state: "passed" }]);
+  source.publication = "internal";
+  source.baseRef = "b".repeat(40);
+  source.lastPassedCommit = "a".repeat(40);
+  for (const published of [false, true]) {
+    source.publishedCommit = published ? source.lastPassedCommit : null;
+    const wire = JSON.stringify(encode(source));
+    expect(wire).not.toContain(source.lastPassedCommit);
+    expect(wire).not.toContain(source.baseRef);
+    const row = decodeLaneRow(JSON.parse(wire), new Set([project]))!;
+    const summary = remoteLaneSummary(row, source.task);
+    expect(laneState(summary.pipeline).owner).toBe(published ? "done" : "waiting");
+    for (const density of ["card", "task"] as const) {
+      const host = mount(<PipelineBlock summary={summary} density={density} nowMs={NOW_MS} managedOn={remoteLaneNote(t, row, "Stage", null)} />);
+      expect(host.querySelector(density === "card" ? ".pb-ended" : ".pstate-word")?.textContent)
+        .toContain(t(published ? "pipelineState.completed" : "taskHistory.unpublished"));
+    }
+  }
+});
 
 test("what the receiver draws is what the owner's board draws: the chips' order, states, branches and loops round-trip the wire", () => {
   for (const [state, current] of STATES) {

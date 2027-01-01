@@ -108,6 +108,18 @@ test("an added binding is visible from both directions, and survives a fresh rea
     .toEqual([{ project: ATLAS, displayName: ATLAS }]);
 });
 
+test("the accounts side names a bound project from its remote and leaves the key in its own field", async () => {
+  const { recordProjectRemote } = await import("@/lib/projects/aliases");
+  const named = `repo-${"1".repeat(32)}`, nameless = `repo-${"2".repeat(32)}`;
+  recordProjectRemote({ project: named, canonicalRemote: "github.com/example/lantern-shop" });
+  for (const project of [named, nameless]) await mutate({ action: "add", engine: "claude", accountId: MAIN, project });
+  const side = await read() as { accounts: Record<string, { accountId: string; projects: { project: string; displayName: string }[] }[]> };
+  const rows = side.accounts.claude!.find((account) => account.accountId === MAIN)!.projects;
+  expect(rows.sort((a, b) => a.project.localeCompare(b.project))).toEqual([
+    { project: named, displayName: "lantern-shop" }, { project: nameless, displayName: "Unnamed project" },
+  ]);
+});
+
 test("a removal is confirmed by the record read back, and restores the unbound answer", async () => {
   await mutate({ action: "add", engine: "claude", accountId: MAIN, project: ATLAS });
   const removed = await mutate({ action: "remove", engine: "claude", accountId: MAIN, project: ATLAS });

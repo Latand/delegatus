@@ -347,3 +347,46 @@ test("pairing and refresh retain ownership through the persisted and public stor
     expect(readRelayStore().relays[0]!.targets[0]!.answered_elsewhere).toBe(flag);
   }
 });
+
+test("a Legatus reservation survives process exit and a new lease without authorizing another dispatch", async () => {
+  const { bindOwnerHandoff, readLegatusHandoff } = await import("./store");
+  const { bridgeDirectiveId } = await import("@/lib/bridge/directive");
+  const key = bridgeDirectiveId("telegram_legatus_fixture", 0);
+  const binding = { requestId: "restart-legatus", relayId: "relay", targetId: "target", grantId: "grant",
+    grantProject: null, ownerId: "owner", pairedAt: "2026-10-01T00:00:00Z", seatProject: "legatus:fixture",
+    conversationId: "conversation_first", seatEpoch: 1, deadlineAt: Date.now() + 60_000 };
+  const writer = Bun.spawn([process.execPath, "-e", `
+    import { claimRelayRequestAsync, bindOwnerHandoff } from "./src/lib/externalRelay/store";
+    const binding = ${JSON.stringify(binding)};
+    const claim = await claimRelayRequestAsync(binding.requestId, "first", binding.deadlineAt);
+    if (claim.kind !== "claimed" || !await bindOwnerHandoff(${JSON.stringify(key)}, "first", binding)) process.exit(1);
+  `], { env: { ...process.env, LLV_STATE_DIR: root }, stdout: "pipe", stderr: "pipe" });
+  expect(await writer.exited, await new Response(writer.stderr).text()).toBe(0);
+  expect(readLegatusHandoff(key)).toEqual(binding);
+  expect(await claimRelayRequestAsync(binding.requestId, "next", binding.deadlineAt)).toMatchObject({ kind: "claimed", legatusOperationId: key });
+  expect(await bindOwnerHandoff(key, "next", binding)).toBe(false);
+  expect(await bindOwnerHandoff(bridgeDirectiveId("telegram_legatus_changed", 0), "next", {
+    ...binding, conversationId: "conversation_second", seatEpoch: 2,
+  })).toBe(false);
+  expect(readLegatusHandoff(key)).toEqual(binding);
+});
+
+test("project and Legatus reservations race across leases and retain only the winning operation", async () => {
+  const { bindOwnerHandoff, startLegatusHandoff, readLegatusHandoff } = await import("./store");
+  const shared = { requestId: "race-destinations", relayId: "relay", targetId: "target", grantId: "grant",
+    grantProject: null, ownerId: "owner", pairedAt: "2026-10-01T00:00:00Z", deadlineAt: Date.now() + 60_000 };
+  const legatus = { ...shared, seatProject: "legatus:fixture", conversationId: "conversation_first", seatEpoch: 1,
+    dispatch: { state: "reserved" as const, text: "original", instructionHash: "fixture" } };
+  const project = { ...shared, project: "project-b", recipient: "conversation_second", downstreamKey: "original-send", sender: "conversation_owner", text: "request" };
+  for (const lease of ["one", "two"]) await claimRelayRequestAsync(shared.requestId, lease, shared.deadlineAt);
+  const won = await Promise.all([bindOwnerHandoff("first", "one", legatus), bindOwnerHandoff("second", "two", project)]);
+  expect(won.filter(Boolean)).toHaveLength(1);
+  const claim = await claimRelayRequestAsync(shared.requestId, "three", shared.deadlineAt);
+  expect(claim).toEqual(won[0] ? { kind: "claimed", legatusOperationId: "first" }
+    : { kind: "claimed", projectHandoff: { key: "second", ...project } });
+  expect(await startLegatusHandoff("first", "three", { ...legatus, seatEpoch: 2 }, () => true)).toBe(false);
+  expect(await startLegatusHandoff("first", "three", legatus, () => false)).toBe(false);
+  expect(await startLegatusHandoff("first", "three", legatus, () => true)).toBe(won[0]);
+  expect(await startLegatusHandoff("first", "one", legatus, () => true)).toBe(false);
+  expect(readLegatusHandoff("first")?.dispatch?.state).toBe(won[0] ? "started" : undefined);
+});
