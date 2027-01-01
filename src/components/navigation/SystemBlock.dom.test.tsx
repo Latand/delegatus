@@ -323,6 +323,90 @@ test("memory, the processor and swap stand under the accounts, a line and a bar 
   expect(document.querySelector("[data-resources-panel]")).toBeNull();
 });
 
+for (const disk of [false, true]) {
+  test(`the first poll without meters or sessions announces ${disk ? "critical disk space" : "memory stalls"} until recovery`, async () => {
+    system = {
+      system: null, memoryStalled: !disk,
+      diskPressure: disk ? { episode: "open", consumers: [], volumes: [
+        { roles: ["state"], freeBytes: GIB, totalBytes: 100 * GIB, level: "critical" },
+      ] } : undefined,
+    };
+    const first = Promise.withResolvers<Response>();
+    pendingReading = first.promise;
+    const host = await mount();
+    const status = host.querySelector('[role="status"]');
+    pendingReading = null;
+    await act(async () => first.resolve(jsonResponse({ sessions: [], ...system })));
+    const button = host.querySelector("[data-system-readings]");
+    expect(button).not.toBeNull();
+    expect(status).not.toBeNull();
+    expect(button!.getAttribute("aria-describedby")).toBe(status!.id);
+    const reason = t(disk ? "resources.diskLow" : "resources.memoryHigh");
+    expect(status!.textContent).toBe(reason);
+    if (disk) expect(button!.querySelector('[data-disk-level="critical"]')).not.toBeNull();
+    else expect(button!.querySelector("[data-testid=resources-stale-dot]")?.getAttribute("title")).toBe(reason);
+    await click(button);
+    expect(host.querySelector("[data-system-warnings]")?.textContent).toContain(reason);
+    system = { system: null, memoryStalled: false };
+    await advance(30_000);
+    expect(host.querySelector("[data-system-readings], [data-resources-panel]")).toBeNull();
+    expect(status!.textContent).toBe("");
+    system = { system: machine };
+    await advance(30_000);
+    expect(host.querySelector("[data-system-readings]")?.getAttribute("aria-expanded")).toBe("false");
+  });
+}
+
+test("the open desktop details explain stalls without claiming cleanup and clear on recovery", async () => {
+  const sample = { ...machine, ramTotal: 16 * GIB, ramAvailable: 6 * GIB, swapUsed: GIB };
+  system = { system: sample, memoryStalled: false };
+  const host = await mount();
+  const button = host.querySelector("[data-system-readings]")!;
+  const status = document.getElementById(button.getAttribute("aria-describedby")!)!;
+  await click(button);
+  const summary = () => host.querySelector("[data-system-warnings]");
+  expect(summary()).toBeNull();
+  system = { system: sample, memoryStalled: true };
+  await advance(30_000);
+  expect(status.textContent).toBe(t("resources.memoryHigh"));
+  expect(summary()?.textContent).toBe(status.textContent);
+  system = { system: sample, memoryStalled: false };
+  await advance(30_000);
+  expect(status.textContent).toBe("");
+  expect(summary()).toBeNull();
+  expect(meters(host)[2]).toEqual(["Swap", "1.0 GiB / 8.0 GiB", "13"]);
+});
+
+test("the first poll with stalls announces pressure and recovery clears it even while swap stays full", async () => {
+  const snapshot = (memoryStalled: boolean) => ({
+    system: { ...machine, swapUsed: 8 * GIB }, memoryStalled,
+    memoryPressure: { episode: "open", reasons: ["swap"], swapWarnPercent: 50 },
+  });
+  system = snapshot(false);
+  const host = await mount();
+  const button = host.querySelector<HTMLElement>("[data-system-readings]")!;
+  const status = document.getElementById(button.getAttribute("aria-describedby")!)!;
+  const swap = () => button.querySelectorAll<HTMLElement>("[data-meter-bar] > span")[2]!.style.backgroundColor;
+  expect(status.getAttribute("role")).toBe("status");
+  expect(status.textContent).toBe("");
+  expect(swap()).toBe("var(--color-muted)");
+  await click(button);
+  expect(host.querySelector("[data-system-warnings]")).toBeNull();
+
+  system = snapshot(true);
+  await advance(30_000);
+  expect(status.textContent).toBe(t("resources.memoryHigh"));
+  expect(swap()).toBe("var(--color-danger)");
+  expect(host.querySelector("[data-memory-pressure]")!.textContent).toContain(t("resources.memoryHigh"));
+
+  system = snapshot(false);
+  await advance(30_000);
+  expect(status.textContent).toBe("");
+  expect(swap()).toBe("var(--color-muted)");
+  expect(host.querySelector("[data-system-warnings]")).toBeNull();
+  expect(meters(host)[2]).toEqual(["Swap", "8.0 GiB / 8.0 GiB", "100"]);
+});
+
 test("a full disk adds its own line, and the window says the shortage in words", async () => {
   system = { system: machine, viewer: null, diskPressure: { at: "", episode: "2026-12-01T10:00:00.000Z", warningBytes: 10 * GIB, criticalBytes: 2 * GIB, consumers: [{ kind: "worktrees", bytes: 80 * GIB, measuredAt: "" }], volumes: [{ roles: ["state"], freeBytes: GIB, totalBytes: 100 * GIB, level: "critical" }] } };
   const host = await mount();

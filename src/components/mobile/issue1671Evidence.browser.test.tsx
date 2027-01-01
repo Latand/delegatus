@@ -292,6 +292,7 @@ describe("projects sheet system line", () => {
   const gib = 2 ** 30;
   const readings = {
     sessions: [],
+    memoryStalled: true,
     system: { ramTotal: 16 * gib, ramAvailable: 6 * gib, swapTotal: 8 * gib, swapUsed: 5.2 * gib, loadAverage: 3.2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z" },
     viewer: { rssBytes: 1.4 * gib, swapBytes: 0, procCount: 4, processes: [] },
     servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true },
@@ -437,7 +438,7 @@ describe("projects sheet system line", () => {
             if (await line.count() !== 1) { fail("there is no line to tap"); continue; }
             if (await line.getAttribute("aria-expanded") !== "false") fail("the line does not open folded");
             const dot = line.locator("[data-resources-attention]");
-            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot for swap past its warning line");
+            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot during memory stalls");
 
             /* The end of the list stands whole above the line. */
             await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => { body.scrollTop = body.scrollHeight; });
@@ -461,6 +462,10 @@ describe("projects sheet system line", () => {
             await body.evaluate((list) => { list.scrollTop = 0; });
             const text = (await open.textContent() ?? "").replace(/\s+/g, " ");
             for (const word of ["RAM", "CPU", "Swap", "Delegatus"]) if (!text.includes(word)) fail(`the open readings lack ${word}`);
+            const reason = translate(lang, "resources.memoryHigh");
+            if (!(await dot.getAttribute("aria-label"))?.includes(reason)) fail("the dot omits memory pressure");
+            const notes = await open.locator("[data-memory-pressure]").allTextContents();
+            if (notes.length !== 1 || notes[0] !== reason) fail("the readings must explain current pressure without cleanup");
             /* The fixture still sends a wrong service weight and /tmp's size; the block has no reading for either. */
             for (const word of ["/tmp", "20 ·", "100 ·"]) if (text.includes(word)) fail(`the open readings show ${word}`);
             /* The last words of the block come into view by scrolling the readings alone. */
