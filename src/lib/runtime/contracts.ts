@@ -1259,16 +1259,14 @@ export interface RuntimeReplay {
   events: RuntimeEvent[];
 }
 
-/** A reconnect can replay this many visible events before taking a fresh snapshot. */
-export const SESSION_REPLAY_LIMIT = 512;
-export const SESSION_REPLAY_BATCH = 64;
-export type SessionHead = Pick<RuntimeSession, "conversationId" | "revision">;
+export const RUNTIME_SNAPSHOT_INACTIVE_SESSION_LIMIT = 128;
+export type SessionHead = Pick<RuntimeSession, "conversationId" | "revision"> & { inactive: number };
 
 export interface RuntimeSocketRequest {
   /** Opt in to serial reuse; older listeners close after the answer. */
   keepAlive?: boolean;
   id: string;
-  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "session-event-positions" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-transition-pristine-recipient" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-tracked" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
+  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-transition-pristine-recipient" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-tracked" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
   params?: Record<string, unknown>;
 }
 

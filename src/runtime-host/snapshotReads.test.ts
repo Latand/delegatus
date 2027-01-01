@@ -8,6 +8,7 @@ import { RuntimeJournal, RUNTIME_SNAPSHOT_INACTIVE_SESSION_LIMIT } from "./journ
 import { RuntimeHost } from "./host";
 import { serveRuntimeHost } from "./socket";
 import { SessionHostMetadata } from "./journalSessionMetadata";
+import { workspaceSessionIds, workspaceSequence } from "@/lib/team/workspaceProjection";
 import { UnixRuntimeHostClient } from "@/lib/runtime/client";
 import { projectSnapshotRead, SNAPSHOT_ACTIVITY_LIMIT } from "@/lib/runtime/snapshotReads";
 import type { RuntimeSession, RuntimeSnapshot } from "@/lib/runtime/contracts";
@@ -207,6 +208,8 @@ test("workspace socket reads select sessions and operations before installation 
   });
   append("shared");
   send("shared", "shared-send");
+  journal.transitionOperation("shared-send", "delivering");
+  journal.transitionOperation("shared-send", "delivered");
   append("shared", "dead");
   const read = () => client.snapshot(undefined, { workspaceIds: ["shared"], voiceBodiesFor: [] });
   const first = await read();
@@ -214,8 +217,18 @@ test("workspace socket reads select sessions and operations before installation 
   append("other");
   for (let i = 0; i < 101; ++i) send("other", "send-" + i);
   for (let i = 0; i < 130; ++i) append("ended-" + i, "dead");
+  journal.compact(1);
   const heads = await client.workspaceHeads(new AbortController().signal);
   expect(heads.sessions.find(row => row.conversationId === "shared")?.revision).toBe(first.sessions[0]!.revision);
+  const selected = workspaceSessionIds(heads.sessions);
+  expect(selected).toHaveLength(129);
+  expect(selected).toContain("other");
+  expect(selected).toContain("ended-2");
+  expect(selected).not.toContain("ended-1");
+  expect(workspaceSequence(heads.sessions)).toBe(133);
+  const window = await client.snapshot(undefined, { workspaceIds: selected, voiceBodiesFor: [] });
+  expect(window.sessions).toHaveLength(129);
+  expect(window.recentOperations.map(row => row.operationId)).toEqual(Array.from({ length: 8 }, (_, i) => "send-" + (100 - i)));
   const next = await read();
   expect(next.sessions).toEqual(first.sessions);
   expect(next.recentOperations).toEqual(first.recentOperations);

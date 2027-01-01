@@ -1,8 +1,7 @@
-import { workspaceCursor, workspaceSequence } from "@/lib/team/workspaceProjection";
+import { visibleSessions, workspaceCursor, workspaceSequence } from "@/lib/team/workspaceProjection";
 import { workspaceRoute, requestWorkspaceScope, workspaceConversationResolver } from "@/lib/team/workspaceRoute";
 import type { NextRequest } from "next/server";
 
-import { SESSION_REPLAY_BATCH, SESSION_REPLAY_LIMIT } from "@/lib/runtime/contracts";
 import { runtimeHostClient } from "@/lib/runtime/client";
 import { runtimeEventsEnabled, RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import { runtimeCursor, runtimeEventStream } from "@/lib/runtime/sse";
@@ -41,21 +40,9 @@ async function memberGET(request: NextRequest): Promise<Response> {
       const heads = await client.workspaceHeads(deadline);
       const scope = current();
       if (!scope) return null;
-      const visible = heads.sessions.filter(row => scope.access(resolve(row.conversationId)) !== "none");
+      const visible = visibleSessions(scope, heads.sessions, resolve);
       if (workspaceCursor(scope, visible) !== url.searchParams.get("workspace")) return null;
-      const missing = workspaceSequence(visible) - after;
-      if (!missing) return heads.snapshotSeq;
-      if (missing < 0 || missing > SESSION_REPLAY_LIMIT || !client.sessionEventPositions) return null;
-      // The Nth most recent admitted event is the first one to replay.
-      // Pin every lookup to its snapshot revision, including across batches.
-      let positions: number[] = [];
-      for (let i = 0; i < visible.length; i += SESSION_REPLAY_BATCH) {
-        const batch = visible.slice(i, i + SESSION_REPLAY_BATCH).map(({ conversationId, revision }) => ({ conversationId, revision }));
-        const page = await client.sessionEventPositions(batch, missing, deadline);
-        if (!current()) return null;
-        positions = positions.concat(page).sort((a, b) => b - a).slice(0, missing);
-      }
-      return positions.length === missing ? positions[missing - 1]! - 1 : null;
+      return workspaceSequence(visible) === after ? heads.snapshotSeq : null;
     };
     return runtimeEventStream(client, after, signal, initial ? () => {
       const scope = current();

@@ -803,17 +803,12 @@ describe("workspace authority", () => {
     const journal = new RuntimeJournal(":memory:", { now: () => 1_800_000_000_000 });
     const previousSocket = process.env.LLV_RUNTIME_HOST_SOCKET;
     process.env.LLV_RUNTIME_HOST_SOCKET = path.join(root, "fixture.sock");
-    let onPositions = () => {};
     const client = spyOn(runtimeClient, "runtimeHostClient").mockReturnValue({
       ...runtimeJournalClient(journal),
       workspaceHeads: async () => journal.workspaceHeads(),
       snapshot: async (_, options) => options?.workspaceIds ? journal.workspaceSnapshot(options.workspaceIds) : journal.snapshot(),
       // End an idle wait immediately, preserving the journal's real reset and replay decisions.
       waitEvents: async cursor => journal.replay(cursor),
-      sessionEventPositions: async (heads, count) => {
-        onPositions();
-        return journal.sessionEventPositions(heads, count);
-      },
     });
     const write = (id: string) => journal.append({ scope: runtimeScope("session", id), kind: "session-status",
       payload: { conversationId: id, sessionKey: { engine: "codex", sessionId: id }, host: "hosted", turn: "idle" } });
@@ -834,31 +829,24 @@ describe("workspace authority", () => {
       const first = await snapshot();
       workspace = first.workspaceCursor;
       const seq = first.snapshotSeq;
-      const probes = async () => Promise.all([seq, seq + 1, Number.MAX_SAFE_INTEGER].map(cursor => frame(cursor)));
+      const reset = 'event: reset\ndata: {"floorSeq":0}\n\n';
+      const probes = () => Promise.all([seq, seq - 1, seq + 1, Number.MAX_SAFE_INTEGER].map(cursor => frame(cursor)));
       const quiet = await probes();
+      expect(quiet[0]).toContain('"publishedSeq":1');
+      expect(quiet.slice(1)).toEqual([reset, reset, reset]);
       journal.append(filesRevisionEvent(0));
       expect(await probes()).toEqual(quiet);
       write(foreign);
       journal.compact(1);
       expect(await probes()).toEqual(quiet);
       expect(await snapshot()).toEqual(first);
-      expect(seq).toBe(1);
-      expect(quiet[0]).toContain('"publishedSeq":1');
-      expect(quiet.slice(1)).toEqual(Array(2).fill('event: reset\ndata: {"floorSeq":0}\n\n'));
       write(own);
-      const second = await frame(seq);
-      expect(second).toStartWith("id: 2\n");
-      expect(second).toContain('"seq":2,');
-      for (let i = 0; i < 7; ++i) write(foreign);
+      expect(await frame(seq)).toBe(reset);
+      expect(await frame(seq, 2)).toContain('"publishedSeq":2');
+      for (let i = 0; i < 127; ++i) write(foreign);
       write(own);
-      journal.compact(1);
-      const resumed = await frame(seq, 2);
-      expect(resumed).toStartWith("id: 3\n");
-      expect(resumed).toContain('"seq":3,');
-      expect(resumed).not.toContain(foreign);
+      expect(await frame(seq, 2)).toBe(reset);
       expect((await snapshot()).snapshotSeq).toBe(3);
-      expect(await frame(3)).toContain('"publishedSeq":3');
-      expect(await frame(1)).toBe(quiet[1]); // an admitted event has expired
       const end = (id: string) => journal.append({ scope: runtimeScope("session", id), kind: "session-status",
         payload: { conversationId: id, sessionKey: { engine: "codex", sessionId: id }, host: "dead", turn: "idle" } });
       end(own);
@@ -869,19 +857,16 @@ describe("workspace authority", () => {
       expect(await snapshot()).toEqual(ended);
       expect(await frame(4)).toBe(before);
       for (let i = 0; i < 8; i++) write(own);
-      expect((await frame(4)).split("\n").filter(line => line.startsWith("id: "))).toEqual(Array.from({ length: 8 }, (_, i) => "id: " + (5 + i)));
+      expect(await frame(4)).toBe(reset);
+      expect((await snapshot()).snapshotSeq).toBe(12);
       placeProject(store, owner, "repo-beta", W1);
-      expect(await frame(12)).toBe(quiet[1]);
+      expect(await frame(12)).toBe(reset);
       placeProject(store, owner, "repo-beta", W2);
       placeProject(store, owner, "repo-alpha", W2);
-      expect(await frame(12)).toBe(quiet[1]);
+      expect(await frame(12)).toBe(reset);
       placeProject(store, owner, "repo-alpha", W1);
       workspace = "different";
-      expect(await frame(12)).toBe(quiet[1]);
-      workspace = first.workspaceCursor;
-      write(own);
-      onPositions = () => store.removeWorkspaceMember(W1, member.id);
-      expect(await frame(3)).toBe(quiet[1]);
+      expect(await frame(12)).toBe(reset);
       expect((await (await snapshotGET(request("/api/runtime/snapshot", owner))).json()).snapshotSeq).toBe(journal.publishedSeq());
     } finally {
       client.mockRestore();

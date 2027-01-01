@@ -1,4 +1,4 @@
-import { workspaceRuntime } from "@/lib/team/workspaceProjection";
+import { visibleSessions, workspaceRuntime, workspaceSessionIds } from "@/lib/team/workspaceProjection";
 import { workspaceRoute, requestWorkspaceScope, workspaceConversationResolver } from "@/lib/team/workspaceRoute";
 import { NextResponse } from "next/server";
 
@@ -37,11 +37,12 @@ async function workspaceGET(request: Request): Promise<NextResponse> {
       if (!client.workspaceHeads) throw new Error("workspace snapshot unavailable");
       const resolve = await workspaceConversationResolver();
       const heads = await client.workspaceHeads(request.signal);
-      const workspaceIds = heads.sessions.map(row => row.conversationId).filter(id => memberScope.access(resolve(id)) !== "none");
+      const visible = visibleSessions(memberScope, heads.sessions, resolve);
+      const workspaceIds = workspaceSessionIds(visible);
       const snapshot = await client.snapshot(request.signal, { ...scope, workspaceIds });
       const latest = requestWorkspaceScope(request);
-      if (!latest) return NextResponse.json({ error: "workspace access denied", code: "workspace_forbidden" }, { status: 403 });
-      return NextResponse.json({ ...await workspaceRuntime(latest, snapshot, () => requestWorkspaceScope(request)), structuredHostsEnabled: structuredHostsEnabled(), structuredStartup: structuredStartupAxis() }, { headers: { "cache-control": "private, no-store" } });
+      if (!latest || latest.owner || latest.memberId !== memberScope.memberId) return NextResponse.json({ error: "workspace access denied", code: "workspace_forbidden" }, { status: 403 });
+      return NextResponse.json({ ...await workspaceRuntime(latest, snapshot, () => requestWorkspaceScope(request), visible), structuredHostsEnabled: structuredHostsEnabled(), structuredStartup: structuredStartupAxis() }, { headers: { "cache-control": "private, no-store" } });
     }
     const encoded = client.snapshotBytes ? await client.snapshotBytes(request.signal, scope) : null;
     const snapshot = encoded === null ? await client.snapshot(request.signal, scope) : null;

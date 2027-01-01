@@ -175,7 +175,6 @@ export interface RuntimeHostClient {
       only forwards it. Optional: a client without it answers `snapshot`. */
   snapshotBytes?(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<Uint8Array>;
   workspaceHeads?(signal: AbortSignal): Promise<{ snapshotSeq: number; sessions: SessionHead[] }>;
-  sessionEventPositions?(heads: SessionHead[], count: number, signal: AbortSignal): Promise<number[]>;
   events(after: number, signal?: AbortSignal): Promise<RuntimeReplay>;
   waitEvents(after: number, timeoutMs?: number, signal?: AbortSignal): Promise<RuntimeReplay>;
   append(event: RuntimeEventInput, authorize: () => void): Promise<unknown>;
@@ -308,20 +307,6 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
     const result = await this.call("snapshot", { workspaceHeads: true }, this.snapshotTimeoutMs, signal);
     if (!result || typeof result !== "object" || !("workspaceHeads" in result)) throw new Error("workspace snapshot unavailable");
     return result.workspaceHeads as { snapshotSeq: number; sessions: SessionHead[] };
-  }
-  async sessionEventPositions(heads: SessionHead[], count: number, signal: AbortSignal): Promise<number[]> {
-    let result: unknown;
-    try {
-      result = await this.call("session-event-positions", { heads, count }, this.timeoutMs, signal);
-    } catch (error) {
-      // During succession an older host can only rejoin through a snapshot.
-      if (error instanceof RuntimeHostUnavailableError && error.message === "runtime request method is unsupported") return [];
-      throw error;
-    }
-    if (!Array.isArray(result) || result.length > count || result.some(seq => !Number.isSafeInteger(seq) || seq < 1)) {
-      throw new RuntimeHostUnavailableError("runtime session positions are invalid");
-    }
-    return result;
   }
   events(after: number, signal?: AbortSignal): Promise<RuntimeReplay> { return this.call("events", { after }, this.timeoutMs, signal) as Promise<RuntimeReplay>; }
   waitEvents(after: number, timeoutMs = 15_000, signal?: AbortSignal): Promise<RuntimeReplay> { return this.call("wait", { after, timeoutMs }, timeoutMs + 1_000, signal) as Promise<RuntimeReplay>; }

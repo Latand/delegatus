@@ -148,31 +148,14 @@ test("SSE omits refused events while advancing the replay cursor past them", asy
   try {
     const first = new TextDecoder().decode((await reader.read()).value);
     expect(first).toContain("id: 1\n");
-    expect(first).toContain("id: 2\n");
+    expect(first).not.toContain("id: 2\n");
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("id: 2\n");
     expect(first).not.toContain("id: 3\n");
     expect(new TextDecoder().decode((await reader.read()).value)).toContain("id: 3\n");
     expect(afters).toEqual([0, 3]);
   } finally { abort.abort(); await reader.cancel(); }
 });
 
-
-test("a hidden board revision and foreign session produce the same heartbeat as an idle workspace", async () => {
-  const waits: number[] = [];
-  const client = {
-    waitEvents: async (cursor: number) => {
-      waits.push(cursor);
-      const events = cursor === 0 ? [{ ...event(1), ...filesRevisionEvent(8) }]
-        : cursor === 1 ? [event(2)] : [];
-      return { reset: false, floorSeq: 0, events };
-    },
-  } as unknown as RuntimeHostClient;
-  const reader = runtimeEventStream(client, 0, new AbortController().signal, () => () => false).getReader();
-  try {
-    const heartbeat = new TextDecoder().decode((await reader.read()).value);
-    expect(waits.slice(0, 3)).toEqual([0, 1, 2]);
-    expect(heartbeat).toBe(': heartbeat published=0\nevent: heartbeat\ndata: {"publishedSeq":0}\n\n');
-  } finally { await reader.cancel(); }
-});
 
 test("SSE verifies authority once per replay batch after the host wait", async () => {
   let scopes = 0;
@@ -208,16 +191,18 @@ test("scoped SSE sends identical bytes across hidden journal writes and a retent
         reset = false;
         return { reset: true, floorSeq: 900, events: [] };
       }
-      return { reset: false, floorSeq: 0, events: rows.slice(cursor) };
+      return { reset: false, floorSeq: 0, events: rows.slice(cursor, cursor + 128) };
     } } as unknown as RuntimeHostClient;
     const reader = runtimeEventStream(client, 0, new AbortController().signal,
       () => row => row.scope.type === "session", async () => 0).getReader();
     try {
       const read = async () => new TextDecoder().decode((await reader.read()).value);
-      return [await read(), await read()];
+      return [await read(), await read(), await read()];
     } finally { await reader.cancel(); }
   }
-  expect(await frames(7)).toEqual(await frames(0));
+  const quiet = await frames(0);
+  expect(quiet[2]).toBe(': heartbeat published=2\nevent: heartbeat\ndata: {"publishedSeq":2}\n\n');
+  expect(await frames(256)).toEqual(quiet);
 });
 
 test.each([0, 1, 3])("scope changes reset at the heartbeat after %i hidden batches", async count => {

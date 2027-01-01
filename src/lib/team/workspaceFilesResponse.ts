@@ -39,9 +39,26 @@ export function filesAuthorityFor(scope: Scope | null): string {
 
 const unavailable = () => Response.json({ error: "board unavailable" }, { status: 503 });
 
-/** One bounded cache per route module. Its key includes the freshly verified
- * authority; a validator from another scope never certifies this response. */
+/** Each authenticated member has an independent LRU, released after five idle minutes. */
 export function createWorkspaceFilesResponder(
+  sourceResponse: (request: Request, after: AfterResponse) => Promise<Response>,
+  refresh: (request: Request) => Scope | null,
+) {
+  const members = new Map<string, { respond: ReturnType<typeof memberResponder>; idle: NodeJS.Timeout }>();
+  return (request: Request, scope: Scope, after: AfterResponse) => {
+    const id = scope.memberId;
+    let member = members.get(id);
+    if (!member) {
+      const idle = setTimeout(() => members.delete(id), 300_000);
+      idle.unref();
+      member = { respond: memberResponder(sourceResponse, refresh), idle };
+      members.set(id, member);
+    } else member.idle.refresh();
+    return member.respond(request, scope, after);
+  };
+}
+
+function memberResponder(
   sourceResponse: (request: Request, after: AfterResponse) => Promise<Response>,
   refresh: (request: Request) => Scope | null,
 ) {
@@ -123,9 +140,11 @@ export function createWorkspaceFilesResponder(
 
   return async (request: Request, scope: Scope, after: AfterResponse): Promise<Response> => {
     const authority = signature(scope);
-    const key = JSON.stringify([request.url, authority]);
+    const params = new URL(request.url).searchParams;
+    const key = JSON.stringify([authority, params.get("view") === "summary",
+      params.get("project")?.trim() || "", params.get("path")?.trim() || ""]);
     const cached = cache.get(key);
-    if (cached) { cache.delete(key); cache.set(key, cached); }
+    if (cached) cache.touch(key);
     // A hit always has the same cost, even when the source has changed.
     // Only a subsequent poll can observe the completed projection.
     let entry: Entry;

@@ -100,23 +100,37 @@ test("a validator never crosses members, changed placement, or revocation while 
   expect((await other.json()).projectDisplayNames).toEqual({ beta: "foreign" });
   const before = scope;
   onSource = () => { scope = scopeFor([]); };
-  expect((await respond(new Request("http://localhost/api/files?cold=1"), before, after)).status).toBe(403);
+  expect((await respond(new Request("http://localhost/api/files?project=cold"), before, after)).status).toBe(403);
 });
 
-test("the route cache evicts its oldest scope after sixteen entries and fails closed on source errors", async () => {
+test("only the same member can evict a board, and unused query parameters take no entries", async () => {
   const scope = scopeFor(["alpha"]);
   const validators: (string | null)[] = [];
   let fail = false;
+  let current = scopeFor(["beta"], "peer");
   const respond = createWorkspaceFilesResponder(async request => {
     validators.push(request.headers.get("if-none-match"));
     return fail ? new Response(null, { status: 503 }) : Response.json(board, { headers: { etag: '"source"' } });
-  }, () => scope);
-  for (let i = 0; i < 17; i++) {
-    const response = await respond(new Request(`http://localhost/api/files?project=${i}`), scope, after);
-    await response.body?.cancel();
-  }
-  await (await respond(new Request("http://localhost/api/files?project=0"), scope, after)).body?.cancel();
-  expect(validators.at(-1)).toBeNull();
+  }, () => current);
+  const read = async (query: string) => {
+    await (await respond(new Request("http://localhost/api/files?" + query), current, after)).body?.cancel();
+  };
+  await read("view=summary&project=beta&path=file");
+  current = scope;
+  for (let i = 0; i < 17; i++) await read("project=" + i);
+  expect(validators).toHaveLength(18);
+  await read("project=0");
+  expect(validators).toHaveLength(19);
+  for (let i = 0; i < 24; i++) await read("n=" + i + "&project=%200%20&view=ignored");
+  await read("project=2");
+  expect(validators).toHaveLength(19);
+  current = scopeFor(["beta"], "peer");
+  await read("path=file&n=new&project=beta&view=summary");
+  expect(validators).toHaveLength(19);
+  await read("view=summary&project=beta&path=other");
+  await read("project=beta&path=file");
+  expect(validators).toHaveLength(21);
+  current = scope;
   fail = true;
   expect((await respond(new Request("http://localhost/api/files?project=cold"), scope, after)).status).toBe(503);
 });
@@ -132,13 +146,13 @@ test("overlapping refresh and eviction retain the byte bound", async () => {
   const validators: (string | null)[] = [];
   let aReads = 0;
   const respond = createWorkspaceFilesResponder(async request => {
-    const slot = new URL(request.url).searchParams.get("slot");
+    const slot = new URL(request.url).searchParams.get("project");
     if (slot === "a" && ++aReads === 2) { entered(); return pending; }
     if (slot === "b") validators.push(request.headers.get("if-none-match"));
     return Response.json(large, { headers: { etag: `"${slot}"` } });
   }, () => scope);
-  const a = new Request("http://localhost/api/files?slot=a");
-  const b = new Request("http://localhost/api/files?slot=b");
+  const a = new Request("http://localhost/api/files?project=a");
+  const b = new Request("http://localhost/api/files?project=b");
   await (await respond(a, scope, after)).body?.cancel();
   let refresh!: Promise<void>;
   await (await respond(a, scope, work => { refresh = work(); })).body?.cancel();

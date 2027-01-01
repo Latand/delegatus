@@ -36,42 +36,35 @@ export function runtimeEventStream(
       if (stopped || pulling) return;
       pulling = true;
       try {
-        // A withheld batch advances only the host waiter. Keep the same
-        // heartbeat deadline and public cursor as a quiet connection.
+        const reset = (floorSeq = 0) => {
+          controller.enqueue(encoder.encode(controlFrame("reset", { floorSeq })));
+          stopped = true;
+          controller.close();
+        };
         const deadline = performance.now() + HEARTBEAT_MS;
-        let remaining = HEARTBEAT_MS;
         let withheld = false;
-        while (remaining > 0) {
-          if (cursor === null && locate) {
-            cursor = await locate(published);
-            if (stopped) return;
-            remaining = Math.ceil(deadline - performance.now());
-            if (remaining <= 0) break;
-          }
-          const replay: RuntimeReplay | null = cursor === null ? null : await client.waitEvents(cursor, remaining, signal);
+        while (true) {
+          if (cursor === null && locate) cursor = await locate(published);
           if (stopped) return;
-          if (replay && !replay.reset && !replay.events.length) break;
+          if (cursor === null) return reset();
+          const remaining = Math.ceil(deadline - performance.now());
+          if (remaining <= 0) break;
+          const replay: RuntimeReplay = await client.waitEvents(cursor, remaining, signal);
+          if (stopped) return;
+          if (!replay.reset && !replay.events.length) break;
           const allowed = authorizeBatch?.();
           // Withhold immediately, but announce a changed grant only at the
           // heartbeat deadline. A hidden event must never schedule the reset.
-          if (locate && (withheld || allowed === null) && replay) {
+          if (locate && (withheld || allowed === null)) {
             withheld = true;
             cursor = replay.reset ? replay.floorSeq : replay.events.at(-1)!.seq;
-            remaining = Math.ceil(deadline - performance.now());
             continue;
           }
-          if (replay?.reset && locate && allowed) {
-            // Compaction can retire only hidden rows. Locate the same public
-            // cursor again without disclosing the journal floor.
-            cursor = null;
-            remaining = Math.ceil(deadline - performance.now());
+          if (allowed === null) return reset();
+          if (replay.reset) {
+            if (!locate) return reset(replay.floorSeq);
+            cursor = null; // Compaction may have retired only hidden rows.
             continue;
-          }
-          if (!replay || replay.reset || allowed === null) {
-            controller.enqueue(encoder.encode(controlFrame("reset", { floorSeq: locate || allowed === null ? 0 : replay?.floorSeq })));
-            stopped = true;
-            controller.close();
-            return;
           }
           const frames: string[] = [];
           for (const event of replay.events) {
@@ -81,19 +74,15 @@ export function runtimeEventStream(
             frames.push(messageFrame(locate ? { ...event, seq: published } : event, published));
           }
           if (frames.length) {
-            controller.enqueue(encoder.encode(frames.join("")));
+            // The private journal batch boundary must not group public events.
+            if (locate) for (const frame of frames) controller.enqueue(encoder.encode(frame));
+            else controller.enqueue(encoder.encode(frames.join("")));
             return;
           }
-          remaining = Math.ceil(deadline - performance.now());
         }
-        // If access returned during this heartbeat, replay from the last delivered event.
+        // If access returned during this heartbeat, check the last delivered cursor.
         if (withheld) cursor = null;
-        if (locate && authorizeBatch?.() === null) {
-          controller.enqueue(encoder.encode(controlFrame("reset", { floorSeq: 0 })));
-          stopped = true;
-          controller.close();
-          return;
-        }
+        if (locate && authorizeBatch?.() === null) return reset();
         controller.enqueue(encoder.encode(`: heartbeat published=${published}\n${controlFrame("heartbeat", { publishedSeq: published })}`));
       } catch {
         if (!stopped) {
