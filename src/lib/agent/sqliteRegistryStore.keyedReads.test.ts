@@ -5,7 +5,8 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { normalizeRegistry, type RegistryFile } from "./registry";
+import { deepFreeze } from "@/lib/deepFreeze";
+import { AgentRegistry, normalizeRegistry, type RegistryFile } from "./registry";
 import { SqliteAgentRegistryStore, type SqliteRegistryStoreOptions } from "./sqliteRegistryStore";
 
 const directories: string[] = [];
@@ -298,6 +299,53 @@ test("a replacement and its children remain the writer's own objects", () => {
   }, false);
   expect(store.read(file => file.receipts.first)).toEqual(replacement);
   expect(store.read(file => file.receipts.second!.proactiveTaskIds)).toEqual(added);
+});
+
+test("the history of retired agent phrases stays isolated although normalization keeps its object", () => {
+  const { store } = fixture();
+  const id = "conversation_phrases" as const;
+  const words = "a".repeat(43), later = "b".repeat(43);
+  const input = { version: 2, entries: {}, receipts: {}, conversations: {
+    [id]: { id, engine: "codex", generations: [], continuityPaths: [], createdAt: "2026-10-01T00:00:00.000Z",
+      updatedAt: "2026-10-01T00:00:00.000Z", retiredAgentPhrases: { first: { [words]: 1 } } },
+  } };
+  // The cached parse goes to the normalizer directly, so it must survive being read-only.
+  const initial = normalizeRegistry(deepFreeze(input));
+  store.mutate(file => { file.conversations[id] = initial.conversations[id]!; }, false);
+  const phrases = () => store.read(file => file.conversations[id]!.retiredAgentPhrases);
+  const held = phrases()!;
+  const before = store.revision();
+  expect(() => store.mutate(file => {
+    file.conversations[id]!.retiredAgentPhrases!.first[later] = 2;
+    throw new Error("cancel");
+  }, false)).toThrow("cancel");
+  expect(store.revision()).toBe(before);
+  expect(phrases()).toEqual({ first: { [words]: 1 } });
+  store.mutate(file => { file.conversations[id]!.retiredAgentPhrases!.first[later] = 2; }, false);
+  expect(store.revision()).toBe(before + 1);
+  expect(phrases()).toEqual({ first: { [words]: 1, [later]: 2 } });
+  expect(held).toEqual({ first: { [words]: 1 } });
+});
+
+test("terminal delivery owners leave the read as the caller's own plain rows", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-terminal-owners-"));
+  directories.push(directory);
+  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    const { id } = registry.ensureConversation("codex", "/sessions/terminal-owners.jsonl", null);
+    const delivery = registry.holdDelivery(id, "Keep the toolbar", "typed", "text", [], null,
+      { operationId: "typed", origin: { kind: "operator" } });
+    registry.recordDeliveryOutcome(delivery.id, "delivered");
+    const [owner] = registry.recentTerminalDeliveryOwners(id);
+    // structuredClone refuses a transaction draft.
+    expect(structuredClone(owner)).toEqual(owner);
+    expect(owner!.command.origin?.kind).toBe("operator");
+    owner!.command.operationId = "foreign";
+    owner!.evidenceText = "foreign";
+    expect(registry.recentTerminalDeliveryOwners(id)).toMatchObject([
+      { evidenceText: "Keep the toolbar", command: { operationId: "typed" } },
+    ]);
+  } finally { registry.close(); }
 });
 
 test("synthesized owners stay separate from the held delivery and survive enumeration", () => {

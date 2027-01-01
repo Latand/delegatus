@@ -8372,10 +8372,10 @@ export class AgentRegistry {
       const owners: DeliveryOperationOwner[] = ids.flatMap(id => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
         { field: "conversationId", value: id }, { field: "custodyState", value: "terminal" },
       ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => {
-        // SQLite already detached the descriptor's normalized row from its
-        // cache. The JSON snapshot is shared and still needs a copy.
-        const row = Object.getOwnPropertyDescriptor(file.deliveryOperationOwners, key)?.value;
-        return row && (this.sqliteMode === "read" || this.sqliteMode === "sqlite") ? row : clone(row ?? file.deliveryOperationOwners[key]!);
+        // A keyed SQLite row is a transaction draft over the shared cache, and
+        // the JSON snapshot is shared as well. These rows leave the read and
+        // gain a computed field below, so each caller gets a plain copy.
+        return detachedRow(file.deliveryOperationOwners[key]!);
       }));
       const conversation = Object.getOwnPropertyDescriptor(file.conversations, canonical)?.value as RegistryConversation | undefined;
       return withRetiredWords(owners, conversation?.retiredAgentPhrases);
