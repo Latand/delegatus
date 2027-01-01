@@ -790,7 +790,7 @@ test("a link result or link address opens nothing for a member, and the owner st
       if (!hash) await act(async () => { window.dispatchEvent(new window.CustomEvent(LINK_RESULT_EVENT, { detail: { ticket: "prepared", path } })); });
       await settle();
       expect(host.querySelector("[data-linked-settings]")).toBeNull();
-      expect(calls).toEqual([]);
+      expect(calls).toHaveLength(0);
       await act(async () => reader("owner"));
       await settle();
       expect(host.querySelector("[data-linked-settings]")).not.toBeNull();
