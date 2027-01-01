@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { claudeKeychainService, claudeKeychainCredentialChangedAt, readClaudeCredentials, readClaudeCredentialsAsync, replaceClaudeCredentials, type ClaudeCredentialPorts } from "./claudeCredentials";
+import { claudeCredentialGap, claudeKeychainService, claudeKeychainCredentialChangedAt, readClaudeCredentials, readClaudeCredentialsAsync, replaceClaudeCredentials, type ClaudeCredentialPorts } from "./claudeCredentials";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-credential-store-"));
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -202,3 +202,14 @@ test.skipIf(process.env.LLV_REQUIRE_NATIVE_CREDENTIALS !== "1")("native disposab
     expect(security(["delete-keychain", keychain]).status).toBe(0);
   }
 }, 60000);
+
+test("a sign-in names what it lacks only when it can be read", () => {
+  const read = (oauth: Record<string, unknown> | undefined) => claudeCredentialGap({ state: "present", source: "file", document: oauth ? { claudeAiOauth: oauth } : {} });
+  const signedIn = document().claudeAiOauth;
+  expect(read(signedIn)).toBeNull();
+  expect(read({ ...signedIn, subscriptionType: null })).toBe("no_subscription");
+  expect(read({ ...signedIn, subscriptionType: "Free" })).toBe("no_subscription");
+  expect(read({ ...signedIn, accessToken: "" })).toBe("signed_out");
+  expect(read(undefined)).toBe("signed_out");
+  for (const state of ["absent", "unknown", "unsafe"] as const) expect(claudeCredentialGap({ state })).toBeNull();
+});

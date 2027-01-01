@@ -1,6 +1,10 @@
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import { AUTO_BALANCE_THRESHOLD, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
+import type { SelectionAccount } from "@/lib/accounts/projectSelection";
 import type { QuotaWindowKey } from "@/lib/types";
+
+/** The catalog's own row; a sign-in that lacks its token or its plan is no successor. */
+type ReseatAccount = { id: string; label: string; spendCredits?: boolean } & Pick<SelectionAccount, "credentialGap">;
 
 /** A healthy successor account for a one-click reseat (issue #97). */
 export interface ReseatTarget {
@@ -21,7 +25,7 @@ export interface ReseatTarget {
 export function chooseReseatTarget(
   currentAccountId: string,
   observations: readonly DurableQuotaObservation[],
-  accounts: readonly { id: string; label: string; spendCredits?: boolean }[],
+  accounts: readonly ReseatAccount[],
   now = Date.now(),
   model?: string | null,
 ): ReseatTarget | null {
@@ -30,7 +34,7 @@ export function chooseReseatTarget(
     if (observation.accountId === currentAccountId) return [];
     const account = byId.get(observation.accountId);
     const label = account?.label;
-    if (label === undefined) return [];
+    if (label === undefined || account?.credentialGap) return [];
     const remaining = effectiveRemaining({
       engine: observation.engine,
       accountId: observation.accountId,
@@ -71,7 +75,7 @@ export type ProjectReseatSelection =
 export function chooseProjectReseatTarget(
   currentAccountId: string,
   observations: readonly DurableQuotaObservation[],
-  accounts: readonly { id: string; label: string; spendCredits?: boolean }[],
+  accounts: readonly ReseatAccount[],
   allowedAccountIds: readonly string[] | null,
   now = Date.now(),
   model?: string | null,

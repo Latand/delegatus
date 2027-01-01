@@ -96,6 +96,18 @@ function parseDocument(text: string, source: "file" | "keychain"): ClaudeCredent
   } catch { return { state: "unknown" }; }
 }
 
+/** What a readable sign-in lacks before Claude Code will work on it: no access
+    token is a signed-out home, and a token without a plan (or on the free one)
+    is an account with no subscription. Null says nothing is known to be missing. */
+export type ClaudeCredentialGap = "signed_out" | "no_subscription";
+export function claudeCredentialGap(read: ClaudeCredentialRead): ClaudeCredentialGap | null {
+  if (read.state !== "present") return null;
+  const oauth = read.document.claudeAiOauth;
+  if (typeof oauth?.accessToken !== "string" || !oauth.accessToken) return "signed_out";
+  const plan = typeof oauth.subscriptionType === "string" ? oauth.subscriptionType.trim().toLowerCase() : "";
+  return !plan || plan === "free" ? "no_subscription" : null;
+}
+
 export function readClaudeCredentials(home: string, ports = productionPorts): ClaudeCredentialRead {
   const fileState = claudeCredentialFileState(home);
   // An unsafe file remains a failed ownership fence even if Keychain works.
