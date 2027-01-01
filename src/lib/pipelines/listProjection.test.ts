@@ -49,10 +49,7 @@ test("local list attempts retain their fields without projecting transcript outp
   attempt.output = "Local transcript output";
   const before = structuredClone(pipeline);
   const compact = pipelineCompactRow(pipeline).stages[0]!.latestAttempt!;
-  expect(compact).toEqual({
-    execution: { requestedRuntime: "local", executionRuntime: "local", reason: null },
-    n: attempt.n, state: attempt.state, verdict: attempt.verdict?.status ?? null,
-  });
+  expect(compact).toEqual({ n: attempt.n, state: attempt.state, verdict: attempt.verdict!.status });
   const listed = pipelineListRow(pipeline).stages[0]!.latestAttempt!;
   expect(listed).not.toHaveProperty("summary");
   expect(listed).not.toHaveProperty("result");
@@ -321,8 +318,107 @@ test.each([true, false])("list and compact reads retain a successful legacy loca
     attempt.cloud = { phase: "failed", environmentId: "asenvcfg_fixture", branch: "pipeline/fixture", headSha: "a".repeat(40),
       deadlineAt: "2026-11-12T00:00:00Z", nextPollAt: "2026-11-12T00:00:00Z", polls: 0, taskId: null, taskUrl: null, model: null,
       error: "registry connect failed", ...(receipt ? { fallback: { at: "2026-11-12T00:00:00Z", reason: "registry connect failed" } } : {}) };
-    const expected = { requestedRuntime: "codex-cloud", executionRuntime: "local-after-cloud-failure", reason: "registry connect failed" };
+    const expected = { requestedRuntime: "codex-cloud", executionRuntime: "local-after-cloud-failure", reason: "registry connect failed" } as const;
     expect(pipelineListRow(row).stages[0]!.latestAttempt).toMatchObject({ verdict: "pass", execution: expected });
-    expect(pipelineCompactRow(row).stages[0]!.latestAttempt).toMatchObject({ verdict: "pass", execution: expected });
+    expect(pipelineCompactRow(row).stages[0]!.latestAttempt).toEqual({ n: attempt.n, state: "passed", verdict: "pass", execution: expected });
+    // Still running locally: the move stays visible and nothing says it runs in the cloud.
+    attempt.state = "running";
+    attempt.verdict = null;
+    expect(pipelineCompactRow(row).stages[0]!.latestAttempt).toEqual({ n: attempt.n, state: "running", verdict: null, execution: expected });
   } finally { setSystemTime(); }
+});
+
+/* A seat reads the compact list on every wake, so a cloud stage's report,
+   runtime and task link stay behind get_pipeline. */
+describe("compact cloud attempts", () => {
+  const AT = "2026-11-16T10:00:00.000Z";
+  const conclusion = "The focused checks passed. ".repeat(60);
+  const taskId = "00000000-0000-0000-0000-000000000000";
+
+  /** Turns the latest attempt of one stage into a settled Cloud attempt. */
+  function toCloud(pipeline: Pipeline, index = 0) {
+    const stage = pipeline.stages[index]!;
+    const attempt = pipeline.runs[index]!.attempts.at(-1)!;
+    stage.runtime = "codex-cloud";
+    Object.assign(attempt, { state: "passed", executionRuntime: "cloud", output: conclusion, completedAt: AT,
+      verdict: { status: "pass", findings: [] },
+      cloud: { phase: "completed", environmentId: "asenvcfg_fixture", branch: "pipeline/fixture", headSha: "a".repeat(40),
+        deadlineAt: AT, nextPollAt: AT, polls: 1, taskId, taskUrl: `codex://threads/${taskId}`, model: "gpt-6.1-sol",
+        accountId: "account-cloud", result: { output: conclusion, verdict: { status: "pass", findings: [] } } } });
+    return { pipeline, stage, attempt };
+  }
+  const cloudLane = () => toCloud(pipelineCorpus(1)[0]!);
+  const compactOf = (pipeline: Pipeline) => pipelineCompactRow(pipeline).stages[0]!.latestAttempt!;
+
+  test("a settled cloud attempt is n, state and verdict, while the board card keeps its conclusion", () => {
+    const { pipeline, attempt } = cloudLane();
+    expect(compactOf(pipeline)).toEqual({ n: attempt.n, state: "passed", verdict: "pass" });
+    expect(pipelineListRow(pipeline).stages[0]!.latestAttempt).toMatchObject({
+      summary: expect.stringContaining("The focused checks passed."), result: expect.any(String),
+      runtime: { model: "gpt-6.1-sol" }, execution: { executionRuntime: "cloud", taskId },
+    });
+  });
+
+  test("a running cloud attempt says where it runs and how its remote turn stands", () => {
+    const { pipeline, attempt } = cloudLane();
+    Object.assign(attempt, { state: "running", verdict: null, output: null, completedAt: null });
+    Object.assign(attempt.cloud!, { phase: "polling", result: undefined, observed: { state: "pending", at: AT } });
+    expect(compactOf(pipeline)).toEqual({ n: attempt.n, state: "running", verdict: null, runsIn: "codex-cloud",
+      remoteTurn: { state: "pending", readAt: AT, limitAt: expect.any(String) } });
+    // A saved diff nobody applied and the stage's own limit are signals too.
+    Object.assign(attempt.cloud!, { limitMinutes: 90, patch: { digest: "b".repeat(64), tree: "c".repeat(40) } });
+    expect(compactOf(pipeline)).toEqual({ n: attempt.n, state: "running", verdict: null, runsIn: "codex-cloud",
+      remoteTurn: { state: "pending", readAt: AT, limitAt: expect.any(String), limitMinutes: 90 }, diffSaved: true });
+    attempt.cloud!.patch!.applied = true;
+    expect(compactOf(pipeline)).not.toHaveProperty("diffSaved");
+  });
+
+  test("an attempt no cloud task was accepted for claims no place it runs in", () => {
+    const { pipeline, stage, attempt } = cloudLane();
+    const cloud = attempt.cloud!;
+    // The definition bound at admission is what names the requested runtime.
+    attempt.definition = { boundAt: AT, runtime: "codex-cloud", stageDigest: "d".repeat(64), prompt: stage.prompt,
+      account: null, role: null, sandbox: null, outputs: null };
+    const base = { n: attempt.n, verdict: null };
+    const execution = { requestedRuntime: "codex-cloud", reason: "environment changed" } as const;
+    // Rejected before any submission.
+    Object.assign(attempt, { state: "failed", verdict: null, output: null, error: "environment changed", cloud: undefined });
+    expect(compactOf(pipeline)).toEqual({ ...base, state: "failed", execution: { ...execution, executionRuntime: "not-executed" } });
+    // Submitted without a receipt.
+    attempt.cloud = { ...cloud, phase: "failed", taskId: null, taskUrl: null, result: undefined, submissionUnresolved: true, error: "environment changed" };
+    expect(compactOf(pipeline)).toEqual({ ...base, state: "failed", execution: { ...execution, executionRuntime: "unknown" } });
+    // Released: the reason is redacted and bounded.
+    const secret = "ghp_" + "a1B2".repeat(9);
+    attempt.cloud.submissionAbandoned = { at: AT, reason: `${secret} ${"checked ".repeat(100)}` };
+    const released = compactOf(pipeline).custodyReleased!;
+    expect(released.at).toBe(AT);
+    expect(released.reason).not.toContain(secret);
+    expect(released.reason!.length).toBeLessThanOrEqual(301);
+  });
+
+  test("a held unsettled result is flagged and not quoted", () => {
+    const { pipeline, attempt } = cloudLane();
+    Object.assign(attempt, { state: "needs_decision", verdict: null, output: null });
+    Object.assign(attempt.cloud!, { phase: "failed", error: "Cloud collection failed. " + "detail ".repeat(100),
+      submissionAbandoned: { at: AT, reason: "released by decision" } });
+    const compact = compactOf(pipeline);
+    expect(compact).toMatchObject({ verdict: null, runsIn: "codex-cloud", resultUnsettled: true,
+      remoteTurn: { state: null }, custodyReleased: { at: AT, reason: "released by decision" },
+      execution: { executionRuntime: "cloud" } });
+    expect(compact.execution!.reason!.length).toBeLessThanOrEqual(201);
+    for (const key of ["summary", "result", "runtime"]) expect(compact).not.toHaveProperty(key);
+    expect(compact.execution).not.toHaveProperty("taskId");
+    expect(compact.execution).not.toHaveProperty("taskUrl");
+    expect(JSON.stringify(compact)).not.toContain("The focused checks passed.");
+  });
+
+  test("12 lanes with several settled cloud stages stay small", () => {
+    const lanes = pipelineCorpus(12, 1).map(pipeline => {
+      pipeline.stages = [0, 1, 0, 1].map((from, index) => ({ ...structuredClone(pipeline.stages[from]!), id: `stage-${index}` }));
+      pipeline.runs = pipeline.stages.map((stage, index) => ({ stageId: stage.id, attempts: structuredClone(pipeline.runs[index % 2]!.attempts) }));
+      pipeline.stages.forEach((_stage, index) => toCloud(pipeline, index));
+      return pipeline;
+    });
+    expect(JSON.stringify(lanes.map(pipelineCompactRow)).length).toBeLessThan(12 * 700);
+  });
 });
