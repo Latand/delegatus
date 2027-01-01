@@ -109,9 +109,12 @@ retries reuse the file. Changing the body changes its digest and file name.
 When file tools are confined to the working tree, use `get_orchestrator`
 with `project` and the exact `seatTextPath` from the message. Concatenate
 each returned `text`, repeating with `byteOffset` set to `nextByteOffset`
-until it is null. Each page ends on a UTF-8 character boundary. These reads
-bypass receipts, check the active seat and epoch before and after the read,
-and accept only a regular file for the project or a recorded predecessor key.
+until it is null. Each page ends on a UTF-8 character boundary. Only the
+designated seat itself may read them: the server attributes it as the project's
+manager, and a deputy of the seat, a predecessor and any other caller are
+refused. These reads bypass receipts, attribute the caller afresh and check
+the active seat and epoch before and after the read, and accept only a regular file for the project or a
+recorded predecessor key.
 
 ## Decisions
 

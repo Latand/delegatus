@@ -10993,15 +10993,19 @@ export function viewerMcpBindings(
         const project = required(args, "project");
         const refused = () => new McpToolRefusal("Seat text is unavailable for this caller, project, path or offset.",
           { code: "seat_text_unavailable", retryable: false });
-        const authorize = () => {
+        /* Its own resolution scope each time: the call-wide one would repeat the
+           first attribution after the read, when the caller may have lost it. */
+        const authorize = () => runWithMcpCallerResolution(() => {
           assertWorkspaceMcpCall(project);
           context?.assertCaller?.();
           const caller = attributionOf(domainDependencies);
-          if (caller.kind !== "agent" || !caller.conversationId || caller.via) throw refused();
+          /* The designated seat is attributed `manager`. So is its live deputy,
+             which `via` tells apart and which reads nothing here. */
+          if (caller.kind !== "manager" || !caller.conversationId || caller.via) throw refused();
           const seat = orchestratorSeatSlotFor(project).active;
           if (seat?.conversationId !== caller.conversationId) throw refused();
           return seat.seatEpoch;
-        };
+        });
         const epoch = authorize();
         const page = await readSeatText(project, args.seatTextPath, args.byteOffset ?? 0).catch(() => null);
         if (authorize() !== epoch || !page) throw refused();
