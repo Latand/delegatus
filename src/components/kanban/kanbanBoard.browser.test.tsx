@@ -8997,6 +8997,37 @@ describe("linked boards M1 settings", () => {
     } finally { await browser.close(); server.stop(); }
   }, 20_000);
 
+  browserTest("Legatus link switches show independent permissions in both languages and themes", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-scratch", "legatus-link-frames");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links": { self: { label: "Machine A", publicUrl: "https://board.example.test", check: { code: "ok", at: "2026-09-28T00:00:00Z" } }, state: "ok", entry: { port: 8897, publishable: true }, keyOn: true },
+      "/api/links/shared": { shared: { v: 1, all: false, projects: [] }, known: [], states: [] },
+      "/api/links/peers": { peers: [{ id: "fixture-peer", label: "Machine B", url: "https://peer.example.test", state: "active", legatus: true }] },
+      "/api/links/grants": { grants: [{ id: "fixture-grant", label: "Machine C", requests: 12, today: 3, sevenDays: 12, lastUsed: null }] },
+      "/api/links/connect": { proposals: [] },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1280, 390]) {
+        const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 900 }, theme, lang, "reduce", width === 390);
+        try {
+          await openEventDialog(page, "delegatus:open-linked-settings");
+          const dialog = page.locator("[data-linked-settings]");
+          const switches = dialog.getByRole("switch");
+          await switches.nth(1).waitFor();
+          expect(await switches.count()).toBe(2);
+          expect(await switches.first().isChecked()).toBe(true);
+          expect(await switches.last().isChecked()).toBe(false);
+          expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+          await switches.last().scrollIntoViewIfNeeded();
+          if (width === 1280) await page.screenshot({ path: path.join(out, `${lang}-${theme}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 120_000);
+
   browserTest("pairing and shared projects fit at desktop and 390 px", async () => {
     const out = path.resolve(".artifacts/linked-boards-m1");
     fs.mkdirSync(out, { recursive: true });
@@ -9072,6 +9103,122 @@ describe("one-click linking", () => {
     return [...range.getClientRects()].filter((box) => box.width > 0 && (box.left < -0.5 || box.right > innerWidth + 0.5 || box.top < bounds.top - 0.5 || box.bottom > Math.min(bounds.bottom, innerHeight) + 0.5))
       .map((box) => `${Math.round(box.left)},${Math.round(box.top)},${Math.round(box.right)},${Math.round(box.bottom)}`);
   }, selector);
+
+  for (const reverse of [false, true]) browserTest(reverse ? "custom home port keeps guidance on the server" : "automatic review contains keyboard focus and returns it to the composer", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links/connect": (req: Request) => Response.json(reverse ? { acceptHere: new URL(req.url).origin }
+        : { preview: { id: "local", here: "Home", name: "Work", origin: waiting.url, match: waiting.match, known: true, visible: Array.from({ length: 240 }, (_, n) => "Studio project " + n) } }),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const { context, page } = await openFixture(browser, server.base + "?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview",
+        { width: 1440, height: 844 }, "dark", "en", "reduce");
+      try {
+        await page.click('[data-rail-project="harbor"]');
+        await page.locator('[data-id="task:fleet-webhook"] [data-stage="reviewer"]').first().click();
+        const field = page.locator("[data-kanban-reader] textarea:visible").first();
+        await field.waitFor({ timeout: 8000 });
+        await field.focus();
+        const original = page.url();
+        const draft = await field.inputValue();
+        const missing = Promise.withResolvers<void>();
+        await page.route("http://127.0.0.1:8898/**", async route => { await route.abort("connectionrefused"); missing.resolve(); });
+        await page.waitForFunction(() => (window as unknown as { evidence: { presence: { focusedPath?: string }[] } }).evidence.presence.at(-1)?.focusedPath, undefined, { timeout: 8000 });
+        await page.evaluate(() => {
+          const path = (window as unknown as { evidence: { presence: { focusedPath?: string }[] } }).evidence.presence.at(-1)?.focusedPath;
+          window.dispatchEvent(new CustomEvent("delegatus:link-result", { detail: { ticket: "prepared", path } }));
+        });
+        if (reverse) {
+          await missing.promise;
+          await page.locator('[data-linked-settings] [role="alert"]').waitFor({ timeout: 5000 });
+          expect(page.url()).toBe(original);
+          expect(await page.locator("[data-linked-settings]").innerText()).toContain("Ask in Delegatus on the home computer");
+          await page.screenshot({ path: path.join(out, "custom-port-1440-dark-en.png") });
+        } else {
+          await page.locator("[data-link-allow]").waitFor({ timeout: 5000 });
+          const inside = () => page.evaluate(() => !!document.activeElement?.closest("[data-linked-settings]"));
+          expect(await inside()).toBe(true);
+          const list = page.locator("[data-link-visible] li");
+          expect(await list.count()).toBe(240);
+          await list.last().scrollIntoViewIfNeeded();
+          expect(await cut(page, "[data-link-visible] li:last-child")).toEqual([]);
+          await page.keyboard.type("review");
+          await field.evaluate(node => node.focus());
+          for (const key of ["Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
+            await page.keyboard.press(key);
+            expect(await inside()).toBe(true);
+          }
+          expect(await field.inputValue()).toBe(draft);
+          await page.keyboard.press("Escape");
+          await page.locator("[data-linked-settings]").waitFor({ state: "detached", timeout: 5000 });
+          expect(await field.evaluate(node => node === document.activeElement)).toBe(true);
+        }
+      } finally { await context.close(); }
+    } finally { await browser.close(); server.stop(); }
+  }, 60_000);
+
+  browserTest("two owner presses cross origins in the same tab without fields", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const keyFile = path.join(os.tmpdir(), "fixture.key"), cert = path.join(os.tmpdir(), "fixture.crt");
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", keyFile, "-out", cert, "-subj", "/CN=localhost"], { stdio: "ignore" });
+    const here = "Home workstation · Design studio · Main editing desk upstairs · Personal computer";
+    const hereProjects = ["Harbor Web", "Studio Notes", "Design System", "Release Tools"];
+    const thereProjects = ["Harbor Web", "Release Tools", "Analytics"];
+    const name = "Build server · Research group · Shared projects and automated checks · Europe";
+    const peer = "Project server · Engineering workspace · Release builds and integration tests";
+    const calls: string[] = [];
+    const other = await serveEvidenceFixture(out, undefined, {
+      "/api/links/authorize": async (req: Request) => {
+        const post = req.method === "POST";
+        calls.push(post ? (await req.json()).decision : new URL(req.url).searchParams.get("request")!);
+        return Response.json({ id: request, state: post ? "approved" : "pending", peer: here, requestedName: name, peerId: "5f0c2a91",
+          match: waiting.match, expiresAt: waiting.expiresAt, here: { label: peer, url: null }, projects: [], visible: thereProjects, legatus: true, refusal: null });
+      },
+    }, { tls: { site: "projects.example.test", key: fs.readFileSync(keyFile, "utf8"), cert: fs.readFileSync(cert, "utf8") } });
+    const origin = new URL(other.base).origin, confirmUrl = other.base + "links/authorize?request=" + request;
+    const home = await serveEvidenceFixture(out, undefined, {
+      "/api/links/connect": async (req: Request) => {
+        const body = await req.json();
+        calls.push(body.action === "allow" && body.legatus !== true ? "missing-choice" : body.action);
+        return Response.json(body.action === "preview" ? { preview: { id: "local", here, name, origin, match: waiting.match, visible: hereProjects, known: false } }
+          : { proposal: { ...waiting, projects: [], url: origin, confirmUrl } });
+      },
+    });
+    const browser = await chromium.launch({ ...LAUNCH, args: [...LAUNCH.args!, "--ignore-certificate-errors", "--host-resolver-rules=MAP projects.example.test 127.0.0.1"] });
+    try {
+      for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        calls.length = 0;
+        const { context, page, pageErrors } = await openFixture(browser, home.base + "#link=" + encodeURIComponent(origin), { width, height: 844 }, theme, lang, "reduce", width === 390);
+        try {
+          const snap = async (side: string, button: string, labels: string[]) => {
+            await page.locator(button).waitFor({ timeout: 10000 });
+            const selector = side === "home" ? "[data-linked-settings]" : "[data-link-authorize]";
+            const content = page.locator(selector);
+            for (const label of labels) expect(await content.innerText()).toContain(label);
+            expect(await content.locator('input:not([type="checkbox"])').count()).toBe(0);
+            expect(await content.locator("[data-link-visible] li").allTextContents()).toEqual(side === "home" ? hereProjects : thereProjects);
+            if (side === "home") expect(await content.locator('input[type="checkbox"]').isChecked()).toBe(true);
+            expect(await cut(page, selector)).toEqual([]);
+            expect(context.pages()).toHaveLength(1);
+            await page.screenshot({ path: path.join(out, `${side}-${width}-${theme}-${lang}.png`) });
+            await page.locator(button).click();
+          };
+          await snap("home", "[data-link-allow]", [here, name, origin, waiting.match]);
+          await page.waitForURL(confirmUrl);
+          const compared = page.locator("[data-link-name-comparison] dd");
+          await compared.first().waitFor({ timeout: 5000 });
+          const [left, right] = await compared.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+          expect(left.right).toBeLessThanOrEqual(right.left);
+          expect(left.top).toBe(right.top);
+          await snap("server", "[data-link-authorize-link]", [peer, here, name, waiting.match]);
+          await page.locator('[data-link-authorize-state="approved"]').waitFor();
+          expect(calls).toEqual(["preview", "allow", request, "link"]);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); home.stop(); other.stop(); }
+  }, 180_000);
 
   browserTest("the dialog, its proxy fix, the wait and the confirmation read whole at three widths in both languages and themes", async () => {
     fs.mkdirSync(out, { recursive: true });

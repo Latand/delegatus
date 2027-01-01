@@ -140,6 +140,7 @@ function selection(ids: string[]) {
  * that row. Keeping the provider mounted preserves the open message body. */
 export const MessageDeliveryPresentation = createContext<{
   state: OperatorMessageState["state"];
+  redirect?: string;
   controls: (text: string, at: number | null) => ReactNode;
   local: boolean;
   sender: MessageSender | null;
@@ -174,6 +175,7 @@ interface MessageWatch {
   value: OperatorMessageState;
   pending?: symbol;
   retries?: number;
+  recheckAt?: number;
   listeners: Set<() => void>;
 }
 
@@ -184,13 +186,18 @@ const watched = new Map<string, MessageWatch>();
 // revision change (adoption, a receipt, an operation id) re-reads the message;
 // until that answer arrives the row keeps what the server said last, never an
 // unknown the server did not report. Bounded, oldest answer evicted first.
-const answered = new Map<string, OperatorMessageState>();
+const answered = new Map<string, Pick<MessageWatch, "operationId" | "value">>();
 const ANSWERED_LIMIT = 512;
 const answerKey = (conversation: string, key: string) => JSON.stringify([conversation, key]);
+function lastAnswer(conversation: string, key: string, operationId?: string) {
+  const prior = answered.get(answerKey(conversation, key));
+  // Adoption can leave just the submission key. An explicit operation must match.
+  return prior && (!operationId || prior.operationId === operationId) ? prior.value : unconfirmed;
+}
 function remember(row: MessageWatch) {
   const id = answerKey(row.conversation, row.key);
   answered.delete(id);
-  answered.set(id, row.value);
+  answered.set(id, { operationId: row.operationId, value: row.value });
   if (answered.size > ANSWERED_LIMIT) answered.delete(answered.keys().next().value!);
 }
 const queued = new Set<MessageWatch>();
@@ -200,7 +207,8 @@ function queryMessages(rows: MessageWatch[], poll = false) {
   for (const row of rows) {
     // A slow response can span two ticks. Only an explicit refresh may
     // supersede it, otherwise every tick could discard the previous answer.
-    if (!row.listeners.size || poll && (row.pending || row.value.state !== "accepted")) continue;
+    const recheck = row.value.state === "unknown" && row.operationId && Date.now() >= (row.recheckAt ?? Infinity);
+    if (!row.listeners.size || poll && (row.pending || (row.value.state !== "accepted" && !recheck))) continue;
     const group = JSON.stringify([row.conversation, !!row.operationId]);
     const batch = conversations.get(group) ?? [];
     batch.push(row);
@@ -244,9 +252,11 @@ function queryMessages(rows: MessageWatch[], poll = false) {
           }
           if (matches.length) row.retries = 0;
           if (!matches.length && row.value.state === "confirmed") continue;
+          const wasAccepted = row.value.state === "accepted";
+          row.recheckAt = Date.now() + 30_000;
           row.value = matches.length === 1 ? parseOperatorState(matches[0]) : unconfirmed;
           remember(row);
-          if (poll && matches.length === 1 && row.value.state === "unknown") closed.push(row);
+          if (poll && wasAccepted && matches.length === 1 && row.value.state === "unknown") closed.push(row);
           for (const listener of row.listeners) listener();
         }
         if (closed.length) queryMessages(closed);
@@ -266,7 +276,7 @@ export function useOperatorMessage(conversation: string | undefined, key: string
       subscribe(listener: () => void) {
         if (!conversation || !key || typeof document === "undefined") return () => {};
         const row = watched.get(identity)
-          ?? { conversation, key, operationId, listeners: new Set<() => void>(), value: answered.get(answerKey(conversation, key)) ?? unconfirmed };
+          ?? { conversation, key, operationId, listeners: new Set<() => void>(), value: lastAnswer(conversation, key, operationId) };
         row.listeners.add(listener);
         watched.set(identity, row);
         if (!messageTimer) {
@@ -311,7 +321,7 @@ export function useOperatorMessage(conversation: string | undefined, key: string
         if (row) queryMessages([row]);
       },
       read: () => watched.get(identity)?.value
-        ?? (conversation && key ? answered.get(answerKey(conversation, key)) : undefined) ?? unconfirmed,
+        ?? (conversation && key ? lastAnswer(conversation, key, operationId) : undefined) ?? unconfirmed,
     };
   }, [conversation, key, revision, operationId]);
   return { delivery: useSyncExternalStore(selection.subscribe, selection.read, () => unconfirmed), check: selection.check, stillWaiting: selection.stillWaiting };

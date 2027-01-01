@@ -57,6 +57,20 @@ export function backgroundPublicOrigin(): string | null {
   } catch { return null; }
 }
 
+/** Only locally configured origins can be probed by the agent. The phone
+ * entry may contain sign-in data. Discard it before probing or reporting. */
+export function localLinkOrigins() {
+  const origins = new Set<string>();
+  for (const raw of [configuredPublicOrigin()?.origin, readSelf()?.publicUrl, process.env.LLV_TS_URL]) {
+    if (!raw) continue;
+    try {
+      const url = new URL(raw);
+      if (url.protocol === "https:" && !url.username && !url.password) origins.add(url.origin);
+    } catch { /* an invalid setting offers no route */ }
+  }
+  return [...origins];
+}
+
 /** Mint the local identity for an outbound pair without publishing an address. */
 export function ensureSelf(): LinkSelf | null {
   const existing = readSelf();
