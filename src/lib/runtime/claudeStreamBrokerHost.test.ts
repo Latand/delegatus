@@ -10966,6 +10966,77 @@ describe("native evidence with admission contained", () => {
       await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
+  test.each(["drain", "exit", "lost claim"])("notification handoff keeps the original write fence (%s)", async cut => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-handoff-"));
+    const { host, child, ledger } = await openNative(directory, options => { options.nativeQueuedSend = true; });
+    const entry = { id: "followup", text: "fixture followup" };
+    try {
+      child.emitJson({ type: "assistant", session_id: sessionId, message: { id: "notification", role: "assistant",
+        content: [{ type: "text", text: "working" }] } });
+      await until(() => !!host.agentControlState().turnId);
+      const turnId = host.agentControlState().turnId;
+      expect(turnId).toStartWith("claude-background:");
+      const receipt = host.send(entry).catch(error => error);
+      const input = await child.userFrameWritten;
+      let captures = 0;
+      let current = true;
+      host.setWriterFence(() => current);
+      host.setTerminationCapture(async () => { captures++; current = cut !== "lost claim"; return true; });
+      const stop = host.release();
+      if (cut !== "lost claim") {
+        await until(() => child.inputs.length === 2);
+        expect(child.signals).toEqual([]);
+        expect(child.inputs[1]).toMatchObject({ type: "control_request", request: { subtype: "interrupt" } });
+        child.emitJson({ type: "control_response", response: { subtype: "success", request_id: child.inputs[1]!.request_id } });
+        if (cut === "drain") {
+          child.emitJson({ type: "result", session_id: sessionId, uuid: resultUuid(81), subtype: "interrupted" });
+          result(child, [input.uuid], 82);
+        } else child.emit("close", 0, null);
+      }
+      await stop;
+      expect(users(child)).toHaveLength(1);
+      expect(captures).toBe(cut === "drain" ? 2 : 1);
+      if (cut === "lost claim") expect(child.inputs).toHaveLength(1);
+      if (cut === "drain") expect(await receipt).toMatchObject({ turnId: entry.id });
+      else expect(await receipt).toBeInstanceOf(Error);
+      expect(ledger.load(sessionId)[0]?.delivered).toBe(cut === "drain");
+      const next = await openNative(directory);
+      try {
+        if (cut === "drain") expect(await next.host.send(entry)).toMatchObject({ turnId: entry.id });
+        else await expect(next.host.send(entry)).rejects.toThrow("uncertain");
+        expect(users(next.child)).toHaveLength(0);
+      } finally { await next.host.release(); }
+    } finally { await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  test("notification handoff respects a read while its echo is still syncing", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-handoff-"));
+    const { host, child, ledger } = await openNative(directory, options => { options.nativeQueuedSend = true; });
+    const syncing = barrier(), resume = barrier(), captured = barrier();
+    const consume = ledger.recordNativeConsumed.bind(ledger);
+    ledger.recordNativeConsumed = async (...args) => { syncing.release(); await resume.held; return consume(...args); };
+    try {
+      child.emitJson({ type: "assistant", session_id: sessionId, message: { id: "notification", role: "assistant",
+        content: [{ type: "text", text: "working" }] } });
+      await until(() => !!host.agentControlState().turnId);
+      const turnId = host.agentControlState().turnId;
+      const receipt = host.send({ id: "followup", text: "fixture followup" }).catch(error => error);
+      const input = await child.userFrameWritten;
+      echo(child, input);
+      await syncing.held;
+      host.setTerminationCapture(async () => { captured.release(); return true; });
+      const stop = host.release();
+      await captured.held;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      result(child, [input.uuid], 83);
+      resume.release();
+      await stop;
+      expect(child.inputs).toHaveLength(1);
+      expect(await receipt).toMatchObject({ turnId });
+      expect(ledger.load(sessionId)[0]?.delivered).toBe(true);
+    } finally { resume.release(); await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
   test("native results received at process close require the original writer claim", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-close-claim-"));
     let current = true, alive = true;
