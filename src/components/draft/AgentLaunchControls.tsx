@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
+import { startLaunchRead } from "@/components/draft/launchRead";
 import { accountWeeklyLeft, WeeklyMeter, weeklyLeftAria, weeklyLeftHint } from "@/components/accountWeekly";
 import { ultraRowOf, useCodexTierOffer } from "@/components/codexTierOffer";
 import { ReasoningControls, type SpeedChoice } from "@/components/ReasoningControls";
@@ -130,27 +131,23 @@ export const CATALOG_REFRESH_EVENT = "llv:launch-accounts-refresh";
 /** The stored-account catalog for both engines; null until `/api/accounts`
     answers, and null forever if it never does (the selector simply stays out
     of the way, exactly as the board draft has always behaved). */
-export function useLaunchAccountCatalog(): LaunchAccountCatalog | null {
+export function useLaunchAccountCatalog(enabled = true): LaunchAccountCatalog | null {
   const withheld = useOwnerReadsWithheld();
   const [catalog, setCatalog] = useState<LaunchAccountCatalog | null>(null);
   useEffect(() => {
-    if (withheld) return;
-    let cancelled = false;
-    const read = () => {
-      void fetch("/api/accounts")
-        .then(async (res) => {
-          if (!res.ok || cancelled) return;
-          setCatalog(launchAccountCatalogOf(await res.json()));
-        })
-        .catch(() => {});
-    };
-    read();
-    window.addEventListener(CATALOG_REFRESH_EVENT, read);
+    if (!enabled || withheld) return;
+    const reader = startLaunchRead(async signal => {
+      const response = await fetch("/api/accounts", { signal });
+      if (response.ok) return launchAccountCatalogOf(await response.json());
+    }, answer => {
+      if (answer) setCatalog(answer);
+    });
+    window.addEventListener(CATALOG_REFRESH_EVENT, reader.refresh);
     return () => {
-      cancelled = true;
-      window.removeEventListener(CATALOG_REFRESH_EVENT, read);
+      reader.stop();
+      window.removeEventListener(CATALOG_REFRESH_EVENT, reader.refresh);
     };
-  }, [withheld]);
+  }, [enabled, withheld]);
   return withheld ? null : catalog;
 }
 
@@ -187,18 +184,24 @@ const SIGNED_OUT_RECHECK_MS = 4_000;
  */
 export function useLaunchReadiness(draft: AgentLaunchDraft): LaunchReadiness {
   const readiness = launchReadiness(draft);
-  const blocked = readiness.kind === "signed-out";
+  useLaunchRecheck(readiness.kind === "signed-out");
+  return readiness;
+}
+
+export function useLaunchRecheck(blocked: boolean, refreshPolicy?: () => void): void {
   useEffect(() => {
     if (!blocked) return;
-    const refresh = () => window.dispatchEvent(new Event(CATALOG_REFRESH_EVENT));
+    const refresh = () => {
+      refreshPolicy?.();
+      window.dispatchEvent(new Event(CATALOG_REFRESH_EVENT));
+    };
     const timer = window.setInterval(refresh, SIGNED_OUT_RECHECK_MS);
     window.addEventListener("focus", refresh);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [blocked]);
-  return readiness;
+  }, [blocked, refreshPolicy]);
 }
 
 /** Where a host keeps the draft between mounts. Absent: memory only. */
@@ -219,6 +222,12 @@ export interface AgentLaunchDraft {
   catalog: LaunchAccountCatalog | null;
   accounts: LaunchAccountOption[];
   activeAccountId: string;
+  allowedAccounts?: ReadonlySet<string>;
+  outsideAccountId?: string;
+  accountMissing?: boolean;
+  refreshPolicy?(): void;
+  accountPending?: boolean;
+  pickAccount?(id: string): void;
   setEngine(engine: LaunchEngine): void;
   setModel(model: string): void;
   setEffort(effort: string): void;
@@ -251,7 +260,7 @@ export function useAgentLaunchDraft(options: {
   const { storage, onEngineChange } = options;
   const read = (name: string) => storage?.read(name) ?? "";
   const write = (name: string, value: string) => storage?.write(name, value);
-  const fetched = useLaunchAccountCatalog();
+  const fetched = useLaunchAccountCatalog(options.catalog === undefined);
   const catalog = options.catalog !== undefined ? options.catalog : fetched;
 
   const [engine, setEngineState] = useState<LaunchEngine>(() => {
@@ -412,7 +421,9 @@ export function LaunchAccountSelect({
   className?: string;
 }) {
   const { t } = useLocale();
-  const phone = useIsMobile();
+  const mobile = useIsMobile();
+  // Keep the entire outside-project warning visible on narrow screens.
+  const scrollRow = mobile && !draft.allowedAccounts;
   /* The readings come from the one accounts store the footer reads; Copilot has none there, so no bar. */
   const readings = useEngineAccounts(draft.engine === "codex" ? "codex" : "claude", !useOwnerReadsWithheld()).accounts;
   const [now] = useState(() => Date.now() / 1000);
@@ -433,30 +444,30 @@ export function LaunchAccountSelect({
 
   const measureEdges = useCallback(() => {
     const row = rowRef.current;
-    if (!row || !phone) { setEdges((value) => (value.start || value.end ? { start: false, end: false } : value)); return; }
+    if (!row || !scrollRow) { setEdges((value) => (value.start || value.end ? { start: false, end: false } : value)); return; }
     const start = row.scrollLeft > 1;
     const end = row.scrollLeft + row.clientWidth < row.scrollWidth - 1;
     setEdges((value) => (value.start === start && value.end === end ? value : { start, end }));
-  }, [phone]);
+  }, [scrollRow]);
 
   /* The chosen chip is in sight when the row first shows, whenever the engine changes and whenever the readings widen the chips. */
   useLayoutEffect(() => {
     const row = rowRef.current;
     const chip = chipRefs.current.get(selected);
-    if (phone && row && chip) {
+    if (scrollRow && row && chip) {
       const box = row.getBoundingClientRect();
       const rect = chip.getBoundingClientRect();
       row.scrollLeft = revealScrollLeft({ left: box.left, width: box.width, scrollLeft: row.scrollLeft }, { left: rect.left, width: rect.width });
     }
     measureEdges();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- revealed on the engine, on the catalog's arrival and on the readings', not on every pick
-  }, [draft.engine, count, phone, meterSignature]);
+  }, [draft.engine, count, scrollRow, meterSignature]);
 
   useEffect(() => {
-    if (!phone) return;
+    if (!scrollRow) return;
     window.addEventListener("resize", measureEdges);
     return () => window.removeEventListener("resize", measureEdges);
-  }, [phone, measureEdges]);
+  }, [scrollRow, measureEdges]);
 
   useEffect(() => () => { if (press.current) window.clearTimeout(press.current.timer); }, []);
 
@@ -466,9 +477,10 @@ export function LaunchAccountSelect({
     const weekly = draft.engine === "copilot" ? null : accountWeeklyLeft(readings.find((entry) => entry.id === account.id)?.limits, now, tint);
     const pickable = account.authPresent && !account.signedOut;
     const active = account.id === draft.activeAccountId;
-    const name = [account.label, active ? t("accounts.active") : null, account.signedOut ? t("kanban.account.tagSignedOut") : null, weekly ? weeklyLeftAria(t, weekly) : null].filter(Boolean).join(" · ");
-    const title = [account.label, active ? t("accounts.active") : null, account.signedOut ? t("kanban.account.tagSignedOut") : null, weekly ? weeklyLeftHint(t, weekly, now) : null].filter(Boolean).join(" · ");
-    return { account, weekly, pickable, active, name, title };
+    const outside = draft.allowedAccounts && !draft.allowedAccounts.has(account.id) ? t("kanban.account.tagOutside") : null;
+    const name = [account.label, outside, active ? t("accounts.active") : null, account.signedOut ? t("kanban.account.tagSignedOut") : null, weekly ? weeklyLeftAria(t, weekly) : null].filter(Boolean).join(" · ");
+    const title = [account.label, outside, active ? t("accounts.active") : null, account.signedOut ? t("kanban.account.tagSignedOut") : null, weekly ? weeklyLeftHint(t, weekly, now) : null].filter(Boolean).join(" · ");
+    return { account, weekly, pickable, active, name, title, outside };
   });
   const tabStop = chips.some((chip) => chip.account.id === focusId) ? focusId : chips.some((chip) => chip.account.id === selected) ? selected : chips[0]!.account.id;
 
@@ -476,7 +488,7 @@ export function LaunchAccountSelect({
     const chip = chips.find((entry) => entry.account.id === id);
     if (!chip?.pickable || disabled) return;
     setHint(null);
-    draft.setAccountId(id);
+    (draft.pickAccount ?? draft.setAccountId)(id);
   };
   const moveFocus = (index: number) => {
     const chip = chips[(index + chips.length) % chips.length]!;
@@ -494,7 +506,7 @@ export function LaunchAccountSelect({
       default: break;
     }
   };
-  const size = phone ? "min-h-11 px-2.5 text-body" : roomy ? "min-h-8 px-2 text-ui" : "min-h-7 px-1.5 text-ui";
+  const size = mobile ? "min-h-11 px-2.5 text-body" : roomy ? "min-h-8 px-2 text-ui" : "min-h-7 px-1.5 text-ui";
 
   return (
     <div className={`flex min-w-0 flex-col gap-1 ${className ?? ""}`} data-launch-account-chips>
@@ -504,13 +516,13 @@ export function LaunchAccountSelect({
         aria-label={t("draft.accountAria", { engine: launchEngineLabel(draft.engine) })}
         aria-disabled={disabled || undefined}
         onKeyDown={onKeyDown}
-        onScroll={phone ? measureEdges : undefined}
+        onScroll={scrollRow ? measureEdges : undefined}
         onPointerDown={() => setHint(null)}
-        data-launch-account-row={phone ? "scroll" : "wrap"}
-        style={phone ? edgeFade(edges.start, edges.end) : undefined}
-        className={`flex min-w-0 items-center gap-1 ${phone ? "overflow-x-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "flex-wrap"}`}
+        data-launch-account-row={scrollRow ? "scroll" : "wrap"}
+        style={scrollRow ? edgeFade(edges.start, edges.end) : undefined}
+        className={`flex min-w-0 items-center gap-1 ${scrollRow ? "overflow-x-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "flex-wrap"}`}
       >
-        {chips.map(({ account, weekly, pickable, active, name, title }) => {
+        {chips.map(({ account, weekly, pickable, active, name, title, outside }) => {
           const chosen = account.id === selected;
           return (
             <button
@@ -548,6 +560,7 @@ export function LaunchAccountSelect({
               {active ? <span aria-hidden data-launch-account-active className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" /> : null}
               {/* The whole name: one that is wider than the row breaks between words onto a second line inside the chip. */}
               <span data-launch-account-label="" className={`min-w-0 whitespace-normal break-words py-0.5 leading-tight ${chosen ? "font-semibold text-primary" : pickable ? "font-medium text-secondary" : "text-muted"}`}>{account.label}</span>
+              {outside ? <span className="whitespace-normal text-caption font-semibold text-warning">{outside}</span> : null}
               {account.signedOut ? (
                 <span className="shrink-0 text-caption font-semibold text-warning" data-launch-account-signed-out>{t("kanban.account.tagSignedOut")}</span>
               ) : null}

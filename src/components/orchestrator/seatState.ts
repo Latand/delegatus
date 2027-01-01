@@ -6,7 +6,7 @@ import type { Locale, MessageKey, TFunction } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
-import { currentSeatFailure, type SeatFailureRecord, type SeatHostObservation } from "@/lib/orchestrator/seatFailure";
+import { currentSeatFailure, NO_PROJECT_ACCOUNT, type SeatFailureRecord, type SeatHostObservation } from "@/lib/orchestrator/seatFailure";
 import { parseSeatDeputyViews, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
 import { parseSeatRecoveryAlarmView, type SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import type { SeatRefs } from "@/lib/tasks/groupHide";
@@ -1207,6 +1207,7 @@ export function seatFailureCauseOf(error: string): SeatFailureCause | null {
 /** The sentence and the instruction for a known cause; null leaves the caller
     on the recorded text and its own hint. */
 export function seatFailureCopy(error: string, retry: "fresh" | "same"): { text: MessageKey; hint: MessageKey } | null {
+  if (error === NO_PROJECT_ACCOUNT) return { text: "orchPanel.noAccount", hint: "orchPanel.failureRetryHint" };
   const cause = seatFailureCauseOf(error);
   if (cause === "store-busy") {
     return { text: "orchPanel.failureStoreBusy", hint: retry === "same" ? "orchPanel.failureRetrySameHint" : "orchPanel.failureRetryHint" };

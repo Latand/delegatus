@@ -61,7 +61,7 @@ import { POST as pipelinesPOST } from "@/app/api/pipelines/route";
 import { POST as preflightPOST } from "@/app/api/pipelines/preflight/route";
 import * as scanCache from "@/lib/scanner/scanCache";
 import { GET as conversationsGET } from "@/app/api/conversations/route";
-import { GET as filesGET } from "@/app/api/files/route";
+import { GET as filesGET, HEAD as filesHEAD } from "@/app/api/files/route";
 import { memberFiles } from "@/app/api/files/memberFiles";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "@/app/api/files/projectionQueue";
 import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
@@ -1440,6 +1440,17 @@ describe("a cold pinned board scope the projection queue refuses", () => {
       setWorkspacesForTests(null);
     }
   }, 60_000);
+
+  test("files refusals mark hidden and missing targets identically for board and chat", async () => {
+    const read = async (response: Response) => {
+      expect(response.status).toBe(403);
+      expect(response.headers.get("x-llv-workspace-error")).toBe("workspace_forbidden");
+      return { headers: [...response.headers], body: await response.text() };
+    };
+    const board = async (project: string) => read(await filesHEAD(request(`/api/files?project=${project}`, member, "HEAD")));
+    expect(await board("repo-beta")).toEqual(await board("repo-missing"));
+    expect(await read(await filesGET(pinned(foreignId, member)))).toEqual(await read(await filesGET(pinned("conversation_missing", member))));
+  });
 
   test("a foreign conversation is refused before the queue is touched", async () => {
     const before = queue.diagnostics();

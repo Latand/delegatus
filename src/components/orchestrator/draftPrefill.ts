@@ -164,7 +164,7 @@ export function seatDraftReadiness(kind: string): SeatDraftReadiness {
  */
 export function usePendingSeatConfirm(
   project: string,
-  launch: Pick<AgentLaunchDraft, "engine" | "model" | "effort" | "catalog" | "launchAccountId" | "setAccountId">,
+  launch: Pick<AgentLaunchDraft, "engine" | "model" | "effort" | "catalog" | "accountPending" | "launchAccountId" | "setAccountId">,
   seat: SeatDraftReadiness,
   confirm: () => void,
   now: () => number = Date.now,
@@ -181,7 +181,7 @@ export function usePendingSeatConfirm(
       held.current = null;
       return;
     }
-    if (read === "waiting" || !draft.catalog) return;
+    if (read === "waiting" || draft.accountPending || !draft.catalog) return;
     const wanted = pending.launch;
     const section = draft.catalog[wanted.engine];
     if (wanted.account) {

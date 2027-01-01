@@ -4,6 +4,7 @@ import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
+import { launchReadClock } from "@/components/draft/launchReads.fixture";
 import { setLocale } from "@/lib/i18n";
 
 import { DraftAgentPane, setDraftCwd } from "./DraftAgentPane";
@@ -325,6 +326,7 @@ for (const locale of ["en", "uk"] as const) {
     const requests: unknown[] = [];
     const listen = (event: Event) => requests.push((event as CustomEvent).detail);
     window.addEventListener("llv:open-accounts", listen);
+    const clock = launchReadClock();
     try {
       const host = mount("signed-out-draft");
       await settle();
@@ -343,13 +345,21 @@ for (const locale of ["en", "uk"] as const) {
 
       /* The sign-in lands; the next catalog read lifts the block. */
       signedIn = true;
+      clock.slow();
       flushSync(() => window.dispatchEvent(new dom.Event("focus") as unknown as Event));
       await settle();
+      clock.advance(4000);
+      await settle();
+      expect(clock.timers.size).toBe(1);
+      clock.advance(1000);
+      await settle();
+      expect(clock.timers.size).toBe(0);
       expect(host.querySelector('[data-testid="composer-send-blocked"]')).toBeNull();
       await launch(host, "Add a delete command");
       expect(posts).toHaveLength(1);
       expect(posts[0]!.accountId).toBe("default");
     } finally {
+      clock.restore();
       window.removeEventListener("llv:open-accounts", listen);
     }
   });
