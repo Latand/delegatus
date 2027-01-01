@@ -109,7 +109,7 @@ test.skipIf(process.platform !== "linux")("a recorded runtime host with relay st
     const socket = path.join(state, "runtime-host-fixture.sock");
     // Longer than the 10 s an installation without relay state allows.
     const child = spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => setTimeout(() => process.exit(0), 11_000)); setInterval(() => {}, 1000); console.log("ready")'],
-      { env: { PATH: process.env.PATH, LLV_RUNTIME_HOST_SOCKET: socket }, stdio: ["ignore", "pipe", "ignore"] });
+      { env: { ...process.env, LLV_RUNTIME_HOST_SOCKET: socket }, stdio: ["ignore", "pipe", "ignore"] });
     children.push(child);
     const exited = new Promise(resolve => child.once("exit", (code, signal) => resolve({ code, signal })));
     await new Promise(resolve => child.stdout!.once("data", resolve));
