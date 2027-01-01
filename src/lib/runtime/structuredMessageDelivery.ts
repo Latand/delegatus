@@ -801,7 +801,7 @@ async function holdDuringRuntimeSynchronization(
         refs,
         contentDigest,
         commandInput(request, conversation.engine),
-        { recoveryIntent: allowReclaimed ? "reclaimed-host" : null, admissionGuard: request.admissionGuard,
+        { recoveryIntent: allowReclaimed ? "reclaimed-host" : null, admissionGuard: request.admissionGuard, stagedLaunchId: request.launchId,
           ...(needsAccountReseat ? { reseatToActiveAccount: { launchId: request.launchId } } : {}) },
         request.admissionGuardAsync,
       );
@@ -1971,7 +1971,7 @@ export async function enqueueStructuredMessage(
         refs,
         content.contentDigest,
         commandInput(request, conversation.engine),
-        { admissionGuard: request.admissionGuard,
+        { admissionGuard: request.admissionGuard, stagedLaunchId: request.launchId,
           // The orphan can exit before the recovery call or the first drain.
           // Commit ownership of this resume with the message itself.
           recoveryIntent: recovering && request.kind !== "inject" ? "reclaimed-host" : null,

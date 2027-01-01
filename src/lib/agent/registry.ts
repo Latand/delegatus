@@ -32,7 +32,7 @@ import path from "node:path";
 import { isDeepStrictEqual, types } from "node:util";
 
 import { statePath } from "@/lib/configDir";
-import { stagedLaunchRecovery } from "@/lib/runtime/stagedRecovery";
+import { STAGED_RECOVERY_PREFIX, stagedLaunchRecovery } from "@/lib/runtime/stagedRecovery";
 import { deepFreeze } from "@/lib/deepFreeze";
 import { assertNotOperatorStateUnderTest, assertStateStartupMutation, mayRunStateStartupMutation, MCP_PROBE_READ_ONLY_ENV } from "@/lib/stateOwnership";
 import { hotStateWriterRevision, withHotStateAuthorityAttempt } from "@/lib/state/hotStateAuthority";
@@ -14913,6 +14913,7 @@ export class AgentRegistry {
     admission: {
       recoveryIntent?: HeldDelivery["recoveryIntent"];
       admissionGuard?: () => void;
+      stagedLaunchId?: string;
       reseatToActiveAccount?: { launchId?: string | null };
     } = {},
   ): HeldDelivery {
@@ -15028,6 +15029,16 @@ export class AgentRegistry {
         item.conversationId === canonicalId
         && ["held", "assigned", "delivery-uncertain"].includes(item.state)).length;
       if (count >= 100) throw new Error("held delivery limit reached for conversation");
+      // A committed reservation can drain independently of its caller. Fence
+      // launch replay in the very same transaction, including a lost reply.
+      if (admission.stagedLaunchId) {
+        const receipt = initialSpawnReceiptOf(file, held);
+        const recovery = stagedLaunchRecovery(receipt);
+        if (receipt?.launchId === admission.stagedLaunchId && receipt.state === "path-pending"
+          && recovery?.phase === "unpublished") {
+          receipt.error = STAGED_RECOVERY_PREFIX + JSON.stringify({ ...recovery, phase: "uncertain" });
+        }
+      }
       file.heldDeliveries[held.id] = held;
       file.deliveryOperationOwners[held.command.operationId] ??= {
         conversationId: canonicalId,
