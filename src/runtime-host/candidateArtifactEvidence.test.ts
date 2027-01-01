@@ -40,6 +40,8 @@ test("the consumer recomputes load and requires complete clean paired evidence f
   evidence.attempts.push(...structuredClone(pair), ...structuredClone(pair));
   evidence.attempts[4]!.load = { ...clean, stealPercent: 20 };
   expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three") });
+  evidence.attempts[4]!.load = { ...clean, stealPercent: null };
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three") });
   evidence.attempts[4]!.load = clean;
   evidence.attempts[3]!.timings = { "another metric": 100 };
   expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three") });
@@ -48,6 +50,11 @@ test("the consumer recomputes load and requires complete clean paired evidence f
   const noisy = { ...clean, stealPercent: 20 };
   evidence.final = { report: passingReport(noisy), load: noisy };
   expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("CPU steal") });
+  const missing = { ...clean, stealPercent: null };
+  evidence.final = { report: passingReport(missing), load: missing };
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({
+    state: "refused", detail: expect.stringContaining("missing load sensors (stealPercent)"),
+  });
 });
 
 function api(evidence: CandidateArtifactEvidence, workflow: object, checkConclusion = "success") {

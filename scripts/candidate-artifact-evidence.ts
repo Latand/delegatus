@@ -25,7 +25,7 @@ import {
   type CandidateArtifactVerdict,
 } from "../src/runtime-host/candidateArtifactEvidence";
 import {
-  CANDIDATE_LOAD_LIMITS, awaitCandidateLoadPreflight, candidateHostCpu, candidateLoadSignals,
+  CANDIDATE_LOAD_LIMITS, assessCandidateLoad, awaitCandidateLoadPreflight, candidateHostCpu, candidateMissingLoadDetail,
 } from "../src/runtime-host/candidateLoadSampler";
 import {
   CANDIDATE_GATE_TARGET, CANDIDATE_PERFORMANCE_SCENARIO, candidatePerformanceDockerArgs,
@@ -90,9 +90,25 @@ export function classifyArtifactMeasurement(
   const load = candidateLoadSummaryValid(report?.load) ? report.load : null;
   const breaches = report ? candidateArtifactAttemptBreaches(report) : [];
   if (measurement.failure) breaches.push(measurement.failure);
-  const signals = measurement.preflightTimedOut ? ["CPU pressure did not clear before measurement"] : candidateLoadSignals(load, "ci");
+  const { missingSensors, signals } = measurement.preflightTimedOut
+    ? { missingSensors: [], signals: ["CPU pressure did not clear before measurement"] }
+    : assessCandidateLoad(load, "ci");
   const spoiled = signals.length > 0 && !breaches.some(({ kind }) => kind === "scenario" || kind === "state");
-  return { startedAt, durationMs, load, spoiled, signals, breaches, cpu: load?.containerCpuSeconds ?? null };
+  return {
+    startedAt, durationMs, load, spoiled, signals, breaches, cpu: load?.containerCpuSeconds ?? null,
+    ...(missingSensors.length ? { missingSensors } : {}),
+  };
+}
+
+function inconclusiveAttempt(attempt: CandidateArtifactAttempt): { verdict: "missing-load" | "spoiled"; reason: string } | null {
+  if (attempt.breaches.some(({ kind }) => kind === "scenario" || kind === "state")) return null;
+  if (attempt.missingSensors?.length) {
+    const missing = candidateMissingLoadDetail(attempt.missingSensors);
+    const context = [...attempt.breaches.map(({ text }) => text), ...attempt.signals];
+    return { verdict: "missing-load", reason: context.length ? `${missing} (${context.join(", ")})` : missing };
+  }
+  if (attempt.spoiled) return { verdict: "spoiled", reason: `spoiled by outside load (${attempt.signals.join(", ")})` };
+  return null;
 }
 
 type GateImage = CandidateArtifactEvidence["artifact"]["image"];
@@ -125,8 +141,10 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
   for (let index = 0; index < 3; index++) {
     const measurement = await ports.run(image, false);
     const attempt = retain(measurement, "initial");
-    if (attempt.spoiled) {
-      result.detail = `artifact measurement inconclusive: spoiled by outside load (${attempt.signals.join(", ")})`;
+    const inconclusive = inconclusiveAttempt(attempt);
+    if (inconclusive) {
+      result.verdict = inconclusive.verdict;
+      result.detail = `artifact measurement inconclusive: ${inconclusive.reason}`;
       continue;
     }
     if (attempt.breaches.length || !measurement.report?.measurements || !attempt.load) {
@@ -143,19 +161,28 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
   const initial = candidateTimingComparison(metrics, result.base?.timings ?? null);
   result.comparison.notes = initial.notes;
   if (initial.flags.length && result.base) {
-    const budgetDetail = "artifact confirmation inconclusive: workflow time budget exhausted";
-    if (ports.confirmationFits?.(BUILD_TIMEOUT_MS) === false) return { ...result, detail: budgetDetail };
+    const budget = { verdict: "spoiled", detail: "artifact confirmation inconclusive: workflow time budget exhausted" } as const;
+    if (ports.confirmationFits?.(BUILD_TIMEOUT_MS) === false) return { ...result, ...budget };
     const baseImage = await ports.buildBase(result.base.revision);
     let completed = 0;
-    let retrying = false;
+    let interrupted: ReturnType<typeof inconclusiveAttempt> = null;
     while (completed < CANDIDATE_CONFIRMATION_PAIRS) {
-      if (ports.confirmationFits?.(2 * MEASUREMENT_TIMEOUT_MS) === false) return { ...result, detail: budgetDetail };
+      if (ports.confirmationFits?.(2 * MEASUREMENT_TIMEOUT_MS) === false) {
+        return interrupted
+          ? {
+            ...result, verdict: interrupted.verdict,
+            detail: `artifact confirmation inconclusive: ${interrupted.reason}. The workflow time budget prevented a retry.`,
+          }
+          : { ...result, ...budget };
+      }
       const pair: CandidateArtifactConfirmation["base"][] = [];
       for (const member of [baseImage, image]) {
         const measurement = await ports.run(member, true);
         const attempt = retain(measurement, member === baseImage ? "confirmation-base" : "confirmation-candidate", version);
-        if (attempt.spoiled) {
-          if (retrying) return { ...result, detail: `artifact confirmation inconclusive after retry: ${attempt.signals.join(", ")}` };
+        const inconclusive = inconclusiveAttempt(attempt);
+        if (inconclusive) {
+          if (interrupted) return { ...result, verdict: inconclusive.verdict, detail: `artifact confirmation inconclusive after retry: ${inconclusive.reason}` };
+          interrupted = inconclusive;
           break;
         }
         if (attempt.breaches.length || !attempt.timings || !attempt.load) {
@@ -163,8 +190,8 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
         }
         pair.push({ timings: attempt.timings, load: attempt.load });
       }
-      retrying = pair.length < 2;
-      if (!retrying) {
+      if (pair.length === 2) {
+        interrupted = null;
         result.confirmation = { base: pair[0]!, candidate: pair[1]! };
         completed++;
       }
@@ -179,6 +206,30 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
     }
   }
   return { ...result, verdict: "pass", detail: "candidate artifact performance passed" };
+}
+
+export function retainArtifactRunnerCpu(
+  measured: Measurements, startSnapshot: string, endSnapshot: string, ticksPerSecond: number,
+): Measurements & Pick<CandidateArtifactEvidence, "cpu"> {
+  const start = candidateHostCpu(startSnapshot);
+  const end = candidateHostCpu(endSnapshot);
+  const containerSeconds = measured.attempts.map(item => item.cpu);
+  let runnerIssue: string;
+  if (!start) runnerIssue = "the artifact job's starting /proc/stat CPU counters are missing or incomplete";
+  else if (!end) runnerIssue = "the artifact job's ending /proc/stat CPU counters are missing or incomplete";
+  else if (end.busy < start.busy) runnerIssue = "the artifact job's /proc/stat busy CPU counter went backwards";
+  else if (!Number.isSafeInteger(ticksPerSecond) || ticksPerSecond <= 0) runnerIssue = "the artifact job could not read CLK_TCK";
+  else return { ...measured, cpu: { runnerSeconds: (end.busy - start.busy) / ticksPerSecond, containerSeconds } };
+  return {
+    ...measured,
+    verdict: measured.verdict === "pass" || measured.verdict === "regression" ? "failed" : measured.verdict,
+    detail: measured.verdict === "pass" ? runnerIssue : `${measured.detail} (${runnerIssue})`,
+    cpu: { runnerSeconds: null, runnerIssue, containerSeconds },
+  };
+}
+
+function readRunnerCpuSnapshot(file: string): string {
+  try { return readFileSync(file, "utf8"); } catch { return ""; }
 }
 
 function childEnvironment(): NodeJS.ProcessEnv {
@@ -372,8 +423,8 @@ async function main(): Promise<void> {
   }
   const output = path.join(scratch, "candidate-evidence");
   mkdirSync(output, { recursive: true });
-  const cpuStart = candidateHostCpu(readFileSync(path.join(scratch, "candidate-job-cpu.start"), "utf8"));
-  if (!cpuStart) throw new Error("the artifact job's starting CPU measurement is missing");
+  const cpuStartFile = path.join(scratch, "candidate-job-cpu.start");
+  const cpuStart = readRunnerCpuSnapshot(cpuStartFile);
   const image = await buildImage(binding, scratch);
   const conditions: CandidateArtifactConditions = {
     arch: arch(), cpus: cpus().length, memoryGiB: Math.round(totalmem() / 2 ** 30),
@@ -385,7 +436,9 @@ async function main(): Promise<void> {
   };
   let sequence = 0;
   // The workflow records its start before checkout. Leave five minutes for publication and cleanup.
-  const confirmationDeadline = statSync(path.join(scratch, "candidate-job-cpu.start")).mtimeMs + 145 * 60_000;
+  let confirmationDeadline = 0;
+  try { confirmationDeadline = statSync(cpuStartFile).mtimeMs + 145 * 60_000; }
+  catch { /* Without a workflow start time, there is no confirmation budget. */ }
   const measured = await measureCandidateArtifact(image, {
     confirmationFits: durationMs => Date.now() + durationMs < confirmationDeadline,
     run: (built, confirm) => runImage(built, confirm, path.join(output, `attempt-${++sequence}.log`)),
@@ -400,25 +453,22 @@ async function main(): Promise<void> {
     },
     async buildBase(revision) { return buildImage(await candidateBinding(revision), scratch, false); },
   });
-  const cpuEnd = candidateHostCpu(readFileSync("/proc/stat", "utf8"));
-  const ticksPerSecond = Number(await command(["getconf", "CLK_TCK"]));
-  if (!cpuEnd || cpuEnd.busy < cpuStart.busy || !Number.isFinite(ticksPerSecond) || ticksPerSecond <= 0) {
-    throw new Error("the artifact job's CPU measurement is incomplete");
-  }
+  const cpuEnd = readRunnerCpuSnapshot("/proc/stat");
+  const ticksPerSecond = Number(await command(["getconf", "CLK_TCK"]).catch(() => ""));
+  const retained = retainArtifactRunnerCpu(measured, cpuStart, cpuEnd, ticksPerSecond);
   const scenario = measured.final?.report.scenario ?? CANDIDATE_PERFORMANCE_SCENARIO;
   const evidence: CandidateArtifactEvidence = {
     schema: 1, artifact: { ...binding, image, arch: conditions.arch },
     scenario: { ...scenario, harnessDigest: await harnessDigest(binding.revision) },
     producer, conditions, loadLimits: CANDIDATE_LOAD_LIMITS,
-    ...measured, detail: measured.detail.replace(/[\r\n]+/g, " ").slice(0, 2_000),
-    cpu: { runnerSeconds: (cpuEnd.busy - cpuStart.busy) / ticksPerSecond, containerSeconds: measured.attempts.map(item => item.cpu) },
+    ...retained, detail: retained.detail.replace(/[\r\n]+/g, " ").slice(0, 2_000),
   };
   const text = JSON.stringify(evidence);
   const roundtrip = candidateArtifactVerdict(parseCandidateArtifactEvidence(text), binding);
   if (evidence.verdict === "pass" && roundtrip.state !== "pass") throw new Error(roundtrip.detail);
   writeFileSync(path.join(output, "evidence.json"), text + "\n");
+  console.log(`${evidence.detail}\nRunner CPU-seconds: ${evidence.cpu.runnerSeconds?.toFixed(2) ?? "unavailable"}`);
   if (producer.event !== "pull_request" && token) await publishCandidateArtifact(repository, token, evidence, text);
-  console.log(`${evidence.detail}\nRunner CPU-seconds: ${evidence.cpu.runnerSeconds.toFixed(2)}`);
   if (evidence.verdict !== "pass") process.exitCode = 1;
 }
 
