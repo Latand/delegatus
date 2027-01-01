@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
 import { installActEnv } from "@/test-helpers/actEnv";
+import { soloReader } from "@/test-helpers/soloReader";
 
 import { LinkedSettingsDialog } from "./LinkedSettingsDialog";
 import { MINT_REFUSALS, mintRefusalMessage } from "./mintRefusal";
@@ -21,6 +22,7 @@ Object.assign(globalThis, {
   MouseEvent: dom.MouseEvent,
 });
 installActEnv();
+soloReader();
 
 const realFetch = globalThis.fetch;
 let root: Root | null = null;
@@ -761,6 +763,46 @@ test("a fresh ticket follows focus and a late preview is cancelled after switchi
     expect(calls[1]).toEqual({ action: "cancel", id: "late" });
     expect(host.querySelector("[data-linked-settings]")).toBeNull();
   } finally { viewBus.reportSlice(before); }
+});
+
+test("a link result or link address opens nothing for a member, and the owner still sees it", async () => {
+  const { LinkedSettingsHost } = await import("./LinkedSettingsHost");
+  const { LINK_RESULT_EVENT } = await import("./openLinkedSettings");
+  const { readTeamAuthority, setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { viewBus } = await import("@/hooks/viewPresenceBus");
+  const before = viewBus.getSlice();
+  const path = "/sessions/home.jsonl";
+  const files = [{ path, conversationId: "active" }] as import("@/lib/types").FileEntry[];
+  const solo = readTeamAuthority().view!;
+  const reader = (role: "member" | "owner") => setTeamViewForTests({ ...solo, mode: "team", me: {
+    id: role, name: role, role, initials: "A", status: "active", color: "teal", telegram: null,
+  } });
+  const calls = serve({ status: 200, body: {} });
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  try {
+    viewBus.reportSlice({ ...before, focusedPath: path });
+    for (const hash of ["", "#link=https%3A%2F%2Fhome.example.test"]) {
+      dom.happyDOM.setURL("https://home.example.test/" + hash);
+      reader("member");
+      root = createRoot(host);
+      await act(async () => { root!.render(<LinkedSettingsHost files={files} />); });
+      if (!hash) await act(async () => { window.dispatchEvent(new window.CustomEvent(LINK_RESULT_EVENT, { detail: { ticket: "prepared", path } })); });
+      await settle();
+      expect(host.querySelector("[data-linked-settings]")).toBeNull();
+      expect(calls).toEqual([]);
+      await act(async () => reader("owner"));
+      await settle();
+      expect(host.querySelector("[data-linked-settings]")).not.toBeNull();
+      expect(calls.splice(0)).toContain("POST /api/links/connect");
+      act(() => root!.unmount());
+      root = null;
+      calls.length = 0;
+    }
+  } finally {
+    viewBus.reportSlice(before);
+    act(() => soloReader());
+  }
 });
 
 test("a lost Allow response recovers the matching proposal only, without resubmitting", async () => {

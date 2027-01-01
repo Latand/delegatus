@@ -982,6 +982,32 @@ test("a failed refresh keeps the restriction and retries on the next focus", asy
   expect(confirmButton(host).disabled).toBe(false);
 });
 
+test("a member's draft reads no account list and lets the server choose", async () => {
+  const { readTeamAuthority, setTeamViewForTests } = await import("@/components/team/teamClient");
+  const solo = readTeamAuthority().view!;
+  allowed = ["spare"];
+  const reads = [policyReads, catalogReads];
+  setTeamViewForTests(null);
+  try {
+    const host = mount();
+    await settle();
+    expect(confirmButton(host).disabled).toBe(true);
+    flushSync(() => setTeamViewForTests({ ...solo, mode: "team", me: {
+      id: "member", name: "member", role: "member", initials: "A", status: "active", color: "teal", telegram: null,
+    } }));
+    await settle();
+    window.dispatchEvent(new Event("focus"));
+    await settle();
+    expect([policyReads, catalogReads]).toEqual(reads);
+    expect(confirmButton(host).disabled).toBe(false);
+    flushSync(() => confirmButton(host).click());
+    await settle();
+    expect(seatPosts).toHaveLength(1);
+    expect(seatPosts[0]).not.toHaveProperty("accountId");
+    expect(seatPosts[0]).not.toHaveProperty("outsideAccountId");
+  } finally { flushSync(() => soloReader()); }
+});
+
 test("the project account replaces the default and only a fresh choice sends an exception", async () => {
   allowed = ["spare"];
   const host = mount();

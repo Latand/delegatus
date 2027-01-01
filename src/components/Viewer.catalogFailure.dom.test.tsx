@@ -223,6 +223,20 @@ for (const hash of ["#p=hidden", "#p=unknown", "#f=%2Fhidden.jsonl", "#f=%2Funkn
   });
 }
 
+test("a confirmed member's open board learns from its presence request that the project is out of reach", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  setTeamViewForTests({ mode: "team", members: [], me: {
+    id: "member", name: "member", role: "member", initials: "A", status: "active", color: "teal", telegram: null,
+  }, methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+  try {
+    dom.location.hash = "#p=hidden";
+    stubFetch(url => url.includes("project=")
+      ? new Response(null, { status: 403, headers: { "x-llv-workspace-error": "workspace_forbidden" } }) : Response.json([]));
+    const host = await mountViewer();
+    expect(host.querySelector("[data-project-access-denied]")).not.toBeNull();
+  } finally { act(() => setTeamViewForTests(null)); }
+});
+
 test("a project restored from a #p= hash gets the same failure treatment", async () => {
   dom.location.hash = `#p=${encodeURIComponent(RESTORED_PROJECT)}`;
   const calls = stubFetch(() => new Response("upstream is down", { status: 500 }));

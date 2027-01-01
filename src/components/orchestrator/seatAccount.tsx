@@ -4,17 +4,21 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { startLaunchRead } from "@/components/draft/launchRead";
 import { launchEngineLabel, openLaunchSignIn, useAgentLaunchDraft, useLaunchRecheck, type AgentLaunchDraft } from "@/components/draft/AgentLaunchControls";
 import { parseProjectPolicy, type ProjectPolicy } from "@/components/kanban/accountChoice";
+import { useOwnerReadsWithheld, useTeamView } from "@/components/team/teamClient";
 import { useLocale } from "@/lib/i18n";
 
 /** Only a click in this draft can opt out. Storage, prefill and the incumbent
  * all go through the project's defaults, including after an engine change. */
 export function useSeatLaunchDraft(project: string, options: Parameters<typeof useAgentLaunchDraft>[0]): AgentLaunchDraft {
   const draft = useAgentLaunchDraft(options);
+  const withheld = useOwnerReadsWithheld();
+  const readerKnown = useTeamView({ load: false }) !== null;
   const [read, setRead] = useState<{ project: string; policy: ProjectPolicy }>();
   const [choice, setChoice] = useState<{ project: string; id: string }>();
   const reader = useRef<ReturnType<typeof startLaunchRead> | null>(null);
   const refreshPolicy = useCallback(() => reader.current?.refresh(), []);
   useEffect(() => {
+    if (withheld) return;
     const policyReader = startLaunchRead<ProjectPolicy | undefined>(async signal => {
       const response = await fetch(`/api/account-project-bindings?project=${encodeURIComponent(project)}`, { cache: "no-store", signal });
       return response.ok ? parseProjectPolicy(await response.json()) : undefined;
@@ -27,14 +31,14 @@ export function useSeatLaunchDraft(project: string, options: Parameters<typeof u
       reader.current = null;
       policyReader.stop();
     };
-  }, [project]);
+  }, [project, withheld]);
 
   const { engine, accounts } = draft;
   if (engine !== "claude" && engine !== "codex") return draft;
-  const policy = read?.project === project ? read.policy : undefined;
+  const policy = !withheld && read?.project === project ? read.policy : undefined;
   const pool = policy?.state === "known" ? policy.engines[engine] : undefined;
-  // A member may have no access to the owner's list. Leave selection to spawn.
-  if (!pool) return { ...draft, launchAccountId: "", accounts: [], accountPending: !policy };
+  // The list is the owner's. A member never asks for it and leaves selection to spawn.
+  if (!pool) return { ...draft, launchAccountId: "", accounts: [], accountPending: withheld ? !readerKnown : !policy };
   if (!pool.restricted) return draft;
   const usable = accounts.filter(row => row.authPresent && !row.signedOut);
   const allowed = usable.filter(row => pool.allowed.has(row.id));
