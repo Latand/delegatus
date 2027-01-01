@@ -168,10 +168,14 @@ export function codexSubagentArgs(binary: string, allowSubagents = false, env: N
   const isolation = terminal && features.some((feature) => feature.name === "daemon_auto_start") ? ["--no-daemon"] : [];
   if (allowSubagents) return [...isolation, "-c", "agents.enabled=true",
     ...(terminal ? codexReviewerArgs(codexApprovalReviewer(terminal.codexHome, true, terminal.approvalPolicy)) : [])];
+  return [...isolation, ...singleAgentArgs(features)];
+}
+
+export function singleAgentArgs(features: CodexFeature[]): string[] {
   // Older supported interpreters reject --disable for a feature they do not
   // know. Their reported inventory still determines every emitted CLI flag.
   const reported = new Set(features.map((feature) => feature.name));
-  return [...isolation, "-c", "agents.enabled=false", ...codexReviewerArgs("user"),
+  return ["-c", "agents.enabled=false", ...codexReviewerArgs("user"),
     ...codexDeniedAliases(features).flatMap((alias) => ["-c", `features.${alias}=false`]),
     ...codexDeniedFeatures(features).filter((name) => reported.has(name))
     .flatMap((feature) => ["--disable", feature])];

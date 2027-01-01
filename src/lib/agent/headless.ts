@@ -12,7 +12,7 @@ import { agentCodexPublicationArgs, agentPublicationIdentityEnv } from "@/lib/gi
 import { readCodexShellPolicy } from "@/lib/git/codexShellPolicy";
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
-import { codexSubagentArgs } from "./codexSpawnPolicy";
+import { codexSubagentArgs, readCodexFeaturesAsync, singleAgentArgs, type CodexFeature } from "./codexSpawnPolicy";
 import { codexProcessCleanupArgs } from "./processCleanupPolicy";
 import fs from "node:fs";
 import path from "node:path";
@@ -356,7 +356,7 @@ export function reviewerCommand(
   spawnCapability?: string,
   /* Reviewers need approval-free command access; one-shot summarizers read
      nothing but their prompt and run outside any repository. */
-  options: { sandbox?: "bypass" | "read-only" } = {},
+  options: { sandbox?: "bypass" | "read-only"; inventory?: { binary: string; features: CodexFeature[] } } = {},
 ): BuiltHeadlessCommand {
   if (role.engine === "claude") {
     const sessionId = crypto.randomUUID();
@@ -392,10 +392,10 @@ export function reviewerCommand(
   /* --json turns stdout into a JSONL event stream whose first events carry
      the session/thread id — a structured contract instead of parsing the
      human banner. The verdict itself still arrives via --output-last-message. */
-  const binary = resolveBinary("codex");
+  const binary = options.inventory?.binary ?? resolveBinary("codex");
   // Keep every clap global option at the exec level. An occurrence after
   // the subcommand replaces occurrences of the same option before it.
-  const args = ["exec", ...codexSubagentArgs(binary), "--ignore-user-config", "-", "--json", "--output-last-message", outputPath,
+  const args = ["exec", ...(options.inventory ? singleAgentArgs(options.inventory.features) : codexSubagentArgs(binary)), "--ignore-user-config", "-", "--json", "--output-last-message", outputPath,
     ...(options.sandbox === "read-only" ? ["-s", "read-only", "--skip-git-repo-check"] : ["--dangerously-bypass-approvals-and-sandbox"])];
   const baseEnv = codexAccount?.home
     ? { ...withoutUnsupportedApiCredentials(process.env), CODEX_HOME: codexAccount.home } : process.env;
@@ -544,6 +544,8 @@ export async function runHeadlessCodexOnce(request: HeadlessCodexRunRequest): Pr
   fs.mkdirSync(request.artifactDir, { recursive: true });
   fs.mkdirSync(request.cwd, { recursive: true });
   for (const artifact of [outputPath, stdoutPath, stderrPath]) fs.rmSync(artifact, { force: true });
+  const binary = resolveBinary("codex");
+  const features = await readCodexFeaturesAsync(binary);
   const built = await prepareHeadlessPublication(reviewerCommand(
     { engine: "codex", model: request.model, effort: request.effort },
     request["prompt"],
@@ -552,7 +554,7 @@ export async function runHeadlessCodexOnce(request: HeadlessCodexRunRequest): Pr
     request.account,
     null,
     undefined,
-    { sandbox: request.sandbox },
+    { sandbox: request.sandbox, inventory: { binary, features } },
   ), request.cwd);
   let timedOut = false;
   let resolveRun!: (result: HeadlessRunResult) => void;

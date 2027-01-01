@@ -25,7 +25,7 @@ import os from "node:os";
 import { videoAttachmentRoots, videoDigestRoot } from "./videoAttachmentIntake";
 import { digestVideo, MAX_VIDEO_FRAMES, probeVideo, videoDigestText, videoPathsInText, videoToolInstruction, videoToolPath } from "@/lib/videoInput";
 import { isNonblockingCodexQuestion } from "./codexAttention";
-import { CodexPinnedProtocol, installedCodexVersion, resolveCodexProtocol, type CodexSchemaGenerator } from "@/lib/accounts/codexPinnedProtocol";
+import { CodexPinnedProtocol, probeCodexVersion, resolveCodexProtocol, type CodexSchemaGenerator } from "@/lib/accounts/codexPinnedProtocol";
 import { parseAppServerMessage } from "@/lib/accounts/codexAppServerProtocol";
 import { decodeCodexServerRequest, encodeCodexServerResponse, resolveCodexAttentionResponse } from "./codexServerRequests";
 import { bindGateCheckRoot, gateCheckTool, GATE_CHECK_ROOT_IDENTITY_ENV, prepareGateCheckTool, runGateCheckTool, socketGateCheckRoot, type GateCheckRoot } from "./gateCheckTool";
@@ -250,7 +250,7 @@ export interface CodexAppServerHostOptions {
   launchBinary?: string;
   /** Dependency injection for protocol compatibility rehearsals. Production
       identifies the selected executable with --version before spawning. */
-  readProtocolVersion?: typeof installedCodexVersion;
+  readProtocolVersion?: (binary: string, env: NodeJS.ProcessEnv) => string | Promise<string>;
   /** Schema generation for an unpinned executable's additive admission. */
   generateProtocolSchemas?: CodexSchemaGenerator;
   model?: string;
@@ -1648,7 +1648,12 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     catch { /* optional memory must never stop a launch */ }
     const binary = options.binary ?? process.env.LLV_CODEX_BINARY ?? "codex";
     let protocol: CodexPinnedProtocol;
-    try { protocol = await resolveCodexProtocol((options.readProtocolVersion ?? installedCodexVersion)(binary, options.env ?? process.env), binary, options.env ?? process.env, options.generateProtocolSchemas); }
+    try {
+      const env = options.env ?? process.env;
+      const version = await (options.readProtocolVersion ?? probeCodexVersion)(binary, env);
+      options.assertCurrent?.();
+      protocol = await resolveCodexProtocol(version, binary, env, options.generateProtocolSchemas);
+    }
     catch (error) { options.releaseCleanup?.(); throw error; }
     let features: CodexFeature[];
     let cleanupArgs: string[];
@@ -1656,6 +1661,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     try {
       options.assertCurrent?.();
       features = options.socketOwner || options.allowSubagents === true ? [] : await readCodexFeaturesAsync(binary, options.env ?? process.env);
+      options.assertCurrent?.();
       cleanupArgs = options.socketOwner ? [] : codexProcessCleanupArgs(options.codexHome);
       if (!options.socketOwner) {
         toolPolicy = codexNativeToolPolicy(options, options.codexHome);

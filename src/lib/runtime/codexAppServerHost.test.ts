@@ -278,7 +278,7 @@ test.each(["allowed", "protocol", "publication", "telegram", "resume-retry", "in
   let host: CodexAppServerHost | undefined;
   try {
     const opening = CodexAppServerHost.adopt("adoption-authority", { cwd: metadataState, cleanMemory: true,
-      readProtocolVersion: () => { if (boundary === "protocol") revoke(); return "0.162.1"; },
+      readProtocolVersion: async () => { await Promise.resolve(); if (boundary === "protocol") revoke(); return "0.162.1"; },
       assertCurrent: () => { if (!owned) throw new Error("adoption authority revoked"); },
       eventStore: new MemoryEventStore(), spawnProcess: (...args) => { spawns++; return fakeSpawn(server)(...args); },
     });

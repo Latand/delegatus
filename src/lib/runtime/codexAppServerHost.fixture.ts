@@ -17,7 +17,7 @@ export function installCodexHostFixture(setState: (directory: string) => void) {
   let restoreFeatures: () => void;
   let restoreVersion: () => void;
   beforeEach(() => {
-    const versionSpy = spyOn(pinnedProtocol, "installedCodexVersion").mockReturnValue("0.162.1");
+    const versionSpy = spyOn(pinnedProtocol, "probeCodexVersion").mockResolvedValue("0.162.1");
     restoreVersion = () => versionSpy.mockRestore();
     restoreFeatures = setCodexFeatureReaderForTest(() => parseCodexFeatures("multi_agent stable true\nmulti_agent_v2 stable false\nfuture_worker stable true"));
     previousMetadataState = process.env.LLV_STATE_DIR;

@@ -587,13 +587,21 @@ for await (const line of createInterface({ input: process.stdin })) {
   process.env.LLV_CODEX_BINARY = binary;
   try {
     const started = performance.now();
-    const timer = Bun.sleep(25).then(() => performance.now() - started);
+    let last = started, longest = 0;
+    const tick = () => {
+      const now = performance.now();
+      longest = Math.max(longest, now - last);
+      last = now;
+    };
+    const timer = setInterval(tick, 25);
     const results = await Promise.allSettled([
       resumeSpecFor("codex-sessions", transcript, { cwd: path.join(SANDBOX, "bridge") }),
       resumeSpecForSession("codex", session, path.join(SANDBOX, "listing"), home),
       freshSpawnSpec("codex", path.join(SANDBOX, "features"), { codexHome: home }),
     ]);
-    expect(await timer).toBeLessThan(2000);
+    clearInterval(timer);
+    tick();
+    expect(longest).toBeLessThan(2000);
     for (const result of results) expect(result).toMatchObject({ status: "rejected", reason: { reason: "timeout" } });
   } finally {
     restore();

@@ -4,7 +4,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { OwnerTurnDiagnostic } from "@/lib/externalRelay/diagnostic";
 import { resolveBinary } from "@/lib/agent/cli";
-import { codexSubagentArgs } from "./codexSpawnPolicy";
+import { codexSubagentArgs, readCodexFeaturesAsync, singleAgentArgs, type CodexFeature } from "./codexSpawnPolicy";
 import { agentCodexPublicationArgs, agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
 import {
   claudeManagedEnvironment,
@@ -158,6 +158,7 @@ function writeCatalog(
 }
 export function buildEphemeralCommand(
   request: EphemeralAgentRequest,
+  inventory?: { binary: string; features: CodexFeature[] },
 ): EphemeralCommand {
   if (request.privateContext && request.session)
     throw new EphemeralProfileError("private context cannot resume or persist a session");
@@ -250,11 +251,11 @@ export function buildEphemeralCommand(
     request.runDir,
   );
   const output = path.join(request.runDir, "answer.json");
-  const binary = resolveBinary("codex");
+  const binary = inventory?.binary ?? resolveBinary("codex");
   const args = [
     "exec",
     ...(request.session?.mode === "resume" ? ["resume", request.session.id!] : []),
-    ...codexSubagentArgs(binary, false, request.account.env),
+    ...(inventory ? singleAgentArgs(inventory.features) : codexSubagentArgs(binary, false, request.account.env)),
     ...(request.inputImages ?? []).flatMap(file => ["--image", file]),
     "--disable",
     "shell_tool",
@@ -344,7 +345,9 @@ export async function runEphemeralAgent(
 ): Promise<EphemeralAgentRun> {
   let built: EphemeralCommand;
   try {
-    built = buildEphemeralCommand(request);
+    const binary = request.engine === "codex" ? resolveBinary("codex") : null;
+    built = buildEphemeralCommand(request, binary
+      ? { binary, features: await readCodexFeaturesAsync(binary, request.account.env) } : undefined);
   } catch (error) {
     if (error instanceof EphemeralProfileError) throw error;
     throw new EphemeralProfileError("answer profile unavailable");
