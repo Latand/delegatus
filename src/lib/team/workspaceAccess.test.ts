@@ -869,7 +869,7 @@ describe("workspace authority", () => {
       expect(await snapshot()).toEqual(ended);
       expect(await frame(4)).toBe(before);
       for (let i = 0; i < 8; i++) write(own);
-      expect((await frame(4)).match(/^id: .+$/gm)).toEqual(Array.from({ length: 8 }, (_, i) => "id: " + (5 + i)));
+      expect((await frame(4)).split("\n").filter(line => line.startsWith("id: "))).toEqual(Array.from({ length: 8 }, (_, i) => "id: " + (5 + i)));
       placeProject(store, owner, "repo-beta", W1);
       expect(await frame(12)).toBe(quiet[1]);
       placeProject(store, owner, "repo-beta", W2);
