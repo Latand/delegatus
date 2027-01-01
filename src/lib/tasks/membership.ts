@@ -7,7 +7,7 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { isoNow } from "./helpers";
 import { withTaskCompletion } from "./completion";
 import { internalConversationKind } from "./internalConversations";
-import { mutateTasks, mutateTasksAsync } from "./store";
+import { mutatePreparedPipelineTasks, mutateTasks, mutateTasksAsync } from "./store";
 import { taskHasOwner, UNTITLED_TASK_TEXT, type BoardTask, type TaskAssignment, type TaskOrigin, type TaskStatus } from "./types";
 
 /**
@@ -299,6 +299,26 @@ export function ensureTaskMembership(existing: readonly BoardTask[], input: Memb
   for (const identity of inherit) bound = upsertLinked(bound, identity, now).task;
   tasks = [...tasks, bound];
   return { ok: true, tasks, taskIds: [id], created: [id], changed: true };
+}
+
+/** Pipeline admission needs every candidate the resolver can consult, including
+ * failed assignments for related-task authority and legacy attempt-only rows.
+ * The launch receipt consumes the resolved ids. The returned task snapshot
+ * here covers only the candidates and any new placeholder. */
+export function commitPreparedPipelineMembership(input: MembershipInput): MembershipResult {
+  const references: [string, string][] = [[input.origin.kind, input.origin.key]];
+  if (input.fallbackOrigin) references.push([input.fallbackOrigin.kind, input.fallbackOrigin.key]);
+  for (const identity of [input.identity, ...input.inherit ?? [], ...input.admitRelated?.identities ?? []]) {
+    if (identity.conversationId) references.push(["conversationId", identity.conversationId]);
+    if (identity.launchId) references.push(["launchId", identity.launchId]);
+    if (identity.clientAttemptId) references.push(["clientAttemptId", identity.clientAttemptId]);
+    if (identity.path) references.push(["agentPath", identity.path]);
+  }
+  const ids = [...input.explicitTaskIds ?? [], ...input.admitRelated?.taskIds ?? []];
+  return mutatePreparedPipelineTasks(references, ids, tasks => {
+    const result = ensureTaskMembership(tasks, input);
+    return { tasks: result.ok && result.changed ? result.tasks : undefined, result };
+  });
 }
 
 /** {@link ensureTaskMembership} inside the serialized task-file transaction. */

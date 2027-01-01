@@ -153,7 +153,7 @@ import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, r
 import { parseReview, type ReviewFinding } from "@/lib/review";
 import { spawnStructuredConversation, stagedLaunchRecovery, recoverStagedStructuredLaunch, releaseFailedStagedLaunchContinuation, STAGED_RECOVERY_MAX_CHECKS, STAGED_RECOVERY_BUDGET_MS, type StagedLaunchRecovery } from "@/lib/runtime/structuredSpawn";
 import { projectForCwd } from "@/lib/scanner/describe";
-import { loadTasksByIds, loadTasksForList } from "@/lib/tasks/store";
+import { loadPipelineBindingTasks, loadTasksByIds, loadTasksForList } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import { claudeProjectRootFor, codexSessionRootFor } from "@/lib/scanner/roots";
 import { cleanTitle } from "@/lib/title";
@@ -6197,12 +6197,22 @@ export async function adoptPipelineAttemptFromSource(
 
 /** The task store as the pipeline controller reads it for bindings; an
     unreadable store binds nothing this tick and is retried on the next. */
-function tasksForBinding(): readonly BoardTask[] {
-  try {
-    return loadTasksForList();
-  } catch {
-    return [];
-  }
+function bindPipelineTask(pipeline: Pipeline, pending?: PipelineStageAttempt): boolean {
+  if (pipeline.taskIds.length) return false;
+  return performanceSpans.sync("controller.task-note", () => {
+    let tasks: readonly BoardTask[];
+    try {
+      tasks = loadPipelineBindingTasks(pipeline.id, pending ?? controllerPipelineVersionNow(pipeline.id));
+    } catch (error) {
+      // A torn read must leave this generation ready for the controller's
+      // retry. Acknowledging a miss here can park it until the backstop.
+      // Reservation checkpoints already write a new generation. Throwing
+      // there would retire a fresh launch before dispatch.
+      if (!pending && error instanceof StateSnapshotChangedError) throw error;
+      return false;
+    }
+    return adoptPipelineFallbackTask(pipeline, tasks);
+  });
 }
 
 /**
@@ -6229,12 +6239,9 @@ export function adoptPipelineFallbackTask(pipeline: Pipeline, tasks: readonly Bo
 }
 
 async function reconcilePipelineFallbackTasks(pipelines: readonly Pipeline[], persist: (records: readonly Pipeline[]) => void | Promise<void>): Promise<boolean> {
-  const unbound = pipelines.filter((pipeline) => !pipeline.taskIds.length && !pipeline.hiddenAt);
-  if (!unbound.length) return false;
-  const tasks = performanceSpans.sync("controller.task-note", tasksForBinding);
   let changed = false;
-  for (const pipeline of unbound) {
-    if (!adoptPipelineFallbackTask(pipeline, tasks)) continue;
+  for (const pipeline of pipelines) {
+    if (pipeline.hiddenAt || !bindPipelineTask(pipeline)) continue;
     await persist([pipeline]);
     changed = true;
   }
@@ -10897,7 +10904,7 @@ export async function drainStageActivations(ports: PipelinePorts, deferred?: Set
                 activation.fence = activationFence(live);
                 for (const key of Object.keys(current)) if (!(key in attempt)) Reflect.deleteProperty(current, key);
                 Object.assign(current, structuredClone(attempt));
-                adoptPipelineFallbackTask(live, tasksForBinding());
+                bindPipelineTask(live, current);
                 await persist([live]);
                 expectedAttempt = JSON.stringify(current);
                 if (activation.phase === "dispatching") dispatched = true;
@@ -11578,7 +11585,7 @@ async function spawnCorrelatedRunStage(
           /* The reservation committed this stage's membership (#1586); a
              fallback task it minted is the pipeline's task from here on,
              recorded before the agent is actuated. */
-          adoptPipelineFallbackTask(pipeline, tasksForBinding());
+          bindPipelineTask(pipeline, attempt);
           await persist();
           if (refused && !await refusalHostQuiet(refused, ports)) throw new StateSnapshotChangedError();
           assertProactivePipelineExecution(findPipelineRecord(pipeline.id) ?? pipeline, "dispatch", { id: reservation.accountId ?? null, engine: attempt.effectiveRole.engine, model: attempt.effectiveRole.model });
@@ -15944,7 +15951,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
       let target: string | null = null;
       let failedAccounts: string[] = [];
       try {
-        if (pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList())) return false;
+        if (pipelineTasksRunElsewhere(pipeline.taskIds)) return false;
         const pinned = attemptAccountPin(stage, attempt)?.trim() || (claudeStaysOnAccount(engine) ? attempt.claudeAccountKept : undefined);
         failedAccounts = authRefusal && attempt.accountId
           && ports.accountRecovered?.(engine, attempt.accountId, cutAt, attempt.effectiveRole.model, "auth_required") !== true
@@ -16068,7 +16075,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
   }
   if (attempt.providerWait !== wait || !wait.stageRetry) return true;
   if (modelCapacity(wait.condition)) {
-    if (pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList())) {
+    if (pipelineTasksRunElsewhere(pipeline.taskIds)) {
       await cancelProviderStageRetry(pipeline, attempt, "automatic provider retry cancelled because the task runs elsewhere; waiting for operator decision");
       return true;
     }
@@ -16081,7 +16088,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
   if (wait.condition.kind === "auth_required" && !target) return false;
   const remaining = unixMs(wait.resumeAt) - unixMs(ports.now());
   if (remaining > 0 && !target) { scheduleProviderWake(ports, wait.resumeAt); return false; }
-  const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList());
+  const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds);
   if (elsewhere) {
     await cancelProviderStageRetry(pipeline, attempt, "automatic provider retry cancelled because the task runs elsewhere; waiting for operator decision");
     return true;
@@ -19377,10 +19384,10 @@ function expectedStageRefusal(pipeline: Pipeline, req: PatchPipelineRequest, ret
 
 /** M.4 seam 1: pipeline state that starts work refuses a task another linked
     machine runs (docs/design/linked-installs.md). */
-function pipelineTasksRunElsewhere(taskIds: readonly string[], tasks: readonly BoardTask[]): PipelineMutationResult | null {
+function pipelineTasksRunElsewhere(taskIds: readonly string[], tasks?: readonly BoardTask[]): PipelineMutationResult | null {
   if (!taskIds.length) return null;
   const wanted = new Set(taskIds);
-  const refusal = firstRunsElsewhere(tasks.filter((task) => wanted.has(task.id)));
+  const refusal = firstRunsElsewhere(tasks ? tasks.filter((task) => wanted.has(task.id)) : loadTasksByIds(wanted));
   return refusal ? { error: refusal.error, status: refusal.status, code: TASK_RUNS_ELSEWHERE } : null;
 }
 

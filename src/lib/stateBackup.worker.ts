@@ -21,6 +21,14 @@ process.stdin.on("end", async () => {
     process.stdout.write(`${JSON.stringify({ outcomes: [], worktreeRecoveryFinished: true, worktreeRecovery: recovery })}\n`);
     return;
   }
+  if (request.operation === "prepare-tasks") {
+    const { prepareTaskRows } = await import("./tasks/store");
+    const { waitForStateLock } = await import("./state/lockWait");
+    const result = await waitForStateLock("tasks.prepare.pipeline", () => prepareTaskRows(undefined, { warmReaders: false }))
+      .then(() => ({ tasksPrepared: true }), error => ({ taskPreparationFailure: error instanceof Error ? error.message : String(error) }));
+    process.stdout.write(`${JSON.stringify({ outcomes: [], ...result })}\n`);
+    return;
+  }
   if (request.operation === "waiting-form-refs") {
     const { withStateMutationActivation } = await import("./state/stateMutationBarrier");
     const { migrateWaitingFormRefsAtStartup } = await import("./tasks/waitingFormRefMigration");
