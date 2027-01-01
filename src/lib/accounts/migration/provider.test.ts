@@ -605,13 +605,13 @@ test("Claude publication waits for controller startup before replacing its verif
 /** A conversation that holds the Telegram tool, and the migrated successor of
     it, driven to the engine through the real host builder. Only the engine
     process is synthetic: it records what it was started with and stops. */
-async function publishTelegramSuccessor(base: string, grant: "held" | "withdrawn" | "withdrawn while reconnecting" | "teammate writes" | "owner writes") {
+async function publishTelegramSuccessor(base: string, grant: "held" | "withdrawn" | "withdrawn while reconnecting" | "teammate writes" | "owner writes", model: string | null = null) {
   const source = accountRoot("claude", base, "source");
   const target = accountRoot("claude", base, "target");
   const registryPath = path.join(base, "provider-registry.json");
   const seeded = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "off" });
   const begun = beginLegacySpawnFixture(seeded, { engine: "claude", cwd: base, role: "orchestrator",
-    origin: { kind: "operator" }, launchProfile: { mcpServers: ["viewer", "telegram"] } });
+    origin: { kind: "operator" }, launchProfile: { model, mcpServers: ["viewer", "telegram"] } });
   if (begun.kind !== "created") throw new Error("conversation reservation failed");
   const sourceId = crypto.randomUUID();
   const sourceTranscript = path.join(source.transcriptRoot, `${sourceId}.jsonl`);
@@ -637,12 +637,15 @@ async function publishTelegramSuccessor(base: string, grant: "held" | "withdrawn
   const transcript = path.join(target.transcriptRoot, `${nativeId}.jsonl`);
   fs.writeFileSync(transcript, JSON.stringify({ sessionId: nativeId }) + "\n", { mode: 0o600 });
   const engine = { reached: false, tokenPresent: true, telegramDefinition: null as unknown, notice: null as string | null };
+  const modelArgs: string[] = [];
   const adoptHost = ClaudeStreamBrokerHost.adopt.bind(ClaudeStreamBrokerHost);
   const adopt = spyOn(ClaudeStreamBrokerHost, "adopt").mockImplementation((sessionId, options) => adoptHost(sessionId, {
     ...options,
     readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
     spawnProcess: (_binary, args, spawnOptions) => {
       engine.reached = true;
+      const modelAt = args.indexOf("--model");
+      if (modelAt >= 0) modelArgs.push(...args.slice(modelAt, modelAt + 2));
       engine.tokenPresent = Boolean(spawnOptions.env?.[TELEGRAM_CONNECTOR_TOKEN_ENV]);
       const noticeAt = args.indexOf("--append-system-prompt");
       engine.notice = noticeAt >= 0 ? args[noticeAt + 1] ?? null : null;
@@ -724,7 +727,17 @@ async function publishTelegramSuccessor(base: string, grant: "held" | "withdrawn
   }
   const stored = registry.conversation(conversationId)!.generations.at(-1)!.launchProfile.mcpServers;
   registry.close();
-  return { engine, refusal, stored, repair };
+  return { engine, refusal, stored, repair, modelArgs };
+}
+
+for (const family of ["opus", "sonnet"]) {
+  const pin = `claude-${family}-5-5`;
+  test.each(["", "-20261001", "[1m]", "-20261001[1m]"])(`Claude successor resumes ${pin}%s on its original release`, async suffix => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provider-model-"));
+    roots.push(base);
+    const { modelArgs } = await publishTelegramSuccessor(base, "held", pin + suffix);
+    expect(modelArgs).toEqual(["--model", pin]);
+  });
 }
 
 test("a migrated Claude successor of a conversation that holds Telegram starts without the tool while Telegram is disconnected", async () => {

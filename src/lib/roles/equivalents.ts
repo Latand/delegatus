@@ -47,20 +47,21 @@ const CLAUDE_TO_CODEX: Record<string, string> = {
   opus: CODEX_GPT61_SOL_MODEL,
   fable: CODEX_GPT61_SOL_MODEL,
   sonnet: CODEX_GPT61_SOL_MODEL,
+  "claude-opus-5-5": CODEX_GPT61_SOL_MODEL,
   "claude-sonnet-5-5": CODEX_GPT61_SOL_MODEL,
   "claude-opus-5-6": CODEX_GPT61_SOL_MODEL,
   "claude-sonnet-5-6": CODEX_GPT61_SOL_MODEL,
   haiku: CODEX_GPT6_LUNA_MODEL,
 };
 
-const OPUS_HIGH: RoleConfig = { engine: "claude", model: "opus", effort: "high" };
-/* Sonnet 5.5 pinned by id: the `sonnet` alias moves with the next Sonnet. */
-const SONNET_HIGH: RoleConfig = { engine: "claude", model: "claude-sonnet-5-5", effort: "high" };
+const OPUS_HIGH: RoleConfig = { engine: "claude", model: "claude-opus-5-6", effort: "high" };
+/* Sonnet 5.6 pinned by id: the `sonnet` alias moves with the next Sonnet. */
+const SONNET_HIGH: RoleConfig = { engine: "claude", model: "claude-sonnet-5-6", effort: "high" };
 const SONNET_MEDIUM: RoleConfig = { ...SONNET_HIGH, effort: "medium" };
 
 /** Per row, the runtime on each target engine. Moving to Claude follows the
-    Sonnet 5.5 / Opus 5.5 table (docs/design/model-sizing-tiers.md §7): Sonnet
-    5.5 runs the well-scoped rows (every builder row, the cleaner, the verifier
+    Sonnet 5.6 / Opus 5.6 table (docs/design/model-sizing-tiers.md §7): Sonnet
+    5.6 runs the well-scoped rows (every builder row, the cleaner, the verifier
     and the trivial reviewer), Opus the rows that need judgment (orchestrator,
     architect, reviewer, prod-auditor, deployer). Moving to Codex, only the rows
     that live on Claude by default (and the trivial reviewer, which lives on
@@ -81,7 +82,7 @@ const ROW_TARGETS: Record<RoleEngine, Readonly<Record<string, RoleConfig>>> = {
     "reviewer:trivial": SONNET_MEDIUM,
     architect: OPUS_HIGH,
     cleaner: SONNET_HIGH,
-    maintainer: { engine: "claude", model: "opus", effort: "medium" },
+    maintainer: { ...OPUS_HIGH, effort: "medium" },
     "prod-auditor": OPUS_HIGH,
     deployer: OPUS_HIGH,
     "visual-critic": OPUS_HIGH,

@@ -39,20 +39,20 @@ test("role registry exposes the fourteen role ids and campaign-ready orchestrato
     "visual-critic",
   ]);
   expect(Object.fromEntries(roles.map((role) => [role.id, role.config]))).toEqual({
-    orchestrator: { engine: "claude", model: "opus", effort: "high" },
+    orchestrator: { engine: "claude", model: "claude-opus-5-6", effort: "high" },
     legatus: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
     reviewer: { engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" },
     verifier: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
     builder: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
-    architect: { engine: "claude", model: "opus", effort: "xhigh" },
+    architect: { engine: "claude", model: "claude-opus-5-6", effort: "xhigh" },
     cleaner: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
     "prod-auditor": { engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" },
     maintainer: { engine: "codex", model: "gpt-6.1-sol", effort: "medium" },
     curator: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
     merger: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
     deployer: { engine: "codex", model: "gpt-6.1-sol", effort: "medium" },
-    "issue-reporter": { engine: "claude", model: "claude-sonnet-5-5", effort: "high" },
-    "visual-critic": { engine: "claude", model: "opus", effort: "high" },
+    "issue-reporter": { engine: "claude", model: "claude-sonnet-5-6", effort: "high" },
+    "visual-critic": { engine: "claude", model: "claude-opus-5-6", effort: "high" },
   });
 
   const orchestrator = resolveRole("orchestrator", {
@@ -64,7 +64,7 @@ test("role registry exposes the fourteen role ids and campaign-ready orchestrato
     mergePolicy: "pr",
     completionPolicy: "released",
   });
-  expect(orchestrator.ok && orchestrator.value.config).toEqual({ engine: "claude", model: "opus", effort: "high" });
+  expect(orchestrator.ok && orchestrator.value.config).toEqual({ engine: "claude", model: "claude-opus-5-6", effort: "high" });
   expect(orchestrator.ok && orchestrator.value.prompt).toContain("Repository: owner/project");
   expect(orchestrator.ok && orchestrator.value.prompt).toContain("Issue query: is:open");
   expect(orchestrator.ok && orchestrator.value.prompt).toContain("Urgent list: #35");
@@ -97,7 +97,7 @@ test("builder parameters select the cheap fixer and the frontend implementation 
   expect(applyFixes).toMatchObject({ ok: true, value: { config: { engine: "codex", model: "gpt-6-luna", effort: "high" } } });
 
   const frontend = resolveRole("builder", { mode: "plain", domain: "frontend" });
-  expect(frontend).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } });
+  expect(frontend).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" } } });
   expect(frontend.ok && frontend.value.prompt).toContain(`${FRONTEND_GUIDANCE}\n${RENDERED_RULES}`);
 });
 
@@ -216,12 +216,12 @@ test("variantForParams orders trivial over the fix rows over the domains over ap
 });
 
 test("the small-change and docs variants ship their runtime, and only builder and reviewer take size", () => {
-  expect(resolveRole("builder", { size: "trivial", domain: "frontend" })).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } });
-  expect(resolveRole("builder", { domain: "docs" })).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } });
-  /* A fix round runs its lane's fix row: a writing or UI lane's on Sonnet 5.5, a
+  expect(resolveRole("builder", { size: "trivial", domain: "frontend" })).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" } } });
+  expect(resolveRole("builder", { domain: "docs" })).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" } } });
+  /* A fix round runs its lane's fix row: a writing or UI lane's on Sonnet 5.6, a
      general one on GPT-6 Luna (agent-prompt-contract.md §3 (a)). */
-  expect(resolveRole("builder", { domain: "docs", mode: "apply-fixes" })).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } });
-  expect(resolveRole("builder", { domain: "frontend", mode: "apply-fixes" })).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } });
+  expect(resolveRole("builder", { domain: "docs", mode: "apply-fixes" })).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" } } });
+  expect(resolveRole("builder", { domain: "frontend", mode: "apply-fixes" })).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" } } });
   expect(resolveRole("builder", { mode: "apply-fixes" })).toMatchObject({ ok: true, value: { config: { engine: "codex", model: "gpt-6-luna", effort: "high" } } });
   expect(resolveRole("reviewer", { diffSource: "#1", size: "trivial" })).toMatchObject({ ok: true, value: { config: { engine: "codex", model: "gpt-6-luna", effort: "high" } } });
   expect(resolveRole("builder", { size: "normal" })).toMatchObject({ ok: true, value: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "high" } } });
@@ -238,8 +238,8 @@ test("the small-change and docs variants ship their runtime, and only builder an
 
 test("spawn role resolution says whether the request moved the runtime off the role's row", () => {
   const row = resolveSpawnRole({ role: "builder", roleParams: { size: "trivial" } });
-  expect(row).toMatchObject({ ok: true, value: { role: "builder", explicitRuntime: false, params: { size: "trivial" }, config: { engine: "claude", model: "claude-sonnet-5-5" } } });
-  const same = resolveSpawnRole({ role: "builder", roleParams: { size: "trivial" }, model: "claude-sonnet-5-5", effort: "low" });
+  expect(row).toMatchObject({ ok: true, value: { role: "builder", explicitRuntime: false, params: { size: "trivial" }, config: { engine: "claude", model: "claude-sonnet-5-6" } } });
+  const same = resolveSpawnRole({ role: "builder", roleParams: { size: "trivial" }, model: "claude-sonnet-5-6", effort: "low" });
   expect(same).toMatchObject({ ok: true, value: { explicitRuntime: false, config: { effort: "low" } } });
   const moved = resolveSpawnRole({ role: "builder", engine: "claude", model: "sonnet" });
   expect(moved).toMatchObject({ ok: true, value: { explicitRuntime: true, config: { engine: "claude", model: "sonnet" } } });
@@ -334,7 +334,7 @@ test("the visual-critic preset is read-only on Opus and judges only rendered fra
   const resolved = resolveRole("visual-critic", {});
   if (!resolved.ok) throw new Error(resolved.error);
   expect(resolved.value.definition.capabilities).toEqual(["read-only"]);
-  expect(resolved.value.definition.config).toEqual({ engine: "claude", model: "opus", effort: "high" });
+  expect(resolved.value.definition.config).toEqual({ engine: "claude", model: "claude-opus-5-6", effort: "high" });
   expect(resolved.value.definition.name).toBe("Visual critic");
 });
 
@@ -343,7 +343,7 @@ test("the visual-critic preset is read-only on Opus and judges only rendered fra
 test("spawning a visual critic takes a Claude runtime and refuses Codex", () => {
   const plain = resolveSpawnRole({ role: "visual-critic" });
   if (!plain.ok) throw new Error(plain.error);
-  expect(plain.value?.config).toEqual({ engine: "claude", model: "opus", effort: "high" });
+  expect(plain.value?.config).toEqual({ engine: "claude", model: "claude-opus-5-6", effort: "high" });
   const edited = resolveSpawnRole({ role: "visual-critic", model: "fable", effort: "max" });
   if (!edited.ok) throw new Error(edited.error);
   expect(edited.value?.config).toEqual({ engine: "claude", model: "fable", effort: "max" });

@@ -145,7 +145,7 @@ test("a stage row says how often work came back to it, from the same edge rule",
 test("a stage that has not launched shows its configuration, marked as configuration", () => {
   const record = pipeline([BUILD, REVIEW], [{ stageId: "build", attempts: [] }, { stageId: "review", attempts: [] }]);
   expect(stageIdentity(record, BUILD)).toEqual({
-    engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high",
+    engine: "claude", model: "opus", modelLabel: "Opus 5.6", effort: "high",
     source: "configured", modelIsDefault: false, next: null,
   });
 });
@@ -177,7 +177,7 @@ test("a skip that never started an agent is not a launch, so an override since t
       effectiveRole: role({ engine: "codex", model: "gpt-6.3-astra" }) })] },
   ]);
   expect(stageIdentity(record, BUILD)).toEqual({
-    engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high",
+    engine: "claude", model: "opus", modelLabel: "Opus 5.6", effort: "high",
     source: "configured", modelIsDefault: false, next: null,
   });
 });
@@ -190,7 +190,7 @@ test("a skipped attempt whose agent did start keeps the values it ran on, and na
   const identity = stageIdentity(record, BUILD);
   expect(identity.source).toBe("launched");
   expect([identity.engine, identity.model]).toEqual(["codex", "gpt-6.3-astra"]);
-  expect(identity.next).toEqual({ engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high" });
+  expect(identity.next).toEqual({ engine: "claude", model: "opus", modelLabel: "Opus 5.6", effort: "high" });
 });
 
 test("an engine override of a stage that never ran draws the new engine at once, as configuration", () => {
@@ -207,8 +207,8 @@ test("a stage that has run shows the values it was actually launched on, not the
     { stageId: "build", attempts: [attempt(1, { state: "running", effectiveRole: role({ model: "sonnet", effort: "medium" }) })] },
   ]);
   expect(stageIdentity(record, BUILD)).toEqual({
-    engine: "claude", model: "sonnet", modelLabel: "Sonnet", effort: "medium",
-    source: "launched", modelIsDefault: false, next: { engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high" },
+    engine: "claude", model: "sonnet", modelLabel: "Sonnet 5.6", effort: "medium",
+    source: "launched", modelIsDefault: false, next: { engine: "claude", model: "opus", modelLabel: "Opus 5.6", effort: "high" },
   });
 });
 
@@ -238,7 +238,7 @@ test("the latest own attempt wins, and lineage-adopted evidence is never it", ()
       attempt(3, { historical: true, effectiveRole: role({ model: "fable" }) }),
     ] },
   ]);
-  expect(stageIdentity(record, BUILD).modelLabel).toBe("Sonnet");
+  expect(stageIdentity(record, BUILD).modelLabel).toBe("Sonnet 5.6");
 });
 
 test("a blank model resolves to the engine default, and an uncatalogued id keeps its own text", () => {

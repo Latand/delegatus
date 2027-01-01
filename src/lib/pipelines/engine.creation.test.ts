@@ -1424,7 +1424,7 @@ test("a visual-critic stage is accepted and launches read-only on the role's run
   const { pipelineRoleLookup } = await import("./roles");
   h.ports.roleLookup = pipelineRoleLookup;
   await create(h.ports, [{ id: "shots", kind: "run", role: { roleId: "visual-critic" }, prompt: "Judge the frames", next: null }] as never);
-  const expected = { roleId: "visual-critic", engine: "claude", model: "opus", effort: "high", access: "read-only" };
+  const expected = { roleId: "visual-critic", engine: "claude", model: "claude-opus-5-6", effort: "high", access: "read-only" };
   expect(loadPipelines()[0]!.stages[0]).toMatchObject({ role: { roleId: "visual-critic" }, effectiveRole: expected });
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
@@ -1452,7 +1452,7 @@ test("a visual-critic stage refuses Codex and read-write on create and override"
   expect(codex).toMatchObject({ status: 400, error: "visual-critic runs on claude only" });
   const edited = await patchPipeline(pipeline.id, { action: "override-stage", stageId: "build", role: { roleId: "visual-critic" }, access: "read-write" }, h.ports);
   expect(edited.error).toBeUndefined();
-  const expected = { roleId: "visual-critic", engine: "claude", model: "opus", effort: "high", access: "read-only" };
+  const expected = { roleId: "visual-critic", engine: "claude", model: "claude-opus-5-6", effort: "high", access: "read-only" };
   expect(loadPipelines()[0]!.stages[0]).toMatchObject({ access: "read-only", effectiveRole: expected });
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);

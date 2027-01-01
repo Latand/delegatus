@@ -633,10 +633,10 @@ test("spawn mode freezes omitted runtime fields to the resolved orchestrator def
   }, deps);
 
   expect(result.status).toBe(200);
-  expect(recorded.spawns[0]).toMatchObject({ engine: "claude", model: "opus" });
+  expect(recorded.spawns[0]).toMatchObject({ engine: "claude", model: "claude-opus-5-6" });
   expect(orchestratorSeatFor("proj-a").active).toMatchObject({
     engine: "claude",
-    model: "opus",
+    model: "claude-opus-5-6",
     runtimeIdentityFrozen: true,
   });
 });

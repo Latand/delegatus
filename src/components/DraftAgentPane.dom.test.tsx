@@ -215,7 +215,7 @@ test("the form is the composer alone: no role, directory, select or radio, and t
   expect(host.querySelector('input[type="file"]')!.getAttribute("accept")).toBe("image/*");
   expect(document.activeElement).toBe(host.querySelector("textarea"));
   /* With no tier chosen the face says the engine's default; none is sent. */
-  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Claude · Opus 5.5 · Default");
+  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Claude · Opus 5.6 · Default");
 });
 
 test("Send launches at once in the directory the draft was opened with, with what the pill shows and no role", async () => {
@@ -231,13 +231,13 @@ test("Send launches at once in the directory the draft was opened with, with wha
 
   click(host.querySelector("[data-runtime-pill]")!);
   click(document.querySelector('[data-runtime-popover] [data-runtime-value="tier-high"]')!);
-  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Claude · Opus 5.5 · High");
+  expect(host.querySelector<HTMLElement>("[data-runtime-pill]")!.title).toContain("Claude · Opus 5.6 · High");
   type(host, "Compare the two export screens");
   submit(host);
   await settle();
 
   expect(posts).toHaveLength(1);
-  expect(posts[0]).toMatchObject({ engine: "claude", model: "opus", effort: "high", cwd: "/repos/atlas", taskId: "task-7", prompt: "Compare the two export screens" });
+  expect(posts[0]).toMatchObject({ engine: "claude", model: "claude-opus-5-6", effort: "high", cwd: "/repos/atlas", taskId: "task-7", prompt: "Compare the two export screens" });
   /* The receipt names the launch and its conversation, so the board reads its files again at once. */
   expect(filesRefreshes).toBe(1);
   window.removeEventListener(FILES_CHANGED_EVENT, onFilesChanged);
@@ -565,8 +565,8 @@ test("Codex's speed is said and sent for Codex alone", async () => {
   click(row("fast"));
   expect(pillOf(host).title).toContain("Fast");
 
-  pickModel(host, "claude/opus");
-  expect(pillOf(host).title).toContain("Claude · Opus 5.5 · Default");
+  pickModel(host, "claude/claude-opus-5-6");
+  expect(pillOf(host).title).toContain("Claude · Opus 5.6 · Default");
   expect(pillOf(host).title).not.toContain("Fast");
   expect(pillOf(host).getAttribute("aria-label")).not.toContain("Fast");
   click(pillOf(host));

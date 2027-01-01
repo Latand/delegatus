@@ -7739,11 +7739,11 @@ describe("shipped role defaults rendered evidence", () => {
             expect(cost).toBe(expectedCost);
             if (id === "issue-reporter") {
               expect(await row.innerText()).toContain(translate(locale, "onboarding.agents.role.issueReporter"));
-              expect(await row.locator("select").first().inputValue()).toBe("claude-sonnet-5-5");
+              expect(await row.locator("select").first().inputValue()).toBe("claude-sonnet-5-6");
             }
             if (id === "visual-critic") {
               expect(await row.innerText()).toContain(translate(locale, "onboarding.agents.role.visualCritic"));
-              expect(await row.locator("select").first().inputValue()).toBe("opus");
+              expect(await row.locator("select").first().inputValue()).toBe("claude-opus-5-6");
             }
             const controlsFit = await row.locator("select").evaluateAll((controls) => controls.every((control) => {
               const rect = control.getBoundingClientRect();
@@ -26547,9 +26547,9 @@ describe("model glyphs in place of the stage dot", () => {
   const WORD_HOSTS = new Set(["pnode", "pane-head"]);
   /* The model words a host's accessible text must carry: the catalogue's short
      label, which the identity sentence and the identity line both print. */
-  const MODEL_WORD: Record<string, string> = { opus: "Opus 5.5", fable: "Fable", sonnet: "Sonnet", haiku: "Haiku 5.5", sol: "6-Sol", astra: "6-Astra", terra: "5.6-Terra", luna: "6-Luna" };
+  const MODEL_WORD: Record<string, string> = { opus: "Opus 5.6", fable: "Fable", sonnet: "Sonnet 5.6", haiku: "Haiku 5.5", sol: "6-Sol", astra: "6-Astra", terra: "5.6-Terra", luna: "6-Luna" };
   /* The pane head's glyph names itself with the catalogue's full label. */
-  const MODEL_NAME: Record<string, string> = { opus: "Opus 5.5", fable: "Fable", sonnet: "Sonnet", haiku: "Haiku 5.5", sol: "GPT-6-Sol", astra: "GPT-6-Astra", terra: "GPT-5.6-Terra", luna: "GPT-6-Luna" };
+  const MODEL_NAME: Record<string, string> = { opus: "Opus 5.6", fable: "Fable", sonnet: "Sonnet 5.6", haiku: "Haiku 5.5", sol: "GPT-6-Sol", astra: "GPT-6-Astra", terra: "GPT-5.6-Terra", luna: "GPT-6-Luna" };
   /* The stage state a glyph reading stands for in this fixture, for the words its name must end on. */
   const STATE_OF_READING: Record<string, string> = { running: "running", waiting: "pending", passed: "passed", failed: "failed", needs: "needs_decision" };
   /* The legend: every word on the three cards hidden, so only the drawings
@@ -36871,10 +36871,10 @@ describe("running stage runtime switch", () => {
           await setPhase("rolled-back");
           await page.waitForSelector("[data-runtime-pill-error]", { state: "attached", timeout: 5_000 });
           const rolledBack = await capture("rolled-back");
-          const rolledBackWords = translate(lang, "stageRuntime.rolledBack", { target: "Fable", current: "Opus 5.5", reason: translate(lang, "stageRuntime.reason.switchFailed") });
+          const rolledBackWords = translate(lang, "stageRuntime.rolledBack", { target: "Fable", current: "Opus 5.6", reason: translate(lang, "stageRuntime.reason.switchFailed") });
           expect(rolledBack.error).toBe(rolledBackWords);
           expect(rolledBack.title).toBe(rolledBackWords);
-          expect(rolledBack.face).toContain("Opus 5.5");
+          expect(rolledBack.face).toContain("Opus 5.6");
           expect(rolledBack.busy).toBe(false);
           await openSelector();
           const rolledBackOpen = await measure();
@@ -36885,18 +36885,18 @@ describe("running stage runtime switch", () => {
 
           /* Refused before the turn was cut: the agent never stopped, and the words do not say it did. */
           await setPhase("failed", "target engine is unavailable; stage stays on its runtime");
-          const notSwitchedWords = translate(lang, "stageRuntime.notSwitched", { target: "Fable", current: "Opus 5.5", reason: translate(lang, "stageRuntime.reason.engineUnavailable") });
+          const notSwitchedWords = translate(lang, "stageRuntime.notSwitched", { target: "Fable", current: "Opus 5.6", reason: translate(lang, "stageRuntime.reason.engineUnavailable") });
           await page.waitForFunction((words) => document.querySelector("[data-runtime-pill-error]")?.textContent === words, notSwitchedWords, { timeout: 5_000 });
           const notSwitched = await capture("not-switched");
 
           /* The stop is not confirmed yet: the lane waits for the operator. */
           await setPhase("switching", "runtime switch stop remains unconfirmed: host busy");
-          const waitingWords = translate(lang, "stageRuntime.waiting", { target: "Fable", current: "Opus 5.5", reason: translate(lang, "stageRuntime.reason.stopUnconfirmed") });
+          const waitingWords = translate(lang, "stageRuntime.waiting", { target: "Fable", current: "Opus 5.6", reason: translate(lang, "stageRuntime.reason.stopUnconfirmed") });
           await page.waitForFunction((words) => document.querySelector("[data-runtime-pill-error]")?.textContent === words, waitingWords, { timeout: 5_000 });
           const waiting = await capture("waiting");
 
           await setPhase("failed", "stage stopped by kill during runtime switch");
-          const failedWords = translate(lang, "stageRuntime.failed", { target: "Fable", current: "Opus 5.5", reason: translate(lang, "stageRuntime.reason.kill") });
+          const failedWords = translate(lang, "stageRuntime.failed", { target: "Fable", current: "Opus 5.6", reason: translate(lang, "stageRuntime.reason.kill") });
           await page.waitForFunction((words) => document.querySelector("[data-runtime-pill-error]")?.textContent === words, failedWords, { timeout: 5_000 });
           const failed = await capture("failed");
 

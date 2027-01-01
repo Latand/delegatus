@@ -32,15 +32,18 @@ test("the GPT-6 models have Claude equivalents, and Sonnet no longer lands on a 
   expect(equivalentModel("gpt-6-luna", "claude")).toBe("claude-sonnet-5-6");
   expect(equivalentModel("sonnet", "codex")).toBe("gpt-6.1-sol");
   expect(equivalentModel("claude-sonnet-5-5", "codex")).toBe("gpt-6.1-sol");
+  expect(equivalentModel("claude-opus-5-5", "codex")).toBe("gpt-6.1-sol");
+  expect(equivalentModel("claude-opus-5-6", "codex")).toBe("gpt-6.1-sol");
+  expect(equivalentModel("claude-sonnet-5-6", "codex")).toBe("gpt-6.1-sol");
   expect(equivalentModel("opus", "codex")).toBe("gpt-6.1-sol");
   expect(equivalentModel("haiku", "codex")).toBe("gpt-6-luna");
 });
 
-/* The Sonnet 5.5 / Opus 5.5 table (docs/design/model-sizing-tiers.md §7): with
-   Codex out, Sonnet 5.5 runs the well-scoped rows and Opus the judgment rows. */
-test("with Codex out, every mapping row lands on its Sonnet 5.5 or Opus runtime", () => {
-  const sonnet = (effort: string): RoleConfig => ({ engine: "claude", model: "claude-sonnet-5-5", effort });
-  const opus: RoleConfig = { engine: "claude", model: "opus", effort: "high" };
+/* The Sonnet 5.6 / Opus 5.6 table (docs/design/model-sizing-tiers.md §7): with
+   Codex out, Sonnet 5.6 runs the well-scoped rows and Opus the judgment rows. */
+test("with Codex out, every mapping row lands on its Sonnet 5.6 or Opus runtime", () => {
+  const sonnet = (effort: string): RoleConfig => ({ engine: "claude", model: "claude-sonnet-5-6", effort });
+  const opus: RoleConfig = { engine: "claude", model: "claude-opus-5-6", effort: "high" };
   const rows = [
     [{ roleId: "orchestrator" }, { engine: "codex", model: "gpt-6.1-sol", effort: "medium" }, opus],
     [{ roleId: "architect" }, { engine: "codex", model: "gpt-6.1-sol", effort: "high" }, opus],
@@ -55,6 +58,7 @@ test("with Codex out, every mapping row lands on its Sonnet 5.5 or Opus runtime"
     [{ roleId: "builder", variant: "frontend-fixes" }, { engine: "codex", model: "gpt-6.1-sol", effort: "high" }, sonnet("high")],
     [{ roleId: "builder", variant: "docs-fixes" }, { engine: "codex", model: "gpt-6.1-sol", effort: "high" }, sonnet("high")],
     [{ roleId: "cleaner" }, { engine: "codex", model: "gpt-6-luna", effort: "medium" }, sonnet("high")],
+    [{ roleId: "maintainer" }, { engine: "codex", model: "gpt-6.1-sol", effort: "medium" }, { ...opus, effort: "medium" }],
     [{ roleId: "prod-auditor" }, { engine: "codex", model: "gpt-6.1-sol", effort: "high" }, opus],
     [{ roleId: "deployer" }, { engine: "codex", model: "gpt-6-sol", effort: "medium" }, opus],
     /* Model to model this would be Sonnet at medium: the visual critic judges, so it lands on Opus. */
@@ -76,7 +80,7 @@ test("with Claude out, the orchestrator, the architect and the frontend builder 
 /* docs/design/model-sizing-tiers.md §6: the small-change and docs rows, and no
    row Sonnet may not run lands on it when it moves engine. */
 test("the small-change and docs rows have approved targets, and no denied row lands on Sonnet", () => {
-  const sonnetHigh: RoleConfig = { engine: "claude", model: "claude-sonnet-5-5", effort: "high" };
+  const sonnetHigh: RoleConfig = { engine: "claude", model: "claude-sonnet-5-6", effort: "high" };
   expect(equivalentConfig({ engine: "codex", model: "gpt-6-luna", effort: "high" }, "claude", { roleId: "reviewer", variant: "trivial" })).toEqual({ ...sonnetHigh, effort: "medium" });
   expect(equivalentConfig({ engine: "claude", model: "claude-sonnet-5-5", effort: "medium" }, "codex", { roleId: "reviewer", variant: "trivial" })).toEqual({ engine: "codex", model: "gpt-6-luna", effort: "high" });
   expect(equivalentConfig({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" }, "codex", { roleId: "builder", variant: "trivial" })).toEqual({ engine: "codex", model: "gpt-6-luna", effort: "high" });
@@ -85,7 +89,7 @@ test("the small-change and docs rows have approved targets, and no denied row la
   expect(equivalentConfig({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" }, "claude", { roleId: "builder", variant: "docs" })).toEqual(sonnetHigh);
   for (const row of [{ roleId: "orchestrator" }, { roleId: "architect" }, { roleId: "reviewer" }] as const) {
     for (const model of ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-astra"]) {
-      expect({ row, model: equivalentConfig({ engine: "codex", model, effort: "medium" }, "claude", row).model }).toEqual({ row, model: "opus" });
+      expect({ row, model: equivalentConfig({ engine: "codex", model, effort: "medium" }, "claude", row).model }).toEqual({ row, model: "claude-opus-5-6" });
     }
   }
 });
@@ -96,8 +100,8 @@ test("the frontend and docs fix rows have approved targets on both engines", () 
   for (const variant of ["frontend-fixes", "docs-fixes"] as const) {
     const row = { roleId: "builder", variant } as const;
     expect(equivalentConfig({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" }, "codex", row)).toEqual({ engine: "codex", model: "gpt-6.1-sol", effort: "high" });
-    expect(equivalentConfig({ engine: "codex", model: "gpt-6.1-sol", effort: "high" }, "claude", row)).toEqual({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" });
-    expect(equivalentConfig({ engine: "codex", model: "gpt-6-sol", effort: "high" }, "claude", row)).toEqual({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" });
+    expect(equivalentConfig({ engine: "codex", model: "gpt-6.1-sol", effort: "high" }, "claude", row)).toEqual({ engine: "claude", model: "claude-sonnet-5-6", effort: "high" });
+    expect(equivalentConfig({ engine: "codex", model: "gpt-6-sol", effort: "high" }, "claude", row)).toEqual({ engine: "claude", model: "claude-sonnet-5-6", effort: "high" });
   }
 });
 

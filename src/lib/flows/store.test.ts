@@ -84,7 +84,7 @@ test("new role seeds coexist with a saved pre-registry flow preset", () => {
   expect(mergeSeededPresets([previous])).toContainEqual(previous);
   expect(mergeSeededPresets([previous]).find((preset) => preset.name === "Builder → Architect")?.reviewer).toEqual({
     engine: "claude",
-    model: "opus",
+    model: "claude-opus-5-6",
     effort: "xhigh",
   });
 });
@@ -405,7 +405,7 @@ test("seed presets survive an unreadable role overrides file", () => {
 });
 
 for (const managed of [undefined, "role-registry"] as const) {
-  test(`saved Sol presets survive repeated loads (managed=${managed})`, () => {
+  test(`saved Sol and Sonnet presets survive repeated loads (managed=${managed})`, () => {
     const previous = process.env.LLV_STATE_DIR;
     const state = fs.mkdtempSync(path.join(os.tmpdir(), "llv-saved-sol-"));
     process.env.LLV_STATE_DIR = state;
@@ -413,9 +413,16 @@ for (const managed of [undefined, "role-registry"] as const) {
       const saved = structuredClone(seededPresetsFromRoles()[0]!);
       saved.managed = managed;
       saved.implementer.model = "gpt-5.6-sol";
-      savePresets([saved]);
-      expect(loadPresets()).toContainEqual(saved);
-      expect(loadPresets()).toContainEqual(saved);
+      const sonnet = loadPresets().find(preset => preset.name === "Sonnet → Reviewer")!;
+      expect(sonnet.implementer.model).toBe("claude-sonnet-5-6");
+      sonnet.managed = managed;
+      sonnet.implementer.model = "sonnet";
+      savePresets([saved, sonnet]);
+      for (let read = 0; read < 2; read++) {
+        const presets = loadPresets();
+        expect(presets).toContainEqual(saved);
+        expect(presets.filter(preset => preset.name === sonnet.name)).toEqual([sonnet]);
+      }
     } finally {
       if (previous === undefined) delete process.env.LLV_STATE_DIR;
       else process.env.LLV_STATE_DIR = previous;

@@ -4,13 +4,17 @@ import os from "node:os";
 import path from "node:path";
 
 import { resolveRole, resolveSpawnRole } from "./registry";
+import { VARIANT_PARAMS } from "./paramConfig";
+import { tokenRate } from "@/lib/activity/tokenPrices";
+import { effortScale } from "@/lib/agent/efforts";
+import { claudeCapacity } from "@/lib/scanner/contextCapacity";
 
 import * as stateOwnership from "@/lib/stateOwnership";
 
 import { RoleAuditError, TRANSFER_ROLE_WRITER } from "./audit";
 import { applyRoleMappingRetirements, ROLE_MAPPING_RETIREMENTS } from "./retirements";
 import { applyRoleMappingPatch, changeRoleMapping, importedRoleAntigravityMoves, importedRoleRow, loadRoleDefinitions, loadRoleOverrides, loadRoleRegistrySnapshot, mergeRoleDefinitions, parseRoleMappingPatch, prepareImportedRoleAudit, saveRoleMapping, saveRoleOverrides, withRoleRegistryLock } from "./store";
-import type { RoleConfig } from "./types";
+import { ROLE_VARIANT_IDS, type RoleConfig, type VariantRoleId } from "./types";
 
 function writeLegacyRoleFixture(file: string, bytes: string): void {
   const directory = path.dirname(file);
@@ -27,8 +31,8 @@ test("fresh installs and config:null resets restore every shipped role and varia
       builder: codex("gpt-6.1-sol", "high"),
       reviewer: codex("gpt-6.1-sol", "xhigh"),
       verifier: codex("gpt-6.1-sol", "high"),
-      architect: claude("opus", "xhigh"),
-      orchestrator: claude("opus", "high"),
+      architect: claude("claude-opus-5-6", "xhigh"),
+      orchestrator: claude("claude-opus-5-6", "high"),
       legatus: codex("gpt-6.1-sol", "high"),
       cleaner: codex("gpt-6.1-sol", "high"),
       curator: codex("gpt-6.1-sol", "high"),
@@ -36,17 +40,17 @@ test("fresh installs and config:null resets restore every shipped role and varia
       deployer: codex("gpt-6.1-sol", "medium"),
       merger: codex("gpt-6.1-sol", "high"),
       maintainer: codex("gpt-6.1-sol", "medium"),
-      "issue-reporter": claude("claude-sonnet-5-5", "high"),
-      "visual-critic": claude("opus", "high"),
+      "issue-reporter": claude("claude-sonnet-5-6", "high"),
+      "visual-critic": claude("claude-opus-5-6", "high"),
     };
     const expectedVariants = {
       builder: {
-        trivial: claude("claude-sonnet-5-5", "high"),
-        frontend: claude("claude-sonnet-5-5", "high"),
-        docs: claude("claude-sonnet-5-5", "high"),
+        trivial: claude("claude-sonnet-5-6", "high"),
+        frontend: claude("claude-sonnet-5-6", "high"),
+        docs: claude("claude-sonnet-5-6", "high"),
         "apply-fixes": codex("gpt-6-luna", "high"),
-        "frontend-fixes": claude("claude-sonnet-5-5", "high"),
-        "docs-fixes": claude("claude-sonnet-5-5", "high"),
+        "frontend-fixes": claude("claude-sonnet-5-6", "high"),
+        "docs-fixes": claude("claude-sonnet-5-6", "high"),
       },
       reviewer: { trivial: codex("gpt-6-luna", "high") },
     };
@@ -54,6 +58,24 @@ test("fresh installs and config:null resets restore every shipped role and varia
       const roles = loadRoleDefinitions();
       expect(Object.fromEntries(roles.map(({ id, config }) => [id, config]))).toEqual(expected);
       expect(Object.fromEntries(roles.filter((role) => role.variants).map(({ id, variants }) => [id, variants]))).toEqual(expectedVariants);
+      for (const role of roles) {
+        const required = Object.fromEntries(role.parameters.filter(p => p.required).map(p => [p.key, "sample"]));
+        const variants = ROLE_VARIANT_IDS[role.id as VariantRoleId] ?? [];
+        for (const variant of [null, ...variants]) {
+          const params = variant ? { ...required, ...VARIANT_PARAMS[variant] } : required;
+          const resolved = resolveRole(role.id, params, {}, roles);
+          if (!resolved.ok) throw new Error(resolved.error);
+          const config = resolved.value.config;
+          const shipped = variant ? role.variants?.[variant] : role.config;
+          if (!shipped) throw new Error(`Missing shipped row for ${role.id}:${variant}`);
+          expect(config).toEqual(shipped);
+          if (config.engine !== "claude") continue;
+          expect(config.model).toMatch(/^claude-(opus|sonnet)-5-6$/);
+          expect(claudeCapacity(config.model)?.windowTokens).toBe(1_000_000);
+          expect(effortScale(config.engine, config.model)).toContain(config.effort);
+          expect(tokenRate(config.model, "standard", "2026-12-22")).not.toBeNull();
+        }
+      }
     };
     check();
     /* The visual critic runs on Claude only, so its edit stays there. */
@@ -179,7 +201,7 @@ test("builder variants round-trip under schema 2, and a schema 1 file still read
     expect(loadRoleOverrides().schemaVersion).toBe(2);
     const builder = loadRoleDefinitions().find((role) => role.id === "builder")!;
     expect(builder.variants?.["apply-fixes"]).toEqual(variant);
-    expect(builder.variants?.frontend).toEqual({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" });
+    expect(builder.variants?.frontend).toEqual({ engine: "claude", model: "claude-sonnet-5-6", effort: "high" });
     expect(resolveRole("builder", { mode: "apply-fixes" })).toMatchObject({ ok: true, value: { config: variant } });
 
     /* Variants belong to the builder alone, and an invalid variant fails closed. */
@@ -221,7 +243,7 @@ test("a mapping patch drops rows equal to the shipped value and keeps scaffold o
     {
       reviewer: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" } },
       cleaner: { config: null },
-      builder: { variants: { frontend: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } },
+      builder: { variants: { frontend: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" } } },
     },
   );
   expect(next).toEqual({ reviewer: { promptScaffold: "mine" } });
@@ -292,7 +314,7 @@ test("reviewer variants load and save, and schema 3 appears only when a newer va
     expect(() => saveRoleOverrides({ reviewer: { variants: { frontend: luna } } })).toThrow();
     expect(() => saveRoleOverrides({ architect: { variants: { trivial: luna } } })).toThrow();
     /* The shipped values of the new rows are never written, so an untouched install keeps schema 1. */
-    saveRoleMapping({ builder: { variants: { trivial: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" }, docs: null } }, reviewer: { variants: { trivial: null } } });
+    saveRoleMapping({ builder: { variants: { trivial: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" }, docs: null } }, reviewer: { variants: { trivial: null } } });
     expect(readFile(file)).toEqual({ schemaVersion: 1, overrides: {} });
   });
 });
@@ -322,8 +344,8 @@ test("a mapping patch putting a role on a light model it may not run is refused 
 test("the boot pass drops rows equal to shipped, keeps the rest and every scaffold", () => {
   withStateDir("llv-role-normalize-", (_state, file) => {
     writeLegacyRoleFixture(file, JSON.stringify({ schemaVersion: 2, overrides: {
-      orchestrator: { config: { engine: "claude", model: "opus", effort: "high" } },
-      architect: { config: { engine: "claude", model: "opus", effort: "xhigh" }, promptScaffold: "mine {{mode}}" },
+      orchestrator: { config: { engine: "claude", model: "claude-opus-5-6", effort: "high" } },
+      architect: { config: { engine: "claude", model: "claude-opus-5-6", effort: "xhigh" }, promptScaffold: "mine {{mode}}" },
       builder: { config: { engine: "codex", model: "gpt-6-sol", effort: "high" }, variants: { "apply-fixes": { engine: "codex", model: "gpt-6-luna", effort: "high" } } },
       reviewer: { config: { model: "gpt-6.1-sol" } },
     } }));
@@ -333,6 +355,26 @@ test("the boot pass drops rows equal to shipped, keeps the rest and every scaffo
       builder: { config: { engine: "codex", model: "gpt-6-sol", effort: "high" } },
     } });
     expect(applyRoleMappingRetirements([])).toEqual({ state: "unchanged" });
+  });
+});
+
+test("boot keeps saved aliases and 5.5 pins while an exact 5.6 match follows the default", () => {
+  withStateDir("llv-role-pins-", () => {
+    const config = (model: string): RoleConfig => ({ engine: "claude", model, effort: "high" });
+    const saved = {
+      orchestrator: { config: config("opus") },
+      "visual-critic": { config: config("claude-opus-5-5") },
+      builder: { variants: { frontend: config("claude-sonnet-5-5") } },
+    };
+    const current = config("claude-sonnet-5-6");
+    saveRoleOverrides({ ...saved, "issue-reporter": { config: current } });
+    expect(applyRoleMappingRetirements(ROLE_MAPPING_RETIREMENTS, () => "2026-12-30T00:00:00.000Z"))
+      .toEqual({ state: "written", normalized: ["issue-reporter"], reset: [] });
+    expect(loadRoleOverrides().overrides).toEqual(saved);
+    expect(resolveRole("issue-reporter")).toMatchObject({ ok: true, value: { config: current } });
+    expect(resolveRole("orchestrator")).toMatchObject({ ok: true, value: saved.orchestrator });
+    expect(resolveRole("visual-critic")).toMatchObject({ ok: true, value: saved["visual-critic"] });
+    expect(resolveRole("builder", { domain: "frontend" })).toMatchObject({ ok: true, value: { config: saved.builder.variants.frontend } });
   });
 });
 
@@ -348,7 +390,7 @@ test("a retirement resets only an exact match, records it once, and is not re-ap
       overrides: {},
       retirements: { [RETIREMENT.id]: { at: "2026-09-27T08:00:00.000Z", reset: { row: "builder:frontend", from: xhigh } } },
     });
-    expect(resolveRole("builder", { domain: "frontend" })).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } });
+    expect(resolveRole("builder", { domain: "frontend" })).toMatchObject({ ok: true, value: { config: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" } } });
     expect(loadRoleRegistrySnapshot().resets).toEqual([{ id: RETIREMENT.id, row: "builder:frontend", from: xhigh, at: "2026-09-27T08:00:00.000Z" }]);
 
     /* The operator restores the old value: the reset notice clears, the retirement stays applied. */

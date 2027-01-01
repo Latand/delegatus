@@ -4450,7 +4450,7 @@ test("an accepted role spawn answers which model runs", async () => {
       }),
     }), dependencies);
     expect(response.status).toBe(202);
-    expect(await response.json()).toMatchObject({ runtime: "builder·trivial claude/claude-sonnet-5-5/high" });
+    expect(await response.json()).toMatchObject({ runtime: "builder·trivial claude/claude-sonnet-5-6/high" });
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];

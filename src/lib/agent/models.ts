@@ -70,15 +70,11 @@ const ANTIGRAVITY_MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
 export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity", readonly AgentModelOption[]> = {
   claude: [
-    // Opus 5.6 and Sonnet 5.6 ship in Claude Code 2.1.354, whose `opus` and
-    // `sonnet` aliases still launch the 5.5 releases. Fresh menus offer the
-    // pinned 5.6 rows; the alias and 5.5 rows are retired, so saved selections
-    // and pins keep reading and launching what they named.
+    // Fresh menus offer pinned 5.6 releases. Saved aliases follow Claude Code's
+    // first-party defaults, while saved 5.5 ids still launch those releases.
     { id: "claude-opus-5-6", label: "Opus 5.6", shortLabel: "Opus 5.6", use: "review" },
     { id: "claude-sonnet-5-6", label: "Sonnet 5.6", shortLabel: "Sonnet 5.6", use: "implement" },
-    // Claude Code 2.1.280 resolves the `opus` alias to claude-opus-5-5 on
-    // first-party auth, so the alias row names what it launches.
-    { id: "opus", label: "Opus 5.5", shortLabel: "Opus 5.5", use: "review", retired: true },
+    { id: "opus", label: "Opus 5.6", shortLabel: "Opus 5.6", use: "review", retired: true },
     { id: "claude-opus-5-5", label: "Claude Opus 5.5", shortLabel: "Opus 5.5", use: "review", retired: true },
     // What `fable` runs depends on the installed Claude Code: 2.1.318 resolves
     // it to claude-fable-5-1, 2.1.321 to claude-fable-5-2. Its label names no
@@ -88,9 +84,7 @@ export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity
     { id: "fable", label: "Fable", shortLabel: "Fable", use: "general", retired: true },
     { id: "claude-fable-5-2", label: "Fable 5.2", shortLabel: "Fable 5.2", use: "general" },
     { id: "claude-fable-5-1", label: "Fable 5.1", shortLabel: "Fable 5.1", use: "general", retired: true },
-    { id: "sonnet", label: "Sonnet", shortLabel: "Sonnet", use: "implement", retired: true },
-    // Pinned id of the Sonnet the `sonnet` alias resolves to in Claude Code
-    // 2.1.284. The alias moves when the next Sonnet ships; this row does not.
+    { id: "sonnet", label: "Sonnet 5.6", shortLabel: "Sonnet 5.6", use: "implement", retired: true },
     { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", shortLabel: "Sonnet 5.5", use: "implement", retired: true },
     // Claude Code 2.1.296 resolves `haiku` to claude-haiku-5-5 on
     // first-party auth. Haiku 4.5 is retired: saved selections still read and launch.
@@ -141,11 +135,8 @@ export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity
 };
 
 /** The rows a picker offers for `engine`. A retired row is listed only while it
-    is a current choice, so a saved selection is never rewritten. A launch alias
-    that names the same release as a pinned row stays valid but is not listed
-    beside it, unless it is a current choice, which then stands in for the
-    pinned row. With several current choices (what runs, what is drafted), the
-    earlier one decides between an alias and its pinned row. */
+    is a current choice, so a saved selection is never rewritten. Only rows
+    marked duplicateOf stand in for their pin, with earlier choices winning. */
 export function listedModels(
   engine: "claude" | "codex" | "copilot" | "antigravity",
   current?: string | null | readonly (string | null | undefined)[],
@@ -157,8 +148,16 @@ export function listedModels(
     if (!row.duplicateOf || !kept.has(row.id) || !kept.has(row.duplicateOf)) continue;
     kept.delete(order.indexOf(row.id) < order.indexOf(row.duplicateOf) ? row.duplicateOf : row.id);
   }
-  const alias = rows.find((option) => option.duplicateOf && kept.has(option.id));
-  return rows.filter((option) => kept.has(option.id) || (!option.duplicateOf && !option.retired && option.id !== alias?.duplicateOf));
+  const replaced = new Set(rows.filter((option) => option.duplicateOf && kept.has(option.id)).map((option) => option.duplicateOf));
+  return rows.filter((option) => kept.has(option.id) || (!option.duplicateOf && !option.retired && !replaced.has(option.id)))
+    .map(pickerModelOption);
+}
+
+/** Distinguish a saved moving alias from its selectable pin in menus only. */
+export function pickerModelOption<T extends { id: string; label: string; retired?: boolean }>(option: T): T {
+  return option.retired && (option.id === "opus" || option.id === "sonnet")
+    ? { ...option, label: `${option.label} (${option.id})` }
+    : option;
 }
 
 export type LaunchModelValidation = { model: string } | { error: string };
@@ -192,17 +191,15 @@ export function defaultModelFor(engine: "claude" | "codex" | "copilot" | "antigr
 const CLAUDE_MODEL_FAMILIES = ["fable", "opus", "sonnet", "haiku"] as const;
 export type ClaudeLaunchModel = (typeof CLAUDE_MODEL_FAMILIES)[number];
 
-/** The release each launch alias runs on the installed Claude Code (2.1.321),
-    as its bundled catalogue's `aliases.<family>.default` names it for
-    first-party auth. The context-window registry and the onboarding cost
-    estimate read an alias through this table, so they price and size what the
-    alias launches. Claude Code 2.1.318 and earlier resolve `fable` to
+/** Claude Code 2.1.358's cached model catalogue names the first-party releases
+    in `catalog.config.provider_alias_targets.<family>.default`. Other providers
+    can override them. Claude Code 2.1.318 and earlier resolve `fable` to
     claude-fable-5-1 instead; the picker therefore launches Fable 5.2 by its
     pinned id, which does not depend on the installed alias table. */
 export const CLAUDE_ALIAS_RELEASES: Readonly<Record<ClaudeLaunchModel, string>> = {
   fable: "claude-fable-5-2",
-  opus: "claude-opus-5-5",
-  sonnet: "claude-sonnet-5-5",
+  opus: "claude-opus-5-6",
+  sonnet: "claude-sonnet-5-6",
   haiku: "claude-haiku-5-5",
 };
 
@@ -231,13 +228,13 @@ export function claudeCatalogModelId(value: string | null | undefined): string |
   return claudePinnedModelId(value) ?? normalizeClaudeLaunchModel(value);
 }
 
-/** The pinned catalogue id a Claude model id names (`claude-fable-5-2`, with or
-    without a dated suffix), or null for an alias or an id the catalogue does
+/** The pinned catalogue id a Claude model id names, ignoring a date and
+    trailing [1m] tag, or null for an alias or an id the catalogue does
     not pin. Resume keeps such an id, so a conversation goes on with the release
     it ran on instead of whatever the family alias names in the installed CLI. */
 export function claudePinnedModelId(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
-  const model = value.trim().toLowerCase().replace(/-20\d{6}$/, "");
+  const model = value.trim().toLowerCase().replace(/\[1m\]$/, "").replace(/-20\d{6}$/, "");
   const pinned = ENGINE_MODELS.claude.find((option) => option.id === model && /\d/.test(option.id));
   return pinned ? pinned.id : null;
 }

@@ -261,7 +261,7 @@ export const ROLE_DEFAULTS: readonly RoleDefinition[] = [
     id: "orchestrator",
     name: "Orchestrator",
     description: "Coordinates fresh agents through the Delegatus control plane.",
-    config: { engine: "claude", model: "opus", effort: "high" },
+    config: { engine: "claude", model: "claude-opus-5-6", effort: "high" },
     parameters: [
       { key: "mode", label: "Mode", description: "Operating mode for the coordination run.", kind: "select", options: ["standard", "plan-tickets", "wayfind", "backlog-campaign"] },
       { key: "repo", label: "Repository", description: "Repository for backlog-campaign mode.", kind: "text" },
@@ -340,7 +340,7 @@ export const ROLE_DEFAULTS: readonly RoleDefinition[] = [
     id: "architect",
     name: "Architect",
     description: "Produces an evidence-grounded design without product edits. claude/fable/high per lane for the largest cross-cutting designs.",
-    config: { engine: "claude", model: "opus", effort: "xhigh" },
+    config: { engine: "claude", model: "claude-opus-5-6", effort: "xhigh" },
     parameters: [
       { key: "mode", label: "Mode", description: "Architecture output mode.", kind: "select", options: ["design", "spec", "architecture-audit"] },
     ],
@@ -426,7 +426,7 @@ export const ROLE_DEFAULTS: readonly RoleDefinition[] = [
   {
     id: "issue-reporter", name: "Issue-reporter",
     description: "Reviews a Delegatus bug report and returns its preview; never publishes.",
-    config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" },
+    config: { engine: "claude", model: "claude-sonnet-5-6", effort: "high" },
     parameters: [], promptScaffold: `${ISSUE_REPORTER_BODY}\n\n${WORKING_RULES}`,
     safetyFences: ["Read-only: no edits, staging, commits, pushes, service restarts, forge comments or issues.", "Never publish: writes are issue_report with action preview and leave_lesson correction:true for an operator correction. Never start a child agent or pipeline."],
     capabilities: ["read-only"],
@@ -434,7 +434,7 @@ export const ROLE_DEFAULTS: readonly RoleDefinition[] = [
   {
     id: "visual-critic", name: "Visual critic",
     description: "Judges UI and every prototype frame. Prototype lane: prototype → critic → proto-fix (2 rounds) → publish.",
-    config: { engine: "claude", model: "opus", effort: "high" },
+    config: { engine: "claude", model: "claude-opus-5-6", effort: "high" },
     parameters: [], promptScaffold: `${VISUAL_CRITIC_BODY}\n\n${WORKING_RULES}`,
     safetyFences: ["Read-only: no edits, staging, commits, pushes, service restarts or forge comments.", "Every finding names the frames it shows in: surface, width, language and theme."],
     capabilities: ["read-only"],

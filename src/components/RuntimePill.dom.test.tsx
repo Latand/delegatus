@@ -740,9 +740,9 @@ test("a structured face seeded before the runtime reported an effort follows the
   const { host, root } = await renderPill(
     <RuntimePill file={{ ...claudeSeat, effort: null }} surface="structured" runtimeSettings={CLAUDE_STRUCTURED} />,
   );
-  expect(faceOf(host)).toContain("Opus 5.5 · Light");
+  expect(faceOf(host)).toContain("Opus 5.6 · Light");
   await rerender(root, <RuntimePill file={claudeSeat} surface="structured" runtimeSettings={CLAUDE_STRUCTURED} />);
-  expect(faceOf(host)).toContain("Opus 5.5 · High");
+  expect(faceOf(host)).toContain("Opus 5.6 · High");
   await act(async () => root.unmount());
 });
 
@@ -756,7 +756,7 @@ test("a rotation does not carry the previous seat's runtime onto the new seat's 
   localStorage.setItem("llvAgentRuntime:conversation_previous_seat:profile", JSON.stringify({ model: "gpt-5.6-sol", effort: "low" }));
 
   await rerender(root, <RuntimePill file={claudeSeat} surface="structured" runtimeSettings={CLAUDE_STRUCTURED} />);
-  expect(faceOf(host)).toContain("Opus 5.5 · High");
+  expect(faceOf(host)).toContain("Opus 5.6 · High");
   expect(sendRuntimeFrom(claudeSeat)).toBeUndefined();
   expect(localStorage.getItem("llvAgentRuntime:conversation_claude:profile")).toBeNull();
   expect(JSON.parse(localStorage.getItem("llvAgentRuntime:conversation_previous_seat:profile")!)).toEqual({ model: "gpt-5.6-sol", effort: "low" });
@@ -785,19 +785,19 @@ test("a chosen tier holds through the apply and the poll that reports it, then t
   await click(host.querySelector("[data-runtime-pill]")!);
   await click([...host.ownerDocument.querySelectorAll('[data-runtime-row="tier"]')].find((row) => row.textContent === "Medium")!);
   expect(requests.at(-1)).toMatchObject({ action: "reconfigure", model: "opus", effort: "medium" });
-  expect(faceOf(host)).toContain("Opus 5.5 · Medium");
+  expect(faceOf(host)).toContain("Opus 5.6 · Medium");
 
   /* An unrelated poll while the apply is in flight leaves the choice alone. */
   await rerender(root, <RuntimePill file={{ ...claudeSeat, mtime: 2 }} surface="structured" runtimeSettings={CLAUDE_STRUCTURED} />);
-  expect(faceOf(host)).toContain("Opus 5.5 · Medium");
+  expect(faceOf(host)).toContain("Opus 5.6 · Medium");
 
   const applied = structuredSession("applied");
   await rerender(root, <RuntimePill file={{ ...claudeSeat, effort: "medium" }} surface="structured" runtimeSettings={CLAUDE_STRUCTURED} runtimeSession={applied} />);
-  expect(faceOf(host)).toContain("Opus 5.5 · Medium");
+  expect(faceOf(host)).toContain("Opus 5.6 · Medium");
 
   /* Something else moves the runtime: the face says so. */
   await rerender(root, <RuntimePill file={{ ...claudeSeat, effort: "xhigh" }} surface="structured" runtimeSettings={CLAUDE_STRUCTURED} runtimeSession={applied} />);
-  expect(faceOf(host)).toContain("Opus 5.5 · Extra High");
+  expect(faceOf(host)).toContain("Opus 5.6 · Extra High");
   await act(async () => root.unmount());
 });
 
@@ -821,7 +821,7 @@ test("a selection the seat inherited never rides a send the face does not name",
   const { host, root } = await renderPill(
     <RuntimePill file={claudeSeat} surface="structured" runtimeSettings={CLAUDE_STRUCTURED} />,
   );
-  expect(faceOf(host)).toContain("Opus 5.5 · High");
+  expect(faceOf(host)).toContain("Opus 5.6 · High");
   expect(sendRuntimeFrom(claudeSeat)).toBeUndefined();
   await act(async () => root.unmount());
 });
@@ -1226,7 +1226,7 @@ test("a model the catalogue does not list is named as the transcript reports it,
   await act(async () => codex.root.unmount());
   const claude = await renderPill(<RuntimePill file={{ ...claudeSeat, model: "opus-4-1", launchModel: "opus" }} surface="structured" runtimeSettings={CLAUDE_STRUCTURED} />);
   expect(faceOf(claude.host)).toContain("Opus 4.1");
-  expect(faceOf(claude.host)).not.toContain("Opus 5.5");
+  expect(faceOf(claude.host)).not.toContain("Opus 5.6");
   await act(async () => claude.root.unmount());
 });
 

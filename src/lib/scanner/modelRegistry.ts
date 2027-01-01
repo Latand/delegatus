@@ -1,4 +1,4 @@
-export const MODEL_REGISTRY_VERSION = "2026-11-09";
+export const MODEL_REGISTRY_VERSION = "2026-12-30";
 
 interface RegistryEntry {
   standard: number;
@@ -16,6 +16,7 @@ const MODEL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
   "fable-5": { standard: ONE_MILLION },
   "mythos-5": { standard: ONE_MILLION },
   "mythos-preview": { standard: ONE_MILLION },
+  // Anthropic, Models overview (context window): https://platform.claude.com/docs/en/models/overview
   "opus-5-6": { standard: ONE_MILLION },
   "sonnet-5-6": { standard: ONE_MILLION },
   "opus-5-5": { standard: ONE_MILLION },
@@ -40,8 +41,8 @@ const MODEL_REGISTRY_ALIASES: Readonly<Record<string, string>> = {
      exact id it ran, so only an unresolved launch alias reads through this
      row, and both releases have the same window. */
   fable: "fable-5-2",
-  opus: "opus-5-5",
-  sonnet: "sonnet-5-5",
+  opus: "opus-5-6",
+  sonnet: "sonnet-5-6",
   haiku: "haiku-5-5",
 };
 

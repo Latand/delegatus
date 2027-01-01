@@ -40,9 +40,9 @@ import {
   orchestratorRoleTable,
 } from "./prompt";
 
-test("the manager draft defaults to the Claude Opus alias on low effort through the role preset", () => {
+test("the manager draft defaults to the pinned Opus 5.6 on high effort through the role preset", () => {
   /* OrchestratorPanel seeds its shared launch controls from this live preset. */
-  expect(ORCHESTRATOR_SPAWN_CONFIG).toMatchObject({ engine: "claude", model: "opus", effort: "high", role: "orchestrator" });
+  expect(ORCHESTRATOR_SPAWN_CONFIG).toMatchObject({ engine: "claude", model: "claude-opus-5-6", effort: "high", role: "orchestrator" });
 });
 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
@@ -678,7 +678,7 @@ test("delivery preserves orders adjacent to table rows, override notes and table
   const before = "Check the queue.";
   const after = "- Hold the release.";
   const expected = orchestratorMandateForDelivery(before + "\n" + after);
-  for (const section of [stale, linked, stale + "\n" + linked]) {
+  for (const section of [stale, stale.replaceAll("5.6", "5.5"), linked, stale + "\n" + linked]) {
     const fresh = orchestratorMandateForDelivery([before, section, after].join("\n"));
     expect(fresh).toBe(expected);
     expect(orchestratorMandateForDelivery(fresh)).toBe(fresh);
@@ -742,7 +742,7 @@ test("the role table tells the seat to size lanes, lists every variant and names
   const table = orchestratorRoleTable(roles);
   const builderRow = table.split("\n").find((line) => line.startsWith("| builder |"))!;
   /* Variants that share a runtime are listed once under it. */
-  expect(builderRow).toContain("size=trivial, domain=frontend, domain=docs, domain=frontend mode=apply-fixes, domain=docs mode=apply-fixes: claude/claude-sonnet-5-5/high; mode=apply-fixes: codex/gpt-6-luna/high.");
+  expect(builderRow).toContain("size=trivial, domain=frontend, domain=docs, domain=frontend mode=apply-fixes, domain=docs mode=apply-fixes: claude/claude-sonnet-5-6/high; mode=apply-fixes: codex/gpt-6-luna/high.");
   const reviewerRow = table.split("\n").find((line) => line.startsWith("| reviewer |"))!;
   expect(reviewerRow).toContain("size=trivial: codex/gpt-6-luna/high.");
   expect(table).toContain("builder:frontend (was claude/opus/xhigh); tell the operator");

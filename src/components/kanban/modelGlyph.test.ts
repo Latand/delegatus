@@ -64,7 +64,7 @@ test("any other model, engine or a blank record has no glyph, so the host keeps 
 
 test("the accessible name takes the catalogue's full label", () => {
   expect(modelGlyphName("codex", "gpt-6-astra")).toBe("GPT-6-Astra");
-  expect(modelGlyphName("claude", "opus")).toBe("Opus 5.5");
+  expect(modelGlyphName("claude", "opus")).toBe("Opus 5.6");
   expect(modelGlyphName("claude", "fable")).toBe("Fable");
   expect(modelGlyphName("claude", "claude-fable-5-2")).toBe("Fable 5.2");
   expect(modelGlyphName("claude", "fable-5-1")).toBe("Fable 5.1");

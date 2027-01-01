@@ -76,7 +76,7 @@ test.each([
   ["an alias the CLI now runs as a newer release", "opus", "opus-5-6", "Opus 5.6"],
   ["an alias with the full transcript id", "opus", "claude-opus-5-6", "Opus 5.6"],
   ["a pinned launch the transcript has not reached yet", "claude-opus-5-6", "claude-opus-5-5", "Opus 5.6"],
-  ["an alias of another family than the last answer", "opus", "claude-sonnet-5-6", "Opus 5.5"],
+  ["an alias of another family than the last answer", "opus", "claude-sonnet-5-6", "Opus 5.6"],
 ])("the header names the release the seat runs: %s", async (_case, launched, observed, name) => {
   setLocale("en");
   const scope = await render(launched, "high", "claude", null, observed);
@@ -87,7 +87,7 @@ test.each([
 test("the header names the alias by its catalogue label and the tier by the English word", async () => {
   setLocale("en");
   const scope = await render("opus", "high");
-  expect(modelNode(scope).textContent).toBe(`Opus 5.5 · ${translate("en", "reasoningTier.high")}`);
+  expect(modelNode(scope).textContent).toBe(`Opus 5.6 · ${translate("en", "reasoningTier.high")}`);
   expect(modelNode(scope).getAttribute("data-orchestrator-model")).toBe("opus");
   expect(modelNode(scope).textContent).not.toContain("opus ");
 });
@@ -96,7 +96,7 @@ test("the Ukrainian header reads the tier in Ukrainian", async () => {
   setLocale("uk");
   const scope = await render("opus", "high");
   expect(translate("uk", "reasoningTier.high")).not.toBe(translate("en", "reasoningTier.high"));
-  expect(modelNode(scope).textContent).toBe(`Opus 5.5 · ${translate("uk", "reasoningTier.high")}`);
+  expect(modelNode(scope).textContent).toBe(`Opus 5.6 · ${translate("uk", "reasoningTier.high")}`);
 });
 
 test("a Codex model keeps its stored id", async () => {

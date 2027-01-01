@@ -38,9 +38,9 @@ test("every launch alias is priced as the release the installed CLI runs for it"
   expect(tokenRate(CLAUDE_ALIAS_RELEASES.fable, "standard")?.input).toBe(8);
   expect(tokenRate("claude-fable-5-1", "standard")?.input).toBe(10);
   for (const [alias, release] of Object.entries(CLAUDE_ALIAS_RELEASES)) {
-    const rate = tokenRate(release, "standard", "2026-12-20");
+    const rate = tokenRate(release, "standard", "2026-12-22");
     expect(rate).not.toBeNull();
-    expect(tokenRate(alias, "standard", "2026-12-20")).toEqual(rate);
+    expect(tokenRate(alias, "standard", "2026-12-22")).toEqual(rate);
   }
   expect(tokenRate("claude-opus-99", "standard")).toBeNull();
 });
