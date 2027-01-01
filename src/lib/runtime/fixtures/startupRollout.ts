@@ -70,7 +70,7 @@ if (mode === "engine") {
         writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
     if (mode === "legacy" || mode === "refused-notice") {
       const id = `startup-quarantine-${createHash("sha256").update(keyId).digest("hex").slice(0, 32)}`;
-      mutateTasks(tasks => ({ tasks: [...tasks, { id, project: "dir-fixture", text: "Legacy missing-rollout quarantine",
+      mutateTasks(tasks => ({ tasks: [...tasks, { id, project: "dir-fixture", text: `Structured host startup quarantine\n\n${keyId}\nReason: missing-rollout. Only this row retries with bounded backoff.`,
         status: "inbox", placement: "unplaced", assignments: [], createdAt: at, updatedAt: at,
         ...(mode === "refused-notice" ? { prototypeReviews: [{ id: "notice-decision", taskId: id, project: "dir-fixture",
           title: "Pending decision fixture", createdAt: at, source: { conversationId: null },

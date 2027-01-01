@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { taskRevision } from "@/lib/tasks/revision";
 import type { TaskWithRevision } from "@/lib/tasks/revision";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,7 +12,7 @@ import path from "node:path";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { persistProjectAliases, resetProjectAliasesForTests } from "@/lib/projects/aliases";
 import { deleteTask, patchTask, createTask } from "@/lib/tasks/commands";
-import { loadTasks, loadTasksFile, mutateTasksFile, mutateTasks, mutateLinkedTasks, taskFeedSource, mutateTaskPrototypeRound } from "@/lib/tasks/store";
+import { loadTasks, loadTasksForList, loadTasksFile, mutateTasksFile, mutateTasks, mutateLinkedTasks, taskFeedSource, mutateTaskPrototypeRound } from "@/lib/tasks/store";
 import { BOARD_TASKS_PER_PROJECT_LIMIT } from "@/lib/tasks/commands";
 import { countBoardTasks, DONE_TASK_BOARD_RETENTION_MS } from "@/lib/tasks/boardVisibility";
 import { type BoardTask } from "@/lib/tasks/types";
@@ -22,6 +22,7 @@ import { noteStateCommit, setStateFreeBytesProbeForTests, stateWriteHealth } fro
 import { readSeatTickState, writeSeatTickState } from "@/lib/monitor/seatTickState";
 import { buildPipeline, findPipelineRecord, savePipelines, withPipelineMutation } from "@/lib/pipelines/store";
 
+import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
 import { TaskExchange } from "./taskExchange";
 import { shutdownTaskPageWorker } from "./taskPageWorker";
 import { serveTasks } from "./taskServe";
@@ -77,6 +78,336 @@ function linkedInstall(options: { link?: boolean; reverse?: boolean } = {}) {
   mutateTasks(() => ({ tasks: [], result: null }), file);
   return { activate, state, file, db: path.join(state, "state.sqlite") };
 }
+
+function alarmEntry(state: string) {
+  const cwd = path.join(state, "widget");
+  fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, ".git", "HEAD"), "ref: refs/heads/main\n");
+  fs.writeFileSync(path.join(cwd, ".git", "config"), `[remote "origin"]\n  url = https://${remote}\n`);
+  const entry = { cwd, key: { engine: "codex" as const, sessionId: "25300000-0000-0000-0000-000000000088" } };
+  setSystemTime(new Date("2026-10-17T00:00:00Z"));
+  return entry;
+}
+
+test("linked host alarms reuse and close only the local machine's notice", async () => {
+  const { orphanedHostNotice, startupRowNotice } = await import("@/lib/runtime/startupRowRetries");
+  const { state, file } = linkedInstall();
+  const entry = alarmEntry(state);
+  await orphanedHostNotice(entry, []);
+  const initial = loadTasks(file)[0]!;
+  expect(initial).toMatchObject({ project: key, machine: SELF, status: "assigned" });
+  await orphanedHostNotice(entry, []);
+  expect(loadTasks(file)).toEqual([initial]);
+  mutateTasks(tasks => ({ tasks: tasks.map(task => ({ ...task, machine: PEER })), result: null }), file);
+  const foreign = find(file, initial.id)!;
+  expect(foreign.machine).toBe(PEER);
+  await orphanedHostNotice(entry, []);
+  const local = loadTasks(file).find(task => task.machine === SELF)!;
+  expect(local.status).toBe("assigned");
+  for (const reason of ["adoption-failed", "incumbent-owned", "incumbent-owned"] as const) {
+    await startupRowNotice(entry, { key: `codex:${entry.key.sessionId}`, attempts: 3, nextAt: 60000, quarantined: true, reason },
+      undefined, { orphaned: true });
+    expect(loadTasks(file)).toHaveLength(2);
+    expect(find(file, local.id)).toMatchObject({ machine: SELF, status: "assigned", text: expect.stringContaining(reason) });
+  }
+  await startupRowNotice(entry, null);
+  expect(find(file, local.id)?.status).toBe("done");
+  expect(find(file, initial.id)).toEqual(foreign);
+});
+
+test("a link-only pipeline commit during admission leaves a separate assigned alarm for the seat", async () => {
+  const { startupRowNotice, orphanedHostNotice } = await import("@/lib/runtime/startupRowRetries");
+  const { state, file, db } = linkedInstall();
+  const entry = alarmEntry(state);
+  const row = { key: `codex:${entry.key.sessionId}`, attempts: 3, nextAt: 60000, quarantined: true, reason: "adoption-failed" as const };
+  await startupRowNotice(entry, row);
+  const initial = loadTasks(file)[0]!;
+  expect(initial.assignments).toEqual([]);
+  expect(initial.workLinks ?? []).toEqual([]);
+  const lane = buildPipeline({ id: "alarm-link", task: "Investigate startup", project: key, repoDir: entry.cwd,
+    state: "draft", stages: [], srcPath: null, srcConversationId: null, now: new Date().toISOString() });
+  savePipelines([lane]);
+  const writer = new Database(db);
+  writer.exec("BEGIN IMMEDIATE");
+  let committed = false;
+  const timer = setTimeout(() => {
+    writer.exec("UPDATE state_collections SET revision = revision + 1 WHERE collection = 'pipelines'");
+    writer.query(`UPDATE state_rows SET value_json = json_set(value_json, '$.taskIds', json_array(?)),
+      row_revision = (SELECT revision FROM state_collections WHERE collection = 'pipelines')
+      WHERE collection = 'pipelines' AND row_key = ?`).run(initial.id, lane.id);
+    writer.query(`INSERT INTO state_changes(collection, revision, row_key, operation)
+      SELECT collection, revision, ?, 'upsert' FROM state_collections WHERE collection = 'pipelines'`).run(lane.id);
+    writer.exec("COMMIT");
+    committed = true;
+  }, 25);
+  try {
+    await startupRowNotice(entry, { ...row, reason: "incumbent-owned" });
+  } finally {
+    clearTimeout(timer);
+    if (!committed) writer.exec("ROLLBACK");
+    writer.close();
+  }
+  expect(committed).toBe(true);
+  expect(find(file, initial.id)).toEqual(initial);
+  const alarm = loadTasks(file).find(task => task.id !== initial.id)!;
+  expect(alarm.text).toContain("incumbent-owned");
+  await startupRowNotice(entry, row);
+  await orphanedHostNotice(entry, []);
+  await orphanedHostNotice(entry, []);
+  const board = projectTaskPipelineIds(loadTasksForList(file), [findPipelineRecord(lane.id)!]);
+  expect(board).toHaveLength(2);
+  expect(board.find(task => task.id === initial.id)?.pipelineIds).toEqual([lane.id]);
+  const assigned = board.find(task => task.id === alarm.id)!;
+  expect(assigned.chosen).toBeFalsy();
+  expect(assigned.hold).toBeUndefined();
+  expect(assigned.updatedAt).toBe(new Date().toISOString());
+  expect(assigned).toMatchObject({
+    status: "assigned", machine: SELF, assignments: [], pipelineIds: [],
+  });
+  await startupRowNotice(entry, null);
+  expect(find(file, initial.id)).toEqual(initial);
+  expect(find(file, alarm.id)?.status).toBe("done");
+});
+
+async function alarmPair() {
+  const { startupRowNotice } = await import("@/lib/runtime/startupRowRetries");
+  const owner = linkedInstall();
+  const entry = alarmEntry(owner.state);
+  const row = { key: `codex:${entry.key.sessionId}`, attempts: 3, nextAt: 60000, quarantined: true, reason: "adoption-failed" as const };
+  const peer = linkedInstall({ reverse: true });
+  const send = (from: typeof owner, id: string) => {
+    const install = from === owner ? SELF : PEER;
+    const to = from === owner ? peer : owner;
+    from.activate();
+    const task = find(from.file, id);
+    const prefix = installPrefix(install);
+    const tomb = task ? null : tombstoneCollection(from.db, false)!.get(`g:${id}`);
+    const message = task ? encodeTask(task, { id: install, prefix }).row
+      : tomb && "gone" in tomb ? { id, project: tomb.project, gone: tomb.gone } : null;
+    if (!message) throw new Error("missing task or deletion");
+    to.activate();
+    const link = { ...peerLink, key: `peer:${install}`, install, prefix };
+    expect(applyTaskRows([decodeWireRow(message)], link, { filePath: to.file }).changed).toBe(1);
+  };
+  owner.activate();
+  return { owner, peer, entry, row, send, startupRowNotice };
+}
+
+async function sharedAlarm() {
+  const pair = await alarmPair();
+  const { owner, entry, row, send, startupRowNotice } = pair;
+  await startupRowNotice(entry, row);
+  const initial = loadTasks(owner.file)[0]!;
+  send(owner, initial.id);
+  return { ...pair, initial };
+}
+
+async function restartAlarm(entry: ReturnType<typeof alarmEntry>, row: import("@/lib/runtime/startupRowRetries").StartupRowRetry | null) {
+  const child = Bun.spawn([process.execPath, "-e", `
+    Date.now = () => ${Date.now()};
+    const { startupRowNotice } = await import(${JSON.stringify(path.join(import.meta.dir, "../runtime/startupRowRetries.ts"))});
+    await startupRowNotice(${JSON.stringify(entry)}, ${JSON.stringify(row)});
+  `], { env: { ...process.env, LLV_STATE_OWNER: undefined }, stderr: "pipe" });
+  const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  expect(exit, stderr).toBe(0);
+}
+
+test.each([false, true])("linked startup reuses pre-installation UUIDs (replacement %p)", async replacement => {
+  const { startupRowNotice } = await import("@/lib/runtime/startupRowRetries");
+  const { state, file } = linkedInstall();
+  const entry = alarmEntry(state);
+  const session = `codex:${entry.key.sessionId}`;
+  const digest = createHash("sha256").update(replacement ? `startup-quarantine:${session}` : session).digest("hex");
+  const oldId = [digest.slice(0, 8), digest.slice(8, 12), `8${digest.slice(13, 16)}`, `8${digest.slice(17, 20)}`,
+    replacement ? digest.slice(20, 24) + "00000001" : digest.slice(20, 32)].join("-");
+  create(file, `Structured host startup quarantine\n\n${session}\nReason: adoption-failed. Only this row retries with bounded backoff.`,
+    key, false, () => oldId);
+  await startupRowNotice(entry, { key: session, attempts: 3, nextAt: 60000, quarantined: true, reason: "incumbent-owned" });
+  expect(loadTasks(file)).toHaveLength(1);
+  expect(find(file, oldId)?.text).toContain("incumbent-owned");
+  await startupRowNotice(entry, null);
+  expect(find(file, oldId)?.status).toBe("done");
+});
+
+test("notices of another machine under older ids are neither rewritten nor hide the local one", async () => {
+  const { startupRowNotice } = await import("@/lib/runtime/startupRowRetries");
+  const { state, file } = linkedInstall();
+  const entry = alarmEntry(state);
+  const session = `codex:${entry.key.sessionId}`;
+  const row = { key: session, attempts: 3, nextAt: 60000, quarantined: true, reason: "incumbent-owned" as const };
+  const text = `Structured host startup quarantine\n\n${session}\nReason: adoption-failed. Only this row retries with bounded backoff.`;
+  const olderId = (value: string, tail?: string) => {
+    const digest = createHash("sha256").update(value).digest("hex");
+    return [digest.slice(0, 8), digest.slice(8, 12), `8${digest.slice(13, 16)}`, `8${digest.slice(17, 20)}`,
+      tail ? digest.slice(20, 24) + tail : digest.slice(20, 32)].join("-");
+  };
+  const plant = (id: string, machine: string) => {
+    create(file, text, key, false, () => id);
+    mutateTasks(tasks => ({ tasks: tasks.map(task => task.id === id ? { ...task, machine } : task), result: null }), file);
+    return find(file, id)!;
+  };
+  const original = plant(olderId(session), PEER);
+  await startupRowNotice(entry, null);
+  expect(loadTasks(file)).toEqual([original]);
+  const local = plant(olderId(`startup-quarantine:${session}`, "00000001"), SELF);
+  const later = plant(olderId(`startup-quarantine:${session}`, "00000002"), PEER);
+  await startupRowNotice(entry, row);
+  expect(loadTasks(file)).toHaveLength(3);
+  expect(find(file, local.id)?.text).toContain("incumbent-owned");
+  await startupRowNotice(entry, null);
+  expect(find(file, local.id)?.status).toBe("done");
+  expect(find(file, original.id)).toEqual(original);
+  expect(find(file, later.id)).toEqual(later);
+});
+
+test.each([false, true])("independent linked alarms survive delayed exchange and restart (replacement %p)", async replacement => {
+  const { owner, peer, entry, row, send, startupRowNotice } = await alarmPair();
+  if (replacement) {
+    await startupRowNotice(entry, row);
+    const initial = loadTasks(owner.file)[0]!;
+    edit(owner.file, initial.id, { text: "Shared investigation" });
+    send(owner, initial.id);
+    owner.activate();
+  }
+  await startupRowNotice(entry, row);
+  const a = loadTasks(owner.file).find(task => task.text.includes(row.key))!;
+  setSystemTime(new Date("2026-10-17T00:01:00Z"));
+  edit(owner.file, a.id, { text: "Keep my investigation", details: "Keep the evidence",
+    status: "blocked", hold: { kind: "operator", note: "Confirm before proceeding" } });
+  const saved = find(owner.file, a.id)!;
+  expect(saved).toMatchObject({ status: "blocked", hold: { kind: "operator" }, details: "Keep the evidence" });
+  peer.activate();
+  setSystemTime(new Date("2026-10-17T00:02:00Z"));
+  await startupRowNotice(entry, row);
+  const b = loadTasks(peer.file).find(task => task.machine === PEER)!;
+  send(peer, b.id);
+  expect(find(owner.file, a.id)).toEqual(saved);
+  expect(b.id).not.toBe(a.id);
+  send(owner, a.id);
+  expect(find(peer.file, a.id)?.text).toBe(saved.text);
+  owner.activate();
+  await startupRowNotice(entry, row);
+  const local = loadTasks(owner.file).find(task => task.machine === SELF && task.text.includes(row.key))!;
+  send(owner, local.id);
+  for (const [site, own, other] of [[owner, local, b], [peer, b, local]] as const) {
+    site.activate();
+    const foreign = find(site.file, other.id);
+    const held = find(site.file, a.id);
+    await restartAlarm(entry, { ...row, reason: "incumbent-owned" });
+    expect(find(site.file, own.id)?.text).toContain("incumbent-owned");
+    await startupRowNotice(entry, row);
+    expect(find(site.file, own.id)?.text).toContain(row.reason);
+    await restartAlarm(entry, null);
+    expect(find(site.file, own.id)?.status).toBe("done");
+    expect(find(site.file, other.id)).toEqual(foreign);
+    expect(find(site.file, a.id)).toEqual(held);
+    expect(loadTasks(site.file)).toHaveLength(replacement ? 4 : 3);
+  }
+  send(owner, local.id);
+  send(peer, b.id);
+  expect(find(owner.file, a.id)).toEqual(saved);
+  for (const site of [owner, peer]) {
+    site.activate();
+    expect(find(site.file, local.id)?.status).toBe("done");
+    expect(find(site.file, b.id)?.status).toBe("done");
+  }
+}, 20000);
+
+test("a peer's status-only completion survives both quarantine reasons and recovery", async () => {
+  const { owner, peer, initial, send, entry, row, startupRowNotice } = await sharedAlarm();
+  edit(peer.file, initial.id, { status: "done" });
+  send(peer, initial.id);
+  const saved = find(owner.file, initial.id)!;
+  expect(saved.sync?.s.status?.endsWith(peerLink.prefix)).toBe(true);
+  expect(saved.sync?.s.text).toBe(initial.sync?.s.text);
+  expect(saved.statusBy).toBeUndefined();
+  expect(saved.chosen).toBeFalsy();
+  expect(saved.doneAt).toBeDefined();
+  await startupRowNotice(entry, row);
+  const alarm = loadTasks(owner.file).find(task => task.id !== initial.id)!;
+  for (const reason of ["incumbent-owned", "adoption-failed", "adoption-failed"] as const) {
+    await startupRowNotice(entry, { ...row, reason });
+    expect(loadTasks(owner.file)).toHaveLength(2);
+    expect(find(owner.file, alarm.id)).toMatchObject({ status: "inbox", text: expect.stringContaining(reason) });
+    expect(find(owner.file, initial.id)).toEqual(saved);
+  }
+  await startupRowNotice(entry, null);
+  expect(find(owner.file, alarm.id)?.status).toBe("done");
+  await startupRowNotice(entry, row);
+  expect(find(owner.file, alarm.id)?.status).toBe("inbox");
+  await startupRowNotice(entry, null);
+  expect(find(owner.file, initial.id)).toEqual(saved);
+  expect(loadTasks(owner.file)).toHaveLength(2);
+});
+
+test.each([true, false])("foreign generations do not mask local alarms after restart (direct recovery %p)", async direct => {
+  const { owner, peer, initial, send, entry, row, startupRowNotice } = await sharedAlarm();
+  const replica = find(peer.file, initial.id)!;
+  await startupRowNotice(entry, row);
+  const second = loadTasks(peer.file).find(task => task.machine === PEER)!;
+  send(peer, second.id);
+  const foreign = find(owner.file, second.id)!;
+  await restartAlarm(entry, direct ? null : row);
+  expect(find(owner.file, initial.id)?.status).toBe(direct ? "done" : "inbox");
+  for (const [site, local, other] of [[peer, second, replica], [owner, initial, foreign]] as const) {
+    site.activate();
+    if (!direct) {
+      await startupRowNotice(entry, { ...row, reason: "incumbent-owned" });
+      await startupRowNotice(entry, row);
+      expect(find(site.file, local.id)?.status).toBe("inbox");
+    }
+    await startupRowNotice(entry, null);
+    expect(loadTasks(site.file)).toHaveLength(2);
+    expect(find(site.file, local.id)?.status).toBe("done");
+    expect(find(site.file, other.id)).toEqual(other);
+  }
+  send(owner, initial.id);
+  send(peer, second.id);
+  for (const site of [owner, peer]) {
+    site.activate();
+    expect(loadTasks(site.file).map(task => task.status)).toEqual(["done", "done"]);
+  }
+});
+
+test.each([true, false])("synced deletion reserves the latest alarm ID (original %p)", async original => {
+  const { owner, peer, initial, send, entry, row, startupRowNotice } = await sharedAlarm();
+  owner.activate();
+  if (!original) {
+    edit(owner.file, initial.id, { text: "Keep this investigation" });
+    send(owner, initial.id);
+    owner.activate();
+    await startupRowNotice(entry, row);
+  }
+  const claimed = find(owner.file, initial.id);
+  const removed = loadTasks(owner.file).find(task => task.text.includes(row.key))!;
+  if (!original) send(owner, removed.id);
+  owner.activate();
+  mutateTasks(tasks => {
+    const result = deleteTask(tasks, removed.id);
+    if (!result.ok) throw new Error(result.error);
+    return { tasks: result.tasks, result: null };
+  }, owner.file);
+  send(owner, removed.id);
+  expect(find(peer.file, removed.id)).toBeUndefined();
+  owner.activate();
+  await startupRowNotice(entry, row);
+  const fresh = loadTasks(owner.file).find(task => task.text.includes(row.key))!;
+  expect(fresh.id).not.toBe(removed.id);
+  send(owner, fresh.id);
+  expect(find(peer.file, fresh.id)?.status).toBe("inbox");
+  owner.activate();
+  await startupRowNotice(entry, row);
+  expect(find(owner.file, fresh.id)).toEqual(fresh);
+  await startupRowNotice(entry, null);
+  if (!original) expect(find(owner.file, initial.id)).toEqual(claimed);
+  send(owner, fresh.id);
+  for (const site of [owner, peer]) {
+    site.activate();
+    expect(find(site.file, removed.id)).toBeUndefined();
+    expect(find(site.file, fresh.id)?.status).toBe("done");
+    expect(loadTasks(site.file)).toHaveLength(original ? 1 : 2);
+  }
+});
 
 function create(file: string, text: string, project = key, explicit = true, id?: () => string): BoardTask {
   return mutateTasks((tasks) => {

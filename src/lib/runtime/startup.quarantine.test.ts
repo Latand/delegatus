@@ -325,6 +325,45 @@ test("a missing rollout is retired once without blocking an unrelated startup ad
   }
 });
 
+// Exercise the scheduler and its durable publication acknowledgement, including
+// a second claim after the replacement itself has been acknowledged.
+async function claimOnDueRetries(key: string, reason: "incumbent-owned" | "adoption-failed", tick: () => Promise<void>) {
+  const { loadTasks, mutateTasks } = await import("@/lib/tasks/store");
+  const { patchTask } = await import("@/lib/tasks/commands");
+  const { statePath } = await import("@/lib/configDir");
+  const file = statePath("tasks.json");
+  const cards = () => loadTasks(file).filter(task => task.text.includes(key));
+  const current = () => {
+    const active = cards().filter(task => task.status === "inbox");
+    expect(active).toHaveLength(1);
+    expect(active[0]!.text).toContain(reason);
+    return active[0]!;
+  };
+  const claimed: BoardTask[] = [];
+  for (const actor of ["operator", "agent"] as const) {
+    const id = current().id;
+    mutateTasks(tasks => {
+      const edited = patchTask(tasks, id, { hold: { kind: "operator", note: "Await a decision" } },
+        new Date(Date.now()).toISOString(), { actor, explicit: true });
+      if (!edited.ok) throw new Error(edited.error);
+      return { tasks: edited.tasks, result: undefined };
+    }, file);
+    const saved = cards().find(task => task.id === id)!;
+    expect(saved.status).toBe("blocked");
+    claimed.push(saved);
+    await tick();
+    expect(current().id).not.toBe(id);
+  }
+  const notice = current();
+  await tick();
+  expect(current()).toEqual(notice);
+  return () => {
+    expect(cards()).toHaveLength(3);
+    for (const saved of claimed) expect(cards().find(task => task.id === saved.id)).toEqual(saved);
+    expect(cards().find(task => task.id === notice.id)?.status).toBe("done");
+  };
+}
+
 test.skipIf(process.platform === "win32").each(["missing-rollout", "transient"])("%s with a live socket owner settles safely", async refusal => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-q-"));
   fs.chmodSync(directory, 0o700);
@@ -400,14 +439,15 @@ test.skipIf(process.platform === "win32").each(["missing-rollout", "transient"])
     expect(refreshes).toBe(1);
     // Neither quarantine nor a failed attach retires the live owner.
     expect(registry.readOnlySnapshot().entries[key]!.structuredHost?.process?.pid).toBe(process.pid);
+    const checkRecovery = await claimOnDueRetries(key, "adoption-failed", tick);
     recover = true;
     fs.writeFileSync(prior.artifactPath, JSON.stringify({ payload: { type: "user_message" }, timestamp: "2026-10-16T12:00:00Z" }) + "\n");
     await tick();
-    expect(attempts).toBe(4);
+    expect(attempts).toBe(7);
     expect(retryRecord()).toBeUndefined();
-    expect(loadTasks(statePath("tasks.json")).find(task => task.id === card!.id)?.status).toBe("done");
+    checkRecovery();
     for (let read = 0; read < 5; read++) await adoptStructuredHostsAtStartup(dependencies);
-    expect(attempts).toBe(4);
+    expect(attempts).toBe(7);
     expect(refreshes).toBe(1);
     expect(scheduled).toHaveLength(0);
   } finally {
@@ -425,7 +465,7 @@ test.each([false, true])("a row timer delayed past the pass deadline still retri
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-row-late-"));
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
-  const sessionId = "25300000-0000-0000-0000-000000000078";
+  const sessionId = "25300000-0000-0000-0000-000000000087";
   const key = `codex:${sessionId}`;
   passedOverRow(registry, directory, sessionId, "unhosted", "handoff");
   let clock = Date.parse("2026-10-16T12:00:00Z");
@@ -472,10 +512,14 @@ test.each([false, true])("a row timer delayed past the pass deadline still retri
     expect(adoptions).toBe(0);
     expect(timers).toHaveLength(1);
     expect(startupRowRetries(registry).get(key)).toMatchObject({ reason: "incumbent-owned", attempts: 2 });
+    await fireLate();
+    expect(startupRowRetries(registry).get(key)).toMatchObject({ attempts: 3, noticePending: false });
+    const checkRecovery = await claimOnDueRetries(key, "incumbent-owned", fireLate);
     // The incumbent lets go: the next late timer settles the row and arms nothing.
     registry.upsert({ ...registry.readOnlySnapshot().entries[key]!, claimOwner: null });
     await fireLate();
     expect(adoptions).toBe(1);
+    checkRecovery();
     expect(startupRowRetries(registry).get(key)).toBeUndefined();
     expect(timers).toHaveLength(0);
   } finally {

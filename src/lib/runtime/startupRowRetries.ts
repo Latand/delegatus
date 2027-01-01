@@ -8,6 +8,10 @@ import { operatorLocale } from "@/lib/operator/settings";
 import { statePath } from "@/lib/configDir";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
 import { createTask, patchTask } from "@/lib/tasks/commands";
+import { linkedContext, runsHere } from "@/lib/links/linked";
+import { currentPrototypeSummary, prototypeReviewSummary } from "@/lib/prototypeReview/model";
+import { taskMutationView } from "@/lib/tasks/mutationView";
+import type { BoardTask } from "@/lib/tasks/types";
 import { mutateTasksAsync } from "@/lib/tasks/store";
 
 export type StartupRowReason = "missing-rollout" | "adoption-failed" | "incumbent-owned";
@@ -102,7 +106,9 @@ export class StartupRowRetries {
     const retainedReason = previous?.reason === "missing-rollout" && reason === "incumbent-owned" ? previous.reason : reason;
     const row: StartupRowRetry = { key, attempts, reason: retainedReason,
       nextAt: now + delay, quarantined,
-      noticePending: quarantined && (!previous?.quarantined || retainedReason !== previous.reason || previous.noticePending === true),
+      // A successful publication only acknowledged the previous attempt.
+      // The operator or an agent may since have claimed or deleted the card.
+      noticePending: quarantined && !resolved && !previous?.resolved,
       ...((resolved || previous?.resolved) ? { resolved: true } : {}) };
     await this.save(row, assertActive);
     console.error(`[structured hosts] row ${quarantined ? "quarantined" : "deferred"}; retrying alone`, row);
@@ -180,15 +186,18 @@ export async function startupRowNotice(entry: Pick<AgentRegistryEntry, "key" | "
   context: StartupRowNoticeContext = {}): Promise<void> {
   const key = `${entry.key.engine}:${entry.key.sessionId}`;
   if (!row) return structuredHostNotice(entry, null, assertActive);
-  const english = operatorLocale() === "en";
   const conversations = context.conversationIds?.length ? `\n${context.conversationIds.join("\n")}` : "";
-  const orphan = !context.orphaned ? "" : english
+  const text = quarantineText(key, row.reason, conversations, !!context.orphaned, operatorLocale() === "en");
+  return structuredHostNotice(entry, { text, status: context.orphaned ? "assigned" : "inbox" }, assertActive);
+}
+
+function quarantineText(key: string, reason: StartupRowReason, conversations: string, orphaned: boolean, english: boolean) {
+  const orphan = !orphaned ? "" : english
     ? "\nOrphaned host: its recorded owner process is gone while the engine still runs, and re-adoption failed. A send to the conversation stops it after a bounded grace and resumes it; otherwise stop or rotate it."
     : "\nОсиротілий хост: процес-власник уже завершився, а двигун ще працює, і повторне прийняття не вдалося. Повідомлення в цю розмову зупинить його після обмеженої паузи й відновить; інакше зупиніть або замініть його.";
-  const text = english
-    ? `Structured host startup quarantine\n\n${key}${conversations}\nReason: ${row.reason}. Only this row retries with bounded backoff.${orphan}`
-    : `Карантин запуску structured-хоста\n\n${key}${conversations}\nПричина: ${row.reason}. Повторюється лише цей рядок із обмеженою затримкою.${orphan}`;
-  return structuredHostNotice(entry, { text, status: context.orphaned ? "assigned" : "inbox" }, assertActive);
+  return english
+    ? `Structured host startup quarantine\n\n${key}${conversations}\nReason: ${reason}. Only this row retries with bounded backoff.${orphan}`
+    : `Карантин запуску structured-хоста\n\n${key}${conversations}\nПричина: ${reason}. Повторюється лише цей рядок із обмеженою затримкою.${orphan}`;
 }
 
 /** The alarm for an orphan that no startup pass adopted or quarantined: its
@@ -201,7 +210,11 @@ export async function orphanedHostNotice(entry: Pick<AgentRegistryEntry, "key" |
   refusal: string | null = null): Promise<void> {
   const key = `${entry.key.engine}:${entry.key.sessionId}`;
   const conversations = conversationIds.length ? `\n${conversationIds.join("\n")}` : "";
-  const english = operatorLocale() === "en";
+  const text = orphanText(key, conversations, refusal, operatorLocale() === "en");
+  return structuredHostNotice(entry, { text, status: "assigned" }, assertActive);
+}
+
+function orphanText(key: string, conversations: string, refusal: string | null, english: boolean) {
   const next = refusal === null
     ? english
       ? "A send to the conversation stops it after a bounded grace and resumes it; otherwise stop or rotate it."
@@ -209,10 +222,51 @@ export async function orphanedHostNotice(entry: Pick<AgentRegistryEntry, "key" |
     : english
       ? `A send could not stop it: ${refusal}. Stop or rotate it.`
       : `Повідомлення не змогло його зупинити: ${refusal}. Зупиніть або замініть його.`;
-  const text = english
+  return english
     ? `Orphaned structured host\n\n${key}${conversations}\nIts recorded owner process is gone while the engine still runs, and nothing here can re-adopt it. ${next}`
     : `Осиротілий structured-хост\n\n${key}${conversations}\nПроцес-власник уже завершився, а двигун ще працює, і повторно прийняти його тут неможливо. ${next}`;
-  return structuredHostNotice(entry, { text, status: "assigned" }, assertActive);
+}
+
+// A deterministic id locates a candidate. It does not grant permission to
+// overwrite it. Older cards have no origin marker. Match the complete output
+// of either writer, including after a locale switch, before updating or closing.
+function ownsNotice(task: BoardTask, key: string): boolean {
+  if (task.chosen || task.hold || task.statusBy || task.assignments.length || task.cloudStarts?.length
+    || task.details || task.note || task.summary || task.steps?.length || !runsHere(task)
+    || task.source || task.origin || task.dueAt || task.attachments?.length || task.progress
+    || task.handover || task.workLinks?.length || task.findingKey || task.proactive
+    || task.accounting?.holds?.length || task.accounting?.accepted || task.status === "blocked") return false;
+  // Done hides unanswered forms. Decided rounds still go through the normal
+  // completion guard so a pending delivery keeps cleanup retryable.
+  const review = task.prototypeReview ?? prototypeReviewSummary(task.prototypeReviews ?? []) ?? task.prototypeReviewReplica?.summary;
+  if (currentPrototypeSummary(review)?.waitingReviewId) return false;
+  // A peer status-only move carries neither statusBy nor a new text stamp.
+  const stamp = task.sync?.s.status;
+  if (stamp && stamp.slice(-8) !== linkedContext().self?.prefix) return false;
+  const lines = task.text.split("\n");
+  if (lines[2] !== key) return false;
+  const english = lines[0] === "Structured host startup quarantine" || lines[0] === "Orphaned structured host";
+  let end = 3;
+  while (/^conversation_[\w-]+$/.test(lines[end] ?? "")) end++;
+  const conversations = lines.slice(3, end).map(value => `\n${value}`).join("");
+  // Named moves carry statusBy. For older, unattributed moves also require
+  // the column emitted by the matching writer (or a completed notice).
+  const assigned = task.status === "assigned" || task.status === "done";
+  const inbox = task.status === "inbox" || task.status === "done";
+  if (assigned && task.text === orphanText(key, conversations, null, english)) return true;
+  // A refusal includes free-form diagnostics. Match both fixed parts using
+  // the same translation as the writer.
+  const [prefix, suffix] = orphanText(key, conversations, "\0", english).split("\0");
+  if (assigned && task.text.startsWith(prefix) && task.text.endsWith(suffix)) return true;
+  for (const reason of ["adoption-failed", "incumbent-owned", "missing-rollout"] as const) {
+    if ((inbox && task.text === quarantineText(key, reason, conversations, false, english))
+      || (assigned && task.text === quarantineText(key, reason, conversations, true, english))) return true;
+  }
+  return false;
+}
+
+function noticeId(hash: string) {
+  return [hash.slice(0, 8), hash.slice(8, 12), `8${hash.slice(13, 16)}`, `8${hash.slice(17, 20)}`, hash.slice(20, 32)].join("-");
 }
 
 /** Writes, or with `null` closes, the row's one deterministic card. */
@@ -220,15 +274,41 @@ async function structuredHostNotice(entry: Pick<AgentRegistryEntry, "key" | "cwd
   notice: { text: string; status: "inbox" | "assigned" } | null, assertActive: () => void): Promise<void> {
   const key = `${entry.key.engine}:${entry.key.sessionId}`;
   const hash = id(key);
-  // A deterministic UUIDv8 keeps retries idempotent and passes older peers'
-  // task schemas. Keep finding legacy notices so they can still be resolved.
-  const taskId = [hash.slice(0, 8), hash.slice(8, 12), `8${hash.slice(13, 16)}`, `8${hash.slice(17, 20)}`, hash.slice(20, 32)].join("-");
   const legacyId = `startup-quarantine-${hash.slice(0, 32)}`;
   const project = projectInfoFromCwd(entry.cwd)?.project;
   if (!project) throw new Error("structured startup quarantine project is unavailable");
   await mutateTasksAsync(tasks => {
     assertActive();
-    const existing = tasks.find(task => task.id === taskId) ?? tasks.find(task => task.id === legacyId);
+    // Independent writers can publish before either sees the other's stamps.
+    // Namespace even the first linked notice, but keep reading older IDs.
+    const install = linkedContext().self?.id;
+    const oldPrefix = noticeId(id(`startup-quarantine:${key}`)).slice(0, -8);
+    const prefix = install ? noticeId(id(`startup-quarantine:${install}:${key}`)).slice(0, -8) : oldPrefix;
+    const view = taskMutationView(tasks)!;
+    const generationOf = (value: string | undefined) => {
+      if (!value) return 0;
+      if (!/^[0-9a-f]{8}$/.test(value.slice(prefix.length))) {
+        throw new Error("invalid structured startup notice generation");
+      }
+      return Number.parseInt(value.slice(-8), 16);
+    };
+    const suffix = (generation: number) => generation.toString(16).padStart(8, "0");
+    const latestLocal = (base: string) => {
+      const first = base + "00000001";
+      let current = view.lastIdInRange(first, base + "ffffffff");
+      // Stop at the first local generation even if someone has claimed it.
+      while (current && !runsHere(view.get(current)!)) {
+        current = view.lastIdInRange(first, base + suffix(generationOf(current) - 1));
+      }
+      return current;
+    };
+    const current = latestLocal(prefix) ?? (install ? latestLocal(oldPrefix) : undefined);
+    const original = noticeId(hash);
+    const owned = (taskId: string) => {
+      const task = view.get(taskId);
+      return task && ownsNotice(task, key) && !view.hasPipeline(taskId) ? task : undefined;
+    };
+    const existing = current ? owned(current) : owned(original) ?? owned(legacyId);
     if (!notice) {
       if (!existing || existing.status === "done") return { tasks: undefined, result: undefined };
       const closed = patchTask(tasks, existing.id, { status: "done" });
@@ -237,22 +317,35 @@ async function structuredHostNotice(entry: Pick<AgentRegistryEntry, "key" | "cwd
     }
     const { text, status } = notice;
     if (existing) {
-      // A card someone already moved stays where it is; an orphan's alarm
-      // only lifts one still sitting in the inbox.
-      if (existing.text === text && existing.status !== "done" && (status === "inbox" || existing.status !== "inbox")) {
+      // A card someone already moved is not owned, so it stays where it is.
+      if (existing.text === text && existing.status === status) {
         return { tasks: undefined, result: undefined };
       }
       const updated = patchTask(tasks, existing.id, { text, status });
       if (!updated.ok) throw new Error(updated.error);
       return { tasks: updated.tasks, result: undefined };
     }
+    // Deleting a task can leave either a linked tombstone or a pipeline
+    // binding behind. Neither identity is available for a new alarm.
+    const first = prefix + "00000001";
+    const last = prefix + "ffffffff";
+    const generation = 1 + Math.max(
+      generationOf(view.lastIdInRange(first, last)),
+      generationOf(view.lastIdInRange(first, last, "deleted")),
+      generationOf(view.lastIdInRange(first, last, "pipelines")),
+    );
+    if (generation > 0xffffffff) throw new Error("structured startup notice generations exhausted");
+    const nextId = install || generation > 1 || view.get(original) || view.hasPipeline(original)
+      || view.lastIdInRange(original, original, "deleted") ? prefix + suffix(generation) : original;
     const input = { project, text, placement: "unplaced" as const };
-    let created = createTask(tasks, input, [], { id: () => taskId });
-    if (!created.ok && created.code === "TASK_BOARD_FULL" && status === "assigned")
-      created = createTask(tasks, { ...input, board: "hidden" }, [], { id: () => taskId });
+    const deps = { id: () => nextId };
+    let created = createTask(tasks, input, [], deps);
+    if (!created.ok && created.code === "TASK_BOARD_FULL") {
+      created = createTask(tasks, { ...input, board: "hidden" }, [], deps);
+    }
     if (!created.ok) throw new Error(created.error);
     if (status === "inbox") return { tasks: created.tasks, result: undefined };
-    const assigned = patchTask(created.tasks, taskId, { status });
+    const assigned = patchTask(created.tasks, nextId, { status });
     if (!assigned.ok) throw new Error(assigned.error);
     return { tasks: assigned.tasks, result: undefined };
   }, statePath("tasks.json"));

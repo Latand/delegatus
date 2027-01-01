@@ -9,6 +9,8 @@ export type TaskSeatReader = ((task: BoardTask) => SeatHolding) & {
  * The store owns these views for one synchronous, leased transaction only. */
 export interface TaskMutationView {
   get(id: string): BoardTask | null;
+  hasPipeline(id: string): boolean;
+  lastIdInRange(first: string, last: string, source?: "tasks" | "deleted" | "pipelines"): string | undefined;
   boardCount(project: string, now: number, members?: (task: BoardTask) => boolean, seat?: TaskSeatReader): number;
   completedFinding(project: string, key: string): BoardTask[];
   finding(project: string, key: string): BoardTask[];

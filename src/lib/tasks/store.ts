@@ -43,7 +43,7 @@ import { TASK_SYNC_GROUPS } from "./types";
 import { derivedStamp } from "@/lib/links/stamp";
 import { linkedContext, runsHere } from "@/lib/links/linked";
 import { groupDigest, snapshotGroups, stampLinkedRows, type GroupSnapshot, type TaskSyncWrite } from "@/lib/links/taskStamp";
-import { tombstoneCollection, tombstoneRowKey, type TombstoneRow } from "@/lib/links/tombstones";
+import { tombstoneCollection, tombstoneKey, tombstoneRowKey, type TombstoneRow } from "@/lib/links/tombstones";
 
 import { snapshotTasks, stampTaskRevisions, taskFingerprint, taskRevision } from "./revision";
 import { storedTaskHold } from "./hold";
@@ -1499,6 +1499,26 @@ function writeTaskCommands<R>(filePath: string,
       const makeView = (changes: ReadonlyMap<string, BoardTask>): BoardTask[] => {
         const view: TaskMutationView = {
           get: id => changes.get(id) ?? get(id),
+          hasPipeline: id => !!admittedDb.query(
+            "SELECT 1 FROM pipeline_task_membership WHERE task_id = ? LIMIT 1",
+          ).get(id),
+          lastIdInRange: (first, last, source = "tasks") => {
+            // Seek by the collection primary key without decoding the task history.
+            if (source === "pipelines") return admittedDb.query<{ task_id: string }, [string, string]>(
+              "SELECT task_id FROM pipeline_task_membership WHERE task_id BETWEEN ? AND ? ORDER BY task_id DESC LIMIT 1",
+            ).get(first, last)?.task_id;
+            const deleted = source === "deleted";
+            const key = deleted ? tombstoneKey : (id: string) => `t:${id}`;
+            let latest = admittedDb.query<{ row_key: string }, [string, string, string]>(`
+              SELECT row_key FROM state_rows WHERE collection = ? AND row_key BETWEEN ? AND ?
+              ORDER BY row_key DESC LIMIT 1
+            `).get(deleted ? "task_tombstones" : TASK_COLLECTION, key(first), key(last))?.row_key.slice(2);
+            if (deleted) return latest;
+            for (const id of changes.keys()) {
+              if (id >= first && id <= last && (!latest || id > latest)) latest = id;
+            }
+            return latest;
+          },
           boardCount: (project, now, members, seat) => {
             // Preserve the pure command's exact project comparison.
             if (project !== canonical(project)) return 0;
