@@ -127,7 +127,7 @@ for (const marker of [false, true]) test(`a workspace launch without a recorded 
   expect(result.status, JSON.stringify(result.body)).toBe(202);
   const receipt = registry.spawnReceiptForClientAttempt(clientAttemptId)!;
   expect(receipt.mandateOrigin).toBeUndefined();
-  expect(spawnMessageOrigin(receipt, registry)).toEqual({ kind: "operator", teammate: true, teammateId: member.id });
+  expect(spawnMessageOrigin(receipt)).toEqual({ kind: "operator", teammate: true, teammateId: member.id });
 });
 
 test("a caller's unbound decision launches unbound, whatever the parent's reach", async () => {

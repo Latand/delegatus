@@ -1,3 +1,4 @@
+import { admitTextAuthor } from "@/lib/runtime/messageOrigin";
 import { isLegacyReviewLoopStage } from "./legacyReviewShape";
 export { LEGACY_REVIEW_LOOP_KIND, MAX_LEGACY_REVIEW_CONVERSIONS, isLegacyReviewLoopStage, legacyReviewLoopShapeValid, legacyReviewLoopReachable, type LegacyReviewLoopStage } from "./legacyReviewShape";
 import { DEFAULT_REVIEW_ROUNDS } from "@/lib/reviewHistory/limits";
@@ -273,6 +274,7 @@ export function previewLegacyReviewConversion(
     ...(source.cloudLimitMinutes !== undefined ? { cloudLimitMinutes: source.cloudLimitMinutes } : {}),
     ...(source.account !== undefined && resolved.role.engine === source.effectiveRole.engine ? { account: source.account } : {}),
     "prompt": fixerPrompt(stageId),
+    promptOrigin: admitTextAuthor({ kind: "agent", role: "pipeline" }, null),
     next: stageId,
     onFail: null,
     effectiveRole: resolved.role,

@@ -376,7 +376,7 @@ async function dispatchRuntimeCommand(
     if (command.kind === "send" || command.kind === "steer" || command.kind === "inject" || command.kind === "interrupt" || command.kind === "kill") {
       /* A signed-in person is named by their session, never by a request
          header they write, so a teammate's mark cannot be left out. */
-      const origin = byOperator || person.kind === "member" ? personMessageOrigin(person)
+      const origin = person.kind === "member" || byOperator && person.kind !== "agent" ? personMessageOrigin(person)
         : person.kind === "agent" ? (() => {
           try { return agentMessageOrigin((dependencies.registry ?? agentRegistry)().readOnlySnapshot(), person.conversationId); }
           catch { return { kind: "agent" as const, role: "agent", conversationId: person.conversationId }; }

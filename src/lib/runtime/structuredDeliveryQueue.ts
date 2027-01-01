@@ -2149,10 +2149,10 @@ export class StructuredDeliveryQueue {
       // host can stop the lane. The journal fences both paths against a
       // concurrent hand-over. A later write checks live access again.
       if ((isMessageEffect(effect) || effect.kind === "answer" || (effect.kind === "native-queue" && effect.action === "add"))
-        && effect.origin?.teammate && (durable.value?.status === "pending" || durable.value?.status === "queued")
+        && (effect.origin?.teammate || effect.origin?.contributors?.length) && (durable.value?.status === "pending" || durable.value?.status === "queued")
         && !durable.value.deliveryUnverified && durable.value.reason !== "delivery-auto-retry") {
         let authorMissing = false;
-        if (effect.origin.kind === "operator" && !effect.origin.teammateId) {
+        if (effect.origin.kind === "operator" && effect.origin.teammate && !effect.origin.teammateId) {
           const receipt = durable.value;
           // Direct Codex adds record the version key. A send converted to
           // an add still uses the original browser submission key.
@@ -2175,7 +2175,9 @@ export class StructuredDeliveryQueue {
         const missing = access === "unknown" && effect.kind === "answer" && effect.origin.kind === "agent"
           && effect.origin.conversationId && !effect.origin.teammateId && this.port.missingSender?.(effect.origin.conversationId)
           && this.port.telegramFence?.(effect.conversationId, effect.origin);
-        if (access === "unknown" && !missing) unknownAuthors.add(effect.operationId);
+        if (!missing && effect.origin.kind === "agent" && effect.origin.conversationId
+          && effect.origin.teammate && !effect.origin.teammateId) authorMissing = true;
+        if (access === "unknown" && !missing && !authorMissing) unknownAuthors.add(effect.operationId);
         if (access === "denied" || missing || authorMissing) {
           const reason = authorMissing ? AUTHOR_NOT_FOUND : missing ? TELEGRAM_HELD_FOR_OWNER : AUTHOR_ACCESS_LOST;
           if (effect.kind === "native-queue") {

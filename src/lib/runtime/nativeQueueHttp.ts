@@ -22,7 +22,7 @@ import { nativeQueueDeliveryKey } from "./deliveryDedup";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
 import { agentMessageOrigin } from "./agentMessageAuthor";
 import { settleNativeQueueEntry } from "./nativeQueueSettlement";
-import { admitAgentInput, resolveQueuedAgent } from "./telegramAuthority";
+import { admitAgentInput } from "./telegramAuthority";
 import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { ownedDeliveryProgressStore, recordDeliveryIngress, type DeliveryProgressRecord } from "./deliveryProgress";
@@ -76,7 +76,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
         ? owner.clientMessageId : nativeQueueDeliveryKey(entry.entryId, entry.revision);
       return canRemoveMessage(actor, recoverPersonOrigin(origin, entry.conversationId, key) ?? origin);
     }
-    return canRemoveMessage(actor, origin && resolveQueuedAgent(lookup, origin));
+    return canRemoveMessage(actor, origin);
   };
   if (request.method === "GET") {
     const conversationId = request.nextUrl.searchParams.get("conversationId");
@@ -121,9 +121,11 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
       catch { agentOrigin = { kind: "agent", role: "agent", conversationId: person.conversationId }; }
     }
     if (person.kind === "agent") {
-      agentOrigin = admitAgentInput(lookup, agentOrigin, null);
+      try { agentOrigin = admitAgentInput(lookup, agentOrigin, null); }
+      catch { return NextResponse.json({ error: "conversation authority could not be recorded" }, { status: 503 }); }
     }
-    body = { ...payload, origin: person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : agentOrigin };
+    body = { ...payload, origin: person.kind === "agent" ? agentOrigin
+      : person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : agentOrigin };
     if (Array.isArray(payload.images) && payload.images.some((image) => image && typeof image === "object" && "base64" in image)) {
       const admitted = dependencies.admitImages(payload.images);
       if (admitted.error) return NextResponse.json({ error: admitted.error.error }, { status: admitted.error.status });

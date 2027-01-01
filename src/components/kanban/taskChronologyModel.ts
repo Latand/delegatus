@@ -152,7 +152,7 @@ export function taskChronology(input: ChronologyInput): ChronologyEntry[] {
     for (const answer of pipeline.decisionAnswers ?? []) {
       const at = ms(answer.at);
       if (at === null) continue;
-      const actor: ChronologyActor = answer.actor.kind === "operator" ? "operator" : answer.actor.conversationId && input.seatConversationIds.includes(answer.actor.conversationId) ? "seat" : "agent";
+      const actor: ChronologyActor = answer.actor.kind !== "agent" ? "operator" : answer.actor.conversationId && input.seatConversationIds.includes(answer.actor.conversationId) ? "seat" : "agent";
       entries.push({ key: `${id}:answer:${answer.clientRequestId}`, kind: "decision-answered", atMs: at, pipelineId: id, stageId: answer.stageId, attempt: answer.attempt, actor });
     }
     const paused = ms(pipeline.pausedAt);

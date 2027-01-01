@@ -11,7 +11,6 @@ import type { TeamActor } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { projectWorkspace } from "@/lib/team/workspaces";
 import { AUTHOR_ACCESS_LOST, AUTHOR_NOT_FOUND, type MessageOrigin } from "./messageOrigin";
-import { resolveQueuedAgent } from "./telegramAuthority";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 
 /** Use the author captured before admission, even after a later message,
@@ -22,9 +21,11 @@ export function queuedAuthorAccess(
   conversationId: string,
   origin?: MessageOrigin,
 ): "allowed" | "denied" | "unknown" {
+  for (const teammateId of origin?.contributors ?? []) {
+    const access = queuedAuthorAccess(lookup, conversationId, { kind: "operator", teammate: true, teammateId });
+    if (access !== "allowed") return access;
+  }
   if (!origin?.teammate) return "allowed";
-  origin = resolveQueuedAgent(lookup, origin);
-  if (!origin.teammate) return "allowed";
   if (!origin.teammateId) {
     return origin.kind === "agent" && !origin.conversationId
       && (origin.role === "runtime-host" || origin.role === "startup-recovery" || origin.role === "turbo")
@@ -73,7 +74,7 @@ export function canDiscardOperation(actor: TeamActor, registry: AgentRegistry, s
   const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
   const recorded = reservation?.command.origin;
   const recovered = recorded && reservation && recoverPersonOrigin(recorded, reservation.conversationId, reservation.clientMessageId);
-  const origin = recovered ? resolveQueuedAgent(lookup, recovered) : recorded;
+  const origin = recovered ?? recorded;
   if (!canRemoveMessage(actor, origin)) return false;
   if (actor.kind !== "member" || existingTeamStore()?.member(actor.memberId)?.role === "owner") return true;
   if (!reservation || !origin?.teammate || recipient && recipient !== reservation.conversationId) return false;
@@ -94,7 +95,7 @@ async function recheckHeldMessages(registry: AgentRegistry, assertActive?: () =>
   const refusal = (id: string, origin: MessageOrigin | undefined, key: string | null) => {
     const recovered = origin && recoverPersonOrigin(origin, id, key);
     if (!recovered) return null;
-    if (recovered.kind === "operator" && recovered.teammate && !recovered.teammateId) return AUTHOR_NOT_FOUND;
+    if (recovered.teammate && !recovered.teammateId && (recovered.kind === "operator" || recovered.conversationId)) return AUTHOR_NOT_FOUND;
     return queuedAuthorAccess(lookup, id, recovered) === "denied" ? AUTHOR_ACCESS_LOST : null;
   };
   const waitDeadlineAt = Date.now() + 5_000;
@@ -103,7 +104,7 @@ async function recheckHeldMessages(registry: AgentRegistry, assertActive?: () =>
     const page = registry.migrationWorkPage("heldDeliveries", after, 64);
     for (const [key, row] of page) {
       after = key;
-      if (!row.command.origin?.teammate || row.attempts || row.state === "delivery-uncertain") continue;
+      if ((!row.command.origin?.teammate && !row.command.origin?.contributors?.length) || row.attempts || row.state === "delivery-uncertain") continue;
       if (!refusal(row.conversationId, row.command.origin, row.clientMessageId)) continue;
       assertActive?.();
       await registry.deliveryWriteOrBusy({ label: "delivery.author-access", waitDeadlineAt, operationId: row.command.operationId }, () => {

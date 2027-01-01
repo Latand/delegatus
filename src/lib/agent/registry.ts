@@ -359,7 +359,9 @@ export interface QueuedPinnedSpawn {
 }
 
 export interface SpawnReceipt {
-  /** Author of the seat launch text, independent of launch authority. */
+  /** Admission identity of the first prompt, independent of launch authority. */
+  promptOrigin?: MessageOrigin;
+  /** Earlier receipts used this field for seat launches. */
   mandateOrigin?: MessageOrigin;
   contextDelivery?: import("./startContext").ContextDelivery;
   /** A reservation becomes wakeable when its structured launch payload commits. */
@@ -659,7 +661,7 @@ export interface DurableConversationMembership {
 export type DurableMembershipInput = Omit<DurableConversationMembership, "conversationId" | "createdAt">;
 
 export interface SpawnRequest {
-  mandateOrigin?: MessageOrigin;
+  promptOrigin?: MessageOrigin;
   /** Project of a direct operator launch, attested by the Viewer. */
   operatorLaunchWakeProject?: string;
   engine: AgentEngine;
@@ -5784,7 +5786,7 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
     : null;
   return {
     ...value,
-    mandateOrigin: parseMessageOrigin(value.mandateOrigin) ?? undefined,
+    promptOrigin: parseMessageOrigin(value.promptOrigin ?? value.mandateOrigin) ?? undefined,
     hostSetup: value.hostSetup ? { phase: value.hostSetup.phase,
       processes: normalizeStructuredTerminationSurvivors(value.hostSetup.processes)!,
       ...(value.hostSetup.resumeClaimEpoch === undefined ? {} : { resumeClaimEpoch: value.hostSetup.resumeClaimEpoch }),
@@ -10371,7 +10373,7 @@ export class AgentRegistry {
         ...(!parentConversationId && !conversationId && !rejection && input.origin?.kind === "operator" && input.operatorLaunchWakeProject
           ? { operatorLaunchWake: { project: input.operatorLaunchWakeProject, state: "reserved" } } : {}),
         clientAttemptId: input.clientAttemptId ?? null,
-        ...(purpose === "launch" && input.mandateOrigin ? { mandateOrigin: { ...input.mandateOrigin } } : {}),
+        promptOrigin: purpose === "launch" && input.promptOrigin ? structuredClone(input.promptOrigin) : undefined,
         ...(purpose === "launch" && input.mcpDispatchId !== undefined ? { mcpDispatchId: input.mcpDispatchId } : {}),
         ...(input.scheduledCleanerRunId && input.scheduledCleanerRunId === input.clientAttemptId
           ? { scheduledCleanerRunId: input.scheduledCleanerRunId } : {}),

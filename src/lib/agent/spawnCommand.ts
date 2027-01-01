@@ -1,3 +1,6 @@
+import { admitTextAuthor } from "@/lib/runtime/messageOrigin";
+import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
+import { personMessageOrigin } from "@/lib/team/authorship";
 import { mayReadStartMemory } from "./startContextAccess";
 import { contextForStart } from "./startContext";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -190,7 +193,7 @@ export interface SpawnCommandDependencies {
       actor's or its parent's reach. */
   workspacePrincipal?: WorkspacePrincipal | null;
   /** Supplied only by the in-process seat command. */
-  mandateOrigin?: SpawnRequest["mandateOrigin"];
+  mandateOrigin?: SpawnRequest["promptOrigin"];
   registry: typeof agentRegistry;
   resolveHealthySpawnAccount: typeof resolveHealthySpawnAccount;
   resolveSpawnAccount: typeof accountManager.resolveSpawn;
@@ -1017,6 +1020,10 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (dependencies.deployerGrant && !updatePanelGrant) {
       return NextResponse.json({ error: "The Update panel deploy grant does not match this launch" }, { status: 409 });
     }
+    const promptOrigin = dependencies.mandateOrigin ?? (authenticatedCaller?.kind === "agent"
+      ? admitTextAuthor(agentMessageOrigin(registry.readOnlySnapshot(), authenticatedCaller.conversationId), workspacePrincipal?.memberId ?? null)
+      : spawnActor.kind === "member" ? personMessageOrigin(spawnActor)
+      : admitTextAuthor({ kind: "operator" }, dependencies.workspacePrincipal?.memberId ?? null));
     const canonicalSpawnRequest = (
       accountId: string,
       launchProfile: ReturnType<typeof emptyLaunchProfile>,
@@ -1048,7 +1055,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ? { kind: "agent", conversationId: authenticatedCaller.conversationId }
         : { kind: "operator" },
       launcher: launcher.value,
-      mandateOrigin: dependencies.mandateOrigin,
+      promptOrigin,
       launchProfile,
       clientAttemptId,
       ...(mcpDispatchId ? { mcpDispatchId } : {}),

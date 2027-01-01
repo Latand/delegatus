@@ -56,6 +56,8 @@ export interface OrchestratorSeatIntent {
   mode: "spawn" | "existing";
   /** Frozen before a pending order can be resumed by another caller. */
   mandateOrigin?: MessageOrigin;
+  /** A compacted history may include several earlier orders. */
+  historyOrigins?: MessageOrigin[];
   /** Durable launch receipt for an accepted asynchronous spawn. */
   launchId: string | null;
   /** Terminal error of the last completion attempt; null while none failed. */
@@ -306,6 +308,8 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
       clientRequestId: intent.clientRequestId,
       mode: intent.mode,
       ...(mandateOrigin ? { mandateOrigin } : {}),
+      ...(Array.isArray(intent.historyOrigins) ? { historyOrigins: intent.historyOrigins.map(origin =>
+        parseMessageOrigin(origin) ?? { kind: "operator" as const, teammate: true as const }) } : {}),
       launchId: typeof intent.launchId === "string" ? intent.launchId : null,
       error: typeof intent.error === "string" ? intent.error : null,
       ...(intent.automaticReplacement && typeof intent.automaticReplacement.conversationId === "string"
@@ -557,7 +561,8 @@ export function strictOrchestratorSeatDocument(value: unknown, resolve: ProjectR
 
 export function cloneOrchestratorSeat(seat: OrchestratorSeat): OrchestratorSeat {
   const copy: OrchestratorSeat = { ...seat, intent: { ...seat.intent } };
-  if (seat.intent.mandateOrigin) copy.intent.mandateOrigin = { ...seat.intent.mandateOrigin };
+  if (seat.intent.mandateOrigin) copy.intent.mandateOrigin = structuredClone(seat.intent.mandateOrigin);
+  if (seat.intent.historyOrigins) copy.intent.historyOrigins = structuredClone(seat.intent.historyOrigins);
   if (seat.intent.automaticReplacement) copy.intent.automaticReplacement = { ...seat.intent.automaticReplacement };
   if (seat.workspace) copy.workspace = { ...seat.workspace };
   if (seat.triggeredBy) copy.triggeredBy = { ...seat.triggeredBy };

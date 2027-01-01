@@ -608,6 +608,7 @@ export type NotReplayedSeatIntent = { kind: "not_replayed" };
 
 export interface BeginSeatIntentInput {
   mandateOrigin?: OrchestratorSeatIntent["mandateOrigin"];
+  historyOrigins?: OrchestratorSeatIntent["historyOrigins"];
   assertOwner?: () => void;
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   /** See `OrchestratorSeat.workspaceFromMessage`. */
@@ -686,7 +687,12 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
        derived `clientMessageId` and a spawn by its `clientAttemptId` receipt. */
     if (pending && pending.intent.error === null && pending.intent.clientRequestId === input.clientRequestId) {
       if (!input.refreshMandate || !input.confirmsDesignation || pending.confirmsDesignation) return { write: false, result: { kind: "replay", seat: pending } };
-      const seat: OrchestratorSeat = { ...pending, mandate: input.mandate, promptVersion: input.promptVersion ?? null, confirmsDesignation: true };
+      const seat: OrchestratorSeat = {
+        ...pending, mandate: input.mandate, promptVersion: input.promptVersion ?? null, confirmsDesignation: true,
+        intent: { ...pending.intent, mandateOrigin: input.mandateOrigin, historyOrigins: input.historyOrigins },
+        triggeredBy: input.triggeredBy ?? null, workspace: input.workspace, workspaceFromMessage: input.workspaceFromMessage,
+        telegramGrant: input.telegramGrant,
+      };
       // The new text brings its own delivery; the old table or link format would garble it.
       delete seat.roleTable;
       delete seat.linkedRotation;
@@ -736,7 +742,8 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
       triggeredBy: input.triggeredBy ?? null,
       state: "pending",
       intent: { clientRequestId: input.clientRequestId, mode: input.mode, launchId: null, error: null,
-        ...(input.mandateOrigin ? { mandateOrigin: { ...input.mandateOrigin } } : {}),
+        ...(input.mandateOrigin ? { mandateOrigin: structuredClone(input.mandateOrigin) } : {}),
+        ...(input.historyOrigins?.length ? { historyOrigins: structuredClone(input.historyOrigins) } : {}),
         ...(input.automaticReplacement ? { automaticReplacement: { ...input.automaticReplacement } } : {}) },
       designatedAt: input.now ?? new Date().toISOString(),
       activatedAt: null,

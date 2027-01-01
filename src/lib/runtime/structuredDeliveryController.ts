@@ -78,7 +78,7 @@ import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDis
 import { StructuredDeliveryQueue, TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
 import { queuedAuthorAccess } from "./queuedAuthor";
 import { AUTHOR_ACCESS_LOST, type MessageOrigin } from "./messageOrigin";
-import { isTeammateInput, recordTurnInput, resolveQueuedAgent, teammateInputHeldFromNativeQueue, telegramWithheld } from "./telegramAuthority";
+import { isTeammateInput, recordTurnInput, teammateInputHeldFromNativeQueue, telegramWithheld } from "./telegramAuthority";
 import { deliveryProgressStore, type DeliveryProgressSink, type DeliveryProgressStore } from "./deliveryProgress";
 import { cancelDeliveryWakeForKick, DeliveryHostPage, DeliveryWake } from "./deliveryWake";
 import { DeliveryEffectPages } from "./deliveryEffectPages";
@@ -1184,7 +1184,7 @@ export async function bindStructuredDeliveryQueue(
   const telegramFence = (conversationId: string, origin?: MessageOrigin): "restart" | "refused" | null => {
     if (!hostResolver(registry, hosts)(conversationId)?.telegramConnector) return null;
     if (telegramWithheld(lookup, conversationId)) return "restart";
-    return isTeammateInput(lookup, origin && resolveQueuedAgent(lookup, origin)) && telegramWithheld(lookup, conversationId, true) ? "refused" : null;
+    return isTeammateInput(lookup, origin) && telegramWithheld(lookup, conversationId, true) ? "refused" : null;
   };
   const assertTelegramFence = (conversationId: string, origin?: MessageOrigin) => {
     const fence = telegramFence(conversationId, origin);
@@ -1199,7 +1199,7 @@ export async function bindStructuredDeliveryQueue(
   };
   /* Last before the write, so a refused input records nothing. */
   const recordTelegramTurn = (conversationId: string, origin?: MessageOrigin, opensTurn = false) => {
-    try { recordTurnInput(lookup, conversationId, origin && resolveQueuedAgent(lookup, origin), opensTurn, hostResolver(registry, hosts)(conversationId)?.telegramConnector === true); }
+    try { recordTurnInput(lookup, conversationId, origin, opensTurn, hostResolver(registry, hosts)(conversationId)?.telegramConnector === true); }
     catch { throw new StructuredDispatchDeferredError("the turn's authorship cannot be recorded"); }
   };
   setSeatChannelNativeWithdrawal((conversationId, operationId) => withdrawNativeSeatMessage(conversationId, operationId, client, nativeQueueExecutor));

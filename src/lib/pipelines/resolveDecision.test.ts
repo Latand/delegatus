@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -498,13 +498,17 @@ for (const mode of ["member", "owner", "revoked-before-persist", "store-lost-bef
     expect(answer.ok).toBe(true);
     const expected = mode === "owner" ? undefined : { memberId: member.id, workspaceId };
     expect(current().workspace).toEqual(expected);
+    const origin: import("@/lib/runtime/messageOrigin").MessageOrigin = expected ? { kind: "operator", teammate: true, teammateId: member.id } : { kind: "operator" };
+    expect(current().decisionAnswers?.at(-1)).toMatchObject({
+      actor: expected ? { kind: "member", memberId: member.id } : { kind: "operator" }, origin,
+    });
     const child = (await import("node:child_process")).spawnSync(process.execPath, ["-e",
       `import { findPipelineRecord } from ${JSON.stringify(path.resolve("src/lib/pipelines/store.ts"))}; console.log(JSON.stringify(findPipelineRecord(${JSON.stringify(h.id)}).workspace ?? null));`],
       { env: process.env, encoding: "utf8" });
     expect(child.status).toBe(0); expect(JSON.parse(child.stdout.trim())).toEqual(expected ?? null);
     const workspaces: unknown[] = [];
     const spawn = h.ports.spawnAgent;
-    h.ports.spawnAgent = async (...args) => { workspaces.push(args[0].workspace); return spawn(...args); };
+    h.ports.spawnAgent = async (...args) => { workspaces.push(args[0].workspace); expect(args[0].promptOrigin).toEqual(origin); return spawn(...args); };
     await tickPipelines([], h.ports);
     expect(workspaces).toEqual([expected]);
     expect(attemptsOf("build")[1]?.decisionAnswerId).toBe(h.request.clientRequestId);
@@ -701,3 +705,131 @@ test.each(["own", "foreign"] as const)("resolve-decision proves an earlier attem
     await f.close();
   }
 });
+
+// Exercise the real lane engine, including the production launch reservation.
+// Stop at onReserved so a test can never start an external agent.
+for (const writer of ["member", "agent", "editor", "decision"] as const)
+  for (const phase of ["waiting", "booting", "recovered"] as const)
+  test.each(["revoke", "narrow"] as const)(`stage order by ${writer} survives activation and journal replay, ${phase}: %s`, async mode => {
+    const { defaultPipelinePorts } = await import("./engine");
+    const { accountManager } = await import("@/lib/accounts/manager");
+    const { agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
+    const { migrationDeliveryFixture } = await import("@/test-helpers/migrationDelivery");
+    const { grantQueueWorkspace } = await import("@/test-helpers/queueWorkspace");
+    const { bindStructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliveryController");
+    const { kickStructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliverySignal");
+    const { spawnMessageOrigin } = await import("@/lib/runtime/structuredSpawn");
+    const { revokeMember } = await import("@/lib/team/members");
+    const { resetTeamStoreForTests, teamStore } = await import("@/lib/team/store");
+    const previous = process.env.LLV_STATE_DIR, priorRegistry = agentRegistry();
+    const previousCli = process.env.LLV_CODEX_BINARY;
+    const f = migrationDeliveryFixture("claude");
+    process.env.LLV_STATE_DIR = path.join(f.root, "state");
+    process.env.LLV_CODEX_BINARY = path.join(f.root, "codex");
+    fs.writeFileSync(process.env.LLV_CODEX_BINARY, "#!/bin/sh\ntest \"$3 $4\" = 'mcp list' || exit 64\necho '[]'\n", { mode: 0o700 });
+    resetTeamStoreForTests();
+    setAgentRegistryForTests(f.registry);
+    const resolve = spyOn(accountManager, "resolveProjectSpawn").mockImplementation(() => ({ kind: "available", account: {
+      engine: "codex", accountId: "account-a", kind: "managed", home: f.root, transcriptRoot: f.root, env: { NODE_ENV: "test" },
+    } }));
+    try {
+      const store = teamStore(), at = "2026-01-01T00:00:00.000Z";
+      for (const role of ["member", "owner"] as const) store.insertMember({ id: "m_" + role, name: role,
+        role, status: "active", color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: null });
+      grantQueueWorkspace(f.root);
+      store.insertWorkspaceProject({ project: "viewer", workspaceId: "w_queue", addedAt: at, addedBy: "m_owner" });
+      store.admitConversationMember(f.conversation.id, "m_member");
+      const decision = writer === "decision" ? await parked() : null;
+      const { ports } = decision ?? harness();
+      const launches: Parameters<PipelinePorts["spawnAgent"]>[0][] = [];
+      const simulate = ports.spawnAgent;
+      ports.spawnAgent = async (...args) => { launches.push(args[0]); return simulate(...args); };
+      if (decision) {
+        const answer = await patchPipeline(decision.id, decision.request, ports, { kind: "operator" }, undefined, "m_member");
+        expect(answer.decisionAnswer?.actor).toEqual({ kind: "member", memberId: "m_member" });
+        expect(attemptsOf("build").at(-1)?.inputOrigin).toEqual(answer.decisionAnswer?.origin);
+      } else {
+        const result = await createPipelineFromRequest({ task: "Verify delivery", publication: "internal", repoDir: "/repo",
+          stages: [stage("build", "verify", { promptOrigin: { kind: "operator" } }), stage("verify", null)] as never,
+          src: "/codex/creator.jsonl" }, ports, writer === "agent"
+          ? { briefer: { kind: "agent", conversationId: f.conversation.id } }
+          : { workspaceMemberId: writer === "member" ? "m_member" : "m_owner" });
+        if (!result.pipeline) throw new Error(result.error);
+        if (writer === "editor") {
+          const edit = await patchPipeline(result.pipeline.id, { action: "override-stage", stageId: "build", prompt: "Check the edited order" },
+            ports, { kind: "operator" }, undefined, "m_member");
+          expect(edit.error).toBeUndefined();
+          expect(current().stages[1]?.promptOrigin).toEqual({ kind: "operator" });
+        }
+        expect(current().stages[0]?.promptOrigin?.teammateId).toBe("m_member");
+        await tickPipelines([], ports);
+      }
+      store.admitConversationMember(f.conversation.id, "m_owner");
+      for (let pass = 0; !launches.length && pass < 3; pass++) await tickPipelines([], ports);
+      expect(launches.length, JSON.stringify([current().state, current().stateDetail, current().cursor])).toBe(1);
+      const input = launches[0]!;
+      expect(input.promptOrigin?.teammateId).toBe("m_member");
+      if (writer === "decision") expect(input.prompt).toContain("Use Markdown.");
+      if (writer === "editor") expect(input.prompt).toContain("Check the edited order");
+      const adapter = defaultPipelinePorts();
+      const stop = new Error("reservation recorded");
+      await expect(adapter.spawnAgent({ ...input, cwd: f.root, parentPath: null }, () => { throw stop; })).rejects.toThrow(stop.message);
+      const receipt = f.registry.spawnReceiptForClientAttempt(input.clientAttemptId)!;
+      const origin = spawnMessageOrigin(receipt);
+      expect(origin).toEqual(input.promptOrigin!);
+      let busy = true;
+      const health = f.host.health.bind(f.host);
+      f.host.health = async () => ({ ...await health(), status: busy ? "active" : "idle", activeTurnRef: busy ? "busy" : null });
+      const { runtimeJournalClient } = await import("@/lib/runtime/startupRecipient.fixture");
+      const client = { ...f.client, ...runtimeJournalClient(f.journal) };
+      const bind = () => bindStructuredDeliveryQueue([{ key: f.key, host: f.host }], { registry: f.registry, client,
+        hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+      const lose = () => mode === "revoke"
+        ? revokeMember(store, store.member("m_owner")!, store.member("m_member")!, Date.UTC(2026, 1, 1))
+        : store.removeWorkspaceMember("w_queue", "m_member");
+      if (phase === "booting") lose();
+      await bind();
+      const operations = ["stage"];
+      f.journal.executeOperation({ kind: "send", text: input.prompt, origin, policy: "queue",
+        conversationId: f.conversation.id, operationId: "stage", idempotencyKey: "stage" });
+      if (decision) {
+        const answer = current().decisionAnswers!.at(-1)!;
+        const clients = await import("@/lib/runtime/client");
+        const socket = process.env.LLV_RUNTIME_HOST_SOCKET;
+        process.env.LLV_RUNTIME_HOST_SOCKET = path.join(f.root, "fixture.sock");
+        const spy = spyOn(clients, "runtimeHostClient").mockReturnValue(client);
+        try {
+          const key = "continue-stage";
+          expect(await adapter.resumeSeveredTurn!({ conversationId: f.conversation.id,
+            transcriptPath: f.conversation.generations.at(-1)!.path, policy: "queue",
+            clientMessageId: key, origin: answer.origin, text: answer.answer, cwd: f.root })).toBe(true);
+          const held = f.registry.deliveryAdmissionForKey(f.conversation.id, key);
+          if (held.outcome !== "admitted") throw new Error("missing continuation");
+          const snapshot = f.registry.deliverySnapshotForOperation(held.operationId);
+          expect(snapshot.deliveryOperationOwners[held.operationId].command.origin?.teammateId).toBe("m_member");
+          operations.push(held.operationId);
+        } finally {
+          spy.mockRestore();
+          if (socket === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET; else process.env.LLV_RUNTIME_HOST_SOCKET = socket;
+        }
+      }
+      await kickStructuredDeliveryQueue();
+      if (phase !== "booting") {
+        for (const id of operations) expect(f.journal.operationResult(id)?.receipt.status).toBe("queued");
+        if (phase === "recovered") await bindStructuredDeliveryQueue([], { client: null });
+        lose();
+      }
+      busy = false;
+      if (phase === "recovered") await bind();
+      await kickStructuredDeliveryQueue();
+      for (const id of operations) expect(f.journal.operationResult(id)?.receipt).toMatchObject({ status: "failed", reason: "message-author-access-lost" });
+      expect(f.host.ledger.writes).toEqual([]);
+    } finally {
+      resolve.mockRestore();
+      if (previousCli === undefined) delete process.env.LLV_CODEX_BINARY; else process.env.LLV_CODEX_BINARY = previousCli;
+      setAgentRegistryForTests(priorRegistry);
+      resetTeamStoreForTests();
+      process.env.LLV_STATE_DIR = previous;
+      await f.cleanup();
+    }
+  }, 60000);

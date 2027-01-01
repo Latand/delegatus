@@ -1,3 +1,4 @@
+import { storedTextAuthor } from "@/lib/runtime/messageOrigin";
 import { parseStructuredImageRefs, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -54,6 +55,7 @@ export type DeputyAskOrigin =
   | { kind: "agent"; role: string | null; conversationId: string | null };
 
 export interface DeputyAsk {
+  author?: import("@/lib/runtime/messageOrigin").MessageOrigin;
   text: string;
   /** Number of attachments; imageRefs retains their content-addressed envelope. */
   images: number;
@@ -217,6 +219,7 @@ export function normalizeDeputy(value: unknown): OrchestratorDeputy | null {
       images: typeof ask.images === "number" && Number.isInteger(ask.images) && ask.images > 0 ? ask.images : 0,
       sender: normalizeSender(ask.sender),
       origin: normalizeAskOrigin(ask.origin),
+      ...(ask.author ? { author: storedTextAuthor(ask.author, ask.memberId) } : {}),
       ...(typeof ask.memberId === "string" && ask.memberId ? { memberId: ask.memberId } : {}),
     },
     artifactPath: stringOrNull(row.artifactPath),

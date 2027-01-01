@@ -55,7 +55,8 @@ async function fixture(run: (runtime: ComposerPayloadRuntime, ports: SeatChannel
   const fixtureId = ++fixtureSequence;
   let operation = 0;
   const ports: SeatChannelPorts = { registry: runtime.registry, client, now: () => Date.parse(AT), ownsTraffic: () => true,
-    enqueue: request => enqueueStructuredMessage({ operationId: `seat_fixture_${fixtureId}_${++operation}`, ...request }, {
+    enqueue: request => enqueueStructuredMessage({ operationId: `seat_fixture_${fixtureId}_${++operation}`,
+      origin: { kind: "operator" }, ...request }, {
       enabled: () => true, registry: () => runtime.registry, client: () => client,
       ...(options.pauseDeliveryQueue ? { kick: async () => {} } : {}),
     }),
@@ -576,7 +577,7 @@ for (const [key, origin] of [
   expect(runtime.journal.operationResult(original.operationId)?.receipt).toMatchObject({ status: "failed", reason: SEND_SEAT_REVOKED_REASON });
   const record = seatChannelRecord(original.operationId)!;
   expect(record).toMatchObject({ outcome: "redirected", toConversationId: runtime.successor!.conversationId });
-  expect(runtime.registry.deliverySnapshotForOperation(record.toOperationId!).deliveryOperationOwners[record.toOperationId!].command.origin).toEqual(origin);
+  expect(runtime.registry.deliverySnapshotForOperation(record.toOperationId!).deliveryOperationOwners[record.toOperationId!].command.origin).toEqual("conversationId" in origin ? { ...origin, ownerAgent: true } : origin);
   await reconcileSeatChannel(revoked, ports);
   expect(runtime.successor!.delivered).toHaveLength(1);
   expect(await resolveSendReceipt(original.operationId, { registry: runtime.registry, client: ports.client })).toMatchObject({
@@ -586,9 +587,10 @@ for (const [key, origin] of [
     .toMatchObject({ kind: "found", receipt: { state: "delivered", redirectedTo: { operationId: record.toOperationId } } });
 }, { sourceInitiallyUnavailable: true, pauseDeliveryQueue: true }));
 
-for (const revoked of [false, true]) test(`a member-directed seat redirect preserves authority or refuses revocation: ${revoked}`, async () => fixture(async (runtime, ports) => {
+for (const owner of [true, false]) for (const revoked of [false, true])
+test(`a seat redirect keeps the admitted sender (owner ${owner}, member revoked ${revoked})`, async () => fixture(async (runtime, ports) => {
   const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
-  const { admitConversationMember } = await import("@/lib/team/authorship");
+  const { admitConversationMember, personMessageOrigin } = await import("@/lib/team/authorship");
   const store = teamStore();
   const memberId = "m_member_redirect";
   store.insertMember({ id: memberId, name: "Member", role: "member", status: "active", color: "teal", telegram: null,
@@ -596,9 +598,10 @@ for (const revoked of [false, true]) test(`a member-directed seat redirect prese
   try {
     designate(runtime);
     admitConversationMember({ kind: "member", memberId }, runtime.conversationId);
-    // No feed-author row: this authority came from server-side admission.
+    const origin = personMessageOrigin(owner ? { kind: "operator" } : { kind: "member", memberId });
+    const blocked = !owner && revoked;
     const original = await ports.enqueue({ path: runtime.artifactPath, conversationId: runtime.conversationId,
-      clientMessageId: "reused-redirect-key", text: "Workspace request", images: [], origin: { kind: "operator" }, policy: "queue" });
+      clientMessageId: "reused-redirect-key", text: "Workspace request", images: [], origin, policy: "queue" });
     if (!original?.ok) throw new Error("fixture admission failed");
     designate(runtime, true);
     if (revoked) store.updateMember({ ...store.member(memberId)!, status: "revoked", revokedAt: AT });
@@ -606,14 +609,15 @@ for (const revoked of [false, true]) test(`a member-directed seat redirect prese
     let redirects = 0;
     ports.enqueue = request => {
       redirects++;
-      expect(store.latestConversationMember(runtime.successor!.conversationId)).toBe(memberId);
+      expect(request.origin).toEqual(origin);
+      expect(store.latestConversationMember(runtime.successor!.conversationId)).toBe(owner ? null : memberId);
       return enqueue(request);
     };
     await reconcileSeatChannel(orchestratorRevocations().at(-1)!, ports);
-    expect(redirects).toBe(revoked ? 0 : 1);
-    expect(seatChannelRecord(original.operationId)?.outcome).toBe(revoked ? "dropped" : "redirected");
+    expect(redirects).toBe(blocked ? 0 : 1);
+    expect(seatChannelRecord(original.operationId)?.outcome).toBe(blocked ? "dropped" : "redirected");
     resetTeamStoreForTests();
-    expect(teamStore().latestConversationMember(runtime.successor!.conversationId)).toBe(revoked ? null : memberId);
+    expect(teamStore().latestConversationMember(runtime.successor!.conversationId)).toBe(owner || revoked ? null : memberId);
   } finally { resetTeamStoreForTests(); }
 }, { sourceInitiallyUnavailable: true, pauseDeliveryQueue: true }));
 
@@ -830,7 +834,7 @@ test("a retained unknown observes peer settlement during the journal read and re
     const revocation = { project: "channel-project", conversationId: conversation.id, seatEpoch: 1, revokedAt: AT };
     const record = { fromConversationId: conversation.id, fromOperationId: operationId, revokedSeatEpoch: 1,
       project: revocation.project, class: "channel", outcome: "unknown", at: AT, revokedAt: AT,
-      payload: { text: held.text }, clientMessageId: held.clientMessageId, revision: 4 };
+      payload: { text: held.text, origin: { kind: "operator" as const } }, clientMessageId: held.clientMessageId, revision: 4 };
     initializeStateCollections(path.join(root, "state.sqlite"), [{ collection: "seat-channel", schemaVersion: 1,
       migrationId: "seat-channel-v1", key: () => operationId, controllerActive: () => true, loadRecords: () => [record] }]);
     let missing = true;

@@ -81,8 +81,8 @@ test.each(["queued", "legacy", "delivery-discarded", "message-author-access-lost
       hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "held-turn", accountId: "fixture-account",
       capabilities: { steer: true, structuredAttention: true, nativeQueue: true },
     } });
-    const origin = outcome === "legacy" ? { kind: "operator" as const, teammate: true as const } : undefined;
-    if (origin) {
+    const origin = outcome === "legacy" ? { kind: "operator" as const, teammate: true as const } : { kind: "operator" as const };
+    if (outcome === "legacy") {
       const store = teamStore(), at = "2026-10-16T12:06:32.000Z";
       for (const id of ["m_author", "m_other"]) store.insertMember({ id, name: id, role: "member", status: "active",
         color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: null });

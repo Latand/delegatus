@@ -15,7 +15,7 @@ import { isInterruptedCodexContinuationId } from "@/lib/runtime/recoveryNotices"
 import type { StructuredMessageRequest, StructuredMessageResult } from "@/lib/runtime/structuredMessageDelivery";
 import { existingTeamStore } from "@/lib/team/store";
 import { nativeQueueDeliveryKey } from "@/lib/runtime/deliveryDedup";
-import { authorRefusal } from "@/lib/runtime/messageOrigin";
+import { authorRefusal, storedTextAuthor } from "@/lib/runtime/messageOrigin";
 import { admitConversationMember, recoverPersonOrigin, settleMessageAuthor } from "@/lib/team/authorship";
 import { bindLegatusRelay, earlierRelayBindings, finishRelayPredecessor, finishRelayReservation, legatusSenderAllowed, relayBinding } from "@/lib/monitor/legatusRelay";
 import { relaySeatRevocation } from "./seatStore";
@@ -141,10 +141,10 @@ async function save(row: SeatChannelRecord, registry: AgentRegistry): Promise<Se
   });
 }
 function stampRedirectAuthor(row: SeatChannelRecord): void {
-  if (!row.toConversationId || !row.payload) return;
+  if (!row.toConversationId || !row.payload?.origin?.teammateId) return;
   const author = row.clientMessageId ? existingTeamStore()?.messageAuthors([row.clientMessageId]).get(row.clientMessageId) : null;
   if (!author || author.conversationId !== row.fromConversationId
-    || row.payload.origin?.teammateId && row.payload.origin.teammateId !== author.memberId) return;
+    || row.payload.origin.teammateId !== author.memberId) return;
   settleMessageAuthor({ actor: { kind: "member", memberId: author.memberId }, clientMessageId: seatRedirectKey(row.fromOperationId),
     conversationId: row.toConversationId, path: null,
     text: `${seatRedirectNote(row.sentAt ?? row.at, row.revokedAt)}\n${row.payload.text}` });
@@ -153,13 +153,11 @@ function stampRedirectAuthor(row: SeatChannelRecord): void {
     throw new Error("redirect authorship awaits durable confirmation");
 }
 function admitRedirectMember(row: SeatChannelRecord): boolean {
-  const store = existingTeamStore();
   const origin = row.payload?.origin;
-  // Older unmarked sends have only a conversation fence. Never replace
-  // a captured sender with the last person to write to the predecessor.
-  const memberId = origin?.teammate ? origin.teammateId : store?.latestConversationMember(row.fromConversationId);
-  if (memberId && store?.member(memberId)?.status !== "active") return false;
-  if (memberId && row.toConversationId) admitConversationMember({ kind: "member", memberId }, row.toConversationId);
+  if (!origin?.teammate) return true;
+  const memberId = origin.teammateId;
+  if (!memberId || existingTeamStore()?.member(memberId)?.status !== "active") return false;
+  if (row.toConversationId) admitConversationMember({ kind: "member", memberId }, row.toConversationId);
   return true;
 }
 export type SeatWithdrawal = "withdrawn" | "too-late" | "unknown";
@@ -299,6 +297,7 @@ async function reconcileRevocation(revocation: OrchestratorRevocation, ports: Om
       } else if (!row.payload && sourceOwner?.evidenceText && !sourceOwner.evidenceImageCount) {
         row = { ...row, payload: { text: sourceOwner.evidenceText, origin: sourceOwner.command.origin } };
       }
+      if (row.class === "channel" && row.payload && !row.payload.origin) row = { ...row, payload: { ...row.payload, origin: storedTextAuthor() } };
       if (row.payload?.origin?.teammate && row.payload.origin.kind === "operator" && !row.payload.origin.teammateId) {
         const key = nativeEntry && (sourceOwner?.directAdmission || nativeEntry.revision > 1)
           ? nativeQueueDeliveryKey(nativeEntry.entryId, nativeEntry.revision) : row.clientMessageId;

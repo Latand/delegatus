@@ -1,3 +1,4 @@
+import { admitAgentInput } from "@/lib/runtime/telegramAuthority";
 import { personMessageOrigin } from "@/lib/team/authorship";
 import { teamActor } from "@/lib/team/actor";
 import type { TeamActor } from "@/lib/team/contract";
@@ -152,6 +153,10 @@ export function admitOrchestratorRelay(
   let payload: { text: string; origin: MessageOrigin } = seat ? orchestratorRelayPayload(text, seat) : owner ?? { text, origin: gateway?.ok
     ? { kind: "agent" as const, role: "gateway", conversationId: conversationId! }
     : personMessageOrigin(operator!) };
+  if (payload.origin.conversationId) {
+    try { payload.origin = admitAgentInput(id => agentRegistry().conversation(id as ViewerConversationId), payload.origin, null); }
+    catch { return refused("authority_unreadable", "The relay author is unavailable. Retry the same request.", 503); }
+  }
   let voiceBinding: ReturnType<typeof admittedVoiceBinding> = null;
   if (voice) {
     if (seat || gateway?.ok || owner || !operator) return refused("voice_admission_refused", "voice delegation requires the operator's confirmed proposal");

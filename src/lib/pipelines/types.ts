@@ -146,6 +146,7 @@ export type PipelineStageInput = {
 };
 
 export type PipelineStage = PipelineStageInput & {
+  promptOrigin?: import("@/lib/runtime/messageOrigin").MessageOrigin;
   /** The resolved runtime, prompt text and access. What nobody named follows
       the role table until the stage starts (`tableRuntime.ts`). */
   effectiveRole: EffectivePipelineRole;
@@ -270,6 +271,7 @@ export type PipelineBoundedWait = {
     re-cloned at the same instant, it is everything the attempt reads about its
     stage: an edit accepted after it is bound applies from the next attempt. */
 export type PipelineAttemptDefinition = {
+  promptOrigin?: import("@/lib/runtime/messageOrigin").MessageOrigin;
   agentMemoryMaxBytes?: number | null;
   cloudLimitMinutes?: number | null;
   boundAt: string;
@@ -396,7 +398,8 @@ export type PipelineDecisionAnswer = {
   nextAttempt: number;
   question: string;
   answer: string;
-  actor: import("@/lib/pauseResumeActor").PauseResumeActor;
+  origin?: import("@/lib/runtime/messageOrigin").MessageOrigin;
+  actor: PauseResumeActor | { kind: "member"; memberId: string };
   at: string;
   /** The parked attempt's own conversation was asked first; `nextAttempt`
       starts only when it cannot take the answer. */
@@ -443,7 +446,7 @@ export type PipelineRuntimeSwitch = {
   continuationKey?: string;
   continuationDispatch?: { key: string; at: string };
   launch?: { clientAttemptId: string; launchId: string | null; conversationId: string | null };
-  handoff?: { prompt: string; digest: string; bytes: number };
+  handoff?: { prompt: string; promptOrigin?: import("@/lib/runtime/messageOrigin").MessageOrigin; digest: string; bytes: number };
 };
 
 /** A confirmed usage exhaustion of one account. It stands while later reads
@@ -918,6 +921,7 @@ export type PipelineStageAttempt = {
       cursor advanced here. Null on pre-v3 attempts, which fall back to the
       legacy positional scan. */
   input: string | null;
+  inputOrigin?: import("@/lib/runtime/messageOrigin").MessageOrigin;
   activatedBy: PipelineEdgeActivation | null;
   /** The hand that launched this attempt, taken from the cursor; absent when
       the engine made it on its own. */
@@ -1382,6 +1386,8 @@ export type PipelineConversationSource = {
 };
 
 export type Pipeline = {
+  taskOrigin?: import("@/lib/runtime/messageOrigin").MessageOrigin;
+  specOrigin?: import("@/lib/runtime/messageOrigin").MessageOrigin;
   /** Server-attributed member scope, retained across stage retries and restart. */
   workspace?: import("@/lib/accounts/migration/contracts").LaunchProfile["workspace"];
   /** Receipt-owned invention provenance, retained across attachment edits. */
@@ -1444,7 +1450,7 @@ export type Pipeline = {
       the activating edge are persisted in the same atomic write as the verdict
       that advanced here, so a crash between advance and spawn replays the
       identical prompt. */
-  cursor: { repeatReason?: import("./accounting").RepeatReason; admittedAt?: string; stageId: string; state: PipelineCursorState; input: string | null; activatedBy: PipelineEdgeActivation | null; launchedBy?: PipelineHandLaunch } | null;
+  cursor: { repeatReason?: import("./accounting").RepeatReason; admittedAt?: string; stageId: string; state: PipelineCursorState; input: string | null; inputOrigin?: import("@/lib/runtime/messageOrigin").MessageOrigin; activatedBy: PipelineEdgeActivation | null; launchedBy?: PipelineHandLaunch } | null;
   state: PipelineState;
   pausedState: Exclude<PipelineState, "paused" | "draft"> | null;
   /** When the pipeline was last paused, and when it was last resumed. Durable

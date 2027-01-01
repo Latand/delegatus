@@ -52,7 +52,7 @@ import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import type { SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import { effectiveClaudePermissionMode, resolveAntigravityBinary, resolveCopilotBinary, type AgentEngine, type ResumeSpec } from "@/lib/agent/cli";
-import { personMessageOrigin } from "@/lib/team/authorship";
+import { storedTextAuthor } from "./messageOrigin";
 import { isRegistryWriterBusyError, RegistryWriterBusyError, conversationIdsResolvingTo, identityMaterializationFence, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt, type StructuredSetupCleanupEvidence, type StructuredHostColumns, type StructuredHostClaimDecision } from "@/lib/agent/registry";
 import { sessionKey, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { forEachStartupBatch } from "./startupWork";
@@ -85,7 +85,6 @@ import { isRuntimeHostTransportFailure, withRuntimeRecoveryReads, RuntimeHostUna
 import { supervisedRuntimeHostUnavailableReason } from "./flags";
 import { StructuredHostAdoptionCleanupError, StructuredSessionMaterializationError, type EngineHost, type HostState, type SessionMaterializationEvidence } from "./engineHost";
 import type { MessageOrigin } from "./messageOrigin";
-import { agentMessageOrigin, delegatusMessageOrigin } from "./agentMessageAuthor";
 import { DELIVERY_REASON_LIMIT, isStructuredHostKind, runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeOperationResult, type RuntimeSession, type RuntimeSnapshot } from "./contracts";
 import { bindAntigravityHostPersistence, bindClaudeHostPersistence, bindCodexHostPersistence, bindCopilotHostPersistence, stopTerminalStructuredOrphan, structuredClaimRefusalDetail, type StructuredOrphanStopDependencies } from "./registry";
 import { AntigravityAcpHost, type AntigravityAcpHostOptions } from "./antigravityAcpHost";
@@ -1054,7 +1053,7 @@ export async function reconcileStructuredSpawnReplay(
       && effect.cwd === current.cwd
       && (prompt.trim() || imageRefs.length)
     ) {
-      const readmittedOrigin = spawnMessageOrigin(current, registry);
+      const readmittedOrigin = spawnMessageOrigin(current);
       const readmitted = await enqueueStructuredMessage({
         path: current.artifactPath,
         conversationId: current.conversationId,
@@ -1064,7 +1063,7 @@ export async function reconcileStructuredSpawnReplay(
         text: prompt,
         imageRefs,
         admissionGuard: projectStartCurrent ?? assertActive,
-        ...(readmittedOrigin ? { origin: readmittedOrigin } : {}),
+        origin: readmittedOrigin,
       }, {
         client: () => client,
         registry: () => registry,
@@ -2516,7 +2515,7 @@ async function recoverPendingStructuredSpawnPass(
       throw new Error(`structured spawn recovery has invalid role-memory revision for ${receipt.launchId}`);
     }
     if (prompt.trim() || imageRefs.length) {
-      const origin = spawnMessageOrigin(receipt, registry);
+      const origin = spawnMessageOrigin(receipt);
       const projectStartCurrent = projectStartSeatOperation(receipt.clientAttemptId)
         ? () => { assertActive(); assertProjectStartLaunch(receipt, registry); } : undefined;
       try { projectStartCurrent?.(); }
@@ -2531,7 +2530,7 @@ async function recoverPendingStructuredSpawnPass(
         imageRefs,
         ...(typeof roleMemoryRevision === "string" ? { roleMemoryRevision } : {}),
         admissionGuard: projectStartCurrent ?? assertActive,
-        ...(origin ? { origin } : {}),
+        origin,
       }, {
         client: () => client,
         registry: () => registry,
@@ -2956,25 +2955,9 @@ async function defaultBindHost(
     : await bindClaudeHostPersistence(registry, key, host as ClaudeStreamBrokerHost, claimOwner, claimEpoch, releasedStatus);
 }
 
-/**
- * Seat mandates carry their own author through first delivery and recovery.
- * Other launches use membership and delegation depth. Legacy receipts
- * without a depth stay unattributed.
- */
-export function spawnMessageOrigin(receipt: SpawnReceipt, registry: AgentRegistry): MessageOrigin | undefined {
-  if (receipt.mandateOrigin) return receipt.mandateOrigin;
-  const membership = registry.readOnlySnapshot().memberships[receipt.conversationId]
-    ?.find((entry) => entry.kind === "pipeline" || entry.kind === "flow");
-  if (membership) return delegatusMessageOrigin(membership.kind, receipt.explicitProject ?? receipt.launchProfile.project, receipt.cwd);
-  if (receipt.delegationDepth === 0) {
-    // A legacy message fence cannot prove who ordered the launch. Keep
-    // the member check so revocation can still stop the first message.
-    const memberId = receipt.launchProfile.workspace?.memberId;
-    return personMessageOrigin(memberId ? { kind: "member", memberId } : { kind: "operator" });
-  }
-  if (receipt.delegationDepth === null || receipt.delegationDepth === undefined) return undefined;
-  return agentMessageOrigin(registry.readOnlySnapshot(), receipt.parentConversationId, receipt.parentConversationId
-    ? registry.conversation(receipt.parentConversationId)?.agentRole : null);
+/** First delivery and every readmission use the same receipt. */
+export function spawnMessageOrigin(receipt: SpawnReceipt): MessageOrigin {
+  return storedTextAuthor(receipt.promptOrigin ?? receipt.mandateOrigin, receipt.launchProfile.workspace?.memberId);
 }
 
 async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: string): Promise<void | "held"> {
@@ -2988,7 +2971,7 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
       && delivery.command.roleMemoryRevision !== input.roleMemoryRevision);
     if (priorHold) throw new RoleMemoryChanged();
   }
-  const origin = spawnMessageOrigin(input.receipt, input.registry);
+  const origin = spawnMessageOrigin(input.receipt);
   const delivered = await enqueueStructuredMessage({
     path: artifactPath,
     conversationId: input.receipt.conversationId,
@@ -2998,7 +2981,7 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
     text: input.prompt,
     imageRefs: input.imageRefs,
     ...(input.roleMemoryRevision ? { roleMemoryRevision: input.roleMemoryRevision } : {}),
-    ...(origin ? { origin } : {}),
+    origin,
   }, {
     client: () => input.client,
     registry: () => input.registry,
@@ -3586,7 +3569,7 @@ export async function recoverStagedStructuredLaunch(
         }
         if (!canPublishOrDispatch()) return read();
         curatorAuthorize();
-        const origin = spawnMessageOrigin(receipt, registry);
+        const origin = spawnMessageOrigin(receipt);
         // Payload lookup and validation cannot publish a message. Keep their
         // failures retryable; uncertainty starts only at the dispatch boundary.
         recovery = { ...recovery, phase: "uncertain" };
@@ -3599,7 +3582,7 @@ export async function recoverStagedStructuredLaunch(
         const result = await enqueueStructuredMessage({ path: receipt.artifactPath, conversationId: receipt.conversationId,
           clientMessageId: `spawn_${launchId}`, operationId: `spawn_message_${launchId}`, launchId, text: effect.prompt, imageRefs: images,
           ...(typeof roleMemoryRevision === "string" ? { roleMemoryRevision } : {}),
-          ...(origin ? { origin } : {}), admissionGuard: () => {
+          origin, admissionGuard: () => {
             options.assertActive?.();
             curatorAuthorize();
             if (!canPublishOrDispatch()) throw new Error("staged launch lost ownership before its first prompt");

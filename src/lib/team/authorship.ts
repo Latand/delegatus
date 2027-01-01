@@ -1,6 +1,6 @@
 import type { MessageAuthorClaim, PriorSubmission, TeamActor } from "./contract";
 import { recordMessageAuthor } from "./events";
-import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
+import { admitTextAuthor, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { existingTeamStore } from "./store";
 import { conversationSubject, recordConversationEvent } from "./subjects";
 
@@ -28,7 +28,7 @@ export function recoverPersonOrigin(origin: MessageOrigin, conversationId: strin
   if (origin.kind !== "operator" || !origin.teammate || origin.teammateId) return origin;
   try {
     const store = existingTeamStore();
-    if (!store) return null;
+    if (!store) return origin;
     const author = key && store.messageAuthors([key]).get(key);
     if (!author || author.conversationId !== conversationId || !store.member(author.memberId)) return origin;
     return { ...origin, teammateId: author.memberId };
@@ -47,12 +47,12 @@ export function canRemoveMessage(actor: TeamActor, origin?: MessageOrigin): bool
 /** The origin of input typed in the app. A person who is not proven to be the
  * active owner is marked, so a queued message keeps that fact until it runs. */
 export function personMessageOrigin(actor: TeamActor): MessageOrigin {
-  if (actor.kind !== "member") return { kind: "operator" };
+  if (actor.kind !== "member") return admitTextAuthor({ kind: "operator" }, null);
   try {
     const member = existingTeamStore()?.member(actor.memberId);
-    if (member?.role === "owner" && member.status === "active") return { kind: "operator" };
+    if (member?.role === "owner" && member.status === "active") return admitTextAuthor({ kind: "operator" }, null);
   } catch { /* unread membership proves no owner */ }
-  return { kind: "operator", teammate: true, teammateId: actor.memberId };
+  return admitTextAuthor({ kind: "operator" }, actor.memberId);
 }
 
 /*
