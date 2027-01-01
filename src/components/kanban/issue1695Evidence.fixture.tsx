@@ -1097,14 +1097,14 @@ if (RAIL && !FLEET) {
   talk("ledger-ask", LEDGER, L("Ship the export with the rounding fix or without it?", "Випускати експорт з виправленням округлення чи без нього?"), { mtime: now - 4 * MIN, waitingInput: { since: now - 4 * MIN } });
   talk("harbor-quiet", "harbor-docs", "Indexed the handbook", { mtime: now - 3 * 60 * MIN });
   talk("northwind-build", RAIL_LONG, "Copying the customer tables", working({ pid: 4_513, mtime: now - 2 * MIN }));
-  if (RAIL === "many" || RAIL === "fourteen") {
+  if (RAIL === "many" || RAIL === "fourteen" || RAIL === "fifteen") {
     const quiet: [string, string, number, number][] = [
       ["tidal-forecast", "Tidal Forecast", 22, 40 * MIN], ["lantern-api", "Lantern API", 47, 95 * MIN], ["copper-relay", "Copper Relay", 6, 5 * 60 * MIN],
       ["marble-index", "Marble Index", 19, 9 * 60 * MIN], ["delta-sync", "Delta Sync", 103, 26 * 60 * MIN], ["ember-cli", "Ember CLI", 8, 2 * 24 * 60 * MIN],
       ["juniper-mail", "Juniper Mail", 15, 3 * 24 * 60 * MIN], ["slate-board", "Slate Board", 4, 5 * 24 * 60 * MIN], ["willow-auth", "Willow Auth", 27, 8 * 24 * 60 * MIN],
       ["onyx-queue", "Onyx Queue", 11, 12 * 24 * 60 * MIN], ["quiet-orchard", "Quiet Orchard", 3, 20 * 24 * 60 * MIN], ["birch-notes", "Birch Notes", 7, 31 * 24 * 60 * MIN],
     ];
-    for (const [project, displayName, conversations, age] of RAIL === "many" ? quiet : quiet.slice(0, 8)) named(project, RAIL_TWINS && project === "juniper-mail" ? "Slate Board" : displayName, conversations, age);
+    for (const [project, displayName, conversations, age] of RAIL === "many" ? quiet : quiet.slice(0, RAIL === "fifteen" ? 9 : 8)) named(project, RAIL_TWINS && project === "juniper-mail" ? "Slate Board" : displayName, conversations, age);
     talk("tidal-build", "tidal-forecast", "Fitting the harbour gauge model", working({ pid: 4_514, mtime: now - 40 }));
     talk("lantern-ask", "lantern-api", L("Keep the v1 routes for another release?", "Залишити маршрути v1 ще на один випуск?"), { engine: "codex", model: "gpt-5.6", mtime: now - 95 * MIN, waitingInput: { since: now - 95 * MIN } });
     localStorage.setItem("llvArchivedProjects", JSON.stringify(["quiet-orchard", "birch-notes"]));
@@ -5496,7 +5496,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           const own = shown.filter((file) => file.project === project);
           return { project, conversations: own.length, smt: Math.max(...own.map((file) => file.mtime)) };
         }).concat(railCatalog.map((entry) => ({ ...entry, displayName: railNamed(entry.project, entry.displayName)!, ...(WORKSPACES || RAIL_TWINS ? { projectRoot: `/srv/projects/${entry.project}` } : {}) })), TELEGRAM_STEP ? [TELEGRAM_REPOSITORY] : []),
-        ...(RAIL ? { crownedProjects: FLEET ? ["parts", "harbor"] : [LEDGER, "harbor-docs"], archivedProjects: [...railShelf] } : {}),
+        ...(RAIL ? { crownedProjects: FLEET ? ["parts", "harbor"] : RAIL_TWINS ? [LEDGER, "harbor-docs", "slate-board"] : [LEDGER, "harbor-docs"], archivedProjects: [...railShelf] } : {}),
         flows: OVERVIEW_QUIET ? [] : flows,
         pipelines: OVERVIEW_QUIET ? [] : pipelines,
         tasks,

@@ -39785,11 +39785,10 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     expect(failures.sort()).toEqual([]);
   }, 120_000);
 
-  /* The tint of a row that asks: the whole sidebar with none, one and three of 14 projects asking, and with one of the
-     three selected, hovered and focused. Every word on such a row is read against the pixels drawn behind it. */
-  browserTest("a project with a question is tinted, and its words stay readable", async () => {
+  /* Read each word against the pixels behind it, including a second line and three adjacent pinned projects. */
+  browserTest("a project with a question has an amber edge and readable text", async () => {
     fs.mkdirSync(OUT, { recursive: true });
-    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-tint-")));
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-asks-")));
     const browser = await chromium.launch(LAUNCH);
     const THREE = ["lantern-api", "slate-board", "paper-kite"];
     const PLAIN = "copper-relay";
@@ -39800,7 +39799,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
       { name: "three", asks: THREE },
       { name: "selected", asks: THREE, hash: `#p=${ACTED}` },
       { name: "hovered", asks: THREE, act: (page) => page.hover(`[data-rail-project='${ACTED}']`) },
-      { name: "namesake-selected", asks: THREE, twins: true, hash: `#p=${ACTED}` },
+      { name: "namesake-selected", asks: ["acme-ledger", ACTED, "harbor-docs", "paper-kite"], twins: true, hash: `#p=${ACTED}` },
       { name: "namesake-hovered", asks: THREE, twins: true, act: (page) => page.hover(`[data-rail-project='${ACTED}']`) },
       { name: "focused", asks: THREE, act: async (page) => { await page.keyboard.press("Shift"); await page.locator(`[data-rail-project='${ACTED}']`).focus(); } },
     ];
@@ -39809,9 +39808,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     const linear = (value: number) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
     const luminance = (rgb: ArrayLike<number>) => 0.2126 * linear(rgb[0]! / 255) + 0.7152 * linear(rgb[1]! / 255) + 0.0722 * linear(rgb[2]! / 255);
     try {
-      await Promise.all((["light", "dark"] as const).flatMap((scheme) => scenes.map(async ({ name, asks, twins, hash = "", act }) => {
+      for (const { name, asks, twins, hash = "", act } of scenes) await Promise.all((["light", "dark"] as const).map(async (scheme) => {
         const frame = `asks-${name}-${scheme}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fourteen&load=calm${twins ? "&railtwins" : ""}${hash}`, { width: 1440, height: 900 }, scheme, "en", "reduce");
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fifteen&load=calm${twins ? "&railtwins" : ""}${hash}`, { width: 1440, height: 900 }, scheme, "en", "reduce");
         try {
           page.setDefaultTimeout(20_000);
           await page.waitForSelector("[data-rail-project='paper-kite']");
@@ -39822,7 +39821,12 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
           await page.waitForFunction((count) => document.querySelectorAll("nav [data-rail-row]:has([data-state-dot='form'])").length === count, asks.length);
           await act?.(page);
           await page.waitForTimeout(400);
-          await page.locator(RAIL).screenshot({ path: path.join(OUT, `${frame}.png`) });
+          const projects = await rows(page);
+          expect(projects).toHaveLength(15);
+          expect(projects.slice(0, asks.length).sort()).toEqual([...asks].sort());
+          if (hash) expect(await page.locator(`[data-rail-project='${ACTED}'][aria-current='page']`).count()).toBe(1);
+          if (name === "focused") expect(await page.locator(`[data-rail-project='${ACTED}']:focus-visible`).count()).toBe(1);
+          await page.screenshot({ path: path.join(OUT, `${frame}.png`) });
           const words = await page.evaluate(() => {
             const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
             const edge = document.querySelector("nav [data-whole-rows]")!.getBoundingClientRect().bottom;
@@ -39834,7 +39838,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
           });
           if (twins) expect(await page.locator(`[data-rail-row='${ACTED}'] [data-rail-place]`).count()).toBe(1);
           /* The same rows without their words: what is left is the ground each word stands on. */
-          await page.addStyleTag({ content: "nav [data-rail-row] * { color: transparent !important; fill: transparent !important; }" });
+          await page.addStyleTag({ content: "nav [data-rail-row] :is([data-rail-name], [data-rail-live]) { visibility: hidden !important; }" });
           const { data, info } = await sharp(await page.screenshot()).removeAlpha().raw().toBuffer({ resolveWithObject: true });
           const pixel = (x: number, y: number) => data.subarray((y * info.width + x) * info.channels, (y * info.width + x) * info.channels + 3);
           for (const { project, text, ink, left, top, width, height } of words) {
@@ -39844,6 +39848,16 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
               least = Math.min(least, (Math.max(one, two) + 0.05) / (Math.min(one, two) + 0.05));
             }
             if (least < 4.5) failures.push(`${frame}: «${text}» of ${project} has a contrast of ${least.toFixed(2)}`);
+          }
+          for (const project of asks) {
+            const row = page.locator(`[data-rail-row="${project}"]`);
+            const box = (await row.boundingBox())!;
+            const x = Math.round(box.x) + 1;
+            const y = Math.round(box.y + box.height / 2);
+            const amber = await row.locator("[data-state-dot]").evaluate((dot) => getComputedStyle(dot).color);
+            expect(`rgb(${pixel(x, y).join(", ")})`).toBe(amber);
+            expect(pixel(x, y - 10)).not.toEqual(pixel(x, y));
+            expect(await row.locator("[data-rail-name]").evaluate((el) => Number(getComputedStyle(el).fontWeight))).toBeGreaterThanOrEqual(600);
           }
           const fill = async (project: string) => {
             const box = (await page.locator(`[data-rail-row="${project}"]`).boundingBox())!;
@@ -39855,13 +39869,13 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         } catch (error) {
           failures.push(`${frame}: ${(error as Error).message}`);
         } finally { await context.close(); }
-      })));
+      }));
     } finally { await browser.close(); server.stop(); }
     console.log(`asks-fills ${JSON.stringify(fills, null, 1)}`);
     for (const scheme of ["light", "dark"]) {
       const of = (name: string) => fills[`asks-${name}-${scheme} asks`]!;
       const plain = fills[`asks-three-${scheme} plain`]!;
-      if (of("three") === plain || of("one") === plain) failures.push(`${scheme}: a row that asks looks like any other`);
+      if (of("three") !== plain || of("one") !== plain) failures.push(`${scheme}: a question changed the row background`);
       for (const name of ["selected", "hovered"]) if (of(name) === of("three")) failures.push(`${scheme}: a ${name} row that asks looks like one at rest`);
     }
     expect(failures.sort()).toEqual([]);
