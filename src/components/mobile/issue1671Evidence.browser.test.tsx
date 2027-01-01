@@ -19292,3 +19292,175 @@ browserTest("folder picker above System on first open at 390 px", async () => {
     }
   } finally { await browser.close(); sockets.close(); server.stop(); }
 }, 120_000);
+
+describe("phone launch retry and earlier lane conversations", () => {
+  // The inner span contains just the glyphs and their flat background. Read
+  // the painted extremes so opacity and antialiasing both affect the result.
+  async function launchIdContrast(page: Page, frame: Buffer) {
+    const sharp = (await import("sharp")).default;
+    const box = (await page.locator('[data-launch-chip="id"] .truncate').boundingBox())!;
+    const pixels = await sharp(frame).extract({
+      left: Math.floor(box.x), top: Math.floor(box.y), width: Math.ceil(box.width), height: Math.ceil(box.height),
+    }).removeAlpha().raw().toBuffer();
+    const linear = (byte: number) => {
+      const s = byte / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    let min = 1, max = 0;
+    for (let i = 0; i < pixels.length; i += 3) {
+      const luminance = 0.2126 * linear(pixels[i]) + 0.7152 * linear(pixels[i + 1]) + 0.0722 * linear(pixels[i + 2]);
+      min = Math.min(min, luminance);
+      max = Math.max(max, luminance);
+    }
+    return (max + 0.05) / (min + 0.05);
+  }
+
+  browserTest("task history and failed receipts open by touch", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? os.tmpdir(), "phone-task");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.join(os.tmpdir(), "phone-task-bundle"));
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+    const errors: string[] = [];
+    const clock = new Date("2026-10-12T12:00:00Z");
+    try {
+      for (const width of [375, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const tag = `${width}-${lang}-${theme}`;
+        for (const [scenario, tab, id] of [
+          ["unstarted-regression", "inbox", "t-lanes-sqlite"],
+          ["ghost-tasks", "assigned", "t-ghost-failed"],
+          ["stopped-launches", "done", "t-stopped"],
+        ]) {
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=${scenario}`, { width, height: 844 }, theme, lang, "reduce", true, 1, clock);
+          page.setDefaultTimeout(5000);
+          const shot = (name: string) => page.screenshot({ path: path.join(out, `${tag}-${name}.png`) });
+          const target = async (selector: string) => {
+            const item = page.locator(selector);
+            await item.evaluate((el) => el.scrollIntoView({ block: "center" }));
+            expect(await item.evaluate((el) => {
+              const { width, height, left, right, top, bottom } = el.getBoundingClientRect();
+              return width >= 44 && height >= 44 && left >= 0 && right <= innerWidth
+                && [left + 6, right - 6].every(x => [top + 8, bottom - 8].every(y => el.contains(document.elementFromPoint(x, y))))
+                && [el, ...el.querySelectorAll("span")].every(node => node.scrollWidth <= node.clientWidth + 1);
+            }), selector).toBe(true);
+            return item;
+          };
+          try {
+            await page.locator(`[data-phone-kanban-tab="${tab}"]`).first().tap();
+            const card = page.locator(`[data-phone-card="task:${id}"]`).first();
+            await card.waitFor();
+            type Probe = { requests: string[]; writes: unknown[]; start: number; elapsed?: number; release?: () => void };
+            const probe = await page.evaluateHandle(() => {
+              const data: Probe = { requests: [], writes: [], start: 0 };
+              const answer = window.fetch;
+              window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+                const path = new URL(String(input), location.href).pathname;
+                const method = init?.method ?? "GET";
+                data.requests.push(method + " " + path);
+                if ((method === "POST" && path === "/api/spawn") || (method === "PATCH" && path.startsWith("/api/pipelines/"))) {
+                  data.writes.push({ path, ...JSON.parse(String(init?.body)) });
+                  await new Promise<void>(resolve => { data.release = resolve; });
+                  if (method === "POST") return Response.json({ ok: true, launched: true, transport: "structured", state: "path-pending",
+                    launchId: "launch-retried", conversationId: "conversation_retried", initialMessage: "queued" });
+                  return data.writes.length === 1 ? Response.json({ error: "Retry refused" }, { status: 409 }) : Response.json({ ok: true });
+                }
+                return answer(input, init);
+              }) as typeof fetch;
+              document.addEventListener("click", () => {
+                data.start = performance.now();
+                data.requests.length = 0;
+                requestAnimationFrame(function paint() {
+                  if (document.querySelector("[data-phone-task-title]")) data.elapsed = performance.now() - data.start;
+                  else requestAnimationFrame(paint);
+                });
+              }, { capture: true, once: true });
+              return data;
+            });
+            await card.tap();
+            await page.waitForFunction(data => data.elapsed !== undefined, probe);
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            if (id === "t-lanes-sqlite") {
+              const read = await probe.evaluate(({ elapsed, requests }) => ({ elapsed, requests }));
+              console.log("phone task first content", tag, JSON.stringify(read));
+              expect(read.requests).toEqual(["GET /api/attention"]);
+              const line = page.locator("[data-phone-task-earlier]");
+              await target("[data-phone-task-title]");
+              await shot("task");
+              expect(await line.count()).toBe(1);
+              expect(await line.innerText()).toContain("43");
+              expect(await line.locator("span").evaluate(el => el.clientHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1)).toBe(true);
+              expect(await page.locator("[data-phone-task-agents]").innerText()).not.toContain(translate(lang, "mobile2.kanban.noAgents"));
+              expect(await page.locator("[data-phone-task-not-loaded]").count()).toBe(0);
+              const earlier = await target("[data-phone-task-earlier]");
+              expect(await probe.evaluate(data => data.requests)).toEqual(["GET /api/attention"]);
+              await earlier.tap();
+              const rows = page.locator("[data-phone-task-not-loaded]");
+              expect(await rows.count()).toBe(43);
+              await shot("list");
+              const last = await target('[data-phone-task-not-loaded="conversation_sqlite-43"]');
+              await last.tap();
+              expect(await page.evaluate(() => location.hash)).toContain("sqlite-43");
+              const chat = page.locator('[data-mobile2-screen="chat"][data-mobile2-conversation="conversation_sqlite-43"]');
+              const answer = chat.getByText(lang === "en" ? "All 43 SQLite checks passed." : "Усі 43 перевірки SQLite пройшли.", { exact: true });
+              await answer.waitFor();
+              expect(await answer.evaluate(el => {
+                const box = el.getBoundingClientRect();
+                return box.top >= 0 && box.bottom <= innerHeight && el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+              })).toBe(true);
+              await shot("chat");
+            } else {
+              const stage = id === "t-stopped";
+              if (stage) {
+                await page.locator('[data-phone-task-lane="p-needs_decision"] [data-open-conversation="build"]').first().tap();
+              } else await page.locator("[data-phone-launch-open]").tap();
+              await page.locator('[data-launch-state="failed"]').waitFor();
+              const frame = await shot(stage ? "stage" : "failed");
+              const contrast = await launchIdContrast(page, frame);
+              console.log("phone launch ID contrast", tag, id, contrast.toFixed(2));
+              expect(contrast).toBeGreaterThanOrEqual(4.5);
+              expect(await page.locator("[data-launch-retry]").count()).toBe(1);
+              expect(await page.locator("[data-launch-chip-line] .truncate").evaluateAll(nodes =>
+                nodes.length === 3 && nodes.every(node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
+              const retry = await target("[data-launch-retry]");
+              await retry.tap();
+              if (stage) {
+                await retry.tap();
+                expect(await probe.evaluate(data => data.writes)).toEqual([{ path: "/api/pipelines/p-needs_decision", action: "retry-stage", stageId: "build", launchId: "launch-needs_decision" }]);
+                await probe.evaluate(data => data.release?.());
+                await page.getByText("Retry refused", { exact: false }).first().waitFor();
+                await retry.tap();
+                await page.waitForFunction(data => data.writes.length === 2, probe);
+                await probe.evaluate(data => data.release?.());
+                await page.goBack();
+                await page.locator("[data-phone-task-ended]").tap();
+                await page.locator('[data-phone-task-lane="p-closed"] [data-stage="build"]').first().tap();
+                await page.locator('[data-launch-state="failed"]').waitFor();
+                expect(await retry.count()).toBe(0);
+              } else {
+                const prompt = lang === "en" ? "Check the release notes" : "Перевірити примітки до випуску";
+                expect(await page.locator("[data-draft-pane] textarea").inputValue()).toBe(prompt);
+                expect(await probe.evaluate(data => data.writes)).toEqual([]);
+                const send = await target(`[data-draft-pane] button[aria-label="${translate(lang, "composer.launchAgent")}"]`);
+                await shot("draft");
+                const box = (await send.boundingBox())!;
+                await send.tap();
+                await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+                expect(await probe.evaluate(data => data.writes)).toEqual([expect.objectContaining({ path: "/api/spawn", cwd: "/repo/release", prompt })]);
+                await probe.evaluate(data => data.release?.());
+                await page.locator("[data-draft-pane]").waitFor({ state: "detached" });
+                await page.locator("[data-launch-chips]").waitFor();
+              }
+            }
+          } catch (error) {
+            errors.push(`${tag} ${id} ${String(error).slice(0, 400)}`);
+            await shot(id + "-error");
+          } finally {
+            errors.push(...pageErrors);
+            await context.close();
+          }
+        }
+      }
+      expect(errors).toEqual([]);
+    } finally { await browser.close(); sockets.close(); server.stop(); }
+  }, 240_000);
+});

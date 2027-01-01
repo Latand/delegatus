@@ -513,6 +513,7 @@ function ProjectDashboardView({
   const flows = useMemo(() => resolveFlowMemberPaths(rawFlows, relationshipFiles), [rawFlows, relationshipFiles]);
   const pipelines = useMemo(() => resolvePipelineMemberPaths(rawPipelines, relationshipFiles), [rawPipelines, relationshipFiles]);
   const highlightTimer = useRef<number | null>(null);
+  const retryingLaunches = useRef(new Set<string>());
   const pendingFocusRef = useRef<string | null>(null);
   /* Automatic focus is one-shot and edge-triggered: see `focusRequestEdge`. The
      gate lives for the mount, so a consumed edge stays consumed across every
@@ -1487,9 +1488,15 @@ function ProjectDashboardView({
     onUserNavigate?.();
     const pipelineTarget = pipelineRetryTarget(file);
     if (pipelineTarget) {
+      const { launchId } = pipelineTarget;
+      const pending = retryingLaunches.current;
+      if (pending.has(launchId)) return;
+      pending.add(launchId);
       void retryPipelineLaunch(file, patchPipeline).then((error) => {
-        if (error) pushTaskToast("err", error);
-      });
+        if (!error) return;
+        if (isMobile) showReceipt(error, null, { error: true });
+        else pushTaskToast("err", error);
+      }).finally(() => pending.delete(launchId));
       return;
     }
     const id = newDraftId();
@@ -2606,6 +2613,7 @@ function ProjectDashboardView({
                   onClose={(path) => swipeCardRef.current?.close(path)}
                   onReopen={(path) => swipeCardRef.current?.reopen(path)}
                   onDraftClose={removeDraft}
+                  onSpawnRetry={retryLaunch}
                   onDraftSpawned={draftSpawned}
                   onConversationOpened={markPathSeen}
                   /* «Hand off» is a row in the conversation's ⋯ (§4.2): the

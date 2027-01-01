@@ -973,7 +973,7 @@ test("the report's two cards: days of stage attempts that started list no launch
     /* Each started: it counts, as a conversation this board did not load. */
     expect(card.notLoaded).toBe(stored.assignments.length);
     expect(card.conversations).toBe(stored.assignments.length);
-    /* Their home is their pipeline's chips and Past attempts: the card lists none of them. */
+    expect(card.stageRefs.map((ref) => ref.conversationId).sort()).toEqual(stored.assignments.map((row) => row.conversationId).sort());
     expect(card.notLoadedRefs).toEqual([]);
   }
 });
@@ -991,6 +991,7 @@ test("of the same card, a launch of the task's own still shows: a minted one ope
   expect(built.notLoadedRefs).toEqual([{ key: "conversation_direct", path: null, conversationId: "conversation_direct" }]);
   /* Four stage attempts, three handshake retries, two review rounds and the direct launch. */
   expect(built.notLoaded).toBe(10);
+  expect(built.stageRefs).toHaveLength(9);
 });
 
 test("a stage attempt whose launch failed is its stage's, never a failed launch of the card", () => {

@@ -1913,6 +1913,8 @@ export const en = {
   "spawnChip.reconciling": "Reconciling",
   "spawnChip.recoverable-timeout": "Settling",
   "spawnChip.live-late-success": "Late delivery OK",
+  "spawnChip.failedShort": "Failed",
+  "spawnChip.initial.failedShort": "Not sent",
   "spawnChip.failed": "Launch failed",
   "spawnChip.recovered": "Launched",
   "spawnChip.initial.pending": "First message: waiting",
@@ -5609,6 +5611,7 @@ export const en = {
   "mobile2.overview.emptyColumn": "No agent is working on a card in {column}.",
   /* The phone's task screen (#2072 slice 5, phone-kanban §3.5). */
   "mobile2.task.pipelines": { one: "{count} pipeline", other: "{count} pipelines" },
+  "mobile2.task.earlierConversations": "Earlier pipeline conversations · {count}",
   "mobile2.task.agents": "Agents",
   "mobile2.task.description": "Description",
   "mobile2.task.answer": "Answer",
