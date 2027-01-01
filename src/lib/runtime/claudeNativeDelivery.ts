@@ -20,7 +20,11 @@ export interface ClaudeNativeWriter {
   process: { pid: number; startIdentity: string };
 }
 
+export const CLAUDE_BACKGROUND_TURN_PREFIX = "claude-background:";
+
 export interface ClaudeNativeInput extends ClaudeNativeWriter {
+  /** A CLI-opened turn has no opening input in our ledger. */
+  backgroundTurnId?: string;
   version: 1;
   inputUuid: string;
   intent: "may-have-written";
@@ -130,8 +134,12 @@ export function nativeWriter(value: unknown): ClaudeNativeWriter | null {
 export function nativeInput(value: unknown): ClaudeNativeInput | null {
   const row = object(value);
   const writer = nativeWriter(value);
+  const background = row?.backgroundTurnId;
+  if (background !== undefined && (typeof background !== "string" || !background.startsWith(CLAUDE_BACKGROUND_TURN_PREFIX)
+    || !/^[a-f0-9]{64}$/.test(background.slice(CLAUDE_BACKGROUND_TURN_PREFIX.length)))) return null;
   return row?.version === 1 && row.intent === "may-have-written" && claudeNativeUuid(row.inputUuid) && writer
-    ? { ...writer, version: 1, inputUuid: row.inputUuid, intent: "may-have-written" } : null;
+    ? { ...writer, version: 1, inputUuid: row.inputUuid, intent: "may-have-written",
+      ...(background ? { backgroundTurnId: background } : {}) } : null;
 }
 
 // A turn can absorb several windows. Keep the replay/merge limit separate
@@ -162,7 +170,11 @@ export function sameNativeWriter(left: ClaudeNativeWriter, right: ClaudeNativeWr
 export function nativeResultMembers(states: readonly ClaudeDeliveryState[], proof: ClaudeNativeResult): ClaudeDeliveryState[] | null {
   const outstanding = states.filter(state => state.native && sameNativeWriter(state.native, proof) && !state.nativeResult && !state.nativeTerminal && !state.nativeTurnBoundary && !state.nativeNoWrite);
   const members = outstanding.slice(0, proof.inputUuids.length);
-  return members.length === proof.inputUuids.length && members[0]?.entry.id === proof.turnId
+  // The result of a notification turn lists only the inputs it absorbed.
+  // Require the same observed owner on every intent, including on replay.
+  const ownsTurn = members[0]?.entry.id === proof.turnId || members.every(state =>
+    state.disposition === "queued-next-turn" && state.native?.backgroundTurnId === proof.turnId);
+  return members.length === proof.inputUuids.length && ownsTurn
     && members.every((state, index) => !state.nativeUnverified && state.native!.inputUuid === proof.inputUuids[index])
     ? members : null;
 }

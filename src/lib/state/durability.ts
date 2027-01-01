@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
+import { assertStateMutationAllowed } from "./stateMutationBarrier";
 import { ATTEMPT_PROTECTION_INDEXES, TEMPORARY_DATA_INDEXES } from "@/lib/runtime/retentionSchema";
 
 import { databaseFileIdentity, databaseSwapMarker } from "./currentDatabase";
@@ -1348,7 +1349,7 @@ export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<st
 export interface BackupWorkerRequest {
   stateDirectory: string;
   lastRevisions: [string, string][];
-  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs";
+  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs" | "prepare-tasks";
   fence?: Pick<HotStateAuthority, "epoch" | "releaseRevision">;
   revision?: string;
   owner?: import("@/lib/processIdentity").ProcessIdentity;
@@ -1361,6 +1362,8 @@ export interface BackupWorkerResponse {
   worktreeRecoveryFinished?: true;
   worktreeRecovery?: { folded: number; leftAlone: number };
   waitingFormRefsFinished?: true;
+  tasksPrepared?: true;
+  taskPreparationFailure?: string;
   checkpoint?: import("./hotStateAuthority").HotStateCheckpoint["revisions"];
   checkpointFailure?: string;
 }
@@ -1513,6 +1516,13 @@ export async function migrateWaitingFormRefsInWorker(stateDirectory: string, sig
   if (response.waitingFormRefsFinished !== true) throw new Error("the Waiting form reference migration worker returned no verdict");
 }
 
+export async function prepareTaskRowsInWorker(stateDirectory: string, deadline: number, signal?: AbortSignal): Promise<void> {
+  assertStateStartupMutation(stateDirectory, "task row preparation");
+  assertStateMutationAllowed(stateDirectory);
+  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "prepare-tasks" }, { deadline, signal });
+  if (response.tasksPrepared !== true) throw new Error(response.taskPreparationFailure ?? "task row preparation worker returned no verdict");
+}
+
 async function runDurabilityWorker(
   request: BackupWorkerRequest,
   options: {
@@ -1534,7 +1544,8 @@ async function runDurabilityWorker(
   const started = performance.now();
   const absoluteDeadline = options.deadline ?? Infinity;
   const timeoutMs = Math.min(options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS, Math.floor(absoluteDeadline - started));
-  if (timeoutMs <= 0) throw new DurabilityWorkerTimeoutError("hot-state checkpoint exhausted its quiescence deadline before launch");
+  if (timeoutMs <= 0) throw new DurabilityWorkerTimeoutError(request.operation === "prepare-tasks"
+    ? "task preparation deadline expired before launch" : "hot-state checkpoint exhausted its quiescence deadline before launch");
   /* Under a lease: a pass that outlives its Viewer would keep the service's
      cgroup populated after it (src/lib/helperLease.ts). */
   const child = spawnLeasedHelper("state-backup", {

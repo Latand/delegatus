@@ -163,7 +163,7 @@ import { DELIVERY_NEVER_HANDED_OVER } from "@/lib/runtime/unverifiedDeliveryReas
 import { assertStructuredTextEnvelope, parseStructuredImageRefs, structuredContent, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import { admitRecoveredLaunch, admitReservedLaunch, productionLaunchMembershipPorts, settleFailedLaunch } from "@/lib/tasks/launchMembership";
 import { proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
-import { loadTasksByIds } from "@/lib/tasks/store";
+import { loadTasksByIds, preparePipelineTaskWrite } from "@/lib/tasks/store";
 import type { JournaledDeliveries } from "@/lib/lifecycle/journal";
 import type { LifecycleDelivery } from "@/lib/lifecycle/projector";
 import type { LaunchFailureReporting } from "@/lib/tasks/launchFailureReporting";
@@ -3327,12 +3327,13 @@ function clone<T>(value: T): T {
 
 /** A plain copy of a row read inside a keyed transaction. It keeps every own
     property, including one whose value is undefined, so a comparison over the
-    copy answers as it does over the row a complete view holds. */
+    copy answers as it does over the row a complete view holds. A JSON row has
+    only enumerable keys, and naming them asks a draft for no descriptors. */
 function detachedRow<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(detachedRow) as T;
   const copy: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) copy[key] = detachedRow((value as Record<string, unknown>)[key]);
+  for (const key of Object.getOwnPropertyNames(value)) copy[key] = detachedRow((value as Record<string, unknown>)[key]);
   return copy as T;
 }
 
@@ -6760,7 +6761,9 @@ export class AgentRegistry {
       /* Lazy: an initialised store never reads the JSON (#1870). */
       initialSnapshot: () => readFile(filename, storage.mcpGrantPolicy),
       verifyImport: (source, imported) => verifyRegistryImport(source, imported, storage.onRegistryImportVerify),
-      normalize: (value, mode) => normalizeRegistry(value, storage.mcpGrantPolicy, mode),
+      normalize: storage.mcpGrantPolicy
+        ? (value, mode) => normalizeRegistry(value, storage.mcpGrantPolicy, mode)
+        : normalizeRegistry,
       mcpGrantPolicy: storage.mcpGrantPolicy,
       onCreditGuardChange: () => this.invalidateAccountCreditGuard(),
       onWriterWait: (duration) => {
@@ -8370,10 +8373,10 @@ export class AgentRegistry {
       const owners: DeliveryOperationOwner[] = ids.flatMap(id => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
         { field: "conversationId", value: id }, { field: "custodyState", value: "terminal" },
       ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => {
-        // SQLite already detached the descriptor's normalized row from its
-        // cache. The JSON snapshot is shared and still needs a copy.
-        const row = Object.getOwnPropertyDescriptor(file.deliveryOperationOwners, key)?.value;
-        return row && (this.sqliteMode === "read" || this.sqliteMode === "sqlite") ? row : clone(row ?? file.deliveryOperationOwners[key]!);
+        // A keyed SQLite row is a transaction draft over the shared cache, and
+        // the JSON snapshot is shared as well. These rows leave the read and
+        // gain a computed field below, so each caller gets a plain copy.
+        return detachedRow(file.deliveryOperationOwners[key]!);
       }));
       const conversation = Object.getOwnPropertyDescriptor(file.conversations, canonical)?.value as RegistryConversation | undefined;
       return withRetiredWords(owners, conversation?.retiredAgentPhrases);
@@ -9996,11 +9999,16 @@ export class AgentRegistry {
         await new Promise<void>(resolve => setImmediate(resolve));
         // Reservation is durable. Retry only its idempotent prerequisite, with
         // no registry writer held while the task store takes its own writer.
+        const pipeline = input.origin?.kind === "container" && input.origin.container === "pipeline";
         const admission = await waitForStateLock(`${caller}.membership`, async () => {
+          if (pipeline) {
+            check("pipeline task preparation");
+            await preparePipelineTaskWrite(deadline);
+          }
           try {
             return await withAccountMutationLockAsync(() => {
               check(`${caller} membership`);
-              return this.admitSpawnMembership(input, result);
+              return this.admitSpawnMembership(input, result, pipeline);
             }, { caller: `${caller} membership`, waitMs: remaining() });
           } catch (error) {
             if (error instanceof AccountMutationBusyError) throw new StateLockDeferredError(`${caller}.membership`);
@@ -10145,12 +10153,17 @@ export class AgentRegistry {
     });
   }
 
-  private admitSpawnMembership(input: SpawnRequest, result: Extract<SpawnBeginResult, { kind: "created" | "replay" }>) {
+  private admitSpawnMembership(input: SpawnRequest, result: Extract<SpawnBeginResult, { kind: "created" | "replay" }>, preparedPipeline = false) {
     return admitReservedLaunch(input, result.receipt, (reason) => {
       if (result.kind !== "created") return;
       if (input.transport === "structured") this.failStructuredSpawn(result.receipt.launchId, reason, { announce: false });
       else this.failSpawn(result.receipt.launchId, reason);
-    }, { ...productionLaunchMembershipPorts, retainedTaskIds: ids => proactiveConversationTaskIds(ids, this), executionContext: id => proactiveConversationContext(id, this) });
+    }, {
+      ...productionLaunchMembershipPorts,
+      commit: membership => productionLaunchMembershipPorts.commit(membership, preparedPipeline ? "prepared-pipeline" : undefined),
+      retainedTaskIds: ids => proactiveConversationTaskIds(ids, this),
+      executionContext: id => proactiveConversationContext(id, this),
+    });
   }
 
   beginSpawnRequest(input: SpawnRequest): SpawnBeginResult {

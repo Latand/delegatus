@@ -396,6 +396,19 @@ test.each(["restored", "replaced"])("a failed writer check leaves the read retry
 
 test.each([{ merged: true }, { merged: false }])("an opening prompt frees only a proven follower (merged $merged)", async ({ merged }) => {
   const f = await fullWindow(merged ? 39 : 40);
+  // Make both vacancies visible before the first refill writes. The fourth
+  // input must wake from that write even when the vacancy wake has ended.
+  const admitted = Promise.withResolvers<void>();
+  const write = Promise.withResolvers<void>();
+  const send = f.host.send.bind(f.host);
+  const held = spyOn(f.host, "send").mockImplementation(async (...args) => {
+    if (args[0].id === "third" && merged) {
+      admitted.resolve();
+      await write.promise;
+    }
+    return send(...args);
+  });
+  cleanups.push(() => { write.resolve(); held.mockRestore(); });
   f.admit("third");
   f.admit("fourth");
   await f.queue.drain();
@@ -406,6 +419,13 @@ test.each([{ merged: true }, { merged: false }])("an opening prompt frees only a
   expect(await settled(f.first.receipt, 5000)).toMatchObject({ turnId: "first" });
   expect(await settled(f.second.receipt, merged ? 5000 : undefined)).toEqual(
     merged ? { outcome: "steered", turnId: "first" } : "waiting");
+  if (merged) {
+    await admitted.promise;
+    await f.queue.drain();
+    expect(f.receipt("fourth")?.status).toBe("queued");
+    expect(f.wire).toHaveLength(3);
+    write.resolve();
+  }
   await f.until(() => f.wire.length >= (merged ? 5 : 4));
   await f.queue.drain();
   expect(f.host.inputWindowFull).toBe(true);

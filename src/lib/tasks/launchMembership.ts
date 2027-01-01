@@ -13,7 +13,7 @@ import { firstRunsElsewhere } from "@/lib/links/linked";
 import { cleanTitle, durableSemanticTitle, firstMeaningfulPromptLine } from "@/lib/title";
 
 import { loadTasksForList, taskSelectionSource } from "./store";
-import { commitFailedLaunchMembership, commitTaskMembership, type FailedLaunchIdentity, type FailedLaunchTaskMove, type MembershipAdmission, type MembershipIdentity, type MembershipInput, type MembershipResult } from "./membership";
+import { commitFailedLaunchMembership, commitPreparedPipelineMembership, commitTaskMembership, type FailedLaunchIdentity, type FailedLaunchTaskMove, type MembershipAdmission, type MembershipIdentity, type MembershipInput, type MembershipResult } from "./membership";
 import { freshLaunchFailure, type LaunchFailureReporting } from "./launchFailureReporting";
 
 /**
@@ -164,7 +164,7 @@ export function launchMembershipInput(
 
 export interface LaunchMembershipPorts {
   executionContext?: (conversationId: string) => ProactiveExecutionContext | undefined;
-  commit: (input: MembershipInput) => MembershipResult;
+  commit: (input: MembershipInput, mode?: "prepared-pipeline") => MembershipResult;
   pipelineContext: (pipelineId: string) => PipelineLaunchContext | null;
   projectForCwd: (cwd: string) => string | null;
   seatIdentity?: (project: string) => MembershipIdentity | null;
@@ -173,7 +173,7 @@ export interface LaunchMembershipPorts {
 
 export const productionLaunchMembershipPorts: LaunchMembershipPorts = {
   executionContext: conversationId => proactiveConversationContext(conversationId),
-  commit: (input) => commitTaskMembership(input),
+  commit: (input, mode) => mode === "prepared-pipeline" ? commitPreparedPipelineMembership(input) : commitTaskMembership(input),
   retainedTaskIds: proactiveConversationTaskIds,
   pipelineContext: (pipelineId) => {
     const pipeline = loadPipelinesForProjection().find((pipeline) => pipeline.id === pipelineId);

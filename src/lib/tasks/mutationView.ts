@@ -13,6 +13,7 @@ export interface TaskMutationView {
   completedFinding(project: string, key: string): BoardTask[];
   finding(project: string, key: string): BoardTask[];
   replace(task: BoardTask): BoardTask[];
+  replaceMany(tasks: BoardTask[]): BoardTask[];
 }
 
 const owner = globalThis as typeof globalThis & { __delegatusTaskMutationViewsV1?: WeakMap<BoardTask[], TaskMutationView> };
