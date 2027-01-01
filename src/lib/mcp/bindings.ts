@@ -2955,11 +2955,15 @@ function seatWriteCallers(dependencies: ViewerMcpDomainDependencies, src?: unkno
   return ids;
 }
 
-function assertPipelineSeatAuthority(dependencies: ViewerMcpDomainDependencies, src?: unknown): void {
+function assertPipelineSeatAuthority(dependencies: ViewerMcpDomainDependencies, src?: unknown, action?: unknown): void {
   const identities = seatIdentities(dependencies);
   for (const id of seatWriteCallers(dependencies, src)) {
     if (!id) continue;
     const refusal = revokedSeatPipelineRefusal(id, identities);
+    if (refusal && (action === "publish" || action === "resolve-decision")) {
+      throw new McpToolRefusal("This seat was superseded and cannot act on the lane. Hand the decision to your own project's current seat with send_message. That seat can ask the target project's seat or the operator to decide, and inherits no creator rights. If your project has no seat, leave the decision to the operator.",
+        { code: "orchestrator_seat_revoked", status: 403, retryable: false });
+    }
     if (refusal) throw new McpToolRefusal(refusal, { code: "orchestrator_seat_revoked", status: 403 });
   }
 }
@@ -3190,7 +3194,7 @@ function pipelineSourceAuthority(dependencies: ViewerMcpDomainDependencies, cont
 }
 
 async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
-  assertPipelineSeatAuthority(dependencies);
+  assertPipelineSeatAuthority(dependencies, undefined, args.action);
   const pipelineId = required(args, "pipelineId");
   const action = required(args, "action") as PipelineAction;
   /* The other roles in the deny list keep the actions their stages rely on. */
@@ -3224,6 +3228,9 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
     : await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, undefined, assertSource);
   if (!result.pipeline) {
     const message = result.error ?? "could not update pipeline";
+    if (result.retryable !== undefined && (action === "publish" || action === "resolve-decision")) {
+      throw new McpToolRefusal(message, { code: action === "publish" ? "delivery_refused" : "decision_refused", status: result.status, retryable: result.retryable });
+    }
     if (result.code === STAGE_RETIREMENT.code) throw new McpToolRefusal(message, { ...STAGE_RETIREMENT, retryable: false });
     if (result.code === "PIPELINE_ARCHIVED") throw new McpToolRefusal(message, { code: result.code, status: result.status, retryable: false });
     // Invalid arguments require a corrected call; an unchanged automatic retry
@@ -10747,6 +10754,9 @@ export function viewerMcpBindings(
           : args.action === "convert-legacy-review" || args.action === "revert-legacy-review"
             ? legacyReviewActorRefusal(pipeline, pauseResumeActorOf(domainDependencies))
             : decisionAnswerActorRefusal(pipeline, pauseResumeActorOf(domainDependencies), args.clientRequestId);
+        if (refusal?.retryable !== undefined) throw new McpToolRefusal(refusal.error!, {
+          code: "decision_refused", status: refusal.status, retryable: refusal.retryable,
+        });
         if (refusal) throw new Error(refusal.error);
       } },
     ),

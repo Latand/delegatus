@@ -369,7 +369,39 @@ need creation proof, and a tracking ref alone cannot authorize them.
 The ordinary committer fences the head captured before custody verification,
 so a later foreign tip cannot enter through the handoff after proof checking.
 
-If custody refuses a passed stage, use `resolve-decision` with the stage,
+### Recover a passed stage after a commit custody refusal
+
+Read the lane's `project` and current attempt with `get_pipeline` (`full: true`). Decision
+authority follows the **target project's** current designated seat. A successor
+on that same project can act. A successor on a different project that launched
+the lane inherits no creator permission. The original creator conversation can
+act only while authorized. Both HTTP and MCP block a superseded seat even when
+the engine still recognizes the original cross-project creator.
+
+If the target has no active seat and the creator was superseded, ask the
+operator to act directly or designate a seat for the target project. If seat
+status is unavailable, verify it first. A caller refused for lack of authority
+should hand off the decision and avoid repeating the call. A superseded seat can
+message only its own project's current seat, which can ask the target project's
+seat or the operator to decide. The relay carries no creator rights.
+
+A lane without a delivery remote refuses `publish` for every caller, and
+repeating the call cannot succeed. Add a remote and run `set-delivery-remote`,
+or use `resolve-decision` for a fresh run.
+
+Once the producer has settled, the authorized decision maker can review the
+diff, commit origins and published history. To accept that work in place on a
+lane with a delivery remote, use `pipeline_action` or a direct operator
+`PATCH /api/pipelines/[id]` with `action` set to `publish` and `acceptedSha`
+set to the exact clean worktree HEAD. When a retry grant is required, this custody path
+only accepts the passed commit. Request a fresh challenge from `get_pipeline`
+with that full `publicationRetrySha` and supply the returned
+`publicationRetryChallenge` with the same `acceptedSha` on `publish`.
+The head must retain published history. Acceptance leaves publication checks
+in force. Omitting the SHA or using `retry-stage` can rerun custody verification
+and park again on the same missing proof.
+
+For a fresh run instead, the same authority can use `resolve-decision` with the stage,
 attempt and revision from `get_pipeline` to request a repair. The action retires
 the parked attempt after verifying that its producer is inactive, preserves its
 pass report and starts a fresh attempt in the current checkout. It does not

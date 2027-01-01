@@ -240,7 +240,7 @@ import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, norma
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { indexMergeSuccessors, mergeWithdrawalReason } from "./mergeSuccessor";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
-import { mayAnswerPipelineDecision } from "./pipelineDecisionAuthority";
+import { custodyRecovery, mayAnswerPipelineDecision } from "./pipelineDecisionAuthority";
 import { automaticPublication, matchesPublicationChallenge, retryRequired, validRetry } from "./publicationGrant";
 import type { PublicationOrigin } from "./types";
 import { canonicalOrchestratorProject, orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
@@ -6741,7 +6741,30 @@ function passedStagePublicationPark(pipeline: Pipeline, attempt: PipelineStageAt
         || detail?.startsWith("the accepted head cannot be verified before completion:") === true)));
 }
 
-const CUSTODY_ACCEPTANCE_RECOVERY = "To accept the stage's own work without a new lane, review the lane head, then call pipeline_action publish with acceptedSha set to that clean worktree HEAD (the lane's creator, its project's seat or the operator); resolve-decision instead continues in a fresh attempt.";
+const LEGACY_CUSTODY_ACCEPTANCE_RECOVERY = "To accept the stage's own work without a new lane, review the lane head, then call pipeline_action publish with acceptedSha set to that clean worktree HEAD (the lane's creator, its project's seat or the operator); resolve-decision instead continues in a fresh attempt.";
+
+function custodyAuthorityRefusal(pipeline: Pipeline, reason: string): PipelinePatchResult {
+  const { guidance, retryable } = custodyRecovery(pipeline);
+  return { status: 403, retryable, error: `${reason} ${guidance} resolve-decision requires the same authority and requests a fresh attempt.` };
+}
+
+function isCustodyDecision(pipeline: Pipeline): boolean {
+  return pipeline.state === "needs_decision" && passedStageCustodyPark(pipeline, pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId));
+}
+
+/** The same publish call cannot supply the missing remote, so a custody park
+ * names who can recover it and asks for no repeat. */
+function localDeliveryPublishRefusal(pipeline: Pipeline): PipelinePatchResult {
+  if (!isCustodyDecision(pipeline)) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
+  return { error: `${LOCAL_DELIVERY_PUBLISH_REFUSAL}. ${custodyRecovery(pipeline).guidance}`, status: 409, retryable: false };
+}
+
+function publicationRetryAuthorityRefusal(pipeline: Pipeline): PipelinePatchResult {
+  if (isCustodyDecision(pipeline)) {
+    return custodyAuthorityRefusal(pipeline, "Publication retry requires a proven lane owner.");
+  }
+  return { error: "publication retry requires a lane owner", status: 403 };
+}
 
 /** Custody can refuse a pass before its head is accepted or completedAt is
  * recorded. A guarded answer may retire that attempt for a fresh repair, or
@@ -8798,7 +8821,7 @@ async function commitPassedStage(
   /* Every park after a requested repair keeps the refusal it was about. A
      custody refusal also names its in-place recovery. */
   const parkStage = (reason: string) => park(pipeline, afterCommitRepair(attempt,
-    /^(?:settling the stage push:|stage push refused:)/.test(reason) ? `${reason}\n${CUSTODY_ACCEPTANCE_RECOVERY}` : reason), attempt);
+    /^(?:settling the stage push:|stage push refused:)/.test(reason) ? `${reason}\n${custodyRecovery(pipeline).guidance}` : reason), attempt);
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
   if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
@@ -17874,7 +17897,7 @@ function resumeLegacyCapacityPark(pipeline: Pipeline): boolean {
     || attempt.settlementAdmissionRetry?.failures !== 3 || pipeline.remoteAction?.state === "pending"
     || (operation && (operation.state !== "settled" || operation.epoch !== pipeline.delivery?.epoch))) return false;
   const custody = attempt.state === "needs_decision" && pipeline.stateDetail === attempt.error
-    && attempt.error === `settling the stage push: ${legacyCapacityPark}\n${CUSTODY_ACCEPTANCE_RECOVERY}`;
+    && attempt.error === `settling the stage push: ${legacyCapacityPark}\n${LEGACY_CUSTODY_ACCEPTANCE_RECOVERY}`;
   if (!custody && !(attempt.state === "passed" && pipeline.stateDetail === `publishing the passed stage: ${legacyCapacityPark}`)) return false;
   if (operation && supersededAdmission(operation)) operation.result!.outcome = "superseded";
   attempt.state = custody ? "committing" : "passed";
@@ -20612,6 +20635,7 @@ function discardDraft(pipeline: Pipeline, ports: PipelinePorts): void {
 /** A patch's answer: a mutation result, or the refusal of a stated guard (`STAGE_CHANGED`, or a malformed guard field). */
 export type PipelinePatchResult = Omit<PipelineMutationResult, "code" | "field"> & {
   code?: PipelineMutationResult["code"] | PipelineGuardErrorCode | WorkLinkErrorCode | "RUNTIME_SWITCH_IN_PROGRESS" | "STAGE_ALREADY_REPORTED" | "ATTEMPT_STARTING" | "RUNTIME_SWITCH_UNAVAILABLE" | "PIPELINE_ARCHIVED";
+  retryable?: boolean;
   runtimeSwitch?: PipelineRuntimeSwitch | null;
   appliedNow?: "already-current";
   field?: PipelineMutationResult["field"] | PipelineGuardField;
@@ -20678,6 +20702,9 @@ export function decisionAnswerActorRefusal(
   pipeline: Pipeline, actor: PauseResumeActor | null, clientRequestId: unknown,
 ): PipelinePatchResult | null {
   if (!mayAnswerPipelineDecision(pipeline, actor, "decision")) {
+    if (isCustodyDecision(pipeline)) {
+      return custodyAuthorityRefusal(pipeline, "This caller cannot answer the custody decision.");
+    }
     return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can answer this decision", status: 403 };
   }
   const prior = pipeline.decisionAnswers?.find((entry) => entry.clientRequestId === clientRequestId);
@@ -21432,11 +21459,11 @@ async function applyPipelinePatch(
     if (guardShape) return guardShape;
     const pipeline = findPipelineRecord(id);
     if (!pipeline) return { error: "pipeline not found", status: 404 };
-    if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
+    if (pipeline.delivery && !pipeline.delivery.target.remote) return localDeliveryPublishRefusal(pipeline);
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
     if (pipeline.publicationRetryGate?.after) {
-      if (!callerProven || !mayAnswerPipelineDecision(pipeline, actor, "decision")) return { error: "publication retry requires a lane owner", status: 403 };
+      if (!callerProven || !mayAnswerPipelineDecision(pipeline, actor, "decision")) return publicationRetryAuthorityRefusal(pipeline);
       if (!matchesPublicationChallenge(pipeline, req.acceptedSha, req.publicationRetryChallenge)) return { error: retryRequired, status: 409 };
     }
     if (req.prSummary !== undefined) {
@@ -21504,8 +21531,7 @@ async function applyPipelinePatch(
     // lane's decisions accepts its clean head after reviewing it, in place.
     // A refused push can park a lane whose HEAD is still the passed commit;
     // naming that head accepts it the same way.
-    const custodyAcceptance = req.acceptedSha !== undefined && pipeline.state === "needs_decision"
-      && passedStageCustodyPark(pipeline, pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null);
+    const custodyAcceptance = req.acceptedSha !== undefined && isCustodyDecision(pipeline);
     // A stage that did not pass: its clean committed head is published as the
     // start of a Cloud retry, never accepted as passed or reviewed.
     const failedContinuation = moved && req.acceptedSha !== undefined && !custodyAcceptance
@@ -21541,7 +21567,7 @@ async function applyPipelinePatch(
           currentStage(pipeline) && !continuesFailedHead(currentStage(pipeline)!) ? READ_ONLY_HEAD_WAY : FAILED_HEAD_CONTINUATION_WAY}`, status: 409 };
       }
       if (custodyAcceptance && !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
-        return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can accept a head whose commit custody was refused", status: 403 };
+        return custodyAuthorityRefusal(pipeline, "This caller cannot accept a head whose commit custody was refused.");
       }
       if (failedContinuation && !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
         return { error: FAILED_HEAD_PUBLISHER_REFUSAL, status: 403 };
@@ -21635,7 +21661,7 @@ async function applyPipelinePatch(
       if (!current) return { error: "pipeline not found", status: 404 };
       if (legacyAction(current)) return STAGE_RETIREMENT;
       if (current.delivery?.epoch !== pipeline.delivery?.epoch) return { error: "delivery changed before publication admission", status: 409 };
-      if (current.delivery && !current.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
+      if (current.delivery && !current.delivery.target.remote) return localDeliveryPublishRefusal(current);
       if (current.state === "closed" || current.closedAt || current.hiddenAt) return { error: "a closed lane cannot publish", status: 409 };
       if ((moved || req.acceptedSha !== undefined) && (remoteActionFence(current) !== publicationFence || passedPublicationEvidence(current) !== publicationEvidence)) {
         return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
@@ -21645,7 +21671,7 @@ async function applyPipelinePatch(
       if (ownerError) return { error: ownerError, status: 409 };
       const after = current.publicationRetryGate?.after;
       const challenge = req.publicationRetryChallenge;
-      if (after && (!callerProven || !mayAnswerPipelineDecision(current, actor, "decision"))) return { error: "publication retry requires a lane owner", status: 403 };
+      if (after && (!callerProven || !mayAnswerPipelineDecision(current, actor, "decision"))) return publicationRetryAuthorityRefusal(current);
       if (!matchesPublicationChallenge(current, req.acceptedSha, challenge)) {
         return { error: retryRequired, status: 409 };
       }
@@ -21763,7 +21789,7 @@ async function applyPipelinePatch(
       }
       // The remote read leaves time for the project's seat to change hands.
       if (custodyAcceptance && !mayAnswerPipelineDecision(current, actor, "decision")) {
-        return { error: "the authority to accept this head changed during its verification; the lane's creator, the project's current seat or the operator can repeat publish", status: 403 };
+        return custodyAuthorityRefusal(current, "Authority to accept this head changed during verification.");
       }
       if (custodyAcceptance) {
         // A delivery can be queued to the producer while the head is read again.
