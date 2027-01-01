@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { childStopGraceMs, FULL_STOP_TIMEOUT_MS, SHUTDOWN_TIMEOUT_MS, STANDBY_DRAIN_MS, launcherStartupDeadline, ROLLBACK_TIMEOUT_MS, rollbackSelectionMatches, STOP_TIMEOUT_MS, SWITCH_TIMEOUT_MS, TERMINAL_BOOTSTRAP_TIMEOUT_MS, startupHandoffSucceeded, terminalHealthPublishedBefore } from "./launcher-deadline.mjs";
+import { childStopGraceMs, FULL_STOP_TIMEOUT_MS, SHUTDOWN_TIMEOUT_MS, shutdownTimeoutMs, STANDBY_DRAIN_MS, launcherStartupDeadline, ROLLBACK_TIMEOUT_MS, rollbackSelectionMatches, STOP_TIMEOUT_MS, SWITCH_TIMEOUT_MS, TERMINAL_BOOTSTRAP_TIMEOUT_MS, startupHandoffSucceeded, terminalHealthPublishedBefore } from "./launcher-deadline.mjs";
 import { renderLoginService } from "./login-service.mjs";
 import { waitForRuntimeHostStartup } from "./server-runtime.mjs";
 
@@ -26,8 +26,10 @@ test("launcher escalation leaves both relay processes their transport and comple
   const state = mkdtempSync(join(tmpdir(), "relay-exit-"));
   try {
     expect(childStopGraceMs(state)).toBe(2000);
+    expect(shutdownTimeoutMs(state)).toBe(2 * STOP_TIMEOUT_MS);
     mkdirSync(join(state, "external-relay"));
     expect(childStopGraceMs(state)).toBeGreaterThan((25 + 15 + 5) * 1000);
+    expect(shutdownTimeoutMs(state)).toBe(SHUTDOWN_TIMEOUT_MS);
     expect(SHUTDOWN_TIMEOUT_MS).toBeGreaterThan(childStopGraceMs(state) + STOP_TIMEOUT_MS);
     // The standby's 5 s claim, its transport and one busy completion.
     expect(childStopGraceMs(state, STANDBY_DRAIN_MS)).toBeGreaterThan((5 + 15 + 5) * 1000);

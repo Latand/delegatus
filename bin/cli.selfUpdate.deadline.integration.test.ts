@@ -530,14 +530,12 @@ test.each([
   const pointer = pointerFile(fixture); mkdirSync(path.dirname(pointer), { recursive: true });
   writeFileSync(pointer, JSON.stringify({ ...replacement, checkoutHead: fixture.first }));
   const budgets = path.join(fixture.checkout, "bin/launcher-deadline.mjs");
-  // An ordinary stop is killed after 2.5 s here, an announced agent drain keeps
+  // An ordinary stop is killed within a second here, an announced agent drain keeps
   // its full stop budget, so a replacement draining for 3 s tells them apart.
   const shortened = readFileSync(budgets, "utf8")
     .replace(/TERMINAL_BOOTSTRAP_TIMEOUT_MS = [^;]+;/, `TERMINAL_BOOTSTRAP_TIMEOUT_MS = ${HANDOFF_BUDGET_MS};`)
-    .replace("const STOP_TIMEOUT_MS = 10_000", "const STOP_TIMEOUT_MS = 500")
-    .replace("const RELAY_DRAIN_MS = 60_000", "const RELAY_DRAIN_MS = 500");
+    .replace("const STOP_TIMEOUT_MS = 10_000", "const STOP_TIMEOUT_MS = 500");
   expect(shortened).toContain("const STOP_TIMEOUT_MS = 500");
-  expect(shortened).toContain("const RELAY_DRAIN_MS = 500");
   writeFileSync(budgets, shortened);
   const entry = path.join(fixture.checkout, "bin/cli.mjs"), source = readFileSync(entry, "utf8");
   const seam = "const settled = () => {\n      startupSettled = true;";

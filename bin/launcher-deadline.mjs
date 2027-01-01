@@ -19,8 +19,14 @@ export const STANDBY_DRAIN_MS = 30_000;
 // stop (at most about 15 s), then the runtime host drains its standby. It has
 // to end inside the login service's 120 s stop timeout.
 export const FULL_STOP_TIMEOUT_MS = RELAY_DRAIN_MS + STANDBY_DRAIN_MS + 20_000;
+const hasRelayState = stateDirectory => !!stateDirectory && existsSync(join(stateDirectory, "external-relay"));
 export function childStopGraceMs(stateDirectory, drainMs = RELAY_DRAIN_MS) {
-  return stateDirectory && existsSync(join(stateDirectory, "external-relay")) ? drainMs : 2_000;
+  return hasRelayState(stateDirectory) ? drainMs : 2_000;
+}
+// A wedged launcher of an installation without relay state has nothing to
+// drain, so its teardown keeps the short bound.
+export function shutdownTimeoutMs(stateDirectory) {
+  return hasRelayState(stateDirectory) ? SHUTDOWN_TIMEOUT_MS : 2 * STOP_TIMEOUT_MS;
 }
 export const RUNTIME_HOST_STARTUP_CEILING_MS = 300_000;
 export const VIEWER_PAGE_CHECK_TIMEOUT_MS = 90_000;

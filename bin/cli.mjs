@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { agentStartupMessage } from "./agent-binaries.mjs";
-import { boundedWait, childStopGraceMs, FULL_STOP_TIMEOUT_MS, SHUTDOWN_TIMEOUT_MS, STANDBY_DRAIN_MS, launcherStartupDeadline, rollbackSelectionMatches, startupHandoffSucceeded, STOP_TIMEOUT_MS, switchDeadline, SWITCH_OVERRUN, TERMINAL_BOOTSTRAP_TIMEOUT_MS, VIEWER_PAGE_CHECK_TIMEOUT_MS, writeLauncherRefusal } from "./launcher-deadline.mjs";
+import { boundedWait, childStopGraceMs, FULL_STOP_TIMEOUT_MS, SHUTDOWN_TIMEOUT_MS, shutdownTimeoutMs, STANDBY_DRAIN_MS, launcherStartupDeadline, rollbackSelectionMatches, startupHandoffSucceeded, STOP_TIMEOUT_MS, switchDeadline, SWITCH_OVERRUN, TERMINAL_BOOTSTRAP_TIMEOUT_MS, VIEWER_PAGE_CHECK_TIMEOUT_MS, writeLauncherRefusal } from "./launcher-deadline.mjs";
 
 /* The checkout may be older than this file. No checkout sibling is linked
    until the release decision has completed. */
@@ -1766,6 +1766,7 @@ function releaseLauncher() {
 function handOffLauncher({ checkout, entry, record }) {
   return new Promise((done) => {
     const env = { ...process.env, LLV_LAUNCHER_REEXEC: "1", LLV_LAUNCHER_CHECKOUT: checkout };
+    const stateDirectory = dirname(dirname(record));
     const child = spawn(process.execPath, [...process.execArgv, entry, ...process.argv.slice(2)], {
       cwd: checkout, env, stdio: ["inherit", "inherit", "inherit", "ipc"],
     });
@@ -1786,7 +1787,8 @@ function handOffLauncher({ checkout, entry, record }) {
           finish(true);
         }, STOP_TIMEOUT_MS);
         signalKillTimer.unref?.();
-      }, drainingAgents ? FULL_STOP_TIMEOUT_MS : SHUTDOWN_TIMEOUT_MS + STOP_TIMEOUT_MS);
+      }, drainingAgents ? FULL_STOP_TIMEOUT_MS
+        : Math.max(STOP_TIMEOUT_MS, childStopGraceMs(stateDirectory, SHUTDOWN_TIMEOUT_MS + STOP_TIMEOUT_MS)));
       signalStopTimer.unref?.();
     };
     const forward = (signal) => {
@@ -1887,7 +1889,7 @@ function handOffLauncher({ checkout, entry, record }) {
       const matchingTrial = currentTrial?.requestId === trial?.requestId && currentTrial?.target === trial?.target;
       const decision = launcherStartupDeadline({ active, switchDeadline: persistedDeadline,
         trial: matchingTrial ? currentTrial : null, requestId: trial?.requestId, target: trial?.target,
-        bootstrapDeadline, teardownGraceMs: SHUTDOWN_TIMEOUT_MS });
+        bootstrapDeadline, teardownGraceMs: shutdownTimeoutMs(stateDirectory) });
       if (!decision.expired && running) {
         scheduleDeadline(decision.deadline);
         return;

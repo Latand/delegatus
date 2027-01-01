@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { headRevision, probePageAndChunk, readStartIdentity, runtimeHostStartIdentity, TERMINAL_BOOTSTRAP_TIMEOUT_MS } from "./self-update-supervisor.mjs";
-import { SHUTDOWN_TIMEOUT_MS, terminalHealthPublishedBefore } from "./launcher-deadline.mjs";
+import { SHUTDOWN_TIMEOUT_MS, shutdownTimeoutMs, terminalHealthPublishedBefore } from "./launcher-deadline.mjs";
 import { probeHeadersFrom } from "./internalService.mjs";
 import { viewerBootGateKey } from "./viewerGateKey.mjs";
 import { assertLauncherAvailable } from "./launcher-adoption.mjs";
@@ -210,7 +210,7 @@ async function terminalBootstrap(encoded, nextEntry, args) {
     // observing for that bounded teardown, then honor the persisted rollback.
     const now = Date.now();
     if (failed && now >= rollbackExpiry) break;
-    if (!failed && now >= switchExpiry + SHUTDOWN_TIMEOUT_MS) break;
+    if (!failed && now >= switchExpiry + shutdownTimeoutMs(dirname(directory))) break;
     const record = read(recordFile);
     if (record && record.launcher.pid === child.pid && record.launcher.startIdentity && record.launcher.startIdentity === readStartIdentity(child.pid)
       && (!record.launcher.state || record.launcher.state === "healthy") && record.web.state === "healthy" && record.runtimeHost.state === "healthy"
