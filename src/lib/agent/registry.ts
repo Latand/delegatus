@@ -3327,12 +3327,13 @@ function clone<T>(value: T): T {
 
 /** A plain copy of a row read inside a keyed transaction. It keeps every own
     property, including one whose value is undefined, so a comparison over the
-    copy answers as it does over the row a complete view holds. */
+    copy answers as it does over the row a complete view holds. A JSON row has
+    only enumerable keys, and naming them asks a draft for no descriptors. */
 function detachedRow<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(detachedRow) as T;
   const copy: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) copy[key] = detachedRow((value as Record<string, unknown>)[key]);
+  for (const key of Object.getOwnPropertyNames(value)) copy[key] = detachedRow((value as Record<string, unknown>)[key]);
   return copy as T;
 }
 
