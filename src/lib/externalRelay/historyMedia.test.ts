@@ -327,6 +327,57 @@ for (const role of ["owner", "group"] as const) for (const engine of ["claude", 
     } finally { await f.close(); }
   }, 30_000);
 
+for (const role of ["group", "owner", "guest"] as const) for (const refusal of ["protected", "missing", "download", "download_new_refs"] as const)
+  test(`${role}/${refusal}: a refused document's text stays out of every turn of the thread`, async () => {
+    const pdf = "application/pdf", text = Buffer.from("plain notes");
+    const f = await runnerCase(role, "claude", "valid", true, {
+      ready_doc: { bytes: text, type: "text/plain" }, ready_doc_again: { bytes: text, type: "text/plain" },
+      refused_doc: { bytes: Buffer.from("not a pdf at all"), type: pdf }, refused_doc_again: { bytes: Buffer.from("not a pdf at all"), type: pdf } });
+    f.raw.features = [...f.raw.features!, "relay_history_documents"];
+    const availability = refusal === "protected" || refusal === "missing" ? refusal : null;
+    const list = (input: ExternalRelayRequest, suffix = "") => {
+      const expires_at = "2099-01-01T00:00:00Z";
+      input.input.conversation[1]!.media = [
+        { ref: `refused_doc${suffix}`, kind: "document", filename: "refused.pdf", mime_type: pdf,
+          ...(availability ? { availability } : { availability: "ready" as const, byte_size: 16, expires_at }) },
+        { ref: `ready_doc${suffix}`, kind: "document", filename: "notes.txt", mime_type: "text/plain", availability: "ready", byte_size: text.length, expires_at }];
+      input.input.documents = [
+        { title: "refused.pdf", text: "REFUSED-BODY", message_id: "message_1", media_ref: `refused_doc${suffix}`, extraction: "complete" },
+        { title: "notes.txt", text: "READY-BODY", message_id: "message_1", media_ref: `ready_doc${suffix}`, extraction: "complete" }];
+    };
+    const shown = () => f.prompts.map((prompt, i) => { const all = prompt + (f.contexts[i] ?? ""); return [all.includes("REFUSED-BODY"), all.includes("READY-BODY")]; });
+    const follow = (id: string, previous: ExternalRelayRequest) => {
+      const next = structuredClone(previous), last = next.input.conversation.at(-1)!;
+      next.request_id = id;
+      next.input.conversation.push({ ...last, id: `${id}_message`, reply_to: last.id, media: undefined, text: "What does it say?" });
+      next.input.respond_to = `${id}_message`;
+      return next;
+    };
+    try {
+      list(f.raw);
+      expect((await f.run(structuredClone(f.raw)))?.outcome).toBe("answered");
+      expect(shown()).toEqual([[false, true]]);
+      // The continued thread does not fetch the seen message again (a guest turn does).
+      const second = follow("history_second", f.raw);
+      if (refusal === "download_new_refs") list(second, "_again");
+      const fetched = f.downloads.length;
+      expect((await f.run(structuredClone(second)))?.outcome).toBe("answered");
+      if (role !== "guest") expect(f.downloads).toHaveLength(fetched);
+      const third = follow("history_third", second);
+      expect((await f.run(structuredClone(third)))?.outcome).toBe("answered");
+      expect(f.prompts).toHaveLength(3);
+      expect(shown().map(([refused]) => refused)).toEqual([false, false, false]);
+      const record = readConversations()[0];
+      if (role !== "guest") {
+        expect(record!.seen).toContain("message_1");
+        expect(record!.withheldDocuments?.length ?? 0).toBe(availability ? 0 : 1);
+      }
+      if (record) { resetConversation(record); expect(readConversations()[0]!.withheldDocuments).toBeUndefined(); }
+      expect((await f.run(follow("history_reset", third)))?.outcome).toBe("answered");
+      expect(shown().at(-1)).toEqual([false, true]);
+    } finally { await f.close(); }
+  }, 30_000);
+
 for (const engine of ["claude", "codex"] as const) for (const contextFile of [false, true])
   test(`owner/${engine}: trimmed ${contextFile ? "file" : "inline"} history retains photo rows and cursor through reset`, async () => {
     const f = await runnerCase("owner", engine, "valid", true);

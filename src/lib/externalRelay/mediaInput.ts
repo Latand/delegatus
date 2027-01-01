@@ -12,7 +12,7 @@ import { reserveDiskSpace } from "./diskBudget";
 import type { FileHandle } from "node:fs/promises";
 import type { PairedRelay } from "./store";
 
-import { hasLargeMedia, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, inputMediaBudget, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type MediaRequest } from "./mediaInputValidation";
+import { hasLargeMedia, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_WITHHELD_DOCUMENTS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, inputMediaBudget, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type InputMedia, type MediaRequest } from "./mediaInputValidation";
 export { hasInboundMedia, validateMediaInput } from "./mediaInputValidation";
 const MiB = 1024 * 1024;
 // A 1 MiB claim can expand sevenfold through prompt '<' escaping and JSONL
@@ -418,6 +418,41 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
       return { files, prompt, dispose, skipped, videoFrames: videoDigests?.frames ?? [] };
     } catch (error) { await dispose(); throw error; }
   });
+}
+
+/** Names a document across the requests of one conversation. Refs are opaque and
+ * addressed under one lease; the message id and the file's facts are not. */
+const withheldDocumentKey = (messageId: string, media: InputMedia) => createHash("sha256")
+  .update(JSON.stringify([messageId, media.filename ?? null, media.mime_type ?? null, media.byte_size ?? null])).digest("hex").slice(0, 32);
+
+/** Applies this turn's media refusals to the request: refused originals stop
+ * being seed candidates and their extracted text is removed. `withheld` holds
+ * the documents earlier turns of the conversation refused after download. This
+ * turn does not fetch a seen message again, so their text stays out too; a
+ * document it did fetch is judged by that fetch alone. Returns the list for the
+ * conversation to keep, or null when it is unchanged. */
+export function applyMediaRefusals(request: MediaRequest, inbound: { files: readonly InboundFile[]; skipped: readonly { ref: string; reason: string }[] },
+  withheld: readonly string[] = []): string[] | null {
+  const refused = new Map(inbound.skipped.map(item => [item.ref, item.reason]));
+  const fetched = new Set([...inbound.files.map(file => file.ref), ...refused.keys()]);
+  const kept = new Set(withheld);
+  const documents = request.input.conversation.flatMap(message => (message.media ?? [])
+    .filter(media => media.kind === "document" && media.availability === "ready")
+    .map(media => ({ ref: media.ref, key: withheldDocumentKey(message.id, media) })));
+  for (const { ref, key } of documents) {
+    if (!fetched.has(ref)) { if (kept.has(key)) refused.set(ref, "withheld"); continue; }
+    // Not fetched and not refused: this run only had no way to open the file.
+    if (refused.get(ref) === "no_file_access") continue;
+    kept.delete(key);
+    if (refused.has(ref)) kept.add(key);
+  }
+  for (const message of request.input.conversation) for (const media of message.media ?? []) {
+    const reason = refused.get(media.ref);
+    if (reason) media.availability = reason === "too_large" || reason === "image_limit" ? "too_large" : "unsupported_type";
+  }
+  request.input.documents = request.input.documents.filter(document => !document.media_ref || !refused.has(document.media_ref));
+  const next = [...kept].slice(-MAX_WITHHELD_DOCUMENTS);
+  return JSON.stringify(next) === JSON.stringify(withheld) ? null : next;
 }
 
 /** Relay videos take this share of what is left of the request. */

@@ -18,6 +18,9 @@ export const MAX_INPUT_MEDIA_REFS = 10;
  * listing independently of the 200-message window; bytes stay bounded by
  * inputMediaBudget. */
 export const MAX_REQUEST_MEDIA_REFS = 40;
+/** Refused documents one conversation remembers, like its 200 seen messages.
+ * One request names at most MAX_REQUEST_MEDIA_REFS of them. */
+export const MAX_WITHHELD_DOCUMENTS = 200;
 export const MAX_IMAGE_PREVIEW_BYTES = MiB;
 export const MAX_INPUT_MEDIA_FILE_BYTES = 20 * MiB;
 export const MAX_INPUT_MEDIA_TOTAL_BYTES = 200 * MiB;
@@ -115,6 +118,17 @@ export function normalizeInputMediaDescriptor(media: InputMedia, features?: stri
   if (media.availability === "ready" && (mime === "image/gif" || mime?.startsWith("video/") && !features?.includes(RELAY_MEDIA_VIDEO)))
     return { ...media, availability: "unsupported_type" };
   return media;
+}
+/** A document's extracted text is admitted like its original: only while the
+ * descriptor is ready. Applied to every parsed claim, so it holds for messages
+ * a continued conversation has already seen and for a claim replayed from the
+ * run ledger. Runs after validation, which still refuses a malformed extraction. */
+export function withoutRefusedDocumentText<T extends MediaRequest>(request: T): T {
+  if (!hasInboundMedia(request)) return request;
+  const refused = new Set(request.input.conversation.flatMap(message => message.media ?? [])
+    .filter(media => media.availability !== "ready").map(media => media.ref));
+  const documents = request.input.documents.filter(document => !document.media_ref || !refused.has(document.media_ref));
+  return documents.length === request.input.documents.length ? request : { ...request, input: { ...request.input, documents } };
 }
 /** Validate the final claimed projection, never an earlier history/tool map. */
 export function validateMediaInput(request: MediaRequest): InputMedia[] {

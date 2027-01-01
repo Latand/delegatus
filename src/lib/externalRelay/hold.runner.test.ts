@@ -141,11 +141,13 @@ for (const cause of ["drain", "capacity", "chat"] as const) for (const release o
         now = cutoff - 1;
         await waitForHold(() => enter.mock.calls.length > holds || completions.length > 0);
         expect(completions).toHaveLength(0);
-        const beforeCutoff = enter.mock.calls.length;
+        // The clock stays at the cutoff until the first attempt arrives: one due
+        // any later never comes. An admission round already past its cutoff check
+        // may still enter the hold once more, so calls are not counted here.
         now = cutoff;
-        await waitForHold(() => completions.length > 0 || enter.mock.calls.length > beforeCutoff);
-        expect(enter.mock.calls.length).toBe(beforeCutoff);
+        await waitForHold(() => completions.length > 0);
         expect(await firstAttempt.promise).toBe(cutoff);
+        expect(readRunLedger().runs.filter(r => r.requestId === held.request_id)).toEqual([]);
         // Delivery is still pending. Its acknowledgement can land well past admission.
         now += 1250;
         if (cause === "drain") await Bun.sleep(1250);

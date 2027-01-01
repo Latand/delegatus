@@ -1,5 +1,5 @@
 import { hasTelegramPrototypeReference, unescapeTelegramPrototypeReply } from "@/lib/prototypeReview/reference";
-import { hasHistoryDocuments, hasHistoryMedia, hasInboundMedia, historyMediaKind, MAX_INPUT_MEDIA_REFS, MAX_LARGE_MEDIA_FILE_BYTES, normalizeInputMediaDescriptor, validateInputMediaDescriptor, validateMediaInput, type InputMedia } from "./mediaInputValidation";
+import { hasHistoryDocuments, hasHistoryMedia, hasInboundMedia, historyMediaKind, MAX_INPUT_MEDIA_REFS, MAX_LARGE_MEDIA_FILE_BYTES, normalizeInputMediaDescriptor, validateInputMediaDescriptor, validateMediaInput, withoutRefusedDocumentText, type InputMedia } from "./mediaInputValidation";
 import { z } from "zod";
 
 // JSON Schema maxLength counts Unicode code points, including astral characters.
@@ -469,7 +469,7 @@ export const requestSchema = z.preprocess((raw, context) => {
   if (!hasInboundMedia(request)) return;
   try { validateMediaInput(request); }
   catch { context.addIssue({ code: "custom", message: "invalid negotiated media input" }); }
-}));
+}).transform(withoutRefusedDocumentText));
 export type ExternalRelayRequest = z.infer<typeof requestSchema>;
 export type ExternalRelayTool = z.infer<typeof toolSchema>;
 export function relayToolAudience(request: ExternalRelayRequest) {

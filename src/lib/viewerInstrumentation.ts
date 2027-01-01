@@ -4,6 +4,7 @@ import { schemaCompileFailure } from "@/lib/state/schemaCompatibility";
 import { checkpointHotStateRollbackMirrorsForDemotion } from "./state/checkpointRollbackMirrors";
 export { checkpointHotStateRollbackMirrorsForDemotion } from "./state/checkpointRollbackMirrors";
 import { viewerLoopMonitor } from "@/lib/viewerLoopMonitor";
+import { installViewerExitBound } from "@/lib/viewerExitBound";
 import { installServingNextRenderMonitor } from "@/lib/nextRenderMonitor";
 import { installServingControlIngress } from "@/lib/mcp/controlIngress";
 import crypto from "node:crypto";
@@ -1281,6 +1282,7 @@ export async function installSpawnCapabilityResolverAtStartup(): Promise<void> {
 }
 
 export async function registerViewerRuntime(): Promise<void> {
+  installViewerExitBound();
   const startup = viewerStartupPhases();
   startup.begin("http-ingress");
   viewerLoopMonitor.start();

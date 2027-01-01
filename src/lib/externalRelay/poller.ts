@@ -853,7 +853,9 @@ type ExitSignalTarget = Pick<NodeJS.Process, "on" | "once" | "listeners" | "remo
     server and calls `process.exit(143)`; run beside the release, it could end
     the process before the busy completions are sent. So this takes over the
     SIGTERM listeners present at install: on SIGTERM it runs the release first
-    and then hands the signal to them in their order. With none, it exits 143
+    and then hands the signal to them in their order. One of them is the
+    Viewer's exit bound (`viewerExitBound.ts`), which starts counting only
+    then, so an open page cannot hold the exit after the drain. With none, it exits 143
     itself. A listener added later runs at once, as before. Returns the undo. */
 export function installExternalRelayExitRelease(target: ExitSignalTarget = process, options: ExitReleaseOptions = {}): () => void {
   if (controller.exitReleaseInstalled) return () => {};

@@ -182,6 +182,15 @@ history item never refuses the claim. Anchor items stay fail-closed. Without
 the feature, history documents are dropped as before, and a history
 extraction still refuses the claim.
 
+An extraction is admitted only while its document is. Parsing removes the
+`documents[]` rows of every ref whose availability is not `ready`, on every
+turn, whether or not the conversation has already seen the message. A ready
+document refused after download loses its row too, and because a seen message is
+not fetched again, the conversation record keeps that refusal
+(`withheldDocuments`, at most 200, keyed by message id, filename, type and size
+because refs are addressed under one lease). It is saved before the turn is
+delivered. A later fetch, after a reset or compaction, decides again.
+
 Limits are shared with photos: ten descriptors per message, 200 MiB of
 originals per request, 20 MiB per file, and 16000/32000 extracted characters.
 With history documents the request-wide count is 40 unique refs

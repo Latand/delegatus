@@ -438,6 +438,12 @@ holds the request in the gate. Three endings:
    controllers start. It drains as above before forwarding SIGTERM to
    the existing listeners in order, including Next's exit handler. With no
    handler it exits 143. A listener added later still runs at once.
+   The long grace belongs to the drain alone. Next's handler waits for
+   every open connection, and each page holds an event stream, so the
+   Viewer also installs `installViewerExitBound` (`viewerExitBound.ts`) at
+   the start of its startup: it exits 143 two seconds after SIGTERM reaches
+   Next's handler. The release takes that bound over with Next's handler,
+   so the two seconds start after the drain.
    Neither stop path allows the Viewer to rearm. In `bin/cli.mjs`,
    `stopChild` allows the Viewer 60 s before SIGKILL when the installation
    has relay state, and the runtime host 30 s: its standby claims wait 5 s

@@ -11,7 +11,7 @@ import { OwnerAnswerWithheld, scrubOwnerAnswerText, scrubOwnerReply } from "./ow
 import { cloudOwnerDirectory, CloudOwnerDirectoryError } from "./ownerRun";
 import { privateOwnerQuotaRequest } from "./ownerQuota";
 import { createOwnerRunDirectory, resolveOwnerRunDirectory } from "./runDirectory";
-import { hasInboundMedia, prepareInboundMedia, writeInboundAgentInput } from "./mediaInput";
+import { applyMediaRefusals, hasInboundMedia, prepareInboundMedia, writeInboundAgentInput } from "./mediaInput";
 import { createToolResultMedia } from "./toolResultMedia";
 import { isInboundImage, MAX_INPUT_MEDIA_REFS, RELAY_HISTORY_MEDIA, validateMediaInput } from "./mediaInputValidation";
 import { validateAnswerComposition } from "./composition";
@@ -1505,12 +1505,13 @@ export async function runClaimedRequest(
         if (toolMedia) toolMedia.replaceInbound(inbound);
         // Rejected originals must not remain seed candidates or contribute a
         // stale extraction to the text answer.
-        const refused = new Map(inbound.skipped.map(item => [item.ref, item.reason]));
-        for (const message of request.input.conversation) for (const media of message.media ?? []) {
-          const reason = refused.get(media.ref);
-          if (reason) media.availability = reason === "too_large" || reason === "image_limit" ? "too_large" : "unsupported_type";
+        const withheldDocuments = applyMediaRefusals(request, inbound, conversation?.withheldDocuments);
+        if (conversation && withheldDocuments) {
+          // Saved before the turn can mark the message seen, so a restart cannot
+          // leave the message seen and its refusal forgotten.
+          conversation.withheldDocuments = withheldDocuments;
+          await releaseConversationAsync(conversation.id, { state: "running", runningRequestId: requestId, withheldDocuments }, ownerRelayStoreDeadline(), requestId);
         }
-        request.input.documents = request.input.documents.filter(document => !document.media_ref || !refused.has(document.media_ref));
         const trigger = request.input.conversation.find(message => message.id === request.input.respond_to);
         const triggerContext = trigger ? promptConversationMessage(trigger) : undefined;
         const triggerText = (triggerContext?.text ?? "").trim().replace(/^\[(?:Media attached; description unavailable|Document attached; filename=[^\r\n]+; mime_type=[^\r\n]+; byte_size=\d+)\]\s*$/gm, "").trim();
