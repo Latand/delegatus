@@ -132,14 +132,25 @@ chat.
 - Placement: the `media` array of the trigger and its direct parent, and of
   history messages when `relay_history_media` is also negotiated. Ten
   descriptors and 200 MiB per request; `relay_media_large` adds 2 GiB to the
-  byte budget.
+  byte budget. Delegatus admits each distinct ready ref in order, starting
+  with the addressed message, then its direct parent, then history from newest
+  to oldest. A file that exceeds the remaining budget stays visible with
+  `readable: false` and reason `too_large`. Smaller files can still fit.
+- History above 20 MiB waits for an explicit `get_media` call. The agent sees
+  `ref`, `message_id` and reason `large_on_demand` before any transfer. Return
+  the same descriptor for that message through the tool, including the original
+  `expires_at`. A changed expiry for the same ref fails the identity check.
+  Before enablement, verify this round trip with the service. A ref shared with
+  the addressed message or its parent downloads eagerly.
 - Refusals stay on the message: `too_large`, `unsupported_type`, `missing` or
   `protected` with no `expires_at`. Delegatus shows that reason to the agent.
 - Download: `GET /requests/{id}/media/{ref}` under the request lease, answered
   with the descriptor's `mime_type` and exact byte length, as for photos. With
   `relay_media_large`, the `202 preparing` answer above is allowed, and
   Delegatus waits as told within the request deadline less one minute. Without
-  `relay_media_large`, Delegatus treats a `202` as malformed.
+  `relay_media_large`, Delegatus treats a `202` as malformed. A reset or
+  30-second idle timeout after a large transfer starts with `200` leaves
+  that file unreadable with reason `incomplete`. Other files still arrive.
 - `get_media`: for a video message the tool output's `media` array carries the
   same video descriptor, so Delegatus downloads it and tells the agent its
   local path. Frames, when extracted, keep their current form.
