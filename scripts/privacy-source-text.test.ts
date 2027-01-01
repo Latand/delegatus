@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspectPullRequestText } from "../src/lib/pipelines/stagePullRequest";
 import { checkEnvironment } from "./gate-cache";
-import { formatPrivacyReport, sensitiveClasses } from "./privacy-publication-gate";
+import { formatPrivacyReport, sensitiveClasses, transcriptGuidance } from "./privacy-publication-gate";
 import { runPrivacyTestProcess } from "./privacy-test-process";
 
 const roots: string[] = [];
@@ -54,17 +54,17 @@ function expectPass(result: Scan) {
   expect(result).toEqual({ exitCode: 0, stdout: "PRIVACY GATE: PASS\n", stderr: "" });
 }
 
-/** A refusal exits 1, names the rule and a remedy, and repeats none of the
-    synthetic text on either stream. */
-function expectRefusal(result: Scan, text: string | Buffer, count = 1) {
+/** A refusal exits 1 and prints its count, located digests, the rule and the
+    remedy. Every allowed line is spelled out, so any repeated text fails. */
+function expectRefusal(result: Scan, count = 1) {
   expect(result.exitCode).toBe(1);
-  expect(result.stdout).toStartWith(`PRIVACY GATE: FAIL\ntranscript_content: ${count}\n`);
-  expect(result.stdout).toMatch(/\nrule transcript_content: .*To clear a false positive, reword the line/);
-  for (const line of text.toString().split("\n")) {
-    const said = line.split(":").slice(1).join(":").trim();
-    if (said.length > 4) expect(result.stdout + result.stderr).not.toContain(said);
-  }
   expect(result.stderr).toBe("");
+  const heading = `PRIVACY GATE: FAIL\ntranscript_content: ${count}\n`;
+  const ending = `${transcriptGuidance}\n`;
+  expect(result.stdout).toStartWith(heading);
+  expect(result.stdout).toEndWith(ending);
+  const notices = result.stdout.slice(heading.length, -ending.length);
+  expect(notices).toMatch(/^(?:(?:(?:commit_content: [0-9a-f]{12} )?file-sha256:[0-9a-f]{64}(?::\d+)?|commit_message: [0-9a-f]{12} message) transcript_content\n)*$/);
 }
 
 /** One added file, through the added-lines scan. */
@@ -100,6 +100,10 @@ const codeShapes: [string, string, string][] = [
   ["a Python dict and a body annotation", "table.py", `def send(\n    *,\n    ${user}: str = "",\n):\n    ${prompt}: str = "é"\n    return {\n        ${user}: 1,\n    }\n`],
   ["a Swift initializer call", "Send.swift", `import Foundation\nlet request = Request(\n    ${prompt}: buildPrompt(task),\n    ${user}: account?.name ?? "none"\n)\n`],
   ["Swift parameters", "Seat.swift", `struct Seat {\n    init(\n        ${user}: Account,\n        ${transcript}: [Entry] = []\n    ) { self.owner = ${user} }\n}\nlet box = Box<Seat>(\n    ${prompt}: { [weak self] value in value / 2 }\n)\n`],
+  ["a Swift dictionary display", "Fields.swift", `let prompt = "ask"\nlet fields: [String: String] = [\n    ${prompt}: buildPrompt(task),\n]\nsend([\n    ${user}: [\n        ${assistant}: 1\n    ]\n])\n`],
+  ["a Swift call after a comment that touches an operator", "Sum.swift", `let n = 1 +/* note */ reply(\n    ${user}: tryAgain,\n    ${assistant}: tryLater\n)\n`],
+  ["Swift arguments of every complete form", "Reply.swift", `reply(\n    ${user}: 2 + 2 == 4,\n    ${assistant}: ready ? first! : other?.name ?? "none",\n    ${prompt}: -1,\n    ${transcript}: raw as? [String: Int]\n)\n`],
+  ["TypeScript class fields", "chat.ts", `class Chat {\n${user}: hello\n${assistant}: goodbye\n}\n`],
 ];
 
 describe("names written in code are not transcript lines", () => {
@@ -151,7 +155,7 @@ const transcripts: [string, string, string | Buffer][] = [
 
 describe("spoken lines stay reported", () => {
   test.each(transcripts)("%s", async (_shape, name, source) => {
-    expectRefusal(await scanFile(name, source), source);
+    expectRefusal(await scanFile(name, source));
   }, 20_000);
 
   // Each exchange parses with no syntax error, so only the role of the name
@@ -162,11 +166,61 @@ describe("spoken lines stay reported", () => {
   ];
   test.each(exchanges)("an exchange that parses as %s, alone and beside a declaration", async (_shape, name, exchange, declaration) => {
     for (const scan of [scanFile, scanAdded]) {
-      expectRefusal(await scan(name, exchange), exchange);
-      expectRefusal(await scan(name, declaration + exchange), exchange);
+      expectRefusal(await scan(name, exchange));
+      expectRefusal(await scan(name, declaration + exchange));
       expectPass(await scan(name, declaration));
     }
   }, 60_000);
+
+  test.each([
+    ["a missing operand", "2 + 2 == ?"],
+    ["a dangling sum", "2 +"],
+    ["an open ternary", "ready ? 1"],
+    ["a time of day", "4:30"],
+    ["an ordinal", "2nd"],
+    ["a bare question", "really?"],
+    ["an aside", "sure (maybe)"],
+    ["an assignment", "2 = 3"],
+    ["a trailing pause", "well..."],
+    ["a reserved word", "return"],
+    ["prose in a closure", "{ hello there }"],
+  ])("a Swift call whose argument is %s", async (_shape, value) => {
+    for (const scan of [scanFile, scanAdded]) {
+      expectRefusal(await scan("Reply.swift", `reply(\n${user}: ${value},\n${assistant}: 4\n)\n`));
+      expectRefusal(await scan("Reply.swift", `reply(\n${user}: 4,\n${assistant}: ${value}\n)\n`));
+    }
+  }, 60_000);
+
+  test.each([
+    ["a comment that touches a Swift operator", "Sum.swift", `let n = 1 +/* reply(\n${user}: try again,\n${assistant}: try later\n)*/ 2\n`],
+    ["a standalone Swift bracket", "Fields.swift", `[\n${user}: hello,\n${assistant}: goodbye\n]\n`],
+    ["a Swift dictionary with a sentence for a value", "Fields.swift", `let fields = [\n${user}: hello there\n]\n`],
+    ["a comment inside a Swift dictionary", "Fields.swift", `let fields = [\n/*\n${spoken}\n*/\n${prompt}: 1\n]\n`],
+    ["a multiline value inside a Swift dictionary", "Fields.swift", `let fields = [\n${prompt}: """\n${spoken}\n"""\n]\n`],
+    ["class fields typed in JavaScript", "chat.js", `class Chat {\n${user}: hello\n${assistant}: goodbye\n}\n`],
+    ["parameters typed in JavaScript", "send.mjs", `function send(\n${user}: hello,\n${assistant}: goodbye\n) {}\n`],
+  ])("%s, in both scans", async (_shape, name, source) => {
+    expectRefusal(await scanFile(name, source));
+    expectRefusal(await scanAdded(name, source));
+  }, 20_000);
+
+  test("a dialogue below a template key that continues over several lines", async () => {
+    const key = `const request = {\n  [\`${[...prompt].join("\\\n")}\`]: 1,\n};\n`;
+    const older = `${key}/*\n${"filler\n".repeat(16)}`;
+    const newer = `${"filler\n".repeat(16)}*/\n`;
+    const fixture = repository();
+    fixture.write("keyed.ts", older + newer);
+    const base = fixture.commit();
+    expectPass(await fixture.scan("--paths", "keyed.ts"));
+    fixture.write("keyed.ts", `${older}${user}: hello\n${assistant}: goodbye\n${newer}`);
+    fixture.commit();
+    expectRefusal(await fixture.scan("--base", base, "--added-lines"));
+    const whole = await fixture.scan("--paths", "keyed.ts");
+    expectRefusal(whole);
+    const line = older.split("\n").length;
+    const at = (number: number) => `file-sha256:${createHash("sha256").update("keyed.ts").digest("hex")}:${number} transcript_content\n`;
+    expect(whole.stdout).toContain(`${at(line)}${at(line + 1)}rule `);
+  }, 20_000);
 
   test("a commit that carries a dialogue only in its message", async () => {
     const fixture = repository();
@@ -175,15 +229,16 @@ describe("spoken lines stay reported", () => {
     expectPass(await fixture.scan("--base", base, "--check-commits"));
     const commit = fixture.commit(`Synthetic change\n\n${spoken}\n${assistant}: opened\n`);
     const result = await fixture.scan("--base", base, "--check-commits");
-    expectRefusal(result, spoken);
+    expectRefusal(result);
     expect(result.stdout).toContain(`commit_message: ${commit.slice(0, 12)} message transcript_content\n`);
   }, 20_000);
 
   test("a pull request body", async () => {
-    const text = `Synthetic change\n\n${spoken}\n`;
-    const inspected = await inspectPullRequestText("body", text);
-    expect(inspected.ok).toBe(false);
-    expect(JSON.stringify(inspected)).toContain("transcript-content");
+    const inspected = await inspectPullRequestText("body", `Synthetic change\n\n${user}: firstmarker\n${assistant}: othermarker\n`);
+    if (inspected.ok) throw new Error("the body was accepted");
+    expect(Object.keys(inspected).sort()).toEqual(["error", "ok", "privacy"]);
+    expect(inspected.privacy).toEqual({ part: "body", check: "staticSensitiveClasses", kind: "transcript-content", line: 3 });
+    for (const marker of ["Synthetic", "firstmarker", "othermarker"]) expect(inspected.error).not.toContain(marker);
   });
 
   // The added lines are the same complete object each time and parse alone:
@@ -201,12 +256,12 @@ describe("spoken lines stay reported", () => {
     fixture.write("text.ts", `${opening}${filler}${added}${filler}${closing}`);
     fixture.commit();
     const result = await fixture.scan("--base", base, "--added-lines");
-    if (passes) expectPass(result); else expectRefusal(result, added);
+    if (passes) expectPass(result); else expectRefusal(result);
   }, 20_000);
 
   test("one hunk that adds a property and then spoken text", async () => {
     const source = `const request = {\n  ${prompt}: 1,\n};\n/*\n${spoken}\n*/\n`;
-    expectRefusal(await scanAdded("mixed.ts", source), source);
+    expectRefusal(await scanAdded("mixed.ts", source));
   }, 20_000);
 
   test("one blob passes as source and is reported as prose", async () => {
@@ -232,7 +287,7 @@ describe("the report", () => {
   test("locates only the spoken lines and says how to clear a false positive", async () => {
     const source = `const request = {\n  ${prompt}: 1,\n};\n/*\n${spoken}\n*/\n`;
     const result = await scanFile("both.ts", source);
-    expectRefusal(result, source);
+    expectRefusal(result);
     const report = result.stdout;
     const digest = createHash("sha256").update("both.ts").digest("hex");
     expect(report).toContain(`file-sha256:${digest}:5 transcript_content\n`);

@@ -68,7 +68,16 @@ function scriptWithoutCodeNames(path: string, text: string, kind: "TS" | "TSX" |
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const ts = require("typescript") as typeof import("typescript");
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, ts.ScriptKind[kind]);
-  if ((source as unknown as { parseDiagnostics?: readonly unknown[] }).parseDiagnostics?.length !== 0) return undefined;
+  // The parser accepts type syntax in JavaScript; only a program refuses it.
+  const program = ts.createProgram({
+    rootNames: [path], options: { allowJs: true, jsx: ts.JsxEmit.Preserve, noLib: true, noResolve: true, types: [] },
+    host: {
+      getSourceFile: name => name === path ? source : undefined, fileExists: name => name === path, readFile: () => undefined,
+      writeFile: () => {}, getDefaultLibFileName: () => "", getCurrentDirectory: () => "", getCanonicalFileName: name => name,
+      useCaseSensitiveFileNames: () => true, getNewLine: () => "\n",
+    },
+  });
+  if (program.getSourceFile(path) !== source || program.getSyntacticDiagnostics(source).length) return undefined;
   const units = text.split("");
   // Labels, conditional operands and every other identifier stay: spoken lines
   // parse as those with no delimiter around them.
@@ -79,7 +88,10 @@ function scriptWithoutCodeNames(path: string, text: string, kind: "TS" | "TSX" |
   const visit = (node: import("typescript").Node): void => {
     const name = ts.isComputedPropertyName(node.parent) ? node.parent : node;
     const literalRole = ts.isNoSubstitutionTemplateLiteral(node) && name !== node && roleName.test(node.text);
-    if ((ts.isIdentifier(node) || literalRole) && declares(name, name.parent)) units.fill("k", node.getStart(source), node.end);
+    if ((ts.isIdentifier(node) || literalRole) && declares(name, name.parent)) {
+      // A template key can continue over several lines, and each line stays.
+      for (let at = node.getStart(source); at < node.end; at++) if (!/[\r\n]/.test(units[at])) units[at] = "k";
+    }
     ts.forEachChild(node, visit);
   };
   ts.forEachChild(source, visit);
@@ -94,6 +106,11 @@ const swiftStatement = swiftWords("actor as associatedtype async await any break
   + "indirect infix init inout internal is isolated lazy let mutating nonisolated nonmutating open operator optional override "
   + "package postfix precedencegroup prefix private protocol public repeat required rethrows return set some static struct "
   + "subscript switch throw throws try typealias unowned var weak where while willSet");
+// Reserved words that are never a value.
+const swiftReserved = swiftWords("break case catch class continue default defer deinit do else enum extension fallthrough "
+  + "for func guard if import in init operator protocol repeat rethrows return struct subscript switch throw throws typealias "
+  + "where while");
+const swiftNumber = /^(?:0x[\da-fA-F_]+|0b[01_]+|0o[0-7_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?)(?![\p{L}\p{N}_]|\.\d)/u;
 
 /** The end of the string literal at `start`, past its interpolations. */
 function swiftStringEnd(text: string, start: number): number {
@@ -116,20 +133,59 @@ function swiftStringEnd(text: string, start: number): number {
   throw new Error("unterminated Swift string");
 }
 
+/** The length of a generic clause such as `<Seat, [String: Int]>`, or 0. */
+function swiftGenericLength(rest: string): number {
+  let depth = 0;
+  for (let at = 0; at < rest.length; at++) {
+    if (rest.startsWith("->", at)) { at++; continue; }
+    if (rest[at] === "<") depth++;
+    else if (rest[at] === ">" && --depth === 0) {
+      return /[\p{L}\p{N}_]\s+[\p{L}\p{N}_]/u.test(rest.slice(0, at).replace(/\b(?:any|some)\s+/g, ""))
+        || /^[\p{L}\p{N}_"]/u.test(rest.slice(at + 1)) ? 0 : at + 1;
+    } else if (!/[\p{L}\p{N}_\s.,:?&@[\]()>]/u.test(rest[at])) return 0;
+  }
+  return 0;
+}
+
+type SwiftFrame = {
+  close: string;
+  names: boolean; // Names before a colon are labels or keys here.
+  signature: boolean;
+  list: boolean; // Parentheses or brackets that hold comma-separated values.
+  availability: boolean;
+  ternaries: number; // Question marks that await their colon.
+  cast: boolean; // The item names a type after `as` or `is`.
+  pair: boolean; // The bracketed item has its key.
+  pairs?: boolean; // The bracket is a dictionary, as its first item showed.
+};
+
 /* No Swift parser is available here. This reads the tokens and blanks argument
-   labels and parameter names: a name right after "(" or "," of a call or a
-   signature, before a colon. It throws on anything Swift would refuse or this
-   does not know, such as two words side by side, and the rule then reads the
-   whole file. */
+   labels, parameter names and keys of a dictionary display: a name that opens
+   an item, before a colon. Every item must be a complete value: each operator
+   has its operands and each colon a role. It throws on anything Swift would
+   refuse or this does not know, such as two words side by side, and the rule
+   then reads the whole file. */
 function swiftWithoutCodeNames(text: string): string {
-  type Frame = { close: string; names: boolean; signature: boolean; listsCaptures: boolean };
   const refuse = (): never => { throw new Error("not read as Swift"); };
   const units = text.split("");
-  const frames: Frame[] = [];
+  const open = (close: string, more: Partial<SwiftFrame> = {}): SwiftFrame =>
+    ({ close, names: false, signature: false, list: false, availability: false, ternaries: 0, cast: false, pair: false, ...more });
+  const frames: SwiftFrame[] = [open("")];
   let at = 0, last = "", lastEnd = 0;
   let operand = false; // The last token ends a value or a type.
+  let needs = false; // The last token is an operator that awaits its right side.
+  let opensItem = false; // Nothing but attributes since the item began.
+  let labelled = false; // The last token is a label that awaits its colon.
   let signature = false; // A `func`, `init`, `subscript` or `case` awaits its parenthesis.
   let secondName = false; // `for user: Account` names one parameter twice.
+  const endItem = (frame: SwiftFrame) => {
+    if (!operand || frame.ternaries) refuse();
+    if (frame.close === "]") {
+      if (frame.pairs !== undefined && frame.pairs !== frame.pair) refuse();
+      frame.pairs = frame.pair;
+    }
+    frame.pair = frame.cast = false;
+  };
   while (at < text.length) {
     const rest = text.slice(at, at + 400);
     const space = /^\s+/.exec(rest);
@@ -144,75 +200,136 @@ function swiftWithoutCodeNames(text: string): string {
       }
       continue;
     }
-    const frame = frames.at(-1);
-    const inList = frame !== undefined && frame.close !== "}" && !frame.listsCaptures;
+    const frame = frames.at(-1)!;
+    const inList = frame.list;
     const newline = text.slice(lastEnd, at).includes("\n");
     const beside = operand && (inList || !newline);
     const start = at;
-    const value = (end: number) => { if (beside) refuse(); at = end; operand = true; };
+    const attached = start === lastEnd;
+    const first: boolean = opensItem;
+    const awaited = needs;
+    opensItem = needs = false;
+    if (labelled && rest[0] !== ":") refuse();
+    if (!inList && newline && operand) signature = false;
     if (/^#*"/.test(rest)) {
-      value(swiftStringEnd(text, at)); last = "string";
+      if (beside) refuse();
+      at = swiftStringEnd(text, at); operand = true; last = "string";
     } else if (/^\d/.test(rest)) {
-      const platform = /^(?:macOS|iOS|tvOS|watchOS|visionOS|swift)$/.test(last);
-      if (platform) operand = false;
-      if (beside && !platform) refuse();
-      at += /^\d\w*(?:\.\d\w*)*/.exec(rest)![0].length; operand = true; last = "number";
+      const version = frame.availability || last === "." ? /^\d+(?:\.\d+)*(?![\p{L}\p{N}_])/u.exec(rest) : null;
+      if (beside && !(frame.availability && /^(?:macOS|iOS|tvOS|watchOS|visionOS|macCatalyst|swift)$/.test(last))) refuse();
+      at += (version ?? swiftNumber.exec(rest) ?? refuse())[0].length; operand = true; last = "number";
     } else if (/^(?:[@#]?[\p{L}_$]|`)/u.test(rest)) {
       const word = /^(?:`[\p{L}_][\p{L}\p{N}_]*`|[@#]?[\p{L}_$][\p{L}\p{N}_$]*)/u.exec(rest)?.[0] ?? refuse();
-      const first = last === "(" || last === ",";
       at += word.length;
-      const labels = inList && (first || secondName) && /^\s*:/.test(text.slice(at, at + 200));
-      if (labels) {
+      const after = text.slice(at, at + 200);
+      const reference = inList && first ? /^(?:[\p{L}_][\p{L}\p{N}_]*:)+(?=\))/u.exec(rest) : null;
+      if (reference) { // `reply(user:)` names a function by its labels.
+        at = start + reference[0].length; operand = true;
+      } else if (inList && (first || secondName) && /^\s*:/.test(after)) {
         if (frame.names) units.fill("k", start, at);
-        operand = true;
+        operand = labelled = true;
+      } else if (inList && last === "}" && !newline && /^:\s*\{/.test(after)) {
+        at++; operand = false; needs = true; // A further trailing closure.
       } else if (/^[@#]/.test(word)) {
         if (beside) refuse();
-        operand = false;
+        operand = inList && word[0] === "#"; opensItem = first && word[0] === "@";
       } else if (inList && !frame.signature && last !== "." && /^(?:as|is)$/.test(word)) {
         if (!operand) refuse();
-        operand = false;
-      } else if (inList && last === ")" && /^(?:async|throws)$/.test(word)) operand = false;
+        if (word === "as" && /^[?!]/.test(after)) at++;
+        operand = false; frame.cast = true;
+      } else if (inList && /^(?:\)|async)$/.test(last) && /^(?:async|throws)$/.test(word)) operand = false;
       else if (last !== "." && (inList ? swiftPrefix : swiftStatement).has(word)) {
         if (inList && beside) refuse();
         operand = false;
         if (/^(?:func|init|subscript|case)$/.test(word)) signature = true;
+        if (/^(?:try|as|init)$/.test(word) && /^[?!]/.test(after)) at++;
       } else {
-        const external = inList && frame.signature && first && /^\s+[\p{L}_`][\p{L}\p{N}_`]*\s*:/u.test(text.slice(at, at + 200));
-        if (beside && last !== "captures") refuse();
+        const external = inList && first && (frame.signature || word === "_") && /^\s+[\p{L}_`][\p{L}\p{N}_`]*\s*:/u.test(after);
+        if (beside || (inList && !external && last !== "." && swiftReserved.has(word))) refuse();
         operand = !external; secondName = external; last = external ? "external" : word; lastEnd = at;
         continue;
       }
       secondName = false; last = word;
     } else if (/^[([{]/.test(rest)) {
-      const open = rest[0];
-      const attached = start === lastEnd && (operand || last === "init" || last.startsWith("@") || last.startsWith("#") || text[start - 1] === ">" || text[start - 1] === "?");
-      frames.push({
-        close: open === "(" ? ")" : open === "[" ? "]" : "}", names: open === "(" && attached,
-        signature: open === "(" && signature, listsCaptures: open === "[" && last === "{",
-      });
-      if (open !== "[") signature = false;
-      at++; operand = false; last = open;
+      const called = attached && (operand || /^(?:init|subscript|[@#].+)$/.test(last));
+      // A value beside a value: `ok (sure)` is no argument.
+      if (inList && operand && !called && rest[0] !== "{") refuse();
+      const captures = rest[0] === "[" && last === "{";
+      frames.push(rest[0] === "(" ? open(")", { list: true, names: called, signature, availability: /^[@#](?:un)?available$/.test(last) })
+        // A bracket on its own can be prose, so only a place that takes a
+        // value proves a dictionary display.
+        : rest[0] === "[" ? open("]", { list: !captures, names: !operand && (inList ? frame.names : /^(?:=|return)$/.test(last)) })
+          : open("}"));
+      if (rest[0] !== "[") signature = false;
+      at++; operand = false; last = rest[0]; opensItem = frames.at(-1)!.list;
     } else if (/^[)\]}]/.test(rest)) {
-      const closed = frames.pop();
-      if (closed?.close !== rest[0]) refuse();
-      at++; operand = rest[0] !== "}" && !closed!.listsCaptures; last = closed!.listsCaptures ? "captures" : rest[0];
-    } else if (/^[,:;]/.test(rest)) {
-      at++; operand = false; last = rest[0];
-    } else if (/^\.(?:[\p{L}_`\d({[]|\.)/u.test(rest) || /^\\[.\p{L}]/u.test(rest)) {
-      at += /^\.+/.exec(rest)?.[0].length ?? 1; operand = false; last = ".";
+      if (frame.close !== rest[0]) refuse();
+      if (inList && !/^[([,]$/.test(last)) endItem(frame);
+      if (awaited || frame.ternaries) refuse();
+      frames.pop();
+      at++; operand = rest[0] === "}" ? frames.at(-1)!.list : inList; last = rest[0];
+    } else if (rest[0] === ",") {
+      if (inList) endItem(frame); else if (awaited) refuse();
+      at++; operand = false; last = ","; opensItem = inList;
+    } else if (rest[0] === ";") {
+      if (inList || awaited) refuse();
+      at++; operand = signature = false; last = ";";
+    } else if (rest[0] === ":") {
+      at++;
+      if (labelled) labelled = false;
+      else if (frame.ternaries) { if (!operand) refuse(); frame.ternaries--; needs = true; last = ":"; operand = false; lastEnd = at; continue; }
+      else if (inList && (frame.close !== "]" || frame.pair || !operand)) {
+        if (last !== "[" || !/^\s*\]/.test(text.slice(at, at + 200))) refuse();
+        operand = true; last = ":"; lastEnd = at; continue; // The empty dictionary.
+      }
+      if (inList) { frame.pair = needs = true; frame.cast = false; } else signature = false;
+      operand = false; last = ":";
+    } else if (/^\.[\p{L}_`\d({[]/u.test(rest) || /^\\[.\p{L}]/u.test(rest)) {
+      if (inList && operand && (rest[0] === "\\" || (!attached && !newline))) refuse();
+      if (rest[0] === ".") signature = false;
+      at++; operand = false; needs = true; last = ".";
     } else {
-      const operator = /^[-+*/%=<>!&|^~?]+/.exec(rest)?.[0] ?? refuse();
+      const run = /^(?:\.\.[.<]|[-+*/%=<>!&|^~?]+)/.exec(rest)?.[0] ?? refuse();
+      // A comment opens inside an operator run, and nothing may close one here.
+      const operator = run.replace(/(?<=.)\/[/*].*$/, "");
+      if (operator.includes("*/")) refuse();
+      const generic = attached && operand && operator[0] === "<" ? swiftGenericLength(rest) : 0;
+      if (generic) { at += generic; last = ">"; lastEnd = at; continue; }
       // A slash with no value before it opens a regular expression.
       if (operator.includes("/") && !beside) refuse();
-      if (operator === "=" && inList && !frame.signature) refuse();
       at += operator.length;
-      // Attached to a value, these close it: `name!`, `String?`, `Box<Seat>`.
-      if (!(start === lastEnd && operand && /^[?!>]+$/.test(operator) && !/^[\p{L}\p{N}"]/u.test(text.slice(at, at + 1)))) operand = false;
+      const next = text.slice(at, at + 2);
+      const left = attached && !/^[([{,;:]$/.test(last);
+      const right = next[0] === "." ? !left : next !== "" && !/^(?:[\s)\]},;:]|\/[/*])/.test(next);
+      const naming = /^(?:func|operator)$/.test(last);
+      if (naming) operand = true;
+      else if (left && operand && /^[?!]+$/.test(operator)) {
+        // `name?` alone is a type or the start of a chain, never an argument.
+        if (frame.names && frame.close === ")" && !frame.signature && !frame.cast && operator.includes("?") && !/^[.([]/.test(next)) refuse();
+      } else if (operator === "...") {
+        if (left && !right && inList && operand) { if (frame.names && !frame.signature && frame.close === ")") refuse(); }
+        else { if (inList && operand !== (left === right)) refuse(); operand = false; needs = true; }
+      } else if (operator === "->") {
+        if (inList && !operand && !/^(?:async|throws)$/.test(last)) refuse();
+        operand = false; needs = true;
+      } else if (inList && !operand && !left && !right && /^[(,:]$/.test(last) && /^\s*[,)]/.test(text.slice(at, at + 200))
+        && (frame.availability ? operator === "*" : /^(?:[-+*%<>]|[=!<>]=|&&|\|\|)$/.test(operator))) {
+        operand = true; // An operator passed as a function, or any platform.
+      } else {
+        if (operator === "?") { if (left || right || !operand) refuse(); frame.ternaries++; }
+        if (inList) {
+          if (/^(?:[-+*/%&|^]|<<|>>)?=$/.test(operator) && !(operator === "=" && frame.signature)) refuse();
+          // Spaces on both sides or none make it binary; space only before, a prefix.
+          if (operator !== "=" && left && !right) refuse();
+          if (operand !== (operator === "=" || left === right)) refuse();
+        } else if (operator === "=") signature = false;
+        operand = false; needs = true;
+      }
       last = operator;
     }
     lastEnd = at;
   }
-  if (frames.length) refuse();
+  if (frames.length > 1 || needs || frames[0].ternaries) refuse();
   return units.join("");
 }
 
@@ -220,11 +337,14 @@ function swiftWithoutCodeNames(text: string): string {
     text cannot be read as source, and the rule applies to all of it. */
 export function withoutCodeNames(path: string, text: string): string | undefined {
   const extension = extname(path).toLowerCase();
+  const kind = scriptKinds[extension];
   try {
-    if (extension === ".py") return pythonWithoutCodeNames(text);
-    if (extension === ".swift") return swiftWithoutCodeNames(text);
-    const kind = scriptKinds[extension];
-    return kind && scriptWithoutCodeNames(path, text, kind);
+    const source = extension === ".py" ? pythonWithoutCodeNames(text)
+      : extension === ".swift" ? swiftWithoutCodeNames(text)
+        : kind && scriptWithoutCodeNames(path, text, kind);
+    // Callers take lines by number, so a shifted line would hide another.
+    const breaks = (value: string) => value.replace(/[^\r\n]/g, "");
+    return source !== undefined && breaks(source) === breaks(text) ? source : undefined;
   } catch {
     return undefined;
   }

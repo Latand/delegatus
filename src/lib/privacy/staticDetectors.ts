@@ -27,6 +27,11 @@ const credentialInputPattern = new RegExp([
   String.raw`(?=[^>]*value\s*=\s*(?:["'][^"']{4,}["']|[^\s"'=<>]{4,}))[^>]*>`,
 ].join(""), "i");
 
+/** The transcript rule and its remedy, never the matched text: refusals are public. */
+export const transcriptRemedy = "rule transcript_content: a line opens with a conversation role "
+  + "(assistant, prompt, transcript or user), a colon and text. To clear a false positive, reword the line "
+  + "so the role does not open it.";
+
 /** The classes found in text the caller already normalized (NFKC at least;
     the gate also decodes percent, entity and escape forms first). */
 export function staticSensitiveClasses(

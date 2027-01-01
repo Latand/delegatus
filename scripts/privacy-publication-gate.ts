@@ -16,7 +16,7 @@ import { fingerprintNegativeCache } from "./privacy-fingerprint-cache";
 import { canonicalSensitiveText, decodeSensitiveText } from "../src/lib/privacy/canonicalText";
 import { mailboxPattern } from "../src/lib/privacy/mailbox";
 import { privacyGeneratorRuntime } from "./privacy-generator-runtime";
-import { staticSensitiveClasses } from "../src/lib/privacy/staticDetectors";
+import { staticSensitiveClasses, transcriptRemedy } from "../src/lib/privacy/staticDetectors";
 
 export { canonicalSensitiveText };
 
@@ -2618,11 +2618,8 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
   return findings;
 }
 
-// The rule and the remedy, never the matched text: reports are public logs.
-export const transcriptGuidance = "rule transcript_content: a line opens with a conversation role "
-  + "(assistant, prompt, transcript or user), a colon and text. To clear a false positive, reword the line "
-  + "so the role does not open it. In TypeScript, JavaScript, Python and Swift files that parse, "
-  + "property names, type members, parameters and argument labels are not read; all other text is. "
+export const transcriptGuidance = `${transcriptRemedy} In TypeScript, JavaScript, Python and Swift files that parse, `
+  + "property names, type members, parameters, argument labels and dictionary keys are not read; all other text is. "
   + "file-sha256 is the SHA-256 of the repository-relative path.";
 
 export function formatPrivacyReport(findings: Map<FindingClass, number>, notices: string[] = []): string {
