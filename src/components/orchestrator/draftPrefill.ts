@@ -164,7 +164,7 @@ export function seatDraftReadiness(kind: string): SeatDraftReadiness {
  */
 export function usePendingSeatConfirm(
   project: string,
-  launch: Pick<AgentLaunchDraft, "engine" | "model" | "effort" | "catalog" | "launchAccountId" | "setAccountId">,
+  launch: Pick<AgentLaunchDraft, "engine" | "model" | "effort" | "catalog" | "accountPending" | "launchAccountId" | "setAccountId">,
   seat: SeatDraftReadiness,
   confirm: () => void,
   now: () => number = Date.now,
