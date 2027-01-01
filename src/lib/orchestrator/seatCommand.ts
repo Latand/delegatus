@@ -183,6 +183,8 @@ export interface SeatLaunchAdmission {
   seatRulesInFile?: boolean;
   automaticReplacement?: OrchestratorSeat["intent"]["automaticReplacement"];
   canOverrideAccount?(): boolean;
+  /** Scope for both role readiness checks. The actual pin is checked separately. */
+  readinessProject?: string | null;
   assertAccount?(accountId: string): void;
   assertReservation?(): void;
   /** Slow evidence collection runs before the spawn lease; only the returned
@@ -391,6 +393,8 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
     json: async () => body,
   } as unknown as NextRequest;
   const response = await executeSpawnRequest(request, { ...productionSpawnCommandDependencies,
+    engineReadiness: (engine, project) => productionSpawnCommandDependencies.engineReadiness!(
+      engine, admission?.readinessProject === undefined ? project : admission.readinessProject),
     /* The seat record is the launch's whole workspace decision, an unbound
        seat included: the handover parent never binds the successor. */
     workspacePrincipal: admission?.workspace ?? null,
@@ -1776,7 +1780,8 @@ async function runOrchestratorSeatRequest(
      question about folders (#2167). */
   const launchEngine: string = spawnRuntime.engine ?? resolvedRuntime.value.config.engine;
   const checkedEngine: EngineName | null = launchEngine === "claude" || launchEngine === "codex" ? launchEngine : null;
-  const readiness = checkedEngine ? await (dependencies.engineReadiness?.(checkedEngine, outsideChoice ? null : project) ?? "connected") : "connected";
+  const readinessProject = outsideChoice ? null : project;
+  const readiness = checkedEngine ? await (dependencies.engineReadiness?.(checkedEngine, readinessProject) ?? "connected") : "connected";
   if (checkedEngine && readiness !== "connected") {
     const refusal = { role, engine: checkedEngine, reason: readiness };
     const error = engineNotConnectedMessage(refusal);
@@ -1816,6 +1821,7 @@ async function runOrchestratorSeatRequest(
     clientAttemptId: clientRequestId,
   };
   const spawnAdmission: SeatLaunchAdmission = { ...admission,
+    readinessProject,
     assertAccount(id) {
       admission?.assertAccount?.(id);
       // Check the actual account under the spawn reservation, after readiness and quota reads.

@@ -217,6 +217,12 @@ describe("seat request session admission", () => {
       teamStore().putWorkspaceDefaults(workspaceId, { accounts: { claude: ["spare"] } });
       const { deps, recorded } = dependencies({ projectRoot: () => sandbox,
         engineReadiness: (_, project) => project === null ? "connected" : "signed-out" });
+      const spawn = deps.spawn;
+      deps.spawn = async (body, autonomous, admission) => {
+        expect(admission?.readinessProject).toBeNull();
+        admission?.assertAccount?.(String(body.accountId));
+        return spawn(body, autonomous, admission);
+      };
       useCommands(deps);
       if (route === "rotate") {
         const incumbent = { project: "proj-a", clientRequestId: "seat-before-choice", conversationId: OLD_ID, now: AT };
