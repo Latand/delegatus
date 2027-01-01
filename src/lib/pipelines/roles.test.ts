@@ -180,16 +180,15 @@ test("a visual-critic stage resolves read-only on the role's Claude Opus runtime
   expect(resolvePipelineRole({ role: { roleId: "visual-critic" }, effort: "xhigh" }, "run", pipelineRoleLookup).role).toMatchObject({ effort: "xhigh", access: "read-only" });
 });
 
-/* Visual judgement runs on Claude, never Codex, and the critic never writes:
-   an edited Claude runtime launches, a Codex runtime or a read-write stage does
-   not, and the other read-only roles still take the access a stage asks for. */
-test("a visual-critic stage runs only on Claude and only read-only", () => {
+test("a visual critic remains read-only across engines", () => {
   const critic = { roleId: "visual-critic" as const };
   expect(resolvePipelineRole({ role: critic, model: "fable", effort: "max" }, "run", pipelineRoleLookup).role)
     .toMatchObject({ engine: "claude", model: "fable", effort: "max", access: "read-only" });
   expect(resolvePipelineRole({ role: critic, access: "read-only" }, "run", pipelineRoleLookup).role).toMatchObject({ access: "read-only" });
-  expect(resolvePipelineRole({ role: critic, engine: "codex", model: "gpt-6.1-sol", effort: "high" }, "run", pipelineRoleLookup))
-    .toEqual({ error: "visual-critic runs on claude only" });
+  expect(resolvePipelineRole({ role: critic, engine: "codex" }, "run", pipelineRoleLookup).role)
+    .toMatchObject({ engine: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-only" });
+  expect(resolvePipelineRole({ role: critic, engine: "antigravity" }, "run", pipelineRoleLookup).role)
+    .toMatchObject({ engine: "antigravity", access: "read-only" });
   expect(resolvePipelineRole({ role: critic, access: "read-write" }, "run", pipelineRoleLookup))
     .toEqual({ error: "role visual-critic is read-only; a stage cannot give it read-write access" });
   /* A lookup whose row claims read-write cannot widen the contract either. */

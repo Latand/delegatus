@@ -49,6 +49,7 @@ export type RoleParameter = RoleParameterBase & ({
 });
 
 export type RoleDefinition = {
+  engineLock?: RoleEngine;
   id: RoleId;
   name: string;
   description: string;
@@ -112,6 +113,7 @@ export const SCHEMA_2_VARIANT_IDS: readonly string[] = ["frontend", "apply-fixes
 export const SCHEMA_3_VARIANT_IDS: readonly string[] = ["trivial", "frontend", "docs", "apply-fixes"];
 
 export type RoleOverride = {
+  engineLock?: RoleEngine;
   config?: Partial<RoleConfig>;
   promptScaffold?: string;
   /** Valid on `builder` and `reviewer` only, keyed by that role's variants. */
@@ -130,8 +132,9 @@ export type RoleOverridesFile = {
       a newer variant (builder trivial/docs, reviewer trivial) is stored, and 4
       once a fix row (builder frontend-fixes/docs-fixes) is, so an older build
       refuses unsupported rows instead of misreading them. Schema 5 carries a
-      Codex service tier on a row or variant. Schema 6 carries scoped memory caps. */
-  schemaVersion: 1 | 2 | 3 | 4 | 5 | 6;
+      Codex service tier on a row or variant. Schema 6 carries scoped memory caps.
+      Schema 7 carries optional role engine locks. */
+  schemaVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7;
   overrides: Partial<Record<RoleId, RoleOverride>>;
   retirements?: Record<string, RoleMappingRetirementRecord>;
 };

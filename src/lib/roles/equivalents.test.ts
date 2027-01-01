@@ -101,13 +101,11 @@ test("the frontend and docs fix rows have approved targets on both engines", () 
   }
 });
 
-/* Visual judgement runs on Claude, never Codex (ROLE_ENGINE_LOCKS): a move to
-   Codex leaves the visual critic's row where it is, edited runtime included. */
-test("with Claude out, the visual critic stays on its Claude runtime", () => {
+test("the critic moves to Codex unless the registry restricts it to Claude", () => {
   const opusHigh: RoleConfig = { engine: "claude", model: "opus", effort: "high" };
-  expect(equivalentConfig(opusHigh, "codex", { roleId: "visual-critic" })).toEqual(opusHigh);
+  expect(equivalentConfig(opusHigh, "codex", { roleId: "visual-critic" })).toEqual({ engine: "codex", model: "gpt-6.1-sol", effort: "high" });
   const edited: RoleConfig = { engine: "claude", model: "fable", effort: "max" };
-  expect(equivalentConfig(edited, "codex", { roleId: "visual-critic" })).toEqual(edited);
+  expect(equivalentConfig(edited, "codex", { roleId: "visual-critic", engineLock: "claude" })).toEqual(edited);
   expect(equivalentConfig(opusHigh, "codex", { roleId: "architect" }).engine).toBe("codex");
 });
 
