@@ -151,7 +151,8 @@ function parseClearSnapshot(value: unknown): SystemClearSnapshot | null {
   if (typeof raw.reason !== "string" || !REASON_KINDS.has(raw.reason)) return null;
   if (typeof raw.raisedAt !== "number" || !Number.isFinite(raw.raisedAt)) return null;
   if (typeof raw.title !== "string" || typeof raw.project !== "string" || !raw.project) return null;
-  return { reason: raw.reason as ConversationReasonKind, raisedAt: raw.raisedAt, title: raw.title.slice(0, SNAPSHOT_TEXT_MAX), project: raw.project.slice(0, SNAPSHOT_TEXT_MAX) };
+  return { reason: raw.reason as ConversationReasonKind, raisedAt: raw.raisedAt, title: raw.title.slice(0, SNAPSHOT_TEXT_MAX), project: raw.project.slice(0, SNAPSHOT_TEXT_MAX),
+    ...(raw.reason === "memory" && raw.afterFatalExit === true ? { afterFatalExit: true } : {}) };
 }
 
 /** Anything unreadable reads as no dismissal, which costs a card that flags
@@ -657,6 +658,7 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
  * ended), and the rule that proved it.
  */
 export interface SystemAttentionClear {
+  afterFatalExit?: true;
   conversationId: string | null;
   path: string | null;
   reasonId: string | null;
@@ -679,6 +681,7 @@ function systemClearSettled(held: AttentionDismissalV1, clear: SystemAttentionCl
     if (held.reasonId && held.reasonId === clear.reasonId) return true;
     return clear.raisedAt <= Date.parse(held.restoredAt) / 1000;
   }
+  if (clear.afterFatalExit && held.by.kind === "system" && held.by.rule === "resumed" && !held.cleared?.afterFatalExit) return false;
   if (held.reasonId) return held.reasonId === clear.reasonId;
   return clear.raisedAt <= Date.parse(held.at) / 1000;
 }
@@ -713,7 +716,8 @@ export function systemClearAttention(clears: readonly SystemAttentionClear[], no
         by: { kind: "system", rule: clear.rule },
         reason: clear.reason,
         reasonId: clear.reasonId,
-        cleared: { reason: clear.reason, raisedAt: clear.raisedAt, title: clear.title.slice(0, SNAPSHOT_TEXT_MAX), project: clear.project.slice(0, SNAPSHOT_TEXT_MAX) },
+        cleared: { reason: clear.reason, raisedAt: clear.raisedAt, title: clear.title.slice(0, SNAPSHOT_TEXT_MAX), project: clear.project.slice(0, SNAPSHOT_TEXT_MAX),
+          ...(clear.afterFatalExit ? { afterFatalExit: true } : {}) },
       };
       next = [...next.filter((existing) => existing.subject !== subject), record];
       written.push(clear);

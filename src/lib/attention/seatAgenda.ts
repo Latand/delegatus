@@ -16,6 +16,7 @@ import { waitingRoute, waitingRouteIndex, type HoldPullRequestState, type Publis
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
+import { memoryAskSettled } from "./memoryProgress";
 import { laneNeedKind, laneWaitCleared } from "./routeTypes";
 
 /*
@@ -51,8 +52,12 @@ function conversationLine(file: FileEntry, reason: NonNullable<ReturnType<typeof
   const id = file.conversationId ?? file.path;
   const escalate = `if only the operator can decide, ask them with publish_prototype_review, then dismiss_attention escalate {reviewId} with target {kind:"conversation", conversationId:"${id}", reasonId:"${reason.id}"}`;
   switch (reason.kind) {
-    case "memory":
-      return `${title} — ${who} was killed out of memory${reason.header ? ` (${clip(reason.header, 80)})` : ""}; resume it or close its work with conversation_action; ${escalate}`;
+    case "memory": {
+      const stage = file.durableLineage?.memberships.findLast(row => row.kind === "pipeline");
+      const lane = stage ? ` and get_pipeline for ${stage.containerId}` : "";
+      // A queued wake can arrive after the worker has continued.
+      return `${title} — out-of-memory event at ${reason.memory?.at} (${reason.memory?.limit} limit). Check agent_activity for ${id}${lane}. Leave progressing work alone. Only a confirmed interruption needs recovery via conversation_action. ${escalate}`;
+    }
     case "permission":
       return `${title} — ${who} waits on a tool permission request${reason.header ? `: ${clip(reason.header, QUESTION_MAX)}` : ""}; answer it with conversation_action permission; ${escalate}`;
     case "question":
@@ -159,7 +164,10 @@ export function seatAgendaAsks(
     }
     const reason = attentionReason(file, now);
     if (!reason || reason.dismissal || reason.route?.owner !== "seat") continue;
-    asks.push({ key: agendaKey(reason.route), id: file.conversationId ?? file.path, label: clip(returnedNote(reason.route) + conversationLine(file, reason), LABEL_MAX), sinceMs: reason.since * 1000 });
+    if (reason.kind === "memory" && memoryAskSettled(file, reason.id, now, body.pipelines)) continue;
+    // A delivered provisional warning must not consume the later exit wake.
+    const key = agendaKey(reason.route) + (reason.memory?.fatal ? "@fatal" : "");
+    asks.push({ key, id: file.conversationId ?? file.path, label: clip(returnedNote(reason.route) + conversationLine(file, reason), LABEL_MAX), sinceMs: reason.since * 1000 });
   }
   const projectLanes = body.pipelines.filter(pipeline => canonicalOrchestratorProject(pipeline.project) === canonical);
   const waitingLaneTasks = new Map<string, string[]>();

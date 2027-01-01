@@ -28,6 +28,7 @@ import {
   type SystemAttentionClear,
 } from "./dismissals";
 import type { DismissedBy } from "./dismissalTypes";
+import { seatAgendaAsks } from "./seatAgenda";
 import { needsYouAnswer } from "./needsYouRead";
 import { attentionSystemClears } from "./reconcile";
 import { reconcileAttentionOnce, type AttentionReconcilePorts } from "./reconcileController";
@@ -479,6 +480,112 @@ test("unresolved prototype dismissals refuse direct requests and omit the row fr
 
 /* docs/design/attention-auto-resolve.md, acceptance 2: Delegatus clears what
    its own evidence proves settled, through the same record a card writes. */
+test.each(["stage-settled", "container-finished", "manual", "resumed"])("a confirmed exit supersedes a stored same-turn clear before %s", async (scenario) => {
+  const h = harness();
+  const event = h.clock.now.getTime();
+  setSystemTime(event);
+  const at = h.clock.now.toISOString();
+  const reasonId = `/t/a.jsonl:memory:${at}`;
+  const target = { kind: "conversation" as const, conversationId: "conversation_a", reasonId };
+  const worker = { path: "/t/a.jsonl", conversationId: target.conversationId, title: "Build", project: "viewer",
+    activity: "live", proc: "running", mtime: event / 1000, lastTurn: { startedAt: event - 1000, endedAt: null },
+    memoryKill: { at, limit: "shared", limitBytes: 4 * 2 ** 30, fatal: false },
+    attentionRoute: { key: "reason:" + reasonId, owner: "seat", seat: "conversation_seat" } } as FileEntry;
+  const stage = scenario === "stage-settled" || scenario === "container-finished";
+  const attempt = { n: 1, state: "running", startedAt: new Date(event - 2000).toISOString(), conversationId: worker.conversationId, agentPath: worker.path };
+  const pipeline = lane("lane", "running", {
+    project: worker.project, createdAt: at, stages: [{ id: "build", kind: "run" }] as unknown as Pipeline["stages"],
+    cursor: { stageId: "build" } as Pipeline["cursor"],
+    runs: [{ stageId: "build", attempts: [attempt] }] as unknown as Pipeline["runs"],
+  });
+  if (stage) worker.durableLineage = { kind: "spawn", role: "builder", depth: 1, parentConversationId: null, reviewsConversationId: null,
+    memberships: [{ kind: "pipeline", containerId: pipeline.id, role: "builder", slot: "s", stageId: "build", stageOrder: 0, round: null, parentConversationId: null }] };
+  const body = { files: [worker], pipelines: stage ? [pipeline] : [] };
+  const asks = () => {
+    overlayAttentionDismissals(body.files);
+    return seatAgendaAsks(body, h.clock.now.getTime() / 1000, worker.project).map(ask => ask.key);
+  };
+  expect(asks()).toEqual(["reason:" + reasonId]);
+  worker.agentActivity = { lastRecordAt: event + 2000, lastToolCallAt: event + 2000 };
+  h.clock.now = new Date(event + 4000);
+  const clears = () => attentionSystemClears(body.files, h.clock.now.getTime() / 1000, { tasks: [], pipelines: body.pipelines, pipeline: () => body.pipelines[0] ?? null, currentMemoryWorker: () => worker.proc === "running",
+    canonicalConversationId: id => id, retiredSeats: new Set(), operatorWroteAt: new Map() });
+  expect(systemClearAttention(clears(), h.clock.now)).toMatchObject([{ reasonId, rule: "resumed" }]);
+  expect(asks()).toEqual([]);
+  expect(worker.attentionDismissal?.by).toEqual({ kind: "system", rule: "resumed" });
+  h.clock.now = new Date(event + 8000);
+  worker.memoryKill = { ...worker.memoryKill!, fatal: true };
+  worker.proc = "killed";
+  expect(asks()).toEqual(["reason:" + reasonId + "@fatal"]);
+  expect(clears()).toEqual([]);
+  const answer = () => needsYouAnswer({ ...body, tasks: [] }, null, h.clock.now.getTime() / 1000, worker.project,
+    { tasks: [], pipelines: [], dismissals: readAttentionDismissals().records, reports: null, admissions: [], unavailable: [] });
+  expect(answer().cleared).toEqual([]);
+  const delivery = { state: "delivery-uncertain" as const, since: at, attempts: 1, origin: { kind: "operator" as const } };
+  worker.stuckDelivery = delivery;
+  for (const reload of [false, true]) {
+    if (reload) resetLegacyDocumentStoresForTests();
+    overlayAttentionDismissals(body.files);
+    const current = answer();
+    expect(current.rows).toMatchObject([{ kind: "delivery" }]);
+    expect(current.cleared).toEqual([]);
+  }
+  delete worker.stuckDelivery;
+  if (stage) {
+    worker.activity = "idle";
+    expect(clears()).toEqual([]);
+    expect(asks()).toEqual(["reason:" + reasonId + "@fatal"]);
+    const completedAt = h.clock.now.toISOString();
+    pipeline.state = scenario === "container-finished" ? "closed" : "running";
+    pipeline.runs = [{ stageId: "build", attempts: [
+      { ...attempt, state: "failed", completedAt },
+      ...(pipeline.state === "running" ? [{ n: 2, state: "running", startedAt: completedAt, conversationId: "conversation_b", agentPath: "/t/b.jsonl" }] : []),
+    ] }] as unknown as Pipeline["runs"];
+    const settled = clears();
+    expect(systemClearAttention(settled, h.clock.now)).toMatchObject([{ reasonId, rule: scenario }]);
+    resetLegacyDocumentStoresForTests();
+    expect(readAttentionDismissals().records).toMatchObject([{ reasonId, by: { kind: "system", rule: scenario }, cleared: { afterFatalExit: true } }]);
+    expect(asks()).toEqual([]);
+    worker.stuckDelivery = delivery;
+    expect(answer().cleared).toMatchObject([{ id: reasonId, undo: { kind: "conversation", conversationId: worker.conversationId } }]);
+    delete worker.stuckDelivery;
+    await dismissAttention(target, OPERATOR, { ports: h.ports, undo: true });
+    expect(systemClearAttention(settled, h.clock.now)).toEqual([]);
+    expect(asks()).toEqual(["reason:" + reasonId + "@fatal"]);
+    await dismissAttention(target, OPERATOR, { ports: h.ports });
+    expect(systemClearAttention(settled, h.clock.now)).toEqual([]);
+    expect(asks()).toEqual([]);
+    return;
+  }
+  if (scenario === "manual") {
+    await dismissAttention(target, OPERATOR, { ports: h.ports });
+    expect(asks()).toEqual([]);
+    await dismissAttention(target, OPERATOR, { ports: h.ports, undo: true });
+    expect(readAttentionDismissals().records).toEqual([]);
+    expect(asks()).toEqual(["reason:" + reasonId + "@fatal"]);
+  }
+  worker.proc = "running";
+  worker.lastTurn = { startedAt: event + 9000, endedAt: null };
+  h.clock.now = new Date(event + 10000);
+  if (scenario === "manual") {
+    expect(asks()).toEqual([]);
+    await dismissAttention(target, OPERATOR, { ports: h.ports });
+    expect(readAttentionDismissals().records).toMatchObject([{ reasonId, by: OPERATOR }]);
+    await dismissAttention(target, OPERATOR, { ports: h.ports, undo: true });
+    expect(readAttentionDismissals().records).toEqual([]);
+    expect(asks()).toEqual([]);
+    return;
+  }
+  const recovered = clears();
+  expect(systemClearAttention(recovered, h.clock.now)).toMatchObject([{ reasonId, rule: "resumed", afterFatalExit: true }]);
+  expect(asks()).toEqual([]);
+  expect(worker.attentionDismissal?.cleared?.afterFatalExit).toBe(true);
+  await dismissAttention(target, OPERATOR, { ports: h.ports, undo: true });
+  expect(asks()).toEqual(["reason:" + reasonId + "@fatal"]);
+  expect(systemClearAttention(recovered, h.clock.now)).toEqual([]);
+  expect(worker.attentionDismissal?.restoredAt).toBe(h.clock.now.toISOString());
+});
+
 test("a system clear is recorded with its rule, is a no-op when repeated, and Undo keeps it restored against the same rule", async () => {
   const h = harness();
   const clear: SystemAttentionClear = { conversationId: "conversation_a", path: "/t/a.jsonl", reasonId: "ask-1", reason: "ask", raisedAt: Date.parse("2026-09-24T09:00:00.000Z") / 1000, rule: "operator-replied", title: "Roll out the release", project: "viewer" };

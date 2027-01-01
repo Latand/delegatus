@@ -42,10 +42,12 @@ function clipQuestion(text: string): string {
 
 const plain = (sentence: string): OperatorAsk => ({ question: null, options: [], recommended: null, sentence });
 
+export type MemoryOutcome = "continued" | "stopped" | "unknown";
+
 /** What one conversation's reason asks of the operator. A native question
     carries its own text and options; an orchestrator's report is the row's
     title already, so it is not repeated here. */
-export function conversationOperatorAsk(t: TFunction, reason: ConversationReason, file?: Pick<FileEntry, "pendingQuestion">): OperatorAsk {
+export function conversationOperatorAsk(t: TFunction, reason: ConversationReason, file?: Pick<FileEntry, "pendingQuestion" | "proc">, outcome?: MemoryOutcome): OperatorAsk {
   switch (reason.kind) {
     case "decision":
       return plain(t("needs.ask.decision"));
@@ -64,7 +66,12 @@ export function conversationOperatorAsk(t: TFunction, reason: ConversationReason
     case "launch":
       return plain(reason.header ? t("needs.ask.launchReason", { reason: reason.header }) : t("needs.ask.launch"));
     case "memory":
-      return plain(t("needs.ask.memory", { memory: conversationNeedText(t, reason) }));
+      if (outcome === "unknown") return plain(conversationNeedText(t, reason));
+      if (outcome === "continued") return plain(t("needs.memoryContinued", { memory: conversationNeedText(t, reason) }));
+      if (outcome === "stopped" || reason.memory?.fatal || file?.proc === "killed" || file?.proc === "done") {
+        return plain(t("needs.ask.memory", { memory: conversationNeedText(t, reason) }));
+      }
+      return plain(conversationNeedText(t, reason));
     case "ask":
       return plain(reason.header ? t("needs.ask.askNamed", { ask: reason.header }) : t("needs.ask.ask"));
   }

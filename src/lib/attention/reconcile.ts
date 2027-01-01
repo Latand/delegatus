@@ -1,3 +1,4 @@
+import { memoryProgress } from "./memoryProgress";
 import { conversationHasHost, finishedWorkIndex } from "./finishedWork";
 import { attentionReason } from "@/components/attention";
 import type { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
@@ -30,6 +31,7 @@ export interface ReconcileFacts {
   /** When the operator's newest message to a conversation was admitted,
       epoch ms, by canonical id; absent when none is known. */
   operatorWroteAt: ReadonlyMap<string, number>;
+  currentMemoryWorker?(file: FileEntry): boolean;
   pipeline(id: string): Pipeline | null;
   /** Absent when the task source could not be read. */
   tasks?: readonly BoardTask[];
@@ -94,6 +96,7 @@ export function attentionSystemClears(files: readonly FileEntry[], now: number, 
     const conversationId = file.conversationId ?? null;
     const canonical = conversationId ? facts.canonicalConversationId(conversationId) : null;
     const base = { conversationId, path: file.path, reason: reason.kind, raisedAt: reason.raisedAt,
+      ...(reason.memory?.fatal ? { afterFatalExit: true as const } : {}),
       title: reason.report?.body?.split("\n", 1)[0] || cleanTitle(file.title ?? "", 90), project: file.project };
     const finishedAt = finished.conversationFinishedAt(file);
     if (reason.kind !== "delivery" && reason.kind !== "launch" && reason.clocked
@@ -131,9 +134,7 @@ export function attentionSystemClears(files: readonly FileEntry[], now: number, 
       clears.push({ ...base, reasonId: reason.id, rule: "operator-replied" });
       continue;
     }
-    /* A turn started after the memory kill: the agent is going again. */
-    const memoryAt = reason.memory ? Date.parse(reason.memory.at) : Number.NaN;
-    if (reason.kind === "memory" && file.lastTurn && Number.isFinite(memoryAt) && file.lastTurn.startedAt > memoryAt) {
+    if (reason.kind === "memory" && memoryProgress(file, now, facts.pipeline) && facts.currentMemoryWorker?.(file)) {
       clears.push({ ...base, reasonId: reason.id, rule: "resumed" });
       continue;
     }

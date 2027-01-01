@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import type { RegistryConversation, RegistryFile } from "@/lib/agent/registry";
 import type { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
@@ -7,7 +8,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import { failUnstartedLaunchMembership } from "@/lib/tasks/membership";
 
 import { attentionSystemClears, retiredSeatConversations, type ReconcileFacts } from "./reconcile";
-import { pipelineOwnershipIds, reconcileAttentionOnce, type AttentionReconcilePorts } from "./reconcileController";
+import { currentMemoryWorker, pipelineOwnershipIds, reconcileAttentionOnce, type AttentionReconcilePorts } from "./reconcileController";
 
 /*
  * docs/design/attention-auto-resolve.md, acceptance 2: a wait clears itself
@@ -64,10 +65,11 @@ test("an operator message after a prose ask clears that ask; one before it, or t
 
 test("a turn after the memory kill clears the kill; an ended session with no turn since keeps it", () => {
   const memoryKill = { at, limit: "agent", limitBytes: 4 * 2 ** 30, fatal: true } as FileEntry["memoryKill"];
-  const resumed = file("resumed", { memoryKill, lastTurn: { startedAt: (now - 60) * 1000, endedAt: null } as FileEntry["lastTurn"] });
+  const resumed = file("resumed", { memoryKill, proc: "running", activity: "live", lastTurn: { startedAt: (now - 60) * 1000, endedAt: null } as FileEntry["lastTurn"] });
   const idle = file("idle", { memoryKill, proc: "done", lastTurn: { startedAt: (now - 7200) * 1000, endedAt: (now - 7100) * 1000 } as FileEntry["lastTurn"] });
-  expect(attentionSystemClears([resumed, idle], now, facts())).toEqual([
-    { conversationId: "conversation_resumed", path: "/t/resumed.jsonl", reason: "memory", raisedAt: now - 3600, reasonId: `/t/resumed.jsonl:memory:${at}`, rule: "resumed", title: "resumed", project: "project-a" },
+  expect(attentionSystemClears([resumed, idle], now, facts())).toEqual([]);
+  expect(attentionSystemClears([resumed, idle], now, facts({ currentMemoryWorker: () => true }))).toEqual([
+    { conversationId: "conversation_resumed", path: "/t/resumed.jsonl", reason: "memory", raisedAt: now - 3600, reasonId: `/t/resumed.jsonl:memory:${at}`, rule: "resumed", afterFatalExit: true, title: "resumed", project: "project-a" },
   ]);
 });
 
@@ -176,6 +178,43 @@ test("a late failure timestamp cannot make the newest failed launch look superse
   expect(clears.map(clear => [clear.path, clear.rule])).toEqual([[launchA.path, "launch-relaunched"]]);
 });
 
+
+test("a cached running board requires the current live writer before a same-turn memory clear", async () => {
+  const memoryKill = { at, limit: "agent" as const, limitBytes: 4 * 2 ** 30, fatal: false };
+  const member = { kind: "pipeline", containerId: "lane", stageId: "build", slot: "build:1", round: 1 };
+  const worker = file("builder", { memoryKill, generation: 1, proc: "running", activity: "live",
+    durableLineage: { memberships: [member] } as unknown as FileEntry["durableLineage"],
+    agentActivity: { lastRecordAt: now * 1000, lastToolCallAt: now * 1000 - 1000 } });
+  const lane = { id: "lane", state: "running", cursor: { stageId: "build" }, runs: [{ stageId: "build", attempts: [
+    { n: 1, conversationId: worker.conversationId, agentPath: worker.path, state: "running", startedAt: at },
+  ] }] } as unknown as Pipeline;
+  for (const change of ["dead", "missing", "generation", "claim", "membership", "fatal", "round", "live"]) {
+    lane.runs[0]!.attempts[0]!.n = change === "round" ? 2 : 1;
+    const conversation = { id: worker.conversationId, engine: worker.engine,
+      generations: [{ id: "native", path: worker.path }] } as unknown as RegistryConversation;
+    const entry = { key: { engine: worker.engine, sessionId: "native" }, status: "live", artifactPath: worker.path,
+      claimOwner: "writer", claimEpoch: 1, structuredHost: { writerClaimEpoch: 1, memory: { lastKill: { ...memoryKill } } } };
+    const snapshot = { entries: { "claude:native": entry }, memberships: { conversation_builder: [{ ...member }] } } as unknown as RegistryFile;
+    const writes: unknown[] = [];
+    await reconcileAttentionOnce({
+      now: () => new Date(now * 1000),
+      board: async () => ({ files: [worker], pipelines: [lane] }),
+      facts: () => {
+        if (change === "dead") entry.status = "dead";
+        if (change === "missing") delete snapshot.entries["claude:native"];
+        if (change === "generation") conversation.generations.push({ ...conversation.generations[0]! });
+        if (change === "claim") entry.claimEpoch++;
+        if (change === "membership") snapshot.memberships.conversation_builder![0]!.stageId = "other";
+        if (change === "fatal") entry.structuredHost.memory.lastKill.fatal = true;
+        return facts({ pipeline: () => lane, currentMemoryWorker: f => currentMemoryWorker(f, conversation, snapshot) });
+      },
+      current: () => true, admit: async write => write(),
+      write: clears => { writes.push(...clears); return [...clears]; }, announce: async () => {},
+    });
+    expect(writes).toHaveLength(change === "live" ? 1 : 0);
+    if (change === "live") expect(writes).toMatchObject([{ rule: "resumed" }]);
+  }
+});
 
 test("admission rechecks a resumed host, reopened task and replaced lane before clearing", async () => {
   for (const changed of ["host", "task", "lane"] as const) {

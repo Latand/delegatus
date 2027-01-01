@@ -236,10 +236,14 @@ export interface ConversationReason {
  * before it, and never an undated reason. A dismissal whose own time does not
  * parse covers nothing.
  */
-export function dismissalCovers(reason: Pick<ConversationReason, "id" | "raisedAt" | "clocked">, dismissal: AttentionDismissalMark | null | undefined): boolean {
+export function dismissalCovers(reason: Pick<ConversationReason, "id" | "raisedAt" | "clocked" | "memory">, dismissal: AttentionDismissalMark | null | undefined): boolean {
   if (!dismissal || dismissal.restoredAt) return false;
   const at = isoSeconds(dismissal.at);
   if (at === null) return false;
+  // The host can confirm an exit after a scope warning without changing
+  // the event timestamp. Only a recovery observed after confirmation counts.
+  if (reason.memory?.fatal && dismissal.by.kind === "system" && dismissal.by.rule === "resumed"
+    && !dismissal.cleared?.afterFatalExit) return false;
   if (dismissal.reasonId) return dismissal.reasonId === reason.id;
   return reason.clocked && reason.raisedAt <= at;
 }
@@ -288,6 +292,17 @@ function askReason(ask: BridgeAsk): ConversationReason {
     dismissal: null,
     ...(ask.seq !== undefined ? { report: { seq: ask.seq, body: ask.body?.trim() || null } } : {}),
   };
+}
+
+export function memoryReason(file: FileEntry): ConversationReason | null {
+  const memory = file.memoryKill;
+  const memoryAt = memory ? Date.parse(memory.at) / 1000 : NaN;
+  if (memory && Number.isFinite(memoryAt)) {
+    const membership = file.durableLineage?.memberships.findLast((row) => row.kind === "pipeline");
+    return { kind: "memory", id: `${file.path}:memory:${memory.at}`, since: memoryAt, raisedAt: memoryAt, clocked: true,
+      header: membership?.stageId || file.durableLineage?.role || null, memory, dismissal: null };
+  }
+  return null;
 }
 
 function undismissedReason(file: FileEntry, now: number): ConversationReason | null {
@@ -367,13 +382,8 @@ function undismissedReason(file: FileEntry, now: number): ConversationReason | n
       dismissal: null,
     };
   }
-  const memory = file.memoryKill;
-  const memoryAt = memory ? Date.parse(memory.at) / 1000 : NaN;
-  if (memory && Number.isFinite(memoryAt) && memoryAt <= now && now - memoryAt < 24 * 3600) {
-    const membership = file.durableLineage?.memberships.findLast((row) => row.kind === "pipeline");
-    return { kind: "memory", id: `${file.path}:memory:${memory.at}`, since: memoryAt, raisedAt: memoryAt, clocked: true,
-      header: membership?.stageId || file.durableLineage?.role || null, memory, dismissal: null };
-  }
+  const memory = memoryReason(file);
+  if (memory && memory.raisedAt <= now && now - memory.raisedAt < 24 * 3600) return memory;
   /* Last: an inference from the agent's own words, below every structured
      signal (docs/research/attention-classifier.md §7.3). */
   const operatorAsk = openOperatorAsk(file);

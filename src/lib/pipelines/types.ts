@@ -533,6 +533,8 @@ export type PipelineStageAttempt = {
   conversationId: string | null;
   sessionId: string | null;
   agentPath: string | null;
+  /** Board only. The navigation path was substituted for the launch path. */
+  agentPathRedirected?: true;
   paneId: string | null;
   /** Account that owns this launch. Optional for records written before #1371. */
   accountId?: string | null;
