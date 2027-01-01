@@ -278,7 +278,7 @@ describe("seat request session admission", () => {
     });
     useCommands(deps);
     const response = await designateSeat(post("orchestrator/seat", { project: "proj-a", mandate: "Own the board",
-      engine: "codex", clientRequestId: "seat-account-signed-out" }, session().headers));
+      engine: "codex", model: "gpt-6.1-sol", clientRequestId: "seat-account-signed-out" }, session().headers));
     const body = await response.json();
     expect(response.status, JSON.stringify(body)).toBe(409);
     expect(body.error).toContain("project's list");
