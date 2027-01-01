@@ -14,6 +14,15 @@ test("registry metadata pins the published version to its revision", async () =>
   expect(revision).toMatchObject({ version: "1.0.1", sha: "a".repeat(40) });
 });
 
+test("the update check explains how to enable verification before any registry request", async () => {
+  const previous = process.env.PATH;
+  try {
+    process.env.PATH = root;
+    const fetcher = (async () => { throw new Error("unexpected registry request"); }) as unknown as typeof fetch;
+    await expect(registryRevision("latest", fetcher)).rejects.toThrow("Install Node.js");
+  } finally { process.env.PATH = previous; }
+});
+
 /* What the registry answered for 1.9.0 on 2026-10-04, without its publisher
    fields and its registry signatures. No published version carried `gitHead`:
    the release publishes a tarball, and npm reads that field from a git
