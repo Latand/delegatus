@@ -6,6 +6,7 @@ import { writeJsonDurablyIfCurrent } from "@/lib/state/durableJson";
 import type { ExecPort } from "@/lib/workflows/provision";
 import type { CloudStageAttempt } from "./cloudStage";
 import { CONTROLLER_ARTIFACT_DIRECTORY } from "./controllerArtifacts";
+import { acquirePublicationFileLock, releasePublicationFileLock } from "./git";
 
 type Patch = NonNullable<CloudStageAttempt["patch"]>;
 const MAX_PATCH_BYTES = 16 * 1024 * 1024;
@@ -79,16 +80,38 @@ export async function prepareCloudPatch(directory: string, patch: string, head: 
   } finally { await fs.rm(scratch, { recursive: true, force: true }); }
 }
 
+/** Another owner is still applying this attempt's diff. Nothing was changed; the
+ * caller comes back once that owner has ended. */
+export class CloudPatchApplyBusy extends Error {}
+
+/** The kernel lock of one attempt's apply, or null while an apply may still
+ * write. Git inherits it, so it outlives the Viewer that started Git and is free
+ * only when both have let go (#5784). A clean worktree read proves nothing
+ * before that: Git checks the whole patch before it writes the first file. */
+export async function holdCloudPatchApply(directory: string): Promise<{ fd: number; release: () => void } | null> {
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const fd = await acquirePublicationFileLock(path.join(directory, "apply.lock"));
+  return fd === null ? null : { fd, release: () => releasePublicationFileLock(fd) };
+}
+
 /** The exact resulting index and worktree prove an interrupted apply landed.
  * Any partial or unrelated edit refuses recovery without discarding work. */
 export async function applyCloudPatch(directory: string, patch: Patch, head: string, cwd: string,
   exec: ExecPort, assertCurrent: () => void, persist: () => void | Promise<void>, label = "Codex Cloud"): Promise<void> {
+  const hold = await holdCloudPatchApply(directory);
+  if (!hold) throw new CloudPatchApplyBusy(`${label} diff is still being applied by an earlier Git process`);
+  try { await applyHeldCloudPatch(directory, patch, head, cwd, exec, assertCurrent, persist, label, hold.fd); }
+  finally { hold.release(); }
+}
+
+async function applyHeldCloudPatch(directory: string, patch: Patch, head: string, cwd: string,
+  exec: ExecPort, assertCurrent: () => void, persist: () => void | Promise<void>, label: string, lock: number): Promise<void> {
   const file = patchFile(directory, patch.digest);
   const bytes = await fs.readFile(file, "utf8");
   if (digest(bytes) !== patch.digest) throw new Error(`${label} diff receipt mismatch`);
-  const git = async (args: string[]) => {
+  const git = async (args: string[], inherited?: number[]) => {
     assertCurrent();
-    const result = await exec("git", args, cwd, undefined, { timeoutMs: 30_000 });
+    const result = await exec("git", args, cwd, undefined, { timeoutMs: 30_000, ...(inherited ? { additionalInheritedFds: inherited } : {}) });
     assertCurrent();
     return result;
   };
@@ -108,7 +131,7 @@ export async function applyCloudPatch(directory: string, patch: Patch, head: str
   patch.applying = true;
   await persist();
   if (bytes) {
-    const applied = await git(["apply", "--index", "--whitespace=nowarn", "--", file]);
+    const applied = await git(["apply", "--index", "--whitespace=nowarn", "--", file], [lock]);
     if (applied.code !== 0) throw new Error(`${label} diff application failed; preserve the lane worktree`);
   }
   const appliedTree = await git(["write-tree"]);

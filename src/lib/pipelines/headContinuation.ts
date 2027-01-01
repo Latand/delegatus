@@ -1,4 +1,5 @@
 import { latestOperationalStageAttempt } from "./attemptSelection";
+import type { CloudStageAttempt } from "./cloudStage";
 import type { Pipeline, PipelinePublicationResult, PipelineStage, PipelineStageAttempt } from "./types";
 
 /* A failed stage's clean head can be published as the start of a Cloud retry
@@ -50,6 +51,17 @@ export function terminalCloudResultRejected(attempt: PipelineStageAttempt): bool
   return cloud?.phase === "completed" && !cloud.fallback && cloud.result !== undefined && "failureReason" in cloud.result;
 }
 
+/** The last submission of the attempt may have started a task nobody can name. */
+export function cloudSubmissionInDoubt(cloud: CloudStageAttempt): boolean {
+  return !cloud.taskId && (cloud.phase === "submitting" || cloud.submissionUnresolved === true);
+}
+
+/** A refused submission or a confirmed failure lets the attempt go on without
+ * its Cloud task. A submission in doubt outranks an earlier refusal (#5784). */
+export function cloudFailureReleased(cloud: CloudStageAttempt): boolean {
+  return cloud.fallbackEligible === true && (cloud.taskId ? cloud.failureConfirmed === true : !cloudSubmissionInDoubt(cloud));
+}
+
 /** The attempt still owns Cloud execution custody: a known task that has not
  * been collected, given up or confirmed failed, or a submission that may have
  * started one. Shared by retry-stage, which resumes that execution instead of
@@ -57,7 +69,7 @@ export function terminalCloudResultRejected(attempt: PipelineStageAttempt): bool
 export function ownsCloudExecution(attempt: PipelineStageAttempt): boolean {
   const cloud = attempt.cloud;
   if (!cloud || cloud.submissionAbandoned || cloud.fallback || attempt.verdict || terminalCloudResultRejected(attempt)) return false;
-  if (cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed)) return false;
+  if (cloudFailureReleased(cloud)) return false;
   return !!cloud.taskId || cloud.phase !== "reserved" && (cloud.phase === "submitting" || cloud.submissionUnresolved === true
     || cloud.submissionUnresolved === undefined && !!(cloud.accountId || attempt.accountId));
 }

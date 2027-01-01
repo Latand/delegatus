@@ -202,7 +202,8 @@ test("a store conflict while saving the receipt keeps the session and never runs
   try {
     for (let i = 0; i < 4 && !f.fake.runCalls(); i++) await step(f.h);
     expectPolling(f);
-    expect(attempt().cloud).toMatchObject({ failures: 1, submissionUnresolved: false });
+    expect(attempt().cloud).toMatchObject({ submissionUnresolved: false });
+    expect(attempt().cloud!.failures).toBeUndefined(); // The write was waited out, so no round failed (#5784).
     await f.finish();
     expectPassed(f);
   } finally { f.stop(); }

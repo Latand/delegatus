@@ -21,13 +21,13 @@ import { claudeCloudTaskFingerprint, codexCloudEnvironmentId, pipelineStageRunti
 import { cloudAccountVersion, recordCloudEnvironmentConnectFailure, cloudEnvironmentChoiceFingerprint } from "@/lib/projects/codexCloudEnvironments";
 import { CLAUDE_SUBMISSION_FORMAT, CLOUD_LIMIT_REFUSAL, CLOUD_STAGE_TIMEOUT_MS, cloudObserveRetryDelay, cloudTurnLimitMinutes, validCloudLimitMinutes, CLOUD_POLL_MAX_MS, CLOUD_SAVE_MAX_MS, CLOUD_SAVE_OFFLINE_LIMIT, CLOUD_SAVE_WINDOW_MS, cloudEngine, cloudLabel, cloudPollDelay, cloudSaveDelay, hasCloudDiff, cloudWaitLimit, isCloudRuntime, type CloudRuntime, type CloudTaskAccess, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, validCloudTaskReference, validCloudThreadReference, type CloudStageClient, type CloudStageAttempt, type CloudStageSubmitInput } from "./cloudStage";
 import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudHostedClient";
-import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
+import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS, journaledClaudeReceipt } from "./cloudClaudeClient";
 import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout } from "./cloudHostedErrors";
-import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
+import { prepareCloudPatch, applyCloudPatch, CloudPatchApplyBusy, holdCloudPatchApply, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
 import { syncCloudTaskStart } from "./cloudTaskStart";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
-import { continuationPublicationUnsettled, continuesFailedHead, failedStageContinuationAttempt, headContinuationsOf, ownsCloudExecution, terminalCloudResultRejected, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
+import { continuationPublicationUnsettled, continuesFailedHead, failedStageContinuationAttempt, headContinuationsOf, cloudFailureReleased, ownsCloudExecution, terminalCloudResultRejected, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
 import { laneCheckoutPresent, restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
 import { ensureStagePullRequest, inspectPullRequestText, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
@@ -12521,6 +12521,15 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
 
 async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
+  // Earlier controllers recorded a host stop on a turn that runs in the cloud,
+  // and a resume waited for that host forever (#5784). The task kept its own
+  // custody throughout, so the accepted resume reattaches to it.
+  if (attempt.suspension && runsOnlyInCloud(attempt)) {
+    const resumed = pipeline.state === "paused" && !!attempt.suspension.resumeRequestedAt;
+    delete attempt.suspension;
+    if (resumed) { pipeline.state = pipeline.pausedState ?? "running"; pipeline.pausedState = null; pipeline.stateDetail = null; }
+    await persist();
+  }
   if (stage.kind === "run" && attempt.suspension && !attempt.report && !attempt.verdict) {
     const suspension = attempt.suspension;
     if (pipeline.state === "needs_decision" && !suspension.retryRequestedAt
@@ -12565,7 +12574,8 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   const cloud = attempt.cloud;
   if (cloud && !cloud.fallback) {
     const label = cloudLabel(attemptCloudRuntime(stage, attempt));
-    const unresolved = !(cloud.phase === "failed" && cloud.failureConfirmed)
+    // A task given up holds the lane to nothing, its old account included (#5784).
+    const unresolved = !cloud.submissionAbandoned && !(cloud.phase === "failed" && cloud.failureConfirmed)
       && (cloud.taskId || cloud.phase === "submitting" || cloud.submissionUnresolved === true
         || cloud.phase === "failed" && cloud.submissionUnresolved === undefined && (cloud.accountId || attempt.accountId));
     if (unresolved) {
@@ -13052,18 +13062,37 @@ function failedCloudSave(previous: CloudStageAttempt["save"], error: unknown, ta
       ? { ended: hardenedRedact(unsavedCloudDiff(taskId, error).message).slice(0, 2000) } : {}) };
 }
 
+const CLOUD_APPLYING_DETAIL = "Waiting for an earlier Git process that is still applying this stage's cloud diff";
 const CLOUD_SAVING_DETAIL = "Codex Cloud turn finished; saving its diff";
+
+/** The task of a paused or parked lane whose diff is still to be saved. */
+function heldCloudTask(pipeline: Pipeline, now: number) {
+  if (pipeline.state !== "paused" && pipeline.state !== "needs_decision") return null;
+  const stage = currentStage(pipeline), attempt = stage && currentAttempt(pipeline, stage.id);
+  const cloud = attempt?.cloud;
+  if (stage?.kind !== "run" || !attempt || !cloud?.taskId || hasCloudDiff(cloud) || cloudDiffRefusal(cloud) || cloud.save?.ended
+    || !savesCloudDiff(stage, attempt) || !cloudTaskCustody(pipeline, stage.id, attempt.n, cloud)
+    || now > unixMs(cloud.deadlineAt) + CLOUD_SAVE_WINDOW_MS) return null;
+  return { stage, attempt, cloud };
+}
+
+/** When the controller must visit a held lane again for that diff. A read that
+ * could not start, or whose answer was not stored, is due after one interval:
+ * nothing else wakes a resting lane before its container goes away (#5784). */
+export function heldCloudTaskDueAt(pipeline: Pipeline, now: number): number | undefined {
+  const held = heldCloudTask(pipeline, now);
+  if (!held) return undefined;
+  const next = held.cloud.save ? unixMs(held.cloud.save.nextAt) : 0;
+  return next > now ? next : now + CLOUD_POLL_MAX_MS;
+}
 
 /** A paused or parked lane runs no stage job, so its task is watched here until
  * the turn ends and the diff is saved (#4797). It never advances the lane. */
 function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone: Promise<void>): void {
-  if (pipeline.state !== "paused" && pipeline.state !== "needs_decision") return;
-  const stage = currentStage(pipeline), attempt = stage && currentAttempt(pipeline, stage.id);
-  const cloud = attempt?.cloud;
-  if (stage?.kind !== "run" || !attempt || !cloud?.taskId || hasCloudDiff(cloud) || cloudDiffRefusal(cloud) || cloud.save?.ended || !ports.cloudClient
-    || !savesCloudDiff(stage, attempt) || !cloudTaskCustody(pipeline, stage.id, attempt.n, cloud)) return;
-  const now = unixMs(ports.now());
-  if (cloud.save && now < unixMs(cloud.save.nextAt) || now > unixMs(cloud.deadlineAt) + CLOUD_SAVE_WINDOW_MS) return;
+  const now = unixMs(ports.now()), watched = heldCloudTask(pipeline, now);
+  if (!watched || !ports.cloudClient) return;
+  const { stage, attempt, cloud } = watched;
+  if (cloud.save && now < unixMs(cloud.save.nextAt)) return;
   const held = structuredClone(cloud), id = pipeline.id;
   startPipelineControllerJob(id, async () => {
     await phaseDone;
@@ -13131,6 +13160,9 @@ async function syncCloudStageTasks(pipeline: Pipeline, ports: PipelinePorts, run
   return result;
 }
 
+/** How long a submission's first receipt waits for a busy store. */
+const CLOUD_RECEIPT_STORE_WAIT_MS = 30_000;
+
 /** Cloud I/O owns a bounded controller job, never the lane mutation lease.
  * Only this attempt's unchanged durable cloud intent may consume its result. */
 function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, phaseDone?: Promise<void>): boolean {
@@ -13171,6 +13203,26 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         expected = structuredClone(current.cloud);
         return true;
       }, undefined, true));
+    // What a submission returned exists nowhere else until it is stored, so a
+    // busy store is waited out, within one bound for the whole job (#5784). A
+    // task already on record is read again instead.
+    let storeWaitLeft = CLOUD_RECEIPT_STORE_WAIT_MS;
+    const store = async (write: () => Promise<boolean>): Promise<boolean> => {
+      for (let delay = 25; ; delay = Math.min(delay * 2, 800)) {
+        try { return await write(); }
+        catch (error) {
+          if (original.taskId || storeWaitLeft <= 0 || !(error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError)) throw error;
+          storeWaitLeft -= delay;
+          await new Promise<void>(resolve => setTimeout(resolve, delay));
+        }
+      }
+    };
+    // A pause can land after the last authority check and before this write.
+    // The first receipt of a submission is kept all the same, without moving
+    // the lane: losing it would leave a running task unknown (#5784).
+    const keepReceipt = async (next: CloudStageAttempt): Promise<void> => {
+      if (next.taskId && !original.taskId) await store(() => checkpoint({ ...next, phase: "polling" }, undefined, true));
+    };
     const reader = pipelineRecordReader(id);
     if (!same(reader.read())) return;
     const recovering = runtime === "claude-cloud" && original.phase === "submitting";
@@ -13339,6 +13391,8 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         // Persist before submission. A crash after this point is ambiguous and
         // must never silently submit the same paid work a second time.
         cloud.phase = "submitting"; cloud.accountId = account.accountId; cloud.submissionUnresolved = true;
+        // Nor does an earlier round's refusal release this one, whose outcome is open (#5784).
+        delete cloud.fallbackEligible; delete cloud.failureConfirmed;
         // An earlier round's error is not this dispatch's: a submitting record with one has failed.
         if (!recovering) delete cloud.error;
         if (runtime === "claude-cloud" && !recovering) cloud.claudeSubmission = {
@@ -13417,7 +13471,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal, assertCurrent,
           ...(runtime === "claude-cloud" ? { claudeSubmission: cloud.claudeSubmission, checkpointSubmission: async submission => {
             assertCurrent(); cloud.claudeSubmission = submission;
-            if (!await checkpoint(cloud)) throw new Error("Claude Cloud submission journal was superseded");
+            if (!await store(() => checkpoint(cloud))) throw new Error("Claude Cloud submission journal was superseded");
             assertCurrent();
           } } : {}),
         });
@@ -13425,13 +13479,15 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         if (recovering) {
           const recovered = await boundedCloudCall(() => client.recoverSubmission
             ? client.recoverSubmission(submitInput("")) : Promise.resolve({ state: "unknown" as const, reason: "Claude Cloud transport cannot look up the interrupted submission" }), abort.signal);
-          assertCurrent();
           if (recovered.state !== "found") {
+            assertCurrent();
             cloud.submissionRecovery!.state = recovered.state;
             cloud.submissionUnresolved = recovered.state !== "absent";
             cloud.phase = "failed"; cloud.error = [original.error, recovered.reason].filter(Boolean).join("; ").slice(0, 2000);
             await checkpoint(cloud); return;
           }
+          // Taken before authority is checked again: recovery runs once, so a
+          // pause during it must not drop the session it found (#5784).
           submitted = recovered.receipt;
           cloud.submissionRecovery!.state = "found";
         } else {
@@ -13555,15 +13611,15 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         // The read answered, so this is no failed round: park the record as it stands (#4773).
         cloud.phase = "failed"; cloud.fallbackEligible = false;
         const remote = runtime === "claude-cloud" ? "session" : "task";
-        cloud.error = `${label} stage reached its observation limit at ${cloud.deadlineAt}; the remote ${remote} ${cloud.taskId} may still be running. retry-stage observes the same ${remote} again`;
+        cloud.error = `${label} stage reached its observation limit at ${cloud.deadlineAt}; the remote ${remote} ${cloud.taskId} may still be running. retry-stage observes the same ${remote} again while the stage runs on ${runtime}; if it was moved, first return it to ${runtime} with override-stage. retry-stage on another runtime gives the ${remote} up and starts a new attempt`;
       }
       if (cloud.phase !== "failed") { delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; }
-      await checkpoint(cloud);
+      if (!await store(() => checkpoint(cloud))) await keepReceipt(cloud);
     } catch (error) {
       // Control changes withdraw this job. Keep a known task receipt so a
       // resumed attempt can poll it without repeating the paid submission.
       if (!sameCloudIntent(reader.read(), stageId, n, expected, authority)) {
-        if (cloud.taskId && cloud.taskId !== original.taskId) await checkpoint({ ...cloud, phase: "polling" }, undefined, true);
+        await keepReceipt(cloud);
         return;
       }
       if (runtime === "codex-cloud" && error instanceof CloudSubmissionNotStartedError && error.environmentFailure) {
@@ -13602,12 +13658,13 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       // An outage while a finished turn's export is outstanding says nothing about the turn.
       const exporting = !!cloud.save?.completed && !cloud.save.ended && !hasCloudDiff(cloud)
         && (abort.signal.aborted || outage || contended || error instanceof HostedSessionTimeout);
-      await checkpoint({ ...cloud, phase: recoverNext ? "submitting" : retry || exporting ? (held ? "polling" : original.phase) : "failed",
+      const record: CloudStageAttempt = { ...cloud, phase: recoverNext ? "submitting" : retry || exporting ? (held ? "polling" : original.phase) : "failed",
         nextPollAt: exporting ? cloud.save!.nextAt : retry ? new Date(unixMs(ports.now()) + (held ? cloudObserveRetryDelay(cloud.failures) : cloudPollDelay(cloud.failures - 1))).toISOString() : cloud.nextPollAt,
         fallbackEligible: !cloud.taskId && !ambiguousSubmission && cloud.submissionUnresolved === false
           && (unavailable || abort.signal.aborted || detail === `${label} stage timed out`),
         error: unreconciled ? "Claude Cloud submission could not be reconciled within its bound; outcome remains unknown. Use resolve-decision with a reason or override-stage runtime=local then retry-stage"
-          : abort.signal.aborted ? `${label} operation timed out` : hardenedRedact(detail).slice(0, 2000) });
+          : abort.signal.aborted ? `${label} operation timed out` : hardenedRedact(detail).slice(0, 2000) };
+      if (!await store(() => checkpoint(record))) await keepReceipt(cloud);
     } finally { clearTimeout(timer); }
   }, async () => controllerPipelineVersionNow(id));
 }
@@ -13617,6 +13674,91 @@ function unresolvedClaudeSubmission(stage: PipelineStage, attempt: PipelineStage
   return attemptCloudRuntime(stage, attempt) === "claude-cloud" && !!cloud && !cloud.taskId && !cloud.fallback
     && !cloud.submissionAbandoned && (cloud.phase === "submitting" || cloud.submissionUnresolved === true
       || cloud.submissionUnresolved === undefined && cloud.phase !== "reserved" && !!(cloud.accountId || attempt.accountId));
+}
+
+/** The attempt's turn runs in the cloud and never had a host on this machine to
+ * stop, suspend or recover. */
+function runsOnlyInCloud(attempt: PipelineStageAttempt | null | undefined): boolean {
+  return !!attempt?.cloud && !attempt.cloud.fallback
+    && !attempt.launchId && !attempt.conversationId && !attempt.sessionId && !attempt.agentPath && !attempt.paneId;
+}
+
+/** Why retry-stage or skip-stage can do nothing for a cloud attempt of a running
+ * or paused lane, and the way on. Null when the action may go ahead: a retry of
+ * a paused lane whose stage has moved to this machine. Only to this machine: the
+ * remote turn cannot be stopped, so another cloud runtime would be a second paid
+ * task beside one that may still run. */
+function activeCloudActionRefusal(pipeline: Pipeline, stage: PipelineStage | null, attempt: PipelineStageAttempt | null,
+  action: "retry-stage" | "skip-stage"): string | null {
+  const paused = pipeline.state === "paused";
+  if (!paused && pipeline.state !== "running" || stage?.kind !== "run" || !attempt || attempt.verdict || !runsOnlyInCloud(attempt)) return null;
+  const cloud = attempt.cloud!, { taskId } = cloud, runtime = attemptCloudRuntime(stage, attempt), label = cloudLabel(runtime);
+  const owned = ownsCloudExecution(attempt), local = (stage.runtime ?? "local") === "local";
+  // Resume restores the state the lane was paused in.
+  const parked = paused && (pipeline.pausedState ?? "running") === "needs_decision";
+  if (owned && !taskId) return `attempt ${attempt.n} has no task id from ${label} yet, so a task may already be running there and ${action} could start work beside it. ${
+    !paused ? "Wait for the attempt to settle; an outcome that stays unknown parks the stage for a decision"
+      : !parked ? "Resume the lane first; an outcome that stays unknown parks the stage for a decision"
+        : runtime === "claude-cloud" ? "Resume the lane first, then resolve-decision can give the submission up"
+          : "Resume the lane first and look in Codex Cloud for the task"}`;
+  if (paused && local && action === "retry-stage") return null;
+  const giveUp = `To ${owned ? "give the task up" : "leave it"} and start a new attempt on this machine, ${paused ? "" : "pause the lane, then "}use ${
+    local ? "retry-stage" : "override-stage runtime=local and then retry-stage"}`;
+  const does = `so ${action} does nothing while the lane is ${pipeline.state}. `;
+  if (cloud.submissionAbandoned) return `attempt ${attempt.n} already gave up its ${label} ${taskId ? `task ${taskId}` : "submission"}, which may still run and whose result is ignored, ${does}${
+    parked ? "To start a new attempt under the stage's settings, resume the lane, then use retry-stage"
+      : `The next controller pass${paused ? " after resume" : ""} starts a new attempt under the stage's settings`}${
+    paused && action === "retry-stage" ? ". To start it on this machine, use override-stage runtime=local and then retry-stage" : ""}`;
+  if (cloudDiffPlaced(cloud)) return `the diff of attempt ${attempt.n} is already being applied to the lane worktree, ${does}${
+    !paused ? "Wait for it to settle" : parked ? settlePlacedDiff(stage, runtime, "resume the lane, then ") : "To finish and settle it, resume the lane"}`;
+  if (!owned) return `attempt ${attempt.n} waits on no ${label} task${taskId ? `: task ${taskId} has ended and is not settled yet` : ""}, ${does}${
+    !paused ? "Wait for the attempt to settle" : parked ? "To go on under the stage's settings, resume the lane, then use retry-stage"
+      : "To settle the attempt under its own settings, resume the lane"}. ${giveUp}`;
+  return `attempt ${attempt.n} still holds ${label} task ${taskId}, ${does}${
+    !paused ? "Wait for its result" : parked ? `To read the task again, resume the lane, then use retry-stage${stage.runtime === runtime ? "" : ` with the stage on ${runtime}`}`
+      : "To take its result, resume the lane"}. ${giveUp}`;
+}
+
+/** The diff of the attempt may already be in the lane worktree. */
+function cloudDiffPlaced(cloud: CloudStageAttempt | undefined): boolean {
+  return !!cloud?.patch && !!(cloud.patch.applying || cloud.patch.applied);
+}
+
+function settlePlacedDiff(stage: PipelineStage, runtime: CloudRuntime, first = ""): string {
+  return `To settle it, ${first}${stage.runtime === runtime ? "" : `return the stage to ${runtime} with override-stage, then `}use retry-stage`;
+}
+
+/** What a checkout read proved about a placed diff. `release` ends the hold that
+ * keeps any apply from starting until the decision made on it is stored. */
+type PlacedDiffProof = { cleared?: string; applying?: boolean; release?: () => void };
+
+/** A clean checkout is proof only once no Git can still be writing the diff. */
+async function provePlacedDiff(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, proof: PlacedDiffProof): Promise<void> {
+  const hold = await holdCloudPatchApply(cloudPatchDirectory(pipeline, stage, attempt));
+  if (!hold) { proof.applying = true; return; }
+  proof.release = hold.release;
+  const head = await currentPipelineBranchHead(pipeline, ports.exec);
+  if (head.ok && head.sha === attempt.cloud!.headSha) proof.cleared = placedDiffFence(pipeline, attempt);
+}
+
+/** What identifies a placed diff and the checkout read that proved it gone. */
+function placedDiffFence(pipeline: Pipeline, attempt: PipelineStageAttempt): string {
+  return JSON.stringify([pipeline.state, pipeline.cursor?.stageId, attempt.n, attempt.cloud?.patch]);
+}
+
+/** A new attempt must not start on the edits of a result it is told to ignore.
+ * The task is given up only once its apply has ended and the worktree is back,
+ * clean, on the head the task started from. `proof` is read outside the writer. */
+function placedDiffReleaseRefusal(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, proof: PlacedDiffProof): string | null {
+  const cloud = attempt.cloud;
+  if (!cloud || !cloudDiffPlaced(cloud) || proof.cleared === placedDiffFence(pipeline, attempt)) return null;
+  const runtime = attemptCloudRuntime(stage, attempt);
+  const incomplete = cloudDiffRefusal(cloud);
+  const settle = incomplete ? `${incomplete}.` : pipeline.state === "paused" && (pipeline.pausedState ?? "running") === "running"
+    ? "To finish and settle it, resume the lane." : `${settlePlacedDiff(stage, runtime, pipeline.state === "paused" ? "resume the lane, then " : "")}.`;
+  if (proof.applying) return `Git is still applying the diff of attempt ${attempt.n} (${cloudLabel(runtime)} task ${cloud.taskId}) to the lane worktree, so a new attempt would run beside it. Nothing was changed. Repeat retry-stage once Git has ended. ${settle}`;
+  return `the diff of attempt ${attempt.n} (${cloudLabel(runtime)} task ${cloud.taskId}) is already in the lane worktree, so a new attempt would start on a result it ignores. ${
+    settle} To give it up, first restore the worktree to a clean ${cloud.headSha}, then repeat retry-stage`;
 }
 
 function attemptCloudRuntime(stage: PipelineStage, attempt: PipelineStageAttempt): CloudRuntime {
@@ -13850,7 +13992,7 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
     // reserved its checkout but before the first task submission.
     cloud.headSha = acceptedSkipHead;
   }
-  if (cloud.phase === "failed") return cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed) ? fallback(cloud.error ?? `${label} task failed`) : reject(cloud.error ?? `${label} task failed`);
+  if (cloud.phase === "failed") return cloudFailureReleased(cloud) ? fallback(cloud.error ?? `${label} task failed`) : reject(cloud.error ?? `${label} task failed`);
   const refusal = cloudDiffRefusal(cloud);
   if (refusal) return reject(refusal);
   if (cloud.phase === "completed" && cloud.patch?.source === "provider-record") {
@@ -13883,10 +14025,17 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
         await applyCloudPatch(cloudPatchDirectory(pipeline, stage, attempt), cloud.patch, cloud.headSha,
           pipeline.worktreeDir, ports.exec, assertCurrent, persist, label);
         assertCurrent();
+        if (pipeline.stateDetail === CLOUD_APPLYING_DETAIL) pipeline.stateDetail = null;
       }
       catch (error) {
         // The apply is durable and re-entrant: a moved store snapshot defers it to the next pass (#4773).
         if (error instanceof StateSnapshotChangedError) throw error;
+        // Git outlived the Viewer that started it, or a retry is reading the
+        // worktree. What it leaves is judged once it has ended (#5784).
+        if (error instanceof CloudPatchApplyBusy) {
+          if (pipeline.stateDetail !== CLOUD_APPLYING_DETAIL) { pipeline.stateDetail = CLOUD_APPLYING_DETAIL; await persist(); }
+          ports.scheduleTick?.(1000); return;
+        }
         return reject(hardenedRedact(error instanceof Error ? error.message : `${label} diff application failed`));
       }
     }
@@ -13895,6 +14044,17 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
   if (pipelineControllerJobLanes().includes(pipeline.id)) return;
   if (cloud.phase === "submitting") {
     if (runtime !== "claude-cloud") return reject(`${label} submission was interrupted; outcome unknown, automatic resubmission refused`);
+    const proven = cloud.submissionRecovery && journaledClaudeReceipt(cloud.claudeSubmission);
+    if (proven) {
+      // The one recovery was cut off, but the saved journal already proves the
+      // session and its last input. It is read from here; nothing is sent.
+      Object.assign(cloud, proven, { phase: "polling", submissionUnresolved: false, nextPollAt: ports.now() });
+      cloud.submissionRecovery!.state = "found";
+      delete cloud.error;
+      grantCloudTurnLimit(cloud, bound.cloudLimitMinutes, ports);
+      await persist(); ports.scheduleTick?.(0);
+      return;
+    }
     if (cloud.submissionRecovery) {
       cloud.submissionRecovery.state = "unknown";
       return reject("Claude Cloud submission recovery was interrupted; outcome remains unknown. Use resolve-decision with the reason for accepting duplicate execution risk, or override-stage runtime=local then retry-stage");
@@ -19343,13 +19503,15 @@ function expectedStageRefusal(pipeline: Pipeline, req: PatchPipelineRequest, ret
   if (req.expectedStageId === undefined) return null;
   const pendingRetry = req.action === "retry-stage" && ["running", "paused"].includes(pipeline.state)
     && pipeline.cursor?.state === "pending" && unstartedPendingAttempt(currentAttempt(pipeline, pipeline.cursor.stageId));
+  const held = pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId);
+  const pausedCloud = req.action === "retry-stage" && pipeline.state === "paused" && runsOnlyInCloud(held) && !held!.verdict;
   const stopping = req.action === "pause" && req.stopNow && pipeline.state === "running"
     && pipeline.cursor?.state === "running" && currentAttempt(pipeline, pipeline.cursor.stageId)?.state === "running";
   const waiting = stopping || req.action !== "pause" && pipeline.state === "needs_decision" || (req.action === "retry-stage"
     && (pipeline.state === "running" && ["running", "spawning"].includes(pipeline.cursor?.state ?? "")
       || pipeline.state === "paused" && (pipeline.cursor?.state === "spawning"
         || resumeSettling(pipeline, pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId))))
-    && ["running", "spawning"].includes(currentAttempt(pipeline, pipeline.cursor!.stageId)?.state ?? "")) || pendingRetry || retryPublication
+    && ["running", "spawning"].includes(currentAttempt(pipeline, pipeline.cursor!.stageId)?.state ?? "")) || pendingRetry || pausedCloud || retryPublication
     ? pipeline.cursor?.stageId ?? null : null;
   if (waiting !== req.expectedStageId) {
     const repair = pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId)?.publicationRepair : undefined;
@@ -21243,14 +21405,15 @@ export async function patchPipeline(
   callerProven = true,
 ): Promise<PipelinePatchResult> {
   let before: BriefTextSnapshot | undefined;
+  const placedDiff: PlacedDiffProof = {};
   try {
     const result = await applyPipelinePatch(id, req, ports, actor, assertAuthority, workspaceMemberId,
-      pipeline => { before = briefTextSnapshot(pipeline); }, callerProven);
+      pipeline => { before = briefTextSnapshot(pipeline); }, callerProven, placedDiff);
     return result.pipeline ? withBriefWarnings(result, before ?? briefTextSnapshot(result.pipeline)) : result;
   } catch (error) {
     if (!["retry-stage", "resume", "resolve-decision"].includes(req.action) || !(error instanceof InterruptionJournalBusyError)) throw error;
     return { error: error.message, status: 503 };
-  }
+  } finally { placedDiff.release?.(); }
 }
 
 async function applyPipelinePatch(
@@ -21262,6 +21425,7 @@ async function applyPipelinePatch(
   workspaceMemberId?: string,
   observeText?: (pipeline: Pipeline) => void,
   callerProven = true,
+  placedDiff: PlacedDiffProof = {},
 ): Promise<PipelinePatchResult> {
   if (req.repeatReason !== undefined && (!repeatReasonSchema.safeParse(req.repeatReason).success || !["retry-stage", "resolve-decision"].includes(req.action)))
     return { error: "invalid repeatReason for this action", status: 400 };
@@ -21834,6 +21998,9 @@ async function applyPipelinePatch(
     const snapshot = findPipelineRecord(id);
     const snapshotStage = snapshot ? currentStage(snapshot) : null;
     const snapshotAttempt = snapshot && snapshotStage ? currentAttempt(snapshot, snapshotStage.id) : null;
+    if (req.action === "retry-stage" && snapshot && snapshotAttempt && !snapshotAttempt.verdict && cloudDiffPlaced(snapshotAttempt.cloud)) {
+      await provePlacedDiff(snapshot, snapshotStage!, snapshotAttempt, ports, placedDiff);
+    }
     // The owner can put the checkout back on the earlier published head.
     // Read Git outside the writer and bind this exception to the same refusal.
     const base = snapshot && gatedCloudBase(snapshot);
@@ -22392,7 +22559,13 @@ async function applyPipelinePatch(
         if (flow && flow.state !== "paused" && flow.state !== "closed") ports.patchFlow(flow.id, "pause", undefined, actor);
       }
       if (attempt?.suspension) delete attempt.suspension.resumeRequestedAt;
-      if (req.stopNow === true && pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running") {
+      if (req.stopNow === true && pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running" && runsOnlyInCloud(attempt)) {
+        // There is no host here to stop, and the remote turn cannot be stopped.
+        // Recording a stop would make resume wait for that host (#5784).
+        const label = cloudLabel(attemptCloudRuntime(stage, attempt)), { taskId } = attempt.cloud!;
+        pipeline.stateDetail = [pauseResumeDetail("paused", pipeline.pause?.actor ?? null),
+          taskId ? `${label} task ${taskId} cannot be stopped from here and keeps running; resume takes its result` : null].filter(Boolean).join("; ") || null;
+      } else if (req.stopNow === true && pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running") {
         // A resident writer can still launch tools even if the runtime
         // reports no active turn. Do not wait on a remote read to stop it.
         let working = true;
@@ -22519,6 +22692,28 @@ async function applyPipelinePatch(
       }
       const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList());
       if (elsewhere) return elsewhere;
+      const activeCloud = activeCloudActionRefusal(pipeline, stage, attempt, "retry-stage");
+      if (activeCloud) return { error: activeCloud, status: 409 };
+      const leavesCloud = stage?.kind === "run" && !!attempt && !attempt.verdict && runsOnlyInCloud(attempt)
+        && (pipeline.state === "paused" || pipeline.state === "needs_decision")
+        && (stage.runtime ?? "local") !== attemptCloudRuntime(stage, attempt);
+      const placed = leavesCloud ? placedDiffReleaseRefusal(pipeline, stage, attempt, placedDiff) : null;
+      if (placed) return { error: placed, status: 409 };
+      if (leavesCloud && pipeline.state === "paused") {
+        // The stage moved to this machine. End the pause as the park an
+        // explicit retry gives the task up from, below. Nothing is stored
+        // until that retry commits, and the new generation withdraws a read or
+        // a preparation that is still in flight.
+        const cloud = attempt.cloud!, label = cloudLabel(attemptCloudRuntime(stage, attempt));
+        const detail = `${label} ${cloud.taskId ? "task given up" : cloud.submissionAbandoned ? "submission given up earlier and left" : "stage left before it submitted anything"} by retry-stage while the lane was paused`;
+        if (!cloud.taskId && !cloud.submissionAbandoned) Object.assign(cloud, { phase: "failed", submissionUnresolved: false, error: cloud.error ?? detail });
+        attempt.state = "failed"; attempt.completedAt ??= ports.now();
+        parkPipelineState(pipeline, detail, attempt);
+        setCursorState(pipeline, stage.id, "pending");
+        delete pipeline.pause;
+        pipeline.resumedAt = ports.now();
+        pipeline.controlGeneration = crypto.randomUUID();
+      }
       if (!attempt && !explicitReceiptRetry && pipeline.state === "needs_decision" && pipeline.provisioningJob?.status === "parked") {
         const job = pipeline.provisioningJob;
         pipeline.state = "provisioning";
@@ -22705,10 +22900,8 @@ async function applyPipelinePatch(
         }
         if (storedCalls === undefined && attempt.spawnCalls !== undefined) await persist();
       }
-      // A released cloud-only task never had a local host to suspend or recover.
-      const releasedCloudOnly = attempt?.cloud?.submissionAbandoned && !attempt.cloud.fallback
-        && !attempt.launchId && !attempt.conversationId && !attempt.sessionId && !attempt.agentPath && !attempt.paneId;
-      if (!releasedCloudOnly && !unreservedSpawnRetry && stage?.kind === "run" && attempt && !terminalCloudRejection && !attempt.report && !attempt.verdict
+      // A cloud-only attempt never had a local host to suspend or recover.
+      if (!runsOnlyInCloud(attempt) && !unreservedSpawnRetry && stage?.kind === "run" && attempt && !terminalCloudRejection && !attempt.report && !attempt.verdict
         && (["running", "needs_decision"].includes(pipeline.state) || resumeSettling(pipeline, attempt))
         && (attempt.suspension || stageAccountBlocked(pipeline, attempt, ports))) {
         if (attempt.state === "failed" && attempt.suspension) {
@@ -23274,6 +23467,17 @@ async function applyPipelinePatch(
         resetStageForRetry(pipeline, stage);
         if (pipeline.cursor) { pipeline.cursor.admittedAt = ports.now(); pipeline.cursor.repeatReason = req.repeatReason ?? "unknown"; }
         recordHandLaunch(pipeline, actor, ports.now());
+        if (leavesCloud && stage && (stage.runtime ?? "local") === "local") {
+          // The turn given up may still run, so this attempt is bound to this
+          // machine now. An edit made before the controller starts it applies
+          // from the attempt after it and cannot send it back to a cloud.
+          const next = await newAttempt(pipeline, stage, ports.now(), req.repeatReason ?? "unknown");
+          if (next) {
+            next.readsRoleTable = true;
+            if (!followRoleTable(pipeline, stage, next, ports)) return { error: "the role table is busy; repeat retry-stage", status: 409 };
+            bindAttemptDefinition(stage, next, ports);
+          }
+        }
         if (unreservedSpawnRetry && stage && attempt?.launchId) {
           const original = ports.spawnReceipt(attempt.launchId);
           const failure = original?.error;
@@ -23304,6 +23508,11 @@ async function applyPipelinePatch(
       if (pipeline.runs.some((run) => run.attempts.some((item) => item.activation))) {
         return { error: "the original stage activation is still reconciling", status: 409 };
       }
+      const activeCloud = activeCloudActionRefusal(pipeline, stage, attempt, "skip-stage");
+      // A caller that saw another stage or attempt is told so below, never how to give this task up.
+      if (activeCloud && (req.expectedStageId === undefined || req.expectedStageId === stage?.id)
+        && (req.expectedAttempt === undefined || req.expectedAttempt === attempt?.n)
+        && (acceptedSha === undefined || req.stageId === undefined || req.stageId === stage?.id)) return { error: activeCloud, status: 409 };
       const expectation = expectedStageRefusal(pipeline, req);
       if (expectation) return expectation;
       if (acceptedSha !== undefined && req.stageId !== undefined && req.stageId !== stage?.id) {

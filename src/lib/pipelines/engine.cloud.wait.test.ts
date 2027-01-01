@@ -195,7 +195,8 @@ test("a moved store snapshot while saving the receipt keeps the task and submits
   };
   try {
     for (let i = 0; i < 4 && !f.submits.length; i++) await step(f.h);
-    expect(attempt().cloud).toMatchObject({ phase: "polling", taskId, failures: 1, submissionUnresolved: false });
+    expect(attempt().cloud).toMatchObject({ phase: "polling", taskId, submissionUnresolved: false });
+    expect(attempt().cloud!.failures).toBeUndefined(); // The write was waited out, so no round failed (#5784).
     expect(attempt().cloud!.deadlineAt).toBe(after(CLOUD_TURN_LIMIT_MS, f.h.ports.now()));
     f.h.advanceWallClock(30_000);
     await step(f.h); await step(f.h);
