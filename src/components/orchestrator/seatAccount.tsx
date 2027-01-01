@@ -35,7 +35,8 @@ export function useSeatLaunchDraft(project: string, options: Parameters<typeof u
     ?? allowed.find(row => row.id === draft.activeAccountId)?.id ?? allowed[0]?.id ?? "";
   return {
     ...draft, launchAccountId, outsideAccountId, allowedAccounts: pool.allowed,
-    accountPending: !draft.catalog, accountMissing: !!draft.catalog && !launchAccountId,
+    // With no catalog the empty id lets the server select within the project.
+    accountMissing: !!draft.catalog && !launchAccountId,
     setEngine(value) { setChoice(undefined); draft.setEngine(value); },
     pickAccount(id) {
       setChoice({ project, id });

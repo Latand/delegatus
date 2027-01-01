@@ -200,11 +200,22 @@ test("a project restored from localStorage names the catalog failure instead of 
   expect(host.textContent).not.toContain(en["overview.firstRunTitle"]);
 });
 
+for (const hash of ["#p=hidden", "#f=%2Fhidden.jsonl"]) {
+  test(`an access key refusal keeps the catalog error for ${hash}`, async () => {
+    dom.location.hash = hash;
+    const calls = stubFetch(() => new Response("access denied: key required", { status: 403 }));
+    const host = await mountViewer();
+    expect(calls()).toBeGreaterThan(0);
+    expect(host.querySelector("[data-project-access-denied]")).toBeNull();
+    expect(host.querySelector("[data-catalog-error]")).toBeTruthy();
+  });
+}
+
 for (const hash of ["#p=hidden", "#p=unknown", "#f=%2Fhidden.jsonl", "#f=%2Funknown.jsonl"]) {
   test(`a refused link shows only the same access notice for ${hash}`, async () => {
     dom.location.hash = hash;
     stubFetch(url => url.includes("project=") && hash.startsWith("#p=") || url.includes("path=")
-      ? new Response(null, { status: 403 }) : Response.json([]));
+      ? new Response(null, { status: 403, headers: { "x-llv-workspace-error": "workspace_forbidden" } }) : Response.json([]));
     const host = await mountViewer();
     expect(host.textContent).toBe(en["viewer.noProjectAccess"] + en["viewer.backToOverview"]);
     await act(async () => host.querySelector("button")!.click());

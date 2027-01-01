@@ -414,7 +414,9 @@ export function LaunchAccountSelect({
   className?: string;
 }) {
   const { t } = useLocale();
-  const phone = useIsMobile();
+  const mobile = useIsMobile();
+  // Keep the entire outside-project warning visible on narrow screens.
+  const scrollRow = mobile && !draft.allowedAccounts;
   /* The readings come from the one accounts store the footer reads; Copilot has none there, so no bar. */
   const readings = useEngineAccounts(draft.engine === "codex" ? "codex" : "claude").accounts;
   const [now] = useState(() => Date.now() / 1000);
@@ -435,30 +437,30 @@ export function LaunchAccountSelect({
 
   const measureEdges = useCallback(() => {
     const row = rowRef.current;
-    if (!row || !phone) { setEdges((value) => (value.start || value.end ? { start: false, end: false } : value)); return; }
+    if (!row || !scrollRow) { setEdges((value) => (value.start || value.end ? { start: false, end: false } : value)); return; }
     const start = row.scrollLeft > 1;
     const end = row.scrollLeft + row.clientWidth < row.scrollWidth - 1;
     setEdges((value) => (value.start === start && value.end === end ? value : { start, end }));
-  }, [phone]);
+  }, [scrollRow]);
 
   /* The chosen chip is in sight when the row first shows, whenever the engine changes and whenever the readings widen the chips. */
   useLayoutEffect(() => {
     const row = rowRef.current;
     const chip = chipRefs.current.get(selected);
-    if (phone && row && chip) {
+    if (scrollRow && row && chip) {
       const box = row.getBoundingClientRect();
       const rect = chip.getBoundingClientRect();
       row.scrollLeft = revealScrollLeft({ left: box.left, width: box.width, scrollLeft: row.scrollLeft }, { left: rect.left, width: rect.width });
     }
     measureEdges();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- revealed on the engine, on the catalog's arrival and on the readings', not on every pick
-  }, [draft.engine, count, phone, meterSignature]);
+  }, [draft.engine, count, scrollRow, meterSignature]);
 
   useEffect(() => {
-    if (!phone) return;
+    if (!scrollRow) return;
     window.addEventListener("resize", measureEdges);
     return () => window.removeEventListener("resize", measureEdges);
-  }, [phone, measureEdges]);
+  }, [scrollRow, measureEdges]);
 
   useEffect(() => () => { if (press.current) window.clearTimeout(press.current.timer); }, []);
 
@@ -497,7 +499,7 @@ export function LaunchAccountSelect({
       default: break;
     }
   };
-  const size = phone ? "min-h-11 px-2.5 text-body" : roomy ? "min-h-8 px-2 text-ui" : "min-h-7 px-1.5 text-ui";
+  const size = mobile ? "min-h-11 px-2.5 text-body" : roomy ? "min-h-8 px-2 text-ui" : "min-h-7 px-1.5 text-ui";
 
   return (
     <div className={`flex min-w-0 flex-col gap-1 ${className ?? ""}`} data-launch-account-chips>
@@ -507,11 +509,11 @@ export function LaunchAccountSelect({
         aria-label={t("draft.accountAria", { engine: launchEngineLabel(draft.engine) })}
         aria-disabled={disabled || undefined}
         onKeyDown={onKeyDown}
-        onScroll={phone ? measureEdges : undefined}
+        onScroll={scrollRow ? measureEdges : undefined}
         onPointerDown={() => setHint(null)}
-        data-launch-account-row={phone ? "scroll" : "wrap"}
-        style={phone ? edgeFade(edges.start, edges.end) : undefined}
-        className={`flex min-w-0 items-center gap-1 ${phone ? "overflow-x-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "flex-wrap"}`}
+        data-launch-account-row={scrollRow ? "scroll" : "wrap"}
+        style={scrollRow ? edgeFade(edges.start, edges.end) : undefined}
+        className={`flex min-w-0 items-center gap-1 ${scrollRow ? "overflow-x-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "flex-wrap"}`}
       >
         {chips.map(({ account, weekly, pickable, active, name, title, outside }) => {
           const chosen = account.id === selected;

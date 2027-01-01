@@ -5082,7 +5082,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   const url = new URL(String(input), location.origin);
   const pool = ORCH_FIRST && SPEED_PARAMS_FETCH.get("pool");
-  if (pool && url.pathname === "/api/files" && (init?.method === "HEAD" || url.searchParams.has("path")) && pool === "denied") return new Response(null, { status: 403 });
+  if (pool && url.pathname === "/api/files" && (init?.method === "HEAD" || url.searchParams.has("path")) && pool === "denied") return new Response(null, { status: 403, headers: { "x-llv-workspace-error": "workspace_forbidden" } });
   if (pool && url.pathname === "/api/accounts") {
     const accounts = [{ id: "primary", label: "Account A" }, { id: "spare", label: "Account B" }];
     return json({ claude: { active: "primary", accounts }, codex: { active: "primary", accounts } });

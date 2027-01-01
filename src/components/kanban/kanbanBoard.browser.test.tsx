@@ -112,6 +112,11 @@ describe("orchestrator project accounts", () => {
             await page.locator("[data-orchestrator-runs-on-change]").click();
             const selected = page.locator('[data-launch-account][aria-checked="true"]');
             const warning = page.locator("[data-seat-account-warning]");
+            if (phone) {
+              const row = page.locator("[data-launch-account-row]");
+              await row.waitFor();
+              expect(await row.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+            }
             if (pool === "missing") {
               await warning.waitFor();
               expect(await selected.count()).toBe(0);

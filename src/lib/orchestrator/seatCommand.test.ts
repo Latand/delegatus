@@ -213,6 +213,28 @@ describe("seat request session admission", () => {
   }
 
   for (const route of ["seat", "rotate"] as const) {
+    for (const actor of ["owner", "member"]) {
+      test(`${route} explains an unavailable project account to the ${actor}`, async () => {
+        teamStore().putWorkspaceDefaults(workspaceId, { accounts: { claude: ["spare"] } });
+        const { deps, recorded } = dependencies({ engineReadiness: () => "signed-out" });
+        useCommands(deps);
+        if (route === "rotate") {
+          const incumbent = { project: "proj-a", clientRequestId: "seat-before-refusal", conversationId: OLD_ID, now: AT };
+          beginOrchestratorSeatIntent({ ...incumbent, mandate: "Own the board", mode: "existing" });
+          completeOrchestratorSeatIntent({ ...incumbent, path: path.join(sandbox, "seat.jsonl") });
+        }
+        const send = route === "seat" ? designateSeat : rotateSeat;
+        const response = await send(post(`orchestrator/${route}`, { project: "proj-a", mandate: "Own the board", engine: "claude",
+          clientRequestId: "seat-account-unavailable" }, session(actor === "owner" ? ownerId : memberId).headers));
+        const body = await response.json();
+        expect(response.status, JSON.stringify(body)).toBe(409);
+        expect(body).toMatchObject({ code: "ENGINE_NOT_CONNECTED",
+          error: "No account from this project's list is available for this engine. Sign in, add an account to the project or change engines." });
+        expect(JSON.stringify(body)).not.toContain("spare");
+        expect(recorded.spawns).toHaveLength(0);
+      });
+    }
+
     test(`${route} requires both the owner's session and the matching outside account choice`, async () => {
       teamStore().putWorkspaceDefaults(workspaceId, { accounts: { claude: ["spare"] } });
       const { deps, recorded } = dependencies({ projectRoot: () => sandbox,
@@ -245,6 +267,23 @@ describe("seat request session admission", () => {
       expect(recorded.spawns[0]?.accountId).toBe("primary");
     });
   }
+
+  test("a project account signing out at spawn keeps the project remedy on the failed seat", async () => {
+    teamStore().putWorkspaceDefaults(workspaceId, { accounts: { codex: ["spare"] } });
+    const { deps } = dependencies({
+      projectRoot: () => sandbox,
+      engineReadiness: () => "connected",
+      spawn: async () => ({ status: 409, body: { code: "ENGINE_NOT_CONNECTED",
+        details: { engine: "codex", reason: "signed-out" }, error: "no Codex account is signed in" } }),
+    });
+    useCommands(deps);
+    const response = await designateSeat(post("orchestrator/seat", { project: "proj-a", mandate: "Own the board",
+      engine: "codex", clientRequestId: "seat-account-signed-out" }, session().headers));
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(409);
+    expect(body.error).toContain("project's list");
+    expect(body.seat.intent.error).toBe(body.error);
+  });
 
   test("an automatic replacement drops a foreign pin and checks the actual account again at reservation", async () => {
     const store = teamStore();

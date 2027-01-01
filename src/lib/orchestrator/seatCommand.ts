@@ -1,6 +1,7 @@
 import { ensureLegatusProject, legatusSeatForProject, localLegatusProject } from "./legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { conversationWorkspaceReach, memberWorkspacePrincipal, type WorkspacePrincipal, type WorkspaceReach } from "@/lib/team/workspacePrincipal";
+import { NO_PROJECT_ACCOUNT } from "./seatFailure";
 import { allowedAccountIdsForProject, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
 import { teamActor } from "@/lib/team/actor";
 import type { TeamActor } from "@/lib/team/contract";
@@ -1781,10 +1782,13 @@ async function runOrchestratorSeatRequest(
   const launchEngine: string = spawnRuntime.engine ?? resolvedRuntime.value.config.engine;
   const checkedEngine: EngineName | null = launchEngine === "claude" || launchEngine === "codex" ? launchEngine : null;
   const readinessProject = outsideChoice ? null : project;
+  const projectAccountUnavailable = (reason: unknown) => reason === "signed-out" && checkedEngine && readinessProject
+    && allowedAccountIdsForProject(readinessProject, checkedEngine) !== null;
   const readiness = checkedEngine ? await (dependencies.engineReadiness?.(checkedEngine, readinessProject) ?? "connected") : "connected";
   if (checkedEngine && readiness !== "connected") {
     const refusal = { role, engine: checkedEngine, reason: readiness };
-    const error = engineNotConnectedMessage(refusal);
+    const error = projectAccountUnavailable(readiness)
+      ? NO_PROJECT_ACCOUNT : engineNotConnectedMessage(refusal);
     const terminalized = failOrchestratorSeatIntent(project, clientRequestId, error, dependencies.now());
     return {
       status: 409,
@@ -1863,6 +1867,11 @@ async function runOrchestratorSeatRequest(
     if (own.kind === "settled" && own.stranded) spawned = await dependencies.spawn(spawnBody, autonomousSpawn, spawnAdmission);
   }
   admission?.assertProjectStart?.();
+  // Spawn repeats readiness after the seat preflight. The account can sign out between them.
+  if (spawned.body.code === ENGINE_NOT_CONNECTED
+    && projectAccountUnavailable((spawned.body.details as { reason?: unknown } | undefined)?.reason)) {
+    spawned = { ...spawned, body: { ...spawned.body, error: NO_PROJECT_ACCOUNT } };
+  }
   if (spawned.body.code === "AUTO_UPDATE_DRAIN") {
     // No receipt was admitted: keep the pending intent and its downstream key.
     return { status: 409, body: { ...spawned.body, code: "launch_held_for_update", seat: begun.seat } };

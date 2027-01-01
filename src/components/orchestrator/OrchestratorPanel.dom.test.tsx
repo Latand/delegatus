@@ -115,6 +115,7 @@ const { resetMessageProvenanceCacheForTests } = await import("../feed/messagePro
 const { SEAT_POLL_MS, resetOrchestratorSeatCacheForTests } = await import("./useOrchestratorSeat");
 const { resetOrchestratorIncumbentCacheForTests } = await import("./useOrchestratorIncumbent");
 
+let catalogDown: boolean;
 let allowed: string[] | null;
 const accounts = {
   claude: { active: "primary", accounts: [{ id: "primary", label: "primary", authPresent: true }, { id: "spare", label: "spare", authPresent: true }] },
@@ -190,6 +191,7 @@ function installFetch(): void {
       const policy = { restricted: allowed !== null, allowed: (allowed ?? []).map(accountId => ({ accountId })) };
       return Response.json({ engines: { claude: policy, codex: policy } });
     }
+    if (url === "/api/accounts" && catalogDown) return new Response(null, { status: 500 });
     if (url === "/api/accounts") return { ok: true, status: 200, json: async () => accounts } as Response;
     /* The seat's report log (#2146): an empty page. */
     if (url.startsWith("/api/orchestrator/reports")) {
@@ -315,6 +317,7 @@ const hostedSession = (): RuntimeSessionView => ({
 
 const roots = new Set<Root>();
 beforeEach(() => {
+  catalogDown = false;
   allowed = null;
   setLogFeedDependenciesForTests(feedDependencies);
   /* Both answer caches are this TAB's memory (#1149), so each test starts as a
@@ -848,6 +851,23 @@ test("a designation left pending by a dead request can be finished, by re-postin
      beginning a second one. */
   expect(seatPosts[0]!.clientRequestId).toBe("req-bbbbbbbb");
 });
+
+for (const rotate of [false, true]) {
+  test(`a failed catalog lets the server select the project account on ${rotate ? "rotation" : "creation"}`, async () => {
+    allowed = ["other"];
+    catalogDown = true;
+    const host = rotate ? await mountLive() : mount();
+    if (rotate) flushSync(() => rotateButton(host).click());
+    await settle();
+    expect(confirmButton(host).disabled).toBe(false);
+    flushSync(() => confirmButton(host).click());
+    await settle();
+    const posts = rotate ? rotatePosts : seatPosts;
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).not.toHaveProperty("accountId");
+    expect(posts[0]).not.toHaveProperty("outsideAccountId");
+  });
+}
 
 test("the project account replaces the default and only a fresh choice sends an exception", async () => {
   allowed = ["spare"];

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { translate } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
+import { NO_PROJECT_ACCOUNT } from "@/lib/orchestrator/seatFailure";
 import type { SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
@@ -967,6 +968,12 @@ describe("a designation failure in the operator's words", () => {
     expect(seatFailureCauseOf("structured spawn transport failed: runtime host request timed out")).toBe("launch-timeout");
     expect(seatFailureCauseOf("the accepted launch failed before its conversation became readable: structured spawn transport failed: runtime host timed out")).toBe("launch-timeout");
     expect(seatFailureCauseOf("structured spawn runtime host is unavailable")).toBe("host-unavailable");
+  });
+
+  test("a recorded project account refusal uses the localized form remedy", () => {
+    const copy = seatFailureCopy(NO_PROJECT_ACCOUNT, "fresh");
+    expect(copy?.text).toBe("orchPanel.noAccount");
+    expect(translate("uk", copy!.text)).toContain("проєкту");
   });
 
   test("anything else keeps its recorded text", () => {

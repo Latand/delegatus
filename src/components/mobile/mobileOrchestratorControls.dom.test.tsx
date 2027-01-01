@@ -75,6 +75,7 @@ const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrato
 interface SeatAnswer { seat: unknown; pending: unknown; exists: boolean }
 interface Recorded { url: string; method: string; body: Record<string, unknown> }
 
+let catalogDown: boolean;
 let seatAnswer: SeatAnswer;
 let incumbentAnswer: Record<string, unknown>;
 let postRotate: (body: Record<string, unknown>) => Promise<Response>;
@@ -107,10 +108,10 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.startsWith("/api/orchestrator/seat/status")) return json(incumbentAnswer);
   if (url.startsWith("/api/orchestrator/seat")) return json(seatAnswer);
   if (url.startsWith("/api/account-project-bindings?")) {
-    const policy = { restricted: false, allowed: [] };
+    const policy = { restricted: catalogDown, allowed: catalogDown ? [{ accountId: "other" }] : [] };
     return json({ engines: { claude: policy, codex: policy } });
   }
-  if (url.startsWith("/api/accounts")) return json(accounts);
+  if (url.startsWith("/api/accounts")) return catalogDown ? json({}, 500) : json(accounts);
   return json({});
 }) as typeof fetch;
 
@@ -124,6 +125,7 @@ beforeEach(() => {
   resetOrchestratorSeatCacheForTests();
   resetOrchestratorIncumbentCacheForTests();
   nav = createMobileNav(navHost());
+  catalogDown = false;
   requests.length = 0;
   seatAnswer = { seat: seat(), pending: null, exists: true };
   incumbentAnswer = incumbent();
@@ -478,6 +480,32 @@ test("Rotate opens the seat's configuration prefilled from the incumbent, and th
   expect(sheet(host)!.getAttribute("data-orchestrator-sheet-mode")).toBe("live");
   expect(rotatePosts()).toHaveLength(0);
 });
+
+for (const rotate of [false, true]) {
+  test(`a phone ${rotate ? "rotation" : "creation"} omits account choices after a catalog failure`, async () => {
+    catalogDown = true;
+    if (!rotate) {
+      seatAnswer = { seat: null, pending: null, exists: true };
+      incumbentAnswer = { project: "atlas", designated: false };
+    }
+    const files = rotate ? [conversation({}), orchestrator] : [conversation({})];
+    const { host, root } = await mount(files);
+    if (rotate) {
+      await openControls(host, root, files);
+      await openRotate(host, root, files);
+    } else {
+      flushSync(() => host.querySelector<HTMLButtonElement>("[data-mobile2-seat-invitation]")!.click());
+      await settle(root, view(files), 4);
+    }
+    expect(confirmButton(host).disabled).toBe(false);
+    flushSync(() => confirmButton(host).click());
+    await settle(root, view(files), 3);
+    const posts = rotate ? rotatePosts() : seatPosts();
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.body).not.toHaveProperty("accountId");
+    expect(posts[0]!.body).not.toHaveProperty("outsideAccountId");
+  });
+}
 
 test("confirming a rotation posts to the ROTATE route once — never the seat route, never raw spawn — with the adjusted seat settings", async () => {
   const files = [conversation({}), orchestrator];
