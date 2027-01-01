@@ -794,10 +794,9 @@ async function recoverCandidate(
       }
     }
     /* A settled stage attempt is never rehosted (stageGitEnvironment.ts). Say
-       so before a parked fence is settled, a dead claim is retired or a resume
-       is reserved, so the send that asked ends now instead of waiting on a
-       host that cannot come back. */
-    if (!ownership && !current.hostLive) {
+       so before starting an orphan's grace or stopping its engine, settling
+       a parked fence, retiring a dead claim or reserving a resume. */
+    if (!ownership && (!current.hostLive || current.ownerOrphaned)) {
       await assertStageAttemptNotSettled(registry, current.conversationId, current.spec.cwd);
     }
     /* A live engine whose recorded owner process is gone, typically one
