@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useReducer, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { startLaunchRead } from "@/components/draft/launchRead";
 import { launchEngineLabel, openLaunchSignIn, useAgentLaunchDraft, useLaunchRecheck, type AgentLaunchDraft } from "@/components/draft/AgentLaunchControls";
 import { parseProjectPolicy, type ProjectPolicy } from "@/components/kanban/accountChoice";
 import { useLocale } from "@/lib/i18n";
@@ -11,19 +12,22 @@ export function useSeatLaunchDraft(project: string, options: Parameters<typeof u
   const draft = useAgentLaunchDraft(options);
   const [read, setRead] = useState<{ project: string; policy: ProjectPolicy }>();
   const [choice, setChoice] = useState<{ project: string; id: string }>();
-  const [revision, refreshPolicy] = useReducer(value => value + 1, 0);
+  const reader = useRef<ReturnType<typeof startLaunchRead> | null>(null);
+  const refreshPolicy = useCallback(() => reader.current?.refresh(), []);
   useEffect(() => {
-    const controller = new AbortController();
-    void fetch(`/api/account-project-bindings?project=${encodeURIComponent(project)}`, { cache: "no-store", signal: controller.signal })
-      .then(async (response): Promise<ProjectPolicy> => response.ok ? parseProjectPolicy(await response.json()) : { state: "unknown" })
-      .catch((): ProjectPolicy => ({ state: "unknown" }))
-      .then(policy => {
-        if (controller.signal.aborted) return;
-        // A failed refresh must not erase the known restriction or stop retries.
-        setRead(previous => policy.state !== "known" && previous?.project === project ? previous : { project, policy });
-      });
-    return () => controller.abort();
-  }, [project, revision]);
+    const policyReader = startLaunchRead<ProjectPolicy | undefined>(async signal => {
+      const response = await fetch(`/api/account-project-bindings?project=${encodeURIComponent(project)}`, { cache: "no-store", signal });
+      return response.ok ? parseProjectPolicy(await response.json()) : undefined;
+    }, (policy: ProjectPolicy = { state: "unknown" }) => {
+      // A failed refresh must not erase the known restriction or stop retries.
+      setRead(previous => policy.state !== "known" && previous?.project === project ? previous : { project, policy });
+    });
+    reader.current = policyReader;
+    return () => {
+      reader.current = null;
+      policyReader.stop();
+    };
+  }, [project]);
 
   const { engine, accounts } = draft;
   if (engine !== "claude" && engine !== "codex") return draft;

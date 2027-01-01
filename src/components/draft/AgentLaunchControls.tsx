@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
+import { startLaunchRead } from "@/components/draft/launchRead";
 import { accountWeeklyLeft, WeeklyMeter, weeklyLeftAria, weeklyLeftHint } from "@/components/accountWeekly";
 import { ultraRowOf, useCodexTierOffer } from "@/components/codexTierOffer";
 import { ReasoningControls, type SpeedChoice } from "@/components/ReasoningControls";
@@ -133,22 +134,16 @@ export function useLaunchAccountCatalog(enabled = true): LaunchAccountCatalog | 
   const [catalog, setCatalog] = useState<LaunchAccountCatalog | null>(null);
   useEffect(() => {
     if (!enabled) return;
-    let latest = 0;
-    const read = () => {
-      const request = ++latest;
-      void fetch("/api/accounts")
-        .then(async (res) => {
-          if (!res.ok) return;
-          const body = await res.json();
-          if (request === latest) setCatalog(launchAccountCatalogOf(body));
-        })
-        .catch(() => {});
-    };
-    read();
-    window.addEventListener(CATALOG_REFRESH_EVENT, read);
+    const reader = startLaunchRead(async signal => {
+      const response = await fetch("/api/accounts", { signal });
+      if (response.ok) return launchAccountCatalogOf(await response.json());
+    }, answer => {
+      if (answer) setCatalog(answer);
+    });
+    window.addEventListener(CATALOG_REFRESH_EVENT, reader.refresh);
     return () => {
-      latest++;
-      window.removeEventListener(CATALOG_REFRESH_EVENT, read);
+      reader.stop();
+      window.removeEventListener(CATALOG_REFRESH_EVENT, reader.refresh);
     };
   }, [enabled]);
   return catalog;

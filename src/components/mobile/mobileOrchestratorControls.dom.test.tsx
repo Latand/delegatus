@@ -4,6 +4,7 @@ import { useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
+import { launchReadClock } from "@/components/draft/launchReads.fixture";
 import { diffTextLines } from "@/components/feed/diff";
 import { translate } from "@/lib/i18n";
 import { emptyStore } from "@/components/runtime/runtimeModel";
@@ -503,42 +504,35 @@ async function openAccountDraft(rotate: boolean) {
 
 for (const rotate of [false, true]) {
   for (const remedy of ["sign in", "add account"]) {
-    test(`open phone ${rotate ? "rotation" : "creation"} recovers on the next interval after ${remedy}`, async () => {
+    test(`open phone ${rotate ? "rotation" : "creation"} recovers with five-second reads after ${remedy}`, async () => {
       const login = remedy === "sign in";
       allowedId = login ? "primary" : "absent";
       const primary = accounts.claude.accounts[0]!;
       primary.authPresent = !login;
-      const interval = window.setInterval;
-      const clear = window.clearInterval;
-      const timers = new Map<number, () => void>();
-      window.setInterval = ((fn: () => void, ms: number) => {
-        if (ms !== 4000) return interval.call(window, fn, ms);
-        const id = -1 - timers.size;
-        timers.set(id, fn);
-        return id;
-      }) as typeof window.setInterval;
-      window.clearInterval = (id) => {
-        if (typeof id === "number" && timers.delete(id)) return;
-        Reflect.apply(clear, window, [id]);
-      };
+      const clock = launchReadClock();
       try {
         const { host, root, files } = await openAccountDraft(rotate);
         if (!rotate) flushSync(() => host.querySelector<HTMLButtonElement>("[data-orchestrator-runs-on-change]")!.click());
         expect(confirmButton(host).disabled).toBe(true);
         expect(!!host.querySelector("[data-seat-account-warning] button")).toBe(login);
-        expect(timers.size).toBe(1);
+        expect(clock.timers.size).toBe(1);
         primary.authPresent = true;
         allowedId = "primary";
-        for (const tick of timers.values()) tick();
+        clock.slow();
+        clock.advance(4000);
+        await settle(root, view(files), 4);
+        clock.advance(4000);
+        await settle(root, view(files), 4);
+        expect(confirmButton(host).disabled).toBe(true);
+        clock.advance(1000);
         await settle(root, view(files), 4);
         expect(host.querySelector("[data-seat-account-warning]")).toBeNull();
         expect(host.querySelector('[data-launch-account][aria-checked="true"]')?.getAttribute("data-launch-account")).toBe("primary");
         expect(confirmButton(host).disabled).toBe(false);
-        expect(timers.size).toBe(0);
+        expect(clock.timers.size).toBe(0);
       } finally {
         primary.authPresent = true;
-        window.setInterval = interval;
-        window.clearInterval = clear;
+        clock.restore();
       }
     });
   }

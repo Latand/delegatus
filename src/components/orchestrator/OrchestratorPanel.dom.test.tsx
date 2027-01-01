@@ -4,6 +4,7 @@ import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
+import { launchReadClock } from "@/components/draft/launchReads.fixture";
 import { diffTextLines } from "@/components/feed/diff";
 import { emptyStore } from "@/components/runtime/runtimeModel";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
@@ -910,6 +911,37 @@ for (const rotate of [false, true]) {
       }
     });
   }
+
+  test(`five-second account reads unblock ${rotate ? "rotation" : "creation"} across timer ticks`, async () => {
+    allowed = ["absent"];
+    const clock = launchReadClock();
+    try {
+      const host = rotate ? await mountLive() : mount();
+      if (rotate) flushSync(() => rotateButton(host).click());
+      await settle();
+      if (!rotate) openRunsOn(host);
+      expect(confirmButton(host).disabled).toBe(true);
+      allowed = ["spare"];
+      clock.slow();
+      clock.advance(4000);
+      await settle();
+      clock.advance(4000);
+      window.dispatchEvent(new Event("focus"));
+      await settle();
+      expect(clock.pending).toHaveLength(2);
+      clock.advance(1000);
+      await settle();
+      expect(chosenAccount(host, "Claude")).toBe("spare");
+      expect(confirmButton(host).disabled).toBe(false);
+      expect(clock.timers.size).toBe(0);
+      expect(clock.pending).toHaveLength(2);
+      clock.advance(5000);
+      await settle();
+      expect(clock.pending).toHaveLength(0);
+    } finally {
+      clock.restore();
+    }
+  });
 
   test(`a failed catalog lets the server select the project account on ${rotate ? "rotation" : "creation"}`, async () => {
     allowed = ["other"];
