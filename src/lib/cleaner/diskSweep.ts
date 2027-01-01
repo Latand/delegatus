@@ -8,7 +8,7 @@ import { projectAliasResolver } from "@/lib/projects/aliases";
 import { scratchRootAdmitted, scratchRootUseCheck, scratchSelectionRefusal } from "@/lib/runtime/attemptScratchLanes";
 import { retentionUnderTest } from "@/lib/retentionTestSafety";
 import { AttemptTempStore, sweepAttemptTemps, type AttemptTempOwner, type AttemptTempSweepOptions } from "@/lib/runtime/attemptTempRetention";
-import { attemptTempAuthority } from "@/lib/runtime/attemptTempProduction";
+import { attemptTempAuthority, writeAttemptTempHolds } from "@/lib/runtime/attemptTempProduction";
 import { attemptProcessReferencesClear, attemptReferencesClear } from "@/lib/runtime/attemptTempFilesystem";
 import { attemptTempConfigParent } from "@/lib/runtime/attemptTempPaths";
 import { attemptTempRemaining } from "@/lib/runtime/attemptTempDeadline";
@@ -176,8 +176,9 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
       cleaner: { idleMs: THREE_HOURS, allowed, journal, onError },
     }) : null;
     for (const row of report?.outcomes ?? []) {
-      if (row.disposition !== "removed") kept.push({ path: row.directory, bytes: row.bytes, reason: row.reason });
+      if (row.disposition !== "removed") kept.push({ path: row.directory, bytes: row.bytes, reason: row.reason, code: row.reasonCode });
     }
+    if (report && mode === "on") writeAttemptTempHolds(store, (ports.now ?? Date.now)());
     kept.unshift(...unreadableHold());
     // A slice can run out of budget before reaching its last item. Resume
     // after the last visited target; a single difficult root cannot starve

@@ -90,7 +90,7 @@ const MINUTE = 60_000, HOUR = 3_600_000;
  * roots that cannot be removed would fill every pass. */
 function retryAfter(code: string): number {
   if (code === "live_reference" || code === "process_scan_unverified" || code.startsWith("reference_") || code === "checkout_unreadable") return 10 * MINUTE;
-  if (code === "keep_marker" || code.startsWith("tree_") || code === "unreadable_subtree" || code === "unremovable_permissions") return 6 * HOUR;
+  if (code === "keep_marker" || code.startsWith("tree_") || code === "unreadable_subtree" || code === "container_owned" || code === "unremovable_permissions") return 6 * HOUR;
   return HOUR;
 }
 
@@ -105,13 +105,14 @@ function describeHold(code: string): string {
     not_directory: "the entry is not a real directory", foreign_owner: "another user owns the root",
     activity_unproven: "the tree walk reached its bound before proving 24 h of inactivity and cannot be saved to resume",
     walk_in_progress: "a tree larger than one pass's window is being walked across passes; the walk resumes where it stopped", unreadable_subtree: "part of the tree cannot be read",
+    container_owned: "a container left another user's data inside, and no attempt recorded the root's release; remove it by hand",
     unremovable_permissions: "part of the tree cannot be removed by this user", journal_unavailable: "the intent could not be journaled",
     changed_before_removal: "the root changed between proof and removal", failed: "removal failed",
   } as Record<string, string>)[code] ?? code.replaceAll("_", " ");
 }
 
 type Walk =
-  | { state: "young" | "mount" | "unreadable" | "idle" | "reset"; newestMs: number; bytes: number; entries: number }
+  | { state: "young" | "mount" | "unreadable" | "idle" | "reset" | "foreign"; newestMs: number; bytes: number; entries: number }
   | { state: "unproven"; newestMs: number; bytes: number; entries: number; cursor: WalkCursor | null };
 
 /** Newest modification time and allocated blocks of one tree, in one bounded,
@@ -166,6 +167,7 @@ async function walkTree(root: string, stat: fs.Stats, cutoff: number, deadline: 
       let entry: fs.Stats;
       try { entry = fs.lstatSync(file); } catch { continue; }
       if (entry.dev !== stat.dev) return { state: "mount", newestMs, bytes, entries };
+      if (entry.uid !== stat.uid) return { state: "foreign", newestMs, bytes, entries };
       newestMs = Math.max(newestMs, entry.mtimeMs);
       if (newestMs > cutoff) return { state: "young", newestMs, bytes, entries };
       if (entry.isDirectory()) pending.push(file);
@@ -198,6 +200,16 @@ async function repairOwnerWriteAccess(tombstone: string) {
   const budget = Math.max(1, Math.floor(attemptTempRemaining(15_000)));
   try { await execFileAsync("find", [tombstone, "-xdev", "-type", "d", "!", "-perm", "-u+rwx", "-exec", "chmod", "u+rwx", "{}", "+"], { timeout: budget, killSignal: "SIGKILL" }); }
   catch { /* A tree that still cannot be removed is kept and reported. */ }
+}
+
+/** Whether another user owns anything in the tree. What `find` could print
+ * stands: a directory it cannot enter is itself printed when it is foreign. */
+async function foreignData(directory: string, uid: number): Promise<boolean> {
+  if (process.platform === "win32") return false;
+  const search = [directory, "-xdev", "!", "-uid", String(uid), "-print"];
+  try { return (await execFileAsync("sh", ["-c", 'find "$@" 2>/dev/null | head -c 1', "sh", ...search],
+    { timeout: Math.max(1, Math.floor(attemptTempRemaining(15_000))), killSignal: "SIGKILL" })).stdout.length > 0; }
+  catch (error) { throw new AttemptTempBudgetDeferred(`owners of the tree are unproven: ${attemptTempFailureDetail(error)}`); }
 }
 
 export type UnregisteredScratchReport = Awaited<ReturnType<typeof sweepUnregisteredScratch>>;
@@ -458,9 +470,10 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
         // including when replaying a tombstone left by an earlier helper.
         const scan = refreshScan();
         const boundaryInventory = new RepositoryLinkInventory({ budgetMs: Math.min(remainingMs(), 30_000) });
-        let referenceHold: string | null = null;
-        if (!attemptProcessScanComplete(scan)) referenceHold = "process_scan_unverified";
-        else {
+        // A tombstone of an earlier release can hold such data as well.
+        let referenceHold: string | null = await foreignData(target, parent.uid) ? "container_owned" : null;
+        if (!referenceHold && !attemptProcessScanComplete(scan)) referenceHold = "process_scan_unverified";
+        if (!referenceHold) {
           try {
             const warmed = await warmCheckoutInventory(scan, boundaryInventory);
             if (warmed.incomplete) referenceHold = "checkout_unreadable";
@@ -611,6 +624,7 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       if (walk.state === "reset") { dropWalk(); cursor = null; walk = await walkOnce(null); }
       if (walk.state !== "unproven") dropWalk();
       if (walk.state === "young") return miss("young", 0, `modified ${new Date(walk.newestMs).toISOString()}, inside the 24 h window`, walk.newestMs + UNREGISTERED_SCRATCH_EXPIRY_MS + 1);
+      if (walk.state === "foreign") return miss("container_owned", walk.bytes);
       if (walk.state === "mount") return miss("mount_boundary", walk.bytes);
       if (walk.state === "unproven") {
         if (!walk.cursor) { dropWalk(); return miss("activity_unproven", walk.bytes); }

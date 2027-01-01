@@ -50,7 +50,9 @@ const remembered = <T>(w: World, read: (ledger: UnregisteredScratchLedger) => T)
 function setTimes(directory: string, at: number) {
   for (const name of fs.readdirSync(directory)) {
     const file = path.join(directory, name);
-    if (fs.lstatSync(file).isDirectory()) setTimes(file, at); else fs.utimesSync(file, at / 1000, at / 1000);
+    // A link keeps the time it was made at, long before the fixture's clock.
+    const stat = fs.lstatSync(file);
+    if (stat.isDirectory()) setTimes(file, at); else if (!stat.isSymbolicLink()) fs.utimesSync(file, at / 1000, at / 1000);
   }
   fs.utimesSync(directory, at / 1000, at / 1000);
 }

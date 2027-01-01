@@ -38,6 +38,9 @@ export type DiskCleanerPass = {
     at: number;
     after: CleanerSpace[];
     removed: Record<DiskCleanerClass, number>;
+    /** What the volumes gained from them, apart from the attributed bytes;
+     * null when a removal had no reading. Older passes have no such field. */
+    freed?: Record<DiskCleanerClass, number | null>;
     /** Removals the journal confirms; passes before this field recorded bytes only. */
     removedCount?: number;
     uncertain: number;

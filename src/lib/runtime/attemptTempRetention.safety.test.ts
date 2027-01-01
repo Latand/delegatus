@@ -171,7 +171,7 @@ test.skipIf(process.platform !== "linux").each(["before-sweep", "reference-await
         fs.mkdirSync(container);
         const directory = path.join(container, "llv-stage-safety");
         fs.renameSync(f.directory, directory);
-        fs.unlinkSync(path.join(directory, ".delegatus-attempt-owner"));
+        for (const name of [".delegatus-attempt-owner", ".delegatus-attempt-binding"]) fs.unlinkSync(path.join(directory, name));
         f.store.register({ directory, pipelineId: f.lane.id, launchId: "retention-launch", retainUntilClose: false, createdAt: NOW - 1000 });
         f.store.measure(directory, 12288);
         fs.mkdirSync(path.dirname(evidence), { recursive: true });
@@ -199,7 +199,7 @@ test.skipIf(process.platform !== "linux")("a stable ancestor alias still admits 
     const f = fixture();
     try {
         f.store.forget(f.directory);
-        fs.unlinkSync(path.join(f.directory, ".delegatus-attempt-owner"));
+        for (const name of [".delegatus-attempt-owner", ".delegatus-attempt-binding"]) fs.unlinkSync(path.join(f.directory, name));
         const alias = path.join(f.parent, "stable-alias"); fs.symlinkSync(f.parent, alias);
         const directory = path.join(alias, path.basename(f.directory));
         f.store.register({ directory, pipelineId: f.lane.id, launchId: "retention-launch", retainUntilClose: false, createdAt: NOW - 1000 });

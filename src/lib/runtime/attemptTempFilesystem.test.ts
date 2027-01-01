@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import { scriptedEngine } from "./attemptContainerOwned.testSupport";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { statePath } from "@/lib/configDir";
@@ -139,6 +140,8 @@ function foreignSubtree(directory: string) {
   cleanups.push(async () => { try { fs.chmodSync(locked, 0o700); } catch { /* Already removed. */ } });
   return locked;
 }
+/** The proof a refused native removal carries into the container. */
+const fallbackProof = async () => ({ protection: { digest: "a".repeat(64) }, idle: { cutoffMs: 0, git: false } });
 const listsAsOwner = process.platform === "win32" || process.getuid?.() === 0;
 
 test.skipIf(listsAsOwner)("a tree with a subtree this user cannot list is measured by what du could read and flagged", async () => {
@@ -342,28 +345,10 @@ test.each([
   const payload = path.join(directory, "payload"), dispatched = path.join(parent, "dispatched");
   fs.writeFileSync(payload, "keep");
   const docker = path.join(bin, "docker");
-  fs.writeFileSync(docker, `#!/bin/sh
-case "$1" in
-  ps|rm) exit 0 ;;
-  image) printf 'fixture-image\\n' ;;
-  run)
-    for arg do
-      case "$arg" in type=bind,source=*,target=/attempt) source=\${arg#type=bind,source=}; source=\${source%,target=/attempt} ;; esac
-    done
-    test -n "$source" || exit 2
-    printf started > "$DOCKER_DISPATCH_MARKER"
-    find "$source" -depth -mindepth 1 -delete
-    printf 'DELEGATUS_RM_CPU:0.25\\n'
-    ;;
-  *) exit 2 ;;
-esac
-`);
-  fs.chmodSync(docker, 0o700);
+  scriptedEngine(docker, { remove: `fs.writeFileSync(${JSON.stringify(dispatched)}, "started"); for (const name of fs.readdirSync(source)) fs.rmSync(source + "/" + name, { recursive: true })` });
   const previousPath = process.env.PATH, previousImage = process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE;
-  const previousMarker = process.env.DOCKER_DISPATCH_MARKER;
   process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ""}`;
   process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE = "fixture-image";
-  process.env.DOCKER_DISPATCH_MARKER = dispatched;
   const nativeRemove = async (_target: string, started: () => void) => {
     if (removalPath === "permission-fallback") throw Object.assign(new Error("permission denied"), { code: "EACCES" });
     started();
@@ -381,7 +366,7 @@ esac
   try {
     let error: unknown;
     try { await removeAttemptTree(directory, directory, guard, removalPath === "namespace-only", dispatchGuard,
-      dispatchGuard, false, undefined, { nativeRemove, accountCpuSeconds: seconds => { childCpu += seconds; } }); }
+      dispatchGuard, false, undefined, { nativeRemove, fallbackProof, accountCpuSeconds: seconds => { childCpu += seconds; } }); }
     catch (caught) { error = caught; }
     if (change === "control") {
       expect(error).toBeUndefined();
@@ -397,8 +382,6 @@ esac
     if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
     if (previousImage === undefined) delete process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE;
     else process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE = previousImage;
-    if (previousMarker === undefined) delete process.env.DOCKER_DISPATCH_MARKER;
-    else process.env.DOCKER_DISPATCH_MARKER = previousMarker;
   }
 });
 
@@ -407,37 +390,25 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("native pe
   fs.mkdirSync(directory); fs.mkdirSync(bin);
   const locked = path.join(directory, "locked"); fs.mkdirSync(locked); fs.writeFileSync(path.join(locked, "payload"), "remove me"); fs.chmodSync(locked, 0o500);
   const sourceFile = path.join(parent, "docker-source");
-  fs.writeFileSync(path.join(bin, "docker"), `#!/bin/sh
-case "$1" in
-  ps|rm) exit 0 ;;
-  run)
-    for arg do
-      case "$arg" in type=bind,source=*,target=/attempt) source=\${arg#type=bind,source=}; source=\${source%,target=/attempt} ;; esac
-    done
-    test -n "$source" || exit 2
-    printf '%s\\n' "$source" >> "$DOCKER_SOURCE_LOG"
-    find "$source" -type d -exec chmod u+rwx {} +
-    find "$source" -depth -mindepth 1 -delete || exit
-    printf 'DELEGATUS_RM_CPU:0.125\\n'
-    ;;
-  *) exit 2 ;;
-esac
-`, { mode: 0o700 });
+  scriptedEngine(path.join(bin, "docker"), { remove: `fs.appendFileSync(${JSON.stringify(sourceFile)}, source + "\\n");
+    const grant = file => { if (!fs.lstatSync(file).isDirectory()) return; fs.chmodSync(file, 0o700); for (const name of fs.readdirSync(file)) grant(file + "/" + name); };
+    grant(source); for (const name of fs.readdirSync(source)) fs.rmSync(source + "/" + name, { recursive: true })` });
   const previous = { PATH: process.env.PATH, image: process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE,
-    source: process.env.DOCKER_SOURCE_LOG, state: process.env.LLV_STATE_DIR };
+    state: process.env.LLV_STATE_DIR };
   process.env.PATH = `${bin}${path.delimiter}${previous.PATH ?? ""}`;
   process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE = "fixture-image";
-  process.env.DOCKER_SOURCE_LOG = sourceFile;
   process.env.LLV_STATE_DIR = path.join(parent, "state");
   try {
-    await removeAttemptTree(directory, directory, async () => true, false, () => true, () => true);
+    // Without a fresh proof the refused tree stays, whole and under its own name.
+    await expect(removeAttemptTree(directory, directory, async () => true, false, () => true, () => true)).rejects.toThrow("no fresh proof");
+    expect(fs.existsSync(path.join(locked, "payload"))).toBeTrue(); expect(fs.existsSync(sourceFile)).toBeFalse();
+    await removeAttemptTree(directory, directory, async () => true, false, () => true, () => true, false, undefined, { fallbackProof });
     expect(fs.existsSync(directory)).toBeFalse();
     expect(fs.readFileSync(sourceFile, "utf8").trim()).toBe(directory);
     expect(fs.readdirSync(parent).filter(name => name.startsWith(".delegatus-trash-claim-"))).toEqual([]);
   } finally {
     if (previous.PATH === undefined) delete process.env.PATH; else process.env.PATH = previous.PATH;
     if (previous.image === undefined) delete process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE; else process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE = previous.image;
-    if (previous.source === undefined) delete process.env.DOCKER_SOURCE_LOG; else process.env.DOCKER_SOURCE_LOG = previous.source;
     if (previous.state === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous.state;
   }
 });
@@ -452,28 +423,12 @@ test.each([
   fs.writeFileSync(path.join(directory, "payload"), "keep");
   const originalIdentity = fs.lstatSync(directory), identity = `${originalIdentity.dev}:${originalIdentity.ino}`;
   const docker = path.join(bin, "docker"), completion = path.join(parent, "docker-complete");
-  fs.writeFileSync(docker, `#!/bin/sh
-case "$1" in
-  ps|rm) exit 0 ;;
-  run)
-    for arg do
-      case "$arg" in type=bind,source=*,target=/attempt) source=\${arg#type=bind,source=}; source=\${source%,target=/attempt} ;; esac
-    done
-    test -n "$source" || exit 2
-    find "$source" -depth -mindepth 1 -delete || exit
-    if test "$FINAL_RMDIR_CHANGE" = root-replaced; then mv "$source" "$source-original"; mkdir "$source"; printf replacement > "$source/payload"; fi
-    printf done > "$FINAL_RMDIR_COMPLETE"
-    ;;
-  *) exit 2 ;;
-esac
-`);
-  fs.chmodSync(docker, 0o700);
-  const previous = { PATH: process.env.PATH, image: process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE,
-    change: process.env.FINAL_RMDIR_CHANGE, complete: process.env.FINAL_RMDIR_COMPLETE };
+  scriptedEngine(docker, { remove: `for (const name of fs.readdirSync(source)) fs.rmSync(source + "/" + name, { recursive: true });
+    if (${change === "root-replaced"}) { fs.renameSync(source, source + "-original"); fs.mkdirSync(source); fs.writeFileSync(source + "/payload", "replacement"); }
+    fs.writeFileSync(${JSON.stringify(completion)}, "done")` });
+  const previous = { PATH: process.env.PATH, image: process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE };
   process.env.PATH = `${bin}${path.delimiter}${previous.PATH ?? ""}`;
   process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE = "fixture-image";
-  process.env.FINAL_RMDIR_CHANGE = change;
-  process.env.FINAL_RMDIR_COMPLETE = completion;
   const nativeRemove = async (_target: string, started: () => void) => {
     if (pathKind === "permission-fallback") throw Object.assign(new Error("permission denied"), { code: "EACCES" });
     started();
@@ -482,7 +437,7 @@ esac
   try {
     let error: unknown;
     try { await removeAttemptTree(directory, directory, async () => true, pathKind === "namespace-only", dispatchGuard,
-      dispatchGuard, false, undefined, { nativeRemove }); }
+      dispatchGuard, false, undefined, { nativeRemove, fallbackProof }); }
     catch (caught) { error = caught; }
     if (change === "control") {
       expect(error).toBeUndefined();
@@ -502,8 +457,6 @@ esac
   } finally {
     if (previous.PATH === undefined) delete process.env.PATH; else process.env.PATH = previous.PATH;
     if (previous.image === undefined) delete process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE; else process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE = previous.image;
-    if (previous.change === undefined) delete process.env.FINAL_RMDIR_CHANGE; else process.env.FINAL_RMDIR_CHANGE = previous.change;
-    if (previous.complete === undefined) delete process.env.FINAL_RMDIR_COMPLETE; else process.env.FINAL_RMDIR_COMPLETE = previous.complete;
   }
 });
 

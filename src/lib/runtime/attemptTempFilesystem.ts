@@ -1,38 +1,19 @@
 import { removeDarwinScratch } from "./attemptDarwinRemoval";
-import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow } from "./attemptTempDeadline";
+import { attemptTempRemaining, checkAttemptTempDeadline } from "./attemptTempDeadline";
+import { attemptTempUtilityImage, cleanupScript, cleanupUnavailable, ownedCleanupContainer, privilegedCleanupUnavailable, run, runCleanupContainer,
+  type CleanupOperation, type NamespaceIdle } from "./attemptCleanupContainer";
 import { removeTreeWithinAttemptBudget, restoreAttemptTempClaim } from "./attemptTempRemoval";
 import fs from "node:fs";
-import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { measureTempBytes, processPathWithinLimits, resolvePhysicalPath, type ProcessScan, isUvCacheMarker } from "@/lib/tempSweep";
 import { reportMediaIndex } from "@/lib/reportMedia/lookup";
 import { recordedRootHeld } from "@/lib/recordedChecks/store";
-import { AttemptTempBudgetDeferred, attemptTempFailureDetail, namespaceHeld, namespaceHold } from "./attemptTempDiagnostics";
+import { AttemptTempBudgetDeferred, attemptTempFailureDetail, namespaceHeld, namespaceHold, namespaceHoldDetail } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
 import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 
-const exec = promisify(execFile);
 const inside = (file: string, root: string) => file === root || file.startsWith(root + path.sep);
-const run = async (command: string, args: string[], timeout = 15_000) => {
-  checkAttemptTempDeadline();
-  try {
-    const result = await exec(command, args, { timeout: Math.max(1, Math.floor(attemptTempRemaining(timeout))),
-      killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8" });
-    if (attemptTempRemaining() <= 0) throw Object.assign(new AttemptTempBudgetDeferred("tick deadline exhausted; retry next tick"),
-      { stdout: result.stdout });
-    return result;
-  } catch (error) {
-    const stopped = error as { killed?: boolean; signal?: string; code?: unknown };
-    if (attemptTempRemaining() <= 0 && !(error instanceof AttemptTempBudgetDeferred)
-      && (stopped.killed && stopped.signal === "SIGKILL" && stopped.code == null))
-      throw Object.assign(new AttemptTempBudgetDeferred("tick deadline exhausted; retry next tick"),
-        { cause: error, stdout: (error as { stdout?: unknown }).stdout });
-    throw error;
-  }
-};
 /** `mount` marks a directory on another device. The walk never enters it, so
  * its own timestamps say nothing about the checkout; its identity does: an
  * unmount or a new mount there changes the device and uncovers other entries. */
@@ -969,6 +950,14 @@ export type ContainerMount = { source: string; destination: string | null };
  * the inventory could not be read whole, which proves nothing. Without a
  * container runtime there is nothing to hold. */
 export async function readContainerMounts(remaining?: () => number): Promise<ContainerMount[] | null> {
+  // A container can end between the listing and the question about it, our own
+  // among them. What is gone holds nothing; the whole list is read again.
+  for (let attempt = 1; ; attempt++) {
+    try { return await listContainerMounts(remaining); }
+    catch (error) { if (attempt === 3 || !/no such (?:object|container)/i.test(attemptTempFailureDetail(error))) throw error; }
+  }
+}
+async function listContainerMounts(remaining?: () => number): Promise<ContainerMount[] | null> {
   let active: string[];
   try { active = (await run("docker", ["ps", "-q"], remaining?.())).stdout.trim().split(/\s+/).filter(Boolean); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
@@ -984,6 +973,7 @@ export async function readContainerMounts(remaining?: () => number): Promise<Con
     for (const id of ids) {
       const matches = containers.filter(container => typeof container?.Id === "string" && container.Id.startsWith(id));
       if (matches.length !== 1 || !Array.isArray(matches[0].Mounts)) return null;
+      if (ownedCleanupContainer(matches[0].Id)) continue;
       for (const mount of matches[0].Mounts as { Type?: string; Source?: string; Destination?: string }[]) {
         if (mount.Type === "tmpfs") continue;
         if (typeof mount.Source !== "string" || !path.isAbsolute(mount.Source)) return null;
@@ -1059,36 +1049,6 @@ function markerHolds(file: string, directory: string, original: string): boolean
   catch { return true; }
 }
 
-// Same bounded classifier inside the narrowly mounted cleanup namespace.
-// find supplies file names as argv, so whitespace and newlines stay literal.
-const containerClassifier = `
-  for file do
-    test "$(basename "$file")" != .delegatus-keep || { echo DELEGATUS_HOLD:keep_marker >&2; exit 75; }
-    test -f "$file" && test ! -L "$file" || exit 75
-    size=$(stat -c %s "$file") || exit
-    test "$size" -le 4096 || exit 75
-    if test "$(basename "$file")" = .git && test "$size" = 0; then
-      printf '%s\\n' "$(dirname "$file")" | grep -Eq '/sdists-v[0-9]+(/|$)' && continue
-    fi
-    value=$(cat "$file") || exit
-    case "$file" in */worktrees/*/gitdir) target=$value;;
-      *) case "$value" in "gitdir: "*) target=\${value#gitdir: };; *) exit 75;; esac;; esac
-    case "$target" in "$ORIGINAL"/*) target=/attempt\${target#"$ORIGINAL"};;
-      /*) ;; *) target=$(dirname "$file")/$target;; esac
-    case "$target" in /attempt/*) ;; *) exit 75;; esac
-    test -e "$target" || exit 75
-    target=$(readlink -f "$target") || exit 75
-    case "$target" in /attempt/*) ;; *) exit 75;; esac
-  done`;
-const utilityImages = ["busybox:*", "alpine:*", "debian:*", "ubuntu:*", "postgres:*", "redis:*"];
-export async function attemptTempUtilityImage(remaining?: () => number): Promise<string> {
-  if (process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE) return process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE;
-  for (const pattern of utilityImages) {
-    const found = (await run("docker", ["image", "ls", "--filter", `reference=${pattern}`, "--format", "{{.ID}}"], remaining?.())).stdout.trim().split(/\s+/)[0];
-    if (found) return found;
-  }
-  throw new Error("no installed container cleanup utility image");
-}
 /** The files of an attempt root that the evidence ledger links, relative to
  * it: pictures a stage report, a bridge report or a task named by their path
  * in the root (the report picture index). A root that recorded-check custody
@@ -1111,42 +1071,13 @@ export function ledgerLinkedEvidence(original: string): string[] {
   }
   return [...linked];
 }
-/** Consumes the linked paths the command passes first: `linked` is 1 when any
- * of them exists in the mounted tree. */
-const linkedEvidence = 'count=$1; shift; linked=0; while test "$count" -gt 0; do '
-  + 'if test -e "/attempt/$1" || test -L "/attempt/$1"; then linked=1; fi; shift; count=$((count - 1)); done; ';
-const noEvidence = 'test "$linked" = 0 || exit 75; ';
-/** The cleanup container cannot run at all: no docker, no installed utility
- * image, or a refusal by the daemon or the image (exit 125 to 127). Retrying
- * does not help; the sweep holds the root for the operator. */
-export const PRIVILEGED_CLEANUP_UNAVAILABLE = "privileged cleanup unavailable";
-const unavailable = (detail: string) => new Error(`${PRIVILEGED_CLEANUP_UNAVAILABLE}: ${detail}`);
-export const privilegedCleanupUnavailable = (error: unknown) => String((error as Error)?.message ?? error).includes(PRIVILEGED_CLEANUP_UNAVAILABLE);
-
-// The same utility computes and verifies this digest. Include sub-second
-// directory timestamps, modes and identities without parsing file names.
-// Each command writes separately so a failed find/stat/sort cannot be hidden
-// by a successful last command in a pipeline.
-const NAMESPACE_DIRECTORY_LIMIT = 100_000;
-const namespaceSnapshot = "find /attempt -xdev -type d -exec stat -c '%d:%i:%f:%y:%z' {} + > /tmp/directories || exit; "
-  + `test "$(wc -l < /tmp/directories)" -le ${NAMESPACE_DIRECTORY_LIMIT} || refuse namespace_directory_limit; `
-  + 'LC_ALL=C sort /tmp/directories > /tmp/sorted || exit; '
-  + 'sha256sum /tmp/sorted > /tmp/digest || exit; read digest rest < /tmp/digest; ';
+export { attemptTempUtilityImage, privilegedCleanupUnavailable, PRIVILEGED_CLEANUP_UNAVAILABLE } from "./attemptCleanupContainer";
 export type AttemptNamespaceProtection = { digest: string };
-/** Freshness of data only the namespace can read: nothing in it changed at or
- * after `cutoffMs`. `git` also holds a bare repository, as the Cleaner's own
- * walk does for what this user can read. */
-type NamespaceIdle = { cutoffMs: number; git: boolean };
-const namespaceIdleProof = ({ cutoffMs, git }: NamespaceIdle) => {
-  const cutoff = Math.floor(cutoffMs / 1000);
-  return `{ find /attempt -xdev -mindepth 1 -exec stat -c '%Y %Z %h %F' {} + || echo unread; } | awk '$1=="unread"{bad=1} `
-    + `$1>=${cutoff} || $2>=${cutoff} && ($4=="directory" || $3==1 && $4=="regular"){recent=1} END{exit bad ? 1 : recent ? 3 : 0}'; `
-    + 'case $? in 0) ;; 3) refuse recently_touched ;; *) exit 1 ;; esac; '
-    + (git ? `find /attempt -xdev -type d -name objects -exec sh -c 'for file do for name in HEAD config refs; do `
-      + `test ! -e "\${file%/*}/$name" || exit 1; done; done' sh {} + || refuse git_boundary; ` : "");
-};
 type NamespaceBudget = { idle?: NamespaceIdle; budgetMs?: number; bytes?: number; recordedOnly?: boolean; expectedIdentity?: string; accountCpuSeconds?: (seconds: number) => void; beforeRemoval?: () => void };
 type AttemptRemovalSettings = NamespaceBudget & {
+  /** The full proof a refused native removal needs before the container may
+   * take over. A caller that gives none keeps the tree. */
+  fallbackProof?: () => Promise<{ protection: AttemptNamespaceProtection; idle: NamespaceIdle }>;
   closedRoot?: boolean;
   /** Called when native deletion starts or the cleanup namespace reaches its delete command. */
   mutationStarted?: () => void;
@@ -1164,7 +1095,7 @@ function namespaceTimeout(settings: NamespaceBudget): number {
   return Math.max(0, Math.min(30_000, settings.budgetMs ?? 30_000, sized));
 }
 
-async function containerCommand(directory: string, operation: "inspect" | "remove" | "measure" | "evidence" | "snapshot", original = directory,
+async function containerCommand(directory: string, operation: CleanupOperation, original = directory,
   guard?: () => Promise<boolean>, requireNoEvidence = false, dispatchGuard?: () => boolean,
   settings: NamespaceBudget = {}, protection?: AttemptNamespaceProtection, mutationStarted?: () => void): Promise<{ identity: string; stdout: string }> {
   // A measurement has no trustworthy size yet: use the remaining maximum.
@@ -1174,117 +1105,68 @@ async function containerCommand(directory: string, operation: "inspect" | "remov
     if (ms <= 0) throw new AttemptTempBudgetDeferred("attempt namespace time budget exhausted");
     return ms;
   };
-  const initial = fs.lstatSync(directory);
-  if (!initial.isDirectory() || initial.isSymbolicLink()) throw new Error("attempt namespace root changed");
-  const identity = `${initial.dev}:${initial.ino}`;
+  const read = () => {
+    const stat = fs.lstatSync(directory);
+    return stat.isDirectory() && !stat.isSymbolicLink() ? `${stat.dev}:${stat.ino}` : null;
+  };
+  const identity = read();
+  if (!identity) throw new Error("attempt namespace root changed");
   // Running containers may hold files through mount aliases that an ordinary
   // proc observer cannot read. Never stop or exec into one for reclamation.
-  let image: string, mounted: string | null;
-  try {
-    mounted = await containerReferenceHold([directory, original], remaining);
+  const clear = async () => {
+    const mounted = await containerReferenceHold([directory, original], remaining);
     if (mounted) throw namespaceHeld(mounted);
-    image = await attemptTempUtilityImage(remaining);
-  }
+  };
+  let image: string;
+  try { await clear(); image = await attemptTempUtilityImage(remaining); }
   catch (error) {
     if (error instanceof AttemptTempBudgetDeferred) throw error;
-    throw unavailable(attemptTempFailureDetail(error));
+    throw cleanupUnavailable(attemptTempFailureDetail(error));
   }
-  if (!/^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/.test(image) || directory.includes(",")) throw unavailable("invalid container cleanup input");
-  const inspection = 'export ORIGINAL=$1; shift; find /attempt -xdev "$@" -print > /tmp/markers || exit; '
-    + 'test "$(wc -l < /tmp/markers)" -le 10000 || exit 75; '
-    + `find /attempt -xdev "$@" -exec /bin/sh -c ${"'" + containerClassifier.replaceAll("'", "'\\''") + "'"} sh {} + || exit; `;
-  const body = operation === "snapshot" ? namespaceSnapshot + 'printf "%s\\n" "$digest"'
-    : operation === "measure" ? 'exec du -skx /attempt'
-    : operation === "evidence" ? noEvidence
-      : inspection + (requireNoEvidence ? noEvidence : "")
-        + (settings.idle ? namespaceIdleProof(settings.idle) : "")
-        // `times` is the shell's own; `time` is a program Debian images lack.
-        + (operation === "remove" ? 'printf "%s\\n" "DELEGATUS_REMOVAL_STARTED"; find /attempt -xdev -depth -mindepth 1 -delete; status=$?; times > /tmp/usage; '
-          + 'awk \'NR==2{for(i=1;i<=2;i++){split($i,t,"m");c+=t[1]*60+t[2]}}END{printf "DELEGATUS_RM_CPU:%.3f\\n",c}\' /tmp/usage; exit "$status"' : 'exit 0');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/.test(image)) throw cleanupUnavailable("invalid container cleanup input");
   if (protection && !/^[a-f0-9]{64}$/.test(protection.digest)) throw new Error("invalid attempt namespace snapshot");
-  const verify = protection ? namespaceSnapshot + `test "$digest" = '${protection.digest}' || exit 75; ` : "";
-  const script = 'refuse() { echo "DELEGATUS_HOLD:$1" >&2; exit 75; }; identity=$1; shift; test "$(stat -c %d:%i /attempt)" = "$identity" || exit 75; ' + linkedEvidence + verify + body;
-  if (guard && !await guard()) throw new Error("attempt authority changed before namespace removal");
-  // Read after the guard's awaits, so a picture named meanwhile still counts.
-  const linked = operation === "evidence" || requireNoEvidence ? ledgerLinkedEvidence(original) : [];
-  const final = fs.lstatSync(directory);
-  if (!final.isDirectory() || final.isSymbolicLink() || `${final.dev}:${final.ino}` !== identity)
-    throw new Error("attempt identity changed before namespace dispatch");
-  if (operation === "remove" && dispatchGuard && !dispatchGuard())
-    throw new Error("attempt temp deferred: authority changed before namespace removal");
-  // Only this owned tree is writable. No pull, network, socket, privileged
-  // mode or host namespace is granted to the cleanup container.
-  const cleanupReserveMs = 1000;
-  const timeout = remaining();
-  if (timeout <= cleanupReserveMs + 250)
-    throw new AttemptTempBudgetDeferred("tick deadline leaves no bounded namespace cleanup window");
-  const name = `delegatus-attempt-${randomUUID()}`;
-  // Docker's daemon can start work after its client was killed. Translate the
-  // remaining monotonic window to the Linux boot clock shared by the mount
-  // namespace, then sample that clock AGAIN inside the container. Reserve the
-  // timeout kill grace and the coarse /proc/uptime sampling interval too.
-  const uptime = Number(fs.readFileSync("/proc/uptime", "utf8").split(" ")[0]) * 1000;
-  if (!Number.isFinite(uptime)) throw new Error("namespace boot clock unavailable");
-  const cutoff = Math.floor(uptime + remaining() - cleanupReserveMs - 250);
-  const deadlineScript = 'cutoff=$1; shift; '
-    + `seconds=$(awk -v cutoff="$cutoff" '{ ms=cutoff-$1*1000; if(ms<=0) exit 75; printf "%.3f", ms/1000 }' /proc/uptime) `
-    + '|| { echo DELEGATUS_DEADLINE_EXHAUSTED >&2; exit 75; }; '
-    + 'exec timeout -k 0.2s "$seconds" /bin/sh "$@"';
-  let result: { stdout: string };
-  let failure: unknown;
-  const commandTimeout = Math.max(1, remaining() - cleanupReserveMs);
-  const commandCutoff = sweepMonotonicNow() + commandTimeout;
-  // Record the baseline and durable intent before the destructive command.
-  // The bind mount pins the admitted directory inode for the container even
-  // if its source pathname is replaced after dispatch.
-  if (operation === "remove") settings.beforeRemoval?.();
-  try {
-    result = await run("docker", ["run", "--rm", "--name", name, "--pull=never", "--network=none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-    "--cap-drop=ALL", "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER", "--security-opt=no-new-privileges", "--pids-limit=32", "--memory=128m", "--cpus=1", "--user=0",
-      "--mount", `type=bind,source=${directory},target=/attempt${operation !== "remove" ? ",readonly" : ""}`,
-      "--entrypoint", "/bin/sh", image, "-c", deadlineScript, "sh", String(cutoff), "-c", script, "sh", identity,
-      String(linked.length), ...linked, original, ...markers], commandTimeout);
-  } catch (error) {
-    const stopped = error as { code?: unknown; killed?: boolean; signal?: string };
-    const code = stopped.code;
-    const ownedTimeout = stopped.killed && stopped.signal === "SIGKILL" && stopped.code == null && sweepMonotonicNow() >= commandCutoff;
-    failure = error instanceof AttemptTempBudgetDeferred ? error
-      : ownedTimeout || Number(code) === 124
-        || String((error as { stderr?: unknown }).stderr ?? "").includes("DELEGATUS_DEADLINE_EXHAUSTED")
-        ? Object.assign(new AttemptTempBudgetDeferred("namespace tick deadline exhausted; retry next tick"), { cause: error }) : error;
-  }
-  // The name exists before dispatch, so cleanup does not depend on receiving
-  // a CID file or command output. The inner absolute cutoff also fences a
-  // daemon that receives a delayed run request after this cleanup request.
-  try { await run("docker", ["rm", "--force", name], Math.min(750, remaining())); }
-  catch (cleanupError) {
-    if (cleanupError instanceof AttemptTempBudgetDeferred && (!failure || failure instanceof AttemptTempBudgetDeferred)) throw cleanupError;
-    if (!/no such container/i.test(attemptTempFailureDetail(cleanupError)))
-      throw new Error(`owned cleanup container removal failed: ${attemptTempFailureDetail(cleanupError)}`, { cause: failure ?? cleanupError });
-  }
-  if (failure) {
-    const output = String((failure as { stdout?: unknown }).stdout ?? "");
-    const held = /DELEGATUS_HOLD:([a-z_]+)/.exec(String((failure as { stderr?: unknown }).stderr ?? ""))?.[1];
-    if (held && !output.includes("DELEGATUS_REMOVAL_STARTED")) throw namespaceHeld(held);
-    if (operation === "remove" && !(Number((failure as { code?: unknown }).code) === 75
-      && !output.includes("DELEGATUS_REMOVAL_STARTED"))) mutationStarted?.();
-    if (failure instanceof AttemptTempBudgetDeferred) throw failure;
-    const code = (failure as NodeJS.ErrnoException & { code?: unknown }).code;
-    if (code === "ENOENT" || [125, 126, 127].includes(Number(code))) throw unavailable(attemptTempFailureDetail(failure));
-    throw new Error(attemptTempFailureDetail(failure), { cause: failure });
-  }
-  if (operation === "remove" && result!.stdout.includes("DELEGATUS_REMOVAL_STARTED")) mutationStarted?.();
-  const cpu = /DELEGATUS_RM_CPU:([0-9.]+)/.exec(result!.stdout)?.[1];
+  const linked = () => operation === "evidence" || requireNoEvidence ? ledgerLinkedEvidence(original) : [];
+  const named = linked();
+  const admit = () => {
+    if (read() !== identity) throw new Error("attempt identity changed before namespace dispatch");
+    if (dispatchGuard && !dispatchGuard()) throw new Error("attempt temp deferred: authority changed before namespace removal");
+  };
+  const stdout = await runCleanupContainer({ directory, original, identity, operation, image, linked: named, remaining, mutationStarted,
+    script: cleanupScript(operation, { idle: settings.idle, digest: protection?.digest, noEvidence: requireNoEvidence }),
+    authorize: async () => { if (guard && !await guard()) throw new Error("attempt authority changed before namespace removal"); },
+    dispatch: async () => {
+      await clear();
+      return () => {
+        // A picture named since the container started counts too.
+        if (linked().join("\0") !== named.join("\0")) throw namespaceHeld("linked_evidence_hold");
+        settings.beforeRemoval?.();
+        admit();
+      };
+    } });
+  const cpu = /DELEGATUS_RM_CPU:([0-9.]+)/.exec(stdout)?.[1];
   if (cpu) settings.accountCpuSeconds?.(Number(cpu));
-  return { identity, stdout: result!.stdout };
+  return { identity, stdout: stdout.replace(/^DELEGATUS_[^\n]*\n/gm, "") };
 }
 
+/** The last step of a container removal. The parent is pinned before the final
+ * guard, so neither a swapped ancestor nor a rebound name can aim this rmdir
+ * at another directory. */
 function removeEmptyNamespaceRoot(directory: string, identity: string, postDeleteGuard?: () => boolean) {
-  const current = fs.lstatSync(directory, { throwIfNoEntry: false });
-  if (!current?.isDirectory() || current.isSymbolicLink() || `${current.dev}:${current.ino}` !== identity)
-    throw new Error("attempt identity changed before namespace rmdir");
-  if (postDeleteGuard && !postDeleteGuard()) throw new Error("attempt temp deferred: authority changed before namespace rmdir");
-  fs.rmdirSync(directory);
+  const pin = process.platform === "linux" ? fs.openSync(path.dirname(directory), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY) : undefined;
+  try {
+    const pinned = pin === undefined ? directory : path.join("/proc/self/fd", String(pin), path.basename(directory));
+    const check = () => {
+      for (const file of [directory, pinned]) {
+        const current = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (!current?.isDirectory() || current.isSymbolicLink() || `${current.dev}:${current.ino}` !== identity)
+          throw new Error("attempt identity changed before namespace rmdir");
+      }
+    };
+    check();
+    if (postDeleteGuard && !postDeleteGuard()) throw new Error("attempt temp deferred: authority changed before namespace rmdir");
+    check();
+    fs.rmdirSync(pinned);
+  } finally { if (pin !== undefined) fs.closeSync(pin); }
 }
 
 /** Native find streams an arbitrarily large owned tree; the owned worker and
@@ -1294,7 +1176,7 @@ export async function inspectAttemptTree(directory: string, original = directory
   return await attemptTreeHold(directory, original, settings) === null;
 }
 
-export async function attemptTreeHold(directory: string, original = directory, settings: NamespaceBudget = {}) {
+export async function attemptTreeHold(directory: string, original = directory, settings: NamespaceBudget & { onHold?: (detail: string) => void } = {}) {
   const markerCode = (file: string) => path.basename(file) === ".delegatus-keep" ? "keep_marker" : "git_boundary";
   if (process.platform === "win32") {
     const pending = [directory]; let found = 0;
@@ -1315,7 +1197,7 @@ export async function attemptTreeHold(directory: string, original = directory, s
     const found = (await run("find", [directory, "-xdev", ...markers, "-print0"], Math.max(1, Math.min(15_000, Math.floor(attemptTempRemaining(until - performance.now())))))).stdout.split("\0").filter(Boolean);
     if (found.length > MARKER_LIMIT) return "protection_marker_limit";
     const held = found.find(file => markerHolds(file, directory, original));
-    if (held) return markerCode(held);
+    if (held) { settings.onHold?.(`at ${path.relative(directory, held)}`); return markerCode(held); }
     if (!settings.idle) return null;
   }
   catch (error) {
@@ -1325,6 +1207,7 @@ export async function attemptTreeHold(directory: string, original = directory, s
     { ...settings, budgetMs: attemptTempRemaining(until - performance.now()) }); return null; }
   catch (error) {
     const held = namespaceHold(String(error));
+    settings.onHold?.(held ? namespaceHoldDetail(String(error)) : attemptTempFailureDetail(error));
     if (held) return held;
     if (error instanceof AttemptTempBudgetDeferred || settings.idle && privilegedCleanupUnavailable(error)) throw error;
     return "namespace_tree_hold";
@@ -1379,7 +1262,10 @@ export function closedAttemptProtection(directory: string): AttemptProtection {
  * in-place rewrites even when expired evidence is deliberately discarded. Native metadata is checked synchronously
  * after awaited observations. Opaque descendants also require their digest
  * to be checked inside the removal namespace. Never follow links. */
-export async function snapshotAttemptProtection(directory: string, budgetMs = 30_000, namespaceRemoval = false, bytes?: number, original = directory):
+export async function snapshotAttemptProtection(directory: string, budgetMs = 30_000, namespaceRemoval = false, bytes?: number, original = directory,
+  /** `admit` is asked before the cleanup container starts; its throw keeps the
+   * tree. `always` takes the digest of a tree this user can read as well. */
+  namespaceProof: { admit?: () => void; always?: boolean } = {}):
   Promise<AttemptProtection> {
   const { AttemptProtectionInventory } = await import("./attemptProtectionInventory");
   const until = performance.now() + attemptTempRemaining(Math.max(0, Math.min(30_000, budgetMs)));
@@ -1428,8 +1314,6 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
       let readable = false, occupied = false;
       const foreign = process.platform === "linux" && stat.uid !== BigInt(process.getuid!());
       try {
-        // Another user's listable directory without search permission hides its entries.
-        if (foreign) fs.accessSync(current, fs.constants.X_OK);
         entries = fs.opendirSync(current);
         for (let entry; (entry = entries.readSync());) {
           budget();
@@ -1445,10 +1329,12 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
         }
         // Some runtimes open the directory on the first read. Only a completed
         // iteration proves this directory can also be watched from the host.
-        // One this user cannot empty needs the namespace; knowing it here keeps
-        // native removal from deleting half of the tree before it is refused.
-        if (foreign && occupied) fs.accessSync(current, fs.constants.W_OK);
-        readable = true;
+        // A directory another user filled needs the namespace whatever its mode
+        // says: modes do not show a sticky bit's refusal, and only the namespace
+        // proves how old such data is. Knowing it here keeps native removal from
+        // deleting half of the tree before it is refused.
+        readable = !foreign || !occupied;
+        inaccessible ||= !readable;
       } catch (error) {
         if (process.platform !== "linux" || !["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
         inaccessible = true;
@@ -1491,8 +1377,9 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
     throw error;
   } finally { inventory?.close(); }
   let namespace: AttemptNamespaceProtection | undefined;
-  if (inaccessible) {
-    const result = await containerCommand(directory, "snapshot", directory, undefined, false, undefined,
+  if (inaccessible || namespaceProof.always) {
+    namespaceProof.admit?.();
+    const result = await containerCommand(directory, "snapshot", original, undefined, false, undefined,
       { budgetMs: attemptTempRemaining(until - performance.now()), bytes });
     const digest = result.stdout.trim();
     if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("invalid attempt namespace protection reply");
@@ -1734,8 +1621,10 @@ export async function removeAttemptTree(directory: string, original = directory,
             throw new Error("attempt removal claim identity unavailable; payload retained");
           restoreAttemptTempClaim(claimedDirectory, directory, claimedIdentity);
         }
-        const { identity } = await containerCommand(directory, "remove", original, guard, !discardExpiredEvidence, dispatchGuard, settings, protection,
-          () => { mutationStarted = true; settings.mutationStarted?.(); });
+        if (!settings.fallbackProof) throw new Error("no fresh proof for the cleanup container; payload retained");
+        const fresh = await settings.fallbackProof();
+        const { identity } = await containerCommand(directory, "remove", original, guard, !discardExpiredEvidence, dispatchGuard,
+          { ...settings, idle: fresh.idle }, fresh.protection, () => { mutationStarted = true; settings.mutationStarted?.(); });
         removeEmptyNamespaceRoot(directory, identity, postDeleteGuard);
       } catch (fallbackError) {
         if (fallbackError instanceof AttemptTempBudgetDeferred) throw fallbackError;

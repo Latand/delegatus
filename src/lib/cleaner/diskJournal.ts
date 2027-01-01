@@ -11,12 +11,14 @@ import { STATE_LOCK_WAIT_MS } from "@/lib/state/lockWait";
 
 export const DISK_CLEANER_CLASSES = ["attempt-temp", "release", "evidence"] as const;
 export type DiskCleanerClass = typeof DISK_CLEANER_CLASSES[number];
-export type CleanerHold = { path: string; bytes: number; reason: string };
+export type CleanerHold = { path: string; bytes: number; reason: string; code?: string };
 export type CleanerErrorDetail = { path?: string; reason: string };
 export type CleanerSlice = { kept: CleanerHold[]; errors: number; errorDetails?: CleanerErrorDetail[] };
 type CleanerErrorRecord = CleanerErrorDetail & { number: number; operation: string };
 export type CleanerErrorFallback = CleanerErrorRecord & { writeError: string };
-export type CleanerJournal = (phase: "intent" | "removed" | "refused", directory: string, bytes: number, proof: string) => void;
+export type CleanerJournal = (phase: "intent" | "removed" | "refused", directory: string, bytes: number, proof: string,
+  /** What the volume gained, apart from the attributed `bytes`; null when unread. */
+  freedBytes?: number | null) => void;
 export type CleanerAuditBinding = { passId: string; proof: string; bytes?: number };
 
 export function isCleanerAuditBinding(value: unknown): value is CleanerAuditBinding {
@@ -43,10 +45,10 @@ const ERROR_LINE_PREFIX = "\t";
  * completion stays visible as uncertain, including after a process exit. */
 export function cleanerJournal(id: string, kind: DiskCleanerClass): CleanerJournal {
   const file = cleanerJournalFile(id);
-  return (phase, directory, bytes, proof) => {
+  return (phase, directory, bytes, proof, freedBytes) => {
     const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW);
     try {
-      const row = Buffer.from(`\n${JSON.stringify({ phase, path: directory, bytes, class: kind, proof, at: new Date().toISOString() })}\n`);
+      const row = Buffer.from(`\n${JSON.stringify({ phase, path: directory, bytes, class: kind, proof, ...(freedBytes !== undefined ? { freedBytes } : {}), at: new Date().toISOString() })}\n`);
       if (fs.writeSync(fd, row) !== row.length) throw new Error("short Cleaner audit write");
       fs.fsyncSync(fd);
     } finally { fs.closeSync(fd); }
@@ -90,6 +92,8 @@ async function* journalChunks(file: FileHandle) {
 
 export async function readCleanerJournal(id: string, created = true) {
   const removed: Record<DiskCleanerClass, number> = { "attempt-temp": 0, release: 0, evidence: 0 };
+  // Null once a removal of the class has no reading: a sum would read as zero.
+  const freed: Record<DiskCleanerClass, number | null> = { "attempt-temp": 0, release: 0, evidence: 0 };
   const pending = new Set<string>(), errorNumbers = new Set<number>();
   const journalIssues: string[] = [];
   let removedCount = 0, lastErrorNumber = 0, lineNumber = 0;
@@ -119,7 +123,11 @@ export async function readCleanerJournal(id: string, created = true) {
               || !Number.isFinite(row.bytes) || row.bytes < 0 || typeof row.proof !== "string") throw new Error("invalid removal record");
             const key = JSON.stringify([kind, row.path]);
             if (row.phase === "intent") pending.add(key);
-            else if (row.phase === "removed" && pending.delete(key)) { removed[kind] += row.bytes; removedCount++; }
+            else if (row.phase === "removed" && pending.delete(key)) {
+              removed[kind] += row.bytes; removedCount++;
+              const gained = row.freedBytes;
+              freed[kind] = freed[kind] === null || !Number.isFinite(gained) || gained < 0 ? null : freed[kind]! + gained;
+            }
             else if (row.phase === "refused" && pending.delete(key)) continue;
             else throw new Error("unbound removal record");
           } catch (error) { journalIssues.push(`Read journal line ${lineNumber}: ${cleanerErrorReason(error)}`); }
@@ -130,7 +138,7 @@ export async function readCleanerJournal(id: string, created = true) {
     journalReadFailed = true;
     journalIssues.push(`Read pass journal: ${cleanerErrorReason(error)}`);
   }
-  return { removed, removedCount, uncertain: pending.size, errorNumbers, lastErrorNumber, journalIssues, journalReadFailed };
+  return { removed, freed, removedCount, uncertain: pending.size, errorNumbers, lastErrorNumber, journalIssues, journalReadFailed };
 }
 
 export function cleanerJournalDiagnostics(journal: Awaited<ReturnType<typeof readCleanerJournal>>,

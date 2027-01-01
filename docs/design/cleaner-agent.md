@@ -32,7 +32,9 @@ three classes:
   The owner's canonical project must match the pass at selection and at
   dispatch. For a registered launch, the minute worker schedules scratch
   retirement 15 minutes after the lane's last confirmed terminal event, even
-  if the host never released it. For settled producers, an absent checkout
+  if the host never released it. That grace covers what this user owns: data a
+  container left as another user goes only from a root whose attempt recorded
+  its release (section 7). For settled producers, an absent checkout
   elsewhere cannot block every root. Its absence is rechecked at dispatch.
   Unreadable checkouts and existing links still hold scratch. The worker keeps
   the separate attempt schedule for open lanes
@@ -504,12 +506,34 @@ as `container-unavailable` with its owner uid, mode and readable size, the way #
 `root_blocked`. The operator runs no sudo; the cleaner never pulls an image.
 
 Since #4985 every scratch pass takes a tree with another user's data straight to that
-container. A directory this user cannot read no longer ends the pass's own idle check:
-the container proves that nothing inside changed for three hours, with the tree proof and
-again before the first deletion. Its refusals name their cause (`keep_marker`,
-`recently_touched`, `git_boundary`, `namespace_directory_limit`, `container_mount_reference`),
-a root held for the operator says what to start or install, and a failed container removal
-waits before the next attempt. The script uses only tools a Debian image has.
+container (`src/lib/runtime/attemptCleanupContainer.ts`), whatever the modes of its
+directories say, so native removal never deletes half of one. Before that the pass asks for:
+
+- a recorded release. The grace for a lost release callback covers only what this user owns.
+- proof that this installation created the root for this launch:
+  `.delegatus-attempt-binding`, a link to nowhere whose text names both, written beside the
+  owner marker at registration. A root older than that link counts by its
+  place in this installation's own `scratch`. A binding of another installation or launch holds every root, whoever owns its data.
+- three hours without a change, on every visit. The quarantine journal carries that time, and a
+  replay asks for it even when an older journal does not.
+
+The container is created and started by ID. A removal reaches its deletion through a handoff:
+the container starts, proves the tree and waits; the host repeats every proof of its own;
+the container proves the tree again, the host reads mounts, processes and its ledger a last
+time, and only then does it send the word. A slow engine therefore
+spends no authority, and a container that never got the word cannot have deleted anything, so
+the original goes back to its name. The tree is mounted writable without the mounts below it,
+and a second time read-only with them, which refuses a mount that only the daemon sees. Reading
+containers get `DAC_READ_SEARCH` alone. Every proof counts its own output against the entries
+`find` named, because BusyBox reports only the last batch of `-exec … {} +`. A refused native
+removal hands over only with a fresh proof of the same kind.
+
+A kept root has its reason and what a person can do about it in `attempt-temp-holds.json`,
+which lists every kept root of the ledger, the ones past a report's bounded lists included.
+What the container refuses waits half an hour in every pass. The bytes a volume gained
+(`freedBytes`) stand beside the bytes attributed to a root and are null when they could not
+be read. A root the ledger does not know is kept as `container_owned` as soon as anything in
+it belongs to another user.
 
 ## 8. Role, tools and sandbox
 

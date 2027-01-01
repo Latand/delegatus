@@ -11,7 +11,7 @@ import type { DiskCleanerClass } from "./diskJournal";
 const ORDINARY_JOURNAL = /^ordinary-(\d{4}-\d{2}-\d{2})\.ndjson$/;
 export const ORDINARY_JOURNAL_RETENTION_MS = 30 * 86_400_000;
 /** Why a root qualified or was kept, how old it was and what ended the visit. */
-export type OrdinaryJournalDetail = { reason?: string; ageMs?: number; kind?: string; scope?: string; trigger?: string | null; code?: string; identity?: string };
+export type OrdinaryJournalDetail = { reason?: string; ageMs?: number; kind?: string; scope?: string; trigger?: string | null; code?: string; identity?: string; freedBytes?: number | null };
 /** `skipped` names a root that was examined and kept; it is written once per
  * root and reason, never once per tick. */
 export type OrdinaryJournalPhase = "intent" | "removed" | "refused" | "skipped";
