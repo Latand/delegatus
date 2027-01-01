@@ -9,7 +9,7 @@ import { gunzipSync } from "node:zlib";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import type WebSocket from "ws";
-import { HostedCloudError, HostedSignedOut, HostedSubmitterUnknown, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRateLimit, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
+import { HostedCloudError, HostedSignedOut, HostedSubmitterUnknown, HostedHeadChanged, HostedTurnNotTerminal, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRateLimit, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
   type HostedCloudFailure } from "./cloudHostedErrors";
 import { confirmedSignIns, signInMemory, type SignInMemory } from "./cloudSignIns";
 import { codexAccountBinary } from "@/lib/accounts/codexAppServer";
@@ -601,7 +601,8 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
     }),
     readFinalMessage: input => using(input, async (client, auth) => {
       const { threadId, turn, model, environment } = await status(client, input);
-      requireCloud(turn.status === "completed" && turn.error == null, "turn is not completed");
+      if (turn.status !== "failed" && turn.status !== "interrupted" && !(turn.status === "completed" && turn.error == null)) throw new HostedTurnNotTerminal();
+      requireCloud(turn.status === "completed", "turn is not completed");
       // The thread record answers without the hosted container; only this head
       // check needs it. A container the provider reports offline cannot have
       // moved the head, so the message is still read from the record.
@@ -680,7 +681,7 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
     // The patch is compressed in the container: each read costs a round trip.
     readDiff: input => using(input, async (client, auth, _scope, progress) => {
       const { turn, environment } = await status(client, input);
-      requireCloud(turn.status === "completed" && turn.error == null || turn.status === "failed" || turn.status === "interrupted", "turn is not completed");
+      if (turn.status !== "failed" && turn.status !== "interrupted" && !(turn.status === "completed" && turn.error == null)) throw new HostedTurnNotTerminal();
       const snapshot = `delegatus-review-${input.thread!.turnId}.patch`;
       const script = `import gzip,hashlib,json,pathlib,subprocess
 def verify_head():

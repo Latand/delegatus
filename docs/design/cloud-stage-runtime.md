@@ -225,7 +225,8 @@ To continue from partial work instead, the seat can publish a commit explicitly.
    - A task on the runtime that owns it: run `retry-stage` first, with the lane
      worktree on that head, so the original task is collected. When it cannot be
      collected any more, give it up with `override-stage` to another runtime and
-     then `retry-stage`.
+     then `retry-stage`, or, for a finished Codex Cloud turn with no saved diff,
+     with `resolve-decision`, which starts the next attempt itself (see "Leaving cloud custody").
    - A task whose stage was moved to another runtime: `retry-stage` now abandons
      the task, ignores its result and starts a new attempt there. To collect it,
      return the stage to its original runtime with `override-stage` first.
@@ -494,3 +495,52 @@ old task as abandoned (`cloud.submissionAbandoned`, shown as `custodyReleased`
 in the stage read) and starts attempt N+1 on the stage's current runtime. The
 remote task is never polled again and its result is ignored. Without an
 override, `retry-stage` keeps collecting from the original task.
+
+**Giving up an uncollectable Codex Cloud task on its own runtime (#5666).** A
+writer's task whose turn has ended but whose diff can no longer be collected
+would otherwise be reattached by every `retry-stage`, so an edit to the stage
+never runs. `resolve-decision` gives it up when all of these hold:
+
+- the lane is parked (`needs_decision`) on the attempt that owns the task, and
+  the stage still names Codex Cloud;
+- the last observation says the turn ended, and no later one says it is pending;
+- no verified diff is saved on the record or kept on this machine;
+- no incomplete legacy record may already be applied to the worktree;
+- the export ended without a diff (`cloud.save.ended`: the container stayed
+  offline, the export was refused five times or the reviewed head moved);
+- no remote action or publication is pending, and the lane still owns its
+  delivery branch;
+- no collection is running, here or in another process.
+
+The creator, the project's current seat or the operator, with a proven identity,
+sends the reason in `answer` with `expectedStageId`, `expectedAttempt`,
+`expectedRevision` and a `clientRequestId`. One write records the reason, sets
+`cloud.submissionAbandoned` on attempt N and reserves attempt N+1 from the
+current stage definition. No second request is needed. A `retry-stage` sent
+before the release can arrive after attempt N+1 has parked, so from then on a
+retry that would start more work on that stage needs `expectedStageId` and
+`expectedAttempt` supplied by the caller; the MCP `stageId` shorthand does not
+fill the attempt in there. Re-collecting a held task needs neither. A repeated
+decision with a different `repeatReason` is refused. The old attempt keeps its task, stored result
+and export error, and nothing it produces is applied. A repeated request with
+the same `clientRequestId` answers from the record.
+
+A turn still running, an export still being retried, an unknown submission and
+a read-only task stay held. `override-stage` to another runtime followed by
+`retry-stage` remains the way to give those up where `retry-stage` allows it,
+and it loses the changes of the old task.
+
+A collection read that finds the turn running again, or cannot tell that it
+ended, takes back the earlier terminal answer and counts as no export refusal.
+While a finished turn's export is outstanding, leave the lane parked: the
+background watcher either saves the diff or ends the export. It reads a task for
+24 hours past its deadline; after that, `retry-stage` renews the collection of
+the same task, with no new submission. A `retry-stage`
+keeps the export's refusal count. An outage never ends an export. The collector
+and the release share a per-lane kernel lock (`cloud-collect.lock` in the lane's
+artifacts), so an MCP action cannot release a task the Viewer is reading.
+
+A held attempt is also named where the difference matters: a refused
+`resolve-decision` says what `retry-stage` does with it, and the receipt of an
+`override-stage` that keeps Codex Cloud says the held attempt will not run the
+edit.

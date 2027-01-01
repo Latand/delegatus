@@ -22,12 +22,12 @@ import { cloudAccountVersion, recordCloudEnvironmentConnectFailure, cloudEnviron
 import { CLAUDE_SUBMISSION_FORMAT, CLOUD_LIMIT_REFUSAL, CLOUD_STAGE_TIMEOUT_MS, cloudObserveRetryDelay, cloudTurnLimitMinutes, validCloudLimitMinutes, CLOUD_POLL_MAX_MS, CLOUD_SAVE_MAX_MS, CLOUD_SAVE_OFFLINE_LIMIT, CLOUD_SAVE_WINDOW_MS, cloudEngine, cloudLabel, cloudPollDelay, cloudSaveDelay, hasCloudDiff, cloudWaitLimit, isCloudRuntime, type CloudRuntime, type CloudTaskAccess, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, validCloudTaskReference, validCloudThreadReference, type CloudStageClient, type CloudStageAttempt, type CloudStageSubmitInput } from "./cloudStage";
 import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
-import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout } from "./cloudHostedErrors";
+import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedTurnNotTerminal, HostedSessionTimeout } from "./cloudHostedErrors";
 import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
 import { syncCloudTaskStart } from "./cloudTaskStart";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
-import { continuationPublicationUnsettled, continuesFailedHead, failedStageContinuationAttempt, headContinuationsOf, ownsCloudExecution, terminalCloudResultRejected, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
+import { continuationPublicationUnsettled, continuesFailedHead, failedStageContinuationAttempt, headContinuationsOf, ownsCloudExecution, stageReleasedCloudTask, terminalCloudResultRejected, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
 import { laneCheckoutPresent, restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
 import { ensureStagePullRequest, inspectPullRequestText, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
@@ -6770,14 +6770,17 @@ function cloudCustodyPublicationRefusal(pipeline: Pipeline): string | null {
   // retry-stage abandons a known task on any other runtime, an unknown submission only on local.
   const moved = taskId ? (stage.runtime ?? "local") !== runtime : stage.runtime === "local";
   const target = isCloudRuntime(stage.runtime) ? cloudLabel(stage.runtime) : "the local runtime";
+  const releasable = !!uncollectableCloudDiff(stage, attempt);
   if (uncollectable) return `${held}, and retry-stage cannot collect it: ${uncollectable}. ${
     moved ? `To give the ${work} up, run retry-stage: it starts a new attempt on ${target}`
+      : releasable ? "To give the task up, send resolve-decision with the reason in answer; it starts a new attempt"
       : taskId ? "To give the task up, move the stage to another runtime with override-stage, then run retry-stage"
         : "resolve-decision gives the submission up"}`;
   const onHead = `the lane worktree must sit on ${headSha} for that, so keep the new commit on another branch until then`;
   if (moved) return `${held}, and the stage has moved to ${target}: retry-stage would now give the ${work} up, ignore its result and start a new attempt on ${target}. To collect it, first return the stage to ${label} with override-stage, then run retry-stage; ${onHead}`;
   return `${held}; publishing another head would leave its result impossible to collect. Run retry-stage first, so the original task is collected; ${onHead}${
-    taskId ? "" : ". If the outcome stays unknown, resolve-decision gives the submission up"}`;
+    taskId ? releasable ? ". Its export ended without a saved diff; if it cannot be collected, resolve-decision with a reason gives the task up and starts a new attempt" : ""
+      : ". If the outcome stays unknown, resolve-decision gives the submission up"}`;
 }
 
 const READ_ONLY_HEAD_WAY = "This stage is read-only and settles only on the accepted head, so a commit made on top of it cannot be published for a retry. Move the lane worktree back to the accepted head before retrying, and make the change in a read-write stage.";
@@ -12889,6 +12892,61 @@ function cloudDiffRefusal(cloud: CloudStageAttempt): string | null {
   return null;
 }
 
+/** The Codex Cloud record of an attempt that still owns its remote execution. */
+function heldCodexCloud(stage: PipelineStage, attempt: PipelineStageAttempt): CloudStageAttempt | null {
+  return attempt.cloud && attemptCloudRuntime(stage, attempt) === "codex-cloud" && ownsCloudExecution(attempt) ? attempt.cloud : null;
+}
+
+/** An incomplete legacy record that may already sit in the lane worktree. */
+function uncertainCloudApplication(cloud: CloudStageAttempt): boolean {
+  return cloud.patch?.source === "provider-record" && !!(cloud.patch.applying || cloud.patch.applied);
+}
+
+/** Why the diff of a finished Codex Cloud turn can no longer be collected, or
+ * null while it still may be. Only a task in this state can be given up without
+ * moving the stage to another runtime. It needs affirmative terminal evidence
+ * with no pending observation: an unfinished, unknown, possibly applied or
+ * still exporting turn answers null and stays held. */
+function uncollectableCloudDiff(stage: PipelineStage, attempt: PipelineStageAttempt): string | null {
+  const cloud = heldCodexCloud(stage, attempt);
+  if (!cloud?.taskId || !savesCloudDiff(stage, attempt) || hasCloudDiff(cloud)) return null;
+  if (!cloud.observed || cloud.observed.state === "pending" || uncertainCloudApplication(cloud)) return null;
+  return cloud.save?.ended ?? (cloud.save?.headChanged ? cloudDiffRefusal(cloud) : null);
+}
+
+/** The background watcher no longer reads this task; only a retry does. */
+function cloudWatchExpired(cloud: CloudStageAttempt, now: string): boolean {
+  return unixMs(now) > unixMs(cloud.deadlineAt) + CLOUD_SAVE_WINDOW_MS;
+}
+
+/** What retry-stage does with a held Codex Cloud attempt, said the same way by
+ * the decision refusal and by the receipt of a stage edit. */
+function heldCodexRetryMeaning(stage: PipelineStage, attempt: PipelineStageAttempt, now: string): string | null {
+  const cloud = heldCodexCloud(stage, attempt);
+  if (!cloud) return null;
+  if (!cloud.taskId) return "retry-stage refuses this attempt on every runtime: no task id was recorded, so the outcome of its Codex Cloud submission is unknown";
+  const held = `Codex Cloud task ${cloud.taskId} of attempt ${attempt.n}`;
+  const runtime = stage.runtime ?? "local";
+  if (runtime !== "codex-cloud") return `retry-stage on the ${runtime} runtime gives ${held} up, ignores its result and starts a new attempt`;
+  const moveAway = "override-stage to another runtime and then retry-stage gives it up, which ignores its result and loses any change not saved here";
+  if (uncertainCloudApplication(cloud)) {
+    return `retry-stage refuses to collect ${held}: its incomplete provider record may already be applied, so reconcile the lane worktree by hand. After that, ${moveAway}`;
+  }
+  if (uncollectableCloudDiff(stage, attempt)) {
+    return `${cloudDiffRefusal(cloud) ? "retry-stage refuses to collect" : "retry-stage only tries to collect"} ${held}, which finished without a saved diff, and starts no new attempt. To give that task up, send resolve-decision with the reason in answer: it ignores the task's result, so its changes are lost, and starts a new attempt from the current stage definition`;
+  }
+  const moved = cloudDiffRefusal(cloud);
+  if (moved) return `retry-stage refuses to collect ${held}: ${moved}. To give it up, ${moveAway}`;
+  const collects = `retry-stage collects the result of ${held} again; it starts no new attempt and sends no new submission`;
+  if (savesCloudDiff(stage, attempt) && !hasCloudDiff(cloud) && cloudWatchExpired(cloud, now)) {
+    return `${collects}. The background watcher has stopped reading this task, so run retry-stage to renew its collection; leaving the lane parked changes nothing. To give it up instead, ${moveAway}`;
+  }
+  if (savesCloudDiff(stage, attempt) && !hasCloudDiff(cloud) && cloud.observed && cloud.observed.state !== "pending") {
+    return `${collects}. Its diff export has not ended (${cloud.save?.refusals ?? 0} of ${CLOUD_SAVE_REFUSAL_LIMIT} refusals): leave the lane parked and the background watcher either saves the diff or ends the export, after which resolve-decision can give the task up. To give up sooner, ${moveAway}`;
+  }
+  return `${collects}. To give it up instead, ${moveAway}`;
+}
+
 /** The attempt still owns this task: the same receipt at the same head, neither
  * given up nor closed. A pause or a park keeps custody. */
 function cloudTaskCustody(lane: Pipeline | null, stageId: string, n: number, cloud: CloudStageAttempt): PipelineStageAttempt | null {
@@ -12954,6 +13012,23 @@ async function recordCloudTurnEnd(pipelineId: string, stageId: string, n: number
     held.observed = structuredClone(observed);
     return true;
   }) === true;
+}
+
+/** Collection and release exclude each other across processes (the Viewer's
+ * controller and an MCP action). The kernel drops the lock with its process, so
+ * a restart never leaves it held. Null while another holder has it. */
+async function acquireCloudCollectLock(pipelineId: string): Promise<number | null> {
+  const lock = path.join(pipelineArtifactsDir(pipelineId), "cloud-collect.lock");
+  fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
+  return acquirePublicationFileLock(lock);
+}
+
+/** Runs one collection pass under that lock, or not at all this time. */
+async function whileCollecting(pipelineId: string, ports: PipelinePorts, collect: () => Promise<void>): Promise<void> {
+  const descriptor = await acquireCloudCollectLock(pipelineId);
+  if (descriptor === null) { ports.scheduleTick?.(1_000); return; }
+  try { await collect(); }
+  finally { releasePublicationFileLock(descriptor); }
 }
 
 function cloudDiffJournal(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, cloud: CloudStageAttempt) {
@@ -13041,6 +13116,7 @@ function unsavedCloudDiff(taskId: string, error: unknown): Error {
 function failedCloudSave(previous: CloudStageAttempt["save"], error: unknown, taskId: string, now: number,
   completed = previous?.completed): NonNullable<CloudStageAttempt["save"]> {
   const failures = (previous?.failures ?? 0) + 1;
+  if (error instanceof HostedTurnNotTerminal) return contradictedCloudSave(previous, failures, new Date(now + cloudSaveDelay(failures)).toISOString());
   const offline = error instanceof HostedEnvironmentOffline ? (previous?.offline ?? 0) + 1 : 0;
   const outage = error instanceof HostedSessionTimeout || error instanceof HostedCloudError && error.category === "unavailable"
     || error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError;
@@ -13048,8 +13124,19 @@ function failedCloudSave(previous: CloudStageAttempt["save"], error: unknown, ta
   return { failures, nextAt: new Date(now + cloudSaveDelay(failures)).toISOString(), ...(completed ? { completed } : {}),
     ...(offline ? { offline } : {}), ...(refusals ? { refusals } : {}),
     ...(error instanceof HostedHeadChanged ? { headChanged: true as const } : {}),
-    ...(error instanceof HostedHeadChanged || offline >= CLOUD_SAVE_OFFLINE_LIMIT || refusals >= 5
+    ...(error instanceof HostedHeadChanged || offline >= CLOUD_SAVE_OFFLINE_LIMIT || refusals >= CLOUD_SAVE_REFUSAL_LIMIT
       ? { ended: hardenedRedact(unsavedCloudDiff(taskId, error).message).slice(0, 2000) } : {}) };
+}
+
+const CLOUD_SAVE_REFUSAL_LIMIT = 5;
+
+/** What an export count keeps once a later read contradicts the finished turn:
+ * the earlier refusals, held below the limit so that only a fresh refusal can
+ * end the export. A moved head is a fact about the checkout and stays. */
+function contradictedCloudSave(previous: CloudStageAttempt["save"], failures: number, nextAt: string): NonNullable<CloudStageAttempt["save"]> {
+  const refusals = Math.min(previous?.refusals ?? 0, CLOUD_SAVE_REFUSAL_LIMIT - 1);
+  return { failures, nextAt, ...(refusals ? { refusals } : {}),
+    ...(previous?.headChanged ? { headChanged: true as const, ...(previous.ended ? { ended: previous.ended } : {}) } : {}) };
 }
 
 const CLOUD_SAVING_DETAIL = "Codex Cloud turn finished; saving its diff";
@@ -13063,9 +13150,9 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
   if (stage?.kind !== "run" || !attempt || !cloud?.taskId || hasCloudDiff(cloud) || cloudDiffRefusal(cloud) || cloud.save?.ended || !ports.cloudClient
     || !savesCloudDiff(stage, attempt) || !cloudTaskCustody(pipeline, stage.id, attempt.n, cloud)) return;
   const now = unixMs(ports.now());
-  if (cloud.save && now < unixMs(cloud.save.nextAt) || now > unixMs(cloud.deadlineAt) + CLOUD_SAVE_WINDOW_MS) return;
+  if (cloud.save && now < unixMs(cloud.save.nextAt) || cloudWatchExpired(cloud, ports.now())) return;
   const held = structuredClone(cloud), id = pipeline.id;
-  startPipelineControllerJob(id, async () => {
+  startPipelineControllerJob(id, () => whileCollecting(id, ports, async () => {
     await phaseDone;
     if (!cloudTaskCustody(pipelineRecordReader(id).read(), stage.id, attempt.n, held)) return;
     const abort = new AbortController();
@@ -13098,12 +13185,12 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
       const failure = abort.signal.aborted ? new HostedCloudError("Codex Cloud operation timed out", "unavailable") : error;
       await updateCloudTask(id, stage.id, attempt.n, held, current => {
         if (hasCloudDiff(current)) return false;
-        current.observed = held.observed;
+        current.observed = failure instanceof HostedTurnNotTerminal ? { state: "pending", at: ports.now() } : held.observed;
         current.save = failedCloudSave(current.save, failure, held.taskId!, unixMs(ports.now()));
         return true;
       });
     } finally { clearTimeout(timer); }
-  }, async () => controllerPipelineVersionNow(id), "cloud-export");
+  }), async () => controllerPipelineVersionNow(id), "cloud-export");
 }
 
 /** Applies the task rule to the cloud attempt at the cursor and to those the
@@ -13145,7 +13232,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     return !!lane && lane.cursor?.stageId === stageId && current?.n === n && !current.historical
       && cloudExecutionFence(lane, stageId) === authority && JSON.stringify(current.cloud) === JSON.stringify(original);
   };
-  return startPipelineControllerJob(id, async (_wait, takeExportSlot) => {
+  const run = async (takeExportSlot: () => boolean) => {
     await phaseDone;
     let expected = original;
     const checkpoint = async (next: CloudStageAttempt, accountId?: string, receiptOnly = false): Promise<boolean> =>
@@ -13498,6 +13585,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
             unsaved = error;
             cloud.save = failedCloudSave(cloud.save, error, cloud.taskId!, unixMs(ports.now()), observed.state === "completed" ? true : undefined);
           }
+          if (unsaved instanceof HostedTurnNotTerminal) throw unsaved;
           if (cloud.save?.headChanged) throw unsavedCloudDiff(cloud.taskId!, unsaved);
           timer = setTimeout(() => abort.abort(), 30_000);
           assertCurrent();
@@ -13569,6 +13657,14 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       if (runtime === "codex-cloud" && error instanceof CloudSubmissionNotStartedError && error.environmentFailure) {
         await recordConnectFailure?.(error.environmentFailure);
       }
+      // A read that contradicts the finished turn takes back what this pass
+      // concluded from it, including an export refusal counted on the way.
+      if (error instanceof HostedTurnNotTerminal) {
+        cloud.observed = { state: "pending", at: ports.now() };
+        if (!original.result) delete cloud.result;
+        if (original.save) cloud.save = contradictedCloudSave(original.save, original.save.failures, original.save.nextAt);
+        else delete cloud.save;
+      }
       const detail = error instanceof Error ? error.message : `${label} operation failed`;
       const unavailable = error instanceof HostedCloudError && error.category !== "invalid";
       if (!cloud.taskId) cloud.submissionUnresolved = recovering || !!cloud.claudeSubmission?.sessionId || submissionDispatched
@@ -13609,7 +13705,9 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         error: unreconciled ? "Claude Cloud submission could not be reconciled within its bound; outcome remains unknown. Use resolve-decision with a reason or override-stage runtime=local then retry-stage"
           : abort.signal.aborted ? `${label} operation timed out` : hardenedRedact(detail).slice(0, 2000) });
     } finally { clearTimeout(timer); }
-  }, async () => controllerPipelineVersionNow(id));
+  };
+  return startPipelineControllerJob(id, (_wait, takeExportSlot) => runtime === "codex-cloud" && original.taskId
+    ? whileCollecting(id, ports, () => run(takeExportSlot)) : run(takeExportSlot), async () => controllerPipelineVersionNow(id));
 }
 
 function unresolvedClaudeSubmission(stage: PipelineStage, attempt: PipelineStageAttempt): boolean {
@@ -20618,6 +20716,8 @@ export type PipelinePatchResult = Omit<PipelineMutationResult, "code" | "field">
   /** The journal entry an accepted graph edit wrote (graph slice 1). */
   graphEdit?: PipelineGraphEdit;
   decisionAnswer?: PipelineDecisionAnswer;
+  /** The action committed its own write; the caller does not repeat it. */
+  persisted?: true;
   /** The grant an accepted or replayed continue-review holds (#1938). */
   reviewContinuation?: PipelineReviewGrant;
   /** The acceptance an accepted or replayed accept-head holds (#2187). */
@@ -20760,7 +20860,9 @@ async function releaseParkedProviderHost(
 /** Accepting an answer reserves work. Publication continuations first verify
     that the old producer has finished its repair turn. */
 /** What can move the stage a refused decision named. */
-function decisionRefusalHint(pipeline: Pipeline, stage: PipelineStage | null, attempt: PipelineStageAttempt | null): string {
+function decisionRefusalHint(pipeline: Pipeline, stage: PipelineStage | null, attempt: PipelineStageAttempt | null, now: string): string {
+  const held = pipeline.state === "needs_decision" && stage && attempt ? heldCodexRetryMeaning(stage, attempt, now) : null;
+  if (held) return held;
   if (pipeline.state === "needs_decision" && stage) return `retry-stage starts a fresh attempt of stage ${stage.id}`;
   if (pipeline.state === "running" && attempt?.conversationId) return `stage ${stage!.id} is ${attempt.state}, so send its conversation ${attempt.conversationId} a message instead`;
   return `the pipeline is ${pipeline.state} and asks for no decision`;
@@ -20817,11 +20919,93 @@ async function answerParkedAttempt(pipeline: Pipeline, stage: PipelineStage, att
   return { pipeline, decisionAnswer: decision, replayed: false };
 }
 
+/** Why the lane may not give a held task up right now: an admitted action or a
+ * publication is still to settle, or the lane no longer owns its delivery. */
+function cloudReleaseCustodyRefusal(pipeline: Pipeline): string | null {
+  if (pipeline.remoteAction?.state === "pending") return `an accepted ${pipeline.remoteAction.action} is still pending; read the lane again once it settles`;
+  if (pipeline.publicationAdmission?.state === "pending" || pipeline.delivery?.operation?.state === "pending"
+    || pipeline.delivery?.operation?.state === "running") return "a publication of the lane is still settling; read the lane again";
+  const delivery = pipeline.delivery;
+  if (!delivery?.active || delivery.publish !== "enabled" || delivery.disposition !== "owner" || delivery.ownerId !== pipeline.id) {
+    return "the lane no longer owns its delivery branch, so it keeps the task and cannot start another attempt";
+  }
+  return null;
+}
+
+/** The explicit, reasoned release of a finished Codex Cloud task whose diff can
+ * no longer be collected. One guarded write records the reason, fences the old
+ * attempt and reserves the next one from the current stage definition, so no
+ * second request is needed and none sent earlier can start paid work. Anything
+ * outstanding, unknown or collectable is refused and changes nothing. */
+async function releaseUncollectableCloudTask(
+  pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, req: PatchPipelineRequest,
+  actor: PauseResumeActor, expectedRevision: string, ports: PipelinePorts, persist: () => Promise<void>,
+  callerProven: boolean, checkout?: ContinuationCheckout,
+): Promise<PipelinePatchResult> {
+  const cloud = attempt.cloud!;
+  const refuse = (why: string): PipelinePatchResult => ({ status: 409,
+    error: `resolve-decision cannot answer stage ${stage.id}'s held Codex Cloud ${cloud.taskId ? "task" : "submission"}: ${why}` });
+  if (!callerProven) return { status: 403, error: "giving up a Codex Cloud task requires a proven lane owner: the creator conversation, the project's current seat or a direct user action" };
+  if ((stage.runtime ?? "local") !== "codex-cloud" || !uncollectableCloudDiff(stage, attempt)) return refuse(heldCodexRetryMeaning(stage, attempt, ports.now())!);
+  const budgetRefusal = terminalBudgetDecisionRefusal(attempt, true);
+  if (budgetRefusal) return budgetRefusal;
+  const continuationRefusal = continuationRetryRefusal(pipeline, checkout);
+  if (continuationRefusal) return continuationRefusal;
+  const custody = cloudReleaseCustodyRefusal(pipeline);
+  if (custody) return refuse(custody);
+  if (pipeline.runs.some(run => run.attempts.some(item => item.activation))) return refuse("the original stage activation is still reconciling");
+  const survivor = pipelineSurvivorRefusal(pipeline);
+  if (survivor) return survivor;
+  const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList());
+  if (elsewhere) return elsewhere;
+  const settling = "its collection is still settling; read the lane again";
+  if (pipelineControllerJobLanes().includes(pipeline.id)) return refuse(settling);
+  const lock = await acquireCloudCollectLock(pipeline.id);
+  if (lock === null) return refuse(settling);
+  try {
+    // A verified export a restart or a busy store left behind is still a result.
+    try {
+      if (await cloudDiffJournal(pipeline, stage, attempt, cloud).read()) {
+        return refuse(cloudDiffRefusal(cloud)
+          ? `a verified diff of the turn is kept on this machine but retry-stage cannot apply it (${cloudDiffRefusal(cloud)}); reconcile it by hand from the lane's artifacts. override-stage to another runtime and then retry-stage gives the task up after that`
+          : "a verified diff of the turn is already kept on this machine, and retry-stage collects it without the container");
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code && code !== "ENOENT") return refuse(`its kept diff could not be read (${code}); repeat once it can be read`);
+      // A damaged receipt is never promoted, so it holds nothing to keep.
+    }
+    // The read yielded: the seat may have rotated meanwhile.
+    const revoked = decisionAnswerActorRefusal(pipeline, actor, req.clientRequestId);
+    if (revoked) return revoked;
+    const at = ports.now();
+    const decision: PipelineDecisionAnswer = {
+      clientRequestId: req.clientRequestId!, expectedRevision, stageId: stage.id, attempt: attempt.n,
+      nextAttempt: runFor(pipeline, stage.id)!.attempts.length + 1,
+      question: pipeline.stateDetail ?? attempt.error ?? "Codex Cloud diff could not be collected",
+      answer: req.answer!, actor: structuredClone(actor), at,
+      releasedCloudTask: { repeatReason: req.repeatReason ?? "unknown" },
+    };
+    cloud.submissionAbandoned = { at, reason: req.answer! };
+    resetStageForRetry(pipeline, stage);
+    pipeline.cursor!.admittedAt = at;
+    recordHandLaunch(pipeline, actor, at);
+    const next = (await newAttempt(pipeline, stage, at, req.repeatReason ?? "unknown"))!;
+    next.decisionAnswerId = decision.clientRequestId;
+    pipeline.decisionAnswers = [...(pipeline.decisionAnswers ?? []), decision];
+    // Committed while the lock is held, so no collector reads the old custody.
+    await persist();
+    requestPipelineTick();
+    return { pipeline, decisionAnswer: decision, replayed: false, persisted: true };
+  } finally { releasePublicationFileLock(lock); }
+}
+
 async function resolveDecision(
   pipeline: Pipeline, req: PatchPipelineRequest, actor: PauseResumeActor | null, ports: PipelinePorts,
   persist: () => Promise<void>,
   producerEvidence?: RepairProducerEvidence,
   checkout?: ContinuationCheckout,
+  callerProven = true,
 ): Promise<PipelinePatchResult> {
   const refusal = decisionAnswerActorRefusal(pipeline, actor, req.clientRequestId);
   if (refusal) return refusal;
@@ -20837,7 +21021,9 @@ async function resolveDecision(
   const prior = pipeline.decisionAnswers?.find((entry) => entry.clientRequestId === req.clientRequestId);
   if (prior) {
     if (prior.answer !== req.answer || prior.stageId !== req.expectedStageId
-      || prior.attempt !== req.expectedAttempt || !matchesShortId(prior.expectedRevision, req.expectedRevision!)) {
+      || prior.attempt !== req.expectedAttempt || !matchesShortId(prior.expectedRevision, req.expectedRevision!)
+      // A release fixed how the next attempt is accounted; a replay cannot change it.
+      || prior.releasedCloudTask && prior.releasedCloudTask.repeatReason !== (req.repeatReason ?? "unknown")) {
       return { error: "clientRequestId already belongs to a different decision answer", status: 409 };
     }
     return { pipeline, decisionAnswer: prior, replayed: true };
@@ -20852,7 +21038,7 @@ async function resolveDecision(
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
   const expectation = expectedStageRefusal(pipeline, req);
   if (expectation) return pipeline.state === "running"
-    ? { ...expectation, error: `${expectation.error}; ${decisionRefusalHint(pipeline, stage, attempt)}` } : expectation;
+    ? { ...expectation, error: `${expectation.error}; ${decisionRefusalHint(pipeline, stage, attempt, ports.now())}` } : expectation;
   if (pipeline.state === "needs_decision" && stage && attempt && unresolvedClaudeSubmission(stage, attempt)) {
     if (pipelineControllerJobLanes().includes(pipeline.id)) return { error: "Claude Cloud submission recovery is still settling", status: 409 };
     const decision: PipelineDecisionAnswer = {
@@ -20865,6 +21051,9 @@ async function resolveDecision(
     pipeline.stateDetail = "Claude Cloud submission custody released by explicit decision; retry-stage may start a new attempt. The orphaned session may still execute and its result will be ignored";
     return { pipeline, decisionAnswer: decision, replayed: false };
   }
+  if (pipeline.state === "needs_decision" && stage?.kind === "run" && attempt && heldCodexCloud(stage, attempt)) {
+    return releaseUncollectableCloudTask(pipeline, stage, attempt, req, actor!, answeredRevision, ports, persist, callerProven, checkout);
+  }
   const budgetRefusal = terminalBudgetDecisionRefusal(attempt);
   if (budgetRefusal) return budgetRefusal;
   const continuationRefusal = continuationRetryRefusal(pipeline, checkout);
@@ -20875,7 +21064,7 @@ async function resolveDecision(
   const unanswered = !!stage && !!attempt && !publicationDecision && !providerError && answerableParkedAttempt(pipeline, stage.id, attempt);
   if (stage?.kind !== "run" || !attempt || !unanswered && ((!attempt.completedAt && !custodyDecision) || (!publicationDecision && !providerError
     && (attempt.state !== "needs_decision" || attempt.verdict?.status !== "needs_decision")))) {
-    return { error: `resolve-decision requires a run attempt settled with a needs_decision verdict or parked before it gave one; ${decisionRefusalHint(pipeline, stage, attempt)}`, status: 409 };
+    return { error: `resolve-decision requires a run attempt settled with a needs_decision verdict or parked before it gave one; ${decisionRefusalHint(pipeline, stage, attempt, ports.now())}`, status: 409 };
   }
   if (recoverableRuntimeSwitch(attempt)) {
     return { error: "use retry-stage to retire the runtime switch before starting a replacement", status: 409 };
@@ -21940,8 +22129,8 @@ async function applyPipelinePatch(
     if (req.action === "resolve-decision") {
       const stage = currentStage(pipeline);
       const attempt = stage && currentAttempt(pipeline, stage.id);
-      const result = await resolveDecision(pipeline, req, actor, ports, persist, decisionProducerEvidence, checkout);
-      if (result.pipeline && !result.replayed) {
+      const result = await resolveDecision(pipeline, req, actor, ports, persist, decisionProducerEvidence, checkout, callerProven);
+      if (result.pipeline && !result.replayed && !result.persisted) {
         if (attempt?.pausedHostExit) {
           const refusal = await persistPausedHostExitDecision(pipeline, attempt, ports, persist, assertAuthority);
           if (refusal) return refusal;
@@ -22616,6 +22805,16 @@ async function applyPipelinePatch(
           await persist(); requestPipelineTick(); return { pipeline };
         }
       }
+      // After a release, a request prepared while the old task was held may
+      // arrive late. Re-collecting stays open; starting more work needs the
+      // stage and attempt the caller itself saw.
+      const recollects = !!attempt?.cloud && pipeline.state === "needs_decision" && ownsCloudExecution(attempt)
+        && !!stage && (stage.runtime ?? "local") === attemptCloudRuntime(stage, attempt);
+      if (stage && attempt && !recollects && !unstartedPending && !explicitReceiptRetry && stageReleasedCloudTask(pipeline, stage.id)
+        && (req.expectedStageId === undefined || req.expectedAttempt === undefined)) {
+        return { status: 409, code: "STAGE_CHANGED", field: "expectedAttempt",
+          error: `stage ${stage.id} released a Codex Cloud task, so a retry that starts new work needs expectedStageId and expectedAttempt from the current record` };
+      }
       const terminalCloudRejection = attempt ? terminalCloudResultRejected(attempt) : false;
       // The operator moved the stage off the runtime this attempt is bound to
       // (override-stage). A known cloud task keeps custody only for the runtime
@@ -22640,12 +22839,18 @@ async function applyPipelinePatch(
         }
         if (cloud.taskId) {
           const refusal = cloudDiffRefusal(cloud);
-          if (refusal) return { error: refusal, status: 409 };
+          if (refusal) return { status: 409, error: uncollectableCloudDiff(stage, attempt)
+            ? `${refusal}. To give the task up, send resolve-decision with the reason in answer; it starts a new attempt` : refusal };
           cloud.phase = cloud.result && (attempt.effectiveRole.access === "read-only" || hasCloudDiff(cloud)) ? "completed" : "polling";
           cloud.failures = 0;
           grantCloudTurnLimit(cloud, stage.cloudLimitMinutes, ports);
           cloud.nextPollAt = ports.now();
-          delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; delete cloud.save;
+          delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed;
+          // An export that has not ended keeps its count, so repeated retries
+          // cannot postpone its end, and with it the reasoned release, forever.
+          const exporting = cloud.save && !cloud.save.ended && (cloud.save.refusals || cloud.save.offline) ? cloud.save : null;
+          delete cloud.save;
+          if (exporting) cloud.save = { ...exporting, nextAt: ports.now() };
           attempt.state = "running"; attempt.error = null; attempt.completedAt = null;
           setCursorState(pipeline, stage.id, "running");
           pipeline.state = "running"; pipeline.stateDetail = null;
@@ -23661,6 +23866,12 @@ async function applyPipelinePatch(
         req.prompt !== undefined ? "prompt" : null,
         req.account !== undefined ? "account" : null,
       ].filter((field): field is string => field !== null);
+      const heldAttempt = pipeline.cursor?.stageId === target.id ? currentAttempt(pipeline, target.id) : null;
+      const heldCloud = heldAttempt && heldCodexCloud(target, heldAttempt);
+      // A submission still in flight is not yet an unknown one.
+      const heldEditNote = heldAttempt && heldCloud && (target.runtime ?? "local") === "codex-cloud"
+        && (heldCloud.taskId || pipeline.state === "needs_decision")
+        ? `; attempt ${heldAttempt.n} keeps its own definition, and ${heldCodexRetryMeaning(target, heldAttempt, ports.now())}` : "";
       graphEdit = recordGraphEdit(pipeline, ports, actor, {
         action: "override-stage",
         stageId: target.id,
@@ -23668,7 +23879,7 @@ async function applyPipelinePatch(
         ...(req.account !== undefined ? { accountOverride: target.account?.trim() || null } : {}),
         summary: transientTurboTier
           ? `changed the running runtime tier of stage ${target.id}; the stage definition stays unchanged (Turbo ${req.turbo!.slice(0, 80)})`
-          : `changed ${changed.join(", ")} of stage ${target.id}${droppedTierNote(droppedCodexTier)}${reach.effect === "pending-next-attempt" ? `; applies from attempt ${reach.appliesFromAttempt}` : ""}${typeof req.turbo === "string" && req.turbo ? ` (Turbo ${req.turbo.slice(0, 80)})` : ""}`,
+          : `changed ${changed.join(", ")} of stage ${target.id}${droppedTierNote(droppedCodexTier)}${reach.effect === "pending-next-attempt" ? `; applies from attempt ${reach.appliesFromAttempt}` : ""}${typeof req.turbo === "string" && req.turbo ? ` (Turbo ${req.turbo.slice(0, 80)})` : ""}${heldEditNote}`,
       });
       if (retryTakesEdit) {
         graphEdit.summary += pendingRuntimeSwitchRetry(live!)!.retry!.blockedAt

@@ -13,6 +13,13 @@ export class HostedHeadChanged extends HostedCloudError {
   constructor() { super("Codex Cloud reviewed head changed during export", "invalid", true); }
 }
 
+/** A collection read found the turn running again, or in a state that does not
+ * say it ended. The earlier terminal answer no longer holds, and this is no
+ * refusal of the export. */
+export class HostedTurnNotTerminal extends HostedCloudError {
+  constructor() { super("Codex Cloud turn is not completed", "unavailable", true); }
+}
+
 /** A local session deadline is decisive even when a receipt RPC is pending. */
 export class HostedSessionTimeout extends HostedCloudError {
   constructor() { super("Codex Cloud session deadline expired", "invalid"); }
