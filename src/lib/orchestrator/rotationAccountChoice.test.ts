@@ -20,14 +20,17 @@ import { NextRequest } from "next/server";
  * default was the one the fence refused, and the operator's own explicit choice
  * of any other unbound account was refused on the same grounds.
  *
- * The directive that settles it: a manually selected authenticated account is
- * usable for rotation and launch whatever the project's automatic-account
- * binding says. ONLY autonomous selection and fallback stay inside the pool.
+ * The rule now: the owner may still choose any authenticated account, and an
+ * account outside the project's list needs that choice stated explicitly. The
+ * form sends `outsideAccountId` beside `accountId`, and the request must come
+ * from the owner's own browser. Everything else stays inside the pool.
  *
  * WHAT THIS FILE DRIVES, and what it does not:
  *
- *  - The real `POST /api/orchestrator/rotate` route module, over a loopback
- *    listener, so the rotate draft's own body shape is what travels.
+ *  - The real `POST /api/orchestrator/rotate` route module behind the real
+ *    `proxy`, over a loopback listener, so the rotate draft's own body shape is
+ *    what travels. The installation has no team sign-in: the browser session is
+ *    the one the proxy hands out when the owner opens the page.
  *  - The real seat command behind it: the durable intent, the handoff
  *    composition, the activation, the pending intent's error field.
  *  - The real account decision, `resolveHealthySpawnAccount`, reading a real
@@ -59,6 +62,7 @@ const PREVIOUS = {
   xdgConfig: process.env.XDG_CONFIG_HOME,
   xdgCache: process.env.XDG_CACHE_HOME,
   tmp: process.env.TMPDIR,
+  token: process.env.LLV_TOKEN,
 };
 
 /* Every root this test could otherwise reach into, pointed at the sandbox
@@ -74,8 +78,10 @@ process.env.HOME = path.join(SANDBOX, "home");
 process.env.XDG_CONFIG_HOME = path.join(SANDBOX, "home", ".config");
 process.env.XDG_CACHE_HOME = path.join(SANDBOX, "home", ".cache");
 process.env.TMPDIR = path.join(SANDBOX, "tmp");
+delete process.env.LLV_TOKEN;
 
 const { POST: rotateRoute } = await import("@/app/api/orchestrator/rotate/route");
+const { proxy } = await import("@/proxy");
 const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
 const { ProjectAccountRefusedError, resolveHealthySpawnAccount } = await import("@/lib/accounts/manager");
 const { accountProjectOverrides } = await import("@/lib/accounts/accountOverrides");
@@ -105,6 +111,8 @@ beforeAll(() => {
     port: 0,
     fetch: async (request) => {
       const url = new URL(request.url);
+      const gate = proxy(new NextRequest(url, { method: request.method, headers: request.headers }));
+      if (gate.headers.get("x-middleware-next") !== "1" || url.pathname === "/") return gate;
       if (url.pathname !== "/api/orchestrator/rotate" || request.method !== "POST") {
         return Response.json({ error: `no route for ${request.method} ${url.pathname}` }, { status: 404 });
       }
@@ -135,6 +143,7 @@ afterAll(() => {
     ["XDG_CONFIG_HOME", PREVIOUS.xdgConfig],
     ["XDG_CACHE_HOME", PREVIOUS.xdgCache],
     ["TMPDIR", PREVIOUS.tmp],
+    ["LLV_TOKEN", PREVIOUS.token],
   ] as const) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -170,6 +179,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  delete process.env.LLV_TOKEN;
   setSeatCommandDependenciesForTests(null);
 });
 
@@ -207,7 +217,7 @@ function dependencies(): { asks: SpawnAsk[]; resolved: string[] } {
   const resolved: string[] = [];
   const deps: SeatCommandDependencies = {
     resolveProject: project => ({ project, displayName: project }),
-    spawn: async (body) => {
+    spawn: async (body, _autonomous, admission) => {
       asks.push({ accountId: body.accountId, project: body.project, engine: body.engine });
       try {
         const account = await resolveHealthySpawnAccount(
@@ -215,6 +225,8 @@ function dependencies(): { asks: SpawnAsk[]; resolved: string[] } {
           body.accountId as string | undefined,
           (body.project as string | null) ?? null,
         );
+        /* The launch checks the account it settled on again, under its reservation. */
+        admission?.assertAccount?.(account.accountId);
         resolved.push(account.accountId);
         return { status: 200, body: { ok: true, conversationId: SUCCESSOR_ID, path: path.join(SANDBOX, "successor.jsonl") } };
       } catch (error) {
@@ -244,10 +256,22 @@ function dependencies(): { asks: SpawnAsk[]; resolved: string[] } {
   return { asks, resolved };
 }
 
-async function rotate(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+/** The owner opens the page on their own machine; the answer's cookie is all
+    the browser holds afterwards. */
+async function openPage(entry = "/"): Promise<string> {
+  const response = await fetch(new URL(entry, origin), {
+    headers: { accept: "text/html", "sec-fetch-mode": "navigate", "sec-fetch-site": "none" },
+    redirect: "manual",
+  });
+  const cookies = response.headers.getSetCookie().map(value => value.split(";")[0]!);
+  expect(cookies).toHaveLength(1);
+  return cookies[0]!;
+}
+
+async function rotate(body: Record<string, unknown>, cookie?: string): Promise<{ status: number; body: Record<string, unknown> }> {
   const response = await fetch(new URL("/api/orchestrator/rotate", origin), {
     method: "POST",
-    headers: { "content-type": "application/json", origin },
+    headers: { "content-type": "application/json", origin, ...(cookie ? { cookie, "sec-fetch-site": "same-origin" } : {}) },
     body: JSON.stringify({ project: PROJECT, ...body }),
   });
   return { status: response.status, body: await response.json() as Record<string, unknown> };
@@ -257,7 +281,7 @@ test("REGRESSION: the operator rotates the seat onto an authenticated account th
   seatIncumbent();
   const { asks, resolved } = dependencies();
 
-  const answer = await rotate({ clientRequestId: "rotate-onto-unbound-1", accountId: unbound });
+  const answer = await rotate({ clientRequestId: "rotate-onto-unbound-1", accountId: unbound, outsideAccountId: unbound }, await openPage());
 
   /* The refusal that shipped answered 409 here and wrote its message onto the
      pending intent, which is what the panel rendered over the live incumbent. */
@@ -274,6 +298,49 @@ test("REGRESSION: the operator rotates the seat onto an authenticated account th
   expect(seat.active?.predecessorConversationId).toBe(INCUMBENT_ID);
   /* Nothing is left pending for the panel to render as a failed designation. */
   expect(seat.pending).toBeNull();
+});
+
+test("an account outside the project's list without the explicit choice is refused and the incumbent stays seated", async () => {
+  seatIncumbent();
+  const { asks, resolved } = dependencies();
+
+  const answer = await rotate({ clientRequestId: "rotate-unstated-choice-1", accountId: unbound }, await openPage());
+
+  expect(answer.status).toBe(403);
+  expect(answer.body).toMatchObject({ code: "outside_account_list", admission: "refused" });
+  expect(asks).toEqual([]);
+  expect(resolved).toEqual([]);
+  const seat = orchestratorSeatFor(PROJECT);
+  expect(seat.active?.conversationId).toBe(INCUMBENT_ID);
+  expect(seat.pending).toBeNull();
+});
+
+test("the explicit choice from a caller without the owner's browser session is refused", async () => {
+  seatIncumbent();
+  const { asks } = dependencies();
+
+  const answer = await rotate({ clientRequestId: "rotate-no-session-1", accountId: unbound, outsideAccountId: unbound });
+
+  expect(answer.status).toBe(403);
+  expect(answer.body).toMatchObject({ code: "outside_account_list", admission: "refused" });
+  expect(asks).toEqual([]);
+  expect(orchestratorSeatFor(PROJECT).active?.conversationId).toBe(INCUMBENT_ID);
+  expect(orchestratorSeatFor(PROJECT).pending).toBeNull();
+});
+
+test("without team sign-in, the owner who opened the page with the access key can make the explicit choice", async () => {
+  /* The keyless installation is the REGRESSION case above. */
+  const key = "local-owner-page-entry";
+  process.env.LLV_TOKEN = key;
+  seatIncumbent();
+  const { resolved } = dependencies();
+
+  const answer = await rotate({ clientRequestId: "rotate-keyed-owner-1", accountId: unbound, outsideAccountId: unbound }, await openPage(`/?k=${key}`));
+
+  expect(answer.status).toBe(200);
+  expect(resolved).toEqual([unbound]);
+  expect(orchestratorSeatFor(PROJECT).active?.conversationId).toBe(SUCCESSOR_ID);
+  expect(orchestratorSeatFor(PROJECT).pending).toBeNull();
 });
 
 test("the AUTONOMOUS pick behind the same rotation still draws from the pool only", async () => {
@@ -329,7 +396,8 @@ test("the crossing this rotation makes classifies as outside-pool against the re
   dependencies();
   const { attributeNamedAccountChoice } = await import("@/lib/accounts/accountOverrides");
 
-  await rotate({ clientRequestId: "rotate-attributed-1", accountId: unbound });
+  const answer = await rotate({ clientRequestId: "rotate-attributed-1", accountId: unbound, outsideAccountId: unbound }, await openPage());
+  expect(answer.status).toBe(200);
   const notice = attributeNamedAccountChoice({
     engine: "codex",
     project: PROJECT,
