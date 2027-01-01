@@ -1,10 +1,14 @@
 import { expect, test, patchPipeline, path, savePipelines } from "./engine.fixture";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import { injectStateWriteFaultForTests, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { setClaudeCloudTasks, setCodexCloudEnvironmentId } from "@/lib/projects/settings";
 import { createClaudeCloudStageClient } from "./cloudClaudeClient";
 import type { CloudTaskObservation } from "./cloudStage";
 import { fakeClaudeCloud } from "./claudeCloud.fixture";
+import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
+import { HostedCloudError } from "./cloudHostedErrors";
 import { PIPELINE_CONTROLLER_MAX_JOBS, settlePipelineControllerJobs, startPipelineControllerJob } from "./controllerJobs";
 import { pipelineRevision } from "./store";
 import { tickPipelinesController } from "./controllerPass";
@@ -24,11 +28,13 @@ type Request = Parameters<typeof patchPipeline>[1];
 
 /** Another process, over the same durable state. */
 function child(now: string, mode: string, ...args: string[]) {
-  const run = spawnSync(process.execPath, [path.join(process.cwd(), "src/lib/pipelines/fixtures/cloudStageRestart.ts"), lane().id, mode, now, ...args],
+  const run = spawnSync(process.execPath, probe(now, mode, ...args),
     { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
   expect({ status: run.status, error: run.stderr }).toMatchObject({ status: 0 });
   return JSON.parse(run.stdout);
 }
+const probe = (now: string, mode: string, ...args: string[]) =>
+  [path.join(process.cwd(), "src/lib/pipelines/fixtures/cloudStageRestart.ts"), lane().id, mode, now, ...args];
 const actElsewhere = (now: string, request: Request) => expect(child(now, "action", JSON.stringify(request))).toEqual({ error: null });
 
 /** A reviewer in one cloud, with the other cloud set up and counted as well. */
@@ -337,15 +343,110 @@ test.each(["resume", "parked, settled", "parked, restored"])("a diff already in 
   } finally { injectStateWriteFaultForTests(null); await f.cleanup(); }
 }, 120_000);
 
+/* A task is given up only once the Git that applies its diff has ended. */
+const giveUpElsewhere = (f: Lane) => child(f.h.ports.now(), "action", JSON.stringify({ action: "retry-stage" })).error as string | null;
+async function givenUpOnceClean(f: Lane) {
+  // Git has written by now: the edits are refused until the worktree is restored.
+  expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toContain("new.txt");
+  expect(giveUpElsewhere(f)).toContain("already in the lane worktree");
+  await f.git(lane().worktreeDir, "reset", "--hard", lane().lastPassedCommit);
+  expect(giveUpElsewhere(f)).toBeNull();
+  await stepAfter(f, 5_000); await stepAfter(f, 5_000);
+  expect({ attempts: attempts().length, local: f.h.spawnInputs.length, submits: f.submits.length }).toEqual({ attempts: 2, local: 1, submits: 1 });
+  expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toBe("");
+}
+
+test("a task is not given up while this Viewer is still applying its diff", async () => {
+  const f = await builderLane();
+  const execute = f.h.ports.exec, entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  f.h.ports.exec = async (command, args, ...rest) => {
+    if (command === "git" && args[0] === "apply" && args[1] === "--index") { entered.resolve(); await release.promise; }
+    return execute(command, args, ...rest);
+  };
+  let applying = false;
+  void entered.promise.then(() => { applying = true; });
+  let passes = Promise.resolve();
+  try {
+    passes = (async () => { for (let i = 0; i < 20 && !applying; i++) await stepAfter(f, 5_000); })();
+    await Promise.race([entered.promise, passes]);
+    expect(applying).toBe(true);
+    actElsewhere(f.h.ports.now(), { action: "pause" });
+    actElsewhere(f.h.ports.now(), writerLocal);
+    expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toBe(""); // Clean, and about to change.
+    const before = JSON.stringify(lane());
+    expect(giveUpElsewhere(f)).toContain("Git is still applying the diff of attempt 1");
+    expect(JSON.stringify(lane())).toBe(before);
+    release.resolve();
+    await passes.catch(() => {}); // The pause withdrew this pass.
+    await givenUpOnceClean(f);
+  } finally { release.resolve(); await passes.catch(() => {}); await f.cleanup(); }
+}, 120_000);
+
+test.each(["give up", "resume"])("Git that outlives its Viewer still holds the task after a restart, then %s", async way => {
+  const f = await builderLane();
+  const execute = f.h.ports.exec, bin = path.join(f.root, "bin"), started = path.join(f.root, "started"), go = path.join(f.root, "go");
+  fs.mkdirSync(bin);
+  // Git as the Viewer starts it, slow on the lane's apply.
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/bash
+if [[ " $* " == *" apply --index "* ]]; then echo $$ > "${started}.tmp"; mv "${started}.tmp" "${started}"; while [[ ! -e "${go}" ]]; do sleep 0.05; done; fi
+exec "${Bun.which("git")}" "$@"
+`, { mode: 0o755 });
+  let cut = false, applies = 0;
+  f.h.ports.exec = async (command, args, ...rest) => {
+    if (command === "git" && args[0] === "apply" && args[1] === "--index") {
+      if (!cut) { cut = true; throw new StateSnapshotChangedError(); } // The next Viewer process applies it.
+      applies++;
+    }
+    return execute(command, args, ...rest);
+  };
+  const ended = async () => {
+    const pid = Number(fs.readFileSync(started, "utf8"));
+    for (let i = 0; i < 400; i++) { try { process.kill(pid, 0); } catch { return; } await Bun.sleep(25); }
+    throw new Error("the fixture's Git did not end");
+  };
+  try {
+    for (let i = 0; i < 20 && !cut; i++) await stepAfter(f, 5_000).catch(error => { if (!(error instanceof StateSnapshotChangedError)) throw error; });
+    expect(attempt().cloud?.patch).toMatchObject({ applying: true });
+    f.h.advanceWallClock(5_000);
+    const viewer = spawn(process.execPath, probe(f.h.ports.now(), "held-container", f.checkout, "online", "3"),
+      { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1", PATH: `${bin}:${process.env.PATH}` }, stdio: "ignore" });
+    const gone = new Promise<void>(resolve => viewer.once("exit", () => resolve()));
+    try { for (let i = 0; i < 1_200 && !fs.existsSync(started) && viewer.exitCode === null; i++) await Bun.sleep(25); }
+    finally { viewer.kill("SIGKILL"); await gone; }
+    expect(fs.existsSync(started)).toBe(true);
+
+    // The new Viewer waits for it and starts no second apply.
+    await stepAfter(f, 5_000); await stepAfter(f, 5_000);
+    expect({ state: lane().state, detail: lane().stateDetail, applies }).toEqual({ state: "running", detail: expect.stringContaining("earlier Git process"), applies: 0 });
+    if (way === "resume") {
+      fs.writeFileSync(go, ""); await ended();
+      await finish(f);
+      await expectCommitted(f);
+      expect(applies).toBe(0);
+      return;
+    }
+    await act(f, { action: "pause" }); await act(f, writerLocal);
+    expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toBe("");
+    expect(giveUpElsewhere(f)).toContain("Git is still applying the diff of attempt 1");
+    fs.writeFileSync(go, ""); await ended();
+    await givenUpOnceClean(f);
+  } finally {
+    fs.writeFileSync(go, "");
+    if (fs.existsSync(started)) await ended();
+    await f.cleanup();
+  }
+}, 120_000);
+
 /** The real Claude client on a submission whose last answer was lost. */
-async function interrupted(journal: "last part in flight" | "complete" | "no visible part") {
+async function interrupted(journal: "last part in flight" | "last part unsent" | "complete" | "no visible part") {
   const f = await reviewer("claude-cloud");
+  const hook = { read: null as null | (() => void), send: null as null | (() => void) };
   const fake = fakeClaudeCloud({ onSend: (text, id) => {
+    hook.send?.();
     if (!text.startsWith("Input part")) return null;
     fake.push(id, { type: "user", uuid: "last", message: { role: "user", content: text } });
     return { state: "queued" };
   } });
-  const hook = { read: null as null | (() => void) };
   f.h.ports.claudeCloudClient = createClaudeCloudStageClient({ ...fake.dependencies, queueTaskPreparation: () => {},
     fetch: (async (target, init) => { const answer = await fake.dependencies.fetch!(target, init); hook.read?.(); return answer; }) as typeof fetch });
   for (let i = 0; i < 6 && !attempt()?.cloud?.taskId; i++) await step(f.h);
@@ -353,7 +454,7 @@ async function interrupted(journal: "last part in flight" | "complete" | "no vis
   const record = lane(), cloud = record.runs[0]!.attempts[0]!.cloud!, saved = cloud.claudeSubmission!, token = saved.lastToken!;
   if (journal !== "complete") {
     const digest = saved.sent.pop()!;
-    saved.sending = { digest: journal === "no visible part" ? "0".repeat(64) : digest, token, final: true };
+    if (journal !== "last part unsent") saved.sending = { digest: journal === "no visible part" ? "0".repeat(64) : digest, token, final: true };
     delete saved.lastToken; delete saved.complete;
   }
   Object.assign(cloud, { phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true });
@@ -406,4 +507,172 @@ test("a Claude submission its recovery cannot prove stays unknown after a pause 
     expect((await f.request({ action: "retry-stage" })).error).toContain("outcome unknown");
     expect({ runs: f.fake.runCalls(), sent: f.fake.sent.length, local: f.h.spawnInputs.length }).toEqual({ runs: 1, sent: f.sent, local: 0 });
   } finally { f.fake.stop(); }
+});
+
+test("a last part that recovery itself sends is proof, although a pause lands as it is sent", async () => {
+  const f = await interrupted("last part unsent");
+  try {
+    let paused = false;
+    f.hook.send = () => { if (!paused) { paused = true; actElsewhere(f.h.ports.now(), { action: "pause" }); } };
+    await step(f.h);
+    f.hook.send = null;
+    expect(paused).toBe(true);
+    expect(attempt().cloud).toMatchObject({ phase: "polling", taskId: f.fake.sessionId, submissionRecovery: { state: "found" } });
+    await f.ok({ action: "resume" });
+    await f.finishTurn();
+    expect(attempt()).toMatchObject({ n: 1, state: "passed" });
+    expect({ runs: f.fake.runCalls(), sent: f.fake.sent.length, local: f.h.spawnInputs.length }).toEqual({ runs: 1, sent: f.sent + 1, local: 0 });
+  } finally { f.fake.stop(); }
+});
+
+/** A first submission the provider refused outright, and a second one on its way. */
+async function resubmitted(runtime: Runtime) {
+  const f = await reviewer(runtime), reply = Promise.withResolvers<{ taskId: string; taskUrl: string }>();
+  f.client.submit = async input => {
+    f.submits.push(input);
+    if (f.submits.length === 1) throw new CloudSubmissionNotStartedError("Cloud unavailable", "unavailable");
+    return reply.promise;
+  };
+  for (let i = 0; i < 6 && !f.submits.length; i++) await step(f.h);
+  expect(attempt().cloud).toMatchObject({ phase: "reserved", fallbackEligible: true });
+  f.h.advanceWallClock(60_000);
+  await tickPipelinesController([], f.h.ports);
+  for (let i = 0; i < 400 && f.submits.length < 2; i++) await Bun.sleep(10);
+  expect(f.submits).toHaveLength(2);
+  expect(attempt().cloud).toMatchObject({ phase: "submitting", taskId: null });
+  return { ...f, reply };
+}
+
+test.each(runtimes)("a %s submission in flight is not given up because an earlier one was refused", async runtime => {
+  const f = await resubmitted(runtime);
+  try {
+    await f.ok({ action: "pause", stopNow: true });
+    await f.ok({ ...toLocal, engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" });
+    const before = JSON.stringify(lane());
+    expect(await f.request({ action: "retry-stage" })).toMatchObject({ status: 409, error: expect.stringContaining("no task id") });
+    expect(JSON.stringify(lane())).toBe(before);
+  } finally { f.reply.resolve({ taskId, taskUrl }); await settlePipelineControllerJobs(); }
+  expect(attempt().cloud).toMatchObject({ phase: "polling", taskId });
+  expect({ attempts: attempts().length, submits: f.submits.length, local: f.h.spawnInputs.length }).toEqual({ attempts: 1, submits: 2, local: 0 });
+});
+
+test.each(runtimes.flatMap(runtime => [false, true].map(stored => [runtime, stored] as const)))(
+  "a %s submission lost after an earlier refusal stays unknown through pause and resume (flag from an earlier release: %s)", async (runtime, stored) => {
+    const f = await resubmitted(runtime);
+    try { await f.ok({ action: "pause" }); }
+    finally { f.reply.reject(new Error("connection lost")); await settlePipelineControllerJobs(); }
+    if (stored) {
+      const record = lane();
+      record.runs[0]!.attempts[0]!.cloud!.fallbackEligible = true;
+      savePipelines([record]);
+    }
+    await f.ok({ action: "resume" });
+    await f.later(4);
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().cloud).toMatchObject({ phase: "failed", submissionUnresolved: true });
+    expect(attempt().cloud?.fallback).toBeUndefined();
+    expect((await f.request({ action: "retry-stage" })).error).toContain("outcome unknown");
+    await f.later(2);
+    expect({ attempts: attempts().length, submits: f.submits.length, local: f.h.spawnInputs.length }).toEqual({ attempts: 1, submits: 2, local: 0 });
+  });
+
+const holds = ["no pause", "paused before the answer", "paused before the hold", "paused behind the hold"] as const;
+test.each(runtimes.flatMap(runtime => holds.flatMap(pause => [60, 400].map(ms => [runtime, pause, ms] as const))))(
+  "a %s receipt outlasts a busy store (%s, %i ms)", async (runtime, pause, ms) => {
+    const f = await reviewer(runtime), directory = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-store-"));
+    const resolve = f.h.ports.resolveProjectSpawn!, now = f.h.ports.now, marker = path.join(directory, "held");
+    let answered = false, guarded = false, held: Promise<string> | undefined;
+    const hold = () => {
+      if (pause.startsWith("paused before")) actElsewhere(now(), { action: "pause" });
+      const writer = spawn(process.execPath, probe(now(), "hold-store", marker, String(ms), ...(pause === "paused behind the hold" ? [JSON.stringify({ action: "pause" })] : [])),
+        { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, stdio: ["ignore", "pipe", "inherit"] });
+      let output = "";
+      writer.stdout!.on("data", chunk => { output += chunk; });
+      held = new Promise(done => writer.once("close", () => done(output)));
+      // The store is taken before this returns to the job that is about to write.
+      for (let i = 0; i < 2_000 && !fs.existsSync(marker); i++) Bun.sleepSync(5);
+      expect(fs.existsSync(marker)).toBe(true);
+    };
+    f.client.submit = async input => {
+      f.submits.push(input); answered = true;
+      if (pause === "paused before the answer") hold();
+      return { taskId, taskUrl };
+    };
+    f.h.ports.resolveProjectSpawn = (...args) => { guarded = answered; return resolve(...args); };
+    f.h.ports.now = () => { if (guarded && !held) hold(); return now(); };
+    try {
+      for (let i = 0; i < 4 && !held; i++) await step(f.h);
+      expect(JSON.parse(await held!)).toEqual({ error: null });
+      await settlePipelineControllerJobs();
+      expect(attempt().cloud).toMatchObject({ phase: "polling", taskId, submissionUnresolved: false });
+      expect(lane().state).toBe(pause === "no pause" ? "running" : "paused");
+      if (pause !== "no pause") await f.ok({ action: "resume" });
+      f.remote.state = "completed";
+      await f.later(3);
+      expect(attempt()).toMatchObject({ n: 1, state: "passed" });
+      expect({ submits: f.submits.length, local: f.h.spawnInputs.length }).toEqual({ submits: 1, local: 0 });
+    } finally { await held; fs.rmSync(directory, { recursive: true, force: true }); }
+  }, 60_000);
+
+test.each(runtimes)("a %s receipt survives a pause that lands while a later error of its job is recorded", async runtime => {
+  const f = await reviewer(runtime);
+  const resolve = f.h.ports.resolveProjectSpawn!, now = f.h.ports.now;
+  let answered = false, failed = false, paused = false;
+  f.client.submit = async input => { f.submits.push(input); answered = true; return { taskId, taskUrl }; };
+  f.h.ports.resolveProjectSpawn = (...args) => {
+    if (answered && !failed) { failed = true; throw new HostedCloudError("Account service unavailable", "unavailable"); }
+    return resolve(...args);
+  };
+  // The clock is read between the error's authority check and its write.
+  f.h.ports.now = () => { if (failed && !paused) { paused = true; actElsewhere(now(), { action: "pause" }); } return now(); };
+  for (let i = 0; i < 4 && !paused; i++) await step(f.h);
+  expect(lane()).toMatchObject({ state: "paused", pausedState: "running" });
+  expect(attempt().cloud).toMatchObject({ phase: "polling", taskId });
+  await f.ok({ action: "resume" });
+  f.remote.state = "completed";
+  await f.later(3);
+  expect(attempt()).toMatchObject({ n: 1, state: "passed" });
+  expect(f.submits).toHaveLength(1);
+});
+
+test.each(runtimes)("a parked %s read names the runtime that reads it again, and that way takes the result", async runtime => {
+  const f = await polling(runtime);
+  f.h.advanceWallClock(Date.parse(attempt().cloud!.deadlineAt) - Date.parse(f.h.ports.now()));
+  for (let i = 0; i < 4 && lane().state === "running"; i++) await f.later();
+  expect(lane().state).toBe("needs_decision");
+  for (const part of [`while the stage runs on ${runtime}`, `return it to ${runtime} with override-stage`, "on another runtime gives"]) expect(lane().stateDetail).toContain(part);
+  await f.ok({ action: "pause" });
+  await f.ok({ ...toLocal, engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" });
+  await f.ok({ action: "resume" });
+  await f.ok({ action: "override-stage", stageId: "review", ...settingsOf(runtime) });
+  f.remote.state = "completed";
+  await f.ok({ action: "retry-stage" });
+  await f.later(3);
+  expect(attempt()).toMatchObject({ n: 1, state: "passed" });
+  expect({ submits: f.submits.length, local: f.h.spawnInputs.length }).toEqual({ submits: 1, local: 0 });
+});
+
+test.each(["running", "paused"])("a second retry on a %s lane says the task was given up and what starts next", async state => {
+  const f = await polling("codex-cloud");
+  const poll = f.client.poll;
+  f.client.poll = async () => { throw new Error("provider read refused"); };
+  for (let i = 0; i < 8 && lane().state === "running"; i++) await f.later();
+  f.client.poll = poll;
+  await f.ok({ action: "override-stage", stageId: "review", ...settingsOf("claude-cloud") });
+  await f.ok({ action: "retry-stage" });
+  expect(attempt().cloud?.submissionAbandoned).toBeDefined();
+  if (state === "paused") await f.ok({ action: "pause" });
+  const before = JSON.stringify(lane());
+  for (const action of ["retry-stage", "skip-stage"] as const) {
+    const refused = await f.request({ action });
+    expect(refused.status).toBe(409);
+    for (const part of [`gave up its Codex Cloud task ${taskId}`, "may still run", state === "paused" ? "after resume starts a new attempt" : "next controller pass starts a new attempt"]) expect(refused.error).toContain(part);
+    expect(refused.error).not.toContain("has ended");
+  }
+  expect(JSON.stringify(lane())).toBe(before);
+  if (state === "paused") await f.ok({ action: "resume" });
+  await f.later(2);
+  expect(attempts().map(item => item.n)).toEqual([1, 2]);
+  expect(attempt()).toMatchObject({ n: 2, definition: { runtime: "claude-cloud" } });
+  expect(f.submits).toHaveLength(1);
 });

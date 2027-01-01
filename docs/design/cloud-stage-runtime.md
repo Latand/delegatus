@@ -477,11 +477,17 @@ A diff that is being applied, or is applied, sits in the worktree the next
 attempt would use. `retry-stage` on another runtime is then refused, from a
 paused and from a parked lane. The attempt settles on `resume`, or on
 `retry-stage` with its own runtime after a park; the task can be given up after
-the worktree is clean again at the head it started from.
+Git has ended and the worktree is clean again at the head it started from. Each
+attempt's apply holds a kernel lock (`apply.lock` beside the saved patch) that
+the Git child inherits, so the lock outlives a stopped Viewer. A worktree that
+looks clean while that lock is held proves nothing, because Git checks the whole
+patch before it writes. A restarted Viewer also waits for it before it applies.
 
 A receipt outlives the pause that fences its job. The first receipt of a
 submission is stored on the same attempt even if the pause lands between the
-last check and the write. The one Claude recovery hands over a session it has
+last check and the write, and a busy state store is waited out for up to 30
+seconds. A submission that starts clears the refusal of an earlier one, so an
+unknown outcome is never released by it. The one Claude recovery hands over a session it has
 proven, and a saved journal that is complete proves its session after a restart
 without another lookup; anything less stays unknown. A paused or parked Codex
 writer is visited again when its next export read is due, or after 30 seconds if

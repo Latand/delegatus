@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { realExec } from "@/lib/workflows/provision";
-import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff } from "./cloudStagePatch";
+import { prepareCloudPatch, applyCloudPatch, CloudPatchApplyBusy, holdCloudPatchApply, pendingCloudDiff } from "./cloudStagePatch";
 
 const diff = ["diff --git a/file.txt b/file.txt", "--- a/file.txt", "+++ b/file.txt", "@@ -1 +1 @@", "-before", "+after", ""].join("\n");
 async function fixture() {
@@ -68,6 +68,27 @@ test("an interrupted patch application is reconciled in a fresh process without 
     expect(JSON.parse(child.stdout)).toEqual({ patch: { ...patch, applied: true }, applications: 0 });
     expect(await f.git("write-tree")).toBe(patch.tree);
     expect(await fs.readFile(path.join(f.cwd, "file.txt"), "utf8")).toBe("after\n");
+  } finally { await fs.rm(f.root, { recursive: true, force: true }); }
+});
+
+test("one apply at a time owns the worktree, and its lock is free once Git has ended", async () => {
+  const f = await fixture();
+  try {
+    const patch = await prepareCloudPatch(f.directory, diff, f.head, f.cwd, realExec, () => {});
+    let other: unknown, calls = 0, free: unknown;
+    await applyCloudPatch(f.directory, patch, f.head, f.cwd, async (command, args, ...rest) => {
+      if (args[0] === "apply") {
+        free = await holdCloudPatchApply(f.directory);
+        other = await applyCloudPatch(f.directory, { ...patch }, f.head, f.cwd, () => { calls++; throw new Error("no Git"); }, () => {}, () => {}).catch(error => error);
+      }
+      return realExec(command, args, ...rest);
+    }, () => {}, () => {});
+    expect(free).toBeNull();
+    expect(other).toBeInstanceOf(CloudPatchApplyBusy);
+    expect({ calls, applied: patch.applied }).toEqual({ calls: 0, applied: true });
+    const hold = await holdCloudPatchApply(f.directory);
+    expect(hold).not.toBeNull();
+    hold!.release();
   } finally { await fs.rm(f.root, { recursive: true, force: true }); }
 });
 
