@@ -25,8 +25,10 @@ test("a cold projection worker yields to a registry writer before building its r
     new AgentRegistry(path.join(state, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" }).close();
     peer = new Database(path.join(state, "agent-registry.sqlite"));
     peer.exec("PRAGMA busy_timeout=0");
-    // Each request starts a fresh process and therefore a cold singleton.
-    for (let attempt = 0; attempt < 2; attempt++) {
+    // An initialized WAL registry can serve a cold reader during a write.
+    // A missing projection version requires a real startup write on open.
+    for (const needsUpgrade of [false, true, true]) {
+      if (needsUpgrade) peer.exec("DELETE FROM registry_meta WHERE key='liveness_projection_version'");
       peer.exec("BEGIN IMMEDIATE");
       const waiting = Promise.withResolvers<void>();
       let stderr = "";
@@ -46,7 +48,8 @@ test("a cold projection worker yields to a registry writer before building its r
       deadline = setTimeout(() => child?.kill(), 10_000);
       child.stdin!.end(`${JSON.stringify({ id: "projection", request })}\n`);
       const first = await Promise.race([waiting.promise.then(() => "waiting"), finished.then(() => ({ stdout, stderr }))]);
-      expect(first).toBe("waiting");
+      if (needsUpgrade) expect(first).toBe("waiting");
+      else expect(first).not.toBe("waiting");
       peer.exec("ROLLBACK");
       expect(await finished, stderr).toBe(0);
       clearTimeout(deadline);

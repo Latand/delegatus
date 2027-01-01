@@ -62,7 +62,10 @@ test("durable scanner state discovers repository roots under arbitrary parent di
   }
 });
 
-test("a cross-process SQLite flow commit refreshes warm project-directory suggestions", async () => {
+for (const worker of [false, true]) test(`a peer flow commit refreshes warm directory suggestions (files worker ${worker})`, async () => {
+  const priorWorker = process.env.LLV_FILES_RESPONSE_WORKER;
+  if (worker) process.env.LLV_FILES_RESPONSE_WORKER = "1";
+  else delete process.env.LLV_FILES_RESPONSE_WORKER;
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-project-directories-sqlite-"));
   const previousState = process.env.LLV_STATE_DIR;
   const state = path.join(sandbox, "state");
@@ -108,8 +111,10 @@ test("a cross-process SQLite flow commit refreshes warm project-directory sugges
     });
     const exit = await child.exited;
     if (exit !== 0) throw new Error(`project-directory writer failed: ${await new Response(child.stderr).text()}`);
-    expect(projectDirectoryCandidates(projectForCwd(second)!)).toContain(second);
+    expect(projectDirectoryCandidates(projectForCwd(second)!)).toEqual([first, second]);
   } finally {
+    if (priorWorker === undefined) delete process.env.LLV_FILES_RESPONSE_WORKER;
+    else process.env.LLV_FILES_RESPONSE_WORKER = priorWorker;
     if (previousState === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previousState;
     fs.rmSync(sandbox, { recursive: true, force: true });

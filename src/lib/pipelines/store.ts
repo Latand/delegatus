@@ -1,5 +1,5 @@
 import { archiveEvidence, currentArchive, readArchive } from "./archiveReader";
-import type { ArchivedLane } from "./archiveList";
+import { archiveListRow, type ArchivedLane } from "./archiveList";
 import { issueDeliveryHoldsArchive } from "@/lib/forge/issueDelivery";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { withdrawPipelineMerge } from "./mergeSuccessor";
@@ -963,13 +963,89 @@ function cachedPipelines(): readonly Pipeline[] {
   return pipelineStore().loadReadonly();
 }
 
+type FilesLane = { id: string } & ({ full: Pipeline } | { closed: ArchivedLane });
+let filesReader: SqliteStateCollection<FilesLane> | undefined;
+
+// The worker needs terminal ownership for every closed lane, but only a
+// restored pin or an unconfirmed host can put one on the board. A manager
+// dismissal also remains an input to rule reports. Keep this read model in
+// its own byte-charged slot so no controller can receive a partial lane.
+function filesLaneReader() {
+  const { filename } = pipelineStore();
+  if (filesReader?.filename === filename) return filesReader;
+  filesReader = new SqliteStateCollection<FilesLane>(filename, {
+    collection: "pipelines", schemaVersion: PIPELINES_SCHEMA_VERSION, compatibleSchemaVersions: [6],
+    readOnlyOpen: true, busyMessage: "pipeline state is busy", strictDecode: true, preserveRejectedRecords: true,
+    readCacheKey: JSON.stringify(["files-lanes-v1", PIPELINE_ROLE_IDS]),
+    readCacheBytes: (row, bytes) => "closed" in row ? JSON.stringify(row).length * 2 : bytes,
+    key: row => row.id, clone: row => structuredClone(row),
+    decodeAuthority: () => JSON.stringify(projectAliasSnapshot()),
+    decodeError: error => error instanceof PipelineStoreError ? error
+      : new PipelineStoreError("pipeline registry contains malformed records", { cause: error }),
+    decode(value) {
+      const lane = decodePipeline(value);
+      if (!lane) return null;
+      return lane.state === "closed" && !lane.unconfirmedHosts?.length && !(lane.dismissedAt && lane.dismissedBy?.kind === "manager")
+        ? { id: lane.id, closed: deepFreeze(archiveListRow(lane)) }
+        : { id: lane.id, full: lane };
+    },
+  });
+  return filesReader;
+}
+
+/** Closed lanes without manager dismissals cannot produce a rule report. */
+export function loadRuleReportPipelines(): readonly Pipeline[] {
+  return process.env.LLV_FILES_RESPONSE_WORKER === "1"
+    ? filesLaneReader().loadReadonly().flatMap(row => "full" in row ? [row.full] : [])
+    : loadPipelinesForList();
+}
+
+type FilesOwnership = { closed: ArchivedLane[]; restored: (lane: ArchivedLane) => boolean };
+
+// Only retain pins on the most recent board. A journal edit, file swap or
+// alias change replaces the compact object, so it cannot match an old pin.
+type RestoredPin = { lane: Pipeline; bytes: number };
+let restoredPins = new Map<ArchivedLane, RestoredPin>();
+
+function filesBoardPipelines(ownership: FilesOwnership): readonly Pipeline[] {
+  const reader = filesLaneReader();
+  const cut = reader.projectionSnapshot();
+  const rows = reader.loadReadonly();
+  const pins = new Map<ArchivedLane, RestoredPin>();
+  let remaining = 8 * 1024 * 1024;
+  let fetched = false;
+  const lanes: Pipeline[] = [];
+  for (const row of rows) {
+    if ("full" in row) lanes.push(row.full);
+    else if (ownership.restored(row.closed)) {
+      let pin = restoredPins.get(row.closed);
+      if (!pin) {
+        const source = pipelineStore().readRowIfChanged(row.id);
+        if (!source?.value) throw new StateSnapshotChangedError();
+        pin = { lane: source.value, bytes: 2 * source.bytes };
+        fetched = true;
+      }
+      lanes.push(pin.lane);
+      if (pin.bytes <= remaining) {
+        pins.set(row.closed, pin);
+        remaining -= pin.bytes;
+      }
+    } else ownership.closed.push(row.closed);
+  }
+  if (fetched) cut.assertCurrent();
+  restoredPins = pins;
+  return [...lanes, ...openArchiveRows(rows)];
+}
+
 /** Read-only load for request-path projections (issue #798): no lease, and the
     validated registry is cached against the SQLite collection revision.
     Every call still returns independently mutable records via the same revive
     pass `loadPipelines` uses, so a projection overlay can never write into the
     cache. */
-export function loadPipelinesForProjection(onSource?: (source: Pipeline) => void): Pipeline[] {
-  return boardPipelines(cachedPipelines()).map((pipeline) => {
+export function loadPipelinesForProjection(onSource?: (source: Pipeline) => void, ownership?: FilesOwnership): Pipeline[] {
+  const rows = ownership && process.env.LLV_FILES_RESPONSE_WORKER === "1"
+    ? filesBoardPipelines(ownership) : boardPipelines(cachedPipelines());
+  return rows.map((pipeline) => {
     onSource?.(pipeline);
     return withDeliveryPublicationDetail(cloneLoadedPipeline(pipeline));
   });
@@ -1004,16 +1080,27 @@ export function loadPipelinesForList(): readonly Pipeline[] {
 
 // Keep controller and history walks on their original collections. Only
 // board readers supplement the hot generation with visible unfinished rows.
-const boardGenerations = new WeakMap<readonly Pipeline[], { revision: number; rows: readonly Pipeline[] }>();
+const boardGenerations = new WeakMap<readonly { id: string }[], { revision: number; extra: Pipeline[] }>();
+const combinedBoards = new WeakMap<readonly Pipeline[], readonly Pipeline[]>();
 export function loadBoardPipelines(): readonly Pipeline[] {
   return registerPipelineProjects(boardPipelines(cachedPipelines()));
 }
 
 function boardPipelines(hot: readonly Pipeline[]): readonly Pipeline[] {
+  const extra = openArchiveRows(hot);
+  if (!extra.length) return hot;
+  const held = combinedBoards.get(extra);
+  if (held) return held;
+  const rows = [...hot, ...extra];
+  combinedBoards.set(extra, rows);
+  return rows;
+}
+
+function openArchiveRows(hot: readonly { id: string }[]): Pipeline[] {
   const archive = archiveStore();
   const revision = archive.revision();
   const held = boardGenerations.get(hot);
-  if (held?.revision === revision) return held.rows;
+  if (held?.revision === revision) return held.extra;
   const db = sharedStateReadonlyDatabase(archive.filename);
   const extra: Pipeline[] = [];
   let active: Set<string> | undefined;
@@ -1025,9 +1112,8 @@ function boardPipelines(hot: readonly Pipeline[]): readonly Pipeline[] {
     const lane = decodePipeline(parseSqliteJson(row.value_json, db), "pipelines_archive");
     if (lane) extra.push(lane);
   }
-  const rows = extra.length ? [...hot, ...extra] : hot;
-  boardGenerations.set(hot, { revision, rows });
-  return rows;
+  boardGenerations.set(hot, { revision, extra });
+  return extra;
 }
 
 function registerPipelineProjects(pipelines: readonly Pipeline[], snapshot = projectAliasSnapshot()): readonly Pipeline[] {

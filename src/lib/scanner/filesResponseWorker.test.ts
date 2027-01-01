@@ -215,6 +215,107 @@ test("files response projection runs in an isolated worker process", async () =>
   }
 });
 
+test("files worker reads no unchanged lane payloads and replays one edit across a directory refresh", async () => {
+  const { Database } = await import("bun:sqlite");
+  const { buildPipeline, PIPELINES_SCHEMA_VERSION } = await import("@/lib/pipelines/store");
+  const state = scratchState(), runtime = runtimeFor(state);
+  const program = path.join(state, "observe.ts"), counter = path.join(state, "reads");
+  const now = "2026-10-18T12:00:00Z";
+  const pinnedPath = path.join(state, "pinned.jsonl");
+  const effectiveRole = { roleId: null, engine: "codex", model: "gpt-6-astra", effort: "high", access: "read-write", promptScaffold: null } as const;
+  const lanes = Array.from({ length: 8 }, (_, index) => {
+    const lane = buildPipeline({ id: `read-check-${index}`, task: "Original", project: "fixture", repoDir: state,
+      spec: "read-marker".repeat(512), srcPath: null, srcConversationId: null, now, state: "draft",
+      stages: index === 1 ? [{ id: "build", kind: "run", prompt: "build", next: null, effectiveRole }] : [] });
+    if (index === 1) lane.runs[0]!.attempts.push({
+      n: 1, state: "passed", effectiveRole, launchId: null, conversationId: null, sessionId: null, agentPath: pinnedPath,
+      paneId: null, flowId: null, startedAt: now, completedAt: now, input: null, activatedBy: null, output: null, verdict: null, error: null,
+    });
+    return index ? { ...lane, state: "closed", closedAt: now, cursor: null } : lane;
+  });
+  // Count payloads crossing SQLite in the actual child. Advance past the
+  // directory TTL after every answer without sleeping or timing the worker.
+  fs.writeFileSync(program, `
+    import { Database } from "bun:sqlite";
+    import fs from "node:fs";
+    const seen = new WeakSet();
+    let reads = 0, clock = Date.parse(${JSON.stringify(now)});
+    Date.now = () => clock;
+    const count = row => { if (row?.value_json?.includes("read-marker")) reads++; };
+    for (const name of ["prepare", "query"]) {
+      const open = Database.prototype[name];
+      Database.prototype[name] = function(...args) {
+        const statement = open.apply(this, args);
+        if (seen.has(statement) || !this.filename.endsWith("state.sqlite")) return statement;
+        seen.add(statement);
+        for (const method of ["get", "all", "iterate"]) {
+          const read = statement[method].bind(statement);
+          Object.defineProperty(statement, method, { configurable: true, writable: true, value(...bindings) {
+            const result = read(...bindings);
+            if (method === "iterate") return (function*() { for (const row of result) { count(row); yield row; } })();
+            if (method === "all") result.forEach(count);
+            else count(result);
+            return result;
+          } });
+        }
+        return statement;
+      };
+    }
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (...args) => {
+      fs.writeFileSync(${JSON.stringify(counter)}, String(reads));
+      reads = 0;
+      clock += 15000;
+      return write(...args);
+    };
+    await import(${JSON.stringify(WORKER_PATH)});
+  `);
+  runtime.launch = { ...runtime.launch!, workerPath: program };
+  fs.writeFileSync(path.join(state, "pipelines.json"), JSON.stringify({ schemaVersion: PIPELINES_SCHEMA_VERSION, pipelines: lanes }));
+  const read = async (count: number, stateDetail: string | null) => {
+    const { body } = await buildFilesResponseInWorker(request, runtime);
+    const answer = JSON.parse(body);
+    expect(answer.pipelinesError).toBeUndefined();
+    expect(answer.pipelines).toMatchObject([{ task: "Original", stateDetail }]);
+    expect(Number(fs.readFileSync(counter, "utf8"))).toBe(count);
+  };
+  const pinned = async (count: number, detail: string | null) => {
+    const { body } = await buildFilesResponseInWorker({ ...request, url: request.url + "?path=" + encodeURIComponent(pinnedPath) }, runtime);
+    expect(JSON.parse(body).pipelines).toMatchObject([{ task: "Original" }, { restored: true, stateDetail: detail }]);
+    expect(Number(fs.readFileSync(counter, "utf8"))).toBe(count);
+  };
+  const change = (stateDetail: string, journal: boolean, index = 0) => {
+    const peer = new Database(path.join(state, "state.sqlite"));
+    try {
+      peer.transaction(() => {
+        peer.run("UPDATE state_collections SET revision=revision+1 WHERE collection='pipelines'");
+        peer.run(`UPDATE state_rows SET value_json=json_set(value_json,'$.stateDetail',?), row_revision=row_revision+1
+          WHERE collection='pipelines' AND row_key=?`, [stateDetail, lanes[index]!.id]);
+        if (journal) peer.run(`INSERT INTO state_changes SELECT collection,revision,?,'upsert'
+          FROM state_collections WHERE collection='pipelines'`, [lanes[index]!.id]);
+      })();
+    } finally { peer.close(); }
+  };
+  try {
+    await read(lanes.length, null);
+    await read(0, null);
+    change("Edited", true);
+    await read(1, "Edited");
+    await read(0, "Edited");
+    await pinned(1, null);
+    await pinned(0, null);
+    change("Updated pin", true, 1);
+    await pinned(2, "Updated pin");
+    await pinned(0, "Updated pin");
+    change("Missing change", false);
+    await read(lanes.length, "Missing change");
+    await read(0, "Missing change");
+    await drainFilesResponseWorker("restart lane reader");
+    await read(lanes.length, "Missing change");
+    await read(0, "Missing change");
+  } finally { await stopTestWorker(); fs.rmSync(state, { recursive: true, force: true }); }
+}, 30_000);
+
 /* #1814: production forked one ~1.2 GB worker every ten seconds because every
    build got its own process. A burst has to be served by one. */
 test("a burst of rapid sequential projections is served by one worker process", async () => {

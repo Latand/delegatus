@@ -52,3 +52,46 @@ for (const outcome of ["commit", "verification refusal", "projection refusal"] a
     }
   });
 }
+
+test("files worker shares one reader across collections and preserves a caller's read on nested refusal", async () => {
+  const { SqliteStateCollection, sharedStateReadonlyDatabase, stateReadonlyConnectionCountForTests,
+    resetStateReadonlyReaderForTests } = await import("./sqliteStateStore");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "worker-reader-"));
+  const filename = path.join(root, "state.sqlite");
+  const previous = process.env.LLV_FILES_RESPONSE_WORKER;
+  try {
+    for (const collection of ["first", "second"]) importStateCollection(filename, {
+      collection, schemaVersion: 1, migrationId: "reader-lifetime",
+      rows: [{ key: "key", value: collection, controllerActive: false }],
+      sourceName: "fixture.json", sourceSha256: null, sourceBytes: 0, gap: null, release: null,
+    });
+    process.env.LLV_FILES_RESPONSE_WORKER = "1";
+    const before = stateReadonlyConnectionCountForTests();
+    const reader = (collection: string, refuse = false) => new SqliteStateCollection<string>(filename, {
+      collection, schemaVersion: 1, busyMessage: "busy", strictDecode: true,
+      key: () => "key", clone: value => value,
+      decode: value => {
+        if (refuse) throw new Error("refused");
+        return typeof value === "string" ? value : null;
+      },
+    });
+    const first = reader("first"), second = reader("second");
+    const db = sharedStateReadonlyDatabase(filename);
+    db.exec("BEGIN");
+    try {
+      expect(first.loadReadonly()).toEqual(["first"]);
+      first.close();
+      expect(() => reader("second", true).loadReadonly()).toThrow("refused");
+      expect(() => reader("absent")).toThrow("not initialized");
+      expect(db.inTransaction).toBe(true);
+      expect(second.loadReadonly()).toEqual(["second"]);
+    } finally { db.exec("ROLLBACK"); }
+    expect(second.loadReadonly()).toEqual(["second"]);
+    expect(stateReadonlyConnectionCountForTests() - before).toBe(1);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_FILES_RESPONSE_WORKER;
+    else process.env.LLV_FILES_RESPONSE_WORKER = previous;
+    resetStateReadonlyReaderForTests();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
