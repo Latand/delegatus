@@ -1733,6 +1733,45 @@ test.each(["owner", "member", "revoked", "once"] as const)("an unreadable %s age
     else expect(store.turnTeammate(f.conversation.id)).toBe(who === "member" ? "m_member" : null);
   }, false, "claude"));
 
+test.each(["revoke", "narrow"] as const)("a rotation mandate survives changes to the last speaker's access: %s", async mode =>
+  withTeamAgents(async f => {
+    const { canDiscardOperation } = await import("./queuedAuthor");
+    const { assertMemberLaunchAllowed } = await import("@/lib/team/memberLaunchAuthority");
+    const { reconcileMemberRevocations } = await import("@/lib/team/memberRevocation");
+    const { waitForStructuredInitialMessage } = await import("./structuredSpawn");
+    const workspace = { memberId: "m_member", workspaceId: "w_queue", fromMessage: true as const };
+    const spawn = beginLegacySpawnFixture(f.registry, { engine: "claude", cwd: f.root,
+      launchProfile: { ...f.conversation.generations.at(-1)!.launchProfile, workspace } });
+    if (spawn.kind !== "created") throw new Error("spawn refused");
+    const origin = spawnMessageOrigin(spawn.receipt, f.registry);
+    const id = f.conversation.id;
+    let busy = true;
+    const health = f.host.health.bind(f.host);
+    f.host.health = async () => ({ ...await health(), status: busy ? "active" : "idle", activeTurnRef: busy ? "busy" : null });
+    await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }], { registry: f.registry, client: f.client, ...quiet });
+    f.registry.holdDelivery(id, "mandate", "Coordinate", "text", [], null, { operationId: "mandate", origin });
+    f.journal.executeOperation({ kind: "send", conversationId: id, operationId: "mandate", idempotencyKey: "mandate",
+      policy: "queue", text: "Coordinate", origin });
+    await settleQueue();
+    expect(f.host.ledger.writes).toEqual([]);
+    expect(f.journal.operationResult("mandate")!.receipt.status).toBe("queued");
+    const removable = canDiscardOperation({ kind: "member", memberId: workspace.memberId }, f.registry,
+      f.registry.deliverySnapshotForOperation("mandate"), "mandate", id);
+    if (mode === "narrow") teamStore().removeWorkspaceMember(workspace.workspaceId, workspace.memberId);
+    else {
+      revokeWaitingMember();
+      await reconcileMemberRevocations({ store: teamStore(), registry: f.registry, client: f.client, assertActive: () => {} });
+    }
+    busy = false;
+    await settleQueue();
+    await waitForStructuredInitialMessage(f.client, "mandate", { timeoutMs: 0 });
+    expect(f.host.ledger.writes).toHaveLength(1);
+    const current = f.registry.spawnReceipt(spawn.receipt.launchId)!;
+    expect(current.state).toBe(spawn.receipt.state);
+    assertMemberLaunchAllowed(current);
+    expect(removable).toBe(false);
+  }, false, "claude"));
+
 test.each(["revoke", "narrow", "owner"] as const)("busy Claude relay, parallel question and first prompt preserve the author: %s", async mode =>
   withTeamAgents(async f => {
     const id = f.conversation.id, generation = f.conversation.generations.at(-1)!;

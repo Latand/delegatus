@@ -2968,8 +2968,11 @@ export function spawnMessageOrigin(receipt: SpawnReceipt, registry: AgentRegistr
     ?.find((entry) => entry.kind === "pipeline" || entry.kind === "flow");
   if (membership) return delegatusMessageOrigin(membership.kind, receipt.explicitProject ?? receipt.launchProfile.project, receipt.cwd);
   if (receipt.delegationDepth === 0) {
-    const memberId = receipt.launchProfile.workspace?.memberId;
-    return personMessageOrigin(memberId ? { kind: "member", memberId } : { kind: "operator" });
+    // A rotated seat can inherit a speaker's workspace without that person launching it.
+    const workspace = receipt.launchProfile.workspace;
+    return workspace?.memberId && !workspace.fromMessage
+      ? personMessageOrigin({ kind: "member", memberId: workspace.memberId })
+      : { kind: "operator" };
   }
   if (receipt.delegationDepth === null || receipt.delegationDepth === undefined) return undefined;
   return agentMessageOrigin(registry.readOnlySnapshot(), receipt.parentConversationId, receipt.parentConversationId

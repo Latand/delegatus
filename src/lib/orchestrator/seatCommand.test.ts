@@ -3697,7 +3697,7 @@ test("an exhausted admission revision replay keeps its own safe cause", async ()
 });
 
 
-for (const lastAuthor of ["member", "owner"] as const) test(`automatic rotation retains message authority until the owner speaks: ${lastAuthor}`, async () => {
+for (const [by, lastAuthor] of [["tick", "member"], ["operator", "member"], ["tick", "owner"]] as const) test(`${by} rotation retains the workspace without attributing the mandate to the last ${lastAuthor}`, async () => {
   const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
   const { createWorkspace } = await import("@/lib/team/workspaces");
   const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
@@ -3715,19 +3715,29 @@ for (const lastAuthor of ["member", "owner"] as const) test(`automatic rotation 
     const conversation = registry.ensureForkedConversation("claude", path.join(sandbox, "seat.jsonl"), null,
       emptyLaunchProfile({ cwd: sandbox, project: "proj-a" }));
     const { deps } = dependencies();
-    let admittedWorkspace: unknown;
+    let admittedWorkspace: import("@/lib/team/workspacePrincipal").WorkspacePrincipal | undefined;
     const spawn = deps.spawn;
     deps.spawn = (body, automatic, admission) => {
       admittedWorkspace = admission?.workspace;
       return spawn(body, automatic, admission);
     };
-    expect((await executeOrchestratorSeatRequest({ ...spawnRequest("workspace-old-seat"), conversationId: conversation.id }, deps)).status).toBe(200);
     store.admitConversationMember(conversation.id, "m_member");
     if (lastAuthor === "owner") store.admitConversationMember(conversation.id, owner.id);
-    expect((await executeOrchestratorRotation({ project: "proj-a", clientRequestId: "workspace-seat-rotation" }, deps)).status).toBe(200);
+    // The conversation carries its last speaker's reach into designation.
+    // Speaking to an already designated installation seat cannot change its authority.
+    expect((await executeOrchestratorSeatRequest({ ...spawnRequest("workspace-old-seat"), conversationId: conversation.id },
+      deps, { kind: "agent", conversationId: conversation.id, seatEpoch: null })).status).toBe(200);
+    expect((await executeOrchestratorRotation({ project: "proj-a", clientRequestId: "workspace-seat-rotation" }, deps,
+      by === "tick" ? null : { kind: "operator", conversationId: null })).status).toBe(200);
     const expected = lastAuthor === "owner" ? undefined : { memberId: "m_member", workspaceId };
     // The launch is told the fence came from a message; the seat record says so in its own field.
     expect(admittedWorkspace).toEqual(expected && { ...expected, fromMessage: true });
+    const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
+    const { spawnMessageOrigin } = await import("@/lib/runtime/structuredSpawn");
+    const launch = beginLegacySpawnFixture(registry, { engine: "claude", cwd: sandbox,
+      launchProfile: emptyLaunchProfile({ cwd: sandbox, project: "proj-a", workspace: admittedWorkspace }) });
+    if (launch.kind !== "created") throw new Error("rotation launch refused");
+    expect(spawnMessageOrigin(launch.receipt, registry)).toEqual({ kind: "operator" });
     expect(orchestratorSeatFor("proj-a").active?.workspace).toEqual(expected);
     expect(orchestratorSeatFor("proj-a").active?.workspaceFromMessage).toBe(expected ? true : undefined);
   } finally { registry.close(); resetTeamStoreForTests(); }
