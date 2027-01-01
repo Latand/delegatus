@@ -290,10 +290,12 @@ The existing verdict parser and settlement path normalize findings and handle
 pass, fail, decision requests and fail edges into local or Cloud fix stages.
 Confirmed failed Codex Cloud turns, missing environments, Cloud limits and
 exhausted availability retries stop with the original reason. Running locally
-requires an explicit runtime override. Claude Cloud retains its existing visible
-fallback to the same stage locally once.
+requires an explicit runtime override. A Claude Cloud stage falls back visibly to
+the same stage locally only when it never started in the cloud; a submitted one
+parks like a Codex Cloud stage ("A submitted Claude Cloud session", below).
 A failed read of a task retries with the receipt under a durable limit of three
-consecutive failures, after 30 seconds and then two minutes. Before a receipt, a
+consecutive failures, after 30 seconds and then two minutes. A Claude Cloud
+reply that cannot be read is such a failure (#5649). Before a receipt, a
 retryable failure waits two and then four seconds under the same limit.
 Exhausted reads and a reached limit park with the original receipt; they never
 authorize local execution.
@@ -301,7 +303,8 @@ A poll confirms failure only for a provider turn marked failed or interrupted,
 with an absent error or an error object containing a nonempty message. An error
 on another status or a malformed error parks with the receipt. A confirmed failed
 poll stores `failureConfirmed`; a legacy eligibility flag without that proof
-cannot release a known task. An explicit retry reconciles an unresolved receipt
+cannot release a known task. A submitted Claude record also needs
+`failureVerified`, because earlier versions confirmed every failed turn. An explicit retry reconciles an unresolved receipt
 under a fresh observation budget without submitting another turn. A completed
 result rejected for its missing or contradictory verdict permits a fresh attempt
 using the current stage definition and an eligible account, including a local runtime override; the old
@@ -421,9 +424,10 @@ configuration invalidates the exact prepared binding. Saved readiness becomes
 `unavailable` with its cause and a 30-minute cooldown. A late reply checks the
 binding revision, principal, selection and account credential version; it cannot
 invalidate a successor binding. Routine preparation can validate it again after
-the cooldown. New Codex Cloud failures never start a local stage automatically.
+the cooldown. New Codex Cloud failures never start a local stage automatically, and neither
+does the failure of a submitted Claude Cloud session.
 A saved local-fallback intent from an earlier version can still resume visibly.
-Claude Cloud retains its existing fallback policy.
+Claude Cloud still falls back for a stage that never started in the cloud.
 
 `list_pipelines`, compact/full `get_pipeline`, stage reads and stage report
 acknowledgements expose `execution`: `requestedRuntime`, `executionRuntime` and
@@ -494,3 +498,34 @@ old task as abandoned (`cloud.submissionAbandoned`, shown as `custodyReleased`
 in the stage read) and starts attempt N+1 on the stage's current runtime. The
 remote task is never polled again and its result is ignored. Without an
 override, `retry-stage` keeps collecting from the original task.
+
+## A submitted Claude Cloud session (#5648, #5649)
+
+**Background work.** A Claude turn can end while commands it started in the
+background still run; a task notification wakes a later turn that answers. The
+poll answers `pending` for that, and the final message, model and diff are read
+from the later turn that carries the receipt. The binding rule is in
+`claude-code-cloud.md` §4.4, "Poll and read".
+
+**Custody.** A session with a receipt never starts locally by itself. It parks
+with its reason and the way on. `retry-stage` reads the same session again while
+its end is unknown (the observation limit, failed or unreadable reads, a failed
+turn whose session still holds background work or has a turn under way, a
+history too long to read whole), so a session that finished
+meanwhile is collected and no second writer starts beside one that may still
+run. Only a confirmed failure releases it: a failed turn or a turn without the
+receipt with nothing running, or an ended session. `retry-stage` then submits a
+new one. `override-stage` to another runtime followed by `retry-stage` gives the
+session up, as under "Leaving cloud custody".
+
+**Unreadable replies.** For a session with a receipt, a body that fails to
+arrive, an empty body, a body that is not JSON and JSON of another shape, on the
+session record or its events (an empty status, or a page with rows and none
+usable, included), keep the last observation and use the budget of
+three consecutive failures above. A good read clears the count. The recorded
+reason names the read, the HTTP status and, for a JSON object, up to eight of
+its top-level key names; a key outside the known field names is only counted, and
+no value is recorded. Before a receipt nothing is retried that could submit
+twice.
+
+A Codex Cloud task is unaffected by all three.

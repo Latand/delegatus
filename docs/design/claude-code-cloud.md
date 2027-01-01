@@ -129,7 +129,8 @@ companion. Use the parallelism the cloud's own limits allow. When the cloud is
 unavailable or its own limits are exhausted (account limits excluded), retry,
 confirm, then run locally once. A run cut by a cloud time limit falls back
 locally. The operator asked for "exactly that per-stage runtime" for Claude,
-so the same rules apply to Anthropic's cloud.
+so the same rules apply to Anthropic's cloud. Since #5648 the local run is only
+for a stage that never started in the cloud; a submitted one parks (4.8).
 
 Operator answer, 2026-11-01, on the slice 1 decision form («Можно оставлять дату
 retention … Кто хочет, тот отключает, кто не хочет, тот не отключает»): model
@@ -492,8 +493,12 @@ verdict parsing, `prepareCloudPatch`/`applyCloudPatch`, hooks and publication.
   it is read again, so adoption waits for it and the window can end unknown.
 - An unknown run or send outcome parks with the receipt, the contract Codex
   Cloud has today. It does not fall back after ten minutes as 4.8 proposed.
-- A turn that read the last part and ended without its receipt is a confirmed
-  failure, which falls back locally. §4.4 kept polling, but nothing later can bind.
+- A turn that read the last part and ended without its receipt, with no
+  background work running, is a confirmed failure. While background work runs it
+  is pending and a later turn of the session can answer (#5648, 4.4, Poll and
+  read).
+- A stage whose session was submitted never moves to this machine by itself
+  (#5648, 4.8).
 - `PipelinePorts.claudeCloudClient` sits beside `cloudClient` in place of the
   `cloudClients` registry. Result 73's composer was already on `main`.
 - The stage's model and effort are sent with `/model` and `/effort` (O23), so a
@@ -1023,13 +1028,49 @@ setup actions are described in `docs/design/claude-cloud-auto-prepare.md`.
   has object findings or is malformed: the turn counts as ended without a
   message carrying the token.
 
+  **Background work (#5648).** A turn can end while commands the session
+  started in the background still run; a task notification then wakes the
+  session and a later turn answers. Such a later turn's `result` does not name
+  the last part. So when the turn that read the part ends without the answer,
+  and background work ran at its end, the attempt stays pending and each later
+  turn is judged the same way: its own `result`, its own receipt, its own
+  export. The first that carries the receipt is the bound turn, and the final
+  message, its model, the diff and the usage all come from it. A queued part's
+  event can precede the end of the turn that was running, so the first turn
+  starts after the last such result. Later turns that answer somebody's
+  follow-up never bind: a message sent to the session marks the turn whose
+  `result` lists it, or the turn its event sits in. A row that names the sending
+  account (`sent_by_account_id`) is such a message, whatever its text says. A turn that ends in an error fails. A turn without
+  the answer and with nothing running is a confirmed failure. While work runs,
+  a message with the receipt and no verdict is a progress note.
+
+  The last part is the first user event that opens with its header, so a header
+  quoted inside a later message, or a whole copy sent later, binds nothing. A
+  failed turn still counts as running, and keeps custody, while work runs at
+  the newest event or a turn may be under way after the newest `result` (a task
+  notification still to wake the session, or a turn begun and not ended). Its
+  recorded reason is fixed text naming at most one of the provider's known
+  result types, never the provider's prose.
+
+  Which work runs is read at the turn's end: the newest
+  `system/background_tasks_changed` list the session had written, then every
+  `task_started` and `task_notification` after it, ignoring ambient and
+  foreground tasks. Without any list, those events alone. The walk back through
+  the events, the same for the poll, the final message and the diff, therefore
+  reads the whole session. A history with more pages behind the walk's bound
+  settles nothing: the read is refused and the stage parks with its custody.
+  A row without its sequence number or payload type makes its page unreadable
+  (#5649). A session that never
+  reports the end of its work stays pending until the stage's observation limit,
+  then parks.
+
   `readFinalMessage` returns that message without its receipt line. The
   verdict goes through `parsePipelineStageVerdict` (engine.ts:2658), as for
   Codex. The model is confirmed where the events report it (U2, U3). Until the
   turn ends, the result is unknown and the attempt keeps polling. A turn that
-  ended in an error, or without a message carrying the token, is a failed
-  attempt; a message with the wrong token or none is never parsed as the
-  verdict. No ended turn by the deadline is the deadline's `cloud-limit` (4.8),
+  ended in an error, or without a message carrying the token while nothing runs
+  in the background, is a failed attempt; a message with the wrong token or none
+  is never parsed as the verdict. No ended turn by the deadline is the deadline's `cloud-limit` (4.8),
   never a verdict. `tokens`, `queued` and `lastPartEvent` are persisted, so a
   restart between the last send and the end of its turn binds the same way. A
   follow-up for missing diff blocks (4.6) is bound the same way by its own
@@ -1085,8 +1126,10 @@ the stage's `cloudLimitMinutes`, for readers and writers alike
   contract as PR #3302's cloud stages. For Claude it starts with the receipt
   line and counts only when bound to the last part (4.4, Poll and read). It settles through `tickCloudStage` and
   the existing fail edges.
-- **Tokens:** a settling poll also returns `modelUsage` from the session's
-  newest `result` that reports any, and Activity counts it
+- **Tokens:** a settling poll also returns `modelUsage`, the session's running
+  totals as the bound turn's own `result` reports them, and Activity counts it.
+  A bound turn that reports none has unknown usage; a later turn's spend is not
+  the stage's. A session that ends with no bound turn reports its newest totals
   (`docs/design/activity-token-usage.md` §4 rule 11).
 - **Diff (S4):** for build and fix stages, the runtime lines tell the session
   to run, as its last step: `git add -A`, `git diff --cached --binary <headSha>`
@@ -1138,18 +1181,40 @@ Delegatus never changes a session's sharing; sessions are private by default
 
 ### 4.8 Fallback to this machine
 
-One policy for both providers, in `cloudStage.ts:
-cloudFallbackDecision(attempt, failure)`, using the classes checks already use:
+**As built (#5648).** A stage moves to this machine by itself only when it
+provably never started in the cloud. Once the session's receipt is recorded, a
+failure parks the lane with its reason, as a Codex Cloud stage does, and the
+operator decides. A move saved by an earlier version still resumes. `retry-stage`
+never runs a second session beside one that may still run:
+
+| Park of a submitted session | What `retry-stage` does |
+| --- | --- |
+| Observation limit, three failed or unreadable reads, a refusal of the controller's own (model, head, patch) | Reads the same session again under a new limit, and collects it if it finished meanwhile |
+| A turn that failed while the session still holds background work or has a turn under way | The same: the session may run again |
+| A history too long to read whole | The same: nothing was proved about the session |
+| A confirmed failure: a failed turn or a turn without the receipt with nothing running, or a session that ended (archived, cancelled, failed) | Starts a new session |
+
+To run the stage here instead, move it with `override-stage runtime=local`, then
+`retry-stage`.
+
+A Claude failure is confirmed only when the record also says
+`failureVerified`. Earlier versions confirmed every failed turn, so their
+submitted records stay held and `retry-stage` reads the session again.
+
+The plan below had one policy for both providers, in `cloudStage.ts:
+cloudFallbackDecision(attempt, failure)`, using the classes checks already use.
+Its column for a failure before a receipt still describes the classes; nothing
+after a receipt falls back:
 
 | Class | Claude examples | Codex examples | Before a receipt | After a receipt |
 | --- | --- | --- | --- | --- |
-| `unavailable` | Run call whose connection never opened (DNS failure, connection refused), "Session creation failed", setup script failed, checkout of the head failed; an unknown run or send outcome left unresolved (4.4 steps 4 and 8) | Socket refused or lost, `environmentUnavailable` | One retry after 60 seconds, or `Retry-After` up to 15 minutes. A second failure confirms. An unknown outcome is never retried: it confirms when its window ends | Confirmed: fall back |
-| `cloud-limit` | Run call 429 (task's hourly cap); "limit on cloud sessions running at once"; deadline; VM stopped the task; VM reclaimed before export; permission wait over ten minutes | `cloudCapacityExceeded`, `environmentTimeLimitExceeded`, deadline | As `unavailable`. A `Retry-After` beyond 15 minutes confirms at once | Confirmed: fall back |
-| `CloudNotReady` | No task for the account, task paused or off, connectors attached | Environment setting cleared | Fall back at once, raise an attention item naming the setup to fix, mark the provider not ready for the project | Same |
+| `unavailable` | Run call whose connection never opened (DNS failure, connection refused), "Session creation failed", setup script failed, checkout of the head failed; an unknown run or send outcome left unresolved (4.4 steps 4 and 8) | Socket refused or lost, `environmentUnavailable` | One retry after 60 seconds, or `Retry-After` up to 15 minutes. A second failure confirms. An unknown outcome is never retried: it confirms when its window ends | Park |
+| `cloud-limit` | Run call 429 (task's hourly cap); "limit on cloud sessions running at once"; deadline; VM stopped the task; VM reclaimed before export; permission wait over ten minutes | `cloudCapacityExceeded`, `environmentTimeLimitExceeded`, deadline | As `unavailable`. A `Retry-After` beyond 15 minutes confirms at once | Park |
+| `CloudNotReady` | No task for the account, task paused or off, connectors attached | Environment setting cleared | Fall back at once, raise an attention item naming the setup to fix, mark the provider not ready for the project | Park |
 | `account-limit` | Subscription usage window spent; 401 on the login | `usageLimitExceeded`, `unauthorized` | No local fallback (2026-10-24). The account hold re-resolves among accounts that have a ready task, else waits for the reset like a local stage | Same |
-| `invalid` | A reply shape S0 did not record, a malformed event page | An RPC refusal outside the lists above | The attempt fails with its reason, as checks do | Same |
+| `invalid` | A reply shape S0 did not record, a malformed event page (retried once a receipt exists, #5649) | An RPC refusal outside the lists above | The attempt fails with its reason, as checks do | Same |
 
-Falling back means `phase = "fallen-back"`. The provider's `cancel` runs and its
+Before a receipt, falling back was planned as `phase = "fallen-back"`. The provider's `cancel` runs and its
 answer is recorded in `fallback.abandoned`. The same attempt then continues on
 the existing local path (the run-stage tick past the cloud branch) with the same
 engine, model, effort, account policy and accepted head. Nothing a cloud run

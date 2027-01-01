@@ -184,6 +184,21 @@ test("a required Cloud failure keeps the role and definition bound before a futu
   expect(attempt().definition).toEqual(definition);
 });
 
+test("a failed Codex turn parks with its own unchanged words, and retry-stage submits a new task", async () => {
+  const { h, submits } = await fixture();
+  await submitted(h);
+  h.ports.cloudClient!.poll = async () => ({ state: "failed", model: "gpt-6.1-sol", error: "Cloud limit reached" });
+  await step(h); await step(h); await step(h);
+  expect(lane().state).toBe("needs_decision");
+  expect(attempt().error).toBe("Codex Cloud required; Cloud execution failed: Cloud limit reached. Select runtime local explicitly to run on this machine.");
+  expect(attempt().cloud).toMatchObject({ error: "Cloud limit reached", failureConfirmed: true });
+  expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+  await step(h); await step(h);
+  expect(attempt().n).toBe(2);
+  expect(submits).toHaveLength(2);
+  expect(h.spawnInputs).toHaveLength(0);
+});
+
 test("an unanswered Cloud submission cannot start another paid turn or a local fallback", async () => {
   const { h, submits } = await fixture();
   h.ports.cloudClient!.submit = async input => {
