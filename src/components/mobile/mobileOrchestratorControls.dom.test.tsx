@@ -519,7 +519,7 @@ for (const rotate of [false, true]) {
       }) as typeof window.setInterval;
       window.clearInterval = (id) => {
         if (typeof id === "number" && timers.delete(id)) return;
-        clear.call(window, id);
+        Reflect.apply(clear, window, [id]);
       };
       try {
         const { host, root, files } = await openAccountDraft(rotate);
