@@ -1,5 +1,5 @@
 import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, savePipelines, pipelineRevision, rawPatchPipeline, entry, engineModule, finishReported } from "./engine.fixture";
-import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { abandonStillbornOrchestratorSeat, beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { clearStoredSeatRecord, damageStoredSeatRecord } from "@/lib/orchestrator/seatStoreFixture";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { mayAnswerPipelineDecision } from "./pipelineDecisionAuthority";
@@ -373,13 +373,27 @@ function designate(project: string, conversationId: string) {
   expect(completeOrchestratorSeatIntent({ project, clientRequestId, conversationId, path: null, now }).kind).toBe("activated");
 }
 
+const SUPERSEDED = "The creator seat was superseded.";
+const NO_INHERITANCE = "The initiating project's successor does not inherit creator authority.";
+const VACANT = "The target project has no active seat. Ask the operator to act directly or designate a seat for the target project.";
+const SEATED = "Ask the target project's current designated seat or the operator to act.";
+
+/** Each part is asserted alone, so losing any one of them fails by itself. */
+function expectExplains(text: string | null | undefined, present: string[], absent: string[] = []) {
+  for (const part of present) expect(text).toContain(part);
+  for (const part of absent) expect(text).not.toContain(part);
+}
+
 async function rotatedCreatorPark(f: Awaited<ReturnType<typeof fixture>>, shape: string) {
   const row = current();
   const source = shape === "same" ? row.project : "initiating-project";
   row.srcConversationId = "conversation_creator";
   designate(source, row.srcConversationId);
   savePipelines([row]);
-  designate(source, "conversation_successor");
+  if (shape !== "still seated") designate(source, "conversation_successor");
+  if (shape === "rolled back") expect(abandonStillbornOrchestratorSeat({ project: source,
+    clientRequestId: "designate-conversation_successor", error: "launch failed", now: "2026-12-28T07:01:00Z",
+    resolvable: () => false })).toMatchObject({ restored: null });
   if (shape === "other") designate(row.project, "conversation_target");
   const { parked, head, published, remoteTip } = await rewrittenCustodyPark(f, "amended");
   const request = { action: "publish" as const, acceptedSha: head };
@@ -389,13 +403,13 @@ async function rotatedCreatorPark(f: Awaited<ReturnType<typeof fixture>>, shape:
   return { parked, head, published, remoteTip, request, decision, agent };
 }
 
-test("MCP refuses a retired creator and its cross-project successor without retrying an authority denial", async () => {
+test.each(["unseated", "other"] as const)("MCP refuses a retired creator and its cross-project successor without retrying an authority denial (%s target)", async shape => {
   const f = await fixture();
   try {
-    const { parked, request, decision, agent } = await rotatedCreatorPark(f, "unseated");
-    const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
+    const { parked, request, decision, agent } = await rotatedCreatorPark(f, shape);
+    const { viewerMcpBindings, viewerMcpToolPolicy } = await import("@/lib/mcp/bindings");
     const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
-    const call = (conversationId: string, body: typeof request | typeof decision, transient = false) => {
+    const call = (conversationId: string, body: (typeof request | typeof decision) & { clientRequestId?: string }, transient = false) => {
       const bindings = viewerMcpBindings(undefined, undefined, {
         readPipelineRecord: current,
         callerAttribution: () => ({ kind: "manager", conversationId, role: "orchestrator" }),
@@ -403,22 +417,52 @@ test("MCP refuses a retired creator and its cross-project successor without retr
           transient ? Promise.resolve({ status: 503, error: "remote unavailable" }) : rawPatchPipeline(id, req, f.h.ports, actor),
       } as never);
       return createMcpToolService(bindings, new MemoryMcpReceiptStore()).callTool("pipeline_action",
-        { ...body, pipelineId: parked.id, clientRequestId: `${body.action}-${conversationId}-${transient}` });
+        { ...body, pipelineId: parked.id, clientRequestId: body.clientRequestId ?? `${body.action}-${conversationId}-${transient}` });
     };
     // The cross-project creator still matches the engine's creator check.
     // The external admission fence must stop it before dispatch.
     expect(mayAnswerPipelineDecision(parked, agent("conversation_creator"), "decision")).toBe(true);
-    const retired = await call("conversation_creator", request);
-    expect(retired).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false });
-    expect(JSON.stringify(retired)).not.toContain("conversation_successor");
-    expect(await call("conversation_creator", decision)).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false,
-      details: { status: 403 }, error: expect.stringContaining("target project's current seat") });
+    const refusals = [];
+    for (const body of [request, decision]) {
+      const retired = await call("conversation_creator", body);
+      expect(retired).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false, details: { status: 403 } });
+      expect(JSON.stringify({ ...retired, clientRequestId: null })).not.toContain("conversation_");
+      refusals.push(retired.ok ? null : retired.error);
+    }
+    // One fixed answer, whatever the lane's target looks like.
+    expect(new Set(refusals)).toEqual(new Set(["This seat was superseded and cannot act on the lane. Hand the decision to your own project's current seat with send_message. That seat can ask the target project's seat or the operator to decide, and inherits no creator rights. If your project has no seat, leave the decision to the operator."]));
+    // The handoff the refusal names is the one the write policy admits.
+    const { AgentRegistry } = await import("@/lib/agent/registry");
+    const snapshot = new AgentRegistry(path.join(f.repo, "..", "registry.json")).readOnlySnapshot();
+    const sent: unknown[] = [];
+    const sender = createMcpToolService({ ...viewerMcpBindings(), send_message: async (args: { conversationId?: unknown }) => {
+      sent.push(args.conversationId); return {};
+    } } as never, new MemoryMcpReceiptStore(), viewerMcpToolPolicy({
+      attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_creator", role: "orchestrator" }),
+      callerAttribution: () => ({ kind: "agent", conversationId: "conversation_creator", role: "orchestrator" }),
+      authorizedSeats: () => [], registrySnapshot: () => snapshot, listPipelineRecords: () => [], operatorLocale: () => "en",
+    } as never));
+    const send = (conversationId: string) => sender.callTool("send_message",
+      { conversationId, text: "Lane needs a custody decision", clientRequestId: `send-${conversationId}` });
+    expect(await send("conversation_successor")).toMatchObject({ ok: true });
+    expect(await send("conversation_target")).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false });
+    expect(sent).toEqual(["conversation_successor"]);
     expect(await call("conversation_successor", request)).toMatchObject({ ok: false, code: "delivery_refused", retryable: false,
-      details: { status: 403 }, error: expect.stringContaining("operator") });
+      details: { status: 403 }, error: expect.stringContaining(shape === "other" ? SEATED : VACANT) });
     expect(await call("conversation_successor", decision)).toMatchObject({ ok: false, code: "decision_refused", retryable: false,
-      details: { status: 403 }, error: expect.stringContaining("no active seat") });
+      details: { status: 403 }, error: expect.stringContaining(shape === "other" ? SEATED : VACANT) });
     expect(await call("conversation_successor", request, true)).toMatchObject({ ok: false, retryable: true, details: { status: 503 } });
     expect(current()).toEqual(parked);
+    // Without a remote the same publish can never succeed, for anyone.
+    const local = { ...parked, delivery: { ...parked.delivery!, target: { ...parked.delivery!.target, remote: "" } } };
+    savePipelines([local]);
+    const noRemote = await call("conversation_successor", { ...request, clientRequestId: "no-remote" });
+    expect(noRemote).toMatchObject({ ok: false, code: "delivery_refused", retryable: false, details: { status: 409 } });
+    expectExplains(noRemote.ok ? null : noRemote.error, ["set-delivery-remote", SUPERSEDED, NO_INHERITANCE,
+      shape === "other" ? SEATED : VACANT, "Publishing requires a delivery remote"]);
+    expect(await call("conversation_successor", { ...request, clientRequestId: "no-remote-transient" }, true))
+      .toMatchObject({ ok: false, retryable: true, details: { status: 503 } });
+    expect(current()).toEqual(local);
   } finally { clearStoredSeatRecord(); f.close(); }
 }, 30_000);
 
@@ -427,30 +471,43 @@ test.each(["same", "other", "unseated", "designated later"] as const)("custody a
   try {
     const { parked, head, published, remoteTip, request, decision, agent } = await rotatedCreatorPark(f, shape);
     const act = (id: string) => rawPatchPipeline(parked.id, request, f.h.ports, agent(id));
-    const owner = shape === "same" || shape === "other" ? "current designated seat" : "no active seat";
-    expect(parked.stateDetail).toContain(owner);
-    expect(parked.stateDetail).toContain("creator seat was superseded");
-    expect(parked.stateDetail).not.toContain("conversation_");
+    const answerAs = (id: string, clientRequestId: string) =>
+      rawPatchPipeline(parked.id, { ...decision, clientRequestId }, f.h.ports, agent(id));
+    const [owner, otherOwner] = shape === "same" || shape === "other" ? [SEATED, VACANT] : [VACANT, SEATED];
+    const plain = [otherOwner, "conversation_", "original creator conversation may also act"];
+    expectExplains(parked.stateDetail, [SUPERSEDED, owner], plain);
     if (shape === "same") {
       expect(parked.stateDetail).toContain("Its successor holds the target project's seat");
       expect(await act("conversation_creator")).toMatchObject({ status: 403, retryable: false });
     } else {
-      expect(parked.stateDetail).toContain("does not inherit");
-      expect(await act("conversation_successor")).toMatchObject({ status: 403, retryable: false, error: expect.stringContaining(owner) });
-      expect(await rawPatchPipeline(parked.id, { ...decision, clientRequestId: "answer-park" },
-        f.h.ports, agent("conversation_successor"))).toMatchObject({ status: 403, retryable: false, error: expect.stringContaining(owner) });
+      expectExplains(parked.stateDetail, [NO_INHERITANCE]);
+      for (const refused of [await act("conversation_successor"), await answerAs("conversation_successor", "answer-park")]) {
+        expect(refused).toMatchObject({ status: 403, retryable: false });
+        expectExplains(refused.error, [SUPERSEDED, NO_INHERITANCE, owner], plain);
+      }
     }
     expect(current()).toEqual(parked);
     expect(await remoteTip()).toBe(published);
     if (shape === "designated later") {
       savePipelines([{ ...parked, publicationRetryGate: { after: "prior-attempt" } }]);
-      expect(await act("conversation_successor")).toMatchObject({ status: 403, retryable: false,
-        error: expect.stringContaining("publicationRetryChallenge") });
+      const gated = await act("conversation_successor");
+      expect(gated).toMatchObject({ status: 403, retryable: false });
+      expectExplains(gated.error, [SUPERSEDED, NO_INHERITANCE, VACANT, "the clean HEAD must equal the passed commit",
+        "publicationRetryChallenge", "publicationRetrySha"], ["Once the producer has settled"]);
       expect(await rawPatchPipeline(parked.id, request, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR)).toMatchObject({ status: 409 });
       savePipelines([parked]);
       designate(parked.project, "conversation_replacement");
-      expect(await act("conversation_successor")).toMatchObject({ status: 403, retryable: false,
-        error: expect.stringContaining("current designated seat") });
+      expectExplains((await act("conversation_successor")).error, [SUPERSEDED, NO_INHERITANCE, SEATED], [VACANT]);
+      // Both seats rotate again: the handoff follows the seats of the moment.
+      designate("initiating-project", "conversation_successor_two");
+      designate(parked.project, "conversation_replacement_two");
+      for (const id of ["conversation_successor", "conversation_successor_two", "conversation_replacement"]) {
+        for (const refused of [await act(id), await answerAs(id, `answer-${id}`)]) {
+          expect(refused).toMatchObject({ status: 403, retryable: false });
+          expectExplains(refused.error, [SUPERSEDED, NO_INHERITANCE, SEATED], [VACANT, "conversation_", "original creator conversation may also act"]);
+        }
+      }
+      expect(current()).toEqual(parked);
     }
     if (shape === "unseated") {
       const answer = (clientRequestId: string) => rawPatchPipeline(parked.id, { ...decision, clientRequestId },
@@ -462,6 +519,21 @@ test.each(["same", "other", "unseated", "designated later"] as const)("custody a
       savePipelines([{ ...parked, delivery: { ...parked.delivery!, target: { ...parked.delivery!.target, remote: "" } } }]);
       expect(await answer("answer-no-remote")).toMatchObject({ status: 403, retryable: false,
         error: expect.stringContaining("Publishing requires a delivery remote") });
+      // The remote can also vanish while the head is being verified.
+      savePipelines([parked]);
+      const exec = f.h.ports.exec;
+      const local = { ...parked, delivery: { ...parked.delivery!, target: { ...parked.delivery!.target, remote: "" } } };
+      let vanished = false;
+      f.h.ports.exec = async (...args) => {
+        const result = await exec(...args);
+        if (!vanished && args[1].includes("ls-remote")) { vanished = true; savePipelines([local]); }
+        return result;
+      };
+      const raced = await rawPatchPipeline(parked.id, request, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+      f.h.ports.exec = exec;
+      expect(vanished).toBe(true);
+      expect(raced).toMatchObject({ status: 409, retryable: false });
+      expectExplains(raced.error, ["set-delivery-remote", SUPERSEDED, VACANT]);
       savePipelines([parked]);
       damageStoredSeatRecord();
       expect(await act("conversation_successor")).toMatchObject({ status: 403, retryable: true,
@@ -485,8 +557,40 @@ test.each(["same", "other", "unseated", "designated later"] as const)("custody a
       expect(await remoteTip()).toBe(published);
     }
     const accepted = shape === "unseated" ? await rawPatchPipeline(parked.id, request, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR)
-      : await act(shape === "same" ? "conversation_successor" : "conversation_replacement");
+      : await act(shape === "same" ? "conversation_successor" : shape === "other" ? "conversation_replacement" : "conversation_replacement_two");
     expect(accepted.error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(await remoteTip()).toBe(head);
+  } finally { clearStoredSeatRecord(); f.close(); }
+}, 30_000);
+
+test("a creator whose replacement was rolled back is superseded with no successor to name", async () => {
+  const f = await fixture();
+  try {
+    const { parked, request, decision, agent } = await rotatedCreatorPark(f, "rolled back");
+    const absent = [NO_INHERITANCE, "Its successor", "original creator conversation may also act", "conversation_"];
+    expectExplains(parked.stateDetail, [SUPERSEDED, VACANT], absent);
+    for (const refused of [await rawPatchPipeline(parked.id, request, f.h.ports, agent("conversation_outsider")),
+      await rawPatchPipeline(parked.id, { ...decision, clientRequestId: "answer-rolled-back" }, f.h.ports, agent("conversation_outsider"))]) {
+      expect(refused).toMatchObject({ status: 403, retryable: false });
+      expectExplains(refused.error, [SUPERSEDED, VACANT], absent);
+    }
+    expect(current()).toEqual(parked);
+  } finally { clearStoredSeatRecord(); f.close(); }
+}, 30_000);
+
+test("a creator that still holds the initiating seat is not described as superseded and can accept the head", async () => {
+  const f = await fixture();
+  try {
+    const { parked, head, remoteTip, request, decision, agent } = await rotatedCreatorPark(f, "still seated");
+    const present = [VACANT, "The original creator conversation may also act if still authorized."];
+    expectExplains(parked.stateDetail, present, ["superseded", NO_INHERITANCE]);
+    for (const refused of [await rawPatchPipeline(parked.id, request, f.h.ports, agent("conversation_outsider")),
+      await rawPatchPipeline(parked.id, { ...decision, clientRequestId: "answer-still-seated" }, f.h.ports, agent("conversation_outsider"))]) {
+      expect(refused).toMatchObject({ status: 403, retryable: false });
+      expectExplains(refused.error, present, ["superseded", NO_INHERITANCE]);
+    }
+    expect((await rawPatchPipeline(parked.id, request, f.h.ports, agent("conversation_creator"))).error).toBeUndefined();
     await tickPipelines([], f.h.ports);
     expect(await remoteTip()).toBe(head);
   } finally { clearStoredSeatRecord(); f.close(); }

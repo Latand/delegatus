@@ -6752,6 +6752,13 @@ function isCustodyDecision(pipeline: Pipeline): boolean {
   return pipeline.state === "needs_decision" && passedStageCustodyPark(pipeline, pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId));
 }
 
+/** The same publish call cannot supply the missing remote, so a custody park
+ * names who can recover it and asks for no repeat. */
+function localDeliveryPublishRefusal(pipeline: Pipeline): PipelinePatchResult {
+  if (!isCustodyDecision(pipeline)) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
+  return { error: `${LOCAL_DELIVERY_PUBLISH_REFUSAL}. ${custodyRecovery(pipeline).guidance}`, status: 409, retryable: false };
+}
+
 function publicationRetryAuthorityRefusal(pipeline: Pipeline): PipelinePatchResult {
   if (isCustodyDecision(pipeline)) {
     return custodyAuthorityRefusal(pipeline, "Publication retry requires a proven lane owner.");
@@ -21452,7 +21459,7 @@ async function applyPipelinePatch(
     if (guardShape) return guardShape;
     const pipeline = findPipelineRecord(id);
     if (!pipeline) return { error: "pipeline not found", status: 404 };
-    if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
+    if (pipeline.delivery && !pipeline.delivery.target.remote) return localDeliveryPublishRefusal(pipeline);
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
     if (pipeline.publicationRetryGate?.after) {
@@ -21654,7 +21661,7 @@ async function applyPipelinePatch(
       if (!current) return { error: "pipeline not found", status: 404 };
       if (legacyAction(current)) return STAGE_RETIREMENT;
       if (current.delivery?.epoch !== pipeline.delivery?.epoch) return { error: "delivery changed before publication admission", status: 409 };
-      if (current.delivery && !current.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
+      if (current.delivery && !current.delivery.target.remote) return localDeliveryPublishRefusal(current);
       if (current.state === "closed" || current.closedAt || current.hiddenAt) return { error: "a closed lane cannot publish", status: 409 };
       if ((moved || req.acceptedSha !== undefined) && (remoteActionFence(current) !== publicationFence || passedPublicationEvidence(current) !== publicationEvidence)) {
         return { error: "the lane changed during accepted-head verification; read it again", status: 409 };

@@ -45,21 +45,22 @@ export function custodyRecovery(pipeline: Pipeline) {
   const target = canonicalOrchestratorProject(pipeline.project);
   const creator = pipeline.srcConversationId;
   const successor = creator && record ? rotationSuccessorOf(creator, record) : null;
-  const rotation = successor
-    ? "The creator seat was superseded. " + (successor.project === target
-      ? "Its successor holds the target project's seat. "
-      : "The initiating project's successor does not inherit creator authority. ")
-    : "";
+  // A rolled-back replacement leaves the creator superseded with no successor.
+  const superseded = Boolean(creator && record?.revoked.has(creator));
+  const handoff = !successor ? "" : successor.project === target
+    ? "Its successor holds the target project's seat. "
+    : "The initiating project's successor does not inherit creator authority. ";
+  const rotation = superseded ? `The creator seat was superseded. ${handoff}` : "";
   const owner = !record ? "Target seat status is unavailable. Ask the operator to verify it."
     : record.activeSeat(target)?.conversationId
       ? "Ask the target project's current designated seat or the operator to act."
       : "The target project has no active seat. Ask the operator to act directly or designate a seat for the target project.";
-  const original = creator && record && !record.revoked.has(creator)
+  const original = creator && record && !superseded
     ? " The original creator conversation may also act if still authorized." : "";
-  const action = pipeline.publicationRetryGate?.after
-    ? " For a gated retry, the clean HEAD must equal the passed commit. After review, the owner can request publicationRetryChallenge from get_pipeline with that full publicationRetrySha and publish the same acceptedSha with the challenge."
-    : pipeline.delivery && !pipeline.delivery.target.remote
-      ? " Publishing requires a delivery remote. For a fresh run, an authorized caller can answer with resolve-decision."
+  const action = pipeline.delivery && !pipeline.delivery.target.remote
+    ? " Publishing requires a delivery remote. For a fresh run, an authorized caller can answer with resolve-decision."
+    : pipeline.publicationRetryGate?.after
+      ? " For a gated retry, the clean HEAD must equal the passed commit. After review, the owner can request publicationRetryChallenge from get_pipeline with that full publicationRetrySha and publish the same acceptedSha with the challenge."
       : " Once the producer has settled, the authorized decision maker can review the clean worktree HEAD and use pipeline_action publish with acceptedSha set to that exact commit.";
   return { guidance: rotation + owner + original + action, retryable: record === null };
 }

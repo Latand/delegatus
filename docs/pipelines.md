@@ -381,7 +381,13 @@ the engine still recognizes the original cross-project creator.
 If the target has no active seat and the creator was superseded, ask the
 operator to act directly or designate a seat for the target project. If seat
 status is unavailable, verify it first. A caller refused for lack of authority
-should hand off the decision and avoid repeating the call.
+should hand off the decision and avoid repeating the call. A superseded seat can
+message only its own project's current seat, which can ask the target project's
+seat or the operator to decide. The relay carries no creator rights.
+
+A lane without a delivery remote refuses `publish` for every caller, and
+repeating the call cannot succeed. Add a remote and run `set-delivery-remote`,
+or use `resolve-decision` for a fresh run.
 
 Once the producer has settled, the authorized decision maker can review the
 diff, commit origins and published history. To accept that work in place on a

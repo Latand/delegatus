@@ -2961,7 +2961,7 @@ function assertPipelineSeatAuthority(dependencies: ViewerMcpDomainDependencies, 
     if (!id) continue;
     const refusal = revokedSeatPipelineRefusal(id, identities);
     if (refusal && (action === "publish" || action === "resolve-decision")) {
-      throw new McpToolRefusal("This seat was superseded. Ask the target project's current seat or, if unseated, the operator to review the lane.",
+      throw new McpToolRefusal("This seat was superseded and cannot act on the lane. Hand the decision to your own project's current seat with send_message. That seat can ask the target project's seat or the operator to decide, and inherits no creator rights. If your project has no seat, leave the decision to the operator.",
         { code: "orchestrator_seat_revoked", status: 403, retryable: false });
     }
     if (refusal) throw new McpToolRefusal(refusal, { code: "orchestrator_seat_revoked", status: 403 });
