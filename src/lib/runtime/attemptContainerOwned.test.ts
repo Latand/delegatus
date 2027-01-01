@@ -12,11 +12,12 @@ import { statePath } from "@/lib/configDir";
 import { pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { writeJsonDurably } from "@/lib/state/durableJson";
+import * as tempSweep from "@/lib/tempSweep";
 import { attemptTempJournalPath, removeTreeViaTrash, type ProcessScan } from "@/lib/tempSweep";
-import { attemptTempUtilityImage } from "./attemptCleanupContainer";
-import { fakeEngine, FOREIGN, OWNED, scriptedEngine, type Moment } from "./attemptContainerOwned.testSupport";
-import { removeAttemptTree, snapshotAttemptProtection } from "./attemptTempFilesystem";
-import { attemptTempConfigParent } from "./attemptTempPaths";
+import { attemptTempUtilityImage, NAMESPACE_DIRECTORY_LIMIT } from "./attemptCleanupContainer";
+import { CLOSED, fakeEngine, FOREIGN, OWNED, scriptedEngine, stoppedClock, written, type Moment } from "./attemptContainerOwned.testSupport";
+import { removeAttemptTree } from "./attemptTempFilesystem";
+import { ATTEMPT_BINDING, attemptTempConfigParent } from "./attemptTempPaths";
 import * as fence from "./attemptMutationFence";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
 import { runAttemptTempSweep } from "./attemptTempProduction";
@@ -322,7 +323,7 @@ describe.skipIf(process.platform !== "linux")("container-owned data in a release
     try {
       const result = await f.pass("expiry");
       expect(result.removed).toBe(removed);
-      expect(f.engine.runs().map(run => run.op)).toEqual(removed ? ["snapshot", "remove"] : ["snapshot", "remove"]);
+      expect(f.engine.runs().map(run => run.op)).toEqual(["snapshot", "remove"]);
       expect(f.removals()[0]!.args.join(" ")).toContain("test \"$digest\" = ");
       if (!removed) { expect(result.reason(root.directory)).toMatch(/recently_touched/); f.intact(root); }
     } finally { native.mockRestore(); }
@@ -351,6 +352,27 @@ describe.skipIf(process.platform !== "linux")("container-owned data in a release
     });
     try { expect((await f.pass("expiry")).removed).toBe(removed); } finally { guard.mockRestore(); }
     if (!removed) f.intact(root);
+    // Every repeat asked the engine first, for containers still being started as well.
+    const again = f.engine.listings().filter(args => args.includes("status=created"));
+    expect(again).toHaveLength(removed ? 1 : 4);
+  });
+  // The fourth guard of a native removal is its last one.
+  test.each([
+    ["the container handoff", OWNED, 1, "mounts a parent", /^container_mount_reference: /],
+    ["the last native guard", null, 4, "mounts a parent", /^container_mount_reference: /],
+    ["the last native guard", null, 4, "stops answering", /^mutation_fence_changed|mount namespace changed/],
+  ] as const)("a mount table that changes during %s (%#), when the engine then %s, keeps the directory", async (_name, owned, at, _event, reason) => {
+    const f = fixture(), root = f.make("a", "expiry", { owned }), real = fence.attemptMutationCurrent; let calls = 0;
+    const guard = spyOn(fence, "attemptMutationCurrent").mockImplementation((...args) => {
+      if ((owned === null || f.removals().length) && ++calls === at) {
+        f.engine.configure(_event === "mounts a parent" ? { ancestor: f.root } : { daemon: false });
+        throw new AttemptTempBudgetDeferred("attempt mutation fence mount namespace changed");
+      }
+      return real(...args);
+    });
+    let result; try { result = await f.pass("expiry"); } finally { guard.mockRestore(); }
+    expect(calls).toBe(at); expect(result.removed).toBe(0);
+    expect(result.reason(root.directory)).toMatch(reason); f.intact(root);
   });
   test("an engine before version 25 gets the older name of the same bind option", async () => {
     const f = fixture(); f.make("a"); f.engine.configure({ oldEngine: true });
@@ -421,24 +443,41 @@ process.exit(status);
     expect((await f.pass("expiry")).removed).toBe(1);
   });
 
-  test("a container that starts late, or stalls where nobody can stop it, ends by its own bound", async () => {
-    const f = fixture(), root = f.make("a"), stall = path.join(f.root, "stall");
-    f.engine.tool("sort", `#!/bin/sh\ntest ! -e '${stall}' || exec ${f.engine.real("sleep")} 60\nexec ${f.engine.real("sort")} "$@"\n`);
-    f.engine.at("start", `touch '${stall}'`); f.engine.configure({ ignoreRm: true, startDelayMs: 300 });
-    const started = performance.now(), result = await f.pass("expiry"), waited = performance.now() - started;
+  test("a container that stalls where nobody can stop it ends by its own bound", async () => {
+    const f = fixture(), root = f.make("a"), stall = path.join(f.root, "stall"), stalled = path.join(f.root, "stalled"), uptime = path.join(f.root, "uptime");
+    const bound = path.join(f.root, "bound"), expire = path.join(f.root, "expire"), ended = path.join(f.root, "ended");
+    fs.writeFileSync(uptime, fs.readFileSync("/proc/uptime"));
+    f.engine.tool("sort", `#!/bin/sh\nif test -e '${stall}'; then echo > '${stalled}'; exec ${f.engine.real("sleep")} 600; fi\nexec ${f.engine.real("sort")} "$@"\n`);
+    // The image's own \`timeout\`, on the test's word in place of the wall clock.
+    f.engine.tool("timeout", `#!${process.execPath}
+const fs = require("node:fs"), [, , , , seconds, ...command] = process.argv;
+const child = require("node:child_process").spawn(command[0], command.slice(1), { stdio: "inherit", detached: true });
+fs.writeFileSync(${JSON.stringify(bound)}, seconds);
+child.on("exit", (code, signal) => { if (signal) fs.writeFileSync(${JSON.stringify(ended)}, signal); process.exit(signal ? 124 : code); });
+const look = () => { if (fs.existsSync(${JSON.stringify(expire)})) { try { process.kill(-child.pid, "SIGKILL"); } catch {} } };
+fs.watch(${JSON.stringify(f.root)}, look); look();
+`);
+    f.engine.at("start", `touch '${stall}'`); f.engine.configure({ ignoreRm: true, uptime });
+    const clock = stoppedClock(); cleanup.unshift(() => { clock.restore(); fs.writeFileSync(expire, ""); });
+    const read = fs.readFileSync, boot = spyOn(fs, "readFileSync").mockImplementation(((file: string, ...rest: []) => read(file === "/proc/uptime" ? uptime : file, ...rest)) as typeof fs.readFileSync);
+    cleanup.unshift(() => boot.mockRestore());
+    const pass = f.pass("expiry");
+    await written(stalled);
+    const waited = clock.next(), result = await pass;
     expect(f.engine.hooks()).toMatchObject([{ status: 0 }]);
-    expect(waited).toBeLessThan(35_000);
     expect(result.removed).toBe(0); expect(result.reason(root.directory)).toMatch(/^(namespace|root|tick)_budget: /); f.intact(root);
-    const pid = f.engine.pid(f.removals()[0]!.id), alive = () => { try { process.kill(pid, 0); return fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]![0] !== "Z"; } catch { return false; } };
-    for (const end = performance.now() + 5_000; alive() && performance.now() < end;) await Bun.sleep(50);
-    expect(alive()).toBeFalse(); f.intact(root);
-    // A start slower than the whole window never reaches the script at all.
-    fs.rmSync(stall); f.engine.configure({ startDelayMs: 4_000 });
-    const protection = await snapshotAttemptProtection(root.directory, 30_000, true);
-    await expect(removeAttemptTree(root.directory, root.directory, async () => true, false, () => true, () => true, true, protection.namespace,
-      { budgetMs: 2_500, idle: { cutoffMs: NOW - 3 * HOUR, git: false } })).rejects.toThrow("deadline");
-    await Bun.sleep(3_000); f.intact(root);
+    // The client gave up; the container runs on and ends no later by its own bound.
+    expect(fs.existsSync(ended)).toBeFalse();
+    expect(waited).toBeGreaterThan(250); expect(Number(fs.readFileSync(bound, "utf8")) * 1000).toBeCloseTo(waited - 250, -1);
+    fs.writeFileSync(expire, ""); await written(ended); f.intact(root);
   }, 60_000);
+  test("a container that starts after its whole window never reaches the script", async () => {
+    const f = fixture(), root = f.make("a"), uptime = path.join(f.root, "uptime"); fs.writeFileSync(uptime, fs.readFileSync("/proc/uptime"));
+    f.engine.at("start", `echo '1000000000 0' > '${uptime}'`); f.engine.configure({ uptime });
+    const result = await f.pass("expiry");
+    expect(f.engine.hooks()).toMatchObject([{ moment: "start", status: 0 }]);
+    expect(result.removed).toBe(0); expect(result.reason(root.directory)).toMatch(/^namespace_budget: /); f.intact(root);
+  });
 
   test("another user's readable data in a root the ledger does not know stays whole", async () => {
     const f = fixture(), root = f.make("a", "expiry", { register: false, owned: FOREIGN }), own = f.make("b", "expiry", { register: false, owned: null });
@@ -460,18 +499,98 @@ process.exit(status);
     expect((await f.pass("expiry")).removed).toBe(1);
   });
 
-  test.each([[10_001, 1], [100_001, 0]])("a closed tree of %i directories", async (directories, removed) => {
-    const f = fixture(), root = f.make("a");
-    execFileSync(process.execPath, ["-e", `const fs = require("node:fs"); for (let n = 0; n < ${directories}; n++) fs.mkdirSync(process.argv[1] + "/" + n);`, root.owned]);
-    let result = await f.pass("expiry");
-    // A slow machine can spend a root's first window; the next one is longer.
-    for (let retry = 0; retry < 3 && /_budget: /.test(result.reason(root.directory) ?? ""); retry++) { now += HOUR; result = await f.pass("expiry"); }
+  // The fixture's image carries a smaller limit; the script states the real one.
+  test.each([["at", 40, 1], ["over", 41, 0]] as const)("a closed tree %s the directory limit", async (_name, directories, removed) => {
+    const f = fixture(), root = f.make("a"); f.engine.configure({ directoryLimit: 40 });
+    // The root, the closed directory and its base count as well.
+    for (let n = 3; n < directories; n++) fs.mkdirSync(path.join(root.owned, String(n)));
+    age(root.directory);
+    const result = await f.pass("expiry");
+    expect(f.engine.runs()[0]!.args.join(" ")).toContain(`test "$total" -le ${NAMESPACE_DIRECTORY_LIMIT} `); expect(NAMESPACE_DIRECTORY_LIMIT).toBe(100_000);
     expect(result.removed).toBe(removed);
     if (removed) return;
     expect(result.reason(root.directory)).toMatch(/^namespace_directory_limit: more than 100000 directories/); f.intact(root);
     const runs = f.engine.runs().length; now += 2 * 60_000;
     await f.pass("expiry"); expect(f.engine.runs()).toHaveLength(runs);
-  }, 60_000);
+  });
+
+  test.each([
+    ["a bare repository", (at: string) => { for (const name of ["objects", "refs"]) fs.mkdirSync(path.join(at, name), { recursive: true }); fs.writeFileSync(path.join(at, "HEAD"), "ref"); }],
+    ["a .git file that points inside", (at: string) => { fs.mkdirSync(path.join(at, "real"), { recursive: true }); fs.writeFileSync(path.join(at, ".git"), "gitdir: real\n"); }],
+    ["more entries than the disk cleaner walks", (at: string) => { fs.mkdirSync(at); for (let n = 0; n < 60; n++) fs.writeFileSync(path.join(at, String(n)), ""); }],
+  ])("ordinary expiry removes container data beside %s", async (_name, plant) => {
+    const f = fixture(), root = f.make("a"), inspect = tempSweep.inspectTree; plant(path.join(root.directory, "cache")); age(root.directory);
+    const walk = spyOn(tempSweep, "inspectTree").mockImplementation((directory, options = {}) => inspect(directory, { ...options, limit: options.limit ?? 50 }));
+    try {
+      const result = await f.pass("expiry");
+      expect(result.reason(root.directory)).toBeUndefined(); expect(result.removed).toBe(1);
+      expect(walk).toHaveBeenCalled(); expect(fs.existsSync(root.directory)).toBeFalse();
+    } finally { walk.mockRestore(); }
+  });
+
+  test.each(["this", "another"] as const)("a config root of %s account, cut short in its removal, goes once it is idle", async account => {
+    const f = fixture(), root = f.make("a", "expiry", { config: true }); f.engine.configure({ cut: ["payload", OWNED] });
+    // The recovery page reads the scratch directory first; both shapes reach the config root.
+    if (account === "this") fs.mkdirSync(statePath("scratch"), { recursive: true });
+    if (account === "another") { process.env.HOME = path.join(f.root, "other-home"); fs.mkdirSync(process.env.HOME); }
+    fs.writeFileSync(path.join(root.directory, "gone"), ""); age(root.directory);
+    expect((await f.pass("expiry")).removed).toBe(0);
+    const { trash } = JSON.parse(fs.readFileSync(attemptTempJournalPath(root.directory), "utf8")) as { trash: string };
+    expect(fs.existsSync(path.join(trash, "gone"))).toBeFalse();
+    now += HOUR; touch(path.join(trash, "payload"));
+    const refused = await f.pass("expiry");
+    expect(refused.reason(root.directory)).toMatch(/recently_touched/);
+    expect(fs.existsSync(attemptTempJournalPath(root.directory))).toBeFalse(); f.intact(root);
+    f.engine.configure({ cut: null }); now += 4 * HOUR;
+    const last = await f.pass("expiry");
+    expect(last.reason(root.directory)).toBeUndefined(); expect(last.removed).toBe(1); expect(fs.existsSync(root.directory)).toBeFalse();
+  });
+
+  test("a directory this user closed is not called container-owned", async () => {
+    const f = fixture(), closed = f.make("a", "expiry", { owned: CLOSED, released: false }), left = f.make("b", "expiry", { released: false });
+    const result = await f.pass("expiry");
+    expect(result.removed).toBe(0);
+    expect(result.reason(closed.directory)).toMatch(/^unreadable_unreleased: this user cannot read or empty a directory inside.*chmod/); f.intact(closed);
+    expect(result.reason(left.directory)).toMatch(/^not_released: container-owned data/); f.intact(left);
+  });
+  test.each(PASSES)("the %s pass says that a root is closed, not that another launch made it", async kind => {
+    const f = fixture(), root = f.make("a", kind), readlink = fs.readlinkSync;
+    const closed = spyOn(fs, "readlinkSync").mockImplementation(((file: string, ...rest: []) => {
+      if (String(file) === path.join(root.directory, ATTEMPT_BINDING)) throw Object.assign(new Error("EACCES: permission denied, readlink"), { code: "EACCES" });
+      return readlink(file, ...rest);
+    }) as typeof fs.readlinkSync);
+    try { expect((await f.pass(kind)).reason(root.directory)).toMatch(/^root_unreadable: the directory is closed to this user.*chmod u\+rwx/); } finally { closed.mockRestore(); }
+    f.intact(root); expect(f.removals()).toEqual([]);
+    now += 2 * HOUR; expect((await f.pass(kind)).removed).toBe(1);
+  });
+
+  describe("a file of another user directly in a directory of this one", () => {
+    const plant = (f: Fixture, released: boolean) => {
+      const root = f.make("a", "expiry", { owned: null, ...(released ? {} : { released: false }) }), file = path.join(root.directory, FOREIGN);
+      fs.writeFileSync(file, "left behind"); age(root.directory); return { ...root, file };
+    };
+    test("stays without a recorded release", async () => {
+      const f = fixture(), root = plant(f, false); touch(root.file);
+      const result = await f.pass("expiry");
+      expect(result.removed).toBe(0); expect(result.reason(root.directory)).toMatch(/^not_released: /); f.intact(root);
+    });
+    test("stays while it is fresh, and goes through the engine once idle", async () => {
+      const f = fixture(), root = plant(f, true); touch(root.file);
+      const result = await f.pass("expiry");
+      expect(result.removed).toBe(0); expect(result.reason(root.directory)).toMatch(/^recently_touched: /); f.intact(root);
+      now += 4 * HOUR; expect((await f.pass("expiry")).removed).toBe(1); expect(f.removals()).toHaveLength(1);
+    });
+  });
+
+  test.each(["cleaner", "over-cap"] as const)("a measurement that only ran out of time in the %s pass is a spent budget", async kind => {
+    const f = fixture(), root = f.make("a", kind); f.engine.tool("du", "#!/bin/sh\nexit 124\n");
+    const result = await f.pass(kind);
+    expect(f.engine.runs().map(run => run.op)).toContain("measure");
+    expect(result.removed).toBe(0); expect(result.reason(root.directory)).toMatch(/^namespace_budget: /); f.intact(root);
+    const store = new AttemptTempStore(); try { expect(store.blockedRoots().roots).toBe(0); } finally { store.close(); }
+    f.engine.tool("du", `#!/bin/sh\nexec ${f.engine.real("du")} "$@"\n`); now += 2 * 60_000;
+    expect((await f.pass(kind)).removed).toBe(1);
+  });
 
   test("every kept root has its own reason on record, beyond what a summary shows", async () => {
     const f = fixture(), roots = ["a", "b", "c", "d", "e", "g"].map(name => f.make(name, "cleaner"));
@@ -552,9 +671,9 @@ process.exit(status);
   });
 
   /** Free space as the volume would report it, growing by ten blocks once `when` holds. */
-  const volume = (f: Fixture, when: () => boolean) => {
+  const volume = (f: Fixture, when: () => boolean, blocks = 10) => {
     const stat = fs.statfsSync(f.root);
-    const free = spyOn(fs, "statfsSync").mockImplementation((() => ({ ...stat, bsize: 4096, bfree: when() ? 1_010 : 1_000, bavail: 1e9, blocks: 2e9 })) as unknown as typeof fs.statfsSync);
+    const free = spyOn(fs, "statfsSync").mockImplementation((() => ({ ...stat, bsize: 4096, bfree: when() ? 1_000 + blocks : 1_000, bavail: 1e9, blocks: 2e9 })) as unknown as typeof fs.statfsSync);
     cleanup.unshift(() => free.mockRestore());
   };
   test("space another writer frees during a refused removal is not this pass's", async () => {
@@ -579,6 +698,17 @@ process.exit(status);
       finished: { at: now, after: [], removed: journal.removed, freed, uncertain: 0, kept: [], errors: 0, incomplete: false } });
     expect(text(journal.freed)).toMatch(/\(на диску звільнено 0/);
     expect(text({ ...journal.freed, "attempt-temp": null })).toContain("(на диску звільнено невідомо)");
+  });
+  test("space another writer frees during a removal is not counted as the root's", async () => {
+    const f = fixture(), root = f.make("a", "cleaner"); volume(f, () => !fs.readdirSync(path.dirname(root.directory)).some(name => name.includes(path.basename(root.directory))), 12_000_000);
+    expect((await f.pass("cleaner")).removed).toBe(1);
+    const journal = await readCleanerJournal(PASS);
+    expect(journal.freed["attempt-temp"]).toBe(journal.removed["attempt-temp"]); expect(journal.freed["attempt-temp"]).toBeLessThan(1024 * 1024);
+    // The expiry page trusts an earlier record, which cannot tell whose space it was.
+    const recorded = f.make("b"); f.ledger(`UPDATE roots SET bytes=300000,measuredAt=${NOW} WHERE directory='${recorded.directory}'`);
+    volume(f, () => !fs.readdirSync(path.dirname(recorded.directory)).some(name => name.includes(path.basename(recorded.directory))), 12_000_000);
+    const { report, removed } = await f.pass("expiry"); expect(removed).toBe(1);
+    expect(report.outcomes.find((row: { directory: string }) => row.directory === recorded.directory)).toMatchObject({ disposition: "removed", freedBytes: null });
   });
   test("a removal whose free space could not be read is unknown, not zero", async () => {
     const f = fixture(); f.make("a", "cleaner");
@@ -611,6 +741,23 @@ describe.skipIf(process.platform !== "linux")("the last step of a removal", () =
     }) as unknown as Parameters<typeof removal.removeTreeWithinAttemptBudget>[2])).rejects.toThrow("replacement retained");
     expect(fs.readFileSync(path.join(target, "payload"), "utf8")).toBe("replacement");
     expect(fs.readFileSync(path.join(moved, "payload"), "utf8")).toBe("claimed");
+  });
+  test("the native remover takes the creation binding last", async () => {
+    const f = tree(), binding = path.join(f.directory, ATTEMPT_BINDING); fs.symlinkSync("digest", binding); let target = "";
+    const { promisify } = await import("node:util"), { execFile } = await import("node:child_process"), exec = promisify(execFile);
+    const refuse = `const real = require("node:fs"), rm = real.rmSync; real.rmSync = (file, ...rest) => { if (file.endsWith("/payload")) throw Object.assign(new Error("fixture"), { code: "EACCES" }); return rm(file, ...rest); };`;
+    const run = (prelude: string) => (async (file: string, args: string[], options: object) => { target = args[2]!; return exec(file, [args[0]!, prelude + args[1]!, ...args.slice(2)], options); }) as unknown as Parameters<typeof removal.removeTreeWithinAttemptBudget>[2];
+    await expect(removal.removeTreeWithinAttemptBudget(f.directory, () => {}, run(refuse))).rejects.toThrow("EACCES");
+    expect(fs.readdirSync(target).sort()).toEqual([ATTEMPT_BINDING, "payload"]);
+    fs.renameSync(target, f.directory); await removal.removeTreeWithinAttemptBudget(f.directory, () => {}, run(""));
+    expect(fs.readdirSync(f.holder)).toEqual([]);
+  });
+  test("a root its owner closed to writing still loses the binding the container left", async () => {
+    const f = tree(), bin = path.join(f.parent, "bin"); fs.mkdirSync(bin); fs.symlinkSync("digest", path.join(f.directory, ATTEMPT_BINDING)); fs.chmodSync(f.directory, 0o500);
+    scriptedEngine(path.join(bin, "docker"), { remove: `fs.chmodSync(source, 0o700); fs.rmSync(source + "/payload"); fs.chmodSync(source, 0o500)` });
+    const PATH = process.env.PATH; process.env.PATH = bin + path.delimiter + PATH; cleanup.unshift(() => { process.env.PATH = PATH; });
+    await removeAttemptTree(f.directory, f.directory, async () => true, true, () => true, () => true);
+    expect(fs.existsSync(f.directory)).toBeFalse();
   });
   test.each(["name", "ancestor"] as const)("an emptied root whose %s changes in the last guard leaves the replacement", async kind => {
     const f = tree(), bin = path.join(f.parent, "bin"); fs.mkdirSync(bin);

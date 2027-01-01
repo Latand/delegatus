@@ -19,8 +19,8 @@ export function attemptTempConfigParent(source: Readonly<Record<string, string |
  * reads the same in every installation; this names the one state directory and
  * the one launch the root was created for. It is the text of a link that leads
  * nowhere, so it takes no block of the root's allocation. */
-const BINDING = ".delegatus-attempt-binding";
-export type AttemptBinding = "bound" | "absent" | "mismatch";
+export const ATTEMPT_BINDING = ".delegatus-attempt-binding";
+export type AttemptBinding = "bound" | "absent" | "mismatch" | "unreadable";
 export function attemptBindingDigest(state: string, owner: { directory: string; launchId: string; pipelineId: string | null; identity: string }): string {
   // The inode alone: a device can be renumbered under an unchanged directory.
   return createHash("sha256").update(JSON.stringify([fs.realpathSync(state), path.resolve(owner.directory), owner.identity.split(":")[1],
@@ -28,11 +28,15 @@ export function attemptBindingDigest(state: string, owner: { directory: string; 
 }
 export function writeAttemptBinding(directory: string, digest: string) {
   // Windows asks for a privilege to create links, and has no container path.
-  if (process.platform !== "win32") fs.symlinkSync(digest, path.join(directory, BINDING));
+  if (process.platform !== "win32") fs.symlinkSync(digest, path.join(directory, ATTEMPT_BINDING));
 }
-/** Roots of releases before the binding carry none, and a removal in progress
- * can have taken it; both read as `absent`. */
+/** Roots of releases before the binding carry none, and the last step of a
+ * removal takes it; both read as `absent`. Something else at its name is a
+ * mismatch. A root that refuses the question has answered nothing. */
 export function readAttemptBinding(directory: string, digest: string): AttemptBinding {
-  try { return fs.readlinkSync(path.join(directory, BINDING)) === digest ? "bound" : "mismatch"; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "mismatch"; }
+  try { return fs.readlinkSync(path.join(directory, ATTEMPT_BINDING)) === digest ? "bound" : "mismatch"; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" ? "absent" : code === "EINVAL" ? "mismatch" : "unreadable";
+  }
 }

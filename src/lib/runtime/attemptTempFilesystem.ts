@@ -3,12 +3,14 @@ import { attemptTempRemaining, checkAttemptTempDeadline } from "./attemptTempDea
 import { attemptTempUtilityImage, cleanupScript, cleanupUnavailable, ownedCleanupContainer, privilegedCleanupUnavailable, run, runCleanupContainer,
   type CleanupOperation, type NamespaceIdle } from "./attemptCleanupContainer";
 import { removeTreeWithinAttemptBudget, restoreAttemptTempClaim } from "./attemptTempRemoval";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { measureTempBytes, processPathWithinLimits, resolvePhysicalPath, type ProcessScan, isUvCacheMarker } from "@/lib/tempSweep";
 import { reportMediaIndex } from "@/lib/reportMedia/lookup";
 import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail, namespaceHeld, namespaceHold, namespaceHoldDetail } from "./attemptTempDiagnostics";
+import { ATTEMPT_BINDING } from "./attemptTempPaths";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
 import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
@@ -953,21 +955,45 @@ export async function readContainerMounts(remaining?: () => number): Promise<Con
   // A container can end between the listing and the question about it, our own
   // among them. What is gone holds nothing; the whole list is read again.
   for (let attempt = 1; ; attempt++) {
-    try { return await listContainerMounts(remaining); }
-    catch (error) { if (attempt === 3 || !/no such (?:object|container)/i.test(attemptTempFailureDetail(error))) throw error; }
+    const query = containerMountQuery(["ps", "-q"]);
+    try {
+      let step = query.next();
+      while (!step.done) step = query.next((await run("docker", step.value, remaining?.())).stdout);
+      return step.value;
+    } catch (error) { if (containerListingOver(error, attempt)) return []; }
   }
 }
-async function listContainerMounts(remaining?: () => number): Promise<ContainerMount[] | null> {
-  let active: string[];
-  try { active = (await run("docker", ["ps", "-q"], remaining?.())).stdout.trim().split(/\s+/).filter(Boolean); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+/** Without a runtime nothing is mounted; a listing that raced an end repeats. */
+function containerListingOver(error: unknown, attempt: number): boolean {
+  if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+  if (attempt === 3 || !/no such (?:object|container)/i.test(attemptTempFailureDetail(error))) throw error;
+  return false;
+}
+/** The same question without yielding, for a fence that saw the mount table
+ * change. A container gets its mounts before the engine calls it running, so
+ * one that is only being started counts here as well. */
+export function containerMountHoldNow(roots: readonly string[], remaining: () => number) {
+  for (let attempt = 1; ; attempt++) {
+    const query = containerMountQuery(["ps", "-q", ...["created", "restarting", "running", "paused"].flatMap(state => ["--filter", `status=${state}`])]);
+    try {
+      let step = query.next();
+      // eslint-disable-next-line no-restricted-syntax -- Final synchronous dispatch check in the leased sweep process.
+      while (!step.done) step = query.next(execFileSync("docker", step.value, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+        timeout: Math.max(1, Math.floor(attemptTempRemaining(Math.min(5_000, remaining())))), killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 }));
+      return containerMountHold(roots, step.value);
+    } catch (error) { if (containerListingOver(error, attempt)) return null; }
+  }
+}
+/** Yields each engine command and takes its output. */
+function* containerMountQuery(list: string[]): Generator<string[], ContainerMount[] | null, string> {
+  const active = (yield list).trim().split(/\s+/).filter(Boolean);
   if (active.length > 1024 || new Set(active).size !== active.length) return null;
   const mounts: ContainerMount[] = [];
   for (let offset = 0; offset < active.length; offset += 32) {
     const ids = active.slice(offset, offset + 32);
     // Read only ownership metadata, in bounded replies. Whole inspect output
     // also includes credentials and unrelated configuration.
-    const output = (await run("docker", ["inspect", "--format", '{"Id":{{json .Id}},"Mounts":{{json .Mounts}}}', ...ids], remaining?.())).stdout;
+    const output = yield ["inspect", "--format", '{"Id":{{json .Id}},"Mounts":{{json .Mounts}}}', ...ids];
     const containers = output.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
     if (containers.length !== ids.length) return null;
     for (const id of ids) {
@@ -1148,6 +1174,21 @@ async function containerCommand(directory: string, operation: CleanupOperation, 
   return { identity, stdout: stdout.replace(/^DELEGATUS_[^\n]*\n/gm, "") };
 }
 
+/** The creation binding outlives every other entry, and goes through the pinned
+ * inode of the root. Anything else left there makes the rmdir fail instead. */
+function dropAttemptBinding(root: string, identity: string) {
+  if (process.platform !== "linux") return;
+  const fd = fs.openSync(root, 0x200000 /* O_PATH */ | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const stat = fs.fstatSync(fd), pinned = `/proc/self/fd/${fd}`;
+    if (`${stat.dev}:${stat.ino}` !== identity) throw new Error("attempt identity changed before namespace rmdir");
+    // The container could empty a root whose mode refuses its owner.
+    if ((stat.mode & 0o700) !== 0o700) fs.chmodSync(pinned, stat.mode & 0o7777 | 0o700);
+    const left = fs.readdirSync(pinned);
+    if (left.length === 1 && left[0] === ATTEMPT_BINDING) fs.unlinkSync(path.join(pinned, ATTEMPT_BINDING));
+  } finally { fs.closeSync(fd); }
+}
+
 /** The last step of a container removal. The parent is pinned before the final
  * guard, so neither a swapped ancestor nor a rebound name can aim this rmdir
  * at another directory. */
@@ -1165,6 +1206,7 @@ function removeEmptyNamespaceRoot(directory: string, identity: string, postDelet
     check();
     if (postDeleteGuard && !postDeleteGuard()) throw new Error("attempt temp deferred: authority changed before namespace rmdir");
     check();
+    dropAttemptBinding(pinned, identity);
     fs.rmdirSync(pinned);
   } finally { if (pin !== undefined) fs.closeSync(pin); }
 }
@@ -1258,14 +1300,33 @@ export function closedAttemptProtection(directory: string): AttemptProtection {
     } finally { permission = undefined; watches.length = watchCount; }
   } };
 }
+/** Whether another user owns anything in the tree, or any entry but a directory.
+ * What `find` could print stands: a directory it cannot enter makes it fail,
+ * and is itself printed when it is foreign. */
+export async function foreignAttemptData(directory: string, uid: number, options: { files?: boolean; budgetMs?: number } = {}): Promise<boolean> {
+  if (process.platform === "win32") return false;
+  const search = [directory, "-xdev", "!", "-uid", String(uid), ...(options.files ? ["!", "-type", "d"] : []), "-print",
+    ...(process.platform === "linux" ? ["-quit"] : [])];
+  try { return (await run("find", search, Math.min(15_000, options.budgetMs ?? 15_000))).stdout.length > 0; }
+  catch (error) {
+    if (error instanceof AttemptTempBudgetDeferred) throw error;
+    const failed = error as { killed?: boolean; code?: unknown; stdout?: string };
+    if (failed.stdout) return true;
+    if (failed.killed) throw new AttemptTempBudgetDeferred("attempt protection snapshot budget exceeded");
+    if (typeof failed.code === "number") return false;
+    throw new AttemptTempBudgetDeferred(`owners of the tree are unproven: ${attemptTempFailureDetail(error)}`);
+  }
+}
+
 /** An independent directory and marker snapshot protects both new markers and
  * in-place rewrites even when expired evidence is deliberately discarded. Native metadata is checked synchronously
  * after awaited observations. Opaque descendants also require their digest
  * to be checked inside the removal namespace. Never follow links. */
 export async function snapshotAttemptProtection(directory: string, budgetMs = 30_000, namespaceRemoval = false, bytes?: number, original = directory,
-  /** `admit` is asked before the cleanup container starts; its throw keeps the
-   * tree. `always` takes the digest of a tree this user can read as well. */
-  namespaceProof: { admit?: () => void; always?: boolean } = {}):
+  /** `admit` is asked before the cleanup container starts, and told whether
+   * another user owns data here or this user only closed a directory; its throw
+   * keeps the tree. `always` takes the digest of a tree this user can read as well. */
+  namespaceProof: { admit?: (foreign: boolean) => void; always?: boolean } = {}):
   Promise<AttemptProtection> {
   const { AttemptProtectionInventory } = await import("./attemptProtectionInventory");
   const until = performance.now() + attemptTempRemaining(Math.max(0, Math.min(30_000, budgetMs)));
@@ -1377,8 +1438,15 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
     throw error;
   } finally { inventory?.close(); }
   let namespace: AttemptNamespaceProtection | undefined;
+  // The walk names directories of another user. A file of one can lie directly
+  // in a directory of this user, and its age counts just as much.
+  const uid = process.getuid?.();
+  const foreignFile = process.platform === "linux" && await foreignAttemptData(directory, uid!, { files: true, budgetMs: until - performance.now() });
+  inaccessible ||= foreignFile;
   if (inaccessible || namespaceProof.always) {
-    namespaceProof.admit?.();
+    const readable = new Set(readableDirectories);
+    namespaceProof.admit?.(foreignFile || [...directories.keys()].some(file => !readable.has(file)
+      && fs.lstatSync(file, { throwIfNoEntry: false })?.uid !== uid));
     const result = await containerCommand(directory, "snapshot", original, undefined, false, undefined,
       { budgetMs: attemptTempRemaining(until - performance.now()), bytes });
     const digest = result.stdout.trim();
@@ -1647,7 +1715,8 @@ const kibibytes = (output: string | undefined) => {
   return Number.isFinite(value) && value >= 0 ? value * 1024 : null;
 };
 
-export async function measureAttemptAllocation(directory: string, settings: NamespaceBudget = {}): Promise<{ bytes: number; unreadable: boolean; reason?: string }> {
+export async function measureAttemptAllocation(directory: string, settings: NamespaceBudget = {}): Promise<{ bytes: number; unreadable: boolean; reason?: string;
+  /** The container only ran out of time; it did not refuse. */ deferred?: AttemptTempBudgetDeferred }> {
   if (settings.recordedOnly) {
     const blocks = fs.lstatSync(directory).blocks;
     return { bytes: Math.max(settings.bytes ?? 0, Number.isFinite(blocks) ? blocks * 512 : 0), unreadable: false };
@@ -1656,7 +1725,7 @@ export async function measureAttemptAllocation(directory: string, settings: Name
   const until = performance.now() + attemptTempRemaining(Math.max(0, Math.min(30_000, settings.budgetMs ?? 30_000)));
   if (attemptTempRemaining(until - performance.now()) <= 0) throw new AttemptTempBudgetDeferred("attempt measurement time budget exhausted");
   let partial: number | null = null;
-  let reason: string | undefined;
+  let reason: string | undefined, deferred: AttemptTempBudgetDeferred | undefined;
   try {
     const bytes = kibibytes((await run("du", process.platform === "darwin" ? ["-skx", directory] : ["-skx", "--", directory], Math.max(1, Math.floor(attemptTempRemaining(until - performance.now()))))).stdout);
     if (bytes !== null) return { bytes, unreadable: false };
@@ -1671,9 +1740,12 @@ export async function measureAttemptAllocation(directory: string, settings: Name
         { ...settings, budgetMs: attemptTempRemaining(until - performance.now()) })).stdout);
       if (namespaceBytes !== null) return { bytes: namespaceBytes, unreadable: false };
     }
-    catch (error) { reason = attemptTempFailureDetail(error); }
+    catch (error) {
+      reason = attemptTempFailureDetail(error);
+      if (error instanceof AttemptTempBudgetDeferred && !namespaceHold(error.message)) deferred = error;
+    }
   }
-  return { bytes, unreadable: true, ...(reason ? { reason } : {}) };
+  return { bytes, unreadable: true, ...(reason ? { reason } : {}), ...(deferred ? { deferred } : {}) };
 }
 
 /** Each emitted row is a full root walk. A killed helper can leave verified

@@ -507,21 +507,29 @@ as `container-unavailable` with its owner uid, mode and readable size, the way #
 
 Since #4985 every scratch pass takes a tree with another user's data straight to that
 container (`src/lib/runtime/attemptCleanupContainer.ts`), whatever the modes of its
-directories say, so native removal never deletes half of one. Before that the pass asks for:
+directories say, so native removal never deletes half of one. One file of another user is
+enough, also directly inside a directory of this user. Before that the pass asks for:
 
 - a recorded release. The grace for a lost release callback covers only what this user owns.
+  A directory this user only closed needs the container too, and is then named as such
+  (`unreadable_unreleased`), not as container-owned.
 - proof that this installation created the root for this launch:
   `.delegatus-attempt-binding`, a link to nowhere whose text names both, written beside the
   owner marker at registration. A root older than that link counts by its
   place in this installation's own `scratch`. A binding of another installation or launch holds every root, whoever owns its data.
+  A root too closed to answer is held as `root_unreadable`. On Linux every remover takes this link last,
+  so a removal cut short can still prove the root and finish it once it is idle.
 - three hours without a change, on every visit. The quarantine journal carries that time, and a
-  replay asks for it even when an older journal does not.
+  replay asks for it even when an older journal does not. Only the time crosses: the Git and
+  size rules of the disk cleaner stay with the disk cleaner.
 
 The container is created and started by ID. A removal reaches its deletion through a handoff:
 the container starts, proves the tree and waits; the host repeats every proof of its own;
 the container proves the tree again, the host reads mounts, processes and its ledger a last
 time, and only then does it send the word. A slow engine therefore
-spends no authority, and a container that never got the word cannot have deleted anything, so
+spends no authority. When the mount table changes during that last check, the host asks the
+engine for running and starting containers again before it repeats the check, and keeps the
+tree when the engine does not answer. A container that never got the word cannot have deleted anything, so
 the original goes back to its name. The tree is mounted writable without the mounts below it,
 and a second time read-only with them, which refuses a mount that only the daemon sees. Reading
 containers get `DAC_READ_SEARCH` alone. Every proof counts its own output against the entries
@@ -531,8 +539,10 @@ removal hands over only with a fresh proof of the same kind.
 A kept root has its reason and what a person can do about it in `attempt-temp-holds.json`,
 which lists every kept root of the ledger, the ones past a report's bounded lists included.
 What the container refuses waits half an hour in every pass. The bytes a volume gained
-(`freedBytes`) stand beside the bytes attributed to a root and are null when they could not
-be read. A root the ledger does not know is kept as `container_owned` as soon as anything in
+(`freedBytes`) stand beside the bytes attributed to a root. They never exceed what this visit
+measured, because another writer can free space meanwhile, and are null when they could not be
+read or exceed an older record. A measurement that only ran out of time is a spent budget, not
+a missing engine. A root the ledger does not know is kept as `container_owned` as soon as anything in
 it belongs to another user.
 
 ## 8. Role, tools and sandbox

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { promisify } from "node:util";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail, namespaceHeld } from "./attemptTempDiagnostics";
+import { ATTEMPT_BINDING } from "./attemptTempPaths";
 
 const exec = promisify(execFile);
 const REPLY_LIMIT = 4 * 1024 * 1024;
@@ -138,7 +139,8 @@ export function cleanupScript(operation: CleanupOperation, proof: { idle?: Names
   survey; test "$digest" = '${proof.digest}' || refuse protection_changed` : "") + (proof.noEvidence ? `
   unlinked "$@"` : "") + markersProof(!!proof.idle?.git) + (proof.idle ? idleProof(proof.idle.cutoffMs) : "");
   // The host answers each READY after it repeated its own proofs. Only the
-  // word it sends then reaches the deletion.
+  // word it sends then reaches the deletion. That leaves the creation binding
+  // to the host's own last step: a deletion cut short keeps its proof.
   const body = operation === "snapshot" ? 'same; mounts; survey; printf "%s\\n" "$digest"'
     : operation === "measure" ? "same; mounts; du -skx /attempt"
     : operation === "evidence" ? 'same; mounts; unlinked "$@"'
@@ -150,7 +152,7 @@ while read -r step; do case "$step" in
   prove) prove "$@"; echo DELEGATUS_READY ;;
   remove)
     echo DELEGATUS_REMOVAL_STARTED
-    find /attempt -xdev -depth -mindepth 1 -delete; status=$?
+    find /attempt -xdev -depth -mindepth 1 ! -path /attempt/${ATTEMPT_BINDING} -delete; status=$?
     times > /tmp/usage
     awk 'NR==2{for(i=1;i<=2;i++){split($i,t,"m");c+=t[1]*60+t[2]}}END{printf "DELEGATUS_RM_CPU:%.3f\\n",c}' /tmp/usage
     exit "$status" ;;

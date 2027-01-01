@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { attemptTempRemaining, checkAttemptTempDeadline } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
+import { ATTEMPT_BINDING } from "./attemptTempPaths";
 
 const execFileAsync = promisify(execFile);
 type RemovalRunner = typeof execFileAsync;
@@ -13,7 +14,8 @@ type RemovalRunner = typeof execFileAsync;
  * through its pinned parent, compares both inodes with the ones its caller
  * admitted, and then names every entry through its own working directory, so a
  * name or an ancestor that is rebound meanwhile leads it nowhere else. The
- * emptied root goes by the same pinned parent, once its inode still answers. */
+ * emptied root goes by the same pinned parent, once its inode still answers.
+ * The creation binding goes last, so a removal cut short keeps its proof. */
 const REMOVER = `
 const fs = require('node:fs'), path = require('node:path'), start = process.cpuUsage();
 const [target, identity, parentIdentity] = process.argv.slice(1);
@@ -30,11 +32,13 @@ try {
   }
   if (!same(fs.statSync(inside), identity)) changed();
   let failed;
-  for (const entry of fs.readdirSync(inside)) {
+  const binding = '${ATTEMPT_BINDING}', entries = fs.readdirSync(inside);
+  for (const entry of entries.filter(entry => entry !== binding)) {
     try { fs.rmSync(inside + '/' + entry, { recursive: true, force: true }); } catch (error) { failed ??= error; }
   }
   if (failed) throw failed;
   if (!same(fs.lstatSync(name), identity)) changed();
+  if (entries.includes(binding)) fs.rmSync(inside + '/' + binding, { recursive: true, force: true });
   fs.rmdirSync(name);
 } catch (error) { console.error('DELEGATUS_RM_CODE:' + (error.code || 'unknown') + ' ' + error.message); process.exitCode = 1; }
 finally { const c = process.cpuUsage(start); console.log('DELEGATUS_RM_CPU:' + ((c.user + c.system) / 1e6)); }

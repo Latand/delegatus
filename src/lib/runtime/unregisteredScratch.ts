@@ -11,7 +11,7 @@ import { stateDatabaseBusy } from "@/lib/state/lockWait";
 import { mountPointsUnder, type ProcessScan } from "@/lib/tempSweep";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow, withAttemptTempDeadline, ATTEMPT_TEMP_REPLY_MARGIN_MS } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail, attemptTempPermissionRefused } from "./attemptTempDiagnostics";
-import { attemptProcessReferencesClear, attemptProcessScanComplete, attemptReferencesClear, attemptTreeHold, attemptUnixSocketReferenced, containerMountHold, ledgerLinkedEvidence, measureAttemptAllocation,
+import { attemptProcessReferencesClear, attemptProcessScanComplete, attemptReferencesClear, attemptTreeHold, attemptUnixSocketReferenced, containerMountHold, foreignAttemptData, ledgerLinkedEvidence, measureAttemptAllocation,
   readContainerMounts, RepositoryLinkInventory, warmCheckoutInventory, type CheckoutLinkProgress, type ContainerMount, type RetainedCheckoutReads } from "./attemptTempFilesystem";
 import { removeTreeWithinAttemptBudget } from "./attemptTempRemoval";
 import { attemptTempRootWindow, type AttemptTempStore } from "./attemptTempRetention";
@@ -200,16 +200,6 @@ async function repairOwnerWriteAccess(tombstone: string) {
   const budget = Math.max(1, Math.floor(attemptTempRemaining(15_000)));
   try { await execFileAsync("find", [tombstone, "-xdev", "-type", "d", "!", "-perm", "-u+rwx", "-exec", "chmod", "u+rwx", "{}", "+"], { timeout: budget, killSignal: "SIGKILL" }); }
   catch { /* A tree that still cannot be removed is kept and reported. */ }
-}
-
-/** Whether another user owns anything in the tree. What `find` could print
- * stands: a directory it cannot enter is itself printed when it is foreign. */
-async function foreignData(directory: string, uid: number): Promise<boolean> {
-  if (process.platform === "win32") return false;
-  const search = [directory, "-xdev", "!", "-uid", String(uid), "-print"];
-  try { return (await execFileAsync("sh", ["-c", 'find "$@" 2>/dev/null | head -c 1', "sh", ...search],
-    { timeout: Math.max(1, Math.floor(attemptTempRemaining(15_000))), killSignal: "SIGKILL" })).stdout.length > 0; }
-  catch (error) { throw new AttemptTempBudgetDeferred(`owners of the tree are unproven: ${attemptTempFailureDetail(error)}`); }
 }
 
 export type UnregisteredScratchReport = Awaited<ReturnType<typeof sweepUnregisteredScratch>>;
@@ -471,7 +461,7 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
         const scan = refreshScan();
         const boundaryInventory = new RepositoryLinkInventory({ budgetMs: Math.min(remainingMs(), 30_000) });
         // A tombstone of an earlier release can hold such data as well.
-        let referenceHold: string | null = await foreignData(target, parent.uid) ? "container_owned" : null;
+        let referenceHold: string | null = await foreignAttemptData(target, parent.uid) ? "container_owned" : null;
         if (!referenceHold && !attemptProcessScanComplete(scan)) referenceHold = "process_scan_unverified";
         if (!referenceHold) {
           try {

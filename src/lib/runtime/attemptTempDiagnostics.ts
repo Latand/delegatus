@@ -24,6 +24,8 @@ const HOLD_REASONS: Record<string, string> = {
   root_binding_unproven: "nothing proves that this installation created the directory for this launch; remove it by hand",
   outside_installation: "nothing proves that this installation created the directory; check whose it is before removing it by hand",
   root_binding_mismatch: "another installation or launch created the directory",
+  root_unreadable: "the directory is closed to this user, so nothing in it can be judged; open it with chmod u+rwx",
+  unreadable_unreleased: "this user cannot read or empty a directory inside, and the attempt never recorded its release; open it with chmod u+rwx, or check that nothing uses the tree and remove it by hand",
   namespace_tree_hold: "the cleanup container could not judge the tree",
 };
 export const treeHoldReason = (code: string, detail = "") => {

@@ -12,7 +12,7 @@ import { withFileTransactionAsync, FileTransactionBusyError } from "@/lib/state/
 import { attemptTempJournalPath, readAttemptTempTrash, retireEmptyAttemptJournal, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
 import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
 import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
-import { checkoutMemoryCheckpoint, allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
+import { checkoutMemoryCheckpoint, allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree, containerMountHoldNow,
   privilegedCleanupUnavailable, snapshotAttemptProtection, closedAttemptProtection, removeAttemptTree, RepositoryLinkInventory, repositoryReferencesAttemptTemp, ledgerLinkedEvidence,
   type BlockedSubtree, type CheckoutLinkProgress, type RetainedCheckoutReads, type AttemptNamespaceProtection, type AttemptProtection } from "./attemptTempFilesystem";
 import { AttemptTempBudgetDeferred, attemptTempDeferralCode, attemptTempFailureDetail, attemptTempPermissionRefused, namespaceHeld, namespaceHold, namespaceHoldDetail, treeHoldReason } from "./attemptTempDiagnostics";
@@ -1292,7 +1292,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         opaqueTree = false;
         // What this user cannot read is proven idle inside the namespace,
         // with the tree proof and again right before its removal.
-        const tree = inspectTree(directory, { threshold: cutoff, ignoreRootCtime: true, git: true, opaque: () => { opaqueTree = true; },
+        // Only the idle time crosses the quarantine rename: what the tree may
+        // hold and how large it may be stay the rules of the pass itself.
+        const tree = inspectTree(directory, { threshold: cutoff, ignoreRootCtime: true, git: !!cleaner, limit: cleaner ? undefined : Infinity, opaque: () => { opaqueTree = true; },
           stat: file => { checkBudget(); return fs.lstatSync(file); } });
         checkBudget();
         return tree.hold ?? (tree.newestMs > cutoff ? "touched within three hours" : null);
@@ -1341,7 +1343,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       };
       // Another directory at this path has its own hold, by its identity.
       const present = stat ? `${stat.dev}:${stat.ino}` === owner.identity : fs.existsSync(attemptTempJournalPath(owner.directory));
-      const installationOwns = (directory: string) => !present || readAttemptBinding(directory, binding) !== "mismatch"
+      const installationOwns = (directory: string) => !present || ["bound", "absent"].includes(readAttemptBinding(directory, binding))
         && (installationParent(directory) || resolvePhysicalPath(parent) === path.resolve(parent) && createdHere(directory));
       const pathCurrent = (directory: string) => {
         const current = fs.statSync(parent, { throwIfNoEntry: false });
@@ -1350,7 +1352,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
           && (!installationBound || installationOwns(directory));
       };
       if (installationBound && !stat?.isSymbolicLink() && !installationOwns(owner.directory)) {
-        const code = readAttemptBinding(owner.directory, binding) === "mismatch" ? "root_binding_mismatch" : "outside_installation";
+        const recorded = readAttemptBinding(owner.directory, binding);
+        const code = recorded === "mismatch" ? "root_binding_mismatch" : recorded === "unreadable" ? "root_unreadable" : "outside_installation";
         outcome(owner.directory, "held", bytes, treeHoldReason(code), code); return;
       }
       if (!pathCurrent(owner.directory)) { outcome(owner.directory, "held", bytes, "physical ancestry changed or protected", "root_ancestry_changed"); return; }
@@ -1438,6 +1441,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
           partiallyRead.add(owner.directory);
           store.recordAllocation(owner, null, Date.now(), false);
           if (attemptTempRemaining() <= 0 || remaining() <= 0) throw new AttemptTempBudgetDeferred("attempt measurement time budget exhausted");
+          // The engine works; the next visit gets a longer window.
+          if (measured.deferred) throw measured.deferred;
           usedNamespace = !/deferred: /.test(measured.reason ?? "") || !!namespaceHold(measured.reason ?? "");
           if (namespaceOutcome(bytes, measured.reason ?? "")) return;
           const blocked = await blockedSubtrees(owner.directory).catch(() => ({ count: 0, entries: [] }));
@@ -1510,12 +1515,12 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       // left goes only from a root whose attempt recorded its release, and only
       // with proof of who created it. The config parent is shared by every
       // installation of this user, so there the path alone is no such proof.
-      const containerAdmission = (directory: string) => {
+      const containerAdmission = (directory: string, foreign = true) => {
         usedNamespace = true;
-        if (!owner.released) return "not_released";
+        if (!owner.released) return foreign ? "not_released" : "unreadable_unreleased";
         return !installationBound || path.dirname(owner.directory) === path.resolve(statePath("scratch")) || createdHere(directory) ? null : "root_binding_unproven";
       };
-      const admitContainer = (directory: string) => { const refused = containerAdmission(directory); if (refused) throw namespaceHeld(refused); };
+      const admitContainer = (directory: string, foreign: boolean) => { const refused = containerAdmission(directory, foreign); if (refused) throw namespaceHeld(refused); };
       let namespaceProtection: AttemptNamespaceProtection | undefined;
       let dispatchAuthority: AttemptTempAuthority | undefined;
       let dispatchState: AttemptTempState | undefined;
@@ -1590,17 +1595,26 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       };
       // Every container on the host that starts or ends, our own among them,
       // changes the mount table once. Ask the whole fence again instead of
-      // leaving an emptied root for the next pass.
-      const fenced = (fence: () => boolean) => {
+      // leaving an emptied root for the next pass. While `payload` still has
+      // its data, the change can be a container that now mounts it: ask the
+      // engine first, and refuse when it does not answer.
+      const fenced = (fence: () => boolean, payload?: string) => {
         for (let attempt = 1; ; attempt++) {
           try { return fence(); }
-          catch (error) { if (attempt === 5 || !/mount namespace changed$/.test((error as Error).message)) throw error; checkBudget(); }
+          catch (error) {
+            if (attempt === 5 || !/mount namespace changed$/.test((error as Error).message)) throw error;
+            checkBudget();
+            if (payload === undefined || process.platform !== "linux") continue;
+            let mounted: ReturnType<typeof containerMountHoldNow>;
+            try { mounted = containerMountHoldNow([owner.directory, payload], remaining); } catch { throw error; }
+            if (mounted) throw namespaceHeld(mounted);
+          }
         }
       };
       const dispatchEligible = (directory: string) => fenced(() => attemptMutationCurrent(
         mutationDirectories(directory),
         () => retirementAuthorityCurrent(directory) && processInputsClear(directory) && dispatchEvidence?.current() === true && !cleanerHold(directory),
-        remaining(), ownerAuthorityCurrent));
+        remaining(), ownerAuthorityCurrent), directory);
       const emptyRootEligible = (directory: string) => fenced(() => attemptMutationCurrent(
         [...rootWatches(directory), ...authorityWatches(), ...inventory.mutationDirectories()],
         () => retirementAuthorityCurrent(directory) && processInputsClear(directory), remaining(), ownerAuthorityCurrent));
@@ -1677,7 +1691,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
           && treeProof.protection.current()) return treeProof;
         treeProof = undefined;
         const at = now();
-        const snapshot = await snapshotAttemptProtection(directory, remaining(), true, bytes, owner.directory, { admit: () => admitContainer(directory) });
+        const snapshot = await snapshotAttemptProtection(directory, remaining(), true, bytes, owner.directory, { admit: foreign => admitContainer(directory, foreign) });
         const protection: AttemptProtection = { ...snapshot, current: () => now() >= at
           && now() - at < ATTEMPT_TEMP_PROTECTION_MAX_AGE_MS && snapshot.current() };
         let detail = "";
@@ -1902,7 +1916,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
             { budgetMs: remaining(), bytes, ...(namespaceProtection || namespaceOnly ? { idle: namespaceIdle() } : {}),
               fallbackProof: async () => {
                 const { namespace } = await snapshotAttemptProtection(directory, remaining(), true, bytes, owner.directory,
-                  { admit: () => admitContainer(directory), always: true });
+                  { admit: foreign => admitContainer(directory, foreign), always: true });
                 return { protection: namespace!, idle: namespaceIdle() };
               },
               closedRoot,
@@ -1968,8 +1982,11 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         // part, can bound it; a stale ledger value is an attribution of the
         // root and never a limit on what was freed.
         if (afterRemoval !== null) {
-          freedBytes = Math.max(0, afterRemoval - beforeRemoval);
-          report.reclaimedBytes += finishedRemoval && recordedAllocation.has(owner.directory) ? freedBytes : Math.min(freedBytes, bytes);
+          const gained = Math.max(0, afterRemoval - beforeRemoval);
+          report.reclaimedBytes += finishedRemoval && recordedAllocation.has(owner.directory) ? gained : Math.min(gained, bytes);
+          // More than the root was known to hold came from another writer, or
+          // the record is old. Only a measurement of this visit tells which.
+          freedBytes = gained <= bytes ? gained : stat && !recordedAllocation.has(owner.directory) ? bytes : null;
         }
       }
       // Sweeper errors carry a deferred refusal after their candidate path.
