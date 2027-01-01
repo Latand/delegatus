@@ -2025,31 +2025,41 @@ export class RuntimeJournal {
   }
 
   snapshot(): RuntimeSnapshot {
-    return this.snapshotAt(this.now());
+    return this.snapshotAt(this.now()).snapshot;
   }
 
   // Session identities and revisions share one read fence, independent of
   // the installation's inactive display window.
-  workspaceHeads() {
+  workspaceHeads(summaryIds?: string[]) {
+    if (summaryIds) {
+      // A stream needs the private position, every revision (even outside
+      // the display window) and the selected bodies from one SQLite read.
+      const { snapshot, heads } = this.snapshotAt(this.now(), [], true, { ids: summaryIds, includeHeads: true });
+      return { snapshotSeq: snapshot.snapshotSeq, sessions: heads!, snapshot };
+    }
     this.db.exec("BEGIN");
     try {
-      const snapshotSeq = this.publishedSeq();
-      // Preserve the display order through workspace filtering, before applying the limit.
-      const sessions = this.db.query<SessionHead, []>(this.sessionHostMetadata.ready
-        ? `SELECT entities.id AS conversationId, revision, inactive
-           FROM session_host_metadata AS metadata JOIN entities ON entities.kind = 'session' AND entities.id = metadata.id
-           ORDER BY metadata.checkpoint_seq DESC, metadata.id DESC`
-        : `SELECT id AS conversationId, revision, COALESCE(json_extract(state_json, '$.host') IN ('dead','unhosted'), 0) AS inactive
-           FROM entities WHERE kind = 'session' ORDER BY checkpoint_seq DESC, id DESC`).all();
-      return { snapshotSeq, sessions };
+      return { snapshotSeq: this.publishedSeq(), sessions: this.readSessionHeads() };
     } finally { this.db.exec("ROLLBACK"); }
   }
 
-  workspaceSnapshot(ids: string[], voiceBodiesFor?: string[]) {
-    return this.snapshotAt(this.now(), voiceBodiesFor, true, JSON.stringify(ids));
+  private readSessionHeads() {
+    // Preserve the display order through workspace filtering, before applying the limit.
+    return this.db.query<SessionHead, []>(this.sessionHostMetadata.ready
+      ? `SELECT entities.id AS conversationId, revision, inactive
+         FROM session_host_metadata AS metadata JOIN entities ON entities.kind = 'session' AND entities.id = metadata.id
+         ORDER BY metadata.checkpoint_seq DESC, metadata.id DESC`
+      : `SELECT id AS conversationId, revision, COALESCE(json_extract(state_json, '$.host') IN ('dead','unhosted'), 0) AS inactive
+         FROM entities WHERE kind = 'session' ORDER BY checkpoint_seq DESC, id DESC`).all();
   }
 
-  private snapshotAt(now: number, voiceBodiesFor?: readonly string[], detached = true, workspaceIds?: string): RuntimeSnapshot {
+  workspaceSnapshot(ids: string[], voiceBodiesFor?: string[]) {
+    return this.snapshotAt(this.now(), voiceBodiesFor, true, { ids }).snapshot;
+  }
+
+  private snapshotAt(now: number, voiceBodiesFor?: readonly string[], detached = true,
+    workspace?: { ids: string[]; includeHeads?: boolean }) {
+    const workspaceIds = workspace && JSON.stringify(workspace.ids);
     this.db.exec("BEGIN");
     try {
       // Pin the main database: every stamp and body below comes from this read.
@@ -2079,8 +2089,9 @@ export class RuntimeJournal {
         tasks: this.scopedValues<RuntimeSnapshot["tasks"][number]["value"]>("task"),
         deployments: workspaceIds === undefined ? this.snapshotDeploymentValues() : [],
       };
+      const heads = workspace?.includeHeads ? this.readSessionHeads() : undefined;
       this.db.exec("COMMIT");
-      return snapshot;
+      return { snapshot, heads };
     } catch (error) {
       try { this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
       this.clearEntityReads();
@@ -2116,7 +2127,7 @@ export class RuntimeJournal {
     /* Collection and serialization are measured apart: the two have different
        fixes, and a cache hit above costs neither. */
     this.snapshotRebuilds += 1;
-    const snapshot = measureBlocking("snapshot-collect", "runtime-journal", () => performanceSpans.sync("runtime.collect", () => this.snapshotAt(now, voiceBodiesFor, false)));
+    const snapshot = measureBlocking("snapshot-collect", "runtime-journal", () => performanceSpans.sync("runtime.collect", () => this.snapshotAt(now, voiceBodiesFor, false).snapshot));
     const json = measureBlocking("snapshot-serialize", "runtime-journal", () => performanceSpans.sync("runtime.stringify", () => JSON.stringify(snapshot)));
     if (voiceBodiesFor === undefined || voiceBodiesFor.length === 0)
       this.snapshotCaches.set(scope, { changes, expiresAt: this.snapshotEdgeExpiry(now), json });

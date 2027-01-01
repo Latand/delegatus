@@ -753,6 +753,99 @@ describe("runtimeBus cursor reset / resync", () => {
     expect(h.bus.getState().resyncedAt).toBeNull();
   });
 
+  test.each(["reset", "reconnect", "refresh", "poll"])("a smaller workspace replaces the store on %s", async path => {
+    h.setSnapshot(snapshot(73, { workspaceCursor: "large" }));
+    h.bus.start();
+    await flush();
+    const old = h.sources[0]!;
+    old.open();
+    old.named("heartbeat", {});
+    h.setSnapshot(snapshot(43, { workspaceCursor: "small", sessions: [] }));
+    if (path === "reset") {
+      old.named("reset", { floorSeq: 0 });
+      old.close();
+      old.error(); // EOF arrives before the replacement fetch completes.
+    } else if (path === "refresh") {
+      await h.bus.refresh();
+    } else {
+      old.error();
+      if (path === "poll") {
+        h.setSnapshot(snapshot(73, { workspaceCursor: "large" }));
+        h.clock.advance(16_000);
+        await flush();
+        const delayed = h.deferNextFetch();
+        h.sources.at(-1)!.error();
+        expect(h.bus.getState().connection).toBe("degraded");
+        h.setSnapshot(snapshot(43, { workspaceCursor: "small", sessions: [] }));
+        h.clock.advance(10_000);
+        await flush();
+        delayed.resolveSnapshot(snapshot(75, { workspaceCursor: "large" }));
+      } else h.clock.advance(500);
+    }
+    await flush();
+    expect(h.bus.getState().store).toMatchObject({ workspaceCursor: "small", cursor: 43 });
+    expect(h.bus.getState().store.sessions.conv_a).toBeUndefined();
+    if (path === "poll") return;
+    const resumed = h.sources.at(-1)!;
+    expect(resumed.url).toBe("/api/runtime/stream?after=43&workspace=small");
+    resumed.open();
+    resumed.named("heartbeat", { publishedSeq: 43 });
+    expect(h.bus.getState().connection).toBe("live");
+    old.message(sessionEvent(76, 1, "running"));
+    expect(h.bus.getState().store.cursor).toBe(43);
+  });
+
+  test("a reset during gap recovery supersedes the pending read from the previous workspace", async () => {
+    h.setSnapshot(snapshot(73, { workspaceCursor: "large" }));
+    h.bus.start();
+    await flush();
+    const old = h.sources[0]!;
+    const slow = h.deferNextFetch();
+    old.message(sessionEvent(76, 4, "running"));
+    h.setSnapshot(snapshot(0, { workspaceCursor: "empty", sessions: [] }));
+    old.named("reset", {});
+    old.error();
+    await flush();
+    slow.resolveSnapshot(snapshot(76, { workspaceCursor: "large" }));
+    await flush();
+    expect(h.sources).toHaveLength(2);
+    expect(h.sources[1]!.url).toBe("/api/runtime/stream?after=0&workspace=empty");
+    expect(h.bus.getState().store.sessions.conv_a).toBeUndefined();
+  });
+
+  test("a member stream installs the raced summary and continues in place", async () => {
+    h.setSnapshot(snapshot(10, { workspaceCursor: "same" }));
+    h.bus.start();
+    await flush();
+    const stream = h.sources[0]!;
+    stream.open();
+    expect(h.bus.getState().connection).toBe("reconnecting");
+    stream.named("snapshot", snapshot(12, { workspaceCursor: "same", sessions: [{ ...snapshot(10).sessions[0]!, revision: 3 }] }));
+    expect(h.bus.getState().connection).toBe("live");
+    stream.message(sessionEvent(13, 4, "running", "next"));
+    stream.named("snapshot", snapshot(12, { workspaceCursor: "same" }));
+    expect(h.bus.getState().store.sessions.conv_a?.turn).toBe("running");
+    expect(h.bus.getState().store.cursor).toBe(13);
+    expect(h.fetchCalls()).toBe(1);
+    expect(h.sources).toHaveLength(1);
+    stream.named("snapshot", snapshot(14, { workspaceCursor: "other" }));
+    expect(h.bus.getState().connection).toBe("reconnecting");
+    expect(h.bus.getState().store.workspaceCursor).toBe("same");
+  });
+
+  test.each([401, 403])("a refused member read clears the projection and stops retries (%i)", async status => {
+    h.setSnapshot(snapshot(10, { workspaceCursor: "member" }));
+    h.bus.start();
+    await flush();
+    h.serveError(status, {});
+    h.sources[0]!.named("reset", {});
+    await flush();
+    expect(h.bus.getState().enabled).toBe(false);
+    expect(h.bus.getState().store.sessions.conv_a).toBeUndefined();
+    h.clock.advance(60_000);
+    expect(h.fetchCalls()).toBe(2);
+  });
+
   test("a server reset frame reloads the snapshot", async () => {
     h.bus.start();
     await flush();

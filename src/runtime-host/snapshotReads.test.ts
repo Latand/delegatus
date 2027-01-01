@@ -228,6 +228,12 @@ test("workspace socket reads select sessions and operations before installation 
   expect(workspaceSequence(heads.sessions)).toBe(133);
   const window = await client.snapshot(undefined, { workspaceIds: selected, voiceBodiesFor: [] });
   expect(window.sessions).toHaveLength(129);
+  const join = await client.workspaceHeads(new AbortController().signal, selected);
+  expect(join.sessions).toEqual(heads.sessions);
+  expect(join.snapshot?.snapshotSeq).toBe(join.snapshotSeq);
+  expect(join.snapshot?.sessions).toEqual(window.sessions);
+  expect(join.snapshot?.recentOperations).toEqual(window.recentOperations);
+  expect((await client.workspaceHeads(new AbortController().signal, [])).snapshot?.sessions).toEqual([]);
   expect(window.recentOperations.map(row => row.operationId)).toEqual(Array.from({ length: 8 }, (_, i) => "send-" + (100 - i)));
   const next = await read();
   expect(next.sessions).toEqual(first.sessions);

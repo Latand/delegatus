@@ -146,6 +146,7 @@ test("SSE omits refused events while advancing the replay cursor past them", asy
   const abort = new AbortController();
   const reader = runtimeEventStream(client, 0, abort.signal, () => row => row.seq !== 2, async () => 0).getReader();
   try {
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain('"publishedSeq":0');
     const first = new TextDecoder().decode((await reader.read()).value);
     expect(first).toContain("id: 1\n");
     expect(first).not.toContain("id: 2\n");
@@ -197,6 +198,7 @@ test("scoped SSE sends identical bytes across hidden journal writes and a retent
       () => row => row.scope.type === "session", async () => 0).getReader();
     try {
       const read = async () => new TextDecoder().decode((await reader.read()).value);
+      expect(await read()).toContain('"publishedSeq":0');
       return [await read(), await read(), await read()];
     } finally { await reader.cancel(); }
   }
@@ -221,6 +223,7 @@ test.each([0, 1, 3])("scope changes reset at the heartbeat after %i hidden batch
   const reader = runtimeEventStream(client, 0, new AbortController().signal,
     () => valid ? () => true : null, async () => 0).getReader();
   try {
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain('"publishedSeq":0');
     const frame = reader.read();
     expect(await Promise.race([waiting.promise.then(() => "waiting"), frame.then(() => "early")])).toBe("waiting");
     idle.resolve();

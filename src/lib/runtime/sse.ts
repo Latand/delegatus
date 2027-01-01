@@ -1,8 +1,10 @@
 import type { RuntimeHostClient } from "./client";
-import type { RuntimeEvent, RuntimeReplay } from "./contracts";
+import type { RuntimeEvent, RuntimeReplay, RuntimeSnapshot } from "./contracts";
 
 const encoder = new TextEncoder();
 const HEARTBEAT_MS = 15_000;
+// Bound grant-change detection even on a quiet member stream.
+const MEMBER_HEARTBEAT_MS = 3_000;
 
 export function runtimeCursor(queryValue: string | null, lastEventId: string | null): number {
   const values = [queryValue, lastEventId].filter((value): value is string => value !== null && value !== "");
@@ -24,10 +26,11 @@ function controlFrame(event: string, data: unknown): string {
 export function runtimeEventStream(
   client: RuntimeHostClient, after: number, signal: AbortSignal,
   authorizeBatch?: () => ((event: RuntimeEvent) => boolean) | null,
-  locate?: (sequence: number) => Promise<number | null>,
+  locate?: (sequence: number) => Promise<number | { cursor: number; snapshot: RuntimeSnapshot } | null>,
 ): ReadableStream<Uint8Array> {
   let cursor: number | null = locate ? null : after;
   let published = after;
+  let opening = true;
   let stopped = false;
   let pulling = false;
   signal.addEventListener("abort", () => { stopped = true; }, { once: true });
@@ -41,11 +44,28 @@ export function runtimeEventStream(
           stopped = true;
           controller.close();
         };
-        const deadline = performance.now() + HEARTBEAT_MS;
+        const heartbeat = () => controller.enqueue(encoder.encode(`: heartbeat published=${published}\n${controlFrame("heartbeat", { publishedSeq: published })}`));
+        const deadline = performance.now() + (locate ? MEMBER_HEARTBEAT_MS : HEARTBEAT_MS);
         let withheld = false;
         while (true) {
-          if (cursor === null && locate) cursor = await locate(published);
-          if (stopped) return;
+          if (cursor === null && locate) {
+            const position = await locate(published);
+            if (stopped) return;
+            const first = opening;
+            opening = false;
+            if (position !== null && typeof position === "object") {
+              if (authorizeBatch?.() === null) return reset();
+              cursor = position.cursor;
+              published = position.snapshot.snapshotSeq;
+              const summary = { ...position.snapshot, serverTime: undefined };
+              controller.enqueue(encoder.encode(`id: ${published}\n${controlFrame("snapshot", summary)}`));
+              return;
+            }
+            cursor = position;
+            // Confirm an exact join immediately. A private compaction later
+            // in the same stream must never trigger an extra heartbeat.
+            if (first && cursor !== null) return heartbeat();
+          }
           if (cursor === null) return reset();
           const remaining = Math.ceil(deadline - performance.now());
           if (remaining <= 0) break;
@@ -83,7 +103,7 @@ export function runtimeEventStream(
         // If access returned during this heartbeat, check the last delivered cursor.
         if (withheld) cursor = null;
         if (locate && authorizeBatch?.() === null) return reset();
-        controller.enqueue(encoder.encode(`: heartbeat published=${published}\n${controlFrame("heartbeat", { publishedSeq: published })}`));
+        heartbeat();
       } catch {
         if (!stopped) {
           controller.enqueue(encoder.encode(controlFrame("fault", { code: "runtime-host-unavailable" })));

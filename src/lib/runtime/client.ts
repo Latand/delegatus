@@ -174,7 +174,7 @@ export interface RuntimeHostClient {
   /** The same snapshot as the UTF-8 JSON the host encoded, for a caller that
       only forwards it. Optional: a client without it answers `snapshot`. */
   snapshotBytes?(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<Uint8Array>;
-  workspaceHeads?(signal: AbortSignal): Promise<{ snapshotSeq: number; sessions: SessionHead[] }>;
+  workspaceHeads?(signal: AbortSignal, summaryIds?: string[]): Promise<{ snapshotSeq: number; sessions: SessionHead[]; snapshot?: RuntimeSnapshot }>;
   events(after: number, signal?: AbortSignal): Promise<RuntimeReplay>;
   waitEvents(after: number, timeoutMs?: number, signal?: AbortSignal): Promise<RuntimeReplay>;
   append(event: RuntimeEventInput, authorize: () => void): Promise<unknown>;
@@ -303,10 +303,10 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
     const params = options?.voiceBodiesFor ? { voiceBodiesFor: options.voiceBodiesFor } : undefined;
     return this.call("snapshot", params, options?.timeoutMs ?? this.snapshotTimeoutMs, signal, true) as Promise<Uint8Array>;
   }
-  async workspaceHeads(signal: AbortSignal) {
-    const result = await this.call("snapshot", { workspaceHeads: true }, this.snapshotTimeoutMs, signal);
+  async workspaceHeads(signal: AbortSignal, summaryIds?: string[]) {
+    const result = await this.call("snapshot", { workspaceHeads: true, summaryIds }, this.snapshotTimeoutMs, signal);
     if (!result || typeof result !== "object" || !("workspaceHeads" in result)) throw new Error("workspace snapshot unavailable");
-    return result.workspaceHeads as { snapshotSeq: number; sessions: SessionHead[] };
+    return result.workspaceHeads as { snapshotSeq: number; sessions: SessionHead[]; snapshot?: RuntimeSnapshot };
   }
   events(after: number, signal?: AbortSignal): Promise<RuntimeReplay> { return this.call("events", { after }, this.timeoutMs, signal) as Promise<RuntimeReplay>; }
   waitEvents(after: number, timeoutMs = 15_000, signal?: AbortSignal): Promise<RuntimeReplay> { return this.call("wait", { after, timeoutMs }, timeoutMs + 1_000, signal) as Promise<RuntimeReplay>; }

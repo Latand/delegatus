@@ -1,9 +1,9 @@
-import { visibleSessions, workspaceCursor, workspaceSequence } from "@/lib/team/workspaceProjection";
+import { visibleSessions, workspaceCursor, workspaceRuntime, workspaceSequence, workspaceSessionIds } from "@/lib/team/workspaceProjection";
 import { workspaceRoute, requestWorkspaceScope, workspaceConversationResolver } from "@/lib/team/workspaceRoute";
 import type { NextRequest } from "next/server";
 
 import { runtimeHostClient } from "@/lib/runtime/client";
-import { runtimeEventsEnabled, RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
+import { runtimeEventsEnabled, structuredHostsEnabled, RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import { runtimeCursor, runtimeEventStream } from "@/lib/runtime/sse";
 import { sessionBoundStream } from "@/lib/team";
 
@@ -41,8 +41,27 @@ async function memberGET(request: NextRequest): Promise<Response> {
       const scope = current();
       if (!scope) return null;
       const visible = visibleSessions(scope, heads.sessions, resolve);
-      if (workspaceCursor(scope, visible) !== url.searchParams.get("workspace")) return null;
-      return workspaceSequence(visible) === after ? heads.snapshotSeq : null;
+      const workspace = url.searchParams.get("workspace");
+      if (workspaceCursor(scope, visible) !== workspace) return null;
+      const sequence = workspaceSequence(visible);
+      if (after > sequence) return null;
+      if (after === sequence) return heads.snapshotSeq;
+
+      // A write raced the HTTP snapshot. Take a bounded summary and resume
+      // at its own journal position, even if more writes have landed since.
+      const joined = await client.workspaceHeads(deadline, workspaceSessionIds(visible));
+      const latest = current();
+      if (!latest || !joined.snapshot) return null;
+      const rows = visibleSessions(latest, joined.sessions, resolve);
+      const selected = new Set(workspaceSessionIds(rows));
+      if (workspaceCursor(latest, rows) !== workspace || selected.size !== joined.snapshot.sessions.length
+        || joined.snapshot.sessions.some(row => !selected.has(row.conversationId))) return null;
+      const snapshot = await workspaceRuntime(latest, joined.snapshot, current, rows);
+      if (!current() || snapshot.workspaceCursor !== workspace) return null;
+      return {
+        cursor: joined.snapshotSeq,
+        snapshot: { ...snapshot, structuredHostsEnabled: structuredHostsEnabled() },
+      };
     };
     return runtimeEventStream(client, after, signal, initial ? () => {
       const scope = current();

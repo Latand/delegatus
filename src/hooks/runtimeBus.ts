@@ -94,6 +94,7 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
  *  transport failure: reconnecting cannot fix it, and a bus that kept claiming
  *  authority would leave every conversation `unresolved` forever. */
 class RuntimePlaneAbsentError extends Error {}
+class WorkspaceDeniedError extends Error {}
 
 /** Page visibility, injectable so tests can hide and show the tab. */
 export interface VisibilityLike {
@@ -167,7 +168,7 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
 
   let source: EventSourceLike | null = null;
   let generation = 0; // bumps on every teardown so stale callbacks no-op
-  let joining = false;
+  let joining: number | null = null;
   let hasSnapshot = false; // a full snapshot has been installed at least once
   let planeAbsent = false; // this deployment serves no runtime plane at all
   let reconnectAttempts = 0;
@@ -179,8 +180,8 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
   let fallbackTimer: ReturnType<typeof setInterval> | null = null;
   let sseRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let fallbackEpoch = 0;
-  let fallbackPollSerial = 0;
-  let fallbackAppliedSerial = 0;
+  let snapshotSerial = 0;
+  let appliedSerial = 0;
 
   /* Hidden-tab suspension (#1994). Snapshot reads in flight are aborted when
      the transport suspends, so a hidden tab stops downloading at once. */
@@ -309,11 +310,17 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
 
   /** Snapshot fetch that tells a plane-absent deployment (no runtime host in
       this deployment at all) apart from a declared host that is failing. */
-  async function fetchSnapshot(): Promise<RuntimeSnapshot> {
+  async function fetchSnapshot() {
+    const myGen = generation;
+    const serial = ++snapshotSerial;
     const controller = new AbortController();
     snapshotReads.add(controller);
     try {
-      return await readSnapshot(controller.signal);
+      return { snapshot: await readSnapshot(controller.signal), serial };
+    } catch (error) {
+      if (error instanceof WorkspaceDeniedError && state.store.workspaceCursor
+        && myGen === generation && serial >= appliedSerial) goInert();
+      throw error;
     } finally {
       snapshotReads.delete(controller);
     }
@@ -322,6 +329,7 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
   async function readSnapshot(signal: AbortSignal): Promise<RuntimeSnapshot> {
     const res = await deps.fetch(SNAPSHOT_URL, { headers: { accept: "application/json" }, signal });
     if (res.ok) return (await res.json()) as RuntimeSnapshot;
+    if (res.status === 401 || res.status === 403) throw new WorkspaceDeniedError();
     if (res.status === 503) {
       let code: unknown = null;
       try {
@@ -387,34 +395,46 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
     }, RESYNCED_NOTE_MS);
   }
 
+  // Session revisions add up only within one workspace population. Across
+  // populations use read order so a late poll cannot restore a removed grant.
+  function acceptSnapshot(snapshot: RuntimeSnapshot, serial: number, mode: "join" | "resume" | "poll" | "refresh" | "stream"): void {
+    const changed = snapshot.workspaceCursor !== state.store.workspaceCursor;
+    if (changed || snapshot.snapshotSeq === state.store.cursor) {
+      if (serial < appliedSerial) return;
+    } else if (mode !== "join" && snapshot.snapshotSeq < state.store.cursor) return;
+    appliedSerial = Math.max(appliedSerial, serial);
+    const previousFiles = state.store.filesRevision;
+    hasSnapshot = true;
+    setState({
+      store: installSnapshot(snapshot, state.store),
+      lastEventAt: deps.now(),
+      structuredHostsEnabled: snapshot.structuredHostsEnabled === true,
+      ...(mode === "poll" ? { connection: "degraded" as const } : {}),
+    });
+    // The resumed stream skips revisions already included in the projection.
+    if (snapshot.filesRevision > previousFiles) {
+      for (const listener of filesListeners) listener(snapshot.filesRevision);
+    }
+    if (mode === "refresh" && changed && source) openStream(snapshot.snapshotSeq);
+  }
+
   /** Fetch a fresh snapshot and (re)open the stream from its seq. */
   async function join(afterCursorReset: boolean): Promise<void> {
-    if (joining) return;
-    joining = true;
     const myGen = generation;
+    if (joining === myGen) return;
+    joining = myGen;
     try {
-      const snapshot = await fetchSnapshot();
-      if (myGen !== generation) return; // superseded while awaiting
-      const previousFiles = state.store.filesRevision;
-      hasSnapshot = true;
-      setState({
-        store: installSnapshot(snapshot, state.store),
-        lastEventAt: deps.now(),
-        structuredHostsEnabled: snapshot.structuredHostsEnabled === true,
-      });
-      // The resumed stream starts AFTER this snapshot. Its files revisions
-      // will not replay, so deliver their invalidation to the open board now.
-      if (snapshot.filesRevision > previousFiles) {
-        for (const listener of filesListeners) listener(snapshot.filesRevision);
-      }
-      if (afterCursorReset) noteResynced();
-      openStream(snapshot.snapshotSeq);
-    } catch (error) {
-      if (error instanceof RuntimePlaneAbsentError) return markPlaneAbsent();
+      const { snapshot, serial } = await fetchSnapshot();
       if (myGen !== generation) return;
+      acceptSnapshot(snapshot, serial, "join");
+      if (afterCursorReset) noteResynced();
+      openStream(state.store.cursor);
+    } catch (error) {
+      if (myGen !== generation) return;
+      if (error instanceof RuntimePlaneAbsentError) return markPlaneAbsent();
       onTransportLost();
     } finally {
-      joining = false;
+      if (joining === myGen) joining = null;
     }
   }
 
@@ -434,7 +454,9 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
 
     es.onopen = () => {
       if (myGen !== generation) return;
-      markOpen();
+      // A member's join is confirmed by its first heartbeat or snapshot.
+      if (scope) armHeartbeat();
+      else markOpen();
     };
     es.onmessage = (ev) => {
       if (myGen !== generation) return;
@@ -460,9 +482,25 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
       }
       onTransportLost();
     });
+    es.addEventListener("snapshot", (ev) => {
+      if (myGen !== generation || !scope) return;
+      try {
+        const snapshot = JSON.parse(ev.data) as RuntimeSnapshot;
+        if (snapshot.workspaceCursor !== scope || !Number.isSafeInteger(snapshot.snapshotSeq)) return onTransportLost();
+        acceptSnapshot(snapshot, ++snapshotSerial, "stream");
+        confirmHealthy();
+      } catch {
+        onTransportLost();
+      }
+    });
     es.addEventListener("reset", () => {
       if (myGen !== generation) return;
-      // Cursor older than retention: reload the snapshot, keep it visible.
+      // The server closes after reset. Retire this source first so its
+      // trailing error cannot invalidate the replacement read.
+      if (scope) {
+        closeSource();
+        setState({ connection: "reconnecting" });
+      }
       void join(true);
     });
   }
@@ -573,22 +611,9 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
     const myGen = generation;
     const before = state.store;
     try {
-      const snapshot = await fetchSnapshot();
+      const { snapshot, serial } = await fetchSnapshot();
       if (myGen !== generation) return;
-      // Manual refresh can install a newer projection while this read waits.
-      // Preserve it on equal cursors, as well as preserving newer live events.
-      if (snapshot.snapshotSeq > state.store.cursor
-        || (snapshot.snapshotSeq === state.store.cursor && state.store === before)) {
-        const previousFiles = state.store.filesRevision;
-        setState({
-          store: installSnapshot(snapshot, state.store),
-          lastEventAt: deps.now(),
-          structuredHostsEnabled: snapshot.structuredHostsEnabled === true,
-        });
-        if (snapshot.filesRevision > previousFiles) {
-          for (const listener of filesListeners) listener(snapshot.filesRevision);
-        }
-      }
+      acceptSnapshot(snapshot, serial, "resume");
       openStream(state.store.cursor);
     } catch (error) {
       if (myGen !== generation) return;
@@ -616,28 +641,13 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
   }
 
   async function pollFallback(myEpoch: number): Promise<void> {
-    const myPollSerial = ++fallbackPollSerial;
     try {
-      const snapshot = await fetchSnapshot();
-      if (
-        myEpoch !== fallbackEpoch
-        || snapshot.snapshotSeq < state.store.cursor
-        || (snapshot.snapshotSeq === state.store.cursor && myPollSerial < fallbackAppliedSerial)
-      ) return;
-      fallbackAppliedSerial = Math.max(fallbackAppliedSerial, myPollSerial);
-      const prevFiles = state.store.filesRevision;
-      setState({
-        store: installSnapshot(snapshot, state.store),
-        lastEventAt: deps.now(),
-        connection: "degraded",
-        structuredHostsEnabled: snapshot.structuredHostsEnabled === true,
-      });
-      if (snapshot.filesRevision > prevFiles) {
-        for (const listener of filesListeners) listener(snapshot.filesRevision);
-      }
-    } catch (error) {
-      if (error instanceof RuntimePlaneAbsentError) return markPlaneAbsent();
+      const { snapshot, serial } = await fetchSnapshot();
       if (myEpoch !== fallbackEpoch) return;
+      acceptSnapshot(snapshot, serial, "poll");
+    } catch (error) {
+      if (myEpoch !== fallbackEpoch) return;
+      if (error instanceof RuntimePlaneAbsentError) return markPlaneAbsent();
       // Still down. If nothing has been served for long enough, go offline.
       const last = state.lastEventAt;
       if (last !== null && deps.now() - last >= OFFLINE_AFTER_MS && state.connection !== "offline") {
@@ -707,32 +717,11 @@ export function createRuntimeBus(deps: RuntimeBusDeps): RuntimeBus {
     async refresh() {
       const myGen = generation;
       try {
-        const snapshot = await fetchSnapshot();
-        // A newer generation already superseded us (reconnect/stop raced): the
-        // fetch itself succeeded and fresher state is live, so report success.
-        if (myGen !== generation) return true;
-        // Monotonic install (same guard as pollFallback): a slow refresh
-        // response that lost the race to live events or a newer snapshot must
-        // never regress the cursor. The refresh itself succeeded — fresher
-        // state than the response is already live — so still report success.
-        if (snapshot.snapshotSeq < state.store.cursor) return true;
-        const previousFiles = state.store.filesRevision;
-        hasSnapshot = true;
-        // Refresh the structured-hosts rollback gate alongside the store — every
-        // other snapshot-install path (join/resume/fallback) does, so a manual
-        // dead-host Re-check must too, or a tab keeps a stale gate after a
-        // rollback flip (issue #241 finding 1).
-        setState({
-          store: installSnapshot(snapshot, state.store),
-          lastEventAt: deps.now(),
-          structuredHostsEnabled: snapshot.structuredHostsEnabled === true,
-        });
-        if (snapshot.filesRevision > previousFiles) {
-          for (const listener of filesListeners) listener(snapshot.filesRevision);
-        }
+        const { snapshot, serial } = await fetchSnapshot();
+        if (myGen === generation) acceptSnapshot(snapshot, serial, "refresh");
         return true;
       } catch (error) {
-        if (error instanceof RuntimePlaneAbsentError) markPlaneAbsent();
+        if (myGen === generation && error instanceof RuntimePlaneAbsentError) markPlaneAbsent();
         return false;
       }
     },

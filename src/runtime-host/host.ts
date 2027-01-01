@@ -186,7 +186,9 @@ export class RuntimeHost {
         result = this.runtimeHostHealth();
       } else if (request.method === "files-revision") result = this.journal.filesRevision();
       else if (request.method === "snapshot" && request.params?.workspaceHeads === true) {
-        result = { workspaceHeads: this.journal.workspaceHeads() };
+        const ids = request.params.summaryIds;
+        if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => typeof id !== "string"))) throw new Error("invalid workspace sessions");
+        result = { workspaceHeads: this.journal.workspaceHeads(ids) };
       } else if (request.method === "snapshot" && request.params?.workspaceIds !== undefined) {
         const ids = request.params.workspaceIds;
         if (!Array.isArray(ids) || ids.some(id => typeof id !== "string")) throw new Error("invalid workspace sessions");

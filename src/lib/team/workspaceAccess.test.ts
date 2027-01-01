@@ -803,10 +803,18 @@ describe("workspace authority", () => {
     const journal = new RuntimeJournal(":memory:", { now: () => 1_800_000_000_000 });
     const previousSocket = process.env.LLV_RUNTIME_HOST_SOCKET;
     process.env.LLV_RUNTIME_HOST_SOCKET = path.join(root, "fixture.sock");
+    let beforeJoin: (() => void) | undefined;
+    let onJoin: (() => void) | undefined;
+    let legacyHost = false;
     const client = spyOn(runtimeClient, "runtimeHostClient").mockReturnValue({
       ...runtimeJournalClient(journal),
-      workspaceHeads: async () => journal.workspaceHeads(),
-      snapshot: async (_, options) => options?.workspaceIds ? journal.workspaceSnapshot(options.workspaceIds) : journal.snapshot(),
+      workspaceHeads: async (_, ids) => {
+        if (ids) beforeJoin?.();
+        const result = journal.workspaceHeads(legacyHost ? undefined : ids);
+        if (ids) onJoin?.();
+        return result;
+      },
+      snapshot: async (_, options) => options?.workspaceIds ? journal.workspaceSnapshot(options.workspaceIds, options.voiceBodiesFor) : journal.snapshot(),
       // End an idle wait immediately, preserving the journal's real reset and replay decisions.
       waitEvents: async cursor => journal.replay(cursor),
     });
@@ -833,7 +841,16 @@ describe("workspace authority", () => {
       const probes = () => Promise.all([seq, seq - 1, seq + 1, Number.MAX_SAFE_INTEGER].map(cursor => frame(cursor)));
       const quiet = await probes();
       expect(quiet[0]).toContain('"publishedSeq":1');
-      expect(quiet.slice(1)).toEqual([reset, reset, reset]);
+      const summary = (frame: string, seq: number) => {
+        expect(frame.startsWith(`id: ${seq}\nevent: snapshot\ndata: `)).toBe(true);
+        expect(frame).not.toContain(foreign);
+        const value = JSON.parse(frame.split("data: ")[1]!);
+        expect(value).toMatchObject({ workspaceCursor: workspace, snapshotSeq: seq, filesRevision: 0, retentionFloorSeq: 0 });
+        expect(value.sessions.map((session: { conversationId: string }) => session.conversationId)).toEqual([own]);
+        return value;
+      };
+      expect(summary(quiet[1]!, seq).sessions).toEqual(first.sessions);
+      expect(quiet.slice(2)).toEqual([reset, reset]);
       journal.append(filesRevisionEvent(0));
       expect(await probes()).toEqual(quiet);
       write(foreign);
@@ -841,11 +858,11 @@ describe("workspace authority", () => {
       expect(await probes()).toEqual(quiet);
       expect(await snapshot()).toEqual(first);
       write(own);
-      expect(await frame(seq)).toBe(reset);
+      expect(summary(await frame(seq), 2).sessions[0].revision).toBe(2);
       expect(await frame(seq, 2)).toContain('"publishedSeq":2');
       for (let i = 0; i < 127; ++i) write(foreign);
       write(own);
-      expect(await frame(seq, 2)).toBe(reset);
+      expect(summary(await frame(seq, 2), 3).sessions[0].revision).toBe(3);
       expect((await snapshot()).snapshotSeq).toBe(3);
       const end = (id: string) => journal.append({ scope: runtimeScope("session", id), kind: "session-status",
         payload: { conversationId: id, sessionKey: { engine: "codex", sessionId: id }, host: "dead", turn: "idle" } });
@@ -857,13 +874,33 @@ describe("workspace authority", () => {
       expect(await snapshot()).toEqual(ended);
       expect(await frame(4)).toBe(before);
       for (let i = 0; i < 8; i++) write(own);
-      expect(await frame(4)).toBe(reset);
+      expect(summary(await frame(4), 12).sessions[0].revision).toBe(12);
       expect((await snapshot()).snapshotSeq).toBe(12);
       placeProject(store, owner, "repo-beta", W1);
       expect(await frame(12)).toBe(reset);
       placeProject(store, owner, "repo-beta", W2);
       placeProject(store, owner, "repo-alpha", W2);
       expect(await frame(12)).toBe(reset);
+      placeProject(store, owner, "repo-alpha", W1);
+      legacyHost = true;
+      expect(await frame(11)).toBe(reset);
+      legacyHost = false;
+      beforeJoin = () => { write(own); };
+      // An event after the fenced read must be the next frame, with no
+      // history replay and no hole from the intervening private write.
+      onJoin = () => { write(foreign); write(own); };
+      const stream = await streamGET(request("/api/runtime/stream?after=11&workspace=" + workspace, member));
+      const reader = stream.body!.getReader();
+      try {
+        expect(summary(new TextDecoder().decode((await reader.read()).value), 13).sessions[0].revision).toBe(13);
+        const next = new TextDecoder().decode((await reader.read()).value);
+        expect(next.startsWith("id: 14\n")).toBe(true);
+        expect(JSON.parse(next.split("data: ")[1]!)).toMatchObject({ seq: 14, revision: 14, scope: { id: own } });
+      } finally { await reader.cancel(); }
+      beforeJoin = undefined;
+      onJoin = () => { placeProject(store, owner, "repo-alpha", W2); };
+      expect(await frame(12)).toBe(reset);
+      onJoin = undefined;
       placeProject(store, owner, "repo-alpha", W1);
       workspace = "different";
       expect(await frame(12)).toBe(reset);
