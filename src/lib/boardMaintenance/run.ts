@@ -5,7 +5,7 @@ import { launchAutonomousConversation as launchMaintenanceConversation, observeS
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createTask, patchTask } from "@/lib/tasks/commands";
-import { loadTasksForList, mutateTasks, mutateTasksFile } from "@/lib/tasks/store";
+import { loadTasksByIds, mutateTasks, mutateTasksFile } from "@/lib/tasks/store";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
 import { holdPullRequestState, seatRoundLookup } from "@/lib/tasks/holdEvidence";
 import { waitingRoute, waitingRouteIndex } from "@/lib/tasks/waitingRoute";
@@ -127,8 +127,9 @@ function settle(run: MaintenanceRun, patch: Partial<MaintenanceRun>, ports: Boar
   if (next.taskId) patchCard(next.taskId, { text: maintenanceCardText((ports.locale ?? (() => operatorLocale() ?? "uk"))(), next, ports.timeZone?.() ?? operatorTimeZone() ?? undefined), status: next.state === "succeeded" ? "done" : next.failure?.kind === "no-account" || next.failure?.kind === "needs-decision" ? "blocked" : "inbox", ...(next.state !== "succeeded" && (next.failure?.kind === "no-account" || next.failure?.kind === "needs-decision") ? { hold: { kind: "operator", note: "Review the maintenance failure and choose the next action." } } : { hold: null }), board: next.state === "succeeded" ? "hidden" : "shown", appendLine: `Result: ${next.state} ${next.endedAt}; ${next.failure ? `${next.failure.kind}: ${next.failure.detail}` : `${next.counts.writes} writes on ${next.counts.tasks} tasks${next.log.verdict ? "" : "; no verdict line"}`}.` });
   if (next.state === "succeeded") (ports.archive ?? (r => archiveRun(r, ports.sources)))(next);
   const superseded: string[] = [];
-  const tasks = loadTasksForList(statePath("tasks.json"));
-  for (const old of maintenanceRuns(run.project)) {
+  const runs = maintenanceRuns(run.project);
+  const tasks = loadTasksByIds(new Set(runs.flatMap(old => old.taskId ?? [])), statePath("tasks.json"));
+  for (const old of runs) {
     if (old.runId === run.runId || !old.taskId || tasks.find(t => t.id === old.taskId)?.status === "done") continue;
     if (old.conversationId || old.transcriptPath) (ports.archive ?? (r => archiveRun(r, ports.sources)))(old);
     patchCard(old.taskId, { status: "done", board: "hidden", appendLine: `Superseded by maintenance run ${run.runId} (card ${run.taskId}).` });
@@ -226,7 +227,7 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Pro
     const previous = previousMaintenanceRun(run.project, run.runId);
     const evidence = await (ports.evidence ?? ((project, now, cwd) => maintenanceWorkEvidence(project, now, ports.sources, cwd)))(run.project, ports.sources.now(), run.repoDir);
     if (deferMaintenanceAdmission(run, ports)) return "maintenance: held for the automatic update";
-    const tasks = ports.sources.tasks();
+    const tasks = (ports.sources.allTasks ?? ports.sources.tasks)();
     const now = ports.sources.now();
     const holding = taskSeatHoldingSnapshot();
     let deployment: ReturnType<SeatTickSources["latestDeployment"]> = { state: "ok", value: null };

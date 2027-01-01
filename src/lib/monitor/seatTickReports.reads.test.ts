@@ -119,7 +119,7 @@ test("card preflight releases its alias snapshot before writes and after errors"
   const previous = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = directory;
   const board = seatReadBoard(30);
-  const read = spyOn(tasks, "loadTasksForList").mockReturnValue(board.tasks);
+  const read = spyOn(tasks, "loadOpenTasksForList").mockReturnValue(board.tasks);
   const snapshot = spyOn(aliases, "projectAliasSnapshot").mockReturnValue({ aliases: { old: "current", "scope-probe": "scope-active" }, displayNames: {} });
   const write = spyOn(tasks, "mutateTasksFile").mockImplementation(() => {
     expect(aliases.canonicalProject("scope-probe")).toBe("scope-probe");

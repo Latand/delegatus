@@ -104,8 +104,11 @@ function snapshotKey(project: string, deploymentId: string): string {
   return `${project}/${deploymentId}`;
 }
 
+/** What a snapshot records of a task. */
+export type SnapshotTask = Pick<BoardTask, "id" | "project" | "status" | "board" | "groupHidden">;
+
 /** A task that counts: shown on the board, not in a hidden group. */
-function onBoard(task: BoardTask): boolean {
+function onBoard(task: Pick<BoardTask, "board" | "groupHidden">): boolean {
   return task.board !== "hidden" && !task.groupHidden;
 }
 
@@ -130,7 +133,7 @@ export function readDeploySnapshot(project: string, deploymentId: string): TaskS
 export function recordDeploySnapshot(
   project: string,
   deployment: SettledDeployment,
-  tasks: readonly BoardTask[],
+  tasks: readonly SnapshotTask[],
   now: string = new Date().toISOString(),
 ): boolean {
   if (!deployment.terminal) return false;
@@ -168,7 +171,7 @@ export function recordDeploySnapshot(
 export function recordDeploySnapshots(
   project: string,
   deployments: readonly SettledDeployment[],
-  tasks: readonly BoardTask[],
+  tasks: readonly SnapshotTask[],
   now?: string,
 ): number {
   let written = 0;

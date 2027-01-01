@@ -58,7 +58,7 @@ import { recordSeatProjectSuccessions, resolveSeatProject } from "@/lib/orchestr
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "@/lib/runtime/contracts";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { createTask, patchTask } from "@/lib/tasks/commands";
-import { loadTasksForList, mutateTasksFile } from "@/lib/tasks/store";
+import { loadClosedTasks, loadOpenTasksForList, loadTasksByIds, mutateTasksFile } from "@/lib/tasks/store";
 import { linkedContext, runsHere } from "@/lib/links/linked";
 import type { BoardTask } from "@/lib/tasks/types";
 
@@ -499,7 +499,10 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
      only a real create, close or rewrite takes the write below, which rebuilds
      and fingerprints every task under the lease (#1987). A card that changes
      between this read and a later check is simply seen by that check. */
-  const tasks = loadTasksForList(file);
+  const open = loadOpenTasksForList(file);
+  // A dismissed card is closed: only those under this card's own ref count.
+  const dismissed = card.state === "resolved" ? [] : loadClosedTasks(file).inProject(project).filter(task => task.monitorRef === card.ref);
+  const tasks = dismissed.length ? [...open, ...loadTasksByIds(new Set(dismissed.map(task => task.id)), file)] : open;
   // Only the read preflight shares aliases; the writer takes fresh authority.
   if (withProjectAliasSnapshot(projectAliasSnapshot(), (): boolean => seatTickCardIsCurrent(project, card, at, tasks))) return true;
   return mutateTasksFile<boolean>((loaded) => {
@@ -2971,7 +2974,7 @@ async function check(
     // refused close can be reconciled on the next tick.
     const card = { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: open ? "open" : "resolved", detail } as const;
     if (!open && state.quotaAlarmPending === undefined
-      && !standingSeatTickCard(loadTasksForList(statePath("tasks.json")), canonical, card)) {
+      && !standingSeatTickCard(loadOpenTasksForList(statePath("tasks.json")), canonical, card)) {
       writeState(canonical, { ...state, quotaAlarmPending: false });
       return true;
     }

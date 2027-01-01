@@ -4066,7 +4066,7 @@ test("a legacy digest baseline upgrades without owing a digest for task timestam
   expect(decision.verdict.kind).toBe("wake");
   if (decision.verdict.kind !== "wake") throw new Error("live lane keeps its cadence");
   expect(decision.verdict.reportLines ?? []).toEqual([]);
-  expect(decision.state.checkFingerprint).toStartWith("digest-v1:");
+  expect(decision.state.checkFingerprint).toStartWith("digest-v2:");
   ports.tasks = () => [boardCard({ status: "blocked" })] as never;
   const changed = seatTickDecision(await gatherSeatTickInput(PROJECT, decision.state, DEFAULT_SEAT_TICK_POLICY, ports));
   expect(changed.verdict.kind).toBe("wake");

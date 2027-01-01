@@ -9,10 +9,37 @@ export const taskListFields = {
 export const taskListPredicate = `collection='tasks' AND row_key GLOB 't:*' AND json_valid(value_json)
   AND json_type(value_json,'$.updatedAt')='text' AND json_type(value_json,'$.id')='text'`;
 const { project, status, time, id } = taskListFields;
-export const taskListIndex = { installation: "state_rows_task_list_v1", project: "state_rows_task_list_project_v1" };
+export const taskListIndex = { installation: "state_rows_task_list_v1", project: "state_rows_task_list_project_v1", facts: "state_rows_task_facts_v1" };
+
+/** What a seat check asks of a task it does not load (`./taskFacts.ts`). The
+ * marker is the text after a line-leading `monitor-ref:`, cut to one short
+ * read; a round counts while its stored text still names a delivery that is
+ * neither sent nor acknowledged, which is a superset for the reader to judge. */
+const markerAfter = (field: string) => {
+  const text = `(char(10)||coalesce(json_extract(value_json,'$.${field}'),''))`;
+  return `CASE WHEN instr(${text},char(10)||'monitor-ref:')>0 THEN substr(${text},instr(${text},char(10)||'monitor-ref:')+13,80) END`;
+};
+const rounds = "coalesce(json_extract(value_json,'$.prototypeReviews'),'')";
+const taskFactFields = {
+  project,
+  status,
+  updated_at: time,
+  shown: "(coalesce(json_extract(value_json,'$.board'),'')<>'hidden' AND coalesce(json_type(value_json,'$.groupHidden'),'null')='null')",
+  decision: "(coalesce(json_extract(value_json,'$.chosen'),'')||'|'||coalesce(json_extract(value_json,'$.hold'),''))",
+  marker: `coalesce(${markerAfter("text")},${markerAfter("details")})`,
+  unsettled: `(${["failed", "uncertain", "no-orchestrator", "pending"].map(state => `instr(${rounds},'"state":"${state}"')>0`).join(" OR ")})`,
+};
+/** SQLite answers from the index alone only when it holds every term of the
+ * query, the filter included: hence the collection and the validity columns,
+ * and no stored text in the index's own WHERE. */
+const taskFactColumns = Object.entries(taskFactFields).map(([name, sql]) => [name, `CASE WHEN json_valid(value_json) THEN ${sql} END`] as const);
+export const taskFactsSql = `SELECT row_key,row_order,${taskFactColumns.map(([name, sql]) => `${sql} AS ${name}`).join(",")}
+  FROM state_rows INDEXED BY ${taskListIndex.facts} WHERE collection='tasks' AND row_key GLOB 't:*' AND json_valid(value_json)`;
+
 const definitions = {
   [taskListIndex.installation]: `ON state_rows(${status},${time} DESC,${id} DESC,${project}) WHERE ${taskListPredicate}`,
   [taskListIndex.project]: `ON state_rows(${project},${status},${time} DESC,${id} DESC) WHERE ${taskListPredicate}`,
+  [taskListIndex.facts]: `ON state_rows(collection,row_key,row_order,json_valid(value_json),${taskFactColumns.map(([, sql]) => sql).join(",")}) WHERE collection='tasks'`,
 };
 export const taskListIndexes = Object.entries(definitions).map(([name, definition]) => `CREATE INDEX IF NOT EXISTS ${name} ${definition}`);
 export function taskListIndexCurrent(name: string, sql: string | undefined) {
