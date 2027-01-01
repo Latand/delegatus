@@ -73,6 +73,11 @@ export function meaningfulModelProgress(item: Record<string, unknown>): boolean 
     && [item.text, item.summary, item.content].some(content);
 }
 
+export type SilentTurnVerdict = "working" | "ended" | "unverified";
+/** One failed read is no proof that a turn ended; ten in a row are a wedged engine. */
+export const UNVERIFIED_TURN_READS = 10;
+export const UNVERIFIED_TURN_RETRY_MS = 30_000;
+
 /** One asynchronous deadline per owned turn. Transport echoes and heartbeat
  * frames never refresh it. Engine-owned foreground calls remain protected until
  * their actual result; a missing result is a wait diagnosis, never completion. */
@@ -95,6 +100,9 @@ export class TurnSilence {
   private observedThrough = 0;
   private overflow = false;
   private holding: string | null = null;
+  /** The effort the engine accepted for a turn. It may be known before the turn's start is observed. */
+  private accepted: { turn: string; effort: string } | null = null;
+  private unverified = 0;
   private readonly now: () => number;
   private readonly elapsedNow: () => number;
   private readonly bootEpoch: string | null;
@@ -106,9 +114,10 @@ export class TurnSilence {
     current: () => boolean;
     expire: (turn: string, lastItemKind: string | null) => void;
     hold: (turn: string, reason: string) => void;
-    /** Asked before a silent turn is ended. True: the engine proved the turn is
-        still its own work, and the turn gets another window. */
-    stillWorking?: (turn: string) => Promise<boolean>;
+    /** Asked before a silent turn is ended. `working`: the engine proved this very
+        turn is still its own work, and it gets another window. `unverified`: the
+        engine gave no answer, which ends nothing until it repeats. */
+    stillWorking?: (turn: string, effort: string | null) => Promise<SilentTurnVerdict>;
   }, options: TurnSilenceOptions = {}) {
     this.now = options.now ?? Date.now;
     const bootEpoch = ports.engine === "codex" ? options.elapsedClock?.bootEpoch ?? (!options.now ? systemBootEpoch() : null) : null;
@@ -121,6 +130,15 @@ export class TurnSilence {
       return () => clearTimeout(timer);
     });
   }
+  /** Records what an accepted turn runs at, so a Viewer that adopts it knows. */
+  accept(turn: string, effort: string): void {
+    this.accepted = { turn, effort };
+    if (this.turn === turn) this.persist(true);
+  }
+  effortOf(turn: string | null): string | null {
+    return turn !== null && this.accepted?.turn === turn ? this.accepted.effort : null;
+  }
+
   activityAtFor(turn: string | null): number | undefined {
     return turn !== null && this.turn === turn ? this.activityAt : undefined;
   }
@@ -199,6 +217,7 @@ export class TurnSilence {
           || !Array.isArray(saved.tools) || !Array.isArray(saved.background)
           || [...saved.tools, ...saved.background].some(id => typeof id !== "string") || saved.tools.length + saved.background.length > 1024) throw new Error("invalid checkpoint");
         if (saved.turn === this.turn) {
+          if (typeof saved.effort === "string" && !this.effortOf(this.turn)) this.accepted = { turn: this.turn, effort: saved.effort };
           // Checkpoints are coalesced for 30 seconds. Retain that fixed
           // allowance across repeated adoption without moving the checkpoint.
           const elapsed = this.elapsedNow();
@@ -305,6 +324,7 @@ export class TurnSilence {
   }
 
   private resetProgress(): void {
+    this.unverified = 0;
     this.progressWallAt = this.now();
     this.progressAt = this.checkpointProgressAt = this.elapsedNow();
   }
@@ -316,6 +336,7 @@ export class TurnSilence {
 
   private recordProgress(receipt: CodexSilenceReceipt): void {
     this.revision++;
+    this.unverified = 0;
     if (receipt.elapsedAt < this.checkpointProgressAt) return;
     this.activityAt = this.progressWallAt = receipt.wallAt;
     this.progressAt = Math.max(this.progressAt, receipt.elapsedAt);
@@ -365,6 +386,7 @@ export class TurnSilence {
     try { writeJsonDurably(this.checkpoint, { version: 1, turn: this.turn, progressAt: this.progressWallAt, activityAt: this.activityAt,
       waiting: this.holding !== null, tools: [...this.tools], background: [...this.background], lastItemKind: this.lastItemKind,
       ...(this.observedThrough ? { observedThrough: this.observedThrough } : {}),
+      ...(this.effortOf(this.turn) ? { effort: this.effortOf(this.turn) } : {}),
       ...(this.bootEpoch ? { elapsed: { bootEpoch: this.bootEpoch, progressAt: this.checkpointProgressAt, sleeps } } : { sleeps }),
     }, { sync: false }); this.persistedAt = now; }
     catch { this.overflow = true; this.ports.hold(this.turn, "silence checkpoint unavailable; ownership retained"); }
@@ -424,11 +446,10 @@ export class TurnSilence {
     }
     const remaining = this.deadline() - this.elapsedNow();
     if (remaining > 0) { this.arm(remaining); return; }
-    if (await this.ports.stillWorking?.(turn)) {
-      if (!this.current() || this.turn !== turn || revision !== this.revision) return;
-      this.resetProgress(); this.persist(); this.arm(); return;
-    }
+    const verdict = await this.ports.stillWorking?.(turn, this.effortOf(turn)) ?? "ended";
     if (!this.current() || this.turn !== turn || revision !== this.revision) return;
+    if (verdict === "working") { this.resetProgress(); this.persist(); this.arm(); return; }
+    if (verdict === "unverified" && ++this.unverified < UNVERIFIED_TURN_READS) { this.arm(UNVERIFIED_TURN_RETRY_MS); return; }
     // All checks and the terminal transition are synchronous: no await can
     // replace the turn or writer between the fence and termination.
     if (this.current() && this.ports.state().activeTurnRef === turn) this.ports.expire(turn, this.lastItemKind);

@@ -9,7 +9,7 @@ import { engineTintOf } from "@/components/utils";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { requestAccountPanel } from "@/lib/accounts/openPanel";
-import { effortScale, registerCopilotEffortScales } from "@/lib/agent/efforts";
+import { effortScale, PERSISTENT_EFFORT, registerCopilotEffortScales } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, defaultModelFor } from "@/lib/agent/models";
 import { useLocale } from "@/lib/i18n";
 import type { CopilotModelEntry } from "@/lib/agent/copilotModels";
@@ -208,6 +208,8 @@ export interface AgentLaunchDraft {
   engine: LaunchEngine;
   model: string;
   effort: string;
+  /** With persistent mode chosen, the effort it replaced, kept with the choice. */
+  effortBeforePersistent: string;
   speed: SpeedChoice;
   /** The operator's explicit pick, "" while they have made none. */
   accountId: string;
@@ -258,6 +260,7 @@ export function useAgentLaunchDraft(options: {
   });
   const [model, setModelState] = useState(() => read("model") || options.initialModel || defaultModelFor(engine));
   const [effort, setEffortState] = useState(() => read("effort") || options.initialEffort || "");
+  const [effortBeforePersistent, setEffortBefore] = useState(() => read("effort") === PERSISTENT_EFFORT ? read("effortBeforePersistent") : "");
   const [speed, setSpeedState] = useState<SpeedChoice>(() => {
     const stored = read("speed");
     return stored === "fast" || stored === "standard" || stored === "ultrafast" ? stored : "";
@@ -269,6 +272,11 @@ export function useAgentLaunchDraft(options: {
     write("model", value);
   };
   const setEffort = (value: string) => {
+    if (value !== effort) {
+      const before = value === PERSISTENT_EFFORT ? effort : "";
+      setEffortBefore(before);
+      if (before !== effortBeforePersistent) write("effortBeforePersistent", before);
+    }
     setEffortState(value);
     write("effort", value);
   };
@@ -296,6 +304,7 @@ export function useAgentLaunchDraft(options: {
     engine,
     model,
     effort,
+    effortBeforePersistent,
     speed,
     accountId,
     launchAccountId: resolveLaunchAccountId(catalog, engine, accountId),

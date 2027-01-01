@@ -80,7 +80,6 @@ export function DraftRuntimePill({ launch, disabled = false, projectAccounts }: 
   const ultraOffer = useCodexTierOffer({ account: launch.launchAccountId, model: launch.model, enabled: open && engine === "codex" });
   const ultra = engine === "codex" ? ultraRowOf(t, ultraOffer, ENGINE_MODELS.codex.find((model) => model.id === launch.model)?.label ?? launch.model) : null;
   const persistentOffered = usePersistentOffer({ engine, model: launch.model, account: launch.launchAccountId, enabled: open && !persistentOn });
-  const beforePersistent = useRef("");
   /* The account is named once the operator picked one; before that the engine's active account takes the
      launch, which the panels say in their own account line. The phone's chip names no account, as a
      conversation's does not: its sheet leads with the accounts and marks the one the launch goes to. */
@@ -157,8 +156,7 @@ export function DraftRuntimePill({ launch, disabled = false, projectAccounts }: 
     persistent: persistentOn || persistentOffered ? {
       on: persistentOn,
       toggle: () => {
-        if (!persistentOn) beforePersistent.current = effort;
-        launch.setEffort(persistentOn ? beforePersistent.current : PERSISTENT_EFFORT);
+        launch.setEffort(persistentOn ? launch.effortBeforePersistent : PERSISTENT_EFFORT);
         if (!isMobile) close();
       },
     } : null,
@@ -168,7 +166,7 @@ export function DraftRuntimePill({ launch, disabled = false, projectAccounts }: 
       if (foreign) launch.setEngine(foreign);
       launch.setModel(model);
       /* A level belongs to a model's scale: one the chosen model does not have goes back to its default. */
-      if (launch.effort && !acceptsEffort(foreign ?? engine, model, launch.effort)) launch.setEffort(launch.effort === PERSISTENT_EFFORT && !foreign ? beforePersistent.current : "");
+      if (launch.effort && !acceptsEffort(foreign ?? engine, model, launch.effort)) launch.setEffort(launch.effort === PERSISTENT_EFFORT && !foreign ? launch.effortBeforePersistent : "");
       if (!isMobile) close();
     },
     onSelectSpeed: (value: SpeedTier) => {

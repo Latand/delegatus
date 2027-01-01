@@ -6592,7 +6592,7 @@ const directBuilder = { ...searchImpl1, conversationId: "direct-subject", path: 
 if (PERSISTENT_PARAM && SCENARIO === null) {
   const astra = { model: "gpt-6.3-astra", effort: "persistent" };
   for (const file of files) if (file.engine === "codex") Object.assign(file, astra);
-  for (const lane of pipelines) for (const role of [...lane.stages.map((item) => item.effectiveRole), ...lane.runs.flatMap((run) => run.attempts.map((item) => item.effectiveRole))]) if (role?.engine === "codex") Object.assign(role, astra);
+  for (const lane of pipelines) for (const role of [...lane.stages.map((item) => item.effectiveRole), ...lane.runs.flatMap((run) => run.attempts.map((item) => item.effectiveRole))]) if (role?.engine === "codex" || lane.id === "p-links") Object.assign(role!, { engine: "codex" }, astra);
 }
 const directFiles = [directBuilder, ...[1, 2].map(n => ({ ...searchRev, path: `/direct-review-${n}.jsonl`,
   conversationId: `direct-review-${n}`, mtime: now - (3 - n) * 60,

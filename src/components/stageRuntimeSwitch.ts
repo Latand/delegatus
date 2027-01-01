@@ -54,11 +54,13 @@ export function stageRunOf(file: FileEntry, pipeline: Pipeline | null): StageRun
  * attempt was set to, and the attempt and conversation the pill was opened on
  * ride along, so a choice that arrives after a retry is refused.
  */
-export function stageSwitchRequest(run: StageRun, engine: string, draft: RuntimeDraft, accountId?: string, displayedTier?: string | null): PatchPipelineRequest {
+export function stageSwitchRequest(run: StageRun, engine: string, draft: RuntimeDraft, accountId?: string, displayedTier?: string | null, atTurnEnd = false): PatchPipelineRequest {
   return {
     action: "override-stage",
     stageId: run.stage.id,
     applyNow: true,
+    // Persistent mode goes on and off between turns: the running one is neither cut nor continued by hand.
+    ...(atTurnEnd ? { applyNowCut: "none" as const } : {}),
     expectedAttempt: run.attempt.n,
     ...(run.attempt.conversationId ? { expectedConversationId: run.attempt.conversationId } : {}),
     ...(engine === "claude" || engine === "codex" ? { engine } : {}),

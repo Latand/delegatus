@@ -1,7 +1,8 @@
 import { revokeOwnerRuns } from "@/lib/externalRelay/ownerRun";
 import { NextRequest, NextResponse } from "next/server";
 import { CODEX_CLOUD_MODEL_IDS, validateLaunchModel } from "@/lib/agent/models";
-import { effortScale } from "@/lib/agent/efforts";
+import { effortScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
+import { roleModeRefusal } from "@/lib/roles/mcpMapping";
 import {
   guardRelayRoute,
   refusedHere,
@@ -80,9 +81,10 @@ export async function PATCH(req: NextRequest, context: Context) {
                   (next.engine === "codex-cloud" ? !CODEX_CLOUD_MODEL_IDS.includes(next.model) : "error" in validateLaunchModel(next.engine, next.model)))) ||
               (next.effort !== null &&
                 (!next.engine ||
-                  !effortScale(next.engine === "codex-cloud" ? "codex" : next.engine, next.model)?.includes(
-                    next.effort,
-                  ))) ||
+                  // A cloud target has no persistent mode; a local one has it where the picker offers it.
+                  (next.effort === PERSISTENT_EFFORT
+                    ? roleModeRefusal({ engine: next.engine as "codex", model: next.model ?? "", effort: next.effort }, next.project || null) !== null
+                    : !effortScale(next.engine === "codex-cloud" ? "codex" : next.engine, next.model)?.includes(next.effort)))) ||
               (next.project !== null &&
                 (typeof next.project !== "string" ||
                   next.project.length > 256)) ||

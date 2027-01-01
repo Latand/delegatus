@@ -19,6 +19,7 @@ import { sessionOriginFor } from "./pluginAllowlist";
 import type { AgentEngine, ResumeSpec, ResumeSpecOptions } from "./cli";
 import type { IdentityMaterializationFence, SpawnReceipt } from "./registry";
 import type { FileEntry } from "@/lib/types";
+import { effortWithoutMode } from "./efforts";
 
 /** Shell-quote a value for the one-line `cd '<cwd>' && …` copy. Kept local so
     this module stays free of the node-only bits of `cli.ts`. */
@@ -146,7 +147,8 @@ export function resolveAttachCommand(path: string, deps: AttachResolverDeps): At
        conversation runs on now, while `entry.model` is transcript provenance —
        resuming on the latter silently reverts the operator's model choice. */
     model: profile?.model ?? target.entry.launchModel ?? target.entry.model,
-    effort: profile?.effort ?? target.entry.effort,
+    // Persistent mode comes from a recorded choice; an earlier turn that ran in it is not one.
+    effort: profile?.effort ?? effortWithoutMode(target.entry.effort),
     serviceTier: profile?.serviceTier,
     readOnly: profile?.readOnly,
     permissionMode: profile?.permissionMode,

@@ -1,6 +1,6 @@
 import { emptyBackgroundTaskLedger, foldBackgroundTaskRecords, pendingBackgroundTasks } from "@/lib/pipelines/backgroundTasks";
-import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
-import { codexTurnEffort, recordValue, recordsValue } from "@/lib/scanner/json";
+import { recordValue, recordsValue } from "@/lib/scanner/json";
+import { codexTurnMode } from "@/lib/scanner/codexTurnMode";
 import { lastTurnFromRecords } from "@/lib/scanner/turnDuration";
 import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
 import { checkCommand, waitShapedCall, type AgentActivityFacts } from "./agentActivity";
@@ -82,7 +82,6 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
   }
   const openCall = [...calls.values()].sort((a,b) => b.at - a.at).find(p => waitShapedCall(p.call))?.call ?? [...calls.values()].at(-1)?.call ?? null;
   const background = pendingBackgroundTasks(foldBackgroundTaskRecords(emptyBackgroundTaskLedger(), currentRecords), nowMs).filter(t => t.kind !== "wakeup").map(task => ({ id: task.id, description: taskLabels.get(task.id) ?? null }));
-  const context = codex ? records.findLast(record => record.type === "turn_context") : undefined;
   return { lastRecordAt, turnStartedAt, turnBoundaryFound, openCall, recentWait, background,
-    ...(context && codexTurnEffort(context) === PERSISTENT_EFFORT ? { persistent: true as const } : {}) };
+    ...(codex && codexTurnMode(records) === "persistent" ? { persistent: true as const } : {}) };
 }

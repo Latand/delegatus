@@ -2207,6 +2207,8 @@ test("a live switch to persistent mode needs the conversation's account to list 
   process.env.LLV_STATE_DIR = path.join(root, "state");
   process.env.LLV_CODEX_HOME = path.join(root, "codex");
   fs.mkdirSync(process.env.LLV_CODEX_HOME, { recursive: true });
+  const { setCodexCliVersionForTest } = await import("@/lib/accounts/codexCliPersistent");
+  setCodexCliVersionForTest("0.180.0");
   try {
     const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
     const catalog = (home: string, ...efforts: string[]) => fs.writeFileSync(path.join(home, "models_cache.json"),
@@ -2232,6 +2234,7 @@ test("a live switch to persistent mode needs the conversation's account to list 
     expect(commands).toHaveLength(1);
     expect(await change({ effort: "high" })).toMatchObject({ status: 202 });
   } finally {
+    setCodexCliVersionForTest(null);
     for (const [name, value] of Object.entries(previous)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     fs.rmSync(root, { recursive: true, force: true });
   }

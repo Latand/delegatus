@@ -256,6 +256,9 @@ export interface FileEntry {
   /** Reasoning-effort tier (minimal|low|medium|high|xhigh|max|ultra), the mode
       `persistent`, or null when no reliable source exists (claude transcripts carry none). */
   effort?: string | null;
+  /** What the conversation is seen running at, where that differs from `effort`:
+      a turn accepted with its own effort, or a transcript in a mode nobody chose here. */
+  turnEffort?: string | null;
   /** In persistent mode, the effort the conversation had before it. */
   effortBeforePersistent?: string | null;
   /** Codex speed read from argv or applied thread settings; null when unavailable. */

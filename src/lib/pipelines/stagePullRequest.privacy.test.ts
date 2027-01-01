@@ -967,3 +967,31 @@ test("PR inspection preserves a real repository finding after a companion input 
     expect(lane.runs[0]!.attempts[0]!.publicationTextRepair?.state).toBe("pending");
   } finally { f.close(); }
 });
+
+test.each([
+  { producer: "persistent", active: true, passes: true },
+  { producer: "ordinary", active: true, passes: false },
+  { producer: "persistent", active: null, passes: false },
+] as const)("the summary rewrite window counts no running time of a live persistent producer ($producer, active=$active)", async ({ producer, active, passes }) => {
+  const f = await rewritingFixture();
+  try {
+    const lane = f.read();
+    if (producer === "persistent") Object.assign(lane.runs[0]!.attempts[0]!.effectiveRole, { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" });
+    savePipelines([lane]);
+    f.h.setConversationActive(active);
+    f.h.ports.publicationRepairProducerState = async () => active ? "active" : "gone";
+    for (let hour = 0; hour < 3; hour += 1) { f.h.advanceWallClock(3_600_000); await tickPipelines([], f.h.ports); }
+    if (!passes) {
+      expect(f.read().state).toBe("needs_decision");
+      expect(f.read().stateDetail).toContain(active ? "ten minutes" : "no host");
+      return;
+    }
+    expect(f.read().state).toBe("running");
+    expect(f.sends).toHaveLength(1);
+    f.setExpectedBody(publicSummary);
+    const done = await f.answer(publicSummary);
+    expect(done.stateDetail).toBeNull();
+    expect(done.cursor?.stageId).toBe("review");
+    expect(done.runs[0]!.attempts[0]!.report!.summary).toBe(publicSummary);
+  } finally { f.close(); }
+});

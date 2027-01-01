@@ -519,3 +519,67 @@ test.each([["an older catalog", astraCatalog("xhigh", "ultra"), "gpt-6.3-astra"]
   expect(modeRow()).toBeNull();
   await act(async () => { root.unmount(); });
 });
+
+test("turning persistent mode off after the page was away returns to the last effort the conversation had, not to one this page saw", async () => {
+  codexCatalog = astraCatalog("low", "xhigh", "max", "persistent");
+  const { host, root } = await openSheet(astraFile(), false);
+  const shows = async (change: Partial<FileEntry>) => { await act(async () => { root.render(<><TaskToastHost /><RuntimePill file={astraFile(change)} surface="structured" runtimeSession={{ ...settled("applied"), conversationId: "conversation_astra" }} /></>); }); await settle(); };
+  const press = async () => { if (!modeRow()) await act(async () => { pill(host).click(); }); await settle(); await act(async () => { modeRow()!.click(); }); await settle(); };
+  await press();
+  await shows({ effort: "persistent", effortBeforePersistent: "xhigh" });
+  // Another tab leaves the mode, picks an effort and enters the mode again.
+  await shows({ effort: "low" });
+  await shows({ effort: "persistent", effortBeforePersistent: "low" });
+  await press();
+  expect(reconfigured()).toEqual(["persistent", "low"]);
+  await act(async () => { root.unmount(); });
+  // Another browser knows only what the conversation carries.
+  localStorage.clear();
+  const later = await openSheet(astraFile({ effort: "persistent", effortBeforePersistent: "max" }), false);
+  await act(async () => { modeRow()!.click(); });
+  await settle();
+  expect(reconfigured()).toEqual(["persistent", "low", "max"]);
+  await act(async () => { later.root.unmount(); });
+});
+
+test("a stopped conversation's saved choice of persistent mode is left for the effort it replaced after a reload", async () => {
+  codexCatalog = astraCatalog("low", "xhigh", "persistent");
+  const open = async () => {
+    phone = false;
+    const host = document.createElement("div"); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => { root.render(<><TaskToastHost /><RuntimePill file={astraFile({ proc: null, effort: "xhigh" })} surface="resume" /></>); });
+    await settle();
+    await act(async () => { pill(host).click(); });
+    await settle();
+    await act(async () => { modeRow()!.click(); });
+    await settle();
+    await act(async () => { root.unmount(); });
+    return JSON.parse(localStorage.getItem("llvAgentRuntime:conversation_astra:resume")!);
+  };
+  expect(await open()).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+  const left = await open();
+  expect(left.effort).toBe("xhigh");
+  expect(left).not.toHaveProperty("effortBeforePersistent");
+});
+
+test("the mode of a running stage changes at the end of its turn; a level still takes the turn at once", async () => {
+  codexCatalog = astraCatalog("high", "xhigh", "persistent");
+  const lane = pipeline();
+  lane.stages[0]!.effectiveRole = { ...lane.stages[0]!.effectiveRole, engine: "codex", model: "gpt-6.3-astra" };
+  lane.runs[0]!.attempts[0]!.effectiveRole = lane.stages[0]!.effectiveRole;
+  await publish(lane);
+  answerPatch = () => json({ ok: true, pipeline: lane, runtimeSwitch: null, appliedNow: "turn-end" });
+  const stage = astraFile({ conversationId: file.conversationId, durableLineage: file.durableLineage, effort: "high" });
+  const { root } = await openSheet(stage);
+  await settle();
+  await act(async () => { modeRow()!.click(); });
+  await settle();
+  expect(writes().at(-1)!.body).toMatchObject({ action: "override-stage", effort: "persistent", applyNow: true, applyNowCut: "none" });
+  await act(async () => { root.unmount(); });
+  const again = await openSheet(stage);
+  await choose("Extra High");
+  expect(writes().at(-1)!.body).toMatchObject({ effort: "xhigh", applyNow: true });
+  expect(writes().at(-1)!.body).not.toHaveProperty("applyNowCut");
+  await act(async () => { again.root.unmount(); });
+});

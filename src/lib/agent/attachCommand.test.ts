@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import type { FileEntry } from "@/lib/types";
 import type { ResumeSpec } from "./cli";
 import { resumeSpecForSession } from "./cli";
@@ -411,4 +412,13 @@ test("a terminal command cannot reopen a clean conversation with account instruc
   expect(resolveLaunchAttachCommand(launch)).toMatchObject({ ok: false, status: 409 });
   expect(resolveLaunchAttachCommand({ ...launch, materializedPath: entry.path,
     resolveByPath: () => { throw Error("unsafe fallback"); } })).toMatchObject({ ok: false, status: 409 });
+});
+
+test("the command resumes in persistent mode only when the conversation is recorded in it", () => {
+  const asked: (string | null | undefined)[] = [];
+  const attach = (effort: string | null | undefined, recorded?: string) => resolveAttachCommand("/root.jsonl", deps([file({ root: "codex-sessions", engine: "codex", effort })], {
+    resumeSpecFor: (_root, _path, options) => { asked.push(options?.effort); return spec(); },
+    ...(recorded ? { launchProfileForPath: () => emptyLaunchProfile({ cwd: "/repo", effort: recorded }) } : {}) }));
+  attach("persistent"); attach("persistent", "medium"); attach("high", "persistent"); attach("low");
+  expect(asked).toEqual(["high", "medium", "persistent", "low"]);
 });

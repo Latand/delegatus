@@ -2,7 +2,9 @@ import { yieldToRuntime } from "@/lib/cooperative";
 import type { FileEntry } from "../types";
 import { agentRegistry, RegistryReadError } from "../agent/registry";
 import { headRecordsResult, tailRecordsResult } from "./activity";
+import { observedEffortChoice as effortUnlessMode, PERSISTENT_EFFORT } from "../agent/efforts";
 import { globalCache } from "./caches";
+import { openCodexTurnMode } from "./codexTurnMode";
 import { codexTurnEffort, recordValue, recordsValue, stringValue } from "./json";
 import { readArgv } from "./process";
 
@@ -85,15 +87,22 @@ export function entryEffortResult(entry: FileEntry): EntryEffortResult {
   let effort: string | null = null;
   const tail = tailRecordsResult(entry.path, entry.size, mtimeMs);
   let complete = tail.complete;
+  /* A level read from an earlier turn is a fair guess at the present one. Persistent
+     mode is not: it counts only from the newest turn's own context. */
+  const mode = entry.root === "codex-sessions" ? openCodexTurnMode(entry.path, tail.records, tail.prefixTruncated) : null;
+  let modeSettled = mode === "ordinary";
   for (const obj of tail.records.reverse()) {
     effort = normalizeEffort(pickEffort(entry, obj));
+    if (effort === PERSISTENT_EFFORT && modeSettled) effort = null;
     if (effort) break;
+    if (obj.type === "turn_context") modeSettled = true;
   }
+  if (!effort && mode === "persistent") effort = PERSISTENT_EFFORT;
   if (!effort) {
     const head = headRecordsResult(entry.path, entry.size, mtimeMs);
     complete &&= head.complete;
     for (const obj of head.records) {
-      effort = normalizeEffort(pickEffort(entry, obj));
+      effort = effortUnlessMode(normalizeEffort(pickEffort(entry, obj)));
       if (effort) break;
     }
   }

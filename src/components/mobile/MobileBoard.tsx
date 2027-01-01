@@ -1,6 +1,7 @@
 "use client";
 
 import { PersistentMark } from "@/components/EffortPills";
+import { shownEffort } from "@/lib/agent/efforts";
 import { modelName } from "@/components/activity/tokenParts";
 import { EngineMark } from "@/components/EngineMark";
 import { ChevronRight, Crown, Mic } from "@/components/icons";
@@ -211,7 +212,7 @@ export function ConversationRow({ row, quiet, now, onOpen, catalogPath }: {
                 <EngineMark engine={row.file.engine} size={16} working={state.key === "working"} />
               </span>
               <span data-mobile2-model className="shrink-0">{row.file.engine === "codex" ? modelName(row.file.model, row.file.engine, t) : fileModelLabel(row.file)}</span>
-              <PersistentMark effort={row.file.effort} color="var(--color-codex-mark)" />
+              <PersistentMark effort={shownEffort(row.file)} color="var(--color-codex-mark)" />
             </>
           ) : null}
           {row.launchedAt === null || startedRepeatsStateAge(t, state, row.launchedAt, now) ? null : (

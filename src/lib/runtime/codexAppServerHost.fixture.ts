@@ -83,6 +83,8 @@ export class FakeAppServer extends EventEmitter {
   paginatedResume = false;
   shellPolicy: Record<string, unknown> = {};
   features: Record<string, unknown> = {};
+  /** More fields of the account's effective Codex configuration. */
+  nativeConfig: Record<string, unknown> = {};
   mcpServers: Record<string, unknown> = {
     playwright: { command: "npx", enabled: true },
     "telegram-readonly": { command: "uv", enabled: true },
@@ -226,6 +228,7 @@ export class FakeAppServer extends EventEmitter {
     }
     if (method === "config/read") return this.respond(message.id, {
       config: {
+        ...this.nativeConfig,
         mcp_servers: this.mcpServers,
         shell_environment_policy: this.shellPolicy,
         features: this.features,

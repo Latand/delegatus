@@ -391,25 +391,48 @@ low…ultra scale and, beside it, the persistent mode described next.
 no default, clamp, account move or fallback can reach it, and only
 `acceptsEffort` admits a value somebody chose. It is offered on a model Codex
 lists it for (`PERSISTENT_MODELS` in `src/lib/agent/efforts.ts`) when the
-account's own `models_cache.json` lists it too
-(`src/lib/accounts/codexPersistent.ts`). A launch, a stage, a live switch and
-the turn itself each check that catalog and refuse with a sentence that names
-the model. Codex gives a root turn a 24-hour budget that refreshes every 12
-hours, and the model may wait on `clock.sleep`. Codex keeps side chats out of the
-mode, and Delegatus passes it to no conversation that did not ask for it.
+account's own `models_cache.json` lists it and the Codex CLI that would run is
+0.177.0 or newer (`src/lib/accounts/codexPersistent.ts`,
+`codexCliPersistent.ts`): a newer CLI sharing the home may have written the
+catalog. A launch, a stage, a live switch, an account move and the turn itself
+each ask, and refuse with a sentence that names the model. The host asks once
+more before it starts a process, so a queued launch or a recovery is not run on
+an account that lost the mode. A retry of an admitted launch is answered from its
+receipt.
 
-A silent or sleeping persistent turn is ordinary work. At the silence deadline
-the host asks Codex for the thread's status (`thread/read`): an active thread
-gets another window, and no answer, or a thread that is not active, ends the
-turn as for any other effort. Liveness, the card's activity and the central
-agent state call the turn working while its process lives. Turns are still ended
-by an exited process, a stop, a limit the user set and the usage guard.
+Codex gives a root turn a 24-hour budget that refreshes every 12 hours, and the
+model may wait on `clock.sleep`. Codex keeps side chats out of the mode, and
+Delegatus passes it to no conversation that did not ask for it. Three things are
+never a choice: a transcript that shows an earlier turn in the mode, a role row
+that holds it (work that names no effort takes the row's model at `high`), and
+Codex's own configuration. Where `config.toml` says `persistent`, a launch or a
+thread without a choice is started at `high`.
 
-A role row is stored with an ordinary effort plus a mark, because a release that
-predates the mode refuses the whole role table over an effort it does not know;
-that release runs the row at `high`. It cannot run a pipeline whose stage is in
-the mode: it keeps the record untouched and leaves it out of the list until a
-newer release reads it.
+A switch applies from the next turn. In a pipeline stage too: turning the mode on
+or off from the composer waits in the conversation's queue for the running turn to
+end and neither stops nor continues it. A steer still reaches that turn, and the
+switch's settlement window starts at the turn's end. The launch profile keeps the
+effort the mode replaced (`effortBeforePersistent`) through a failed or replaced
+switch and through a resume.
+
+A silent or sleeping persistent turn is ordinary work. The host records the effort
+each turn was accepted with, so a later switch does not change how the running one
+is judged, and a host that reconnects to the same process after a restart judges
+it the same way. At the silence deadline the host asks Codex for the thread
+(`thread/read`): the same active turn gets another window, and a thread that is
+idle or runs another turn ends the recorded one. A read without an answer is
+retried every 30 seconds, and after ten in a row the turn ends as for any other
+effort. Liveness, the card's activity and the central agent state call the turn
+working while its process lives, and retirement does not take a live process with
+such a turn for abandoned. The windows for a summary rewrite and for commit and
+publication repairs do not count the running time of a persistent producer's turn.
+Turns are still ended by an exited process, a stop, a limit the user set and the
+usage guard.
+
+Stored records stay readable by a release that predates the mode, which refuses an
+effort it does not know. A role row and every stage, attempt and runtime switch of
+a pipeline are stored with `high` and a mark beside it; the earlier release skips
+the mark and runs them at `high`.
 
 ## Codex 0.178.0 compatibility review
 

@@ -4731,6 +4731,7 @@ test("persistent mode is launched only by name, on an account that lists it, ove
   const { setAgentRegistryForTests } = await import("@/lib/agent/registry");
   const { saveRoleMapping } = await import("@/lib/roles/store");
   const { freshSpecFor } = await import("@/lib/agent/cli");
+  const { setCodexCliVersionForTest } = await import("@/lib/accounts/codexCliPersistent");
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "persistent-route-"));
   const store = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const previousRegistry = agentRegistry();
@@ -4747,7 +4748,7 @@ test("persistent mode is launched only by name, on an account that lists it, ove
   setAgentRegistryForTests(store);
   let attempt = 0;
   const post = async (body: Record<string, unknown>) => {
-    const clientAttemptId = `persistent-route-${++attempt}`;
+    const clientAttemptId = String(body.clientAttemptId ?? `persistent-route-${++attempt}`);
     const response = await POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
       method: "POST", headers: { host: "127.0.0.1", origin: "http://127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json" },
       body: JSON.stringify({ cwd, title: "Long task", prompt: "Work", clientAttemptId, ...body }),
@@ -4756,6 +4757,7 @@ test("persistent mode is launched only by name, on an account that lists it, ove
     return { status: response.status, error: String((await response.json()).error ?? ""), receipt };
   };
   const astra = { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" };
+  setCodexCliVersionForTest("0.180.0");
   try {
     // The automatic pick passes over the routed account whose catalog lacks the mode.
     const launched = await post(astra);
@@ -4775,15 +4777,28 @@ test("persistent mode is launched only by name, on an account that lists it, ove
     const next = await post({ engine: "codex", model: "gpt-6.3-astra", accountId: lists.id });
     expect(next.status).toBe(202);
     expect(next.receipt?.launchProfile.effort).toBeNull();
-    // A role row the operator put in the mode is an explicit choice.
-    saveRoleMapping({ builder: { config: { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" } } });
-    expect((await post({ role: "builder" })).receipt?.launchProfile.effort).toBe("persistent");
-    expect((await post({ role: "builder", effort: "high" })).receipt?.launchProfile.effort).toBe("high");
+    // The row an operator keeps in the mode picks the model; the mode of one launch is named with that launch.
+    saveRoleMapping({ builder: { config: astra as never, variants: { frontend: astra as never } } });
+    for (const roleParams of [undefined, { domain: "frontend" }]) {
+      expect((await post({ role: "builder", roleParams })).receipt?.launchProfile).toMatchObject({ model: "gpt-6.3-astra", effort: "high" });
+      expect((await post({ role: "builder", roleParams, effort: "persistent" })).receipt?.launchProfile).toMatchObject({ model: "gpt-6.3-astra", effort: "persistent" });
+    }
+    // An admitted launch answers its own retry from the receipt after the account lost the mode, and nothing new starts.
+    const admitted = { ...astra, accountId: lists.id, clientAttemptId: "persistent-replay" };
+    const first = (await post(admitted)).receipt!;
+    const launches = Object.keys(store.readOnlySnapshot().receipts).length;
+    fs.writeFileSync(path.join(lists.home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "high" }] }] }));
+    const replayed = await post(admitted);
+    expect({ error: replayed.error, launchId: replayed.receipt?.launchId }).toEqual({ error: "", launchId: first.launchId });
+    expect(Object.keys(store.readOnlySnapshot().receipts)).toHaveLength(launches);
+    expect(await post({ ...astra, accountId: lists.id })).toMatchObject({ status: 409, receipt: undefined });
+    fs.writeFileSync(path.join(lists.home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "persistent" }] }] }));
     // The direct CLI launch carries the same value as a config override.
     expect(freshSpecFor("codex", cwd, { model: "gpt-6.3-astra", effort: "persistent", codexHome: lists.home }).launchProfile?.effort).toBe("persistent");
     expect(JSON.stringify(freshSpecFor("codex", cwd, { model: "gpt-6.3-astra", effort: "persistent", codexHome: lists.home }))).toContain("model_reasoning_effort=persistent");
   } finally {
-    saveRoleMapping({ builder: { config: null } });
+    setCodexCliVersionForTest(null);
+    saveRoleMapping({ builder: { config: null, variants: { frontend: null } } });
     setAgentRegistryForTests(previousRegistry);
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }

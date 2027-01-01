@@ -587,7 +587,9 @@ test("a role row keeps persistent mode and is stored so that a release without t
     const read = () => loadRoleDefinitions().filter((role) => role.id === "builder" || role.id === "reviewer").map((role) => role.config.effort);
     expect(read()).toEqual(expect.arrayContaining(["persistent", "high"]));
     expect(loadRoleDefinitions().find((role) => role.id === "builder")).toMatchObject({ config: row, variants: { frontend: row } });
-    expect(resolveSpawnRole({ role: "builder" })).toMatchObject({ ok: true, value: { config: row } });
+    // Work that names no effort takes the row's model at an ordinary one.
+    expect(resolveSpawnRole({ role: "builder" })).toMatchObject({ ok: true, value: { config: { ...row, effort: "high" } } });
+    expect(resolveSpawnRole({ role: "builder", effort: "persistent" })).toMatchObject({ ok: true, value: { config: row } });
 
     const db = new Database(path.join(directory, "state.sqlite"), { readonly: true });
     const stored = db.query<{ record_json: string }, []>("SELECT value_json AS record_json FROM state_rows WHERE collection = 'role_presets'").all().map((item) => JSON.parse(item.record_json) as { key: string; value: unknown });

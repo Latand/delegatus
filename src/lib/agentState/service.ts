@@ -384,7 +384,7 @@ export class AgentStateService {
       attention: attentionUnverified || entry.structuredHost!.attentionVerified === false || attention.length > 16 || attention.some(ref => ref.length > 128) ? unknown("attention evidence missing", ev("registry-cache", "attention"))
         : fact(attention.slice(0, 32), ev(memory ? "host-memory" : "registry-cache", "attention", Boolean(memory))),
       activity: activityTurn.determined ? fact({ tools: activityTurn.value.tools,
-        flags: [...(entry.launchProfile?.effort === PERSISTENT_EFFORT ? [PERSISTENT_EFFORT] : []), ...blockingHostActivityFlags(entry.structuredHost!.activeFlags)].slice(0, 16).map(flag => flag.slice(0, 64)),
+        flags: [...((entry.structuredHost!.activeTurnEffort ?? entry.launchProfile?.effort) === PERSISTENT_EFFORT ? [PERSISTENT_EFFORT] : []), ...blockingHostActivityFlags(entry.structuredHost!.activeFlags)].slice(0, 16).map(flag => flag.slice(0, 64)),
         providerRetry: activityTurn.value.state === "open" && Boolean(entry.structuredHost!.providerRetry) }, ev(memory ? "host-memory" : "registry-cache", "activity"))
       : unknown("native activity boundary unavailable", ev("native-transcript", "activity")),
       transcript, obligations: !backgroundKnown

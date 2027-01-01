@@ -12,9 +12,14 @@ import { useLocale } from "@/lib/i18n";
 export function PersistentOption({ engine, model, effort, account = "*", project }: {
   engine: string; model: string; effort: string; account?: string; project?: string | null;
 }) {
-  const { t } = useLocale();
   const offered = usePersistentOffer({ engine, model, account, project });
-  if (!offered && effort !== PERSISTENT_EFFORT) return null;
+  return <PersistentGroup shown={offered || effort === PERSISTENT_EFFORT} />;
+}
+
+/** The option itself, for a picker whose own catalog already says where the mode is offered. */
+export function PersistentGroup({ shown }: { shown: boolean }) {
+  const { t } = useLocale();
+  if (!shown) return null;
   return (
     <optgroup label={t("reasoningTier.persistentHint")}>
       <option value={PERSISTENT_EFFORT}>{t("reasoningTier.persistent")}</option>

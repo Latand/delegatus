@@ -8,7 +8,7 @@ import { isPublicationRecovery } from "./publicationHistory";
 import { pipelinePauseInputSchema } from "./pauseMetadata";
 import path from "node:path";
 import { isDismissedBy } from "@/lib/attention/dismissalTypes";
-import { acceptsEffort } from "@/lib/agent/efforts";
+import { acceptsEffort, EFFORT_AFTER_PERSISTENT, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { validAgentMemoryMax, normalizeAgentMemoryCap } from "@/lib/runtime/agentMemoryConfig";
 import { normalizeClaudeLaunchModel, validateLaunchModel } from "@/lib/agent/models";
 import { MAX_SCAFFOLD_LENGTH } from "@/lib/roles/limits";
@@ -21,6 +21,38 @@ import { stageVerdictFrom } from "./verdict";
 
 export const PIPELINES_SCHEMA_VERSION = 5;
 export const PIPELINE_ROLE_IDS = ["orchestrator", "reviewer", "verifier", "builder", "architect", "cleaner", "prod-auditor", "deployer", "merger", "visual-critic"] as const;
+
+/* Persistent mode is stored as an ordinary effort and a mark beside it. A release that
+   predates the mode refuses a record over an effort it does not know, and its branch
+   ownership, retirement and change readers stop at the first record they refuse. It
+   reads this form, skips the mark and runs the stage at that effort. */
+const MODE_FIELD = new RegExp(`"effort":(\\s?)${JSON.stringify(PERSISTENT_EFFORT)}`, "g");
+/** Works on the serialized record: a quote inside a stored text is escaped there, so only a field can match. */
+export function pipelineJsonForOlderReaders(json: string): string {
+  return json.replace(MODE_FIELD, `"effort":$1${JSON.stringify(EFFORT_AFTER_PERSISTENT)},"effortMode":$1${JSON.stringify(PERSISTENT_EFFORT)}`);
+}
+
+/** Takes the marks of a freshly parsed record back, in place. */
+export function restoreStoredModes(record: unknown): void {
+  const restore = (value: unknown) => {
+    if (!value || typeof value !== "object" || !("effortMode" in value)) return;
+    const row = value as { effort?: unknown; effortMode?: unknown };
+    // Another effort beside the mark was written by an older release: that choice stands.
+    if (row.effortMode === PERSISTENT_EFFORT && row.effort === EFFORT_AFTER_PERSISTENT) row.effort = PERSISTENT_EFFORT;
+    delete row.effortMode;
+  };
+  const list = (value: unknown) => (Array.isArray(value) ? value : []) as Record<string, unknown>[];
+  if (!record || typeof record !== "object") return;
+  const pipeline = record as Record<string, unknown>;
+  const originals = list(pipeline.legacyReviewConversions).map(conversion => conversion?.original as Record<string, unknown> | undefined);
+  for (const stage of [pipeline, ...originals].flatMap(graph => list(graph?.stages))) { restore(stage); restore(stage?.effectiveRole); }
+  for (const run of [...list(pipeline.runs), ...originals.map(graph => graph?.run as Record<string, unknown> | undefined)]) for (const attempt of list(run?.attempts)) {
+    restore(attempt?.effectiveRole);
+    restore(((attempt?.activation as Record<string, unknown> | undefined)?.input as Record<string, unknown> | undefined)?.role);
+    for (const change of list(attempt?.runtimeSwitches)) { restore(change?.from); restore(change?.to); }
+  }
+  for (const host of list((pipeline.closeTeardown as Record<string, unknown> | undefined)?.hosts)) restore((host?.evidence as Record<string, unknown> | undefined)?.effectiveRole);
+}
 
 export function isEffectiveRole(value: unknown): value is EffectivePipelineRole {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;

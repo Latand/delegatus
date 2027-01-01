@@ -268,7 +268,7 @@ export async function resolveHealthySpawnAccount(
   if (engine === "codex") {
     try {
       const context = contextForSpawn(engine, routed, project);
-      const refusal = persistentRefusal([{ id: context.accountId, home: context.home }], engine, model, effort);
+      const refusal = persistentRefusal([{ id: context.accountId, home: context.home }], engine, model, effort, { fresh: true });
       if (refusal) throw new PersistentModeUnavailableError(refusal);
       if (appliedTier && serviceTier && !tierOffers([{ id: context.accountId, home: context.home }], serviceTier.model, appliedTier).offering.length) {
         if (serviceTier.required) throw new CodexServiceTierUnavailableError(codexServiceTierRefusal([{ id: context.accountId, home: context.home }], serviceTier.model, appliedTier, context.accountId, "selected"));
@@ -380,6 +380,11 @@ export class ProjectAccountRefusedError extends Error {
     super(detail && !concealed ? `${refusal}: ${detail}` : refusal);
     this.name = "ProjectAccountRefusedError";
   }
+}
+
+/** The accounts that cannot run work at this effort: none, unless it is persistent mode. */
+export function accountsWithoutMode(engine: string, model: string | null | undefined, effort: string | null | undefined): string[] {
+  return engine === "codex" && effort === PERSISTENT_EFFORT ? accountsWithoutPersistent(listCodexAccounts(), model ?? "") : [];
 }
 
 /**
@@ -837,7 +842,7 @@ export const accountManager: AccountManager = {
          ORDERING, and neither one widens the candidate set. */
       preferredId: listedAccountId(engine, request.preferredId) ?? routedAccountId(engine),
       excludedIds: request.excludedIds ?? [],
-      unavailableIds: request.unavailableIds ?? [],
+      unavailableIds: [...request.unavailableIds ?? [], ...accountsWithoutMode(engine, request.model, request.effort)],
       now: selectionNow,
     });
     if (selected.kind !== "available") return selected;

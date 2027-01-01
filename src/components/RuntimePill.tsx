@@ -52,6 +52,7 @@ import {
   storageKey,
   unlistedModelName,
   writeProfile,
+  draftWithEffort,
   dropStoredSelection,
   writeResumeProfile,
   type RuntimeDraft,
@@ -299,7 +300,7 @@ export function RuntimePill({
   /* The structured face follows what the conversation runs. A poll that brings
      a different runtime replaces the face unless the operator's own change is
      still in flight; an applied change stands until the runtime moves. */
-  const observedKey = `${file.model ?? ""}|${file.launchModel ?? ""}|${file.effort ?? ""}|${file.fast ?? ""}|${file.serviceTier ?? ""}`;
+  const observedKey = `${file.model ?? ""}|${file.launchModel ?? ""}|${file.effort ?? ""}|${file.effortBeforePersistent ?? ""}|${file.fast ?? ""}|${file.serviceTier ?? ""}`;
   const seenObserved = useRef({ key: observedKey, path: file.path });
   /* eslint-disable react-hooks/set-state-in-effect -- syncing the face to the
      runtime the poll observed, the same external-store sync as the load above. */
@@ -389,14 +390,14 @@ export function RuntimePill({
   /* A running stage: the pipeline takes the choice and continues the attempt on
      it. Nothing is kept in the browser profile, so a switch that does not take
      leaves the face on what the conversation runs. */
-  const applyStageSwitch = useCallback(async (run: StageRun, draft: RuntimeDraft, accountId?: string, speedChanged = false): Promise<boolean> => {
+  const applyStageSwitch = useCallback(async (run: StageRun, draft: RuntimeDraft, accountId?: string, speedChanged = false, atTurnEnd = false): Promise<boolean> => {
     if (!engine) return false;
     const revision = revisionRef.current;
     setApplyState("saving");
     setSpeedPending(null);
     setError("");
     const displayedTier = !speedChanged && engine === "codex" && file.serviceTier && draft.fast === !["default", "standard"].includes(file.serviceTier) ? file.serviceTier : null;
-    const answer = await browserPipelinePorts.patch(run.pipeline.id, stageSwitchRequest(run, engine, draft, accountId, displayedTier));
+    const answer = await browserPipelinePorts.patch(run.pipeline.id, stageSwitchRequest(run, engine, draft, accountId, displayedTier, atTurnEnd));
     if (revision !== revisionRef.current) return answer.ok;
     if (!answer.ok) {
       const refusal = switchRefusalText(t, answer);
@@ -654,17 +655,16 @@ export function RuntimePill({
   const lockReason = modelHold ?? t("composer.settingsNextResume");
 
   /* Persistent mode is a switch beside the reasoning levels. Turning it off goes
-     back to the effort it replaced: the one this page saw, else the one the
-     server recorded at the switch. */
+     back to the effort it replaced, which the shown choice carries: this page's own
+     while it is unsaved, the server's once it is what the conversation runs. */
   const persistentOn = face.effort === PERSISTENT_EFFORT;
   const persistentOffered = usePersistentOffer({ engine: engine ?? "", model: face.model, account: runsOnAccount, enabled: open && !persistentOn });
-  const beforePersistent = useRef<string | null>(null);
-  const keptEffort = useCallback((model: string, current: string) => {
+  const keptEffort = useCallback((model: string, { effort: current, effortBeforePersistent }: RuntimeDraft) => {
     const scale = effortScaleForModel(model);
     return engine && acceptsEffort(engine, model, current, scale) ? current
-      : current === PERSISTENT_EFFORT && scale.length ? effortAfterPersistent(scale, beforePersistent.current ?? file.effortBeforePersistent)
+      : current === PERSISTENT_EFFORT && scale.length ? effortAfterPersistent(scale, effortBeforePersistent)
         : scale[0] ?? current;
-  }, [effortScaleForModel, engine, file.effortBeforePersistent]);
+  }, [effortScaleForModel, engine]);
 
   const announceCommit = useCallback((next: RuntimeDraft) => {
     const model = next.model ? (engine ? modelLabel(engine, next.model) : next.model) : unlistedModelName(file);
@@ -677,14 +677,11 @@ export function RuntimePill({
     if (stageRoute) {
       revisionRef.current += 1;
       const current = liveDraftRef.current;
-      const next: RuntimeDraft = {
-        ...current,
-        ...patch,
-        effort: patch.effort ?? keptEffort(patch.model ?? current.model, current.effort),
-      };
+      const next = draftWithEffort({ ...current, ...patch, effort: current.effort }, patch.effort ?? keptEffort(patch.model ?? current.model, current));
       liveDraftRef.current = next;
       setLiveDraft(next);
-      void applyStageSwitch(stageRoute, next, undefined, patch.fast !== undefined);
+      const modeAlone = Object.keys(patch).length === 1 && (next.effort === PERSISTENT_EFFORT) !== (current.effort === PERSISTENT_EFFORT);
+      void applyStageSwitch(stageRoute, next, undefined, patch.fast !== undefined, modeAlone);
       return;
     }
     if (pillSurface === "live-root" || pillSurface === "structured") {
@@ -711,11 +708,7 @@ export function RuntimePill({
       };
       rollbackRef.current = rollback;
       writeBrowserProfileRollback(file, rollback);
-      const next: RuntimeDraft = {
-        ...current,
-        ...patch,
-        effort: patch.effort ?? keptEffort(patch.model ?? current.model, current.effort),
-      };
+      const next = draftWithEffort({ ...current, ...patch, effort: current.effort }, patch.effort ?? keptEffort(patch.model ?? current.model, current));
       liveDraftRef.current = next;
       setLiveDraft(next);
       try {
@@ -728,7 +721,7 @@ export function RuntimePill({
     }
     // Resume keeps a client-side profile that the next host launch consumes.
     if (pillSurface === "resume") {
-      const kept = keptEffort(patch.model ?? face.model, face.effort);
+      const kept = keptEffort(patch.model ?? face.model, face);
       const nextPatch = patch.model && patch.effort === undefined && kept !== face.effort
         ? { ...patch, effort: kept }
         : patch;
@@ -842,10 +835,7 @@ export function RuntimePill({
   };
   const persistentMode: PersistentMode | null = persistentOn || persistentOffered ? {
     on: persistentOn,
-    toggle: () => {
-      if (!persistentOn) beforePersistent.current = face.effort;
-      selectEffort(persistentOn ? effortAfterPersistent(efforts, beforePersistent.current ?? file.effortBeforePersistent) : PERSISTENT_EFFORT);
-    },
+    toggle: () => selectEffort(persistentOn ? effortAfterPersistent(efforts, face.effortBeforePersistent) : PERSISTENT_EFFORT),
   } : null;
   const selectModel = (id: string) => {
     if (modelLocked) return;

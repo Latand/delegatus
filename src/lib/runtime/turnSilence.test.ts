@@ -3,12 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import crypto from "node:crypto";
 import { statePath } from "@/lib/configDir";
-import { CODEX_SLEEP_GRACE_MS, CODEX_SLEEP_MAX_MS, TurnSilence, TURN_SILENCE_MS, turnSilenceProgress } from "./turnSilence";
+import { CODEX_SLEEP_GRACE_MS, CODEX_SLEEP_MAX_MS, TurnSilence, TURN_SILENCE_MS, turnSilenceProgress, UNVERIFIED_TURN_READS, UNVERIFIED_TURN_RETRY_MS, type SilentTurnVerdict } from "./turnSilence";
 import type { HostState, RuntimeEvent } from "./engineHost";
 
 const CLOCK_START = Date.parse("2026-11-01T00:00:00Z");
 
-function fixture(session: string, engine = "fixture", artifact: string | null = null, stillWorking?: () => Promise<boolean>) {
+function fixture(session: string, engine = "fixture", artifact: string | null = null, stillWorking?: () => Promise<SilentTurnVerdict>) {
   let now = CLOCK_START;
   let scheduled: (() => Promise<void>) | undefined;
   let dueAt = Infinity;
@@ -411,7 +411,7 @@ test("a checkpoint torn by a power loss before this boot does not hold a new tur
 test("a silent turn the engine vouches for lives for a day, through a sleep past the cap, and ends once it stops answering", async () => {
   let alive = true;
   const DAY = 24 * 3_600_000;
-  const f = fixture("codex-vouched", "codex", null, async () => alive);
+  const f = fixture("codex-vouched", "codex", null, async () => alive ? "working" : "ended");
   f.start();
   f.emit({ kind: "item", turnId: "turn", phase: "started", item: sleepItem("long", 0, 10 * 3_600_000) });
   await f.runUntil(DAY);
@@ -426,10 +426,24 @@ for (const change of ["turn ended", "output arrived"] as const) test(`a turn is 
   const f = fixture(`codex-asked-${change}`, "codex", null, async () => {
     if (change === "turn ended") f.watchdog.observe({ kind: "turn-ended", turnId: "turn", status: "completed" });
     else f.emit({ kind: "item", turnId: "turn", phase: "completed", item: { type: "agentMessage", id: "late", text: "still here" } });
-    return false;
+    return "ended";
   });
   f.start();
   f.advance(TURN_SILENCE_MS);
   await f.expire();
   expect(f.expired).toEqual([]);
+});
+
+test("one unanswered read ends nothing, and a run of them ends the turn of a wedged engine", async () => {
+  let asked = 0, answers = true;
+  const f = fixture("codex-unverified", "codex", null, async () => { asked += 1; return answers && asked % 2 === 0 ? "working" : "unverified"; });
+  f.start();
+  // Every other read fails: the turn outlives a day of single failures.
+  await f.runUntil(24 * 3_600_000);
+  expect(f.expired).toEqual([]);
+  answers = false;
+  const wedgedFrom = asked;
+  await f.runUntil(24 * 3_600_000 + 2 * TURN_SILENCE_MS + UNVERIFIED_TURN_READS * UNVERIFIED_TURN_RETRY_MS);
+  expect(f.expired).toEqual(["turn"]);
+  expect(asked - wedgedFrom).toBeGreaterThanOrEqual(UNVERIFIED_TURN_READS);
 });

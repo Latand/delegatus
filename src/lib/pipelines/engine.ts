@@ -192,7 +192,7 @@ import { loadPipelinesForTasks } from "./store";
 import { preparePipelineRepository, readRepositoryInitialization } from "./initializeRepository";
 import { classifyProviderCondition, CODEX_CYBERSECURITY_REFUSAL, CODEX_WORKSPACE_REQUIREMENTS_FAILURE, type ProviderCondition } from "./providerConditions";
 import { equivalentConfig } from "@/lib/roles/equivalents";
-import { clampEffortToScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
+import { clampEffortToScale, effortWithoutMode, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { isStagePromptContext, keptReportText, renderCutRetryInput, renderKeptReportInput, renderDecisionInput, renderOutOfMemoryRetryInput } from "./prompts";
 import { composeStageInput, composeStageMessage } from "./stageInput";
 import { publicationDecisionQuestion, publicationRefusalHandoff, publicationRefusalText, publicationRepairInput, withoutPublicationRefusals } from "./publicationRefusal";
@@ -865,21 +865,28 @@ function stageAccountRefusal(
         continue;
       }
     }
-    if (tier && tier !== "default" && tier !== "standard" && stage.effectiveRole.serviceTierSource === "explicit") {
-      const read = stageAccountPool(ports, project, "codex");
-      if ("refusal" in read) return read.refusal;
-      const accounts = listCodexAccounts().filter(account => (read.pool === null || read.pool.includes(account.id)) && (!requested || account.id === requested));
-      const offers = tierOffers(accounts, stage.effectiveRole.model!, tier);
-      if (!offers.offering.length) violations.push({ field: `stages[${index}].serviceTier`,
-        message: memberBound && read.pool === null ? hiddenAccountsTierRefusal(stage.effectiveRole.model!, tier) : codexServiceTierRefusal(accounts, stage.effectiveRole.model!, tier, requested),
-        expected: "tier offered by the stage model/account" });
-    }
-    if (engine === "codex" && stage.effectiveRole.effort === PERSISTENT_EFFORT && !isCloudRuntime(stage.runtime)) {
+    const persistent = engine === "codex" && stage.effectiveRole.effort === PERSISTENT_EFFORT && !isCloudRuntime(stage.runtime);
+    if (persistent) {
       const read = stageAccountPool(ports, project, engine);
       if ("refusal" in read) return read.refusal;
       const refusal = persistentRefusal(listCodexAccounts().filter(account => (read.pool === null || read.pool.includes(account.id)) && (!requested || account.id === requested)),
         engine, stage.effectiveRole.model, PERSISTENT_EFFORT);
-      if (refusal) violations.push({ field: `stages[${index}].effort`, message: refusal, expected: "an effort the stage's model and account list" });
+      if (refusal) {
+        violations.push({ field: `stages[${index}].effort`, message: refusal, expected: "an effort the stage's model and account list" });
+        continue;
+      }
+    }
+    if (tier && tier !== "default" && tier !== "standard" && stage.effectiveRole.serviceTierSource === "explicit") {
+      const read = stageAccountPool(ports, project, "codex");
+      if ("refusal" in read) return read.refusal;
+      const allowedAccounts = listCodexAccounts().filter(account => (read.pool === null || read.pool.includes(account.id)) && (!requested || account.id === requested));
+      // One account has to offer both: a tier on an account without the mode serves nothing.
+      const withoutMode = persistent ? accountsWithoutPersistent(allowedAccounts, stage.effectiveRole.model!) : [];
+      const accounts = allowedAccounts.filter(account => !withoutMode.includes(account.id));
+      const offers = tierOffers(accounts, stage.effectiveRole.model!, tier);
+      if (!offers.offering.length) violations.push({ field: `stages[${index}].serviceTier`,
+        message: memberBound && read.pool === null ? hiddenAccountsTierRefusal(stage.effectiveRole.model!, tier) : codexServiceTierRefusal(accounts, stage.effectiveRole.model!, tier, requested),
+        expected: "tier offered by the stage model/account" });
     }
     if (!requested || !ports.allowedAccountIds) continue;
     const read = stageAccountPool(ports, project, engine);
@@ -986,8 +993,13 @@ async function spawnPipelineAgent(
   let serviceTier = desiredTier ?? null;
   const accounts = input.role.engine === "codex" ? listCodexAccounts() : [];
   const pool = input.role.engine === "antigravity" ? null : allowedAccountIdsForProject(input.project, input.role.engine);
-  const candidates = accounts.filter(account => (pool === null || pool.includes(account.id))
+  const permitted = accounts.filter(account => (pool === null || pool.includes(account.id))
     && (!input.requestedAccountId || account.id === input.requestedAccountId));
+  const persistentUnavailable = persistentRefusal(permitted, input.role.engine, input.role.model, input.role.effort);
+  if (persistentUnavailable) throw new PersistentModeUnavailableError(persistentUnavailable);
+  /* The chosen mode comes before a speed: tiers are read among the accounts that run it. */
+  const withoutMode = input.role.effort === PERSISTENT_EFFORT ? accountsWithoutPersistent(permitted, input.role.model!) : [];
+  const candidates = permitted.filter(account => !withoutMode.includes(account.id));
   let offers = desiredTier ? tierOffers(candidates, input.role.model!, desiredTier) : null;
   const required = input.role.serviceTierSource !== "role-default";
   if (offers && !offers.offering.length) {
@@ -998,10 +1010,7 @@ async function spawnPipelineAgent(
       : codexServiceTierRefusal(candidates, input.role.model!, desiredTier!, input.requestedAccountId));
     serviceTier = null;
   }
-  const persistentUnavailable = persistentRefusal(candidates, input.role.engine, input.role.model, input.role.effort);
-  if (persistentUnavailable) throw new PersistentModeUnavailableError(persistentUnavailable);
-  const unavailableAccountIds = [...input.unavailableAccountIds ?? [],
-    ...(input.role.effort === PERSISTENT_EFFORT ? accountsWithoutPersistent(candidates, input.role.model!) : [])];
+  const unavailableAccountIds = [...input.unavailableAccountIds ?? [], ...withoutMode];
   const request = {
     project: input.project, requestedId: input.requestedAccountId, model: input.role.model,
     requireCapacity: input.requireAccountCapacity,
@@ -5349,7 +5358,7 @@ async function recoverProviderCut(
     if (!pinned && !claudeStays && !triedAccounts.includes(migration.targetId)) {
       try {
         const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-          project: pipeline.project, model: attempt.effectiveRole.model, requestedId: migration.targetId,
+          project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, requestedId: migration.targetId,
           unavailableIds: triedAccounts,
         });
         if (resolution.kind === "available" && resolution.account.accountId === migration.targetId) {
@@ -5364,7 +5373,7 @@ async function recoverProviderCut(
     if (condition.kind === "usage_limit") exhaustedReset = providerRetryReset(pipeline, attempt, ports);
     try {
       const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-        project: pipeline.project, model: attempt.effectiveRole.model,
+        project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort,
         unavailableIds: usageLimitsOn(attempt, engine)
           .filter((item) => !providerAccountRecovered(pipeline, attempt, item.accountId, item.limitedAt ?? null, item.resetsAt, ports))
           .map((item) => item.accountId).concat(wait.failedAccounts ?? [], triedAccounts),
@@ -5992,6 +6001,8 @@ async function newAttempt(pipeline: Pipeline, stage: PipelineStage, now: string,
 function bindAttemptDefinition(stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts): void {
   delete attempt.readsRoleTable;
   if (attempt.definition) return;
+  // A stage whose creator named no effort never starts in a mode something else left on it.
+  if (stage.effort !== PERSISTENT_EFFORT) stage.effectiveRole.effort = effortWithoutMode(stage.effectiveRole.effort);
   attempt.effectiveRole = structuredClone(stage.effectiveRole);
   attempt.definition = {
     boundAt: ports.now(),
@@ -7127,6 +7138,21 @@ function recordSettledPublicationFailure(pipeline: Pipeline, attempt: PipelineSt
     notLanded && !failure ? [0, ...PUBLICATION_RETRY_DELAYS_MS.slice(1)] : PUBLICATION_RETRY_DELAYS_MS);
 }
 
+/** Whether a repair asked of a producer in persistent mode is still being worked on.
+    The windows below bound asking for a repair and losing it. The running time of a
+    turn that was chosen to last for hours is not theirs. */
+async function persistentRepairRuns(worker: PipelineStageAttempt, ports: PipelinePorts, active: boolean | null, durable: StageTurnEvidence | null): Promise<boolean> {
+  if (worker.effectiveRole.effort !== PERSISTENT_EFFORT || !worker.conversationId) return false;
+  if (active !== null) return active;
+  return durable?.turn === "busy" && await ports.publicationRepairProducerState?.(worker.conversationId) !== "gone";
+}
+
+/** When a repair window closes. After a persistent producer's turn it is counted from that turn's last record. */
+function repairDeadline(worker: PipelineStageAttempt, durable: StageTurnEvidence | null, askedAt: string, windowMs: number): number {
+  const from = unixMs(askedAt);
+  return (worker.effectiveRole.effort === PERSISTENT_EFFORT ? Math.max(from, durable?.lastRecordAt ?? 0, durable?.message?.ts ?? 0) : from) + windowMs;
+}
+
 const PR_INSPECTION_RETRY_MS = [1_000, 5_000, 15_000];
 const SUMMARY_REWRITE_LIMIT = 2;
 const SUMMARY_REWRITE_WAIT_MS = 10 * 60_000;
@@ -7207,9 +7233,11 @@ async function settleSummaryRewrite(pipeline: Pipeline, owner: PipelineStageAtte
   const evidence = await stageRepairEvidence(worker, ports);
   const background = liveBackgroundTasks(evidence?.backgroundTasks ?? [], unixMs(ports.now())).length > 0;
   const finished = active === false && !outstanding && evidence?.turn === "terminal" && !background;
-  const deadline = unixMs(repair.requestedAt) + SUMMARY_REWRITE_WAIT_MS;
+  // A request nobody took keeps its own window; only an accepted turn has running time.
+  const taken = repair.state === "answered" || repair.delivered === true;
+  const deadline = taken ? repairDeadline(worker, evidence, repair.requestedAt, SUMMARY_REWRITE_WAIT_MS) : unixMs(repair.requestedAt) + SUMMARY_REWRITE_WAIT_MS;
   if (repair.state === "answered" && finished && repair.answeredAt && unixMs(repair.answeredAt) < deadline) return true;
-  if (unixMs(ports.now()) >= deadline) {
+  if (unixMs(ports.now()) >= deadline && !(taken && await persistentRepairRuns(worker, ports, active, evidence))) {
     const held = [repair.state !== "answered" && "replacement report pending",
       active === true && "producer active", active === null && "producer activity unknown", outstanding && "delivery outstanding",
       evidence?.turn !== "terminal" && "terminal transcript evidence unavailable", background && "background work active"].filter(Boolean);
@@ -8271,7 +8299,8 @@ async function settlePublicationRepairWithCustody(
   if (worker?.attempt.launchId && worker.attempt.effectiveRole.access === "read-write" && repair.cleanHead
     && (repair.requestedAt || repair.sendingAt) && !repair.outcome && !declined && !repair.rollback && !repair.commitStartedHead && !repair.committedSha
     && (repair.retainedHead || evidence?.delivery?.state === "failed" || unreviewed
-      || unixMs(ports.now()) >= unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS)) {
+      || unixMs(ports.now()) >= repairDeadline(worker.attempt, evidence?.durable ?? null, repair.refusedAt, COMMIT_REPAIR_WAIT_MS)
+        && !await persistentRepairRuns(worker.attempt, ports, evidence?.active ?? null, evidence?.durable ?? null))) {
     if (await settleTimedPublicationRepairCommit(pipeline, stage, attempt, worker.attempt, ports, persist) === "waiting") return false;
   }
   // An explicit publication retry replaces the refused operation. Preserve
@@ -8739,7 +8768,7 @@ async function stageCommitRepairSettled(
     return false;
   }
   if (repair.settledAt) return true;
-  const deadline = unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS;
+  let deadline = unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS;
   const expired = unixMs(ports.now()) >= deadline;
   const giveUp = async (cause: string) => {
     const why = publication ? cause + await unpublishedRepairCommit(pipeline, attempt.publicationRepair!, ports) : cause;
@@ -8768,21 +8797,23 @@ async function stageCommitRepairSettled(
     return false;
   }
   const durable = await stageRepairEvidence(worker.attempt, ports);
+  const active = await ports.conversationAgentActive(worker.attempt.conversationId);
   const answered = durable?.turn === "terminal" && (durable.message?.ts ?? 0) > (repair.messageTs ?? 0)
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(repair.requestedAt)
     && ports.conversationDeliveryOutstanding?.(worker.attempt.conversationId) !== true
-    && await ports.conversationAgentActive(worker.attempt.conversationId) !== true
+    && active !== true
     && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
   const declined = answered ? stageCommitRepairDeclined(durable.message?.text ?? "") : null;
   if (publication && declined !== null) return giveUp(`${asked} and reported it cannot: ${declined}`);
   // A delayed tick may first see a terminal turn. Its durable timestamps must
   // still fall inside the repair window; a timely turn can survive a late tick.
   const completedAt = Math.max(durable?.lastRecordAt ?? 0, durable?.message?.ts ?? 0);
+  if (completedAt >= unixMs(repair.requestedAt)) deadline = repairDeadline(worker.attempt, durable, repair.refusedAt, COMMIT_REPAIR_WAIT_MS);
   if (answered && completedAt >= deadline) {
     return giveUp(`${asked} and did not finish that turn in time.`);
   }
   if (!answered) {
-    if (expired) return giveUp(`${asked} and did not finish that turn in time.`);
+    if (unixMs(ports.now()) >= deadline && !await persistentRepairRuns(worker.attempt, ports, active, durable)) return giveUp(`${asked} and did not finish that turn in time.`);
     if (publication) ports.scheduleTick?.(Math.max(1_000, deadline - unixMs(ports.now())));
     return false;
   }
@@ -11875,7 +11906,7 @@ async function spawnCorrelatedRunStage(
           .filter(item => !providerAccountRecovered(pipeline, attempt, item.accountId, item.limitedAt ?? null, item.resetsAt, ports))
           .map(item => item.accountId).concat(providerSpentAccountsOn(pipeline, attempt, engine, ports), wait.failedAccounts ?? []);
         try {
-          const request = { project: pipeline.project, model: attempt.effectiveRole.model, unavailableIds };
+          const request = { project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, unavailableIds };
           const resolution = ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
           if (resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)) {
             const target = resolution.account.accountId;
@@ -14087,7 +14118,7 @@ async function tickRunStage(
       let resolution: ReturnType<typeof accountManager.resolveProjectSpawn>;
       try {
         const model = attempt.definition ? attempt.effectiveRole.model : stage.effectiveRole.model;
-        const request = { project: pipeline.project, model, requestedId, unavailableIds, ...(claudeSource ? { requireCapacity: true } : {}) };
+        const request = { project: pipeline.project, model, effort: (attempt.definition ? attempt : stage).effectiveRole.effort, requestedId, unavailableIds, ...(claudeSource ? { requireCapacity: true } : {}) };
         resolution = ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
@@ -15912,12 +15943,12 @@ function availableProviderRetryAccount(pipeline: Pipeline, stage: PipelineStage,
       if (condition === "usage_limit" && own === wait.accountId && wait.resetsAt !== null
         && wait.resetsAt * 1_000 + 60_000 <= unixMs(ports.now())) return null;
       const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-        project: pipeline.project, model: attempt.effectiveRole.model, requestedId: own, requireCapacity: true,
+        project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, requestedId: own, requireCapacity: true,
       });
       return resolution.kind === "available" && resolution.account.accountId === own && (!allowed || allowed.includes(own)) ? own : null;
     }
     const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-      project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
+      project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, requestedId: pinned, unavailableIds,
     });
     return resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
       && (!allowed || allowed.includes(resolution.account.accountId))
@@ -15964,7 +15995,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
         const unavailableIds = priorPool.filter(id => ports.accountRecovered?.(engine, id, cutAt,
           attempt.effectiveRole.model, "usage_limit") !== true).concat(failedAccounts);
         const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-          project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
+          project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, requestedId: pinned, unavailableIds,
         });
         const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
         if (resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
@@ -20625,7 +20656,7 @@ function discardDraft(pipeline: Pipeline, ports: PipelinePorts): void {
 export type PipelinePatchResult = Omit<PipelineMutationResult, "code" | "field"> & {
   code?: PipelineMutationResult["code"] | PipelineGuardErrorCode | WorkLinkErrorCode | "RUNTIME_SWITCH_IN_PROGRESS" | "STAGE_ALREADY_REPORTED" | "ATTEMPT_STARTING" | "RUNTIME_SWITCH_UNAVAILABLE" | "PIPELINE_ARCHIVED";
   runtimeSwitch?: PipelineRuntimeSwitch | null;
-  appliedNow?: "already-current";
+  appliedNow?: "already-current" | "turn-end";
   field?: PipelineMutationResult["field"] | PipelineGuardField;
   /** The journal entry an accepted graph edit wrote (graph slice 1). */
   graphEdit?: PipelineGraphEdit;
@@ -23612,6 +23643,23 @@ async function applyPipelinePatch(
         if (open && typeof req.turbo === "string" && open.turbo !== req.turbo) return { error: "another runtime switch is in progress", status: 409, code: "RUNTIME_SWITCH_IN_PROGRESS" };
         if (open) return runtimeTargetsEqual(open.to, to) && open.to.accountPinned === to.accountPinned ? { pipeline, runtimeSwitch: open, replayed: true }
           : { error: "another runtime switch is in progress", status: 409, code: "RUNTIME_SWITCH_IN_PROGRESS" };
+        /* An effort change that asked for no cut waits in the conversation's own
+           queue for the turn to end, as a change in any other conversation does.
+           There is no switch record: nothing is stopped, so nothing is continued.
+           A choice equal to what runs is sent too, since it may take back a waiting one. */
+        const runsOn = nativeGeneration ?? currentRuntimeSeat(live);
+        if (req.applyNowCut === "none" && !req.turbo && engine === "codex" && runsOn.engine === engine && runsOn.model === to.model
+          && runsOn.accountId === to.accountId && req.effort !== undefined && ports.runtimeSwitchControl) {
+          try { await ports.runtimeSwitchControl(live.conversationId, live.agentPath!, "reconfigure", `stage-turn-end-${crypto.randomUUID()}`, { ...to, accountId: null }); }
+          catch (error) { return { error: error instanceof Error ? error.message : String(error), status: 409, code: "RUNTIME_SWITCH_UNAVAILABLE" as const }; }
+          if (JSON.stringify(storedTarget) !== JSON.stringify(target)) {
+            replaceStage(storedTarget!, target);
+            graphEdit = recordGraphEdit(pipeline, ports, actor, { action: "override-stage", stageId: target.id, ...reach,
+              summary: `changed effort of stage ${target.id}; attempt ${live.n} takes it when its running turn ends` });
+          }
+          await persist();
+          return { pipeline, ...(graphEdit ? { graphEdit } : {}), runtimeSwitch: null, appliedNow: "turn-end" };
+        }
         if (runtimeTargetsEqual(nativeGeneration ?? currentRuntimeSeat(live), to)) {
           if (nativeGeneration) {
             Object.assign(live.effectiveRole, { engine: nativeGeneration.engine, model: nativeGeneration.model, effort: nativeGeneration.effort, serviceTier: nativeGeneration.serviceTier ?? undefined });

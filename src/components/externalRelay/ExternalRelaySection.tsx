@@ -8,6 +8,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { effortTierLabel } from "@/components/builderCopy";
 import { EngineRadioGroup } from "@/components/draft/AgentLaunchControls";
 import { EffortScale } from "@/components/EffortPills";
+import { PersistentOption } from "@/components/PersistentOption";
 import { EngineMark } from "@/components/EngineMark";
 import { BAR_MENU_ROW, BarMenuGroup, BarMoreMenu } from "@/components/ProjectBar";
 import { SettingSwitch } from "@/components/ProjectSettingRow";
@@ -15,7 +16,7 @@ import { MeterLine } from "@/components/meters";
 import { Select } from "@/components/ui/Select";
 import { accountConnected } from "@/components/onboarding/EnginesStep";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
-import { effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, effortScale } from "@/lib/agent/efforts";
 import { CODEX_CLOUD_MODEL_IDS, defaultModelFor, ENGINE_MODELS, listedModels } from "@/lib/agent/models";
 import { KNOWN_RELAYS, verifyUrlAllowed, type KnownRelayInfo } from "@/lib/externalRelay/knownRelays";
 import { RELAY_MEMBER_ANSWERS_PER_HOUR, type RelayGrantStatus } from "@/lib/externalRelay/settingsView";
@@ -557,7 +558,7 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
             </div>
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
               <Select aria-label={name("externalRelay.target.model")} title={models.find(model => model.id === target.model)?.label ?? t("externalRelay.target.choose")} value={target.model ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 flex-1 ${PHONE_SELECT}`}
-                onChange={(event) => { const model = event.target.value; actions.patchTarget(target, { model, effort: target.effort && target.engine && effortScale(localEngine!, model)?.includes(target.effort) ? target.effort : null }); }}>
+                onChange={(event) => { const model = event.target.value; actions.patchTarget(target, { model, effort: target.effort && target.engine && acceptsEffort(target.engine, model, target.effort, effortScale(localEngine!, model)) ? target.effort : null }); }}>
                 {target.model ? null : <option value="" disabled>{t("externalRelay.target.choose")}</option>}
                 {models.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
               </Select>
@@ -565,6 +566,7 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
                 onChange={(event) => actions.patchTarget(target, { effort: event.target.value || null })}>
                 <option value="">{t("externalRelay.target.effortDefault")}</option>
                 {scale.map((effort) => <option key={effort} value={effort}>{effortTierLabel(t, effort)}</option>)}
+                <PersistentOption engine={target.engine ?? ""} model={target.model ?? ""} effort={target.effort ?? ""} project={target.project} />
               </Select>
             </div>
           </div>

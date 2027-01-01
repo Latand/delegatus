@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
+import { setCodexCliVersionForTest } from "@/lib/accounts/codexCliPersistent";
 import { setCodexShellPolicyReaderForTest } from "@/lib/git/codexShellPolicy";
 
 import { resolveAttachCommand } from "./attachCommand";
@@ -1103,4 +1104,42 @@ test("the Viewer's Windows search for agy covers the folder its PowerShell insta
   /* The folders every program is looked for in come first, in their order, and stay the whole list for the others. */
   expect(candidates.slice(0, 3)).toEqual(windowsBinaryCandidates(home, "claude", redirected).map((file) => file.replaceAll("claude", "agy")));
   expect(windowsBinaryCandidates(home, "claude", redirected)).toHaveLength(3);
+});
+
+test("a Codex command runs in persistent mode only by name, whatever Codex's own configuration says", () => {
+  const home = path.join(SANDBOX, "persistent-home"), cwd = path.join(SANDBOX, "persistent-project");
+  const write = (pathname: string, text: string) => { fs.mkdirSync(path.dirname(pathname), { recursive: true }); fs.writeFileSync(pathname, text); };
+  const catalog = (...efforts: string[]) => write(path.join(home, "models_cache.json"), JSON.stringify({ models: [
+    { slug: "gpt-6.3-astra", supported_reasoning_levels: efforts.map(effort => ({ effort })) }] }));
+  fs.mkdirSync(cwd, { recursive: true });
+  const commands = (options: Record<string, unknown>) => [
+    freshSpecFor("codex", cwd, { codexHome: home, ...options }),
+    resumeSpecForSession("codex", randomUUID(), cwd, home, options)!,
+  ].map(spec => spec.command.match(/model_reasoning_effort=([a-z]+)/)?.[1] ?? null);
+  const binary = path.join(SANDBOX, "persistent-codex-list");
+  fs.writeFileSync(binary, '#!/bin/sh\nprintf "[]"\n', { mode: 0o700 });
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  process.env.LLV_CODEX_BINARY = binary;
+  setCodexCliVersionForTest("0.180.0");
+  try {
+    catalog("high", "persistent");
+    write(path.join(home, "config.toml"), 'model_reasoning_effort = "persistent"\n');
+    expect(commands({})).toEqual(["high", "high"]);
+    expect(commands({ effort: "low" })).toEqual(["low", "low"]);
+    write(path.join(home, "config.toml"), 'model_reasoning_effort = "medium"\n');
+    expect(commands({})).toEqual([null, null]);
+    write(path.join(cwd, ".codex/config.toml"), 'model_reasoning_effort = "persistent"\n');
+    expect(commands({})).toEqual(["high", "high"]);
+    const astra = { model: "gpt-6.3-astra", effort: "persistent" };
+    expect(commands(astra)).toEqual(["persistent", "persistent"]);
+    // The catalog may have been written by a newer CLI than the one this command starts.
+    setCodexCliVersionForTest("0.176.0");
+    expect(() => commands(astra)).toThrow("gpt-6.3-astra");
+    setCodexCliVersionForTest("0.180.0"); catalog("high");
+    expect(() => commands(astra)).toThrow("gpt-6.3-astra");
+    expect(() => resumeSpecForSession("codex", randomUUID(), cwd, home, astra)).toThrow("gpt-6.3-astra");
+  } finally {
+    setCodexCliVersionForTest(null);
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY; else process.env.LLV_CODEX_BINARY = previousBinary;
+  }
 });

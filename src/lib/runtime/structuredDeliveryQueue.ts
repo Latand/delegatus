@@ -994,6 +994,8 @@ export class StructuredDeliveryQueue {
   };
   private readonly interruptAcknowledged = new Set<string>();
   private readonly refusedSteerTurns = new Map<string, string | null>();
+  /** Settings switches seen waiting: behind a running turn, or since when at a boundary. */
+  private readonly switchTurnWaits = new Map<string, "turn-running" | number>();
   /** Steers and native queued sends whose arrival is observed after their lane ended. */
   private readonly activeSteers = new Map<string, { conversationId: string; turnId: string; settling: Promise<void>;
     /** This host binds each admitted input to durable native identity. */
@@ -2133,6 +2135,7 @@ export class StructuredDeliveryQueue {
         forgetRetirementOperation(effect.operationId);
         this.firstDispatches.delete(effect.operationId);
         this.contendedRecoveries.delete(effect.operationId);
+        this.switchTurnWaits.delete(effect.operationId);
         continue;
       }
       // The acknowledgement may have vanished after journal admission. Recover
@@ -2167,9 +2170,10 @@ export class StructuredDeliveryQueue {
       const expired = isRuntimeControlEffect(effect) && !isParkableSwitch(effect, durable.value)
         ? expiredControlSettlement(effect, durable.value, this.timing.now())
         : null;
-      /* A settings switch waits for the running turn to end, and a turn can run for
-         hours. While its host answers, the switch is waiting or is applied in this pass. */
-      if (expired && !(expired.status === "failed" && isReconfigureEffect(effect) && await this.hostAnswers(effect.conversationId))) {
+      const behindTurn = isReconfigureEffect(effect) && !isParkableSwitch(effect, durable.value)
+        && await this.switchHasTime(effect);
+      if (expired && !(expired.status === "failed" && behindTurn)) {
+        this.switchTurnWaits.delete(effect.operationId);
         if (isReconfigureEffect(effect)) {
           await this.transitionReconfigure(effect, expired.status, { reason: expired.reason }, latestSwitch ?? effect);
         } else {
@@ -2209,11 +2213,14 @@ export class StructuredDeliveryQueue {
     // Controls keep their precedence. Only a queued model change yields to
     // live context: ordinary sends still wait for the chosen profile, and an
     // applying switch already owns the writer handoff.
-    const liveContextBeforeSwitch = currentReconfigure && !currentReconfigure.accountId
-      && durableStatuses.get(currentReconfigure.operationId)?.status !== "applying"
+    const settingsWait = currentReconfigure && !currentReconfigure.accountId
+      && durableStatuses.get(currentReconfigure.operationId)?.status !== "applying";
+    const liveContextBeforeSwitch = settingsWait
       ? effects.filter(effect => effect.kind === "inject" && typeof effect.turnId === "string") : [];
-    if (liveContextBeforeSwitch.length) {
-      const contextIds = new Set(liveContextBeforeSwitch.map(effect => effect.operationId));
+    // The same holds for a steer of the turn the change waits for: it reaches that turn now or never.
+    const steersBeforeSwitch = settingsWait ? await this.steersOfRunningTurn(effects, currentReconfigure.conversationId) : new Set<string>();
+    if (liveContextBeforeSwitch.length || steersBeforeSwitch.size) {
+      const contextIds = new Set([...liveContextBeforeSwitch.map(effect => effect.operationId), ...steersBeforeSwitch]);
       const priority = (effect: DeliveryEffect) =>
         isControlEffect(effect) ? 0 : contextIds.has(effect.operationId) ? 1 : 2;
       effects.sort((left, right) => priority(left) - priority(right));
@@ -2506,7 +2513,7 @@ export class StructuredDeliveryQueue {
           : [];
         const blocked = await this.drainReconfigure(effect, carriedSends);
         if (blocked) {
-          this.scheduleControlSettlementCheck(durableStatuses.get(effect.operationId) ?? null);
+          this.scheduleControlSettlementCheck(durableStatuses.get(effect.operationId) ?? null, effect.operationId);
           blockRest("switching-accounts");
           return true;
         }
@@ -2894,6 +2901,12 @@ export class StructuredDeliveryQueue {
         || (steerOrQueue && effect.turnId !== null && host.supportsSteer === true
           && this.refusedSteerTurns.get(effect.operationId) !== health.turnId);
       const maySteer = health.status === "active" && steerRequested;
+      if (steersBeforeSwitch.has(effect.operationId) && !maySteer) {
+        // The turn ended first. The next pass applies the settings before anything starts another.
+        this.noteWait(effect, "awaiting-turn");
+        this.retrySoon();
+        return true;
+      }
       /* A host without steer that DECLARED an interrupt fallback (Copilot over
          ACP) takes a steer the way `interrupt-active` takes a send: the running
          turn is interrupted and the message starts the next one; a turn that
@@ -3854,6 +3867,19 @@ export class StructuredDeliveryQueue {
       "structured host state is unavailable");
   }
 
+  /** The queued messages meant for the turn a conversation runs right now. */
+  private async steersOfRunningTurn(effects: readonly DeliveryEffect[], conversationId: string): Promise<Set<string>> {
+    const steers = effects.filter((effect): effect is SendEffect => effect.kind === "steer"
+      || effect.kind === "send" && (effect.policy === "steer-if-active" || effect.policy === "steer-or-queue" && effect.turnId !== null));
+    const host = steers.length ? this.resolveHost(conversationId) : null;
+    if (!host || host.supportsSteer !== true) return new Set();
+    const health = await this.readHealth(host);
+    if (!health.readable || health.value.status !== "active" || !health.value.turnId) return new Set();
+    const turnId = health.value.turnId;
+    return new Set(steers.filter(effect => effect.policy !== "steer-or-queue" || this.refusedSteerTurns.get(effect.operationId) !== turnId)
+      .map(effect => effect.operationId));
+  }
+
   private captureHostOwner(conversationId: string, host: EngineHost): () => void {
     const claim = this.port.currentHostClaim?.(conversationId);
     const key = this.port.currentHostSessionKey?.(conversationId);
@@ -3881,11 +3907,28 @@ export class StructuredDeliveryQueue {
     throw new StructuredSendRefusedError("stale-turn");
   }
 
-  private async hostAnswers(conversationId: string): Promise<boolean> {
+  /** Whether a settings switch still has settlement time. It is applied at a turn
+      boundary, and a turn can run for hours, so the time behind a verified running
+      turn is not its own. Once the turn is over, or when none ran, the ordinary
+      window applies from there, which also ends a switch no writer ever takes. */
+  private async switchHasTime(effect: StructuredReconfigureEffect): Promise<boolean> {
+    let health: Evidence<HostControlFacts>;
     try {
-      const host = this.resolveHost(conversationId);
-      return !!host && (await this.readHealth(host)).readable;
+      const host = this.resolveHost(effect.conversationId);
+      if (!host) return false;
+      health = await this.readHealth(host);
     } catch { return false; }
+    if (!health.readable) return false;
+    if (health.value.turnId && (health.value.status === "active" || health.value.status === "attention")) {
+      this.switchTurnWaits.set(effect.operationId, "turn-running");
+      return true;
+    }
+    if (health.value.status === "dead" || health.value.status === "unhosted") return false;
+    const now = this.timing.now();
+    const wait = this.switchTurnWaits.get(effect.operationId);
+    const since = typeof wait === "number" ? wait : now;
+    this.switchTurnWaits.set(effect.operationId, since);
+    return now < since + CONTROL_SETTLEMENT_WINDOW_MS;
   }
 
   /** Keep a synchronous registry decision in the same turn as settlement. */
@@ -3902,10 +3945,10 @@ export class StructuredDeliveryQueue {
   /** A blocked control may produce no journal or host event of its own. Keep
       one bounded retry alive so a later pass observes its settlement deadline;
       a control settled in this pass never reaches this helper. */
-  private scheduleControlSettlementCheck(receipt: StructuredOperationStatus | null): void {
-    // Past the deadline only a settings switch behind a running turn is left; the turn's end wakes it.
+  private scheduleControlSettlementCheck(receipt: StructuredOperationStatus | null, operationId?: string): void {
     const deadlineAt = controlSettlementDeadlineAt(receipt);
-    if (deadlineAt !== null && this.timing.now() < deadlineAt) this.retrySoon();
+    // A settings switch behind a turn of hours is woken by that turn's end.
+    if (deadlineAt !== null && !(operationId && this.switchTurnWaits.get(operationId) === "turn-running" && this.timing.now() >= deadlineAt)) this.retrySoon();
   }
 
   /** A control held by startup deferral keeps its settlement ceiling. Answers

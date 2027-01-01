@@ -270,7 +270,7 @@ import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
 import { thermalPolicySection } from "@/lib/runtime/thermalPolicy";
 import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
-import { roleLaunchChoices, roleMappingRow, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
+import { roleLaunchChoices, roleLaunchModes, roleMappingRow, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
 import { listRoles, resolveSpawnRole } from "@/lib/roles/registry";
 import { spawnSizingRefusal } from "@/lib/roles/sizing";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
@@ -6282,7 +6282,7 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     const named = text(args.project) ? await resolveOrchestratorToolProject(text(args.project), dependencies, false) : "";
     /* Without a project the roles are the machine's; the rows of the caller's own project are named beside them. */
     const ownRows = !named && project ? projectRowsAnswer(project) : null;
-    return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(named), { detail }), ...(ownRows ? { projectRows: ownRows } : {}), ...(detail ? { choices: roleLaunchChoices() } : {}), workerLimit: {
+    return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(named), { detail }), ...(ownRows ? { projectRows: ownRows } : {}), ...(detail ? { choices: roleLaunchChoices(), modes: roleLaunchModes(named || null) } : {}), workerLimit: {
       machine: { value: machine.machine, source: stored.machine ? "machine" : "default", changedAt: stored.machine?.changedAt ?? null, changedBy: stored.machine?.changedBy ?? null },
       here: project ? { project, value: projectWorkerLimit(project, stored)?.value ?? null, effective: effectiveWorkerLimit(project).value, source: effectiveWorkerLimit(project).source, running: counts.byProject.get(project) ?? 0 } : null,
       runningMachine: counts.machine, bounds: [1, 64],
@@ -6311,19 +6311,19 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
   if (expectedRevision !== undefined && (typeof expectedRevision !== "string" || !expectedRevision.trim() || expectedRevision.length > 128)) {
     throw new Error("expectedRevision must be a non-empty revision string");
   }
+  if (args.project !== undefined && !text(args.project)) throw new Error("project must be non-empty");
   const patch = parseRoleMappingPatch(args.overrides);
   if (typeof patch === "string") throw new McpToolRefusal(patch, { code: "role_presets_invalid", choices: roleLaunchChoices() });
-  const violations = roleMappingViolations(patch);
+  const project = args.project === undefined ? null : await resolveOrchestratorToolProject(text(args.project), dependencies, false);
+  const violations = roleMappingViolations(patch, project);
   if (violations.length > 0) {
     throw new McpToolRefusal(
       `role mapping refused, nothing written: ${violations.map((violation) => `${violation.field}: ${violation.message} (${violation.expected})`).join("; ")}`,
-      { code: "role_presets_invalid", violations, choices: roleLaunchChoices() },
+      { code: "role_presets_invalid", violations, choices: roleLaunchChoices(), modes: roleLaunchModes(project) },
     );
   }
 
   if (args.until != null && (typeof args.until !== "string" || !Number.isFinite(Date.parse(args.until)))) throw new Error("until must be an ISO date and time, or null for no end");
-  if (args.project !== undefined && !text(args.project)) throw new Error("project must be non-empty");
-  const project = args.project === undefined ? null : await resolveOrchestratorToolProject(text(args.project), dependencies, false);
   if (project === null && args.until !== undefined) throw new Error("until ends a project's row; name the project");
 
   const confirmedAntigravity = args.confirmAntigravity;

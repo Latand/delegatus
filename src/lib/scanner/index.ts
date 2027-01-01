@@ -1,6 +1,7 @@
 import { readBackgroundTaskLedger, pendingBackgroundTasks } from "@/lib/pipelines/backgroundTasks";
 import fs from "node:fs";
 import path from "node:path";
+import { openCodexTurnMode } from "./codexTurnMode";
 import { activityFactsFromRecords } from "@/lib/lifecycle/agentActivityEvidence";
 import { activityProcessReader, resourceActivityProcessReader } from "@/lib/lifecycle/agentActivityProcesses";
 import { tailRecordsResult } from "./activity";
@@ -396,6 +397,7 @@ async function listFilesInternal(
       if (tail.complete) {
         const facts = activityFactsFromRecords(tail.records);
         facts.turnBoundaryVerified = !tail.prefixTruncated || facts.turnBoundaryFound === true;
+        if (entry.engine === "codex" && openCodexTurnMode(entry.path, tail.records, tail.prefixTruncated) === "persistent") facts.persistent = true;
         entry.agentActivity = facts;
       } else entry.agentActivity = { lastRecordAt: null, turnBoundaryVerified: false };
     }

@@ -1,7 +1,7 @@
 import { cleanCodexArgs, openCleanCodexHome, type CleanCodexHome } from "@/lib/agent/cleanCodexHome";
 import { hostControlFacts } from "@/lib/agentState/control";
-import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
-import { meaningfulModelProgress, TurnSilence, TURN_SILENCE_REASON, type CodexSilenceReceipt, type TurnSilenceOptions } from "./turnSilence";
+import { effortWithoutMode, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
+import { meaningfulModelProgress, TurnSilence, TURN_SILENCE_REASON, type SilentTurnVerdict, type CodexSilenceReceipt, type TurnSilenceOptions } from "./turnSilence";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
 import { heapAttribution } from "@/lib/heapAttribution";
@@ -1339,8 +1339,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private readonly turnSilence: TurnSilence;
   private silenceStop?: HostStopDiagnostic;
   private readonly effort: string | undefined;
-  /** The effort the last turn was started with, which Codex keeps for the thread. */
-  private turnEffort: string | undefined;
+  /** What Codex would run the thread's next turn at. The effort an open turn was
+      accepted with is kept by `turnSilence`, under that turn's id. */
+  private threadEffort: string | null = null;
+  /** The launch's model, until a turn puts a resumed thread on it. */
+  private replacesThreadModel: string | undefined;
   private readonly signalProcess: ProcessSignal;
   private readonly processIdentity: (pid: number) => string | null;
   private readonly pidAlive: (pid: number) => boolean;
@@ -1570,11 +1573,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         this.fail(new Error(TURN_SILENCE_REASON));
       },
       hold: (turnId, reason) => this.emit({ kind: "item", turnId, phase: "completed", item: { type: "system", reason: "turn-silence-held", wait: reason, text: `Turn silence recovery is held: ${reason}.`, nextCheckAt: new Date(Date.now() + 30_000).toISOString() } }),
-      /* A persistent turn thinks and sleeps for hours. Codex answering that the
-         thread is active keeps it; a wedged app-server answers nothing and the
-         turn ends as before. */
-      stillWorking: async () => (this.turnEffort ?? this.effort) === PERSISTENT_EFFORT
-        && threadStatus(await this.rpc("thread/read", { threadId: this.identity.threadId }).catch(() => null))?.type === "active",
+      stillWorking: (turnId, effort) => effort === PERSISTENT_EFFORT ? this.judgeSilentTurn(turnId) : Promise.resolve("ended"),
     }, options.turnSilence);
     this.effort = options.effort;
     this.signalProcess = options.signalProcess ?? process.kill;
@@ -1827,6 +1826,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         options.env?.[MCP_INITIALIZE_DEADLINE_ENV],
       );
       if (clean && !options.startContext!.repository) config.project_doc_max_bytes = 0;
+      // Persistent mode is chosen for the work, never taken from the account's own configuration.
+      if (!options.effort && record(configRead.config)?.model_reasoning_effort === PERSISTENT_EFFORT) {
+        config.model_reasoning_effort = effortWithoutMode(PERSISTENT_EFFORT);
+      }
       if (approvalReviewer !== null) config.approvals_reviewer = approvalReviewer;
       const viewer = record(record(config.mcp_servers)?.viewer);
       provisional.viewerMcpTransport = viewer?.enabled === true
@@ -1913,7 +1916,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       }
       provisional.identity.threadId = identity.threadId;
       provisional.identity.path = identity.path;
-      provisional.requestedModel = stringField(result, "model") ?? provisional.requestedModel;
+      const threadModel = stringField(result, "model");
+      if (threadId && !options.socketOwner && options.model && threadModel && threadModel !== options.model) provisional.replacesThreadModel = options.model;
+      provisional.requestedModel = threadModel ?? provisional.requestedModel;
+      provisional.threadEffort = stringField(result, "reasoningEffort");
       if (granted.length > 0) await provisional.verifyPluginGrant(granted, config);
       options.assertCurrent?.();
       provisional.rememberConfirmedDeliveries(result);
@@ -2554,7 +2560,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         throw error;
       }
     }
-    const profile = codexTurnProfile(entry.runtime, { model: this.requestedModel, effort: this.effort }, this.modelCatalog);
+    const profile = codexTurnProfile(entry.runtime, { model: this.requestedModel, effort: this.effort, threadEffort: this.threadEffort,
+      replacesThreadModel: this.replacesThreadModel, cliVersion: this.protocol.cliVersion }, this.modelCatalog);
     mark("codex-rpc-start");
     const result = await this.rpc("turn/start", {
       threadId: this.identity.threadId,
@@ -2564,8 +2571,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     });
     mark("codex-rpc-end");
     const turnId = turnIdFromResult(result, "turn/start");
-    if (typeof profile.model === "string") this.requestedModel = profile.model;
-    if (typeof profile.effort === "string") this.turnEffort = profile.effort;
+    if (typeof profile.model === "string") { this.requestedModel = profile.model; this.replacesThreadModel = undefined; }
+    if (typeof profile.effort === "string") this.threadEffort = profile.effort;
+    if (this.threadEffort) this.turnSilence.accept(turnId, this.threadEffort);
     this.activeTurnId = turnId;
     this.selectModel(this.currentImageModel());
     this.notifyStateListeners();
@@ -3831,6 +3839,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       eventCursor: this.cursor,
       protocolVersion: this.protocolVersion,
       activeTurnRef: turnId,
+      activeTurnEffort: this.turnSilence.effortOf(turnId),
       agentStateAttention: { pending: this.agentStateMemory().pendingAttention, unverified: this.agentStateMemory().attentionUnverified },
       pendingAttention: [...this.attentions].filter(([, attention]) => attention.params.tool !== gateCheckTool.name).map(([id]) => id),
       nativeQueueRevision: this.nativeQueueRevision,
@@ -4435,9 +4444,49 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       : resumedStatus);
   }
 
+  /** A persistent turn thinks and sleeps for hours, so silence alone ends nothing.
+      Codex has to say that the thread is active and that this is the turn it runs. */
+  private async judgeSilentTurn(turnId: string): Promise<SilentTurnVerdict> {
+    let status: ThreadStatus | null;
+    let turns: JsonObject[] = [];
+    try {
+      status = threadStatus(await this.rpc("thread/read", { threadId: this.identity.threadId }));
+      if (status?.type === "active") turns = await this.newestTurns();
+    } catch { return "unverified"; }
+    if (!status) return "unverified";
+    if (status.type !== "active") return "ended";
+    if (this.activeTurnId !== turnId) return "ended";
+    const newest = turns[0];
+    const own = turns.find(turn => stringField(turn, "id") === turnId);
+    if (!newest || newest === own) return newest && stringField(newest, "status") !== "inProgress" ? "unverified" : "working";
+    if (stringField(newest, "status") !== "inProgress") return "unverified";
+    /* The end of this turn never arrived and Codex has moved on: take both
+       boundaries as if they had, and the newer turn starts its own deadline. */
+    const { threadId } = this.identity;
+    this.acceptNotification("turn/completed", { threadId, turn: own && stringField(own, "status") !== "inProgress" ? own : { id: turnId, status: "failed", items: [] } });
+    this.acceptNotification("turn/started", { threadId, turn: newest });
+    this.notifyStateListeners();
+    return "ended";
+  }
+
+  /** The thread's latest turns, newest first, by id and status. Empty when this Codex cannot list them. */
+  private async newestTurns(): Promise<JsonObject[]> {
+    if (this.supportsNativeHistory()) {
+      try {
+        const page = record(await this.rpc("thread/turns/list", { threadId: this.identity.threadId, limit: 8, sortDirection: "desc", itemsView: "notLoaded" }, this.requestTimeoutMs, true));
+        return Array.isArray(page?.data) ? page.data.map(record).filter((turn): turn is JsonObject => turn !== null) : [];
+      } catch (error) {
+        if (!(error instanceof NativeQueueProtocolRefusal && error.code === -32601) && !hydrationUnsupported(safeError(error))) throw error;
+      }
+    }
+    return rolloutTurnsFromDisk(this.identity.path).toReversed();
+  }
+
   private restoreSilence(result: unknown, cursorBeforeBufferedMessages: number): void {
     const turnId = this.activeTurnId;
     if (!turnId) return;
+    // The predecessor's checkpoint names the turn's own effort; without one, the thread's is what Codex reports.
+    if (!this.turnSilence.effortOf(turnId) && this.threadEffort) this.turnSilence.accept(turnId, this.threadEffort);
     const turn = resumedTurns(result).find(row => stringField(row, "id") === turnId);
     this.turnSilence.restoreCodexEvents(turnId, this.events, Array.isArray(turn?.items) ? turn.items : [], cursorBeforeBufferedMessages);
   }
@@ -5407,6 +5456,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       if (reconcileBufferedLifecycle) this.bufferedActiveTurnId = turnId;
       this.activeTurnId = turnId;
       this.selectModel(this.currentImageModel());
+      // A turn Codex starts itself runs at the thread's effort. One this host starts is recorded again as it is accepted.
+      if (this.threadEffort && !this.turnSilence.effortOf(turnId)) this.turnSilence.accept(turnId, this.threadEffort);
       this.emit({ kind: "turn-started", turnId, accountingAt });
       return;
     }
@@ -5520,6 +5571,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (method === "thread/settings/updated") {
       if (stringField(params, "threadId") === this.identity.threadId) {
         const settings = record(params.threadSettings);
+        if (typeof settings?.effort === "string") this.threadEffort = settings.effort;
         const tier = settings?.serviceTier;
         if (tier === null || typeof tier === "string") this.echoedServiceTier = { tier };
       }

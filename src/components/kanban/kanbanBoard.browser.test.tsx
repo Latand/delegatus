@@ -28047,6 +28047,40 @@ describe("Codex persistent mode rendered evidence", () => {
         expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), frame).toBeFalse();
         cases.push({ state, locale, theme, width, frame, measured: read });
       };
+      /* One mark where a person looks for it: drawn, settled, whole inside the window, on top, told apart
+         from what is behind it, and named. */
+      const mark = async (page: Page, target: string, selector: string) => {
+        const found = page.locator(`${selector} [data-effort-persistent]`).first();
+        await found.waitFor({ state: "attached", timeout: 15_000 });
+        await found.evaluate(async (element) => {
+          element.scrollIntoView({ block: "center", inline: "nearest" });
+          await document.fonts.ready;
+          for (let same = 0, last = ""; same < 3;) {
+            await new Promise((done) => requestAnimationFrame(done));
+            const box = element.getBoundingClientRect(), now = `${box.x},${box.y},${box.width},${box.height}`;
+            same = now === last ? same + 1 : 0; last = now;
+          }
+        });
+        const read = await found.evaluate((element) => {
+          const box = element.getBoundingClientRect(), icon = element.querySelector("svg")!.getBoundingClientRect();
+          const context = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+          const over = (colors: string[]) => { context.fillStyle = "#fff"; context.fillRect(0, 0, 1, 1); for (const color of colors) { context.fillStyle = color; context.fillRect(0, 0, 1, 1); } return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)]; };
+          const light = (rgb: number[]) => { const [r, g, b] = rgb.map((value) => { const c = value / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!; };
+          const behind: string[] = []; let opacity = 1;
+          for (let node: Element | null = element; node; node = node.parentElement) { behind.unshift(getComputedStyle(node).backgroundColor); opacity *= Number(getComputedStyle(node).opacity); }
+          const [a, c] = [light(over(behind)), light(over([...behind, getComputedStyle(element).color]))].sort((x, y) => y - x);
+          return { name: element.getAttribute("aria-label"), box: [box.x, box.y, box.width, box.height].map((value) => Math.round(value * 10) / 10), icon: [icon.width, icon.height],
+            inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, opacity,
+            onTop: element.contains(document.elementFromPoint(icon.x + icon.width / 2, icon.y + icon.height / 2)), contrast: Math.round((a! + 0.05) / (c! + 0.05) * 100) / 100 };
+        });
+        const frame = `persistent-${target}-${locale}-${theme}-${width}.png`;
+        await page.screenshot({ path: path.join(out, frame) });
+        expect(read, frame).toMatchObject({ name, inside: true, onTop: true });
+        expect(Math.min(...read.icon), frame).toBeGreaterThanOrEqual(12);
+        expect(read.contrast, frame).toBeGreaterThanOrEqual(3);
+        expect(read.opacity, frame).toBeGreaterThan(0.5);
+        cases.push({ state: target, locale, theme, width, frame, mark: read });
+      };
       const row = phone ? "[data-runtime-persistent]" : '[data-runtime-value="persistent"]';
       const note = phone ? "[data-runtime-persistent] [data-runtime-row-note]" : "[data-runtime-row-note]";
       for (const state of ["off", "on"] as const) {
@@ -28075,6 +28109,17 @@ describe("Codex persistent mode rendered evidence", () => {
           const select = page.locator('[data-mapping-row="builder"] select:has(optgroup)');
           await select.waitFor(); await select.scrollIntoViewIfNeeded();
           expect(await select.evaluate((element) => (element as HTMLSelectElement).selectedOptions[0]?.textContent)).toBe(name);
+          /* The control says the mode in words: its text has to fit the closed select. */
+          const fits = await select.evaluate((element) => {
+            const style = getComputedStyle(element), context = document.createElement("canvas").getContext("2d")!;
+            context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+            const text = (element as HTMLSelectElement).selectedOptions[0]!.textContent!, box = element.getBoundingClientRect();
+            return { text, needs: Math.ceil(context.measureText(text).width), has: Math.floor(element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)),
+              inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, onTop: element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) };
+          });
+          expect(fits).toMatchObject({ text: name, inside: true, onTop: true });
+          expect(fits.has).toBeGreaterThanOrEqual(fits.needs);
+          cases.push({ state: "role-control", locale, theme, width, control: fits });
           await shot(page, "roles", [], []);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -28082,21 +28127,19 @@ describe("Codex persistent mode rendered evidence", () => {
       {
         const { context, page, pageErrors } = await open("?persistent=1");
         try {
-          await page.locator("[data-effort-persistent]").first().waitFor({ state: "attached", timeout: 15_000 });
-          await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".tile [data-effort-persistent], [data-phone-kanban-card] [data-effort-persistent], [data-effort-persistent]")]
-            .find((mark) => mark.getClientRects().length > 0)?.scrollIntoView({ block: "center" }));
-          await page.waitForTimeout(400);
-          await shot(page, "board", [], []);
-          /* The conversation's own header, with a pill under it on the desktop. */
+          if (phone) {
+            await mark(page, "phone-card", '[data-phone-card="task:t-links"] [data-mobile2-engine] ~');
+            await mark(page, "stage-chip", '[data-phone-card-shell]:has([data-phone-card="task:t-links"]) .pb-pill');
+            await page.locator('[data-phone-card="task:t-links"]').click();
+            await mark(page, "phone-row", '[data-mobile2-row="conversation"]');
+          } else {
+            await mark(page, "card", '[data-id="task:t-export"] .tile');
+            await mark(page, "stage-chip", '[data-id="task:t-links"] .pb-pill');
+          }
           await page.goto(`${server.base}?persistent=1&runtime=structured#c=conversation_links-impl`);
           await page.reload();
-          const header = phone ? "[data-mobile2-chat-identity] [data-effort-persistent]" : '[data-kanban-reader="conversation_links-impl"] .ch-model';
-          await page.locator(header).first().waitFor({ timeout: 15_000 });
-          await page.waitForTimeout(400);
-          await shot(page, "header", phone ? [] : [header], phone ? [] : [name]);
-          const mark = await page.locator(header).first().boundingBox();
-          expect(mark!.x >= 0 && mark!.x + mark!.width <= width && mark!.width >= 14).toBeTrue();
-          cases.push({ state: "board-marks", locale, theme, width, marks: await page.locator("[data-effort-persistent]").evaluateAll((marks) => marks.filter((mark) => mark.getClientRects().length > 0).slice(0, 5).map((mark) => [mark.getAttribute("aria-label"), mark.parentElement?.textContent])) });
+          await mark(page, "header", phone ? "[data-mobile2-chat-identity]" : '[data-kanban-reader="conversation_links-impl"] .ch-model');
+          if (!phone) await shot(page, "header-text", ['[data-kanban-reader="conversation_links-impl"] .ch-model'], [name]);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
       }

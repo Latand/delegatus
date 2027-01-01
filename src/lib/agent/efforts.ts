@@ -59,6 +59,23 @@ export function persistentModelRefusal(engine: string, model: string | null | un
     ? `persistent mode is not available for ${model || `the default ${engine} model`}; Codex lists it only for ${PERSISTENT_MODELS.join(", ")}` : null;
 }
 
+/** The effort work takes when nobody chose the mode for it: a role row, a native
+    default or an earlier turn in persistent mode passes on an ordinary effort. */
+export function effortWithoutMode<T extends string | null | undefined>(effort: T): T | typeof EFFORT_AFTER_PERSISTENT {
+  return effort === PERSISTENT_EFFORT ? EFFORT_AFTER_PERSISTENT : effort;
+}
+
+/** A transcript is history. An earlier turn in persistent mode never becomes a
+    conversation's own choice, so nothing resumes in the mode because of one. */
+export function observedEffortChoice(effort: string | null | undefined): string | null {
+  return effort === PERSISTENT_EFFORT ? null : effort ?? null;
+}
+
+/** What a conversation is seen running at. `effort` alone is the choice its next turn takes. */
+export function shownEffort(file: { effort?: string | null; turnEffort?: string | null }): string | null {
+  return file.turnEffort ?? file.effort ?? null;
+}
+
 /** The effort a conversation leaves persistent mode with: the one it had before, where the model has it. */
 export function effortAfterPersistent(scale: readonly string[], before?: string | null): string {
   return before && scale.includes(before) ? before : scale.includes(EFFORT_AFTER_PERSISTENT) ? EFFORT_AFTER_PERSISTENT : scale.at(-1)!;

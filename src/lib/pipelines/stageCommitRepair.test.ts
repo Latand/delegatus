@@ -303,6 +303,43 @@ test.each(["read-only", "read-write"] as const)("a %s staging refusal parks and 
   expect(h.calls.some(call => call.startsWith("git reset --hard") || call.startsWith("git clean"))).toBe(false);
 });
 
+test.each([
+  { name: "a persistent producer works for hours", persistent: true, active: true, ends: "after-hours", passes: true },
+  { name: "an ordinary producer has twenty minutes", persistent: false, active: true, ends: "after-hours", passes: false },
+  { name: "a persistent producer whose host is gone", persistent: true, active: null, ends: "never", passes: false },
+  { name: "a persistent producer that never took the request", persistent: true, active: false, ends: "never", passes: false },
+] as const)("the commit repair window: $name", async ({ persistent, active, ends, passes }) => {
+  const h = harness();
+  await runningStage(h);
+  if (persistent) {
+    const lane = loadPipelines()[0]!;
+    Object.assign(lane.runs[0]!.attempts[0]!.effectiveRole, { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" });
+    savePipelines([lane]);
+  }
+  h.hookAnswers(refusal(WHITESPACE_REFUSAL));
+  h.advance(1_000);
+  h.endTurn(PASS);
+  await tickPipelines([], h.ports);
+  expect(h.requests).toHaveLength(1);
+  h.ports.conversationAgentActive = async () => active;
+  h.ports.publicationRepairProducerState = async () => active === null ? "gone" : active ? "active" : "idle";
+  h.advance(TICK_MS);
+  if (active !== false) h.keepWorking();
+  for (let hour = 0; hour < 3; hour += 1) { h.advance(3_600_000); await tickPipelines([], h.ports); }
+  if (ends === "after-hours" && passes) {
+    expect(loadPipelines()[0]!.state).toBe("running");
+    h.ports.conversationAgentActive = async () => false;
+    h.hookAnswers({ code: 0, stdout: "", stderr: "" });
+    h.endTurn(PASS);
+    await tickPipelines([], h.ports);
+    expect(study().state).toBe("passed");
+    expect(loadPipelines()[0]!.lastPassedCommit).toBe(STAGE_HEAD);
+  } else {
+    expect(loadPipelines()[0]!.state).toBe("needs_decision");
+    expect(loadPipelines()[0]!.stateDetail).toContain("in time");
+  }
+});
+
 test("retry-stage refuses a settlement retry while the repair turn is still busy or queued", async () => {
   const h = harness({ access: "read-only" });
   await runningStage(h, "read-only");

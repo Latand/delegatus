@@ -1189,7 +1189,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
         : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
           launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking, incumbentId(),
-          ...(reasoning.effort === PERSISTENT_EFFORT ? [reasoning.effort] : []));
+          // A retry is answered from its receipt; the host asks again before it starts anything.
+          ...(reasoning.effort === PERSISTENT_EFFORT && !existingAttempt ? [reasoning.effort] : []));
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch
@@ -1280,6 +1281,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ...(engine === "codex" ? { omitSkillsInstructions: sessionOrigin === "delegated" } : {}),
         model: selectedModel.model,
         effort: reasoning.effort,
+        replaysAdmission: existingAttempt !== null,
         fast: launchTier ? !["default", "standard"].includes(launchTier) : reasoning.fast,
         serviceTier: launchTier,
         codexHome: engine === "codex" ? launchAccount.home : null,
@@ -1320,7 +1322,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       ? queuedPinnedSpawnTitle(prefersUkrainian(req) ? "uk" : "en", queuedUntil)
       : null;
     const pinTitle = pinFallback ? pinFallbackTitle(req) : null;
-    const spec = specForAccount(account, pinTitle);
+    let spec: ReturnType<typeof specForAccount>;
+    try { spec = specForAccount(account, pinTitle); }
+    catch (error) {
+      if (!(error instanceof PersistentModeUnavailableError)) throw error;
+      return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    }
     workspaceAccountId = account.accountId;
     /* The receipt keeps the caller's requested account as durable routing
        authority. The separate account context below owns this generation's

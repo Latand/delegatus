@@ -58,7 +58,7 @@ import { readRetiredAccountIds, retiredAccountIds } from "@/lib/accounts/account
 import { noteWriterAdmitted } from "@/lib/state/admissionWitness";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
-import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
+import { observedEffortChoice, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { accountProjectBindings, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
 import { admitAutomaticAccountTarget, placedAccountHolds } from "@/lib/accounts/projectSelection";
 import {
@@ -230,6 +230,8 @@ export interface StructuredHostColumns {
   protocolVersion: string | null;
   writerClaimEpoch: number;
   activeTurnRef: string | null;
+  /** The effort the running turn was accepted with; absent when nothing named one. */
+  activeTurnEffort?: string;
   attentionVerified?: boolean;
   agentStateAttention?: { pending: string[]; unverified: boolean };
   agentStateTurnStartedAt?: number | null;
@@ -740,7 +742,7 @@ export type SpawnSettlement =
 
 export type SupersedenceReason = "stage-retry" | "recovery-spawn" | "manual";
 
-export type ConversationReconfigureProfile = Pick<LaunchProfile, "model" | "effort" | "fast" | "serviceTier">;
+export type ConversationReconfigureProfile = Pick<LaunchProfile, "model" | "effort" | "fast" | "serviceTier" | "effortBeforePersistent">;
 
 export interface ConversationReconfigureState {
   operationId: string;
@@ -1619,6 +1621,14 @@ export function serviceTierForSpeed(tier: string | null | undefined, fast: boole
   return tier && fast === (tier !== "default" && tier !== "standard") ? tier : null;
 }
 
+/** The effort a resumed conversation leaves persistent mode with: the one it already
+    keeps, or the ordinary one this resume replaces. */
+function effortBeforeMode(current: LaunchProfile, requested: LaunchProfile): Pick<LaunchProfile, "effortBeforePersistent"> {
+  if ((requested.effort ?? current.effort) !== PERSISTENT_EFFORT) return {};
+  const before = current.effort === PERSISTENT_EFFORT ? current.effortBeforePersistent : current.effort ?? requested.effortBeforePersistent;
+  return before ? { effortBeforePersistent: before } : {};
+}
+
 function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfile): LaunchProfile {
   const tier = requested.serviceTier ?? current.serviceTier;
   /* A stage cap carries over unless the resume names one; an explicit null
@@ -1632,7 +1642,7 @@ function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfi
     cwd: requested.cwd || current.cwd,
     model: requested.model ?? current.model,
     effort: requested.effort ?? current.effort,
-    ...((requested.effort ?? current.effort) === PERSISTENT_EFFORT && current.effortBeforePersistent ? { effortBeforePersistent: current.effortBeforePersistent } : {}),
+    ...effortBeforeMode(current, requested),
     fast: requested.fast ?? current.fast,
     serviceTier: requested.fast == null ? tier : serviceTierForSpeed(tier, requested.fast),
     permissionMode: requested.permissionMode ?? current.permissionMode,
@@ -3492,6 +3502,7 @@ function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
     protocolVersion: typeof host.protocolVersion === "string" ? host.protocolVersion : null,
     writerClaimEpoch: Number.isSafeInteger(host.writerClaimEpoch) && (host.writerClaimEpoch ?? -1) >= 0 ? host.writerClaimEpoch! : 0,
     activeTurnRef: typeof host.activeTurnRef === "string" ? host.activeTurnRef : null,
+    ...(typeof host.activeTurnRef === "string" && typeof host.activeTurnEffort === "string" ? { activeTurnEffort: host.activeTurnEffort.slice(0, 32) } : {}),
     attentionVerified: host.attentionVerified ?? Array.isArray(host.pendingAttention),
     ...(host.agentStateAttention && Array.isArray(host.agentStateAttention.pending) && typeof host.agentStateAttention.unverified === "boolean"
       ? { agentStateAttention: { pending: host.agentStateAttention.pending.filter(ref => typeof ref === "string" && ref.length <= 128).slice(0, 32),
@@ -3747,6 +3758,7 @@ function normalizeConversationReconfigure(value: unknown): ConversationReconfigu
     return {
       model: item.model ?? null, effort: item.effort ?? null, fast: item.fast ?? null,
       ...(item.serviceTier !== undefined ? { serviceTier: item.serviceTier } : {}),
+      ...(typeof item.effortBeforePersistent === "string" ? { effortBeforePersistent: item.effortBeforePersistent } : {}),
     };
   };
   const current = profile(candidate.profile);
@@ -3913,7 +3925,7 @@ function writeConversationLaunchProfile(
   const serviceTier = patch.serviceTier !== undefined ? patch.serviceTier : serviceTierForSpeed(tier, patch.fast);
   const held = generation.launchProfile;
   const resolvedPatch = { ...patch, serviceTier, effortBeforePersistent: patch.effort !== PERSISTENT_EFFORT ? undefined
-    : held.effort === PERSISTENT_EFFORT ? held.effortBeforePersistent : held.effort };
+    : patch.effortBeforePersistent ?? (held.effort === PERSISTENT_EFFORT ? held.effortBeforePersistent : held.effort) };
   generation.launchProfile = emptyLaunchProfile({ ...generation.launchProfile, ...resolvedPatch });
   const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
   if (entry) {
@@ -12979,6 +12991,7 @@ export class AgentRegistry {
               accountId: observation.accountId,
               launchProfile: emptyLaunchProfile({
                 ...observation.launchProfile,
+                effort: observedEffortChoice(observation.launchProfile.effort),
                 ...(store ? { parentConversationId: null } : {}),
                 title: durableSemanticTitle(observation.launchProfile.title),
               }),
@@ -13032,7 +13045,8 @@ export class AgentRegistry {
           ...observation.launchProfile,
           cwd: generation.launchProfile.cwd || observation.launchProfile.cwd,
           model: generation.launchProfile.model ?? observation.launchProfile.model,
-          effort: generation.launchProfile.effort ?? observation.launchProfile.effort,
+          // What a transcript shows is history: only a choice puts a conversation in persistent mode.
+          effort: generation.launchProfile.effort ?? observedEffortChoice(observation.launchProfile.effort),
           fast: generation.launchProfile.fast ?? observation.launchProfile.fast,
           permissionMode: generation.launchProfile.permissionMode ?? observation.launchProfile.permissionMode,
           readOnly: generation.launchProfile.readOnly ?? observation.launchProfile.readOnly,
@@ -13440,12 +13454,15 @@ export class AgentRegistry {
       }
       const previousProfile = current?.status === "applying"
         ? current.previousProfile
-        : claim.previousProfile ?? {
+        : { ...(claim.previousProfile ?? {
           model: generation.launchProfile.model,
           effort: generation.launchProfile.effort,
           fast: generation.launchProfile.fast,
           serviceTier: generation.launchProfile.serviceTier ?? null,
-        };
+        }),
+        // A switch that does not take puts back the whole mode, with the effort it returns to.
+        ...(generation.launchProfile.effort === PERSISTENT_EFFORT && generation.launchProfile.effortBeforePersistent
+          ? { effortBeforePersistent: generation.launchProfile.effortBeforePersistent } : {}) };
       const state: ConversationReconfigureState = {
         operationId: claim.operationId,
         revision: claim.revision,

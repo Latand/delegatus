@@ -2804,6 +2804,27 @@ function file(path: string): FileEntry {
   };
 }
 
+test("a card shows the mode of the running turn beside the effort chosen for the next", async () => {
+  const registry = agentRegistry();
+  const cases = [["high", "persistent", true], ["persistent", "high", true], ["persistent", "persistent", true], ["high", "persistent", false]] as const;
+  const paths = cases.map(([chosen, accepted, running]) => {
+    const sessionId = randomUUID(), pathname = path.join(stateDir, `${sessionId}.jsonl`);
+    fs.writeFileSync(pathname, "");
+    const conversation = registry.ensureConversation("codex", pathname, null);
+    registry.updateConversationLaunchProfile(conversation.id, { model: "gpt-6.3-astra", effort: chosen, fast: false });
+    const generation = registry.conversation(conversation.id)!.generations.at(-1)!;
+    registry.upsert({ key: { engine: "codex", sessionId: generation.id }, artifactPath: pathname, cwd: "/repo", accountId: null, launchProfile: generation.launchProfile,
+      status: "live", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null,
+      structuredHost: { kind: "codex-app-server", endpoint: `stdio:${process.pid}`, process: captureProcessIdentity(process.pid), eventCursor: 0, protocolVersion: "test",
+        writerClaimEpoch: 1, activeTurnRef: running ? "turn" : null, activeTurnEffort: accepted, pendingAttention: [], activeFlags: [] } });
+    return pathname;
+  });
+  scannedFiles = paths.map(file);
+  const body = await (await GET(new Request("http://127.0.0.1/api/files"))).json() as { files: FileEntry[] };
+  const shown = paths.map(pathname => { const card = body.files.find(entry => entry.path === pathname)!; return [card.effort, card.turnEffort]; });
+  expect(shown).toEqual([["high", "persistent"], ["persistent", "high"], ["persistent", undefined], ["high", undefined]]);
+});
+
 test("a no-transcript structured reservation projects its card from canonical cwd truth", async () => {
   const registry = agentRegistry();
   const cwd = process.cwd();

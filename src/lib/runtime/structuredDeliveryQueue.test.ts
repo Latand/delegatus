@@ -5254,3 +5254,77 @@ test("a settings switch made during a turn of many hours waits for it and then a
   await queue().drain();
   expect(actions).toEqual(["failed"]);
 });
+
+test("a settings switch nothing ever takes settles in its ordinary window, counted from the end of the turn it waited for", async () => {
+  let now = 20 * 3_600_000, turn: string | null = "turn-long", attempts = 0;
+  const settled: [string, string | null | undefined][] = [];
+  const live = host(async () => ({ outcome: "turn-started", turnId: "unexpected" }));
+  live.health = async () => ({ ...idleState(), status: turn ? "active" : "idle", activeTurnRef: turn });
+  const queue = new StructuredDeliveryQueue({
+    effects: async () => settled.length ? [] : [{ id: "effect:switch", kind: "runtime.reconfigure", eventSeq: 1,
+      payload: { operationId: "switch", conversationId: "conversation-long", model: "gpt-6.3-astra", effort: "high", fast: false } }],
+    status: async () => ({ status: "queued", admittedAt: new Date(0).toISOString() }),
+    transition: async (_id, status, details) => { if (status === "failed" || status === "applied") settled.push([status, details?.reason]); },
+  }, () => live, undefined, undefined, undefined, async () => { attempts += 1; throw new Error(REGISTRY_WRITER_BUSY); }, undefined, undefined, { now: () => now });
+  await queue.drain();
+  expect([attempts, settled.length]).toEqual([0, 0]);
+  turn = null;
+  await queue.drain();
+  now += CONTROL_SETTLEMENT_WINDOW_MS - 1;
+  await queue.drain();
+  expect([attempts, settled.length]).toEqual([1, 0]);
+  now += 1;
+  await queue.drain();
+  expect(settled).toMatchObject([["failed", expect.any(String)]]);
+});
+
+test.each([["steer-if-active", null, true], ["steer-or-queue", "turn-long", true], ["steer-or-queue", null, false], ["steer-or-queue", "turn-earlier", true]] as const)("a steer reaches the running turn while a settings switch waits for its end (%s, %s)", async (policy, turnId, steers) => {
+  let turn: string | null = "turn-long";
+  const actions: string[] = [], terminal = new Set<string>();
+  const live = Object.assign(host(async (entry) => {
+    actions.push(`${entry.id} ${turn ? "into the turn" : "after it"}`);
+    return turn ? { outcome: "steered", turnId: turn } : { outcome: "turn-started", turnId: "turn-next" };
+  }), { supportsSteer: true, interrupt: async () => { actions.push("interrupt"); } });
+  live.health = async () => ({ ...idleState(), status: turn ? "active" : "idle", activeTurnRef: turn });
+  const effects = [
+    { id: "effect:switch", kind: "runtime.reconfigure", eventSeq: 1, payload: { operationId: "switch", conversationId: "conversation-long", model: "gpt-6.3-astra", effort: "high", fast: false } },
+    { id: "effect:steer", kind: "runtime.send", eventSeq: 2, payload: { operationId: "steer", conversationId: "conversation-long", text: "look here", policy, turnId } },
+  ];
+  const queue = new StructuredDeliveryQueue({
+    effects: async () => effects.filter(effect => !terminal.has(effect.payload.operationId)),
+    status: async () => ({ status: "queued", admittedAt: new Date().toISOString() }),
+    transition: async (operationId, status) => { if (["applied", "failed", "delivered", "steered"].includes(status)) terminal.add(operationId); },
+  }, () => live, undefined, undefined, undefined, async () => { actions.push("switch"); });
+  await queue.drain();
+  expect(actions).toEqual(steers ? ["steer into the turn"] : []);
+  turn = null;
+  await queue.drain();
+  expect(actions).toEqual(steers ? ["steer into the turn", "switch"] : ["switch", "steer after it"]);
+});
+
+test("a steer whose turn ends before it is written waits for the settings switch, and a stop is not held by either", async () => {
+  let reads = 0;
+  const actions: string[] = [], terminal = new Set<string>();
+  const live = Object.assign(host(async (entry) => { actions.push(`send ${entry.id}`); return { outcome: "turn-started", turnId: "turn-next" }; }), { supportsSteer: true });
+  // Running when the pass orders its work, over by the time the steer is dispatched.
+  live.health = async () => { const running = (reads += 1) <= 2; return { ...idleState(), status: running ? "active" : "idle", activeTurnRef: running ? "turn-long" : null }; };
+  const effect = (operationId: string, kind: string, eventSeq: number, payload: object) => ({ id: `effect:${operationId}`, kind, eventSeq, payload: { operationId, conversationId: "conversation-long", ...payload } });
+  const queue = (effects: ReturnType<typeof effect>[], target = live) => new StructuredDeliveryQueue({
+    effects: async () => effects.filter(item => !terminal.has(item.payload.operationId)),
+    status: async () => ({ status: "queued", admittedAt: new Date().toISOString() }),
+    transition: async (operationId, status) => { if (["applied", "failed", "delivered", "interrupted"].includes(status)) terminal.add(operationId); },
+  }, () => target, undefined, undefined, undefined, async () => { actions.push("switch"); });
+  const settings = effect("switch", "runtime.reconfigure", 1, { model: "gpt-6.3-astra", effort: "high", fast: false });
+  const late = queue([settings, effect("steer", "runtime.send", 2, { text: "look here", policy: "steer-or-queue", turnId: "turn-long" })]);
+  await late.drain(); await late.drain(); await late.drain();
+  expect(actions).toEqual(["switch", "send steer"]);
+
+  actions.length = 0; terminal.clear();
+  let running = true;
+  const stopped = Object.assign(host(async () => ({ outcome: "turn-started", turnId: "unexpected" })), { supportsSteer: true,
+    interrupt: async (turnRef: string) => { actions.push(`stop ${turnRef}`); running = false; } });
+  stopped.health = async () => ({ ...idleState(), status: running ? "active" : "idle", activeTurnRef: running ? "turn-long" : null });
+  const stopping = queue([settings, effect("stop", "runtime.interrupt", 2, { turnId: "turn-long" })], stopped);
+  await stopping.drain(); await stopping.drain();
+  expect(actions).toEqual(["stop turn-long", "switch"]);
+});

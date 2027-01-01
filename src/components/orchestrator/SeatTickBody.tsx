@@ -5,6 +5,8 @@ import { ArrowUpRight, Check, ChevronRight, LoaderCircle, RotateCcw } from "luci
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type KeyboardEvent, type ReactNode, type SetStateAction } from "react";
 
 import { effortTierLabel } from "@/components/builderCopy";
+import { PersistentGroup } from "@/components/PersistentOption";
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { EngineMark } from "@/components/EngineMark";
 import { engineWord } from "@/components/kanban/identityMarks";
 import { ModelMark } from "@/components/kanban/StageGlyph";
@@ -1502,7 +1504,7 @@ function AgentPicker({ runtime, maintainer, state, phone }: {
 }) {
   const { t } = useLocale();
   const models = offeredModels(maintainer.choices, runtime.engine, runtime.model);
-  const efforts = models.find((model) => model.id === runtime.model)?.efforts ?? [];
+  const { efforts = [], modes = [] } = models.find((model) => model.id === runtime.model) ?? {};
   const engines = maintainer.choices.map((choice) => choice.engine);
   const markSize = phone ? 16 : 14;
   const chooseEngine = (engine: MaintainerRuntime["engine"]) => { if (engine !== runtime.engine) state.setRuntime(runtimeForEngine(maintainer.choices, runtime, engine)); };
@@ -1589,6 +1591,7 @@ function AgentPicker({ runtime, maintainer, state, phone }: {
           {efforts.map((effort) => (
             <option key={effort} value={effort}>{effortTierLabel(t, effort)}</option>
           ))}
+          <PersistentGroup shown={modes.includes(PERSISTENT_EFFORT) || runtime.effort === PERSISTENT_EFFORT} />
         </Select>
       </label>
     </div>

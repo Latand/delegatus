@@ -1,4 +1,4 @@
-import { acceptsEffort, clampEffortToScale } from "@/lib/agent/efforts";
+import { acceptsEffort, clampEffortToScale, effortWithoutMode } from "@/lib/agent/efforts";
 import { variantForParams } from "@/lib/roles/paramConfig";
 
 import { cloudStageConfigurationError, isCloudRuntime } from "./cloudStage";
@@ -115,7 +115,7 @@ export function tableForHeldEngine(lookup: PipelineRoleLookup | null | undefined
   if (!lookup) return lookup;
   return (...args) => {
     const row = lookup(...args);
-    return row && row.engine !== held.engine ? { ...row, engine: held.engine, model: held.model, effort: held.effort, serviceTier: undefined } : row;
+    return row && row.engine !== held.engine ? { ...row, engine: held.engine, model: held.model, effort: effortWithoutMode(held.effort), serviceTier: undefined } : row;
   };
 }
 

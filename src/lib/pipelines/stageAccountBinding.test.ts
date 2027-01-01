@@ -22,6 +22,7 @@ const { accountManager, ProjectAccountRefusedError } = await import("@/lib/accou
 const { createPipelineFromRequest, defaultPipelinePorts, patchPipeline } = await import("./engine");
 const { loadPipelines, savePipelines } = await import("./store");
 const { stageDigest } = await import("./stageDigest");
+const { setCodexCliVersionForTest } = await import("@/lib/accounts/codexCliPersistent");
 const { registerPipelineTick } = await import("./controllerSignal");
 const { BINDINGS_SOURCE } = await import("@/lib/accounts/accountsStore");
 const { clearAccountFixture, seedAccountSource } = await import("@/lib/accounts/accountsStoreFixture");
@@ -995,8 +996,10 @@ async function persistentStageFixture() {
     { slug: "gpt-6.3-astra", service_tiers: [{ id: "priority" }], supported_reasoning_levels: efforts.map(effort => ({ effort })) }] }));
   catalog(fixture.accountA.home, "high");
   catalog(fixture.accountB.home, "high", "persistent");
-  return fixture;
+  setCodexCliVersionForTest("0.180.0");
+  return { ...fixture, catalog };
 }
+afterAll(() => setCodexCliVersionForTest(null));
 
 test("a stage is created in persistent mode only by name and only where an allowed account lists it", async () => {
   const { ports, accountA, accountB } = await persistentStageFixture();
@@ -1033,4 +1036,94 @@ test.each([["next attempt", undefined], ["apply now", true]] as const)("override
   const off = await override({ effort: "high" });
   expect(off.error).toBeUndefined();
   expect(loadPipelines()[0]!.stages[0]).toMatchObject({ effort: "high", effectiveRole: { effort: "high" } });
+});
+
+test("a stage that names no effort never runs in the mode its role row, its variant row or an earlier table left", async () => {
+  const { ports } = await persistentStageFixture();
+  const { loadRoleDefinitions, saveRoleMapping } = await import("@/lib/roles/store");
+  const astra = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent" };
+  const create = (stage: Record<string, unknown>) => createPipelineFromRequest({ ...draft(), stages: [{ ...draft().stages[0]!, engine: undefined, model: undefined, effort: undefined, ...stage }] } as never,
+    ports, { allowOperatorDraftWithoutLineage: true });
+  const effort = async (stage: Record<string, unknown>) => { const made = await create(stage); expect(made.error).toBeUndefined(); return made.pipeline!.stages[0]!.effectiveRole; };
+  try {
+    saveRoleMapping({ builder: { config: astra, variants: { frontend: astra } } });
+    expect(loadRoleDefinitions().find(role => role.id === "builder")?.config.effort).toBe("persistent");
+    for (const params of [undefined, { domain: "frontend" }]) {
+      expect(await effort({ role: { roleId: "builder", ...(params ? { params } : {}) } })).toMatchObject({ model: "gpt-6.3-astra", effort: "high" });
+      expect(await effort({ role: { roleId: "builder", ...(params ? { params } : {}) }, effort: "persistent" })).toMatchObject({ effort: "persistent" });
+    }
+    // A change of the row after the stage was made reaches the stage at its next table read.
+    saveRoleMapping({ builder: { config: { ...astra, effort: "high" }, variants: { frontend: null } } });
+    const pipeline = (await create({ role: { roleId: "builder" } })).pipeline!;
+    saveRoleMapping({ builder: { config: astra } });
+    expect((await patchPipeline(pipeline.id, { action: "override-stage", stageId: "build", role: { roleId: "builder" } }, ports)).error).toBeUndefined();
+    expect(loadPipelines().find(row => row.id === pipeline.id)!.stages[0]!.effectiveRole.effort).not.toBe("persistent");
+  } finally { saveRoleMapping({ builder: { config: null, variants: { frontend: null } } }); }
+});
+
+test("the composer's effort change of a running Codex stage waits for the turn to end and cuts nothing", async () => {
+  const { id, ports, accountB } = await persistentStageFixture();
+  const lane = loadPipelines()[0]!;
+  const attempt = lane.runs[0]!.attempts[0]!;
+  for (const role of [lane.stages[0]!.effectiveRole, attempt.effectiveRole]) Object.assign(role, { model: "gpt-6.3-astra", effort: "high" });
+  Object.assign(lane.stages[0]!, { model: "gpt-6.3-astra", account: accountB.id });
+  attempt.accountId = attempt.definition!.account = accountB.id;
+  savePipelines([lane]);
+  let generation = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "high", serviceTier: "priority", accountId: accountB.id, sessionId: attempt.sessionId!, agentPath: attempt.agentPath! };
+  const controls: [string, string | null | undefined][] = [], resumed: unknown[] = [];
+  let refusal: string | null = null;
+  ports.conversationGeneration = () => generation as never;
+  ports.runtimeSwitchControl = async (_conversation, _path, action, _key, target) => { if (refusal) throw new Error(refusal); controls.push([action, target?.effort]); };
+  ports.resumeSeveredTurn = async input => { resumed.push(input); return true; };
+  const change = (effort: string) => patchPipeline(id, { action: "override-stage", stageId: "build", effort, applyNow: true, applyNowCut: "none" }, ports);
+
+  const on = await change("persistent");
+  expect(on).toMatchObject({ appliedNow: "turn-end", runtimeSwitch: null });
+  // Changing one's mind before the turn ends is sent as well: the waiting change has to go.
+  expect(await change("high")).toMatchObject({ appliedNow: "turn-end" });
+  expect(await change("persistent")).toMatchObject({ appliedNow: "turn-end" });
+  generation = { ...generation, effort: "persistent" };
+  expect(await change("high")).toMatchObject({ appliedNow: "turn-end" });
+  expect(controls).toEqual([["reconfigure", "persistent"], ["reconfigure", "high"], ["reconfigure", "persistent"], ["reconfigure", "high"]]);
+  expect(resumed).toEqual([]);
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.runtimeSwitches ?? []).toEqual([]);
+  expect(loadPipelines()[0]!.stages[0]).toMatchObject({ effort: "high", effectiveRole: { effort: "high" } });
+  // A control that could not be queued changes nothing.
+  refusal = "structured control unavailable";
+  expect(await change("persistent")).toMatchObject({ status: 409, code: "RUNTIME_SWITCH_UNAVAILABLE" });
+  expect(loadPipelines()[0]!.stages[0]!.effectiveRole.effort).toBe("high");
+});
+
+test("a speed and persistent mode have to be offered by one account; a preferred speed gives way to the mode", async () => {
+  const { accountA, accountB, ports } = await persistentStageFixture();
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const catalog = (home: string, tier: string, effort: string) => fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [
+    { slug: "gpt-6.3-astra", service_tiers: [{ id: tier }], supported_reasoning_levels: [{ effort }] }] }));
+  catalog(accountA.home, "ultrafast", "high");
+  catalog(accountB.home, "priority", "persistent");
+  const astra = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent" };
+  const create = (stage: Record<string, unknown>) => createPipelineFromRequest({ ...draft(), stages: [{ ...draft().stages[0]!, ...astra, ...stage }] }, ports, { allowOperatorDraftWithoutLineage: true });
+  const refused = await create({ serviceTier: "ultrafast" });
+  expect(refused.status).toBe(400);
+  expect(refused.error).toContain("gpt-6.3-astra");
+  expect((await create({ serviceTier: "priority" })).error).toBeUndefined();
+  expect((await create({ serviceTier: null, preferredServiceTier: "ultrafast" })).error).toBeUndefined();
+
+  const resolve = spyOn(accountManager, "resolveProjectSpawn").mockImplementation((_engine, request) => {
+    const account = [accountA, accountB].find(item => !request.unavailableIds?.includes(item.id));
+    return account ? { kind: "available", account: accountManager.resolveSpawn("codex", account.id) } : { kind: "unavailable", allowedAccountIds: [accountA.id, accountB.id] };
+  });
+  const reserved: string[] = [];
+  const launch = (source: "explicit" | "role-default", key: string) => defaultPipelinePorts().spawnAgent({ ...spawnInput(null), clientAttemptId: key,
+    role: { ...spawnInput(null).role, ...astra, serviceTier: "ultrafast", serviceTierSource: source, ...(source === "role-default" ? { preferredServiceTier: "ultrafast" } : {}) } }, reservation => { reserved.push(reservation.launchId); });
+  try {
+    await expect(launch("explicit", "disjoint-required")).rejects.toThrow("ultrafast");
+    expect(reserved).toEqual([]);
+    await expect(launch("role-default", "disjoint-preferred")).rejects.toThrow("runtime host");
+    const receipt = agentRegistry().readOnlySnapshot().receipts[reserved[0]!]!;
+    expect(receipt.accountId).toBe(accountB.id);
+    expect(receipt.launchProfile).toMatchObject({ effort: "persistent" });
+    expect(receipt.launchProfile.serviceTier).not.toBe("ultrafast");
+  } finally { resolve.mockRestore(); clearAccountFixture(BINDINGS_SOURCE); }
 });

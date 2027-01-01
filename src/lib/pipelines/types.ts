@@ -1792,7 +1792,8 @@ export type PatchPipelineRequest = {
   action: PipelineAction;
   mergeHold?: boolean;
   applyNow?: boolean;
-  /** override-stage applyNow of a tier-only change: `none` lets the running turn finish (Turbo's revert). */
+  /** override-stage applyNow without a cut. `none` lets the running turn finish: Turbo's revert of a
+      tier, and a Codex effort change on the same account (the composer's persistent mode). */
   applyNowCut?: "boundary" | "none";
   /** override-stage: the Turbo episode key; boundary tier changes affect the running attempt only. */
   turbo?: string;
