@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 
 import { useNowSeconds } from "@/hooks/useNowSeconds";
@@ -13,7 +13,8 @@ import { LinkCopyButton } from "./LinkCopyButton";
 import { LinkStep } from "./LinkStep";
 import { connectErrorMessage, forwardedNamesAddress, hostSeen, isDrawnState, linkSeverity, peerErrorMessage, requestErrorMessage, SYNC_ERRORS } from "./linkSeverity";
 import { mintRefusalMessage } from "./mintRefusal";
-import { LinkProposeForm } from "./LinkProposeForm";
+import type { LinkHint } from "./openLinkedSettings";
+import { LinkProposeForm, LinkReview } from "./LinkProposeForm";
 import { LinkProxySnippet } from "./LinkProxySnippet";
 import { proxyCanFix } from "@/lib/links/proxySnippet";
 import type { ProposalView } from "@/lib/links/linkProposals";
@@ -25,9 +26,9 @@ type State = {
   keyOn: boolean;
   tailnetUrl?: string | null;
 };
-type SharedState = { shared: { v: 1; all: boolean; projects: string[] }; known: { key: string; name: string }[]; states: { id: string; label: string; projects: { key: string; name: string; state: string }[] }[] };
-type PeerState = { peers: { id: string; label: string; url: string; state: string; error: string | null; detail?: string | null; lastCall: number | null }[] };
-type GrantState = { grants: { id: string; label: string; created: number; requests: number; today: number; sevenDays: number; lastUsed: number | null; lastCall?: number | null; state?: string; error?: string | null; detail?: string | null }[] };
+type SharedState = { effective: { key: string; name: string }[]; shared: { v: 1; all: boolean; projects: string[] }; known: { key: string; name: string }[]; states: { id: string; label: string; projects: { key: string; name: string; state: string }[] }[] };
+type PeerState = { peers: { allowedProjects?: string[]; legatus?: boolean; id: string; label: string; url: string; state: string; error: string | null; detail?: string | null; lastCall: number | null }[] };
+type GrantState = { grants: { allowedProjects?: string[]; legatus?: boolean; id: string; label: string; created: number; requests: number; today: number; sevenDays: number; lastUsed: number | null; lastCall?: number | null; state?: string; error?: string | null; detail?: string | null }[] };
 type Role = "accept" | "connect";
 type CodeState = { id: string; expiresAt: number; wrongAttempts: number; used: boolean; burned: boolean };
 
@@ -74,7 +75,46 @@ function SyncLine({ lastCall, failing, now }: { lastCall: number | null; failing
   return <p className={`mt-1 ${SYNC_TONE[state]}`} data-linked-sync={state}>{text}</p>;
 }
 
-export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
+type DialogProps = { onClose: () => void };
+export function LinkedSettingsDialog({ onClose, hint }: DialogProps & { hint?: LinkHint }) {
+  return <Panel onClose={onClose}>{hint ? <LinkReview hint={hint} onClose={onClose} /> : <Settings />}</Panel>;
+}
+
+function Panel({ onClose, children }: DialogProps & { children: ReactNode }) {
+  const { t } = useLocale();
+  const modal = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = modal.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return (
+    <dialog ref={modal} aria-label={t("links.title")} onCancel={event => { event.preventDefault(); onClose(); }}
+      onKeyDown={event => {
+        event.stopPropagation();
+        if (event.key !== "Tab") return;
+        const buttons = event.currentTarget.querySelectorAll<HTMLElement>("button:enabled, input:enabled, a[href], textarea:enabled, select:enabled, [tabindex='0']");
+        const active = document.activeElement;
+        if (active === buttons[event.shiftKey ? 0 : buttons.length - 1]) {
+          event.preventDefault();
+          buttons[event.shiftKey ? buttons.length - 1 : 0]?.focus();
+        }
+      }}
+      className={`fixed inset-0 m-0 h-dvh w-full max-h-none max-w-none border-0 backdrop:bg-transparent ${Z.modal} flex items-center justify-center bg-black/40 p-0 sm:p-8`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section data-linked-settings="" className="flex h-full w-full max-w-[640px] flex-col overflow-hidden bg-canvas shadow-2 sm:h-auto sm:max-h-[90vh] sm:rounded-[12px] sm:border sm:border-border">
+        <header className="flex min-h-14 items-center gap-3 border-b border-border px-4">
+          <h2 className="min-w-0 flex-1 text-title font-bold text-primary">{t("links.title")}</h2>
+          <button type="button" aria-label={t("common.close")} onClick={onClose} className="flex h-11 w-11 items-center justify-center rounded-[8px] text-muted hover:bg-sunken"><X className="h-5 w-5" /></button>
+        </header>
+        <div className="space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
+          {children}
+        </div>
+      </section>
+    </dialog>
+  );
+}
+
+function Settings() {
   const { t } = useLocale();
   const [value, setValue] = useState<State | null>(null);
   const [address, setAddress] = useState("");
@@ -310,6 +350,26 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   const snippetAddress = savedAddress ?? address;
   const noGrantsOrPeers = peers !== null && grants !== null && !peers.peers.length && !grants.grants.length;
   const hasLinks = Boolean(peers?.peers.length || grants?.grants.length);
+  const legatusSwitch = (side: "peer" | "grant", row: { id: string; legatus?: boolean }) => (
+    <label className="flex min-h-11 items-center gap-3 text-ui text-primary">
+      <input type="checkbox" role="switch" checked={row.legatus === true} disabled={busy}
+        onChange={(event) => void linkedAction("/api/links", "PATCH", { side, id: row.id, legatus: event.target.checked })} />
+      {t("links.legatus")}
+    </label>
+  );
+  const projectAccess = (side: "peer" | "grant", row: { id: string; allowedProjects?: string[] }) => {
+    if (!shared?.effective || !row.allowedProjects) return null;
+    const allowed = new Set(row.allowedProjects);
+    return <fieldset className="mt-2 border-t border-border pt-2">
+      <legend className="text-secondary">{t("links.review.access")}</legend>
+      {!shared.effective.length && <p>{t("links.review.none")}</p>}
+      {shared.effective.map(project => <label key={project.key} className="flex min-h-11 items-center gap-2">
+        <input type="checkbox" disabled={busy} checked={allowed.has(project.key)}
+          onChange={event => void linkedAction("/api/links/shared", "PATCH", { side, id: row.id, project: project.key, enabled: event.target.checked })} />
+        <bdi className="min-w-0 [overflow-wrap:anywhere]">{project.name}</bdi>
+      </label>)}
+    </fieldset>;
+  };
   const connectedMachines = (
     <section className={`space-y-3 ${hasLinks ? "border-b pb-5" : "border-t pt-5"} border-border`} aria-label={t("links.connectedMachines")}>
       <h3 className="text-body font-semibold text-primary">{t("links.connectedMachines")}</h3>
@@ -319,21 +379,17 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
       {peers?.peers.map((peer) => <div key={peer.id} className="rounded-[8px] border border-border p-3 text-ui" data-linked-peer={peer.state}>
         <p className="font-semibold text-primary">{t("links.peerRow", { name: peer.label })}</p>
         <p className="text-muted">{peer.state === "revoked" ? t("links.revoked") : peer.url}</p>
+        {peer.state !== "revoked" && projectAccess("peer", peer)}
         <SyncLine lastCall={peer.lastCall} failing={peer.state !== "active"} now={syncNow} />
         {peer.error ? <p className="mt-1 text-danger" data-linked-peer-error={peer.error}>{peerErrorMessage(t, peer.error, peer.label, peer.detail)}</p> : null}
+        {peer.state !== "revoked" && legatusSwitch("peer", peer)}
         <div className="mt-2 flex gap-2"><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/peers/${encodeURIComponent(peer.id)}`, "POST")} className="min-h-11 rounded-[8px] border border-border px-3 text-primary disabled:opacity-50">{t("links.syncNow")}</button><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/peers/${encodeURIComponent(peer.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3 text-primary">{t("links.remove")}</button></div>
       </div>)}
-      {grants?.grants.map((grant) => <div key={grant.id} data-linked-grant="" className="flex items-center justify-between gap-2 rounded-[8px] border border-border p-3 text-ui"><div><p>{t("links.grantRow", { name: grant.label })} · {t("links.counts", { today: grant.today, seven: grant.sevenDays })}</p><SyncLine lastCall={grant.lastCall ?? null} failing={Boolean(grant.error)} now={syncNow} />{grant.error ? <p className="mt-1 text-danger" data-linked-grant-error={grant.error}>{peerErrorMessage(t, grant.error, grant.label, grant.detail, "grant")}</p> : null}</div><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/grants?id=${encodeURIComponent(grant.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3">{t("links.revoke")}</button></div>)}
+      {grants?.grants.map((grant) => <div key={grant.id} data-linked-grant="" className="rounded-[8px] border border-border p-3 text-ui"><div className="flex items-center justify-between gap-2"><div><p>{t("links.grantRow", { name: grant.label })} · {t("links.counts", { today: grant.today, seven: grant.sevenDays })}</p><SyncLine lastCall={grant.lastCall ?? null} failing={Boolean(grant.error)} now={syncNow} />{grant.error ? <p className="mt-1 text-danger" data-linked-grant-error={grant.error}>{peerErrorMessage(t, grant.error, grant.label, grant.detail, "grant")}</p> : null}</div><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/grants?id=${encodeURIComponent(grant.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3">{t("links.revoke")}</button></div>{legatusSwitch("grant", grant)}{projectAccess("grant", grant)}</div>)}
     </section>
   );
   return (
-    <div className={`fixed inset-0 ${Z.modal} flex items-center justify-center bg-black/40 p-0 sm:p-8`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <section role="dialog" aria-modal="true" aria-label={t("links.title")} data-linked-settings="" className="flex h-full w-full max-w-[640px] flex-col overflow-hidden bg-canvas shadow-2 sm:h-auto sm:max-h-[90vh] sm:rounded-[12px] sm:border sm:border-border">
-        <header className="flex min-h-14 items-center gap-3 border-b border-border px-4">
-          <h2 className="min-w-0 flex-1 text-title font-bold text-primary">{t("links.title")}</h2>
-          <button type="button" aria-label={t("common.close")} onClick={onClose} className="flex h-11 w-11 items-center justify-center rounded-[8px] text-muted hover:bg-sunken"><X className="h-5 w-5" /></button>
-        </header>
-        <div className="space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
+    <>
           {/* On a phone a blocker takes the introduction's place, so it reads whole on the first screen. */}
           <p className={`text-ui text-muted ${severity === "blocking" ? "max-sm:hidden" : ""}`}>{t("links.intro")}</p>
           {loadError || linkReadError ? <p role="alert" data-linked-state="unavailable" data-linked-severity="error" className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{t("links.state.unavailable")}</p> : null}
@@ -477,8 +533,6 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
             </div>)}
             {shared && !shared.known.length ? <p className="text-ui text-muted">{t("links.cannotShare")}</p> : null}
           </section>
-        </div>
-      </section>
-    </div>
+    </>
   );
 }

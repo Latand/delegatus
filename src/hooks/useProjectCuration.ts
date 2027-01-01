@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { requestFilesRefresh } from "@/lib/filesEvents";
+import { PROJECT_REMOVED_EVENT, requestFilesRefresh } from "@/lib/filesEvents";
+import { canonicalClientProject } from "@/lib/projects/clientAliases";
 import type { ProjectCatalogEntry } from "@/lib/types";
 
 export type CreateProjectOutcome =
@@ -27,6 +28,8 @@ export interface CreateProjectRequestOptions {
   workspaceId?: string;
 }
 
+const NO_ALIASES = {};
+
 export interface UseProjectCuration {
   /** Server crowns with this tab's optimistic toggles layered on top. */
   crownedProjects: ReadonlySet<string>;
@@ -47,9 +50,20 @@ export interface UseProjectCuration {
 export function useProjectCuration(
   serverCrowned: readonly string[],
   serverCatalog: readonly ProjectCatalogEntry[],
+  aliases: Readonly<Record<string, string>> = NO_ALIASES,
 ): UseProjectCuration {
   const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [createdCatalog, setCreatedCatalog] = useState<ProjectCatalogEntry[]>([]);
+
+  useEffect(() => {
+    const removed = (event: Event) => {
+      const keys = new Set((event as CustomEvent<string[]>).detail.map(key => canonicalClientProject(key, aliases)));
+      setCreatedCatalog(rows => rows.filter(row => !keys.has(canonicalClientProject(row.project, aliases))));
+      setOverrides(rows => new Map([...rows].filter(([key]) => !keys.has(canonicalClientProject(key, aliases)))));
+    };
+    window.addEventListener(PROJECT_REMOVED_EVENT, removed);
+    return () => window.removeEventListener(PROJECT_REMOVED_EVENT, removed);
+  }, [aliases]);
 
   useEffect(() => {
     /* eslint-disable-next-line react-hooks/set-state-in-effect -- reconciling
@@ -70,11 +84,11 @@ export function useProjectCuration(
        server-payload reconciliation as the overrides above. */
     setCreatedCatalog((previous) => {
       if (!previous.length) return previous;
-      const known = new Set(serverCatalog.map((entry) => entry.project));
-      const next = previous.filter((entry) => !known.has(entry.project));
+      const known = new Set(serverCatalog.map((entry) => canonicalClientProject(entry.project, aliases)));
+      const next = previous.filter((entry) => !known.has(canonicalClientProject(entry.project, aliases)));
       return next.length === previous.length ? previous : next;
     });
-  }, [serverCatalog]);
+  }, [serverCatalog, aliases]);
 
   const crownedProjects = useMemo(() => {
     const next = new Set(serverCrowned);
@@ -150,6 +164,7 @@ export function useProjectCuration(
       projectRoot: typeof record.root === "string" ? record.root : undefined,
       smt: typeof record.createdAt === "number" ? record.createdAt : Math.floor(Date.now() / 1000),
       conversations: 0,
+      registered: true,
     };
     setCreatedCatalog((previous) => [
       ...previous.filter((existing) => existing.project !== entry.project),

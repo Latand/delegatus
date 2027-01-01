@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { Archive, GitBranch, Trash2 } from "@/components/icons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { cachedProjectName } from "@/lib/client/projectNameCache";
 import { projectLabel } from "@/lib/displayNames";
+import { requestFilesRefresh, notifyProjectRemoval } from "@/lib/filesEvents";
 import { useLocale } from "@/lib/i18n";
 import { refusalText, type ProjectActionResult } from "./projectActions/rights";
 import { isDeletableProjectTranscript } from "@/lib/scanner/deleteSafety";
@@ -26,37 +27,95 @@ function gotoOverview() {
 
 type ProjectDeleteFetcher = (input: string, init?: RequestInit) => Promise<Response>;
 
-export async function loadProjectConversations(project: string, fetcher: ProjectDeleteFetcher = fetch): Promise<FileEntry[]> {
-  const items: FileEntry[] = [];
+interface DeletionPlan {
+  revision: string;
+  paths: string[];
+  retained: string[];
+}
+
+export async function loadProjectConversations(project: string, fetcher: ProjectDeleteFetcher = fetch): Promise<DeletionPlan> {
+  const plan: DeletionPlan = { paths: [], retained: [], revision: "" };
   const cursors = new Set<string>();
   let cursor: string | null = null;
   do {
-    const params = new URLSearchParams({ project, limit: "100" });
+    const params = new URLSearchParams({ project, limit: "100", deletion: "1" });
     if (cursor) params.set("cursor", cursor);
     const response = await fetcher(`/api/conversations?${params}`);
     if (!response.ok) throw new Error(`conversation catalog request failed: ${response.status}`);
-    const page = await response.json() as { items?: FileEntry[]; nextCursor?: string | null };
+    const page = await response.json() as { revision?: string; items?: FileEntry[]; nextCursor?: string | null };
+    if (!cursor) {
+      if (!page.revision || typeof page.revision !== "string") throw new Error("missing deletion revision");
+      plan.revision = page.revision;
+    }
     if (!Array.isArray(page.items)) throw new Error("conversation catalog response is invalid");
-    items.push(...page.items.filter(isDeletableProjectTranscript));
+    for (const item of page.items) {
+      if (!item.path) throw new Error("conversation path is missing");
+      (isDeletableProjectTranscript(item) ? plan.paths : plan.retained).push(item.path);
+    }
     cursor = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : null;
     if (cursor && cursors.has(cursor)) throw new Error("conversation catalog cursor repeated");
     if (cursor) cursors.add(cursor);
   } while (cursor);
-  return items;
+  return plan;
 }
 
-export async function deleteProjectFiles(project: string, files: readonly FileEntry[], fetcher: ProjectDeleteFetcher = fetch): Promise<number> {
+export async function deleteProjectFiles(project: string, { paths, retained, revision }: DeletionPlan, fetcher: ProjectDeleteFetcher = fetch): Promise<ProjectActionResult> {
   try {
     const response = await fetcher("/api/log/project-delete", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ project, paths: files.map((file) => file.path) }),
+      body: JSON.stringify({ project, paths, revision, ...(retained.length ? { retained } : {}) }),
     });
-    const result = await response.json() as { ok?: boolean };
-    return response.ok && result.ok ? 0 : files.length;
+    const result = await response.json() as { ok?: boolean; code?: string; projects?: string[] };
+    if (!response.ok || !result.ok) return { ok: false, code: result.code ?? null };
+    notifyProjectRemoval(result.projects ?? [project]);
+    requestFilesRefresh();
+    return { ok: true };
   } catch {
-    return files.length;
+    return { ok: false, code: null };
   }
+}
+
+type DeleteRead = { state: "reading" } | { state: "failed" } | { state: "answered"; plan: DeletionPlan };
+
+/** One proposal per opening. Back, retry and a different project invalidate a late read. */
+export function useProjectDeletion(project: string, name: string, hasWork = false, registered = false) {
+  const { t } = useLocale();
+  const [read, setRead] = useState<DeleteRead | null>(null);
+  const plan = read?.state === "answered" ? read.plan : null;
+  const count = plan?.paths.length ?? 0;
+  const native = Boolean(plan?.retained.length);
+  const stays = native || hasWork;
+  const prepare = () => {
+    const request: DeleteRead = { state: "reading" };
+    setRead(request);
+    loadProjectConversations(project).then(
+      plan => setRead(current => current === request ? { state: "answered", plan } : current),
+      () => setRead(current => current === request ? { state: "failed" } : current),
+    );
+  };
+  const remove = async () => {
+    if (!plan) return t("trash.projectLoadFailed");
+    const result = await deleteProjectFiles(project, plan);
+    if (result.ok) return null;
+    if (result.code === "PROJECT_SEAT") return t("trash.projectSeat");
+    if (result.code === "PROJECT_CHANGED") return t("trash.projectChanged");
+    if (result.code === "PROJECT_ACTIVE") return t("rail.row.working");
+    return t("trash.projectDeleteFailed");
+  };
+  const body = [
+    count ? t("rail.row.deleteBody", { count }) : "",
+    native ? t("trash.keepSessions") : hasWork ? t("trash.keepWork") : "",
+    t("trash.folderStays"),
+  ].filter(Boolean).join(" ");
+  return {
+    prepare, remove, reset: () => setRead(null), open: Boolean(read), plan,
+    retry: read?.state === "failed", counting: read?.state === "reading",
+    canDelete: Boolean(plan && (count || !stays || registered)),
+    title: !plan ? t("trash.deleteProject") : !stays ? t("rail.row.deleteTitle", { name })
+      : count ? t("trash.eraseTitle", { name }) : registered ? t("trash.forgetTitle", { name }) : name,
+    body,
+  };
 }
 
 /**
@@ -209,96 +268,50 @@ export function ArchiveProjectButton({
   );
 }
 
-/**
- * Deletes every transcript of a quiet project from disk in one confirmed
- * action. Shown only while nothing in the project runs; the API additionally
- * refuses any entry whose process is still alive.
- */
-export function DeleteProjectButton({ project, files, available, rowClassName }: {
+/** The project header keeps the same confirmation inside its menu. */
+export function DeleteProjectButton({ project, name, files, available, rowClassName, hasWork, registered }: {
   project: string;
+  name: string;
   files: FileEntry[];
   available: boolean;
-  /** Drawn as a danger row of the bar's ⋯ menu (#1801); the confirm opens in place. */
   rowClassName: string;
+  hasWork: boolean;
+  registered?: boolean;
 }) {
   const { t } = useLocale();
-  const isMobile = useIsMobile();
-  const [confirming, setConfirming] = useState(false);
+  const deletion = useProjectDeletion(project, name, hasWork, registered);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [targets, setTargets] = useState<FileEntry[] | null>(null);
-
-  useEffect(() => {
-    if (!confirming) return;
-    const timer = window.setTimeout(() => setConfirming(false), 6_000);
-    return () => window.clearTimeout(timer);
-  }, [confirming]);
-
-  if (!available || files.some((file) => file.proc === "running" || file.activity === "live")) return null;
-
-  const prepare = async () => {
+  const [error, setError] = useState<string | null>(null);
+  if (!available || files.some(file => file.proc === "running" || file.activity === "live")) return null;
+  if (!deletion.open) return (
+    <button type="button" className={`${rowClassName} text-danger`} data-project-delete="" onClick={deletion.prepare}>
+      <Trash2 className="h-[15px] w-[15px]" aria-hidden /> {t("trash.deleteProject")}
+    </button>
+  );
+  const remove = async () => {
+    const location = window.location.hash;
     setBusy(true);
-    setError("");
-    try {
-      const complete = await loadProjectConversations(project);
-      if (!complete.length) throw new Error("project catalog is empty");
-      setTargets(complete);
-      setConfirming(true);
-    } catch {
-      setError(t("trash.projectLoadFailed"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const removeAll = async () => {
-    if (!targets) return;
-    setBusy(true);
-    setError("");
-    const failed = await deleteProjectFiles(project, targets);
+    setError(null);
+    const refusal = await deletion.remove();
     setBusy(false);
-    setConfirming(false);
-    if (failed) {
-      setError(t("trash.notDeleted", { failed, total: targets.length }));
-      return;
-    }
-    gotoOverview();
+    if (refusal) setError(refusal);
+    else if (location === window.location.hash) gotoOverview();
   };
-
-  if (confirming) {
-    return (
-      <span className="inline-flex shrink-0 flex-wrap items-center gap-1 rounded-[10px] border border-danger/30 bg-danger-soft px-1.5 py-0.5 text-[11px]">
-        <span className="px-0.5 font-semibold text-danger">
-          {t("trash.confirmDelete", { count: targets?.length ?? 0 })}
-        </span>
-        <button
-          type="button"
-          className={`inline-flex items-center rounded-lg bg-danger font-bold text-white disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/50 ${
-            isMobile ? "min-h-11 px-3" : "px-2 py-0.5"
-          }`}
-          disabled={busy}
-          onClick={removeAll}
-        >
-          {busy ? t("trash.deleting") : t("trash.confirmYes")}
-        </button>
-        <button
-          type="button"
-          className={`inline-flex items-center rounded-lg border border-border bg-card font-semibold text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
-            isMobile ? "min-h-11 px-3" : "px-2 py-0.5"
-          }`}
-          onClick={() => { setConfirming(false); setTargets(null); }}
-        >
-          {t("common.cancel")}
-        </button>
-      </span>
-    );
-  }
   return (
-    <>
-      <button type="button" className={`${rowClassName} text-danger`} data-project-delete="" disabled={busy} onClick={() => void prepare()}>
-        <Trash2 className="h-[15px] w-[15px]" aria-hidden /> {busy ? "…" : t("trash.deleteProject")}
-      </button>
-      {error ? <span className="px-2 text-[11px] font-semibold text-danger">{error}</span> : null}
-    </>
+    <div className="flex flex-col gap-1.5 whitespace-normal px-2 py-1 text-[12px] leading-4">
+      <strong className="[overflow-wrap:anywhere]">{deletion.title}</strong>
+      {deletion.counting ? t("rail.row.counting") : deletion.plan ? deletion.body : null}
+      {deletion.retry || error ? <p role="alert" className="text-danger">{error ?? t("trash.projectLoadFailed")}</p> : null}
+      <div className="flex justify-end gap-2 font-semibold">
+        <button type="button" className="min-h-8 rounded-lg border border-border px-2" disabled={busy}
+          onClick={() => { deletion.reset(); setError(null); }}>{t("common.cancel")}</button>
+        {deletion.retry ? (
+          <button type="button" data-project-retry="" className="min-h-8 rounded-lg bg-brand px-2 text-on-brand" onClick={deletion.prepare}>{t("list.retry")}</button>
+        ) : (
+          <button type="button" data-row-menu-confirm="delete" className="min-h-8 rounded-lg bg-danger px-2 text-canvas disabled:opacity-60"
+            disabled={busy || !deletion.canDelete} onClick={remove}>{busy ? t("trash.deleting") : t("trash.confirmYes")}</button>
+        )}
+      </div>
+    </div>
   );
 }

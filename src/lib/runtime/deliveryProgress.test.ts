@@ -1265,3 +1265,29 @@ test.each([false, true])("a timed-out restoration resumes only its pinned genera
     expect(visits).toBe(replaced ? 259 : 256);
   } finally { timer.mockRestore(); presence.mockRestore(); store.close(); registry.close(); }
 });
+
+test("every progress reader rejects identity or terminal columns inconsistent with the record", () => {
+  const filename = path.join(root, "inconsistent.sqlite");
+  const now = () => Date.parse("2026-12-01T10:00:00Z");
+  const store = new DeliveryProgressStore(filename, now, noTimer);
+  const fields = ["operationId", "conversationId", "originalKey", "terminal"];
+  for (const id of fields) {
+    store.note(id, "conversation_fixture", { waitReason: "queued", originalKey: "typed" });
+    store.settle(id, "delivered", null);
+  }
+  store.close();
+  expect(readDeliveryProgress(fields, filename).size).toBe(fields.length);
+  const db = new Database(filename);
+  try {
+    for (const field of fields) {
+      db.run("UPDATE delivery_progress SET record_json = json_set(record_json, ?, ?) WHERE operation_id = ?",
+        ["$." + field, field === "terminal" ? null : "different", field]);
+    }
+  } finally { db.close(); }
+  expect(readDeliveryProgress(fields, filename).size).toBe(0);
+  const reopened = new DeliveryProgressStore(filename, now, noTimer);
+  try {
+    for (const id of fields) expect(reopened.getKeyed(id)).toBeNull();
+    for (const id of fields) expect(reopened.get(id)).toBeFalsy();
+  } finally { reopened.close(); }
+});

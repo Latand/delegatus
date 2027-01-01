@@ -57,23 +57,23 @@ export function installationKey(label: string): Buffer {
   return Buffer.from(hkdfSync("sha256", ensureSigningKey(), Buffer.alloc(0), `delegatus:${label}`, 32));
 }
 
-function signature(key: Buffer, expires: number): string {
+function signature(key: Buffer, expires: number, purpose = "solo-browser-session"): string {
   const scope = `${stateDir()}:${hashToken(process.env.LLV_TOKEN ?? "").toString("hex")}`;
-  return createHmac("sha256", key).update(`solo-browser-session:v1:${scope}:${expires}`).digest("base64url");
+  return createHmac("sha256", key).update(`${purpose}:v1:${scope}:${expires}`).digest("base64url");
 }
 
-export function soloBrowserSession(now = Date.now()): string {
+export function soloBrowserSession(now = Date.now(), purpose?: "link-owner"): string {
   const expires = now + LIFETIME_MS;
-  return `v1.${expires}.${signature(ensureSigningKey(), expires)}`;
+  return `v1.${expires}.${signature(ensureSigningKey(), expires, purpose)}`;
 }
 
-export function verifySoloBrowserSession(value: string | undefined, now = Date.now()): boolean {
+export function verifySoloBrowserSession(value: string | undefined, now = Date.now(), purpose?: "link-owner"): boolean {
   const match = /^v1\.(\d{1,16})\.([A-Za-z0-9_-]{43})$/.exec(value ?? "");
   if (!match) return false;
   const expires = Number(match[1]);
   if (!Number.isSafeInteger(expires) || expires <= now || expires > now + LIFETIME_MS) return false;
   try {
     const key = signingKey();
-    return !!key && tokensMatch(match[2]!, signature(key, expires));
+    return !!key && tokensMatch(match[2]!, signature(key, expires, purpose));
   } catch { return false; }
 }

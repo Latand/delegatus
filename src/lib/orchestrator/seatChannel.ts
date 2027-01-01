@@ -15,7 +15,7 @@ import { isInterruptedCodexContinuationId } from "@/lib/runtime/recoveryNotices"
 import type { StructuredMessageRequest, StructuredMessageResult } from "@/lib/runtime/structuredMessageDelivery";
 import { existingTeamStore } from "@/lib/team/store";
 import { admitConversationMember, settleMessageAuthor } from "@/lib/team/authorship";
-import { bindLegatusRelay, earlierRelayBindings, finishRelayPredecessor, finishRelayReservation, legatusSenderAllowed, relayBinding } from "@/lib/monitor/legatusRelay";
+import { bindLegatusRelay, earlierRelayBindings, finishRelayPredecessor, finishRelayReservation, legatusDispatchAllowed, legatusSenderAllowed, relayBinding } from "@/lib/monitor/legatusRelay";
 import { relaySeatRevocation } from "./seatStore";
 import { onLegatusRelayChange, onSeatChannelChange } from "./seatChannelSignal";
 
@@ -411,7 +411,10 @@ async function reconcileRevocation(revocation: OrchestratorRevocation, ports: Om
       if (!active(row) || row.toConversationId !== seat.conversationId) { complete = false; continue; }
       const text = `${seatRedirectNote(row.sentAt ?? row.at, row.revokedAt)}\n${row.payload!.text}`;
       const binding = sourceBinding;
-      const senderCanReach = () => !sender || !!binding && row.payload?.origin?.role === "legatus" && row.payload.origin.conversationId === sender
+      const linkedLegatus = row.payload?.origin?.linkedSeat?.project === "legatus";
+      const senderCanReach = () => linkedLegatus
+        ? legatusDispatchAllowed(row.toOperationId!, row.payload?.origin, seat.conversationId!, registry)
+        : !sender || !!binding && row.payload?.origin?.role === "legatus" && row.payload.origin.conversationId === sender
         && canonicalOrchestratorProject(binding.project) === canonicalOrchestratorProject(row.project) && legatusSenderAllowed(binding);
       if (!senderCanReach() || !admitRedirectMember(row)) {
         await save({ ...row, outcome: "dropped", reason: "The sender no longer has access to this project.", payload: undefined }, registry);
@@ -419,7 +422,7 @@ async function reconcileRevocation(revocation: OrchestratorRevocation, ports: Om
       }
       const guard = () => {
         if (!ports.ownsTraffic()) throw new Error("seat channel release no longer owns traffic");
-        if (sender && (!senderCanReach() || currentSeat(row.project)?.seatEpoch !== seat.seatEpoch))
+        if ((sender || linkedLegatus) && (!senderCanReach() || currentSeat(row.project)?.seatEpoch !== seat.seatEpoch))
           throw new Error("Legatus access or the recipient changed before redirection");
         if (!admitRedirectMember(row)) throw new Error("redirecting member is no longer active");
       };

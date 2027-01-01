@@ -6,6 +6,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { seatIdentityResolver } from "@/lib/bridge/seatIdentity";
 import { custodyForConversation, changeRunAsync, ownerRelayStoreDeadline, externalRelayFile, readLegatusHandoff, runHoldsConversation, type LegatusHandoffBinding, type PairedRelay, type RunLedger, type RelayStore, type RunRecord } from "./store";
@@ -78,7 +79,11 @@ export function ownerRunIsRequester(run: RunRecord, store: Pick<RelayStore, "rel
 export function ownerLateDeliveryAllowed(run: RunRecord): boolean {
   if (run.ownerTurn?.leaseLoss) return false;
   const store = readAuthorityStore();
-  return !!store && effectiveOwnerRunTier(run, store) === "owner";
+  if (!store || effectiveOwnerRunTier(run, store) !== "owner") return false;
+  const receipt = run.ownerTurn?.lateAnswer?.legatusReceipt;
+  if (!receipt) return true;
+  const relay = store.relays.find(item => item.id === run.relayId);
+  return !!relay && ownerLegatusCompletionAuthorized(relay, run.targetId, run.requestId, receipt, Infinity);
 }
 
 /** MCP reads only: no store creation, pruning or mutation during admission. */
@@ -333,6 +338,7 @@ export function ownerRelayHandoff(text: string, conversationId: string, project?
   const request = turn.request;
   if (!request || typeof request.text !== "string" || (request.requestText !== null && typeof request.requestText !== "string")) return { payload: null, requester };
   const entry = turn.entry;
+  if (entry?.tier === "requester" && entry.project === null) return { payload: null, requester: true };
   const forward = entry?.tier === "owner" ? turn.context?.forward : undefined;
   const context = forward ? forwardedMessagesText(forward.messages) : `Relay context:\n${text}`;
   const directive = entry?.tier === "requester"
@@ -374,7 +380,8 @@ function openFormWithdrawals(records: readonly OwnerPublication[]): string {
 export function ownerRelayTargetMatches(conversationId: string, project: string, recipient: string | null | undefined,
   requesterRequestId?: string): boolean {
   const run = liveOwnerRelayRun(conversationId);
-  if (!run?.ownerTurn || !entryAllowsProject(run.ownerTurn.entry, project)) return false;
+  // The generic HTTP project relay cannot bypass Legatus binding and receipts.
+  if (!run?.ownerTurn || isLegatusProject(canonicalOrchestratorProject(project)) || !entryAllowsProject(run.ownerTurn.entry, project)) return false;
   if (requesterRequestId !== undefined && (run.requestId !== requesterRequestId || run.ownerTurn.entry?.tier !== "requester")) return false;
   const report = run.ownerTurn?.bridgeReport;
   if (!report) return true;
@@ -542,7 +549,7 @@ function liveLegatusHandoff(binding: LegatusHandoffBinding) {
 export function ownerLegatusDispatchAuthorized(operationId: string, conversationId: string): boolean {
   try {
     const binding = readLegatusHandoff(operationId);
-    return !!binding && binding.conversationId === conversationId && Date.now() < binding.deadlineAt
+    return !!binding && binding.dispatch?.state !== "reserved" && binding.conversationId === conversationId && Date.now() < binding.deadlineAt
       && !!liveLegatusHandoff(binding);
   } catch { return false; }
 }
