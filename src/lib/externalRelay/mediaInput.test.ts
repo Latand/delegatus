@@ -317,7 +317,8 @@ test.each([false, true])("original download is authenticated, lease scoped and s
 });
 test.each([false, true])("PDF structure is validated and malformed originals removed (any-document=%s)", async enabled => {
   const valid = validPdf();
-  for (const [bytes, accepted] of [
+  const restorePdfWorker = runPdfWorkerUnscoped();
+  try { for (const [bytes, accepted] of [
     [valid, true],
     [Buffer.from("%PDF-1.7\n<script>hostile</script>\n%%EOF\n"), false],
     [valid.subarray(0, valid.length - 40), false],
@@ -338,7 +339,7 @@ test.each([false, true])("PDF structure is validated and malformed originals rem
         expect(await fs.readdir(f.directory)).toEqual([]);
       }
     } finally { await f.close(); }
-  }
+  } } finally { restorePdfWorker(); }
 });
 test.each([false, true])("JPEG and PNG content validation remains enforced (any-document=%s)", async enabled => {
   const sharp = (await import("sharp")).default;
