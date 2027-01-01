@@ -168,7 +168,12 @@ test("the complete README capture seed finishes in a fresh process and private s
     const { AgentRegistry } = await import("@/lib/agent/registry");
     const registry = new AgentRegistry(path.join(state, "agent-registry.json"), undefined, undefined, { resolveBackendIdentity: true });
     try {
-      expect(registry.conversationEntry({ conversationId: seat!.conversationId })).toMatchObject({ kind: "ready", path: seat!.path });
+      const entry = registry.conversationEntry({ conversationId: seat!.conversationId });
+      expect(entry).toMatchObject({ kind: "ready", path: seat!.path });
+      if (entry.kind !== "ready") throw new Error("Missing demo conversation");
+      const writer = registry.hostEntry({ engine: "claude", sessionId: entry.nativeId });
+      expect(writer?.artifactPath).toBe(seat!.path);
+      expect(writer?.structuredHost?.process?.pid).toBe(result.pid);
     } finally { registry.close(); }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

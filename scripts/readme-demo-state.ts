@@ -662,7 +662,21 @@ export async function seedDemoOrchestrator(layout: DemoLayout & { files: Record<
   const file = files[ORCHESTRATOR_CONVERSATION]!;
   // The seat opens by registry identity before the board lists its transcript.
   const { agentRegistry } = await import("@/lib/agent/registry");
-  const { id: conversationId } = agentRegistry().ensureConversation("claude", file.path, "default");
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
+  const registry = agentRegistry();
+  const { id: conversationId } = registry.ensureConversation("claude", file.path, "default");
+  // The incumbent read checks the registry for the writer. The capture process
+  // holds this transcript open for the entire time the demo Viewer is running.
+  registry.upsert({
+    key: { engine: "claude", sessionId: demoSessionId(ORCHESTRATOR_CONVERSATION) },
+    artifactPath: file.path, cwd: layout.dirs["harbor-api"], accountId: "default",
+    status: "idle", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null,
+    structuredHost: {
+      kind: "claude-broker", endpoint: "stdio:demo", process: captureProcessIdentity(process.pid),
+      eventCursor: 0, protocolVersion: null, writerClaimEpoch: 1, activeTurnRef: null,
+      pendingAttention: [], activeFlags: [],
+    },
+  });
   const designatedAt = iso(now - 51 * 60_000);
   const seat = {
     project,
