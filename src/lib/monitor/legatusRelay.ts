@@ -5,8 +5,9 @@ import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { statePath } from "@/lib/configDir";
-import { hasRequesterRelayCustody } from "@/lib/externalRelay/ownerAuthority";
-import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
+import { legatusConnection, linkedContext } from "@/lib/links/linked";
+import { hasRequesterRelayCustody, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
+import { currentLegatusSeat, legatusConversationPrincipal, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
 import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { initializeStateCollectionsAsync, sharedStateReadonlyDatabase, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
@@ -37,9 +38,25 @@ export function relayBinding(operation: string) {
   return reader()?.query<LegatusRelayBinding, [string]>("SELECT * FROM legatus_relay WHERE operation = ?").get(operation) ?? null;
 }
 
+/** A link spans the whole installation. Both the designation and an
+ * adopted conversation must be unrestricted, including at final admission. */
+export function mainLegatusSeat(conversationId: string | null) {
+  const seat = currentLegatusSeat(conversationId);
+  return conversationId && seat?.state === "active" && !seat.workspace
+    && !legatusConversationPrincipal(seat) && relayRunPrincipal(conversationId) === null ? seat : null;
+}
+
 export const LEGATUS_ACCESS_CHANGED = "legatus_seat_access_changed";
 
 export function legatusDispatchAllowed(operation: string, origin: MessageOrigin | undefined, recipient: string, registry?: AgentRegistry): boolean {
+  // The receiving install stamped this connection. The same check applies
+  // to held messages, journal retries and redirects after a rotation.
+  const linked = origin?.linkedSeat;
+  if (linked?.project === "legatus") {
+    return origin?.kind === "agent" && origin.role === "legatus" && !!mainLegatusSeat(recipient)
+      && linkedContext().links.some(link => link.install === linked.source?.installationId
+        && !!linked.connectionId && legatusConnection(link) === linked.connectionId);
+  }
   // A journal retry has its own id but inherits the original sender's grant.
   for (let depth = 0; operation.startsWith("retry_"); depth++) {
     if (depth >= 32) return false;

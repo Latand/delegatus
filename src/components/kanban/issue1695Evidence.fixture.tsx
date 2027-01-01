@@ -5081,7 +5081,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (answer) return answer;
   }
   const url = new URL(String(input), location.origin);
-  if (url.pathname === "/api/activity/year") return serverFetch(input, init);
+  if (url.pathname === "/api/activity/year" || url.href === "http://127.0.0.1:8898/api/ready") return serverFetch(input, init);
   if (CLOUD_PAIR && (url.pathname === "/api/logs" || url.pathname.endsWith("/transcript"))) return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")
     || ["/api/files", "/api/team", "/api/tasks", "/api/tasks/accepted-control-task"].includes(url.pathname))) return serverFetch(input, init);
@@ -5090,7 +5090,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     && ["/api/files", "/api/tasks", "/api/board/work-time", "/api/pipelines/summary-lane"].includes(url.pathname)) return serverFetch(input, init);
 
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
-  if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
+  if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/log/project-delete", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
   if (SCENARIO === "spend-credits" && url.pathname.startsWith("/api/accounts")) return serverFetch(input, init);
   if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
   if (SECRETS && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
@@ -6709,7 +6709,7 @@ if (SCENARIO === "accepted-creation") Object.assign(window, {
   refreshAcceptedEvidence: () => acceptedFilesCache.retryPipelineCreationRead?.(),
 });
 
-createRoot(document.getElementById("root")!).render(location.pathname === "/year" ? <YearDeck /> : SCENARIO === "link-authorize" ? <LinkAuthorize /> : SCENARIO === "account-row" ? <AccountRowScene /> : SCENARIO === "spend-credits" ? <SpendCreditsScene /> : SCENARIO === "retired-review" && new URLSearchParams(location.search).has("surface") ? <RetiredReviewScene /> : SCENARIO === "workspaces-team" ? <TeamPage initialTab={WORKSPACE_PARAMS.has("members") ? "members" : "workspaces"} initialCreate={WORKSPACE_PARAMS.has("create")} />
+createRoot(document.getElementById("root")!).render(location.pathname === "/year" ? <YearDeck /> : SCENARIO === "link-authorize" || location.pathname === "/links/authorize" ? <LinkAuthorize /> : SCENARIO === "account-row" ? <AccountRowScene /> : SCENARIO === "spend-credits" ? <SpendCreditsScene /> : SCENARIO === "retired-review" && new URLSearchParams(location.search).has("surface") ? <RetiredReviewScene /> : SCENARIO === "workspaces-team" ? <TeamPage initialTab={WORKSPACE_PARAMS.has("members") ? "members" : "workspaces"} initialCreate={WORKSPACE_PARAMS.has("create")} />
   : SCENARIO === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   /* `attach`: the draft is created and attaching its issue fails, so the picker keeps it with the reason. */
   : PIPELINE_LINK ? <PipelineTemplatePicker repoDir="/project" onCreate={async () => (PIPELINE_LINK === "attach" ? { pipeline: linkDraft, warning: "the pipeline store is busy; retry" } : {})} onCreated={() => {}} onClose={() => {}} />

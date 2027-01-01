@@ -1074,3 +1074,32 @@ test("`/` and `u` keep their meaning on the Viewer's controls the bar brought in
     dom.removeEventListener("keydown", viewer as never);
   }
 });
+
+test("the header retries a failed read and confirms an empty project", async () => {
+  const previous = globalThis.fetch;
+  let reads = 0;
+  let body: unknown;
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).startsWith("/api/conversations?")) return ++reads === 1
+      ? new Response(null, { status: 503 }) : Response.json({ revision: "seen", items: [], nextCursor: null });
+    if (String(input) === "/api/log/project-delete") {
+      body = JSON.parse(String(init?.body));
+      return Response.json({ ok: true, deleted: 0 });
+    }
+    return previous(input, init);
+  }) as typeof fetch;
+  try {
+    const host = mount([]);
+    await settle();
+    const menu = openMore(host);
+    click(menu.querySelector("[data-project-delete]"));
+    await settle();
+    expect(text(menu)).toContain(en["trash.projectLoadFailed"]);
+    click(menu.querySelector("[data-project-retry]"));
+    await settle();
+    expect(text(menu)).not.toContain(en["trash.projectLoadFailed"]);
+    click(menu.querySelector("[data-row-menu-confirm='delete']"));
+    await settle();
+    expect(body).toEqual({ project: PROJECT, revision: "seen", paths: [] });
+  } finally { globalThis.fetch = previous; }
+});

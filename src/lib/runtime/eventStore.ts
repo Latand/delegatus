@@ -288,9 +288,11 @@ function startSync(filename: string, queue: LedgerSync): void {
         const { dev, ino, size } = batch.file;
         if (current.dev !== dev || current.ino !== ino || current.size < size
           || onPath.dev !== dev || onPath.ino !== ino || onPath.size < size) {
-          throw new Error("runtime event ledger changed during sync");
+          error = new Error("runtime event ledger changed during sync");
         }
-      } catch (cause) { error = cause; }
+      } catch (cause) {
+        error = new Error("runtime event ledger could not be verified during sync", { cause });
+      }
     }
     try { fs.closeSync(batch.fd); } catch (closeError) { error ??= closeError; }
     if (error) fail(error);

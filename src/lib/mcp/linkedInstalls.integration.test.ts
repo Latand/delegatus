@@ -17,6 +17,7 @@ const original = { ...process.env }, root = createGateSandbox();
 Object.assign(process.env, isolatedEnvironment(root, checkEnvironment(original)), { LLV_TOKEN: "key" });
 delete process.env.LLV_SPAWN_CAPABILITY;
 const { POST: mcpPOST } = await import("@/app/api/mcp/route");
+const { POST: connect } = await import("@/app/api/links/connect/route");
 const { POST: linkPOST } = await import("@/app/api/links/agent/route");
 const peerRoute = await import("@/app/api/peer/v1/[...path]/route");
 const selfCheck = await import("@/app/api/peer/v1/self-check/route");
@@ -128,10 +129,28 @@ test("a seat checks the address, proposes the link, the operator allows it here 
   expect(await call(seat, "link_check_address", {})).toMatchObject({ check: "ok", canAcceptLinks: true });
 
   expect(await call(seat, "link_propose", { clientRequestId: "foreign-project", address: work, project: `repo-${"f".repeat(32)}` })).toMatchObject({ ok: false, code: "not_permitted" });
-  const proposed = await call(seat, "link_propose", { clientRequestId: "propose", address: work, project }) as { proposal: { id: string; status: string; reviewId: string; match: string; confirmUrl?: string } };
-  expect(proposed).toMatchObject({ ok: true, proposal: { status: "waiting" } });
+  const prepare = { preview: true, name: "Server", address: "https://board.example.test" };
+  expect(await call(worker, "link_propose", { ...prepare, clientRequestId: "worker-preview" })).toMatchObject({ ok: false, code: "not_permitted" });
+  const reply = await call(seat, "link_propose", { ...prepare, clientRequestId: "preview" });
+  expect(reply).toMatchObject({ ok: true, linkPreview: expect.any(String) });
+  expect(JSON.stringify(reply)).not.toMatch(/verifier|confirmUrl|challenge/);
+  expect(await call(seat, "link_propose", { preview: true, acceptHere: true, clientRequestId: "accept" })).toMatchObject({ ok: true, linkPreview: expect.any(String) });
+  expect(readProposals()).toEqual([]);
+  const prepared = await call(seat, "link_propose", { clientRequestId: "propose", address: work, project }) as { linkPreview: string };
+  expect(prepared.linkPreview).toBeString();
+  expect(readProposals()).toEqual([]);
+  const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
+  const ownerCookie = "llv_auth=key; llv_link_owner=" + soloBrowserSession(Date.now(), "link-owner");
+  const press = (body: object) => connect(new NextRequest(new URL("/api/links/connect", listener.url), { method: "POST",
+    headers: { host: listener.url.host, cookie: ownerCookie, "sec-fetch-site": "same-origin" }, body: JSON.stringify(body) }));
+  const shown = await press({ action: "preview", ticket: prepared.linkPreview, conversation: seatId });
+  expect(shown.status).toBe(200);
+  const started = await press({ action: "allow", id: (await shown.json()).preview.id });
+  expect(started.status).toBe(200);
+  const proposed = await started.json() as { proposal: { id: string; status: string; reviewId: string; match: string; confirmUrl?: string } };
+  expect(proposed).toMatchObject({ proposal: { status: "waiting" } });
   // Neither the confirmation address nor a code reaches the agent.
-  expect(proposed.proposal.confirmUrl).toBeUndefined();
+  expect(JSON.stringify(prepared)).not.toContain("confirmUrl");
   expect(JSON.stringify(proposed)).not.toMatch(CODE);
   const form = findSeatRound(proposed.proposal.reviewId)!;
   expect(form.questions).toHaveLength(1);
@@ -147,8 +166,10 @@ test("a seat checks the address, proposes the link, the operator allows it here 
 
   // The operator's press, on the accepting install's page.
   const request = new URL(confirmUrl).searchParams.get("request")!;
-  const pressed = await fetch(`${work}/api/links/authorize`, { method: "POST", headers: { cookie: "llv_auth=key", "sec-fetch-site": "same-origin", "content-type": "application/json" },
-    body: JSON.stringify({ request, decision: "link", share: [project] }) });
+  const { review } = await fetch(work + "/api/links/authorize?request=" + request, {
+    headers: { cookie: installs.ownerCookie(work), "sec-fetch-site": "same-origin" } }).then(r => r.json());
+  const pressed = await fetch(`${work}/api/links/authorize`, { method: "POST", headers: { cookie: installs.ownerCookie(work), "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    body: JSON.stringify({ request, review, decision: "link", share: [project] }) });
   expect([pressed.status, (await pressed.json() as { state: string }).state]).toEqual([200, "approved"]);
   // This install has no link record of that address, so it waits for the answer here.
   await pollLinkProposals();
@@ -179,6 +200,19 @@ test("a seat checks the address, proposes the link, the operator allows it here 
   expect(await call(seat, "link_share_project", { clientRequestId: "team-share" })).toMatchObject({ ok: false, code: "owner_shares" });
   expect(sharedProjects()).toEqual([]);
   expect(await call(seat, "link_check_address", {})).toMatchObject({ ok: true, check: "ok" });
+  const { mintSession } = await import("@/lib/team/sessions");
+  const { teamPerimeter } = await import("@/lib/team/gate");
+  const { safeNextPath } = await import("@/lib/team/contract");
+  const { POST: approve } = await import("@/app/api/links/authorize/route");
+  const next = "/links/authorize?request=" + request;
+  const redirect = teamPerimeter(new NextRequest(new URL(next, listener.url), { headers: { accept: "text/html" } }));
+  if (!redirect || redirect === "admit") throw Error("missing sign-in redirect");
+  expect(safeNextPath(new URL(redirect.headers.get("location")!).searchParams.get("next"))).toBe(next);
+  const memberSession = mintSession(store, memberId, "invite", { surface: "desktop", browser: "chrome" });
+  for (const route of [approve, connect]) for (const cookie of ["llv_auth=key", "llv_member=" + memberSession.value]) {
+    const refused = await route(new NextRequest(listener.url, { method: "POST", headers: { host: listener.url.host, cookie }, body: "{}" }));
+    expect(refused.status).toBe(403);
+  }
   const directedId = "conversation_fixture_member_agent" as const;
   const directed = capability(directedId, { memberId, workspaceId });
   // Even named as the operator's own session, it holds only that member's project reach.

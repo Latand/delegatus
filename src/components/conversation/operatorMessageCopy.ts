@@ -3,6 +3,7 @@ import type { OperatorMessageState } from "@/lib/runtime/operatorMessageState";
 
 const copy = {
   en: {
+    redirected: "Passed to the new orchestrator",
     accepted: "Accepted", confirmed: "Delivered", lost: "Not delivered", unknown: "Delivery unconfirmed",
     "recovering-host": "Waiting for the agent to restart",
     "awaiting-turn": "Waiting for the current turn to finish",
@@ -11,10 +12,12 @@ const copy = {
     "claude-input": "Claude consumed this input",
     "claude-transcript": "Recorded in the Claude transcript",
     "codex-rollout": "Recorded in the Codex transcript",
+    "delivery-progress": "Delivery recorded by the runtime",
     "codex-queue": "Codex recorded this queued input",
     rejected: "Rejected before dispatch", "journal-fence": "Stopped before execution", "reservation-fence": "Stopped before dispatch",
   },
   uk: {
+    redirected: "Передано новому оркестратору",
     accepted: "Прийнято", confirmed: "Доставлено", lost: "Не доставлено", unknown: "Доставку не підтверджено",
     "recovering-host": "Очікує перезапуску агента",
     "awaiting-turn": "Очікує завершення поточного ходу",
@@ -23,6 +26,7 @@ const copy = {
     "claude-input": "Claude отримав це повідомлення",
     "claude-transcript": "Записано в історії Claude",
     "codex-rollout": "Записано в історії Codex",
+    "delivery-progress": "Доставку підтверджено в журналі",
     "codex-queue": "Codex отримав це повідомлення з черги",
     rejected: "Відхилено до відправлення", "journal-fence": "Зупинено до виконання", "reservation-fence": "Зупинено до відправлення",
   },
@@ -34,5 +38,5 @@ export function operatorMessageCopy(locale: Locale, status: OperatorMessageState
   const detail = "proof" in status ? labels[status.proof]
     : wait === "awaiting-orchestrator" ? translate(locale, "delivery.wait.awaiting-orchestrator")
     : wait ? labels[wait] : "";
-  return { label: labels[status.state], detail };
+  return { label: labels[status.state], detail, redirect: status.state === "confirmed" && status.redirected ? labels.redirected : undefined };
 }
