@@ -32,6 +32,7 @@ export const DISK_CLEANER_COOLDOWN_MS = 15 * 60_000;
 const UNCHANGED_RETRY_MS = 60 * 60_000;
 const PASS_BUDGET_MS = 20 * 60_000;
 const EVIDENCE_SLICES = 16;
+const EVIDENCE_BUDGET_MS = PASS_BUDGET_MS / 3;
 const DEFERRED_RETRY_MS = 30_000;
 /** Scratch pages in a row that removed nothing before the walk pauses. Most
  * roots on a busy machine are held, and proving that costs the same as proving
@@ -204,7 +205,8 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         const retained = fingerprint && uncertain === 0 && journal.journalIssues.length === 0 && removedCount === 0
           ? { fingerprint, stamp: retainedStamp(kept), retryAt: at + (unchanged ? UNCHANGED_RETRY_MS : DISK_CLEANER_COOLDOWN_MS) }
           : undefined;
-        const result = { ...run, incomplete, finished: { removed, removedCount, uncertain, ...diagnostics, incomplete, kept, at, after: readSpace(true), retained,
+        const budgetStops = (run.activeMs ?? 0) >= PASS_BUDGET_MS ? (run.budgetStops ?? 0) + 1 : 0;
+        const result = { ...run, budgetStops, incomplete, finished: { removed, removedCount, uncertain, ...diagnostics, incomplete, kept, at, after: readSpace(true), retained,
           ...(ownersUnreadable ? { ownersUnreadable: true as const } : {}),
           pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) } };
         writeJsonDurably(file, result);
@@ -242,6 +244,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         ? { ...pass, deferredAt: undefined, yieldedAt: undefined, before, pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) }
         : { id: randomUUID(), project, mode: mode!, episode: pressure.episode, startedAt: now(), before,
           scratchScope: "installation",
+          budgetStops: pass?.project === project && pass.mode === mode ? pass.budgetStops ?? 0 : 0,
           // A pass that ended before the last scratch page hands its place on,
           // so every page gets its turn across capped passes.
           scratchCursor: pass?.project === project && pass.mode === mode ? pass.scratchCursor ?? "" : "",
@@ -336,10 +339,14 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         if (slice) { run.phase = "evidence"; writeJsonDurably(file, run); }
       }
       let evidenceMore = run.phase === "evidence";
-      for (let page = run.evidenceSlices ?? 0; page < EVIDENCE_SLICES && evidenceMore && mayContinue(); page++) {
+      // Keep a bounded turn for scratch. A productive evidence walk can
+      // span many discovery pages, especially while deleting its own entries.
+      let evidenceLimit = Math.max(run.evidenceSlices ?? 0, EVIDENCE_SLICES);
+      for (let page = run.evidenceSlices ?? 0; page < evidenceLimit && evidenceMore && mayContinue(); page++) {
         const slice = await attempt("evidence retention", () => ports.sweep({ id: run.id, class: "evidence" }), "evidence");
         if (slice) {
           run.evidenceSlices = page + 1;
+          if (slice.advanced && walkedMs < EVIDENCE_BUDGET_MS && page < 512) evidenceLimit = Math.max(evidenceLimit, page + 2);
           if (slice.deferred) incomplete = true;
           if (!slice.more) { run.phase = "scratch"; evidenceMore = false; }
           writeJsonDurably(file, run);

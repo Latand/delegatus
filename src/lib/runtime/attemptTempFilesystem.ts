@@ -1,3 +1,4 @@
+import type { PublishedCopy } from "./attemptPublishedCopy";
 import { removeDarwinScratch } from "./attemptDarwinRemoval";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow } from "./attemptTempDeadline";
 import { removeTreeWithinAttemptBudget, restoreAttemptTempClaim } from "./attemptTempRemoval";
@@ -10,7 +11,7 @@ import { measureTempBytes, processPathWithinLimits, resolvePhysicalPath, type Pr
 import { reportMediaIndex } from "@/lib/reportMedia/lookup";
 import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
-import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
+import { attemptPathWatches, watchCheckout, type CheckoutQueue, type AttemptMutationWatch } from "./attemptMutationFence";
 import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 
@@ -450,7 +451,33 @@ export class RepositoryLinkInventory {
   private readonly deadline: number;
   readonly walks: string[] = [];
   private readonly freshMs: number;
-  constructor(private readonly options: { verifyPrivateBoundaries?: boolean; now?: () => number; budgetMs?: number; freshMs?: number; retained?: RetainedCheckoutReads; validationReuseMs?: number; walkMs?: number; trustFreshReads?: boolean; progress?: CheckoutLinkProgress } = {}) {
+  private readonly watched = new Map<RepositoryLinkRead, { queue: CheckoutQueue; internal: boolean }>();
+  get queues() { return [...this.watched.values()].map(row => row.queue); }
+  close() {
+    for (const queue of this.queues) queue.close();
+    this.watched.clear();
+  }
+  private drop(read?: RepositoryLinkRead) {
+    if (!read) return;
+    this.watched.get(read)?.queue.close();
+    this.watched.delete(read);
+  }
+  // One bounded group per Cleaner selection. Bind every real directory
+  // before validating the listings. Outside aliases still resolve afresh.
+  private share(repository: string, read: RepositoryLinkRead, lexical: string[]) {
+    const dirs = read.directories;
+    if (!this.options.shareWatches || process.platform !== "linux" || this.watched.size >= 32 || !dirs?.length
+      || dirs.length > 131072 || dirs.some(dir => dir.inaccessible || dir.mount) || fs.realpathSync(repository) !== repository) return;
+    const names = new Set(dirs.map(row => row.path));
+    const queue = watchCheckout([...names], checkAttemptTempDeadline);
+    if (!queue) return;
+    try {
+      if (this.directoriesUnchanged(dirs) && queue.current()) {
+        this.watched.set(read, { queue, internal: lexical.every(target => names.has(target)) });
+      }
+    } finally { if (!this.watched.has(read)) queue.close(); }
+  }
+  constructor(private readonly options: { shareWatches?: boolean; verifyPrivateBoundaries?: boolean; now?: () => number; budgetMs?: number; freshMs?: number; retained?: RetainedCheckoutReads; validationReuseMs?: number; walkMs?: number; trustFreshReads?: boolean; progress?: CheckoutLinkProgress } = {}) {
     this.deadline = this.now() + attemptTempRemaining(options.budgetMs ?? 30_000);
     this.freshMs = options.freshMs ?? (options.retained ? RETAINED_CHECKOUT_READ_MAX_AGE_MS : 10_000);
     // A checkout that stopped being a consumer is never asked for again.
@@ -480,6 +507,12 @@ export class RepositoryLinkInventory {
   /** Validates a completed read and records when it last held. */
   private readUnchanged(read: RepositoryLinkRead, reuse: boolean) {
     if (!read.directories) return false;
+    const shared = this.watched.get(read);
+    if (shared) {
+      const root = read.directories[0]!;
+      return shared.queue.current() && directoryVersionHolds(root, fs.lstatSync(root.path, { throwIfNoEntry: false }))
+        && fs.realpathSync(root.path) === root.path;
+    }
     // A caller that only needs links that already existed (a root idle for a
     // day cannot gain a legitimate new one) accepts a read for as long as it
     // is fresh, instead of repeating the walk of a checkout that keeps changing.
@@ -560,7 +593,7 @@ export class RepositoryLinkInventory {
       const lexical = this.lexicalTargets.get(read);
       if (!lexical) return false;
       try {
-        if (!sameStrings(read.physicalTargets, observedTargets(lexical))) return false;
+        if (!this.watched.get(read)?.internal && !sameStrings(read.physicalTargets, observedTargets(lexical))) return false;
       } catch { return false; }
     }
     for (const [cwd, observed] of this.repositoriesOf) {
@@ -582,15 +615,19 @@ export class RepositoryLinkInventory {
    * negative checkout discoveries, whose missing .git can become present. */
   mutationDirectories(): AttemptMutationWatch[] {
     const paths: AttemptMutationWatch[] = [];
-    for (const read of this.reads.values()) {
-      for (const directory of read.directories ?? []) {
+    for (const [repository, read] of this.reads) {
+      if (this.released(repository)) continue;
+      const shared = this.watched.get(read);
+      if (shared) paths.push(...attemptPathWatches([repository], false));
+      if (!shared) for (const directory of read.directories ?? []) {
         // Its readable parent observes replacement and attribute changes.
         if (!directory.inaccessible) paths.push({ directory: directory.path, content: false });
       }
-      paths.push(...attemptPathWatches([...(this.lexicalTargets.get(read) ?? []), ...(read.physicalTargets ?? [])]));
+      if (!shared?.internal) paths.push(...attemptPathWatches([...(this.lexicalTargets.get(read) ?? []), ...(read.physicalTargets ?? [])], false));
     }
     for (const [cwd, observed] of this.repositoriesOf) {
-      paths.push(...attemptPathWatches([cwd]));
+      if (this.abandoned(cwd)) continue;
+      paths.push(...attemptPathWatches([cwd], false));
       for (let current = cwd;; current = path.dirname(current)) {
         paths.push({ directory: current, entries: [".git"] });
         if (current === observed.repository || current === path.dirname(current)) break;
@@ -647,6 +684,14 @@ export class RepositoryLinkInventory {
     const current = new Set(cwds);
     for (const cwd of this.repositoriesOf.keys()) if (!current.has(cwd)) this.repositoriesOf.delete(cwd);
     for (const cwd of this.holders.keys()) if (!current.has(cwd)) this.holders.delete(cwd);
+    // A vanished process-only checkout is no longer a consumer. Direct
+    // dependencies (including paused lanes) have independent authority.
+    const active = new Set([...this.repositoriesOf.values()].map(row => row.repository));
+    for (const repo of this.reads.keys()) if (!this.direct.has(repo) && !active.has(repo)) {
+      this.drop(this.reads.get(repo));
+      this.reads.delete(repo);
+      this.boundaries.delete(repo);
+    }
   }
   /** The nearest enclosing checkout of a process cwd, held by `pids` in the scan. */
   repositoryOf(cwd: string, pids: readonly (number | null)[] = []): string | null {
@@ -673,6 +718,7 @@ export class RepositoryLinkInventory {
     checkAttemptTempDeadline();
     if (!discovered) {
       if (this.boundaries.has(repository)) {
+        this.drop(this.reads.get(repository));
         this.reads.delete(repository);
         this.boundaries.delete(repository);
       }
@@ -688,11 +734,13 @@ export class RepositoryLinkInventory {
       // A caller that trusts fresh reads also trusts the destinations it
       // already resolved, so a root costs a comparison, not tens of thousands
       // of path resolutions.
-      if (this.options.trustFreshReads && cached.physicalTargets) return cached.physicalTargets;
+      if (!cached.physicalTargets) this.share(repository, cached, lexical);
+      if ((this.options.trustFreshReads || this.watched.get(cached)?.internal) && cached.physicalTargets) return cached.physicalTargets;
       const physical = observedTargets(lexical);
       cached.physicalTargets = physical;
       return physical;
     }
+    this.drop(cached);
     this.options.retained?.delete(repository);
     const remaining = attemptTempRemaining(this.deadline - now);
     if (remaining <= 0) return Promise.reject(new AttemptTempBudgetDeferred());
@@ -722,6 +770,7 @@ export class RepositoryLinkInventory {
     }, () => undefined);
     this.walks.push(repository);
     const lexical = await observed;
+    this.share(repository, read, lexical);
     const physical = observedTargets(lexical);
     read.physicalTargets = physical;
     return physical;
@@ -802,7 +851,17 @@ function managedServiceProcess(proc: ProcessScan["processes"][number], procRoot:
 
 /** Any other unreadable process may hold the root through a cwd or file. */
 export function attemptProcessScanComplete(scan: ProcessScan, procRoot = "/proc"): boolean {
-  return !scan.unverified && scan.processes.every(proc => proc.uninspectable === undefined || managedServiceProcess(proc, procRoot));
+  return !scan.unverified && scan.processes.every(proc => {
+    if (proc.uninspectable === undefined || managedServiceProcess(proc, procRoot)) return true;
+    // A process can exit between reading its namespace and its descriptors.
+    // Require a genuine proc observation and positive absence in that same
+    // readable procfs. A permission failure or PID reuse still holds.
+    if (process.platform !== "linux" || !proc.namespace || !Number.isSafeInteger(proc.pid) || proc.pid <= 0
+      || proc.procDirectory !== path.join(procRoot, String(proc.pid))) return false;
+    try {
+      return !!fs.statSync(path.join(procRoot, "self", "ns", "mnt")) && !fs.lstatSync(proc.procDirectory, { throwIfNoEntry: false });
+    } catch { return false; }
+  });
 }
 
 /** Idle processes can still depend on a symlink in their checkout. Resolve
@@ -1277,7 +1336,7 @@ export async function inspectAttemptTree(directory: string, original = directory
   return await attemptTreeHold(directory, original, settings) === null;
 }
 
-export async function attemptTreeHold(directory: string, original = directory, settings: NamespaceBudget = {}) {
+export async function attemptTreeHold(directory: string, original = directory, settings: NamespaceBudget & { published?: PublishedCopy } = {}) {
   const markerCode = (file: string) => path.basename(file) === ".delegatus-keep" ? "keep_marker" : "git_boundary";
   if (process.platform === "win32") {
     const pending = [directory]; let found = 0;
@@ -1297,7 +1356,9 @@ export async function attemptTreeHold(directory: string, original = directory, s
   try {
     const found = (await run("find", [directory, "-xdev", ...markers, "-print0"], Math.max(1, Math.min(15_000, Math.floor(attemptTempRemaining(until - performance.now())))))).stdout.split("\0").filter(Boolean);
     if (found.length > MARKER_LIMIT) return "protection_marker_limit";
-    const held = found.find(file => markerHolds(file, directory, original));
+    const copy = settings.published;
+    const held = found.find(file => !(copy?.directory === directory && copy.markers.has(file)) && markerHolds(file, directory, original));
+    if (copy && (copy.directory !== directory || !copy.current())) return "git_boundary";
     return held ? markerCode(held) : null;
   }
   catch (error) {

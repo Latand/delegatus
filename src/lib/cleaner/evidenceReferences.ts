@@ -80,3 +80,22 @@ export function openTaskReferencesEvidence(row: TemporaryDataCandidate, authorit
       || row.kind === "agent-evidence" && body.includes(`evidence/agents/${evidenceOwner}`);
   });
 }
+
+/** A task can point at an attempt directly, including through a file URL
+ * or a symlink. Refresh the task rows and the filesystem resolution at each
+ * dispatch, including after the attempt moved to quarantine. */
+export function openTaskReferencesScratch(directory: string): boolean {
+  const relative = path.relative(statePath(), directory);
+  return loadOpenTasksForRetention(statePath("tasks.json")).some(task => {
+    if (task.status === "done") return false;
+    let body = taskText.get(task);
+    if (body === undefined) { body = JSON.stringify(task); taskText.set(task, body); }
+    if (body.includes(directory) || body.includes(encodeURI(directory)) || body.includes(relative)) return true;
+    return evidenceTargets(body).some(target => {
+      try {
+        const file = resolveReferencedPath(target);
+        return file === directory || file.startsWith(directory + path.sep);
+      } catch { return false; }
+    });
+  });
+}

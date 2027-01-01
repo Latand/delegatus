@@ -265,12 +265,12 @@ export function discoverTemporaryData(store: TemporaryDataStore, registry: Tempo
     store.setMeta("receipt-cursor", keys.length ? keys.at(-1)! : "");
   }
   let discovered = 0;
-  for (const namespace of store.namespaces(now(), 4, evidenceOnly)) {
+  for (const namespace of store.namespaces(now(), evidenceOnly ? 64 : 4, evidenceOnly)) {
     if (clock() >= deadline) break;
     try {
       if (!fs.existsSync(namespace.directory)) { store.checkpoint({ ...namespace, cursor: "", checkedAt: now() + HOUR }); continue; }
       if (fs.realpathSync(namespace.directory) !== namespace.directory) throw new Error("indirect-namespace");
-      const page = discoverAttemptCopies(namespace.directory, namespace.cursor, clock, deadline);
+      const page = discoverAttemptCopies(namespace.directory, namespace.cursor, clock, deadline, evidenceOnly ? "identity" : "contents");
       for (const name of page.names) {
         if (clock() >= deadline) return discovered; // Do not advance an incomplete page.
         const directory = path.join(namespace.directory, name);
@@ -363,7 +363,7 @@ export async function runTemporaryDataSweep(ports: { scan: (directories: string[
       namespaces.map(row => [row.directory, row.cursor]),
       due.map(row => [row.directory, row.identity]),
     ])).digest("hex") : undefined;
-    return { ...report, more, progress };
+    return { ...report, more, progress, advanced: discovered > 0 || report.checked > 0 };
   } finally {
     while (checkoutReads.size > 128) checkoutReads.delete(checkoutReads.keys().next().value!);
     roots.close(); store.close();

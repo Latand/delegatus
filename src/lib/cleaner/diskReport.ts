@@ -236,10 +236,14 @@ export function diskCleanerReport(pass: DiskCleanerPass): string {
   const space = (bytes: number | null) => bytes === null ? "невідомо" : formatDiskBytes(bytes);
   const readings = new Set(pass.before.map(row => `${row.roles.join("/")} ${space(row.freeBytes)} → ${space(result.after.find(after => after.volume === row.volume)?.freeBytes ?? null)}`));
   const kept = result.kept.map(row => `${redactBounded(path.basename(row.path), 120)} (${space(row.bytes)}, ${redactBounded(row.reason, 140)})`);
+  const rate = pass.activeMs && pass.activeMs > 0
+    ? Math.round(Object.values(result.removed).reduce((total, bytes) => total + bytes, 0) * 60_000 / pass.activeMs) : null;
   const missing = result.missingErrorDetails ?? result.errors;
   return [
     `Прибирання диска завершено${pass.mode === "dry-run" ? " (пробний прохід)" : ""}. Вільно до → після: ${[...readings].join(", ")}.`,
     `Видалено: спроби ${space(result.removed["attempt-temp"])}, релізи ${space(result.removed.release)}, докази ${space(result.removed.evidence)}.`,
+    rate !== null && pass.mode === "on" ? `За журналом звільнено ${rate} байт/хв активної роботи.` : "",
+    pass.budgetStops ? `Вичерпано ліміт часу. Проходів поспіль із цією зупинкою — ${pass.budgetStops}.` : "",
     kept.length ? `Найбільші збережені: ${kept.join("; ")}.` : "",
     result.incomplete || result.errors || result.uncertain
       ? `Неповний прохід: помилок ${result.errors}, незавершених записів ${result.uncertain}.` : "",

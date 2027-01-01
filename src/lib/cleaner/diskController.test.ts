@@ -1142,3 +1142,25 @@ test("a pass spends one time cap across its deferred resumptions", async () => {
     expect(resumed.ledger).toMatchObject({ failures: 1, last: { outcome: "time-cap", removed: 0 } });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
+
+test("time-cap streak and active-minute rate survive restarts and reset after progress", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-rate-");
+  try {
+    const cap = `
+      const { diskCleanerReport } = await import("./src/lib/cleaner/diskReport");
+      await reconcileAutomaticDiskCleaner(pressure(), ports({ sweep: async request => {
+        const journal = cleanerJournal(request.id, "attempt-temp");
+        for (const phase of ["intent", "removed"]) journal(phase, "/fixture/data", 200000, "fixture");
+        return { ...empty, walkMs: 1200000 };
+      }}));
+      output({ text: diskCleanerReport(readDiskCleanerPass()) });`;
+    const first = await run(cap, NOW);
+    expect(first.pass.budgetStops).toBe(1);
+    expect(first.text).toContain("10000 байт/хв");
+    const again = await run(cap, NOW + 2 * HOUR);
+    expect(again.pass.budgetStops).toBe(2);
+    expect(again.text).toContain("поспіль із цією зупинкою — 2");
+    const complete = await run("await reconcileAutomaticDiskCleaner(pressure(), ports({})); output({});", NOW + 4 * HOUR);
+    expect(complete.pass.budgetStops).toBe(0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);

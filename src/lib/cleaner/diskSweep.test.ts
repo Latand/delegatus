@@ -388,3 +388,109 @@ test.skipIf(process.platform !== "linux")("an unreadable owner holds the items i
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+test.skipIf(process.platform !== "linux")("scratch removes verified published clones and holds local work, late edits and task links", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-copy-"));
+  const prior = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const now = Date.UTC(2031, 10, 23), closed = new Date(now - 8 * 86400_000).toISOString();
+  const git = (cwd: string, ...args: string[]) => {
+    const result = spawnSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture", ...args],
+      { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_DATE: closed, GIT_COMMITTER_DATE: closed } });
+    expect(result.status, result.stderr).toBe(0);
+  };
+  try {
+    const repo = path.join(root, "repo");
+    fs.mkdirSync(repo);
+    git(repo, "init", "-q");
+    fs.writeFileSync(path.join(repo, "source"), "published");
+    git(repo, "add", "source");
+    git(repo, "commit", "-qm", "Published fixture");
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+    const lane = finishedLane(repo, closed);
+    lane.runs = [{ stageId: "build", attempts: [{
+      n: 1, state: "passed", launchId: "fixture-launch", effectiveRole: lane.stages[0]!.effectiveRole,
+      conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: closed, completedAt: closed,
+      input: null, activatedBy: null, output: null, verdict: null, error: null,
+    }] }];
+    savePipelines([lane]);
+    const dirs = ["cleanc", "dirtyc", "localc", "taskcc", "editcc", "swapcc", "danglc"].map(key => statePath("scratch", "llv-stage-" + key));
+    const store = new AttemptTempStore();
+    try {
+      for (const directory of dirs) {
+        fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+        store.register({ directory, pipelineId: lane.id, launchId: "fixture-launch", retainUntilClose: false, createdAt: now - 9 * 86400_000 });
+        git(directory, "clone", "-q", "--no-local", repo, "copy");
+      }
+    } finally { store.close(); }
+    const edit = (index: number) => fs.writeFileSync(path.join(dirs[index]!, "copy/source"), "unsaved");
+    edit(1);
+    git(path.join(dirs[1]!, "copy"), "update-index", "--assume-unchanged", "source");
+    for (const index of [2, 6]) {
+      edit(index);
+      const copy = path.join(dirs[index]!, "copy");
+      git(copy, "commit", "-qam", "Local change");
+      if (index === 6) git(copy, "reset", "--hard", "HEAD~1");
+    }
+    const id = createHash("sha256").update("published scratch").digest("hex").slice(0, 36);
+    createCleanerJournal(id);
+    writeJsonDurably(diskCleanerStateFile(), { id, startedAt: now, project: lane.project, mode: "on", episode: null, before: [] });
+    const changed = new Set<number>();
+    const result = await runCleanerSweep({ id, class: "attempt-temp", after: "" }, {
+      now: () => now, scan: () => ({ ownNamespace: "fixture", processes: [] }),
+      containerReferences: async roots => {
+        const index = dirs.indexOf(roots[0]!);
+        if (changed.has(index)) return true;
+        changed.add(index);
+        if (index === 3) {
+          const task = createTask([], { project: "fixture", text: "Open", placement: "unplaced", details: dirs[3] + "/copy/source" },
+            [], { id: () => "open-task", now: () => closed });
+          if (!task.ok) throw new Error(task.error);
+          saveTasks(task.tasks, statePath("tasks.json"));
+        }
+        if (index === 4) edit(index);
+        if (index === 5) {
+          fs.renameSync(dirs[index]!, dirs[index] + ".saved");
+          fs.mkdirSync(dirs[index]!);
+        }
+        return true;
+      },
+    });
+    expect(result.removed, JSON.stringify(result.kept)).toBe(1);
+    expect(fs.existsSync(dirs[0]!)).toBeFalse();
+    for (const directory of dirs.slice(1)) expect(fs.existsSync(directory)).toBeTrue();
+    expect([...changed].sort()).toEqual([0, 3, 4, 5]);
+    expect(result.kept.find(row => row.path === dirs[1])?.reason).toContain("unsaved");
+    for (const index of [2, 6]) expect(result.kept.find(row => row.path === dirs[index])?.reason).toContain("unpublished");
+  } finally {
+    closeAgentRegistryForTests();
+    if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("size and age ranks share a frozen scratch cursor across worker restart and remeasurement", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-priority-"));
+  const file = path.join(root, "attempt-temp.sqlite");
+  const names = Array.from({ length: 24 }, (_, i) => path.join(root, "llv-stage-" + String(i).padStart(6, "0")));
+  const store = new AttemptTempStore(file);
+  try {
+    names.forEach((directory, i) => {
+      fs.mkdirSync(directory);
+      store.register({ directory, pipelineId: null, launchId: "fixture", retainUntilClose: false, createdAt: i + 1 });
+      store.measure(directory, i < 8 ? 4096 : 1000000);
+    });
+    const first = store.cleanerRoots("");
+    expect(first.slice(0, 4).map(row => row.directory)).toEqual([names[8], names[9], names[10], names[0]]);
+    store.measure(names[23]!, 2000000);
+    store.measure(names[8]!, 0);
+    const child = spawnSync(process.execPath, ["-e", `
+      import { AttemptTempStore } from "./src/lib/runtime/attemptTempRetention";
+      const store = new AttemptTempStore(process.argv[1]);
+      try { console.log(JSON.stringify(store.cleanerRoots(process.argv[2]).map(row => row.directory))); }
+      finally { store.close(); }`, file, "rank:" + String(first.at(-1)!.seq).padStart(16, "0")], { encoding: "utf8" });
+    expect(child.status, child.stderr).toBe(0);
+    expect([...first.map(row => row.directory), ...JSON.parse(child.stdout)].sort()).toEqual(names);
+    expect(store.cleanerRoots("")[0]!.directory).toBe(names[23]!);
+  } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});

@@ -27,6 +27,7 @@ import { FINISHED_LANE_RETENTION_MS } from "@/lib/pipelines/laneFinish";
 import { claimAttemptRetirement } from "@/lib/pipelines/store";
 import { hasAttemptRetirementClaim, restoreRefusedAttemptTrash } from "@/lib/pipelines/retirementClaim";
 import { AttemptTrashRecovery } from "./attemptTrashRecovery";
+import { inspectPublishedCopy, type PublishedCopy } from "./attemptPublishedCopy";
 import { attemptMutationCurrent, attemptPathWatches } from "./attemptMutationFence";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { attemptTempConfigParent, sameAttemptInode } from "./attemptTempPaths";
@@ -233,6 +234,10 @@ export class AttemptTempStore implements CheckoutLinkProgress {
           repository TEXT NOT NULL, chunk INTEGER NOT NULL, at REAL NOT NULL, bytes INTEGER NOT NULL, reads TEXT NOT NULL,
           PRIMARY KEY(repository, chunk))`);
       }
+      if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='cleaner_order' AND type='table'").get()) {
+        assertStateStartupMutation(path.dirname(filename), "disk cleaner scratch order");
+        this.db.exec("CREATE TABLE IF NOT EXISTS cleaner_order(seq INTEGER PRIMARY KEY, directory TEXT NOT NULL, identity TEXT NOT NULL)");
+      }
       this.db.exec("CREATE TABLE IF NOT EXISTS attempt_cleanup_minutes (minute INTEGER PRIMARY KEY, reclaimedBytes REAL NOT NULL, cpuSeconds REAL NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS root_blocked(directory TEXT PRIMARY KEY, count INTEGER NOT NULL, entries TEXT NOT NULL, at REAL NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS copy_retention_failures(destination TEXT PRIMARY KEY, failure TEXT NOT NULL)");
@@ -409,7 +414,7 @@ export class AttemptTempStore implements CheckoutLinkProgress {
   /** Scheduled cleanup needs a completion clock. Recover the exact creation
    * binding from recorded custody, including history, before admitting a
    * legacy root to that schedule. A directory name or age grants nothing. */
-  private recoverLegacyScratch(scratch: string, name: string, now: number) {
+  recoverLegacyScratch(scratch: string, name: string, now: number) {
     if (!/^llv-(?:read-only-stage|stage)-[A-Za-z0-9]{6}$/.test(name)) return false;
     const directory = path.join(scratch, name), prior = this.owner(directory);
     if (!attemptTempPathAdmitted(directory)) return false;
@@ -556,8 +561,24 @@ export class AttemptTempStore implements CheckoutLinkProgress {
       this.db.exec("UPDATE roots SET checkedAt=0; DELETE FROM retention_cursor; PRAGMA user_version=1");
     })();
   }
-  cleanerRoots(after: string): Row[] {
-    return this.db.query<Row, [string]>("SELECT * FROM roots WHERE directory>? ORDER BY directory LIMIT 16").all(after);
+  /** The controller holds the installation lease. Freeze only scheduling
+   * keys once per traversal, so measurements, removals and new arrivals
+   * cannot move a root across the cursor. Legacy path cursors start afresh.
+   * Merge the size and age ranks at 3:1, keeping the earlier turn of each
+   * root. The live ledger and every dispatch fence still decide eligibility. */
+  cleanerRoots(after: string) {
+    const cursor = /^rank:(\d{16})$/.exec(after);
+    if (!cursor) this.db.transaction(() => {
+      this.db.exec("DELETE FROM cleaner_order");
+      this.db.exec(`INSERT INTO cleaner_order(directory,identity)
+        SELECT directory,identity FROM (
+          SELECT directory,identity,
+            row_number() OVER (ORDER BY bytes DESC,createdAt,directory) AS bySize,
+            row_number() OVER (ORDER BY createdAt,directory) AS byAge FROM roots
+        ) ORDER BY min(bySize+(bySize-1)/3,byAge*4),directory`);
+    }).immediate();
+    return this.db.query<Row & { seq: number }, [number]>(`SELECT roots.*,seq FROM cleaner_order
+      JOIN roots USING(directory,identity) WHERE seq>? ORDER BY seq LIMIT 16`).all(Number(cursor?.[1] ?? 0));
   }
   /** Indexed, durable rotation independent of expensive filesystem visits.
    * Revisit open lanes too: a later close must supply their missing clock. */
@@ -1004,6 +1025,7 @@ export type AttemptTempSweepOptions = {
   /** Owned recursive cleanup subprocess usage, measured by the child itself. */
   accountCpuSeconds?: (seconds: number) => void;
   scan: (directories: readonly string[]) => ProcessScan;
+  containerReferences?: (roots: readonly string[]) => Promise<boolean>;
   references?: (original: string, current: string, scan: ProcessScan) => Promise<boolean>;
   maxRoots?: number;
   maxAgeMs?: number;
@@ -1138,11 +1160,11 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   // A caller that lives across ticks keeps completed checkout reads, and its
   // repeated validations inside one reference observation reuse a result of
   // the last few seconds. Each destructive step below still waits for
-  // `unchangedAll`, which reads every inventoried directory again.
+  // `unchangedAll`, which validates every listing or its active kernel watch.
   const routinePage = options.scheduledOnly && !options.selection;
-  const inventory = new RepositoryLinkInventory({ now, verifyPrivateBoundaries: !!options.scheduledOnly || !!options.cleaner,
-    budgetMs: routinePage ? remaining() : Math.min(30_000, remaining()),
-    walkMs: routinePage || options.cleaner?.overCap ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : undefined,
+  const inventory = new RepositoryLinkInventory({ now, shareWatches: !!options.selection && !!options.cleaner && !options.cleaner.overCap, verifyPrivateBoundaries: !!options.scheduledOnly || !!options.cleaner,
+    budgetMs: routinePage || options.cleaner ? remaining() : Math.min(30_000, remaining()),
+    walkMs: routinePage || options.cleaner ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : undefined,
     retained: options.checkoutReads, progress: options.checkoutProgress, validationReuseMs: options.checkoutReads ? 5_000 : 0 });
   const recovery = options.selection || remaining() <= 0
     ? { entries: 0, manifestEntries: 0, checks: 0, restored: 0, adopted: 0, recoveredDirectory: null, ledgerOwned: null, outcomes: [] }
@@ -1231,8 +1253,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       const cleaner = options.cleaner;
       const rebound = !options.selection && options.mode !== "dry-run" ? store.rebindRenumberedRoot(row) : null;
       if (rebound) { report.rebound++; owner = rebound; }
-      /** This visit found a removal an earlier one began and did not finish. */
-      const cleanerProof = () => `ledger identity ${owner.identity}, ${owner.pipelineId ? "settled lane" : "dead standalone host"}, tree idle at least three hours, references and preservation fences clear`;
+      let published: PublishedCopy | undefined;
+      const cleanerProof = () => `${published ? "clean published copy, " : ""}ledger identity ${owner.identity}, ${owner.pipelineId ? "settled lane" : "dead standalone host"}, tree idle at least three hours, references and preservation fences clear`;
       const requiredIdleMs = () => {
         let idleMs = cleaner?.idleMs ?? 0;
         try {
@@ -1243,12 +1265,14 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         } catch { /* No durable over-cap replay marker. */ }
         return idleMs;
       };
-      const cleanerHold = (directory: string) => {
+      const cleanerHold = (directory: string): string | null => {
         const idleMs = requiredIdleMs();
         if (!idleMs) return null;
         if (cleaner && !cleaner.allowed()) return "cleaner lost traffic ownership";
         const cutoff = now() - idleMs;
-        const tree = inspectTree(directory, { threshold: cutoff, ignoreRootCtime: true, git: true,
+        const copy = published?.directory === directory ? published : undefined;
+        if (copy && !copy.current()) return "git-checkout: copy or publication changed";
+        const tree = inspectTree(directory, { threshold: cutoff, ignoreRootCtime: true, git: !copy,
           stat: file => { checkBudget(); return fs.lstatSync(file); } });
         checkBudget();
         return tree.hold ?? (tree.newestMs > cutoff ? "touched within three hours" : null);
@@ -1478,7 +1502,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       // without requiring read permission on the root itself.
       const rootWatches = (directory: string) => [...(namespaceProtection ? [] : [directory]), ...attemptPathWatches([directory], false)];
       const mutationDirectories = (directory: string) => [...rootWatches(directory), ...authorityWatches(),
-        ...(dispatchEvidence?.mutationDirectories ?? []), ...inventory.mutationDirectories()];
+        ...(dispatchEvidence?.mutationDirectories ?? []), ...(published?.watches ?? []), ...inventory.mutationDirectories()];
       const processScanKnown = (snapshot: ProcessScan) => {
         if (attemptProcessScanComplete(snapshot)) return true;
         disposition = "held";
@@ -1495,7 +1519,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
           if (snapshot.reason) throw new AttemptTempBudgetDeferred(snapshot.reason);
           return false;
         }
-        if ((process.platform === "darwin" || inventory.hasPrivateBoundaries) && !inventory.unchangedAll(snapshot)) {
+        if ((process.platform === "darwin" || inventory.hasPrivateBoundaries || cleaner && !cleaner.overCap) && !inventory.unchangedAll(snapshot)) {
           reason = "checkout changed during process observation";
           reasonCode = "checkout_changed";
           return false;
@@ -1509,11 +1533,11 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       };
       const dispatchEligible = (directory: string) => attemptMutationCurrent(
         mutationDirectories(directory),
-        () => retirementAuthorityCurrent(directory) && processInputsClear(directory) && dispatchEvidence?.current() === true && !cleanerHold(directory),
-        remaining(), ownerAuthorityCurrent);
+        () => retirementAuthorityCurrent(directory, !cleaner || !!cleaner.overCap) && processInputsClear(directory) && dispatchEvidence?.current() === true && !cleanerHold(directory),
+        remaining(), ownerAuthorityCurrent, inventory.queues);
       const emptyRootEligible = (directory: string) => attemptMutationCurrent(
         [...rootWatches(directory), ...authorityWatches(), ...inventory.mutationDirectories()],
-        () => retirementAuthorityCurrent(directory) && processInputsClear(directory), remaining(), ownerAuthorityCurrent);
+        () => retirementAuthorityCurrent(directory, !cleaner || !!cleaner.overCap) && processInputsClear(directory), remaining(), ownerAuthorityCurrent, inventory.queues);
       const scan = () => options.scan([owner.directory, currentDirectory]);
       const observeReferences = async (directory: string, checkout?: string | null, checkouts: readonly string[] = []) => {
         try {
@@ -1551,7 +1575,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
           if (!processScanKnown(snapshot)) return false;
           let holdCode = "reference_observer_hold";
           const clear = options.references ? await options.references(owner.directory, directory, snapshot)
-            : await attemptReferencesClear(owner.directory, directory, snapshot, undefined, inventory, code => { holdCode = code; });
+            : await attemptReferencesClear(owner.directory, directory, snapshot, options.containerReferences, inventory, code => { holdCode = code; });
           if (!clear) {
             disposition = "live";
             reason = "live process, socket, checkout link or container mount";
@@ -1586,7 +1610,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const snapshot = await snapshotAttemptProtection(directory, remaining(), true, bytes, owner.directory);
         const protection: AttemptProtection = { ...snapshot, current: () => now() >= at
           && now() - at < ATTEMPT_TEMP_PROTECTION_MAX_AGE_MS && snapshot.current() };
-        const hold = await attemptTreeHold(directory, owner.directory, { budgetMs: remaining(), bytes });
+        const hold = await attemptTreeHold(directory, owner.directory, { budgetMs: remaining(), bytes, published });
         treeProof = { directory, at, protection, hold };
         return treeProof;
       };
@@ -1631,9 +1655,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const settled = state === "closed" || state === "expired" || state === "settled" && !owner.retainUntilClose
           || state === "orphan" && now() - owner.createdAt >= (options.maxAgeMs ?? 86400000);
         if (!settled || cleaner && !finished(state)) return false;
-        // The process scan cannot see a paused lane's durable checkout. Read
-        // its owner-bound checkout dependency before the expensive retirement
-        // proof, then repeat the same observation at the dispatch boundary.
+        // Paused lanes have durable dependencies even without a process.
+        // Automatic Cleaner selections perform no evidence copy. They need
+        // the complete observation only after the tree and authority reads.
         if (options.authority) {
           const admission = await options.authority(owner, inventory);
           checkBudget();
@@ -1642,10 +1666,17 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
             reasonCode = "authority_changed";
             return false;
           }
-          if ((admission.checkout !== undefined || admission.checkouts !== undefined)
+          if ((!cleaner || cleaner.overCap) && (admission.checkout !== undefined || admission.checkouts !== undefined)
             && !await observeReferences(directory, admission.checkout, admission.checkouts)) return false;
         }
-        const idleHold = cleanerHold(directory);
+        let idleHold = cleanerHold(directory);
+        if (idleHold === "git-checkout" && owner.pipelineId && cleaner && !cleaner.overCap && options.selection && state === "expired") {
+          const lane = attemptEvidenceLane(owner.pipelineId);
+          const copy = lane.repoDir && lane.repoCurrent && !mountPointsUnder(directory).length
+            ? await inspectPublishedCopy(directory, owner.directory, lane.repoDir, lane.repoCurrent) : "git-checkout: publication unproven";
+          if (typeof copy === "string") idleHold = copy;
+          else { published = copy; idleHold = cleanerHold(directory); }
+        }
         if (idleHold) {
           reason = idleHold;
           reasonCode = idleHold === "touched within three hours" ? "recently_touched"
@@ -1667,7 +1698,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         store.rootEligible(owner.directory, treeHold === null);
         if (treeHold) { disposition = "evidence"; reason = "tree evidence, mount or Git boundary"; reasonCode = treeHold; return false; }
         checkBudget();
-        if (!await observeReferences(directory)) return false;
+        if ((!cleaner || cleaner.overCap) && !await observeReferences(directory)) return false;
         checkBudget();
         const evidence = pressure || options.mode === "dry-run" || state === "expired"
           ? { current: protection.current, namespaceOnly: false, destination: undefined, selection: undefined }
@@ -1987,19 +2018,21 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   }
   let pass: PressurePass | null = null, passEnded: CompletedPressurePass["ended"] | null = null;
   if (options.selection) {
-    // Exact input order, bounded to one page. Neither a missing row nor a
-    // deferred row admits another directory from the ordinary sweep.
-    plan.admit(options.selection.directories.slice(0, 32));
-    for (const directory of options.selection.directories.slice(0, 32)) {
-      const owner = store.owner(directory);
-      if (!owner) { outcome(directory, "held", 0, "approved root absent from registry", "registry_missing"); continue; }
-      if (options.selection.next && !options.selection.next(owner, remaining(), report.removedBytes)) break;
-      if (remaining() <= 0) { outcome(directory, "deferred", owner.bytes, "run budget exhausted; retry selected root", "tick_budget"); continue; }
-      const rootWindow = options.selection.window?.(owner) ?? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS;
-      const window = Math.min(rootWindow, remaining());
-      await withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS,
-        () => visit(owner, window < rootWindow ? "tick_budget" : "root_budget"));
-    }
+    try {
+      // Exact input order, bounded to one page. Neither a missing row nor a
+      // deferred row admits another directory from the ordinary sweep.
+      plan.admit(options.selection.directories.slice(0, 32));
+      for (const directory of options.selection.directories.slice(0, 32)) {
+        const owner = store.owner(directory);
+        if (!owner) { outcome(directory, "held", 0, "approved root absent from registry", "registry_missing"); continue; }
+        if (options.selection.next && !options.selection.next(owner, remaining(), report.removedBytes)) break;
+        if (remaining() <= 0) { outcome(directory, "deferred", owner.bytes, "run budget exhausted; retry selected root", "tick_budget"); continue; }
+        const rootWindow = options.selection.window?.(owner) ?? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS;
+        const window = Math.min(rootWindow, remaining());
+        await withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS,
+          () => visit(owner, window < rootWindow ? "tick_budget" : "root_budget"));
+      }
+    } finally { inventory.close(); }
   } else if (!pressure && options.scheduledOnly) {
     let started = false;
     const page = remaining() > 0 ? store.routineDue(now(), budget) : [];
