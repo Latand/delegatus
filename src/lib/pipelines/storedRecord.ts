@@ -445,6 +445,8 @@ function isAttempt(value: unknown, index: number): boolean {
     (attempt.priorWriterStops === undefined || Array.isArray(attempt.priorWriterStops)
       && attempt.priorWriterStops.every(stop => stop !== undefined && isPriorWriterStop(stop))
       && new Set(attempt.priorWriterStops.map(stop => stop.conversationId)).size === attempt.priorWriterStops.length) &&
+    (attempt.priorWriterWaitSince === undefined
+      || typeof attempt.priorWriterWaitSince === "string" && Number.isFinite(Date.parse(attempt.priorWriterWaitSince))) &&
     isPermissionDenials(attempt.permissionDenials)
   );
 }

@@ -982,6 +982,10 @@ export type PipelineStageAttempt = {
   /** Independent bounded budgets for earlier agents, visited in one sweep.
       Entries are removed once their recorded processes are proven gone. */
   priorWriterStops?: PipelinePriorWriterStop[];
+  /** When this attempt began waiting on an earlier agent that no stop try was
+      spent on: in a turn, or stopped without a proven exit. Bounds that wait
+      across restarts. */
+  priorWriterWaitSince?: string;
   /** Tool permission requests this attempt's agent raised and nobody could
       answer, each denied so the turn went on (#2215). Bounded, oldest first. */
   permissionDenials?: PipelinePermissionDenial[];

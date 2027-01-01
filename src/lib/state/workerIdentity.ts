@@ -28,6 +28,12 @@ export function activeWorker(id: string) {
     "SELECT * FROM worker_active WHERE grant_id=?").get(id) ?? null;
 }
 
+/** An owner, a lane included, occupies at most one slot. */
+export function ownerWorker(owner: string) {
+  return workerDatabase()?.query<Active, [string]>(
+    "SELECT * FROM worker_active WHERE owner=?").get(owner) ?? null;
+}
+
 export function conversationWorker(id: string) {
   return workerDatabase()?.query<Active, [string]>(
     "SELECT * FROM worker_active WHERE conversation=?").get(id) ?? null;

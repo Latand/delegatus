@@ -1,6 +1,6 @@
-import { activeWorker } from "@/lib/state/workerIdentity";
+import { activeWorker, ownerWorker } from "@/lib/state/workerIdentity";
 import { acquireWorker, activeWorkers, currentWorkerGrant, releaseWorker } from "@/lib/state/workerSlots";
-import { workerWaitDetail, type WorkerKind } from "@/lib/state/workerPolicy";
+import { waitingForWorker, workerWaitDetail, type WorkerKind } from "@/lib/state/workerPolicy";
 import { isDeepStrictEqual } from "node:util";
 import { restoreRejectedPublicationRepair, retainPublicationRepairHead } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
@@ -1390,6 +1390,13 @@ const PRIOR_WRITER_WAIT_MS = 5_000;
    PRIOR_WRITER_WAIT_MS apart; each one escalates from SIGTERM to SIGKILL inside
    its own bounded ladder. Then the lane parks and says so. */
 const PRIOR_WRITER_STOP_TRIES = 3;
+const PRIOR_WRITER_BUSY = "; its agent is in a turn or has work queued, so it is left to finish";
+/* A stop that answers `deferred` spends no try, so a clock bounds the wait for
+   a slot its agent holds: one still in a turn is left alone for this long, and
+   one that stopped without a proven exit for the shorter time. Then the lane parks and
+   names the agent. Nothing is signalled or released when a clock runs out. */
+const PRIOR_WRITER_TURN_WAIT_MS = 60 * 60_000;
+const PRIOR_WRITER_EXIT_WAIT_MS = 10 * 60_000;
 const PRIOR_WRITER_PARK_PREFIX = "an earlier stage agent could not be stopped before a new attempt starts in its worktree: ";
 const SETTLED_ATTEMPT_STATES: ReadonlySet<PipelineAttemptState> = new Set(["passed", "failed", "needs_decision", "skipped"]);
 
@@ -12995,6 +13002,11 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
  *
  * Each conversation has its own persisted budget. Every sweep visits every
  * earlier agent, even when another survives or its retry is not due yet.
+ *
+ * An idle agent whose stream is still attached leaves no stray process to
+ * report, but it holds the lane's one worker slot until its exit is proven.
+ * It is ended here on the same budget. A turn it is in, or an exit nobody can
+ * prove, is waited out on `priorWriterWaitSince` and then parks the lane.
  */
 async function endSettledPriorWriters(
   pipeline: Pipeline,
@@ -13009,17 +13021,23 @@ async function endSettledPriorWriters(
   const live = new Set([attempt, ...priorAttempts.map(({ candidate }) => candidate)]
     .filter(candidate => candidate.conversationId && !SETTLED_ATTEMPT_STATES.has(candidate.state))
     .map(candidate => candidate.conversationId!));
+  const holder = laneSlotHolder(pipeline, attempt);
+  const treeRunning = (conversationId: string) => ports.stageHostTreeStillRunning?.([conversationId]) ?? null;
+  const stillRunning = (conversationId: string) => treeRunning(conversationId)
+    ?? (holder?.candidate.conversationId === conversationId && activeWorker(holder.grantId)
+      ? `${conversationId}: the agent of stage ${holder.stageId} attempt ${holder.candidate.n} still holds this lane's worker slot` : null);
   /* Newest attempt first, one entry per conversation: that attempt is the
      agent's latest launch, and its identities are the ones a stop binds to. */
   const blocking = new Map<string, { stageId: string; candidate: PipelineStageAttempt; running: string }>();
   for (const { stageId, candidate } of [...priorAttempts].reverse()) {
     const conversationId = candidate.conversationId!;
     if (blocking.has(conversationId)) continue;
-    const running = ports.stageHostTreeStillRunning?.([conversationId]);
+    const running = stillRunning(conversationId);
     if (running) blocking.set(conversationId, { stageId, candidate, running });
   }
   const sequences = new Map((attempt.priorWriterStops ?? []).map(stop => [stop.conversationId, stop]));
-  let recorded = JSON.stringify([attempt.priorWriterStop, attempt.priorWriterStops]);
+  const durable = () => JSON.stringify([attempt.priorWriterStop, attempt.priorWriterStops, attempt.priorWriterWaitSince]);
+  let recorded = durable();
   if (attempt.priorWriterStop && !sequences.has(attempt.priorWriterStop.conversationId)) {
     sequences.set(attempt.priorWriterStop.conversationId, attempt.priorWriterStop);
   }
@@ -13028,12 +13046,22 @@ async function endSettledPriorWriters(
   const checkpoint = async () => {
     if (sequences.size) attempt.priorWriterStops = [...sequences.values()];
     else delete attempt.priorWriterStops;
-    const next = JSON.stringify([attempt.priorWriterStop, attempt.priorWriterStops]);
+    const next = durable();
     if (recorded === next) return;
     await persist();
     recorded = next;
   };
   const results = new Map<string, { suffix: string; park?: true }>();
+  // Only a proven exit returns the slot, whatever a stop answered.
+  const releaseHolder = async () => {
+    if (holder && activeWorker(holder.grantId)) await releaseExitedStage(holder.stageId, holder.candidate, ports, holder.grantId);
+  };
+  const waitOut = (conversationId: string, reason: string, limitMs: number) => {
+    const since = attempt.priorWriterWaitSince ??= ports.now();
+    results.set(conversationId, unixMs(ports.now()) - unixMs(since) >= limitMs
+      ? { park: true, suffix: `${reason} for over ${limitMs / 60_000} minutes; stop that agent, then retry the stage` }
+      : { suffix: reason });
+  };
   for (const [conversationId, { stageId, candidate }] of blocking) {
     const sequence = sequences.get(conversationId);
     if (live.has(conversationId) || !ports.stopSettledStageWriter) {
@@ -13052,15 +13080,35 @@ async function endSettledPriorWriters(
     }
     const target: PipelineStageHostRef = { stageId, attempt: candidate.n, conversationId, launchId: candidate.launchId ?? null,
       agentPath: candidate.agentPath ?? null, paneId: null };
+    if (!treeRunning(conversationId)) {
+      // A connected host may still serve someone else. These are the terminal
+      // reap's own exemptions: the lane's source and work in custody.
+      if (conversationId === pipeline.srcConversationId || target.agentPath && target.agentPath === pipeline.srcPath) {
+        results.set(conversationId, { park: true,
+          suffix: "; it is the conversation this lane was started from, so it is not stopped automatically; stop it, then retry the stage" });
+        continue;
+      }
+      if (await ports.conversationAgentActive(conversationId) === true || recordedHostHeld(conversationId)
+        || (controllerPipelineKeys() ? await controllerHostHasLiveWork(target) : pipelineHostHasLiveWork(loadPipelines(), target))) {
+        waitOut(conversationId, PRIOR_WRITER_BUSY, PRIOR_WRITER_TURN_WAIT_MS);
+        continue;
+      }
+    }
     const stopped = await ports.stopSettledStageWriter(target, priorWriterStopKey(pipeline, waitingStageId, attempt, conversationId, tries + 1));
-    const still = ports.stageHostTreeStillRunning?.([conversationId]);
-    if (!still) {
+    if (holder?.candidate.conversationId === conversationId) await releaseHolder();
+    if (!stillRunning(conversationId)) {
       sequences.delete(conversationId);
       await checkpoint();
       continue;
     }
     if (stopped.outcome === "deferred") {
-      results.set(conversationId, { suffix: "; its agent is in a turn or has work queued, so it is left to finish" });
+      // A leftover process tree waits for the turn to end, as it always has.
+      if (treeRunning(conversationId)) results.set(conversationId, { suffix: PRIOR_WRITER_BUSY });
+      else waitOut(conversationId, PRIOR_WRITER_BUSY, PRIOR_WRITER_TURN_WAIT_MS);
+      continue;
+    }
+    if ((stopped.outcome === "stopped" || stopped.outcome === "not-running") && !treeRunning(conversationId)) {
+      waitOut(conversationId, "; its host is stopped, but its exit has not been confirmed", PRIOR_WRITER_EXIT_WAIT_MS);
       continue;
     }
     const error = "error" in stopped ? stopped.error : "detail" in stopped && stopped.detail ? stopped.detail : `the stop answered ${stopped.outcome}`;
@@ -13073,10 +13121,11 @@ async function endSettledPriorWriters(
   // Persist migration before the final observation: a host visited earlier
   // can exit while another stop or a checkpoint awaits its work.
   await checkpoint();
+  if (holder && blocking.has(holder.candidate.conversationId!)) await releaseHolder();
   const observe = () => {
     const waiting: string[] = [], exhausted: string[] = [];
     for (const [conversationId, result] of results) {
-      const running = ports.stageHostTreeStillRunning?.([conversationId]);
+      const running = stillRunning(conversationId);
       if (!running) { sequences.delete(conversationId); continue; }
       (result.park ? exhausted : waiting).push(`${running}${result.suffix}`);
     }
@@ -13936,14 +13985,18 @@ async function refusalLaunchProof(host: NonNullable<ReturnType<typeof refusedPre
   return { refusedWriter: { launchId: host.launchId, sessionId: host.sessionId, path: host.agentPath, sourceRevision: proof.sourceRevision } };
 }
 
+function priorStageAttempts(pipeline: Pipeline, attempt: PipelineStageAttempt) {
+  return pipeline.runs.flatMap(run => run.attempts.map(candidate => ({ stageId: run.stageId, candidate })))
+    .filter(({ candidate }) => candidate !== attempt && candidate.conversationId);
+}
+
 async function holdForPriorStageWriters(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
   /* Two writers never share one worktree (#2790). An earlier attempt whose
      stream is gone while its engine, or a process a stop captured from its
      tree, may still run holds this launch until a stop proves it gone; the
      terminal reap and the interrupted-turn recovery are what end it. */
-  const priorAttempts = pipeline.runs.flatMap(run => run.attempts.map(candidate => ({ stageId: run.stageId, candidate })))
-    .filter(({ candidate }) => candidate !== attempt && candidate.conversationId);
+  const priorAttempts = priorStageAttempts(pipeline, attempt);
   const releaseExitedPriors = async () => {
     for (const prior of priorAttempts) {
       if (prior.candidate.workerGrant && SETTLED_ATTEMPT_STATES.has(prior.candidate.state)
@@ -13999,8 +14052,11 @@ async function holdForPriorStageWriters(pipeline: Pipeline, stage: PipelineStage
         && refusalExitCurrent(refused, ports, sourceRevision);
     });
   }
-  delete attempt.priorWriterStop;
-  delete attempt.priorWriterStops;
+  // An agent that still holds the slot keeps its spent tries until admission.
+  if (!laneSlotHolder(pipeline, attempt)) {
+    delete attempt.priorWriterStop;
+    delete attempt.priorWriterStops;
+  }
   if (pipeline.stateDetail?.startsWith(PRIOR_WRITER_WAIT_PREFIX)) pipeline.stateDetail = null;
   return false;
 }
@@ -14085,7 +14141,7 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
   }
   if (!attempt.cloud) {
     if (await holdStageLaunchForUpdate(pipeline, ports, persist)) return;
-    if (!await admitStageWorker(pipeline, stage, attempt, ports, persist, "cloud")) return;
+    if (!await admitStageStart(pipeline, stage, attempt, ports, persist, "cloud")) return;
     // An earlier attempt of this stage may have left a published, unreviewed
     // head for this one to continue; the preflight still requires the clean
     // worktree and the remote lane branch to sit on exactly that commit.
@@ -14220,6 +14276,16 @@ async function releaseExitedStage(stageId: string, attempt: PipelineStageAttempt
   }
 }
 
+/** The attempt a lane's occupied slot belongs to. An adopted grant is matched
+    by its generation, because the attempt never recorded its id. */
+function workerAttempt(lane: Pipeline, owner: NonNullable<ReturnType<typeof ownerWorker>>) {
+  return lane.runs.flatMap(run => run.attempts.filter(row => row.workerGrant?.id === owner.grant_id
+    || owner.generation === crypto.createHash("sha256")
+      .update(JSON.stringify([run.stageId, row.n, owner.kind])).digest("hex")
+      && (owner.kind === "cloud" || !owner.dispatched || owner.conversation && owner.conversation === row.conversationId))
+    .map(attempt => ({ stageId: run.stageId, attempt })))[0];
+}
+
 async function reconcileStageWorkers(ports: PipelinePorts) {
   const keys = controllerPipelineKeys();
   for (const owner of activeWorkers()) {
@@ -14230,10 +14296,7 @@ async function reconcileStageWorkers(ports: PipelinePorts) {
     if (!lane) continue;
     const stage = currentStage(lane);
     const attempt = stage && currentAttempt(lane, stage.id);
-    const bound = lane.runs.flatMap(run => run.attempts.filter(row => row.workerGrant?.id === owner.grant_id
-      || owner.generation === crypto.createHash("sha256")
-        .update(JSON.stringify([run.stageId, row.n, owner.kind])).digest("hex")
-        && (owner.kind === "cloud" || !owner.dispatched || owner.conversation && owner.conversation === row.conversationId)))[0];
+    const bound = workerAttempt(lane, owner)?.attempt;
     if (owner.kind === "cloud" && bound?.cloud && cloudWorkerSettled(bound.cloud)) {
       await releaseWorker(owner.grant_id, "verified-exit");
     } else if (owner.binding && ports.spawnReceipt(owner.binding)?.neverBegan === true) {
@@ -14284,7 +14347,8 @@ async function admitStageWorker(pipeline: Pipeline, stage: PipelineStage, attemp
     dispatch: options.dispatch, binding: options.binding, conversation: options.conversation });
   if (decision.hold) {
     attempt.workerHold = decision.hold;
-    pipeline.stateDetail = workerWaitDetail;
+    // A wait that already names its earlier agent keeps that detail.
+    if (decision.hold.reason !== "predecessor" || !waitingForWorker(pipeline)) pipeline.stateDetail = workerWaitDetail;
     ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
     ports.scheduleTick?.(5000);
     if (attempt.spawnAdmissionBudget?.waitingSince) chargeSpawnWait(attempt, ports.now());
@@ -14293,8 +14357,40 @@ async function admitStageWorker(pipeline: Pipeline, stage: PipelineStage, attemp
   }
   attempt.workerGrant = decision.grant;
   delete attempt.workerHold;
-  if (pipeline.stateDetail === workerWaitDetail) pipeline.stateDetail = null;
+  delete attempt.priorWriterStop;
+  delete attempt.priorWriterStops;
+  delete attempt.priorWriterWaitSince;
+  if (waitingForWorker(pipeline)) pipeline.stateDetail = null;
   return true;
+}
+
+/** The settled earlier attempt whose agent occupies this lane's worker slot. */
+function laneSlotHolder(pipeline: Pipeline, waiting: PipelineStageAttempt) {
+  const owner = ownerWorker("lane:" + pipeline.id);
+  if (!owner || owner.kind !== "local") return null;
+  const bound = workerAttempt(pipeline, owner);
+  return bound && bound.attempt !== waiting && bound.attempt.conversationId && SETTLED_ATTEMPT_STATES.has(bound.attempt.state)
+    ? { stageId: bound.stageId, candidate: bound.attempt, grantId: owner.grant_id } : null;
+}
+
+/** Admits a stage start. The slot of a settled earlier agent that stays alive
+    is not waited on without limit: the bounded stop ends that agent, and the
+    lane starts, waits with the agent named, or parks with the cause. */
+async function admitStageStart(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  ports: PipelinePorts, persist: () => void | Promise<void>, kind: WorkerKind = "local"): Promise<boolean> {
+  if (await admitStageWorker(pipeline, stage, attempt, ports, persist, kind)) return true;
+  if (attempt.workerHold?.reason !== "predecessor" || !laneSlotHolder(pipeline, attempt)) return false;
+  const held = await endSettledPriorWriters(pipeline, stage.id, attempt, priorStageAttempts(pipeline, attempt), ports, persist);
+  if (!held) return await admitStageWorker(pipeline, stage, attempt, ports, persist, kind);
+  if (held.park) {
+    delete attempt.workerHold;
+    await park(pipeline, held.detail, attempt);
+    await persist();
+    return false;
+  }
+  const detail = `${workerWaitDetail}: ${held.detail}`;
+  if (pipeline.stateDetail !== detail) { pipeline.stateDetail = detail; await persist(); }
+  return false;
 }
 
 async function tickRunStage(
@@ -14334,7 +14430,8 @@ async function tickRunStage(
   }
   if (attempt.activation || unstartedPendingAttempt(attempt) && pipelineHasActivation(pipeline)) {
     if (!attempt.launchId && !attempt.conversationId && !attempt.report && !attempt.verdict) {
-      const detail = attempt.workerHold ? workerWaitDetail : pendingLaunchDetail(attempt, ports, true);
+      const detail = !attempt.workerHold ? pendingLaunchDetail(attempt, ports, true)
+        : waitingForWorker(pipeline) ? pipeline.stateDetail! : workerWaitDetail;
       if (pipeline.stateDetail !== detail) { pipeline.stateDetail = detail; await persist(); }
     }
     return;
@@ -14580,7 +14677,7 @@ async function tickRunStage(
         }
       }
     }
-    if (!await admitStageWorker(pipeline, stage, attempt, ports, persist)) return;
+    if (!await admitStageStart(pipeline, stage, attempt, ports, persist)) return;
     bindAttemptDefinition(stage, attempt, ports);
     attempt.executionRuntime ??= "local";
     const bound = attemptStage(stage, attempt);
@@ -23136,6 +23233,12 @@ async function applyPipelinePatch(
           expected: ownsPredecessor ? prior.grant_id : undefined,
           now: ports.now(), origin: "retry", since: pipeline.workerRetry?.hold.since });
         assertAuthority?.();
+        // Another settled stage's agent holds the slot. The new attempt's own
+        // launch gate ends it on a bounded budget; a wait here never would.
+        if (decision.hold?.reason === "predecessor" && laneSlotHolder(pipeline, attempt)) {
+          delete pipeline.workerRetry;
+          return true;
+        }
         if (decision.hold) {
           const { action, stageId, launchId, expectedStageId, expectedAttempt, repeatReason } = req;
           pipeline.workerRetry = { fence: remoteActionFence(pipeline),

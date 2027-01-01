@@ -402,3 +402,116 @@ for (const delayed of [false, true]) {
     expect(await selectPipelineControllerWork(Date.parse(ports.now()), [], 4)).toHaveLength(0);
   });
 }
+
+/* A finished agent that stays alive, idle and connected keeps the lane's one
+   slot (#5679). The next stage either starts on a proven exit or parks with
+   the agent named; the slot is never given away while that agent may write. */
+type PriorStop = "stopped" | "deferred" | "failed" | "unconfirmed" | "no-exit";
+
+async function finishedAgentStaysAlive(stop: () => PriorStop) {
+  const h = harness();
+  const host = { live: true, stops: [] as string[], busy: false };
+  const lane = await create(h.ports);
+  Object.assign(h.ports, {
+    stageHostTermination: undefined,
+    // The production reading of an idle host whose stream is attached.
+    stageHostTreeStillRunning: () => null,
+    stageHostResident: async (target: { stageId: string }) => target.stageId === "plan" && host.live,
+    conversationAgentActive: async () => host.busy,
+    stopStageAgent: async () => ({ outcome: "deferred", detail: "recorded host idle state could not be verified" }),
+    stopSettledStageWriter: async (_target: unknown, operationId: string) => {
+      host.stops.push(operationId);
+      const answer = stop();
+      if (answer === "stopped") host.live = false;
+      if (answer === "stopped" || answer === "no-exit") return { outcome: "stopped" };
+      if (answer === "deferred") return { outcome: "deferred" };
+      if (answer === "failed") return { outcome: "failed", error: "refused" };
+      return { outcome: "unconfirmed", operationId, detail: "no exit receipt" };
+    },
+  });
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(h.spawnInputs).toHaveLength(1);
+  const planGrant = current().runs[0]!.attempts[0]!.workerGrant!.id;
+  await tickPipelines([h.finish("/codex/stage-1.jsonl", "pass", "Ready")], h.ports);
+  const begun = Date.parse(h.ports.now());
+  /** Ticks until the lane starts its next stage, parks or the limit passes. */
+  const run = async (limitMinutes: number, stepMs = 10_000) => {
+    while (h.spawnInputs.length < 2 && current().state === "running"
+      && Date.parse(h.ports.now()) - begun < limitMinutes * 60_000) {
+      h.advanceWallClock(stepMs);
+      await tickPipelines([], h.ports);
+      await engineModule.drainStageActivations(h.ports);
+    }
+    return (Date.parse(h.ports.now()) - begun) / 60_000;
+  };
+  return { h, host, lane, planGrant, run };
+}
+
+test("a finished agent that stays connected is ended and the next stage starts", async () => {
+  const f = await finishedAgentStaysAlive(() => "stopped");
+  expect(await f.run(5)).toBeLessThanOrEqual(2);
+  expect(f.h.spawnInputs).toHaveLength(2);
+  expect(f.host.stops).toHaveLength(1);
+  expect(activeWorkers().map(owner => owner.grant_id)).toEqual([row()!.workerGrant!.id]);
+  expect(row()!.workerGrant!.id).not.toBe(f.planGrant);
+  expect(row()!.workerHold).toBeUndefined();
+  expect(current().stateDetail ?? "").not.toContain("worker slot");
+});
+
+for (const [answer, minutes, tries, cause] of [
+  ["failed", 2, 3, "refused"],
+  ["unconfirmed", 2, 3, "no exit receipt"],
+  ["no-exit", 12, null, "its exit has not been confirmed for over 10 minutes"],
+  ["deferred", 62, null, "its agent is in a turn or has work queued, so it is left to finish for over 60 minutes"],
+] as const) {
+  test(`a stop that answers ${answer} parks the lane with the agent named, and a retry starts once it is gone`, async () => {
+    let now: PriorStop = answer;
+    const f = await finishedAgentStaysAlive(() => now);
+    const agent = current().runs[0]!.attempts[0]!.conversationId!;
+    expect(await f.run(minutes + 2, answer === "deferred" ? 60_000 : 10_000)).toBeLessThanOrEqual(minutes);
+    const parked = current();
+    expect(parked.state).toBe("needs_decision");
+    expect(parked.stateDetail).toContain(`${agent}: the agent of stage plan attempt 1 still holds this lane's worker slot`);
+    expect(parked.stateDetail).toContain(cause);
+    expect(row()).toMatchObject({ state: "needs_decision" });
+    expect(row()!.workerHold).toBeUndefined();
+    if (tries) expect(new Set(f.host.stops).size).toBe(tries);
+    // The agent may still write, so its slot stays taken.
+    expect(f.h.spawnInputs).toHaveLength(1);
+    expect(activeWorkers().map(owner => owner.grant_id)).toEqual([f.planGrant]);
+
+    // A retry against the same survivor is bounded again, never a silent wait.
+    expect((await patchPipeline(f.lane.id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
+    expect(current().workerRetry).toBeUndefined();
+    now = "stopped";
+    for (let pass = 0; pass < 6 && f.h.spawnInputs.length < 2; pass++) {
+      f.h.advanceWallClock(10_000);
+      await tickPipelines([], f.h.ports);
+      await engineModule.drainStageActivations(f.h.ports);
+    }
+    expect(f.h.spawnInputs).toHaveLength(2);
+    expect(activeWorkers().map(owner => owner.grant_id)).toEqual([row()!.workerGrant!.id]);
+  });
+}
+
+test("a finished agent in a turn is left alone and named, then ended once it is idle", async () => {
+  const f = await finishedAgentStaysAlive(() => "stopped");
+  f.host.busy = true;
+  await f.run(20, 60_000);
+  expect(f.host.stops).toEqual([]);
+  expect(f.h.spawnInputs).toHaveLength(1);
+  const waiting = current();
+  expect(waiting.state).toBe("running");
+  expect(waiting.stateDetail).toStartWith("waiting for a worker slot: ");
+  expect(waiting.stateDetail).toContain("the agent of stage plan attempt 1");
+  expect(waiting.stateDetail).toEndWith("its agent is in a turn or has work queued, so it is left to finish");
+  // The clock is on the record, so a restarted controller continues it.
+  const since = row()!.priorWriterWaitSince!;
+  expect(Date.parse(since)).toBeLessThan(Date.parse(f.h.ports.now()) - 15 * 60_000);
+  f.host.busy = false;
+  await f.run(25);
+  expect(f.host.stops).toHaveLength(1);
+  expect(f.h.spawnInputs).toHaveLength(2);
+  expect(row()!.priorWriterWaitSince).toBeUndefined();
+});
