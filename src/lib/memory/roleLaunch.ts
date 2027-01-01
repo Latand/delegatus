@@ -71,17 +71,35 @@ export async function learnedRulesForLaunchProfile(profile: MemoryProfile, start
 /** A retained process only needs the adjacent guidance. Its original learned
  * selection and delivery record stay untouched. */
 export async function retainedCodexGuidance(profile: MemoryProfile, start: MemoryEngineStart) {
-  return (await launchInstructions(profile, start, undefined, true)).launchGuidance;
+  const { launchGuidance, orderGuard } = await launchInstructions(profile, start, undefined, "retained");
+  return { launchGuidance, orderGuard };
 }
 
-export async function launchInstructions(profile: MemoryProfile, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void, retained = false) {
+export async function launchInstructions(profile: MemoryProfile, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void, mode: "start" | "resume" | "retained" = "start") {
   const guidance = profile?.learnedRules?.roleId === "legatus" && !profile.cleanMemory && roleMemoryEnabled() ? LEGATUS_GUIDANCE : undefined;
   const maxBytes = SHADOW_BLOCK_MAX_BYTES - (guidance ? Buffer.byteLength(guidance) + 2 : 0);
-  const learned = retained ? undefined : await launchMemory(profile, start, onPrepared, maxBytes);
+  const learned = mode === "retained" ? undefined : await launchMemory(profile, start, onPrepared, maxBytes);
   // Standing orders have a separate limit and must reach a seat in full.
   const own = start?.engine === "antigravity" ? [] : profile?.startContext?.rules ?? [];
-  const orders = await seatOrders(profile, start);
+  let orders = await seatOrders(profile, start);
+  // Membership survives rotation. Check the project's live designation after
+  // the asynchronous read, and again before a resumed host sends the text.
+  let orderGuard;
+  if (orders && mode !== "start" && profile?.learnedRules && start) {
+    const { orchestratorSeatSlotFor } = await import("@/lib/orchestrator/seats");
+    const { project } = profile.learnedRules;
+    const active = orchestratorSeatSlotFor(project).active;
+    if (active?.state !== "active" || active.conversationId !== start.conversationId) orders = undefined;
+    else orderGuard = {
+      current() {
+        const current = orchestratorSeatSlotFor(project).active;
+        return current?.state === "active" && current.conversationId === active.conversationId && current.seatEpoch === active.seatEpoch;
+      },
+      withoutOrders: [learned, guidance, ...own].filter(Boolean).join("\n\n") || undefined,
+    };
+  }
   return {
+    orderGuard,
     developerInstructions: [orders, learned, guidance, ...own].filter(Boolean).join("\n\n") || undefined,
     launchGuidance: [orders, guidance, ...own].filter(Boolean).join("\n\n"),
   };

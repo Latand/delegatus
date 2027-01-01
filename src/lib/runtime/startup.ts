@@ -4399,10 +4399,10 @@ async function adoptStructuredHostsPass(
         // The surviving process retains its original MCP capability and launch
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
-          const launchGuidance = await retainedCodexGuidance(launchProfile, {
+          const guidance = await retainedCodexGuidance(launchProfile, {
             engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd,
           });
-          return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions, launchGuidance,
+          return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions, ...guidance,
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }
@@ -4431,7 +4431,7 @@ async function adoptStructuredHostsPass(
           omitSkillsInstructions,
           nativeMemoryEnabled,
           ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
-          ...await launchInstructions(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }),
+          ...await launchInstructions(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }, "resume"),
           memoryDelivery,
           mcpServers: launchProfile?.mcpServers ?? ["viewer"],
           validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id,

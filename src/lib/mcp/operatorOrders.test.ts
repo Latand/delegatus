@@ -116,7 +116,7 @@ test("an order given to one seat reaches the next seat's instructions, with lear
   const id = nextSeat as `conversation_${string}`;
   const successor = storedRoleMemoryProfile(emptyLaunchProfile({ cwd: sandbox }), agentRegistry().conversation(id),
     agentRegistry().conversationMemberships(id));
-  const retained = () => retainedCodexGuidance(successor, { engine: "codex", conversationId: id, cwd: sandbox });
+  const retained = async () => (await retainedCodexGuidance(successor, { engine: "codex", conversationId: id, cwd: sandbox })).launchGuidance;
   for (const memory of ["", "off"]) {
     process.env.LLV_ROLE_MEMORY = memory;
     // The engine keeps this option through compaction; it is no message of the conversation.
@@ -135,6 +135,29 @@ test("an order given to one seat reaches the next seat's instructions, with lear
   expect(await retained()).not.toContain(words);
 });
 
+test("retained Codex checks the current project seat even with a stored seat selector", async () => {
+  const registry = agentRegistry();
+  registry.stampOrchestratorSeatIdentity({ project: PROJECT, conversationId: seat, seatEpoch: 1,
+    predecessorConversationId: null, designatedAt: AT, activatedAt: AT });
+  const id = seat as `conversation_${string}`;
+  const profile = storedRoleMemoryProfile(emptyLaunchProfile({ cwd: sandbox }), registry.conversation(id),
+    registry.conversationMemberships(id));
+  const retained = (conversationId: string) => retainedCodexGuidance(profile, { engine: "codex", conversationId, cwd: sandbox });
+  await give("Check the blue register.", standing());
+  const previous = await retained(seat);
+  expect(previous.launchGuidance).toContain("blue register");
+  expect(previous.orderGuard?.current()).toBe(true);
+  registry.stampOrchestratorSeatIdentity(designate(PROJECT, nextSeat));
+  await give("Check the green register.", standing(), nextSeat);
+  expect(previous.orderGuard?.current()).toBe(false);
+  expect((await retained(nextSeat)).launchGuidance).toContain("green register");
+  expect((await retained(seat)).launchGuidance).toBe("");
+  expect((await retained(otherSeat)).launchGuidance).toBe("");
+  const resumed = await launchInstructions(profile, { engine: "codex", conversationId: seat, cwd: sandbox }, undefined, "resume");
+  expect(resumed.launchGuidance).toBe("");
+  expect(resumed.developerInstructions ?? "").not.toContain("green register");
+});
+
 test("only seats get the block: not a clean start, a stage under a seat's role name or another role", async () => {
   await give("Never delete a branch.", standing("machine"));
   const seatMarker = { project: PROJECT, roleId: "orchestrator" };
@@ -145,7 +168,7 @@ test("only seats get the block: not a clean start, a stage under a seat's role n
   const stage = await launchInstructions(profile, attempt);
   expect(stage.developerInstructions ?? "").not.toContain("Never delete a branch");
   expect(stage.launchGuidance).toBe("");
-  expect(await retainedCodexGuidance(profile, attempt)).toBe("");
+  expect((await retainedCodexGuidance(profile, attempt)).launchGuidance).toBe("");
   for (const [project, roleId] of [[OTHER, "orchestrator"], [OTHER, "maintainer"], [ensureLegatusProject(), "legatus"]] as const) expect(await start(project, roleId)).toContain("Never delete a branch");
 });
 

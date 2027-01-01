@@ -748,12 +748,12 @@ async function recoverCandidate(
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
               const profile = storedRoleMemoryProfile(current.spec.launchProfile, registry.conversation(current.conversationId),
                 registry.conversationMemberships(current.conversationId));
-              const launchGuidance = await retainedCodexGuidance(profile, {
+              const guidance = await retainedCodexGuidance(profile, {
                 engine: "codex", ...memoryStartIdentity(registry, current.conversationId), cwd: current.spec.cwd,
               });
               authorize();
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
-                launchGuidance,
+                ...guidance,
                 startContext: current.spec.launchProfile?.startContext,
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",

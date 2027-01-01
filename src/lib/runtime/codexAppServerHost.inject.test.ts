@@ -267,11 +267,16 @@ test("start and resume add learned rules after account instructions in the devel
   }
 });
 
-test.skipIf(process.platform === "win32")("a retained socket places the update before starting the queued head", async () => {
+for (const refused of [false, true]) test.skipIf(process.platform === "win32")(
+  `a retained socket starts one queued head after a guidance update (refused=${refused})`, async () => {
   const root = scratchRoot();
   chmodSync(root, 0o700);
   const socket = join(root, "rpc.sock");
-  const server = new InjectAppServer(root, "retained-orders", "0.180.0");
+  const server = new InjectAppServer(root, `retained-orders-${refused}`, "0.180.0");
+  if (refused) {
+    server.injectErrorCode = -32600;
+    server.injectErrorMessage = "unknown method".padEnd(4808);
+  }
   server.resumeIdle = true;
   server.retained.push({ id: "head", clientUserMessageId: "same-client", input: [{ type: "text", text: "continue" }] });
   const listener = Bun.serve({
@@ -292,7 +297,7 @@ test.skipIf(process.platform === "win32")("a retained socket places the update b
     }, true);
     expect(server.requests.map(r => r.method).filter(m => ["thread/inject_items", "thread/queue/start", "turn/start"].includes(m)))
       .toEqual(["thread/inject_items", "thread/queue/start"]);
-    expect(server.injectedItems).toEqual([[{ type: "message", role: "developer",
+    expect(server.injectedItems).toEqual(refused ? [] : [[{ type: "message", role: "developer",
       content: [{ type: "input_text", text: expect.stringContaining("Updated seat guidance.") }] }]]);
   } finally {
     await host?.detachForViewerRestart();
@@ -300,13 +305,13 @@ test.skipIf(process.platform === "win32")("a retained socket places the update b
   }
 });
 
-for (const failure of ["method missing", "refused", "lost reply"] as const) {
+for (const failure of ["method missing", "unknown method", "refused", "lost reply"] as const) {
   test(`a guidance update with ${failure} logs no text and allows manual dispatch`, async () => {
     const server = new InjectAppServer(scratchRoot(), `orders-${failure.replace(" ", "-")}`, "0.180.0");
     server.resumeIdle = true;
     server.swallowInject = failure === "lost reply";
-    server.injectErrorCode = failure === "method missing" ? -32601 : -32000;
-    server.injectErrorMessage = "private content echoed by the engine";
+    server.injectErrorCode = failure === "method missing" ? -32601 : failure === "unknown method" ? -32600 : -32000;
+    server.injectErrorMessage = "private content echoed by the engine".padEnd(failure === "unknown method" ? 4808 : 40);
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     let host: CodexAppServerHost | undefined;
     try {
@@ -323,10 +328,59 @@ for (const failure of ["method missing", "refused", "lost reply"] as const) {
   });
 }
 
+test("manual dispatch sees one replacement per change to orders or guidance across resumes", async () => {
+  const root = scratchRoot();
+  const launches = ["Order A.\n\nRule A.", "Order A.\n\nRule A.", "Order B.\n\nRule A.", "Order B.\n\nRule A.",
+    "Order B.\n\nRule A.", "Order B.\n\nRule B."];
+  for (const [i, launchGuidance] of launches.entries()) {
+    const server = new InjectAppServer(root, "manual-orders", "0.180.0");
+    server.resumeIdle = true;
+    const host = await startHost(server, { launchGuidance, developerInstructions: `Learned ${i}.\n\n${launchGuidance}` }, i > 0);
+    try {
+      expect((await host.send({ id: `manual-${i}`, text: "continue" })).outcome).toBe("turn-started");
+      const changed = i > 0 && launches[i - 1] !== launchGuidance;
+      expect(server.requests.map(r => r.method).filter(m => ["thread/inject_items", "turn/start"].includes(m)))
+        .toEqual(changed ? ["thread/inject_items", "turn/start"] : ["turn/start"]);
+      expect(server.injectedItems).toEqual(changed ? [[{ type: "message", role: "developer", content: [{
+        type: "input_text", text: "These standing orders and launch instructions replace earlier versions.\n\n" + launchGuidance,
+      }] }]] : []);
+    } finally { await host.release(); }
+  }
+});
+
+test("rotation during host startup withholds orders without dropping learned instructions or blocking the turn", async () => {
+  const server = new InjectAppServer(scratchRoot(), "rotated-orders", "0.180.0");
+  server.resumeIdle = true;
+  const host = await startHost(server, {
+    launchGuidance: "Order for the current seat.", developerInstructions: "Order for the current seat.\n\nLearned.",
+    orderGuard: { current: () => false, withoutOrders: "Learned." },
+  }, true);
+  try {
+    expect(server.requests.find(r => r.method === "thread/resume")?.params.developerInstructions).toBe("Learned.");
+    expect(server.injectedItems).toEqual([]);
+    expect((await host.send({ id: "manual", text: "continue" })).outcome).toBe("turn-started");
+  } finally { await host.release(); }
+});
+
 test("ordinary resumes without launch guidance leave history alone", async () => {
   const server = new InjectAppServer(scratchRoot(), "ordinary-thread", "0.180.0");
+  server.accountInstructions = "Account instructions.";
+  appendFileSync(server.rolloutPath, JSON.stringify({ type: "response_item", payload: { type: "message", role: "developer",
+    content: [{ type: "input_text", text: server.accountInstructions }] } }) + "\n");
   const host = await startHost(server, { launchGuidance: "" }, true);
   try { expect(server.injectedItems).toEqual([]); } finally { await host.release(); }
+});
+
+for (const withdrawn of [false, true]) test(`legacy launch guidance beside retained learned instructions (withdrawn=${withdrawn})`, async () => {
+  const { renderLearnedRules } = await import("@/lib/memory/roleRender");
+  const learned = renderLearnedRules([{ scope: "machine", rules: [] }]);
+  const server = new InjectAppServer(scratchRoot(), `legacy-orders-${withdrawn}`, "0.180.0");
+  const orders = "Keep the original register.";
+  const original = withdrawn ? [learned, "Withdrawn guidance."] : [orders, learned];
+  appendFileSync(server.rolloutPath, JSON.stringify({ type: "response_item", payload: { type: "message", role: "developer",
+    content: [{ type: "input_text", text: original.join("\n\n") }] } }) + "\n");
+  const host = await startHost(server, { launchGuidance: withdrawn ? "" : orders }, true);
+  try { expect(server.injectedItems).toHaveLength(Number(withdrawn)); } finally { await host.release(); }
 });
 
 test("withdrawing the last launch rule clears it once and leaves learned rules alone", async () => {
