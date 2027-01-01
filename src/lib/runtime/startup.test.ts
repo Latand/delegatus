@@ -140,7 +140,8 @@ test.each([false, true])("startup socket adoption preserves skills policy (deleg
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const key = { engine: "codex" as const, sessionId: "skills-socket" };
   registry.upsert({ key, artifactPath: path.join(directory, "rollout.jsonl"), cwd: directory, accountId: null,
-    launchProfile: emptyLaunchProfile({ cwd: directory, omitSkillsInstructions: delegated, mcpServers: ["viewer"], plugins: [] }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, omitSkillsInstructions: delegated, mcpServers: ["viewer"], plugins: [],
+      startContext: { clean: false, role: null, repository: false, rules: ["Retained launch guidance."] } }),
     status: "idle", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null,
     structuredHost: { kind: "codex-app-server", endpoint: `codex-unix:${socket}`, process: captureProcessIdentity(process.pid)!,
       eventCursor: 0, protocolVersion: "fixture", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
@@ -152,6 +153,8 @@ test.each([false, true])("startup socket adoption preserves skills policy (deleg
       adopt: async (store, optionsFor) => {
         const options = await optionsFor(store.readOnlySnapshot().entries["codex:skills-socket"]!);
         expect(options.omitSkillsInstructions).toBe(delegated);
+        expect(options.launchGuidance).toBe("Retained launch guidance.");
+        expect(options.memoryDelivery).toBeUndefined();
         expect(options.mcpServers).toEqual(["viewer"]);
         expect(options.plugins).toEqual([]);
         observed = true;

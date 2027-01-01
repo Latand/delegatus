@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
+import { orderBlock } from "@/lib/decisions/orderBlock";
 import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import { FileRuntimeEventStore } from "./eventStore";
 import { structuredContent } from "./structuredContent";
@@ -24,6 +25,8 @@ afterEach(() => restoreFeatureReader());
 // the Viewer requires a subscription account, while this local Responses
 // provider deliberately has no credentials. No operator environment is copied.
 const codexBinary = process.env.LLV_CODEX_BINARY ?? "codex";
+const installed = Bun.which(codexBinary) !== null;
+if (!installed) console.warn("Skipping native Responses tests because Codex is unavailable. Set LLV_CODEX_BINARY or install codex on PATH.");
 // Real app-server startup shares the gate's CPU and I/O budget. Keep the
 // production RPC deadline and add setup time to each case's assertion budget.
 const STARTUP_ALLOWANCE_MS = 30_000;
@@ -35,7 +38,7 @@ async function until(predicate: () => boolean, timeout = 10_000) {
 function sse(type: string, data: object) {
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 }
-async function fixture() {
+async function fixture(initial: Partial<CodexAppServerHostOptions> = {}) {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "inj-real-"));
   const model = "fixture-model";
   const requests: Array<{ body: { input?: unknown[] } }> = [];
@@ -88,6 +91,7 @@ plugins = false
   const env: NodeJS.ProcessEnv = { NODE_ENV: "test", PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TMPDIR: path.join(root, "t"), LANG: "C.UTF-8" };
 
   const hostOptions: CodexAppServerHostOptions = {
+    ...initial,
     cwd,
     binary: codexBinary,
     codexHome,
@@ -194,7 +198,7 @@ plugins = false
   };
 }
 
-test("real Codex: active-turn injection is explicitly refused before the unbound RPC", async () => {
+test.skipIf(!installed)("real Codex: active-turn injection is explicitly refused before the unbound RPC", async () => {
   const f = await fixture();
   try {
     expect(f.host.supportsActiveTurnInject).toBe(false);
@@ -212,7 +216,7 @@ test("real Codex: active-turn injection is explicitly refused before the unbound
   } finally { await f.stop(); }
 }, 45_000 + STARTUP_ALLOWANCE_MS);
 
-test("real Codex: idle injection persists with no generation", async () => {
+test.skipIf(!installed)("real Codex: idle injection persists with no generation", async () => {
   const f = await fixture();
   try {
     const at = f.rpcOut.length;
@@ -225,7 +229,7 @@ test("real Codex: idle injection persists with no generation", async () => {
   } finally { await f.stop(); }
 }, 20_000 + STARTUP_ALLOWANCE_MS);
 
-test("real Codex: live context refusal leaves interrupt independent and writes nothing", async () => {
+test.skipIf(!installed)("real Codex: live context refusal leaves interrupt independent and writes nothing", async () => {
   const f = await fixture();
   try {
     const send = await f.host.send({ id: "start-interrupted-turn", text: "start fixture turn" });
@@ -240,7 +244,7 @@ test("real Codex: live context refusal leaves interrupt independent and writes n
   } finally { await f.stop(); }
 }, 20_000 + STARTUP_ALLOWANCE_MS);
 
-test("real Codex: writer generation drift after admission produces zero injections", async () => {
+test.skipIf(!installed)("real Codex: writer generation drift after admission produces zero injections", async () => {
   const f = await fixture();
   try {
     const receipt = f.admit();
@@ -253,7 +257,7 @@ test("real Codex: writer generation drift after admission produces zero injectio
 }, 20_000 + STARTUP_ALLOWANCE_MS);
 
 for (const loss of ["child exit", "host release"] as const) {
-  test(`real Codex: lost acknowledgement followed by ${loss} remains uncertain without replay`, async () => {
+  test.skipIf(!installed)(`real Codex: lost acknowledgement followed by ${loss} remains uncertain without replay`, async () => {
     const f = await fixture();
     try {
       f.dropAck();
@@ -269,7 +273,7 @@ for (const loss of ["child exit", "host release"] as const) {
   }, 20_000 + STARTUP_ALLOWANCE_MS);
 }
 
-test("real Codex: a resumed thread's next model request carries the Telegram notice once", async () => {
+test.skipIf(!installed)("real Codex: a resumed thread's next model request carries the Telegram notice once", async () => {
   const f = await fixture();
   let resumed: CodexAppServerHost | undefined;
   try {
@@ -294,3 +298,99 @@ test("real Codex: a resumed thread's next model request carries the Telegram not
     await f.stop();
   }
 }, 60_000 + 2 * STARTUP_ALLOWANCE_MS);
+
+test.skipIf(!installed)("real Codex refreshes changed standing orders and launch guidance once before the next request", async () => {
+  const learned = "Learned fixture rule.";
+  const options = (decision: string, guidance: string) => {
+    const orders = orderBlock([{
+      id: "fixture-order", decisionId: "fixture", scope: "project", project: "native-orders", taskId: null,
+      term: "changed", until: null, about: "other", givenBy: "operator", givenAt: "2026-10-12T00:00:00.000Z",
+      question: decision, decision, comment: null, quote: null,
+    }]);
+    return { developerInstructions: [orders, learned, guidance].join("\n\n"), launchGuidance: [orders, guidance].join("\n\n") };
+  };
+  const initial = options("Earlier standing order.", "Earlier guidance.");
+  const current = options("Current standing order.", "Changed guidance.");
+  const next = options("Second standing order.", "Changed guidance.");
+  const guidanceOnly = options("Second standing order.", "Latest guidance.");
+  const launches = [initial, initial, current, current, current, current, next, guidanceOnly];
+  const f = await fixture(initial);
+  let host = f.host;
+  let updates = 0;
+  try {
+    f.releaseFirst();
+    for (const [i, instructions] of launches.entries()) {
+      if (i) {
+        host = await f.resume(instructions);
+        if (instructions !== launches[i - 1]) updates++;
+      }
+      await host.send({ id: `turn-${i}`, text: `fixture turn ${i}` });
+      await until(() => f.requests.length === i + 1 && f.notes.filter(n => n.method === "turn/completed").length === i + 1);
+      const input = JSON.stringify(f.requests[i]!.body.input);
+      expect(input.split(learned)).toHaveLength(2);
+      expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(updates);
+      if (updates) {
+        const replaces = input.lastIndexOf("These standing orders and launch instructions replace earlier versions");
+        expect(replaces).toBeGreaterThan(input.indexOf("Earlier guidance."));
+        const section = JSON.stringify(instructions.launchGuidance).slice(1, -1);
+        expect(input.split(section)).toHaveLength(2);
+        expect(input.slice(replaces)).toContain(section);
+        expect(input.slice(replaces)).not.toContain("Earlier standing order.");
+      }
+      await host.release();
+    }
+  } finally {
+    await host.release().catch(() => {});
+    await f.stop();
+  }
+}, 60_000 + 8 * STARTUP_ALLOWANCE_MS);
+
+for (const scenario of ["withdrawn", "unchanged", "ordinary", "interrupted save"] as const) {
+  test.skipIf(!installed)(`real Codex resumes with missing or stale guidance digest: ${scenario}`, async () => {
+    const cut = scenario === "interrupted save";
+    const original = scenario === "ordinary" ? undefined : "Consult the original register.";
+    const launchGuidance = cut ? "Consult the replacement register." : scenario === "unchanged" ? original! : "";
+    const compose = (rule?: string) => [original && "Fixture learned rule.", rule].filter(Boolean).join("\n\n") || undefined;
+    const current = { launchGuidance, developerInstructions: compose(launchGuidance) };
+    // A pre-upgrade launch only supplied the composed developer instructions.
+    const f = await fixture({ developerInstructions: compose(original), launchGuidance: cut ? original : undefined });
+    let host = f.host;
+    const calls = (method: string) => f.rpcOut.filter(row => row.method === method).length;
+    try {
+      const first = await host.send({ id: "seed", text: "First turn" });
+      await until(() => f.requests.length === 1);
+      if (cut) {
+        if (first.outcome !== "turn-started") throw Error("missing seed turn");
+        await host.nativeQueue!.queue.add("queued", [{ type: "text", text: "Queued follow-up" }]);
+        await host.interrupt(first.turnId);
+      }
+      f.releaseFirst();
+      await until(() => f.notes.some(n => n.method === "turn/completed"));
+      await host.release();
+      if (cut) {
+        await expect(f.resume({ ...current, assertCurrent: () => {
+          // The first authority check after the RPC runs before saving the digest.
+          if (calls("thread/inject_items")) {
+            f.killChild();
+            throw Error("cut after injection");
+          }
+        } })).rejects.toThrow("cut after injection");
+        expect(calls("thread/queue/start")).toBe(0);
+        expect(fs.readFileSync(host.identity.path!, "utf8").split(launchGuidance)).toHaveLength(2);
+      }
+      host = await f.resume(current);
+      if (!cut) await host.send({ id: "manual", text: "Manual follow-up" });
+      await until(() => f.requests.length === 2 && f.notes.filter(n => n.method === "turn/completed").length === 2);
+      const input = JSON.stringify(f.requests[1]!.body.input);
+      expect(input.split(cut ? "Queued follow-up" : "Manual follow-up")).toHaveLength(2);
+      expect(calls("thread/queue/start")).toBe(Number(cut));
+      if (original) expect(input.split("Fixture learned rule.")).toHaveLength(2);
+      if (cut || scenario === "withdrawn") {
+        expect(input.split(launchGuidance || "No standing orders or launch instructions remain in force.")).toHaveLength(2);
+      }
+      await host.release();
+      host = await f.resume(current);
+      expect(calls("thread/inject_items")).toBe(Number(cut || scenario === "withdrawn"));
+    } finally { await host.release(); await f.stop(); }
+  }, 120_000);
+}

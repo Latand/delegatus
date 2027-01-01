@@ -14,7 +14,7 @@ import { recordChatDecision } from "@/lib/decisions/chatDecision";
 import { ORDER_BLOCK_LIMIT, ORDER_RULES } from "@/lib/decisions/orderBlock";
 import { recordOrder } from "@/lib/decisions/orders";
 import { readOrdersInForce } from "@/lib/decisions/orderReads";
-import { learnedRulesForLaunchProfile } from "@/lib/memory/roleLaunch";
+import { launchInstructions, learnedRulesForLaunchProfile, retainedCodexGuidance, storedRoleMemoryProfile } from "@/lib/memory/roleLaunch";
 import { defaultSeatTickSettings, readSeatTickSettings, writeSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { seatRedirectNote } from "@/lib/orchestrator/seatChannel";
@@ -40,7 +40,9 @@ let seat = "", nextSeat = "", otherSeat = "", legatus = "";
 function designate(project: string, conversationId: string) {
   const intent = { project, conversationId, clientRequestId: `designate-${conversationId}` };
   beginOrchestratorSeatIntent({ ...intent, mandate: "Fixture seat", mode: "existing", now: AT });
-  if (completeOrchestratorSeatIntent({ ...intent, path: null, now: AT }).kind !== "activated") throw new Error("fixture seat");
+  const result = completeOrchestratorSeatIntent({ ...intent, path: null, now: AT });
+  if (result.kind !== "activated") throw new Error("fixture seat");
+  return result.seat;
 }
 /** The operator's next message, one minute after the last. */
 function say(conversationId: string, text: string, origin: MessageOrigin = { kind: "operator" }, key = `m${++requests}`): string {
@@ -110,13 +112,19 @@ const inForce = (project = PROJECT) => readOrdersInForce(project).map(order => o
 test("an order given to one seat reaches the next seat's instructions, with learned memory off too", async () => {
   const words = "Never spend paid credits on this project.";
   await give(words, standing());
-  designate(PROJECT, nextSeat);
+  agentRegistry().stampOrchestratorSeatIdentity(designate(PROJECT, nextSeat));
+  const id = nextSeat as `conversation_${string}`;
+  const successor = storedRoleMemoryProfile(emptyLaunchProfile({ cwd: sandbox }), agentRegistry().conversation(id),
+    agentRegistry().conversationMemberships(id));
+  const retained = async () => (await retainedCodexGuidance(successor, { engine: "codex", conversationId: id, cwd: sandbox })).launchGuidance;
   for (const memory of ["", "off"]) {
     process.env.LLV_ROLE_MEMORY = memory;
     // The engine keeps this option through compaction; it is no message of the conversation.
     const options = await claudeStructuredHostOptions({ spec: { cwd: sandbox, launchProfile: emptyLaunchProfile({ cwd: sandbox, learnedRules: { project: PROJECT, roleId: "orchestrator" } }) },
       account: { home: sandbox, kind: "managed" } } as never, { env: {}, host: {} } as never);
     expect(options.appendSystemPrompt).toContain(words);
+    expect(await retained()).toContain(words);
+    expect((await launchInstructions(successor)).launchGuidance).toEqual(await retained());
   }
   // The replaced seat no longer records; the next one still ends what it inherited.
   expect(await record(seat)({ quote: words, question: words, decision: words })).toMatchObject({ ok: false, code: "decision_seat_required" });
@@ -124,6 +132,30 @@ test("an order given to one seat reaches the next seat's instructions, with lear
   const lifted = await give("You may spend paid credits here again.", { ends: [held!.id] }, nextSeat);
   expect(lifted).toMatchObject({ order: null, ended: [held!.id] });
   expect(await start()).not.toContain(words);
+  expect(await retained()).not.toContain(words);
+});
+
+test("retained Codex checks the current project seat even with a stored seat selector", async () => {
+  const registry = agentRegistry();
+  registry.stampOrchestratorSeatIdentity({ project: PROJECT, conversationId: seat, seatEpoch: 1,
+    predecessorConversationId: null, designatedAt: AT, activatedAt: AT });
+  const id = seat as `conversation_${string}`;
+  const profile = storedRoleMemoryProfile(emptyLaunchProfile({ cwd: sandbox }), registry.conversation(id),
+    registry.conversationMemberships(id));
+  const retained = (conversationId: string) => retainedCodexGuidance(profile, { engine: "codex", conversationId, cwd: sandbox });
+  await give("Check the blue register.", standing());
+  const previous = await retained(seat);
+  expect(previous.launchGuidance).toContain("blue register");
+  expect(previous.orderGuard?.current()).toBe(true);
+  registry.stampOrchestratorSeatIdentity(designate(PROJECT, nextSeat));
+  await give("Check the green register.", standing(), nextSeat);
+  expect(previous.orderGuard?.current()).toBe(false);
+  expect((await retained(nextSeat)).launchGuidance).toContain("green register");
+  expect((await retained(seat)).launchGuidance).toBe("");
+  expect((await retained(otherSeat)).launchGuidance).toBe("");
+  const resumed = await launchInstructions(profile, { engine: "codex", conversationId: seat, cwd: sandbox }, undefined, "resume");
+  expect(resumed.launchGuidance).toBe("");
+  expect(resumed.developerInstructions ?? "").not.toContain("green register");
 });
 
 test("only seats get the block: not a clean start, a stage under a seat's role name or another role", async () => {
@@ -131,8 +163,12 @@ test("only seats get the block: not a clean start, a stage under a seat's role n
   const seatMarker = { project: PROJECT, roleId: "orchestrator" };
   expect(await learnedRulesForLaunchProfile({ cleanMemory: true, learnedRules: seatMarker })).toBeUndefined();
   for (const roleId of ["reviewer", "builder"]) expect(await learnedRulesForLaunchProfile({ learnedRules: { project: PROJECT, roleId } }) ?? "").not.toContain("Never delete a branch");
-  const stage = await learnedRulesForLaunchProfile({ learnedRules: seatMarker }, { engine: "codex", conversationId: seat, attempt: { pipelineId: "p", stageId: "s", attempt: 1 }, cwd: sandbox, home: sandbox });
-  expect(stage ?? "").not.toContain("Never delete a branch");
+  const attempt = { engine: "codex" as const, conversationId: seat, attempt: { pipelineId: "p", stageId: "s", attempt: 1 }, cwd: sandbox, home: sandbox };
+  const profile = { learnedRules: seatMarker };
+  const stage = await launchInstructions(profile, attempt);
+  expect(stage.developerInstructions ?? "").not.toContain("Never delete a branch");
+  expect(stage.launchGuidance).toBe("");
+  expect((await retainedCodexGuidance(profile, attempt)).launchGuidance).toBe("");
   for (const [project, roleId] of [[OTHER, "orchestrator"], [OTHER, "maintainer"], [ensureLegatusProject(), "legatus"]] as const) expect(await start(project, roleId)).toContain("Never delete a branch");
 });
 

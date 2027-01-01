@@ -21,7 +21,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { readOnlyRoleProfile } from "@/lib/agent/readOnlyRole";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
-import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
+import { launchInstructions, learnedRulesForLaunchProfile, memoryStartIdentity, retainedCodexGuidance, roleMemoryProfileForIdentity, storedRoleMemoryProfile } from "@/lib/memory/roleLaunch";
 import type { MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
@@ -4390,27 +4390,19 @@ async function adoptStructuredHostsPass(
             assertActive();
             return registry.ensureConversation(entry.key.engine, entry.artifactPath, entry.accountId);
           })));
-        const memoryRole = conversation?.agentRole === "orchestrator" || conversation?.agentRole === "maintainer" || conversation?.agentRole === "legatus"
-          ? conversation.agentRole
-          : null;
-        const memberships = conversation ? startupHostSnapshot(registry, entry.key, true).memberships[conversation.id] : undefined;
-        const seatMembership = memberships?.find(row => row.kind === "orchestrator" && row.role === memoryRole) ?? null;
-        const seatProject = seatMembership?.containerId ?? null;
-        const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? entry.launchProfile?.project;
-        const launchProfile = readOnlyRoleProfile(conversation?.agentRole, "codex", roleMemoryProfileForIdentity(
-          entry.launchProfile,
-          memoryRole,
-          memoryProject,
-          Boolean(seatMembership && seatMembership.containerId === memoryProject),
-          storedOperatorRoot(conversation, memberships),
-        )) ?? undefined;
+        const memberships = startupHostSnapshot(registry, entry.key, true).memberships[conversation.id];
+        const launchProfile = readOnlyRoleProfile(conversation.agentRole, "codex",
+          storedRoleMemoryProfile(entry.launchProfile, conversation, memberships));
         const owner = resolveCodexOwner(entry);
         const omitSkillsInstructions = launchProfile?.omitSkillsInstructions === true || sessionOriginFor(conversation) === "delegated";
         const stageEnvironment = { ...startupEnvironment, ...await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd) };
         // The surviving process retains its original MCP capability and launch
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
-          return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
+          const guidance = await retainedCodexGuidance(launchProfile, {
+            engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd,
+          });
+          return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions, ...guidance,
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }
@@ -4439,7 +4431,7 @@ async function adoptStructuredHostsPass(
           omitSkillsInstructions,
           nativeMemoryEnabled,
           ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
-          developerInstructions: await learnedRulesForLaunchProfile(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }),
+          ...await launchInstructions(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }, "resume"),
           memoryDelivery,
           mcpServers: launchProfile?.mcpServers ?? ["viewer"],
           validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id,

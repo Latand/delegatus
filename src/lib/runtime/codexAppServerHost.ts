@@ -8,6 +8,7 @@ import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "./engi
 import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity";
 import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, type HostStopDiagnostic } from "./hostExit";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
+import { LEARNED_RULES_HEADING } from "@/lib/memory/roleRender";
 import { engineMemoryOff } from "@/lib/memory/source";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
 import type { LaunchedWorker } from "@/lib/agent/launchedWorker";
@@ -20,7 +21,8 @@ import { CodexRealtimeTranscript } from "./codexRealtimeTranscript";
 import type { NativeQueueInput } from "./nativeCodexQueue";
 import { StructuredAnswerError, StructuredSendRefusedError } from "./engineHost";
 import type { DeliveryTimingMark, DeliveryTimingObserver, FirstDispatchEvidence } from "./engineHost";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
+import { statePath } from "@/lib/configDir";
 import os from "node:os";
 import { videoAttachmentRoots, videoDigestRoot } from "./videoAttachmentIntake";
 import { digestVideo, MAX_VIDEO_FRAMES, probeVideo, videoDigestText, videoPathsInText, videoToolInstruction, videoToolPath } from "@/lib/videoInput";
@@ -270,6 +272,9 @@ export interface CodexAppServerHostOptions {
   /** Effective native-memory decision shared with the delivery ledger. */
   nativeMemoryEnabled?: boolean;
   developerInstructions?: string;
+  /** Standing orders and launch guidance only, excluding learned rules. */
+  launchGuidance?: string;
+  orderGuard?: { current(): boolean; withoutOrders?: string };
   /** Launch observations must reach the report even when memory is disabled. */
   runtimeInstructions?: string;
   /** Enforce returned cwd identity for the cleaner's disposable workspace. */
@@ -1311,6 +1316,79 @@ function threadStatus(value: unknown): ThreadStatus | null {
   return { type, activeFlags };
 }
 
+async function readGuidanceDigest(file: string): Promise<string | null> {
+  try {
+    const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    try {
+      const { buffer, bytesRead } = await handle.read(Buffer.alloc(65));
+      const digest = buffer.toString("utf8", 0, bytesRead);
+      return /^[a-f0-9]{64}$/.test(digest) ? digest : null;
+    } finally { await handle.close(); }
+  } catch { return null; }
+}
+
+const GUIDANCE_REPLACEMENT = "These standing orders and launch instructions replace earlier versions.";
+
+function developerText(row: unknown): string | null {
+  const item = record(record(row)?.payload);
+  if (record(row)?.type !== "response_item" || item?.role !== "developer" || item.type !== "message") return null;
+  const part = Array.isArray(item.content) ? record(item.content[0]) : null;
+  return part?.type === "input_text" ? stringField(part, "text") : null;
+}
+
+// The launch block is in the first developer message. A completed idle
+// injection is at the other end. Never walk the intervening conversation.
+async function guidanceInHistory(path: string | null, update: string, legacy: boolean,
+  options: CodexAppServerHostOptions, account: string): Promise<boolean> {
+  const { launchGuidance: text, developerInstructions: instructions } = options;
+  const ordinary = legacy && !text;
+  if (!path) return ordinary;
+  try {
+    const file = await fs.promises.open(path, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile()) return ordinary;
+      const length = Math.min(stat.size, 128 * 1024);
+      const read = async (position: number) => {
+        const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, position);
+        const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
+        if (position) lines.shift();
+        return lines;
+      };
+      const tail = await read(stat.size - length);
+      for (const line of tail.toReversed()) {
+        if (!line.includes(GUIDANCE_REPLACEMENT) && !line.includes('"compacted"')) continue;
+        const row = JSON.parse(line);
+        if (row?.type === "compacted") break;
+        const placed = developerText(row);
+        if (placed?.startsWith(GUIDANCE_REPLACEMENT + "\n\n")) return placed === update;
+      }
+      if (!legacy) return false;
+      for (const line of stat.size === length ? tail : await read(0)) {
+        if (!line.includes('"developer"')) continue;
+        const first = developerText(JSON.parse(line));
+        if (!first) continue;
+        // Codex adds its own skills and permission blocks as separate parts.
+        if (first.startsWith("<skills_instructions>") || first.startsWith("<permissions instructions>")) return ordinary;
+        const block = first === account ? "" : account && first.startsWith(account + "\n\n") ? first.slice(account.length + 2) : first;
+        if (block === instructions || block === text) return true;
+        // A retained process has no fresh selection to compare. Skip the
+        // rendered heading, scope lists and footer between orders and rules.
+        const parts = block.split("\n\n");
+        const heading = parts.findIndex(part => part.startsWith(LEARNED_RULES_HEADING));
+        if (heading >= 0) {
+          let footer = heading + 1;
+          while (parts[footer]?.includes("\n- ")) footer++;
+          parts.splice(heading, footer - heading + 1);
+        }
+        if (parts.at(-1) === TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE) parts.pop();
+        return parts.join("\n\n") === text;
+      }
+    } finally { await file.close(); }
+  } catch { /* Missing or incomplete history cannot prevent adoption. */ }
+  return ordinary;
+}
+
 /** One app-server connection with durable callbacks and event replay. */
 export class CodexAppServerHost implements EngineHost, TierCapableHost {
   readonly identity: CodexThreadIdentity;
@@ -1346,6 +1424,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private readonly onEventCursorRecovery: RuntimeEventCursorRecoveryReporter | undefined;
   private readonly resolveImagePath: (ref: StructuredImageRef) => string;
   private readonly pending = new Map<number, PendingRpc>();
+  private noticeRequestId?: number;
   private pendingRealtimeStart: PendingRealtimeStart | null = null;
   /* Why a live call's failure has to be retained (#664): the browser holds the
      WebRTC leg, while `thread/realtime/error` arrives on the app-server's own
@@ -1853,14 +1932,16 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
          the model only what changed, so there the line goes into its history
          below, where the next turn reads it. An engine too old to take a
          history item still gets the instructions. */
-      const learnedInstructions = options.cleanMemory && !clean ? undefined : options.developerInstructions;
+      const learnedInstructions = options.cleanMemory && !clean ? undefined
+        : options.orderGuard?.current() === false ? options.orderGuard.withoutOrders : options.developerInstructions;
+      const accountInstructions = typeof configRead.config?.developer_instructions === "string" ? configRead.config.developer_instructions.trim() : "";
       const noticeIntoHistory = !clean && !options.socketOwner && telegram.unavailable && Boolean(threadId) && provisional.supportsNativeHistory() && !learnedInstructions;
       /* The thread parameter replaces the account's own developer
          instructions; keep those before this run's learned rules and notice. */
       const runInstructions = clean ? { developerInstructions: learnedInstructions ?? "" } : learnedInstructions || options.runtimeInstructions || telegram.unavailable && !noticeIntoHistory
         ? {
           developerInstructions: [
-            typeof configRead.config?.developer_instructions === "string" ? configRead.config.developer_instructions.trim() : "",
+            accountInstructions,
             learnedInstructions,
             options.runtimeInstructions,
             telegram.unavailable && !noticeIntoHistory ? TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE : "",
@@ -1936,6 +2017,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       options.assertCurrent?.();
       /* Before the queue's head can start a turn, so the first turn of this
          run already reads it. */
+      if (options.launchGuidance !== undefined && !provisional.activeTurnId) {
+        await provisional.refreshLaunchGuidance(options.launchGuidance, threadId ? options : undefined, accountInstructions);
+        options.assertCurrent?.();
+      }
       if (noticeIntoHistory) await provisional.injectRunNotice(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       options.assertCurrent?.();
       if (threadId && !deliberatelyPaused && threadStatus(result)?.type === "idle") await provisional.recoverIdleNativeQueue();
@@ -2044,17 +2129,48 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (this.imageInputSupport === "supported") this.setSessionStatus(this.engineStatus, this.activeFlags);
   }
 
+  /** A matching digest needs no history read. On a mismatch, a persisted
+   * replacement may have outlived its acknowledgement or digest write. */
+  private async refreshLaunchGuidance(text: string, resume: CodexAppServerHostOptions | undefined, account: string): Promise<void> {
+    if (!resume && !text) return;
+    const directory = statePath("codex-launch-guidance");
+    const file = join(directory, createHash("sha256").update(this.identity.threadId).digest("hex"));
+    const digest = createHash("sha256").update(text).digest("hex");
+    if (resume) {
+      const previous = await readGuidanceDigest(file);
+      if (previous === digest) return;
+      const update = GUIDANCE_REPLACEMENT + "\n\n" + (text || "No standing orders or launch instructions remain in force.");
+      const current = await guidanceInHistory(this.identity.path, update, previous === null, resume, account);
+      if (resume.orderGuard?.current() === false) return;
+      if (!current && (this.injectCapability === "unsupported" || !await this.injectRunNotice(update, Math.min(1000, this.requestTimeoutMs)))) {
+        console.warn("[codex] launch guidance update was not placed on resume");
+        return;
+      }
+    }
+    this.openingAuthority?.();
+    const temporary = file + "." + randomUUID();
+    try {
+      await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+      await fs.promises.writeFile(temporary, digest, { mode: 0o600, flag: "wx" });
+      await fs.promises.rename(temporary, file);
+    } catch {
+      await fs.promises.unlink(temporary).catch(() => {});
+      console.warn("[codex] could not save the launch guidance digest");
+    }
+  }
+
   /**
    * One developer line for this run, appended to the resumed thread's history.
    * It is a courtesy to the agent: a launch that could not place it goes on.
    */
-  private async injectRunNotice(text: string): Promise<void> {
+  private async injectRunNotice(text: string, timeoutMs = this.requestTimeoutMs): Promise<boolean> {
     try {
       await this.rpc("thread/inject_items", {
         threadId: this.identity.threadId,
         items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }],
-      }, this.requestTimeoutMs, true);
-    } catch { /* the run starts without the line */ }
+      }, timeoutMs, true);
+      return true;
+    } catch { return false; }
   }
 
   private supportsNativeHistory(): boolean {
@@ -4832,6 +4948,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (this.dead || this.releasing || this.released) return Promise.reject(new Error("Codex app-server host is unavailable"));
     try { this.protocol.assertRequest(method, params, this.experimentalApi); } catch (error) { return Promise.reject(error); }
     const id = this.nextRpcId++;
+    if (preserveHost && method === "thread/inject_items") this.noticeRequestId = id;
     if (REPLAY_ENVELOPE_METHODS.has(method)) this.trackReplayEnvelopeRequest(id);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -5129,6 +5246,15 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   private acceptParsedMessage(message: JsonObject, reconcileBufferedLifecycle = false, receivedAt?: string,
     silenceReceipt?: CodexSilenceReceipt): void {
+    // Codex can include its entire list of methods in a refusal. Discard
+    // this diagnostic only for our optional notice, keeping envelope checks.
+    if (typeof message.id === "number" && message.id === this.noticeRequestId && !("method" in message)) {
+      this.noticeRequestId = undefined;
+      const error = record(message.error);
+      if (error && typeof error.message === "string" && error.message.length <= 8192) {
+        error.message = "optional notice refused";
+      }
+    }
     try { parseAppServerMessage(message); }
     catch (error) { this.fail(error instanceof Error ? error : new Error("Invalid Codex protocol envelope")); return; }
     const id = message.id;
