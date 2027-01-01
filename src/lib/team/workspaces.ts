@@ -1,7 +1,9 @@
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectSpelling } from "@/lib/displayNames";
+import type { Locale } from "@/lib/i18n/core";
 import { operatorLocale } from "@/lib/operator/settings";
 import { pinnedProjectAliases, projectAliasKeys, projectAliasResolver, type ProjectAliasSnapshot } from "@/lib/projects/aliases";
 import { manualProjectRegistered, projectCurationSnapshot } from "@/lib/projects/curation";
+import { distinctProjectLabels } from "@/lib/projects/projectName";
 import { conversationCatalogProjectsSnapshot, conversationCatalogReady, conversationCatalogSnapshot } from "@/lib/scanner/conversationCatalog";
 
 import {
@@ -303,10 +305,11 @@ export function placeCreatedProject(store: TeamStore, actor: Member, project: un
 /**
  * Every project the installation knows, one row per canonical key: one pass
  * over the conversation catalog the scanner already holds in memory, then the
- * manual projects. Read only by the Team page's Workspaces tab and the
- * workspace page, when they open and after their own writes.
+ * manual projects. `displayName` is the catalog's own spelling, which a new
+ * project's name is checked against; the lists a person reads take
+ * `workspaceCatalog`.
  */
-export function workspaceCatalog(options: { resolve?: ProjectResolver } = {}): { ready: boolean; projects: WorkspaceCatalogProject[] } {
+export function knownProjectRows(options: { resolve?: ProjectResolver } = {}): WorkspaceCatalogProject[] {
   const resolve = options.resolve ?? projectAliasResolver();
   const rows = new Map<string, { smt: number; named: string | null; namedAt: number }>();
   for (const entry of conversationCatalogSnapshot()) {
@@ -333,11 +336,29 @@ export function workspaceCatalog(options: { resolve?: ProjectResolver } = {}): {
   }
   const projects = [...rows].map(([project, row]): WorkspaceCatalogProject => ({
     project,
-    displayName: projectDisplayName(project, row.named ?? manualNames.get(project)),
+    displayName: projectSpelling(project, row.named ?? manualNames.get(project)),
     smt: row.smt,
   }));
   projects.sort((a, b) => b.smt - a.smt || compareCodeUnits(a.project, b.project));
-  return { ready: conversationCatalogReady(), projects };
+  return projects;
+}
+
+/**
+ * The rows the Team page's Workspaces tab and the workspace page list, read
+ * when they open and after their own writes. Each is named by the one server
+ * rule, and names two of them share are told apart. `placed` are the keys a
+ * workspace holds, listed even when the catalog has no conversation of theirs;
+ * `visible` keeps the rows, and so the hints, to what the reader may see.
+ */
+export function workspaceCatalog({ resolve = projectAliasResolver(), locale = operatorLocale() ?? "en", placed = [], visible = () => true }: {
+  resolve?: ProjectResolver; locale?: Locale; placed?: readonly string[]; visible?: (project: string) => boolean;
+} = {}): { ready: boolean; projects: WorkspaceCatalogProject[] } {
+  const known = knownProjectRows({ resolve });
+  const listed = new Set(known.map((row) => row.project));
+  const rows = [...known, ...[...new Set(placed)].filter((project) => !listed.has(project)).map((project) => ({ project, displayName: project, smt: 0 }))]
+    .filter((row) => visible(row.project));
+  const labels = distinctProjectLabels(rows.map((row) => row.project), locale);
+  return { ready: conversationCatalogReady(), projects: rows.map((row) => ({ ...row, displayName: labels.get(row.project)! })) };
 }
 
 /** The raw key that makes one project known to the installation, or null: the

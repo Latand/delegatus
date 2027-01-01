@@ -39,6 +39,7 @@ import {
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { TelegramBotError, telegramBotService } from "@/lib/telegram/bot/service";
 import { parseTelegramChatReference } from "@/lib/telegram/chatReference";
+import { reportsMayGoTo } from "@/lib/telegram/bot/postingRule";
 import { refuseAnonymous, recordTeamEvent, teamActor } from "@/lib/team";
 import { assertProjectReportDestination } from "@/lib/team/workspaceDefaults";
 import { TeamError } from "@/lib/team/members";
@@ -135,7 +136,7 @@ function projectParam(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-type ReportChat = { chat?: string; chatId: string; alias: string | null; username?: string | null; isForum?: boolean | null; postAllowed: boolean };
+type ReportChat = { chat?: string; chatId: string; type?: string; alias: string | null; username?: string | null; isForum?: boolean | null; postAllowed: boolean };
 
 function reportChoiceRefusal(actor: ReturnType<typeof teamActor>, project: string, chatId: string | null, chats: readonly ReportChat[]): NextResponse | null {
   const anonymous = refuseAnonymous(actor);
@@ -250,8 +251,10 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
           entry.chat === reference || entry.chatId === reference || entry.alias?.toLowerCase() === reference.toLowerCase()
           || (reference.startsWith("@") && entry.username?.toLowerCase() === reference.slice(1).toLowerCase())
         ));
-        if (input.link || (!match && (/^-?\d+$/.test(reference) || reference.startsWith("@")))) {
-          const added = await service.addChat(reference);
+        // A private chat known only because agents may write there is set up like one Delegatus never saw.
+        const unset = match?.postAllowed && !reportsMayGoTo(match) ? match : undefined;
+        if (input.link || unset || (!match && (/^-?\d+$/.test(reference) || reference.startsWith("@")))) {
+          const added = await service.addChat(unset?.chatId ?? reference);
           chats = service.listChats().chats;
           match = chats.find((entry) => entry.chatId === added.chatId);
         }

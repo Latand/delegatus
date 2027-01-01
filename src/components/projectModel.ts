@@ -1,5 +1,5 @@
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectDisplayName, projectLabel } from "@/lib/displayNames";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { Workflow } from "@/lib/workflows/types";
 
@@ -199,6 +199,9 @@ export function buildProjectSummaries(
       to it: the conversation it starts counts once its turn runs, under the key
       the scanner gave it. */
   working: ReadonlyMap<string, number> = new Map(),
+  /** The reader's words for a project nothing names. A caller with a later name
+      source leaves it out: the English placeholder reads as "no name". */
+  t: (key: "dash.projectUnnamed") => string = () => "Unnamed project",
 ): ProjectSummary[] {
   const map = new Map<string, ProjectSummary>();
   const summaryFor = (key: string, displayName = projectDisplayName(key)): ProjectSummary => {
@@ -245,7 +248,10 @@ export function buildProjectSummaries(
   if (needsYou) {
     for (const summary of map.values()) summary.attentionCount = needsYou.get(summary.project) ?? 0;
   }
-  for (const summary of map.values()) summary.liveCount = working.get(summary.project) ?? 0;
+  for (const summary of map.values()) {
+    summary.liveCount = working.get(summary.project) ?? 0;
+    summary.displayName = projectLabel(t, summary.project, summary.displayName, projectDisplayNames[summary.project]);
+  }
   return [...map.values()].sort((a, b) => {
     const al = a.attentionCount > 0;
     const bl = b.attentionCount > 0;

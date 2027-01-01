@@ -1326,6 +1326,21 @@ test("allowing the only chat in the step offers it without choosing it", async (
   }
 });
 
+test("a private chat already open to agents is neither offered nor listed as a chat the bot may not post to", async () => {
+  botStatus = connectedBot([chatView({}), chatView({ chatId: "700000303", title: "Person A", type: "private", alias: null }),
+    chatView({ chatId: "-100303", title: "Quiet group", alias: null, postAllowed: false, postable: false })]);
+  reportSettings = { reportTelegram: null, reportDestination: null, postableChats: 1 };
+  try {
+    const { host, done } = renderTelegramStep();
+    await until(() => Boolean(host.querySelector("[data-onboarding-report-not-reporting]")));
+    expect([...host.querySelectorAll("[role=switch]")].map((node) => node.getAttribute("aria-label"))).toEqual([expect.stringContaining("Quiet group")]);
+    expect(host.textContent).not.toContain("Person A");
+    done();
+  } finally {
+    reportSettings = { reportTelegram: null, reportDestination: null, postableChats: 0 };
+  }
+});
+
 test("a stored Log only starts on Log only, in use, even with one allowed chat", async () => {
   botStatus = connectedBot([chatView({})]);
   reportSettings = { reportTelegram: { chat: null, changedAt: "2026-09-26T10:00:00.000Z", changedBy: "operator" }, reportDestination: null, postableChats: 1 };

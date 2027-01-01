@@ -6,6 +6,7 @@ import type { AgentRegistry } from "@/lib/agent/registry";
 import { fileSignature } from "@/lib/agentState/transcript";
 import { translate } from "@/lib/i18n/core";
 import { projectTitle } from "@/lib/displayNames";
+import { projectLabelOf } from "@/lib/projects/projectName";
 import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { seatRecoveryAlarmCardText, type SeatRecoveryAlarmView, type SeatUnconfirmedMessage, type SeatUnconfirmedMessagesView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -331,7 +332,7 @@ export function seatRecoveryAlarmBoardText(alarm: SeatHostRecoveryAlarm, project
   return seatRecoveryAlarmCardText(baseView(alarm, project, projectName), (key, params) => translate(locale, key, params), locale, now, operatorTimeZone());
 }
 
-/** A project's name as a person reads it: the resolver's answer, else the readable form of its key. */
+/** A project's name as a person reads it: the resolver's answer, else the one server rule's. Never a key. */
 export function seatAlarmProjectName(project: string, resolved?: () => string | null): string {
-  return attempt(() => resolved?.()) ?? projectTitle(project) ?? project;
+  return projectTitle(project, attempt(() => resolved?.())) ?? projectLabelOf(project, operatorLocale() ?? "en");
 }

@@ -10,10 +10,10 @@ import {
   publicRelay,
   readRelayStore,
 } from "@/lib/externalRelay/store";
-import { projectDisplayName } from "@/lib/displayNames";
 import { canonicalRelayProject } from "@/lib/externalRelay/trustedRequesters";
 import { activeOrchestratorSeats, canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
-import { projectAliasSnapshot } from "@/lib/projects/aliases";
+import { operatorLocale } from "@/lib/operator/settings";
+import { distinctProjectLabels } from "@/lib/projects/projectName";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { ownerToolsView } from "@/lib/externalRelay/ownerToolsSwitch";
 export const runtime = "nodejs";
@@ -21,10 +21,9 @@ export const runtime = "nodejs";
 /** Projects a relay target can hand the owner's requests to: those with a designated seat. */
 function relayProjectOptions(): { project: string; label: string }[] {
   try {
-    const names = projectAliasSnapshot().displayNames;
-    const projects = new Set(activeOrchestratorSeats().map(seat => canonicalOrchestratorProject(seat.project)));
-    return [...projects].filter(project => !isLegatusProject(project))
-      .map(project => ({ project, label: projectDisplayName(project, names[project]) }))
+    const projects = activeOrchestratorSeats().map(seat => canonicalOrchestratorProject(seat.project)).filter(project => !isLegatusProject(project));
+    return [...distinctProjectLabels(projects.sort(), operatorLocale() ?? "en")]
+      .map(([project, label]) => ({ project, label }))
       .sort((a, b) => a.label.localeCompare(b.label));
   } catch {
     return [];

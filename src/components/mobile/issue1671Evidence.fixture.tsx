@@ -1482,7 +1482,8 @@ const telegramBot = BOT_SCENE === "pairing"
         postAllowed: false, postable: false, reports: [{ name: "Atlas", refused: true }],
       } : {}) }),
       botChat({ chatId: "-1000000000202", title: "Design review and release coordination", isForum: true }),
-      botChat({ chatId: "700000303", title: "Person A", type: "private", seesAllMessages: true }),
+      /* A person who opened the bot: agents may write there with nothing set up. */
+      botChat({ chatId: "700000303", title: "Person A", type: "private", seesAllMessages: true, postAllowed: true, postable: true }),
       botChat({ chatId: "-1000000000404", title: "Old Project", member: false, alias: "old-project", postAllowed: true }),
     ],
     limits: [],
@@ -2221,9 +2222,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     evidence.botPosts.push({ ...body, ...(body.token ? { token: "[redacted]" } : {}) });
     const row = (telegramBot.chats as Array<Record<string, unknown>>).find((entry) => entry.chatId === body.chatId);
     if (body.action === "chat" && row) {
-      /* Like the server: posting on with no alias gets an automatic one. */
+      /* Like the server: a group switched on, or a person turned off, with no alias gets an automatic one. */
       const typed = typeof body.alias === "string" && body.alias !== "" ? body.alias : null;
-      const alias = typed ?? (body.postAllowed === true ? `chat-${String(row.chatId).replace(/^-/, "").slice(-6)}` : null);
+      const alias = typed ?? ((body.postAllowed === true) !== (row.type === "private") ? `chat-${String(row.chatId).replace(/^-/, "").slice(-6)}` : null);
       Object.assign(row, { alias, postAllowed: body.postAllowed === true, postable: body.postAllowed === true });
     }
     if (["add_bot", "remove_bot", "chat_bot"].includes(String(body.action))) {

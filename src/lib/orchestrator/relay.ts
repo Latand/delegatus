@@ -77,7 +77,6 @@ export function orchestratorRelayPayload(text: string, seat: AuthorizedManagerSe
   // Bound presentation before constructing either copy of the payload. The
   // registry must retain exactly the label MCP bound before HTTP dispatch.
   const sourceProject = messageOriginProject(source.project?.slice(0, 120).trim())
-    ?? messageOriginProject(seat.project?.slice(0, 120).trim())
     ?? "Unnamed project";
   return {
     text: relayMessageText(text, sourceProject),

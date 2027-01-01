@@ -195,7 +195,7 @@ import { SEAT_SECTION_IDS, type SeatSectionId } from "@/lib/bridge/reportWords";
 import { deployTaskChanges, projectSnapshots } from "@/lib/bridge/taskChanges";
 import { renderTelegram, type PullRequestLookup } from "@/lib/bridge/telegramReport";
 import { ownerPrivateReportSubject } from "@/lib/bridge/reportSubject";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectSpelling } from "@/lib/displayNames";
 import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { orchestratorRelayPayload, resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
 import { claudeMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
@@ -363,6 +363,7 @@ import { parseSelectedContextRef } from "@/lib/selection/selectedContext";
 import { noWriterAdmitted } from "@/lib/state/admissionWitness";
 import { stateLockDeferral } from "@/lib/state/lockWait";
 import { isRetryableReportSend } from "@/lib/bridge/reportRetry";
+import { reportsMayGoTo } from "@/lib/telegram/bot/postingRule";
 import { RETRYABLE_TELEGRAM_BOT_CODES, readTelegramBotRefusals, type TelegramBotErrorCode } from "@/lib/telegram/bot/contracts";
 import { telegramSetUp } from "@/lib/telegram/launchReadiness";
 import { voiceTools } from "./voiceTools";
@@ -5196,7 +5197,7 @@ async function productionPublicDenyList(project: string | null, control: ViewerC
       if (decodedName.error) throw new Error("Privacy repository name is unreadable");
       projects.push({
         repository,
-        names: [repository?.split("/")[1] ?? "", remoteName, decodedName.text, projectDisplayName(key, aliases.displayNames[key])].filter(Boolean),
+        names: [repository?.split("/")[1] ?? "", remoteName, decodedName.text, projectSpelling(key, aliases.displayNames[key])].filter(Boolean),
       });
     }
   } catch (error) {
@@ -5213,14 +5214,18 @@ async function productionPublicDenyList(project: string | null, control: ViewerC
 async function telegramPeople(control: ViewerControlDependencies, requireComplete = false): Promise<string[]> {
   const people = new Set<string>();
   try {
-    const chats = await readViewerControl(control, `/api/telegram/bot/agent?op=chats${requireComplete ? "&includeInactive=1" : ""}`) as { chats?: { chat?: unknown; postAllowed?: unknown }[]; truncated?: number };
+    const chats = await readViewerControl(control, `/api/telegram/bot/agent?op=chats${requireComplete ? "&includeInactive=1" : ""}`) as { chats?: { chat?: unknown; type?: unknown; alias?: unknown; postAllowed?: unknown }[]; truncated?: number };
     if (requireComplete && !Array.isArray(chats.chats)) throw new Error("Privacy chats read is malformed");
     if (requireComplete && chats.truncated) throw new Error("Privacy chats read is incomplete");
     /* Publication protects retained people in every known chat, including
        chats the bot has left. The bridge retains its destination-specific reading. */
     if (requireComplete && chats.chats?.some((entry) => !entry || typeof entry.chat !== "string" || !entry.chat.trim())) throw new Error("Privacy chats read is malformed");
     const readable = (chats.chats ?? []).filter((entry) => (requireComplete || entry.postAllowed === true) && typeof entry.chat === "string");
-    for (const chat of requireComplete ? readable : readable.slice(0, 4)) {
+    /* Only four chats are read for a report, and reports go to chats the
+       operator set up. A private chat open to agents by default comes last, so
+       it never takes the place of the group whose people the report may name. */
+    const reported = [...readable].sort((a, b) => Number(reportsMayGoTo(b)) - Number(reportsMayGoTo(a)));
+    for (const chat of requireComplete ? readable : reported.slice(0, 4)) {
       let cursor: string | null = null;
       const seen = new Set<string>();
       do {

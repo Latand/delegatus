@@ -4,7 +4,7 @@ import { ArrowRightLeft, Folder, MoreHorizontal, Plus } from "lucide-react";
 import { useId, useMemo, useRef, useState } from "react";
 
 import { BAR_MENU_ROW } from "@/components/ProjectBar";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectDisplayName, projectLabel } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import { MEMBER_COLOR_HEX, MEMBER_COLOR_INK, MEMBER_COLORS, type MemberColor, type Workspace, type WorkspaceCatalogProject } from "@/lib/team/contract";
 
@@ -116,7 +116,7 @@ export function WorkspacesTab({ initialCreate = false }: { initialCreate?: boole
             <WorkspaceRow
               key={workspace.id}
               workspace={workspace}
-              names={workspace.projects.map((project) => rows.get(project)?.displayName ?? projectDisplayName(project))}
+              names={workspace.projects.map((project) => projectLabel(t, project, rows.get(project)?.displayName))}
               owner={owner}
               error={error?.at === workspace.id ? error.text : null}
               onRename={() => setRenaming({ workspace, draft: workspace.name, error: null })}
@@ -244,7 +244,7 @@ function UnassignedRow({ row, age, workspaces, error, onMove }: {
       <div className="flex items-center gap-3 px-4 py-2.5 max-sm:px-3">
         <Folder className="h-4 w-4 shrink-0 text-muted" aria-hidden />
         <div className="min-w-0 flex-1">
-          <p className="min-w-0 truncate text-ui font-semibold text-primary">{row.displayName}</p>
+          <p className="min-w-0 truncate text-ui font-semibold text-primary">{projectLabel(t, row.project, row.displayName)}</p>
           {age ? <p className="text-label text-muted">{age}</p> : null}
         </div>
         {workspaces?.length ? (
@@ -303,7 +303,7 @@ export function ProjectChecklist({ view, rows, checked, onToggle, exclude = null
           <label key={row.project} data-workspace-check={row.project} className="flex min-h-9 cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1 hover:bg-sunken max-sm:min-h-11">
             <input type="checkbox" checked={checked.has(row.project)} onChange={() => onToggle(row.project)} className="h-4 w-4 shrink-0 accent-accent max-sm:h-5 max-sm:w-5" />
             <span className="flex min-w-0 flex-1 flex-col">
-              <span className="min-w-0 break-words text-ui font-semibold text-primary" data-workspace-check-name="">{row.displayName}</span>
+              <span className="min-w-0 break-words text-ui font-semibold text-primary" data-workspace-check-name="">{projectLabel(t, row.project, row.displayName)}</span>
               <span className="min-w-0 truncate text-label text-muted" data-workspace-check-holder="">{held ? t("workspaces.inWs", { ws: held.name }) : t("workspaces.unassigned")}</span>
             </span>
           </label>

@@ -321,3 +321,44 @@ test("a send key is claimed once; a failed attempt can be claimed again", () => 
   store.failSend("conversation_b", "req-1", "rate_limited", []);
   expect(store.claimSend("conversation_b", "req-1", String(TEAM.id), NOW)).toEqual({ claimed: true });
 });
+
+/* ---- who agents may write to ---------------------------------------------- */
+
+test("a store written before private chats opened keeps its blocks and opens the rest, across restarts and later messages", () => {
+  const named = { id: 700000311, type: "private", first_name: "Person", last_name: "Named" };
+  const blocked = { id: 700000312, type: "private", first_name: "Person", last_name: "Blocked" };
+  store.applyUpdates([PRIVATE, named, blocked, TEAM, OLD_GROUP, CHANNEL].map((chat, index) => update({ message: message(chat, index + 1, T0 + index) })), NOW);
+  /* The rows as the release before wrote them: alias and flag, nothing else. */
+  const old = new Database(filename, { strict: true });
+  old.query("UPDATE chats SET alias='named', post_allowed=1 WHERE chat_id=?").run(String(named.id));
+  old.query("UPDATE chats SET alias='blocked', post_allowed=0 WHERE chat_id=?").run(String(blocked.id));
+  old.query("UPDATE chats SET alias='ops', post_allowed=0 WHERE chat_id=?").run(String(OLD_GROUP.id));
+  old.query("UPDATE chats SET alias='news', post_allowed=1 WHERE chat_id=?").run(String(CHANNEL.id));
+  old.close();
+  const allowed = () => Object.fromEntries(store.chats().map(chat => [chat.chatId, chat.postAllowed]));
+  const expected = { [PRIVATE.id]: true, [named.id]: true, [blocked.id]: false, [TEAM.id]: false, [OLD_GROUP.id]: false, [CHANNEL.id]: true };
+  const reopen = () => { store.close(); store = new TelegramBotStore(filename); };
+
+  reopen();
+  expect(allowed()).toEqual(expected);
+  store.applyUpdates([update({ message: message(blocked, 50, T0 + 50) }), update({ message: message(PRIVATE, 51, T0 + 51) })], NOW);
+  store.recordLookedUpChat(blocked, null, NOW);
+  reopen();
+  expect(allowed()).toEqual(expected);
+});
+
+test("turning a private chat off always leaves a mark that survives, and turning it on clears the block", () => {
+  store.applyUpdates([update({ message: message(PRIVATE, 1, T0) }), update({ message: message(TEAM, 2, T0) })], NOW);
+  const id = String(PRIVATE.id);
+  expect(store.chat(id)).toMatchObject({ alias: null, postAllowed: true });
+  expect(store.setChatSettings(id, { alias: "", postAllowed: false })).toBe("ok");
+  expect(store.chat(id)).toMatchObject({ alias: "person-a", postAllowed: false });
+  /* Off again with an empty name neither drops the name nor the block. */
+  expect(store.setChatSettings(id, { alias: "", postAllowed: false })).toBe("ok");
+  store.applyUpdates([update({ message: message(PRIVATE, 3, T0 + 5) })], NOW);
+  expect(store.chat(id)).toMatchObject({ alias: "person-a", postAllowed: false });
+  expect(store.setChatSettings(id, { alias: "", postAllowed: true })).toBe("ok");
+  expect(store.chat(id)).toMatchObject({ alias: "person-a", postAllowed: true });
+  /* A group with no name and no permission stays refused. */
+  expect(store.chat(String(TEAM.id))).toMatchObject({ alias: null, postAllowed: false });
+});

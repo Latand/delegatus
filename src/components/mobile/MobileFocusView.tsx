@@ -13,7 +13,7 @@ import { useKeyboardInset } from "@/hooks/useComposer";
 import { useNowSeconds } from "@/hooks/useNowSeconds";
 import { useRuntimeSelector, useRuntimeSessionForConversation } from "@/hooks/useRuntime";
 import { selectionInOrder, viewBus } from "@/hooks/viewPresenceBus";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectLabel } from "@/lib/displayNames";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { useLocale } from "@/lib/i18n";
@@ -619,7 +619,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   };
 
   /* ── The bar's title cell ──────────────────────────────────────────────── */
-  const displayName = projectDisplayName(project, projectName);
+  const displayName = projectLabel(t, project, projectName);
   /* The role frame: the seat's conversation is the orchestrator (Legatus on
      Legatus's own seat), a stage attempt wears its stage's role, a review
      deck is a review. */
