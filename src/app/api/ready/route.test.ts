@@ -44,6 +44,7 @@ test("an MCP startup failure withdraws readiness and offers one repair", async (
     markViewerWorkerFailed();
     const response = GET(new Request(`http://127.0.0.1/api/ready?revision=${revision}`));
     expect(response.status).toBe(503);
+    expect(response.headers.get("x-delegatus-startup-failure")).toBe("mcp-worker");
     expect(response.headers.has("x-delegatus-viewer-revision")).toBe(false);
     expect(await response.text()).toBe("The MCP task worker could not start. Reinstall Delegatus.");
   } finally {

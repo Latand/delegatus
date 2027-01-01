@@ -10,7 +10,7 @@ import { createInterface } from "node:readline";
 import { builtinModules, createRequire } from "node:module";
 
 import { cliRuntimeHostConfig } from "../bin/server-runtime.mjs";
-import { runtimeHostStartIdentity } from "../bin/self-update-supervisor.mjs";
+import { MCP_WORKER_FAILURE, runtimeHostStartIdentity } from "../bin/self-update-supervisor.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(scriptPath), "..");
@@ -444,9 +444,14 @@ async function waitForOk(port, pathname, child, output) {
   const deadline = Date.now() + startupTimeoutMs;
   let response = { status: 0, headers: {} };
   while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
-    const failure = workerFailure(output());
-    if (failure) throw new Error(`worker failure before ${pathname} became ready: ${failure}`);
     response = await probe(port, pathname);
+    // Fallback imports can fail before the Viewer records its terminal diagnosis.
+    if (pathname.startsWith("/api/ready?") && response.status === 503) {
+      if (response.headers["x-delegatus-startup-failure"] === "mcp-worker") throw new Error(MCP_WORKER_FAILURE);
+    } else if (response.status) {
+      const failure = workerFailure(output());
+      if (failure) throw new Error(`worker failure before ${pathname} became ready: ${failure}`);
+    }
     if (response.status === 200) return response;
     await delay(250);
   }
@@ -689,24 +694,26 @@ async function smokeArchive(bun, standalone, env, tarball) {
 async function smokeBrokenWorker(bun, standalone, env, revision) {
   const port = await availablePort();
   const worker = path.join(standalone, ".next/server/mcp-task-worker.js");
-  await writeFile(worker, 'require("./missing-worker-module");\n');
+  await rm(worker);
   const child = spawn(bun, ["server.js"], {
     cwd: standalone, env: { ...env, PORT: String(port), HOSTNAME: "127.0.0.1", LLV_STRUCTURED_HOSTS: "off" },
     stdio: "ignore",
   });
   try {
-    const deadline = Date.now() + startupTimeoutMs;
-    while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
-      const response = await fetch(`http://127.0.0.1:${port}/api/ready?revision=${revision}`,
-        { signal: AbortSignal.timeout(2000) }).catch(() => null);
-      if (response) {
-        const reason = await response.text();
-        if (response.status === 503 && reason === "The MCP task worker could not start. Reinstall Delegatus.") return;
-        if (response.status !== 503 || reason) throw new Error(`Broken MCP worker returned HTTP ${response.status} without the expected repair advice`);
-      }
-      await delay(200);
+    const pathname = `/api/ready?revision=${revision}`;
+    try {
+      await waitForOk(port, pathname, child, () => "");
+      throw new Error("Missing MCP worker passed readiness");
+    } catch (error) {
+      if (error.message !== MCP_WORKER_FAILURE) throw error;
     }
-    throw new Error("Broken MCP worker never reported its readiness failure");
+    const origin = `http://127.0.0.1:${port}`;
+    const ready = await fetch(origin + pathname, { signal: AbortSignal.timeout(5000) });
+    const page = await fetch(origin, { signal: AbortSignal.timeout(5000) });
+    if (ready.status !== 503 || await ready.text() !== MCP_WORKER_FAILURE
+      || !page.ok || !(await page.text()).includes(MCP_WORKER_FAILURE)) {
+      throw new Error("Missing MCP worker did not show the same repair on readiness and the first screen");
+    }
   } finally { await stop(child); }
 }
 
@@ -843,8 +850,8 @@ async function main() {
     server.once("error", collect);
 
     const safeOutput = () => scrubOutput(output, tempDirectory);
-    await waitForOk(port, "/api/files", server, safeOutput);
     await waitForOk(port, `/api/ready?revision=${gitHead}`, server, safeOutput);
+    await waitForOk(port, "/api/files", server, safeOutput);
     console.log("npm package smoke: /api/files and worker readiness returned 200.");
     const report = path.join(stateDirectory, "evidence", "agents", "package-smoke", "report.html");
     const heading = "<h1>Packaged evidence report</h1>";
