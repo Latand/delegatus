@@ -172,3 +172,20 @@ test("a stopped lane's Details opens its whole diagnostic from the board summary
     expect(requests).toBe(0);
   } finally { globalThis.fetch = realFetch; }
 });
+
+test.each([["en", "member", "you"], ["uk", "учасник", "ви"]] as const)(
+  "a decision answered by a member keeps the recorded actor in %s", (locale, member, owner) => {
+    setLocale(locale);
+    const question = { stageId: "review", expectedRevision: "r", attempt: 1, nextAttempt: 2, question: "Format?", answer: "Text" };
+    const pipeline: Pipeline = { ...laneA, decisionAnswers: [
+      { ...question, at: at(1), clientRequestId: "first", actor: { kind: "member", memberId: "m_member" } },
+      { ...question, at: at(2), clientRequestId: "second", actor: { kind: "operator" } },
+    ] };
+    const entries = taskChronology({ pipelines: [pipeline], taskCreatedAt: at(-1), past: [], cleared: [], seatConversationIds: [] });
+    const host = document.createElement("div");
+    document.body.append(host);
+    mounted = createRoot(host);
+    flushSync(() => mounted!.render(<TaskChronology entries={entries} pipelines={[pipeline]} nowMs={T0 + 200 * 60_000} onOpen={() => undefined} />));
+    expect(entry(host, "a:answer:first")?.textContent).toContain("· " + member);
+    expect(entry(host, "a:answer:second")?.textContent).toContain("· " + owner);
+  });

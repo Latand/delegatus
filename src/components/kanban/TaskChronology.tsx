@@ -55,7 +55,8 @@ const REASON_KEY = { fix: "chronology.answers", retry: "chronology.retryOf", ref
 /** One entry in the operator's words. */
 export function chronologyEntryText(t: TFunction, entry: ChronologyEntry, pipeline: Pipeline | undefined): string {
   const stage = stageLabel(t, entry, pipeline);
-  const who = entry.by ? clearedByText(t, entry.by) : t(`chronology.who.${entry.actor ?? "agent"}`);
+  const who = entry.by ? clearedByText(t, entry.by) : entry.actor === "member" ? t("team.role.member")
+    : t(`chronology.who.${entry.actor ?? "agent"}`);
   switch (entry.kind) {
     case "task-created":
       return t("chronology.taskCreated");
