@@ -410,7 +410,7 @@ test.each([
   }
 });
 
-test.each(["claude", "codex"] as const)("%s unknown quota yields to fresh fallback headroom", engine => {
+test.each(["claude", "codex"] as const)("%s stale usage yields to fresh fallback headroom and holds at 100 percent", engine => {
   const reset = NOW / 1000 + 3600;
   const primary = { ...observation(RESERVED, 100, reset), engine };
   primary.limits!.weekly = { usedPercent: 10, resetsAt: reset };
@@ -424,7 +424,11 @@ test.each(["claude", "codex"] as const)("%s unknown quota yields to fresh fallba
     if (ranking) expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback] }))
       .toEqual(selectProjectAccount({ ...input, ranking, accounts: [ACCOUNTS[0]!], observations: [primary] }));
     const singleton = selectProjectAccount({ ...input, ranking, unavailableIds: [SPARE], observations: [primary] });
-    expect(singleton.kind).toBe(engine === "claude" ? "exhausted" : ranking === "seat" ? "unavailable" : "available");
+    expect(singleton).toMatchObject({ kind: "exhausted", resetsAt: reset });
+    const partial = structuredClone(primary);
+    partial.limits!.session!.usedPercent = 99;
+    expect(selectProjectAccount({ ...input, ranking, unavailableIds: [SPARE], observations: [partial] }).kind)
+      .toBe(ranking === "seat" ? "unavailable" : "available");
   }
 });
 

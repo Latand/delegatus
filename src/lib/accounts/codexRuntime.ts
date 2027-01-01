@@ -64,6 +64,8 @@ export interface CodexResetCreditRedemption {
   refusedLocally: boolean;
   before: CodexQuotaProbe;
   after: CodexQuotaProbe;
+  /** Unix milliseconds when the final limits read returned, before the account recheck. */
+  observedAt: number;
 }
 
 type AttemptReason = "child-died" | "login-unsuccessful" | "cancelled" | "viewer-restarted" | "account-read-failed" | "start-failed";
@@ -466,12 +468,12 @@ export class ManagedCodexRuntime {
   private async redeemResetCreditFrom(client: CodexAppServerClient, idempotencyKey: string, recheck: () => Promise<void>): Promise<CodexResetCreditRedemption> {
     const before = await this.probeQuotaFrom(client);
     if (before.resetCredits !== null && before.resetCredits.availableCount === 0) {
-      return { outcome: "noCredit", refusedLocally: true, before, after: before };
+      return { outcome: "noCredit", refusedLocally: true, before, after: before, observedAt: this.now() };
     }
     await recheck();
     const outcome = await client.consumeRateLimitResetCredit({ idempotencyKey });
     const after = await this.probeQuotaFrom(client);
-    return { outcome, refusedLocally: false, before, after };
+    return { outcome, refusedLocally: false, before, after, observedAt: this.now() };
   }
 
   private owns(attempt: ActiveAttempt): boolean {

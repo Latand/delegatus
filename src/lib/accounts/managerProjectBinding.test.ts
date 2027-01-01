@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { afterAll, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -28,8 +28,8 @@ process.env.LLV_CODEX_HOME = path.join(SANDBOX, "legacy-codex");
 process.env.LLV_CLAUDE_HOME = path.join(SANDBOX, "legacy-claude");
 
 const { createManagedCodexAccount, listCodexAccounts } = await import("./codex");
-const { setCodexAccountSpendCredits } = await import("./codex");
-const { createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
+const { setActiveCodexAccount, setCodexAccountSpendCredits } = await import("./codex");
+const { createManagedClaudeAccount, listClaudeAccounts, setActiveClaudeAccount } = await import("./claude");
 const { accountManager, resolveContinuityAccount, resolveHealthySpawnAccount, resolveProjectSpawnAfterLiveRead, resolveResumeAccountId } = await import("./manager");
 const { resetAdmissionReadsForTests } = await import("./liveLimits");
 const { codexObservationFromProbe } = await import("./migration/quotaController");
@@ -935,17 +935,137 @@ for (const removal of ["hidden Main", "retired account"] as const) {
   });
 }
 
-test("an aged live reading permits a project launch while the paid guard still requires confirmation", async () => {
+test.each(["codex", "claude"] as const)("%s unpinned launches, stages and seat recovery skip the spent active account until reset", async engine => {
+  const now = Date.parse("2026-07-12T10:00:00Z");
+  const reset = now / 1000 + 3600;
+  const at = new Date(now - 9_000_000).toISOString();
+  const [active, alternate] = engine === "codex" ? [reserved, spare] : [claudeReserved, claudeSpare];
+  const limits = await import("@/lib/limits");
+  const probe = spyOn(limits, "fetchClaudeLimits").mockResolvedValue({
+    source: "live", reason: null, data: { session: null, weekly: { usedPercent: 20, resetsAt: reset + 3600 }, plan: "pro", capturedAt: now / 1000 },
+  });
+  setSystemTime(new Date(now));
+  try {
+    registryWith(reserved, [], claudeReserved);
+    if (engine === "codex") setActiveCodexAccount(active);
+    if (engine === "claude") {
+      setActiveClaudeAccount(active);
+      for (const account of listClaudeAccounts().filter(row => [active, alternate].includes(row.id))) {
+        fs.writeFileSync(path.join(account.home, ".credentials.json"), JSON.stringify({
+          claudeAiOauth: { ["access" + "Token"]: account.id, expiresAt: now + 7_200_000 },
+        }));
+      }
+    }
+    agentRegistry().recordQuotaObservations([active, alternate].map(accountId => ({
+      ...observation(accountId, 0), engine, observedAt: at, authCheckedAt: at,
+      limits: { session: null, weekly: { usedPercent: accountId === active ? 100 : 57, resetsAt: reset },
+        plan: "pro", capturedAt: Date.parse(at) / 1000 },
+    })));
+    const choices = async () => [
+      (await resolveHealthySpawnAccount(engine, undefined, ATLAS)).accountId,
+      ...([undefined, "seat-recovery"] as const).map(ranking => {
+        const choice = accountManager.resolveProjectSpawn(engine, { project: ATLAS, ranking });
+        return choice.kind === "available" ? choice.account.accountId : choice.kind;
+      }),
+    ];
+    expect(await choices()).toEqual([alternate, alternate, alternate]);
+    setSystemTime(new Date(reset * 1000));
+    expect(await choices()).toEqual([active, active, active]);
+  } finally { probe.mockRestore(); setSystemTime(); }
+});
+
+test.each(["codex", "claude"] as const)("an all-spent %s pool names the earliest reset for a launch and a seat", async engine => {
+  const { resolveProjectSpawnAccount } = await import("./manager");
+  const now = Date.parse("2026-07-12T10:00:00Z");
+  const reset = now / 1000 + 3600;
+  const at = new Date(now - 600_000).toISOString();
+  const ids = engine === "codex" ? [reserved, spare] : [claudeReserved, claudeSpare];
+  setSystemTime(new Date(now));
+  try {
+    registryWith(reserved, [], claudeReserved);
+    bind(ids, ATLAS, engine);
+    agentRegistry().recordQuotaObservations(ids.map((accountId, index) => ({
+      ...observation(accountId, 100), engine, observedAt: at, authCheckedAt: at,
+      limits: { session: { usedPercent: 100, resetsAt: index ? reset : reset + 3600 },
+        weekly: null, plan: "pro", capturedAt: Date.parse(at) / 1000 },
+    })));
+    expect(() => resolveProjectSpawnAccount(engine, ATLAS)).toThrow(new Date(reset * 1000).toISOString());
+    expect(accountManager.resolveProjectSpawn(engine, { project: ATLAS, ranking: "seat" }))
+      .toMatchObject({ kind: "exhausted", resetsAt: reset });
+  } finally { setSystemTime(); }
+});
+
+test("an aged spent week yields to a fresh partial reading before reset", async () => {
+  const reset = Math.floor(NOW / 1000) + 3600;
+  const at = new Date(NOW - 600_000).toISOString();
+  const spent = { ...transcriptExhaustion(reserved, reset), observedAt: at, authCheckedAt: at };
+  spent.limits.capturedAt = Date.parse(at) / 1000;
+  registryWith(reserved, [spent]);
+  bind(reserved);
+  expect(accountManager.resolveProjectSpawn("codex", { project: ATLAS })).toMatchObject({ kind: "exhausted", resetsAt: reset });
+  const fresh = providerStub(() => ({ usedPercent: 57, resetsAt: reset }));
+  expect(await resolveProjectSpawnAfterLiveRead("codex", { project: ATLAS }, { probe: fresh.port }))
+    .toMatchObject({ kind: "available", account: { accountId: reserved } });
+  expect(fresh.reads).toBe(1);
+});
+
+test("a failed refresh preserves aged exhaustion and explicit spending approval releases a paid account", async () => {
   const at = new Date(NOW - 6 * 60_000).toISOString();
   const expired = { ...observation(reserved, 100), observedAt: at, authCheckedAt: at };
   registryWith(reserved, [expired]);
   bind(reserved);
   const request = { project: ATLAS, requestedId: reserved, requireCapacity: true };
   const failed = providerStub(() => new Error("offline"));
-  expect((await resolveProjectSpawnAfterLiveRead("codex", request, { probe: failed.port })).kind).toBe("available");
-  expect(failed.reads).toBe(0);
+  expect(await resolveProjectSpawnAfterLiveRead("codex", request, { probe: failed.port }))
+    .toMatchObject({ kind: "exhausted", resetsAt: expired.limits.session.resetsAt });
+  expect(failed.reads).toBe(1);
+  resetAdmissionReadsForTests();
   const guarded = { ...expired, limits: { ...expired.limits, credits: { hasCredits: true, balance: "1", unlimited: false } } };
   registryWith(reserved, [guarded]);
   expect((await resolveProjectSpawnAfterLiveRead("codex", request, { probe: failed.port })).kind).toBe("exhausted");
-  expect(failed.reads).toBe(1);
+  expect(failed.reads).toBe(2);
+  setCodexAccountSpendCredits(reserved, true);
+  expect(accountManager.resolveProjectSpawn("codex", request)).toMatchObject({ kind: "available", account: { accountId: reserved } });
+});
+
+test("a newer explicit Codex clearance supersedes an attributed rejection for the same week", async () => {
+  const { attributeQuotaFixture } = await import("@/lib/limitsQuota.fixture");
+  const { recordLiveObservation } = await import("./liveLimits");
+  const now = Date.parse("2026-07-12T10:00:00Z");
+  const reset = now / 1000 + 86_400;
+  const rejected = now - 600_000;
+  setSystemTime(new Date(now));
+  try {
+    registryWith(reserved, []);
+    bind(reserved);
+    const account = listCodexAccounts().find(row => row.id === reserved)!;
+    const file = path.join(account.sessionsDir, "2026", "07", "12", "rejection.jsonl");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, [
+      JSON.stringify({ timestamp: new Date(rejected - 1000).toISOString(),
+        payload: { type: "token_count", rate_limits: { primary: { used_percent: 70, window_minutes: 10_080, resets_at: reset } } } }),
+      JSON.stringify({ timestamp: new Date(rejected).toISOString(),
+        payload: { type: "task_complete", codex_error_info: "usage_limit_exceeded" } }),
+    ].join("\n") + "\n");
+    attributeQuotaFixture(file, reserved);
+    const read = (at: number, limitReached?: boolean, resetsAt = reset, authenticated = true) => codexObservationFromProbe(account, {
+      account: { account: { type: "chatgpt" }, requiresOpenaiAuth: true },
+      rateLimits: { primary: { usedPercent: 57, windowDurationMins: 10_080, resetsAt }, secondary: null, planType: "pro" },
+      resetCredits: null, authenticated, envelope: null, limitReached,
+    }, at);
+    for (const probe of [await read(now), await read(now, true), await read(rejected, false),
+      await read(now, false, reset - 1), await read(now, false, reset, false)]) {
+      expect(probe.limits?.weekly).toMatchObject({ usedPercent: 100, source: "transcript", observedAt: rejected / 1000 });
+    }
+    const choice = () => accountManager.resolveProjectSpawn("codex", { project: ATLAS });
+    recordLiveObservation(await read(now - 1000, true), account.kind);
+    expect(choice().kind).toBe("exhausted");
+    const fresh = await read(now, false);
+    recordLiveObservation(fresh, account.kind);
+    expect(fresh.limits?.weekly).toMatchObject({ usedPercent: 57, source: "live", resetsAt: reset });
+    expect(agentRegistry().quotaObservations("codex")).toMatchObject([
+      { accountId: reserved, limitReached: false, limits: { weekly: { usedPercent: 57, observedAt: now / 1000 } } },
+    ]);
+    expect(choice()).toMatchObject({ kind: "available", account: { accountId: reserved } });
+  } finally { setSystemTime(); }
 });

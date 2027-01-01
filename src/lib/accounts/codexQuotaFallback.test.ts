@@ -241,8 +241,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     now = signedOutAt + 300_001;
     expectExhausted(noTranscript, Math.floor(capturedAt / 1_000) + 3600);
     now = capturedAt + 300_001;
-    expect(select(noTranscript)).toEqual(available);
-    expect(voice(noTranscript)).toEqual(account);
+    expectExhausted(noTranscript, Math.floor(capturedAt / 1_000) + 3600);
 
     // Recreate the old fallback record through the durable writer.
     const { confirmedSignOut: _confirmedSignOut, ...legacy } = signedOut;
@@ -254,8 +253,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     expect(legacyRows[0]).toMatchObject({ authenticated: null, authCheckedAt: null, observedAt: iso(capturedAt),
       limits: signedOut.limits, provenance: signedOut.provenance });
     expect(accountProjection(legacyRows[0], true, now).limits.checkedAt).toBe(iso(capturedAt));
-    expect(select(legacyRows)).toEqual(available);
-    expect(voice(legacyRows)).toEqual(account);
+    expectExhausted(legacyRows, Math.floor(capturedAt / 1_000) + 3600);
 
     const newerCapture = now - 1_000;
     expect(newerCapture).toBeGreaterThan(capturedAt);
@@ -310,8 +308,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     const ambiguousRows = read();
     expect(ambiguousRows[0]).not.toHaveProperty("confirmedSignOut");
     expect(accountProjection(ambiguousRows[0], true, now).auth).toMatchObject({ state: "unknown", checkedAt: null });
-    expect(select(ambiguousRows)).toEqual(available);
-    expect(voice(ambiguousRows)).toEqual(account);
+    expectExhausted(ambiguousRows, legacy.limits!.session!.resetsAt!);
 
     capturedAt = now + 1_000;
     writeTranscript(capturedAt);
@@ -337,19 +334,14 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     now = raceAuthAt;
     const authRead = Promise.withResolvers<QuotaObservation>();
     const finish = Promise.withResolvers<void>();
-    const peerHome = path.join(directory, "peer");
-    const peer = { ...account, id: "account-peer", home: peerHome, sessionsDir: path.join(peerHome, "sessions"), authPresent: false };
     const delayedProbe: QuotaProbePort = {
       ...probe,
-      list: () => refresh === "periodic" ? [account, peer] : [account],
       async probe(engine, candidate, at, options) {
-        if (candidate.id === peer.id) {
-          await finish.promise;
-          return liveQuotaProbe.probe(engine, candidate, at, options);
-        }
         const result = await liveQuotaProbe.probe(engine, candidate, at, options);
         authRead.resolve(result);
-        if (refresh === "manual") await finish.promise;
+        // Each account commits independently. Hold this result until the
+        // competing refresh has persisted the transcript.
+        await finish.promise;
         return result;
       },
     };
@@ -424,8 +416,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     await refreshQuota();
     expect(read()).toEqual(partial);
     now = weeklyAt + 300_001;
-    expect(select(partial)).toEqual(available);
-    expect(voice(partial)).toEqual(account);
+    expectExhausted(partial, weeklyReset);
 
     fs.unlinkSync(transcript);
     now += 1_000;
@@ -451,8 +442,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
       } });
     expectExhausted(rejected, Math.floor(oldCapture / 1_000) + 3600);
     now = rejectedAt + 300_001;
-    expect(select(rejected)).toEqual(available);
-    expect(voice(rejected)).toEqual(account);
+    expectExhausted(rejected, Math.floor(oldCapture / 1_000) + 3600);
 
     fs.unlinkSync(transcript);
     now = rejectedAt + 301_000;

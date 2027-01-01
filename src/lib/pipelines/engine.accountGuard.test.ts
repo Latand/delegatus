@@ -438,12 +438,16 @@ test("80 guarded ticks hold one stopped attempt until the reset, then one replac
   expect(f.attempts()[1]).toMatchObject({ state: "passed", verdict: { status: "pass" } });
 });
 
-test.each([false, true])("a stage rechecks its aged subscription hold with paid balance=%s", async paid => {
+test.each([false, true])("a spent stage waits through stale readings until reset with paid balance=%s", async paid => {
   const f = await guardedAccountClock();
   if (paid) f.observations[0]!.limits!.credits = { hasCredits: true, balance: "1", unlimited: false };
   await tickPipelines([], f.h.ports);
   expect(f.attempts()[0]!.suspension?.hold).toBeDefined();
   f.advance(6 * 60_000);
+  await tickPipelines([], f.h.ports);
+  await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(1);
+  f.advance(f.resetsAt * 1000 - f.now());
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(paid ? 1 : 2);
@@ -543,9 +547,12 @@ test("a replacement never returns to an account its predecessor left held, over 
   f.read("account-b", 100);
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(1);
-  // B ages into unknown capacity while A still has confirmed exhaustion.
+  // Neither spent account is eligible until B reports new headroom.
   f.advance(6 * 60_000);
   f.read("account-a", 100);
+  await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(1);
+  f.read("account-b", 20);
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
   expect(f.attempts()[1]).toMatchObject({ accountId: "account-b", launchId: expect.any(String) });
@@ -637,6 +644,7 @@ test("a never-launched attempt that launches again on another account keeps its 
   expect(f.attempts()).toHaveLength(1);
   f.advance(6 * 60_000);
   f.read("account-a", 100);
+  f.read("account-b", 20, laterReset);
   await tickPipelines([], f.h.ports);
   f.read("account-b", 100, laterReset);
   await tickPipelines([], f.h.ports);

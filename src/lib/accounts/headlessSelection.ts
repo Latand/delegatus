@@ -95,7 +95,9 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   const reached = observation.engine === "codex" && observation.limitReached === true
     ? now >= reachedAt && now - reachedAt <= FRESH_QUOTA_MS && reachedSource === "live"
     : observationFresh && observation.provenance.source === "live" && observation.limitReached === true;
-  if (codex && reached) return { kind: "exhausted", resetsAt: null };
+  // Age can end the subscription refusal, but cannot authorize a paid charge.
+  const paidHold = codex && observation.limitReached === true && reachedSource === "live"
+    && observation.limits?.credits?.hasCredits && !paidCredits;
   if (authFresh && observationFresh && observation.authenticated === false) return { kind: "unavailable" };
   if ((codex || observation.engine === "claude") && (!paidCredits || ranking)) {
     // A terminal window has its own clock. It can hold while auth is unknown
@@ -106,6 +108,10 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       const age = now - quotaWindowTime(value, observedAt);
       const recent = (source === "live" || source === "transcript") && age >= 0 && age <= FRESH_QUOTA_MS;
       const window = validReset(value) ? value : { ...value, resetsAt: null };
+      // A spent window remains binding until its reset. A Codex transcript
+      // can establish exhaustion independently of the authentication probe.
+      if ((codex || observation.authenticated === true) && age >= 0 && window.resetsAt !== null
+        && window.resetsAt > nowSeconds && (source === "live" || source === "cache" || source === "transcript")) return [window];
       if (codex) {
         const capturedAt = source === "transcript" ? observation.limits?.capturedAt : null;
         return recent && !quotaWindowExpired(window, now, capturedAt ? capturedAt * 1_000 : observedAt) ? [window] : [];
@@ -115,15 +121,16 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       const sampleAt = quotaWindowTime(value, observedAt);
       if (window.resetsAt !== null && window.resetsAt > 0 && window.resetsAt <= nowSeconds
         && sampleAt <= window.resetsAt * 1_000) return [];
-      const carried = observation.authenticated === true && age >= 0 && window.resetsAt !== null
-        && window.resetsAt > nowSeconds && (source === "live" || source === "cache" || source === "transcript");
-      return recent || carried ? [window] : [];
+      return recent ? [window] : [];
     });
     if (spent.length) return {
       ...exhaustedCapacity(spent, nowSeconds),
       observedAt: Math.max(...spent.map(window => quotaWindowTime(window, observedAt))),
     };
   }
+  // Keep the provider-wide refusal even without a window. A spent window
+  // above can supply a reset for the pool's retry time.
+  if (codex && (reached || paidHold)) return { kind: "exhausted", resetsAt: null };
   if (!Number.isFinite(observedAt) || !Number.isFinite(authCheckedAt) || now < observedAt || now < authCheckedAt) {
     return { kind: "unknown" };
   }
@@ -207,7 +214,7 @@ export function accountQuotaVerdict(observations: DurableQuotaObservation[], acc
  * Selects an authenticated account for an unattended spawn. Confirmed fresh
  * headroom wins, then an account whose quota is unknown. Exhaustion is only
  * reported when every authenticated account has a fresh zero-capacity sample,
- * a Claude spent window before its reset, or a paid-credit guard hold.
+ * a spent window before its reset, or a paid-credit guard hold.
  *
  * Within each retry tier, accounts above the existing balance threshold (25%
  * remaining in EVERY governing window) spend their soonest binding reset first.

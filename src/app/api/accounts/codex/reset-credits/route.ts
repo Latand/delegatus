@@ -112,26 +112,27 @@ export async function POST(req: NextRequest) {
   const account = listCodexAccounts().find((candidate) => candidate.id === body.id);
   if (!account) return NextResponse.json({ error: "Codex account is unavailable", code: "unknown_account" }, { status: 404 });
   const actor = actorFor(req);
-  const now = Date.now();
+  const startedAt = Date.now();
 
   let redemption: CodexResetCreditRedemption;
   try {
     redemption = await managedCodexRuntime().redeemResetCredit(account, idempotencyKey);
   } catch (error) {
     const detail = redactAppServerDetail(error instanceof Error ? error.message : String(error));
-    const recorded = await appendResetCreditJournal(journalEntry(account, actor, idempotencyKey, null, detail, now));
+    const recorded = await appendResetCreditJournal(journalEntry(account, actor, idempotencyKey, null, detail, startedAt));
     logEvent("reset-credit", { result: "error", reason: "consume_failed", meta: { accountId: account.id, actor: actor.kind, idempotencyKey, recorded } });
     return NextResponse.json({ error: "the reset credit could not be redeemed", code: "consume_failed", detail, recorded }, { status: 502 });
   }
 
   /* The post-redemption reading is recorded exactly like the controller's own,
      so the dialog, the capacity gate and the footer all see the new window. */
+  const now = redemption.observedAt;
   const observation = await recordLiveObservationOffLoop(
     await codexObservationFromProbe(account, redemption.after, now),
     account.kind,
     { phase: "reset-credit-redeem", now },
   );
-  const recorded = await appendResetCreditJournal(journalEntry(account, actor, idempotencyKey, redemption, null, now));
+  const recorded = await appendResetCreditJournal(journalEntry(account, actor, idempotencyKey, redemption, null, startedAt));
   const redeemed = redemption.outcome === "reset" || redemption.outcome === "alreadyRedeemed";
   logEvent("reset-credit", {
     result: redeemed ? "ok" : "error",
@@ -146,7 +147,7 @@ export async function POST(req: NextRequest) {
       recorded,
     },
   });
-  const projection = { id: account.id, ...accountProjection(observation, account.authPresent, now) };
+  const projection = { id: account.id, ...accountProjection(observation, account.authPresent, Date.now()) };
   if (redemption.outcome === "noCredit") {
     return NextResponse.json({ error: "No usage limit resets available.", code: "no_resets_available", outcome: redemption.outcome, refusedLocally: redemption.refusedLocally, recorded, account: projection }, { status: 409 });
   }

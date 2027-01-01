@@ -166,6 +166,53 @@ test("the spare commits during the 20-second cycle while its peer and credential
   } finally { registry.close(); jest.useRealTimers(); }
 });
 
+test("routing changes during six consecutive quota passes age the readings without reopening a spent account", async () => {
+  const { ACCOUNT_MIGRATION_PASS_INTERVAL_MS } = await import("./controllerSignal");
+  const root = fs.mkdtempSync(path.join(QUOTA_SANDBOX, "quota-routing-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"));
+  const accounts: CodexAccount[] = Array.from({ length: 4 }, (_, index) => ({
+    id: `fixture-${index}`, label: "Fixture", kind: "managed", home: path.join(root, String(index)),
+    sessionsDir: root, authPresent: true, loginPane: null, createdAt: 1,
+  }));
+  const first = accounts[0]!.id;
+  const start = Date.parse("2026-07-12T10:00:00Z");
+  let now = start;
+  let probes = 0;
+  let busy = false;
+  const controller = new QuotaController(registry, {
+    list: () => accounts, active: () => first,
+    async probe(engine, account) {
+      probes++;
+      if (busy && account.id === first) {
+        registry.setEngineRouting(engine, accounts[1]!.id);
+        registry.setEngineRouting(engine, first);
+      }
+      const usedPercent = account.id === first && now === start ? 100 : 40;
+      return { engine, accountId: account.id, authenticated: true, observedAt: now, authCheckedAt: now,
+        limits: { session: null, weekly: { usedPercent, resetsAt: start / 1000 + 3600 }, plan: "pro", capturedAt: now / 1000 },
+        provenance: { source: "live", reason: null, staleSince: null } };
+    },
+  }, "fixture", () => now);
+  try {
+    registry.setEngineRouting("codex", first);
+    expect(await controller.tick("codex")).toBe("done");
+    busy = true;
+    for (let pass = 0; pass < 6; pass++) {
+      now += ACCOUNT_MIGRATION_PASS_INTERVAL_MS;
+      expect(await controller.tick("codex")).toBe("deferred");
+    }
+    expect(probes).toBe(28);
+    const readings = registry.quotaObservations("codex");
+    expect(readings.map(row => now - Date.parse(row.observedAt))).toEqual([360_000, 360_000, 360_000, 360_000]);
+    expect(selectHeadlessAccount(accounts, readings, first, [], now)).toEqual({ kind: "available", accountId: accounts[1]!.id });
+    busy = false;
+    now += ACCOUNT_MIGRATION_PASS_INTERVAL_MS;
+    expect(await controller.tick("codex")).toBe("done");
+    expect(selectHeadlessAccount(accounts, registry.quotaObservations("codex"), first, [], now))
+      .toEqual({ kind: "available", accountId: first });
+  } finally { registry.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("expiry at the registry writer fences a reading that completed inside its provider timeout", async () => {
   const root = fs.mkdtempSync(path.join(QUOTA_SANDBOX, "quota-commit-cutoff-"));
   const registry = new AgentRegistry(path.join(root, "registry.json"));
@@ -1547,4 +1594,39 @@ test("a hung Codex probe admits only owned session windows after the weekly rese
     expect(read()).toMatchObject({ observedAt: new Date(after).toISOString(), authCheckedAt: new Date(before).toISOString(),
       provenance: { source: "transcript" }, limits: { weekly: { usedPercent: 1 } } });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("an aged paid hold survives incomplete evidence until verified room or an empty balance", async () => {
+  const { reconcileCodexQuota } = await import("./quotaController");
+  const at = Date.parse("2026-07-12T10:00:00Z");
+  const now = at + 360_000;
+  const credits = { hasCredits: true, balance: "10", unlimited: false };
+  const week = { usedPercent: 97, resetsAt: now / 1000 + 3600 };
+  const input = {
+    engine: "codex" as const, accountId: "account-a", authenticated: true, observedAt: at,
+    provenance: { source: "live" as const, reason: null, staleSince: null },
+    limits: { session: null, weekly: week, capturedAt: at / 1000, plan: "pro", credits },
+    limitReached: true,
+  };
+  const select = (row: ReturnType<typeof durableQuotaObservation>) =>
+    selectHeadlessAccount([{ id: input.accountId, authPresent: true }], [row], null, [], now).kind;
+  const initial = durableQuotaObservation(input, "fixture");
+  const clear = { ...input, observedAt: now, limitReached: false,
+    limits: { ...input.limits, weekly: { ...week, usedPercent: 57 }, capturedAt: now / 1000 } };
+  const partialWindow = { ...clear, limits: { ...clear.limits, weekly: null, session: { ...week, usedPercent: 10 } } };
+  expect(select(reconcileCodexQuota(partialWindow, initial, "fixture"))).toBe("exhausted");
+  let held = initial;
+  for (const partial of [
+    { ...clear, observedAt: at, limitReached: undefined },
+    { ...clear, observedAt: at + 1000, authenticated: null, provenance: { ...input.provenance, source: "transcript" as const } },
+    { ...clear, observedAt: at + 2000, limits: null },
+    { ...clear, observedAt: at + 3000, limits: { ...clear.limits, weekly: null }, limitReached: undefined },
+  ]) {
+    held = reconcileCodexQuota(partial, held, "fixture");
+    expect(held).toMatchObject({ limitReached: true, limitReachedObservedAt: new Date(at).toISOString(), limitReachedSource: "live" });
+    expect(select(held)).toBe("exhausted");
+  }
+  expect(select(reconcileCodexQuota(clear, held, "fixture"))).toBe("available");
+  expect(select(reconcileCodexQuota({ ...clear, limits: { ...clear.limits, weekly: null,
+    credits: { ...credits, balance: "0", hasCredits: false } } }, held, "fixture"))).toBe("available");
 });

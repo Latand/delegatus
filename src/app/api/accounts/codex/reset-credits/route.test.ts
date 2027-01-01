@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { NextRequest } from "next/server";
 
 /* Issue #1373: the reset-credit route against a scripted app-server child.
@@ -21,13 +21,14 @@ const { CodexAppServerClient } = await import("@/lib/accounts/codexAppServer");
 const { ManagedCodexRuntime, setManagedCodexRuntimeForTests } = await import("@/lib/accounts/codexRuntime");
 const { readResetCreditJournal } = await import("@/lib/accounts/resetCreditJournal");
 const { agentRegistry } = await import("@/lib/agent/registry");
+const { accountQuotaVerdict } = await import("@/lib/accounts/headlessSelection");
 
-const NOW_S = Math.floor(Date.now() / 1000);
+const NOW_S = Date.parse("2026-07-12T10:00:00Z") / 1000;
 const OLD_WINDOW_RESET = NOW_S + 5 * 86_400;
 const NEW_WINDOW_RESET = NOW_S + 7 * 86_400;
 
 type Read = { usedPercent: number; resetsAt: number; available: number | null };
-type Script = { reads: Read[]; consume: string | { error: string } };
+type Script = { reads: Read[]; onConsume?: () => void; consume: string | { error: string } };
 
 class FakeChild extends EventEmitter {
   readonly methods: Array<{ method: string; params: unknown }> = [];
@@ -58,6 +59,7 @@ class FakeChild extends EventEmitter {
       });
     }
     if (message.method === "account/rateLimitResetCredit/consume") {
+      this.script.onConsume?.();
       if (typeof this.script.consume === "string") this.respond(id, { outcome: this.script.consume });
       else this.emit("stdout", JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: this.script.consume.error } }) + "\n");
     }
@@ -89,6 +91,9 @@ function get(query = ""): NextRequest {
   return new NextRequest(`http://127.0.0.1/api/accounts/codex/reset-credits${query}`, { method: "GET", headers: { host: "127.0.0.1" } });
 }
 
+beforeEach(() => setSystemTime(new Date(NOW_S * 1000)));
+afterEach(() => setSystemTime());
+
 afterAll(() => {
   setManagedCodexRuntimeForTests(null);
   if (OLD_STATE === undefined) delete process.env.LLV_STATE_DIR;
@@ -100,12 +105,30 @@ afterAll(() => {
 
 test("redeeming a reset credit consumes exactly one, re-reads the limits, records the reading and journals the attempt", async () => {
   const created = account("Account A");
+  const at = new Date((NOW_S - 600) * 1000).toISOString();
+  const spent = {
+    engine: "codex", accountId: created.id, bootId: "fixture", authenticated: true, authCheckedAt: at, observedAt: at,
+    provenance: { source: "live", reason: null, staleSince: null },
+    limits: { session: null, weekly: { usedPercent: 100, resetsAt: OLD_WINDOW_RESET }, plan: "pro", capturedAt: NOW_S - 600 },
+    resetCredits: { availableCount: 1, expiresAt: null },
+  } as const;
+  agentRegistry().recordQuotaObservation(spent);
+  const capacity = () => accountQuotaVerdict(agentRegistry().quotaObservations("codex"), created.id).capacity;
+  expect(capacity()).toBe("exhausted");
   const children = installRuntime({
     reads: [
       { usedPercent: 100, resetsAt: OLD_WINDOW_RESET, available: 1 },
       { usedPercent: 0, resetsAt: NEW_WINDOW_RESET, available: 0 },
     ],
     consume: "reset",
+    onConsume() {
+      // A periodic read lands between request admission and the reset.
+      const polledAt = new Date((NOW_S + 1) * 1000);
+      setSystemTime(polledAt);
+      agentRegistry().recordQuotaObservation({ ...spent, observedAt: polledAt.toISOString(), authCheckedAt: polledAt.toISOString(),
+        limits: { ...spent.limits, capturedAt: NOW_S + 1 } });
+      setSystemTime(new Date((NOW_S + 5) * 1000));
+    },
   });
   const startedAt = Date.now();
   const response = await POST(post({ id: created.id, idempotencyKey: "attempt-one" }));
@@ -117,6 +140,7 @@ test("redeeming a reset credit consumes exactly one, re-reads the limits, record
   expect(body.outcome).toBe("reset");
   expect(body.redeemed).toBeTrue();
   expect(body.recorded).toBeTrue();
+  expect(capacity()).toBe("available");
   // The card gets the new window immediately: the later reset, zero used.
   expect(body.account.id).toBe(created.id);
   expect(body.account.limits.state).toBe("fresh");
@@ -135,6 +159,8 @@ test("redeeming a reset credit consumes exactly one, re-reads the limits, record
 
   // Durable: the registry observation every spawn gate reads carries the new window.
   const observation = agentRegistry().readOnlySnapshot().quotaObservations.codex[created.id]!;
+  expect(Date.parse(observation.observedAt)).toBe((NOW_S + 5) * 1000);
+  expect(accountQuotaVerdict([observation], created.id, (NOW_S + 365) * 1000).capacity).toBe("unknown");
   expect(observation.limits?.weekly).toMatchObject({ usedPercent: 0, resetsAt: NEW_WINDOW_RESET });
   expect(observation.provenance.source).toBe("live");
   expect(observation.resetCredits).toEqual({ availableCount: 0, expiresAt: null });
@@ -208,18 +234,24 @@ test("the route rejects cross-origin callers, unknown accounts and malformed key
 });
 
 test("GET lists each account's reset-credit availability from the durable observation plus the redemption record", async () => {
+  const created = account("Account F");
+  installRuntime({ reads: [
+    { usedPercent: 100, resetsAt: OLD_WINDOW_RESET, available: 1 },
+    { usedPercent: 0, resetsAt: NEW_WINDOW_RESET, available: 0 },
+  ], consume: "reset" });
+  expect((await POST(post({ id: created.id, idempotencyKey: "get-fixture" }))).status).toBe(200);
   const response = await GET(get());
   expect(response.status).toBe(200);
   const body = await response.json() as { accounts: { id: string; resetCredits: unknown; checkedAt: string | null }[]; redemptions: { accountId: string; outcome: string }[] };
   const ids = body.accounts.map((row) => row.id);
   expect(ids).toContain("default");
-  const redeemed = body.accounts.find((row) => row.id === "account-a")!;
+  const redeemed = body.accounts.find((row) => row.id === created.id)!;
   expect(redeemed.resetCredits).toEqual({ availableCount: 0, expiresAt: null });
   expect(redeemed.checkedAt).not.toBeNull();
   expect(body.accounts.find((row) => row.id === "default")?.resetCredits).toBeNull();
-  expect(body.redemptions.some((entry) => entry.accountId === "account-a" && entry.outcome === "reset")).toBeTrue();
-  const one = await (await GET(get("?id=account-b"))).json() as { accounts: { id: string }[]; redemptions: { accountId: string }[] };
-  expect(one.accounts.map((row) => row.id)).toEqual(["account-b"]);
-  expect(one.redemptions.every((entry) => entry.accountId === "account-b")).toBeTrue();
+  expect(body.redemptions.some((entry) => entry.accountId === created.id && entry.outcome === "reset")).toBeTrue();
+  const one = await (await GET(get(`?id=${created.id}`))).json() as { accounts: { id: string }[]; redemptions: { accountId: string }[] };
+  expect(one.accounts.map((row) => row.id)).toEqual([created.id]);
+  expect(one.redemptions.map(entry => entry.accountId)).toEqual([created.id]);
   expect((await GET(get("?id=nobody-here"))).status).toBe(404);
 });

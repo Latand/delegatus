@@ -1356,6 +1356,15 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     );
     const operatorLaunchProject = spawnProject && !isLegatusProject(spawnProject)
       && !body.src && !body.parent && !body.parentConversationId && !parentConversationId ? spawnProject : null;
+    // A stranded request still owns its original choice. Check that one
+    // account under admission on both paths without rerouting a replay.
+    const assertAutomaticCapacity = (pinned: boolean | undefined) => {
+      if ((pinned && !ranking) || (engine !== "claude" && engine !== "codex")) return;
+      const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
+        accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+        bindings: accountProjectBindings(), requestedId: account.accountId, incumbentId: incumbentId(), requireCapacity: true, ranking });
+      if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
+    };
     const begun = await beginAccountSpawnRequest(launchRequest, () => {
       authorizeLaunch();
       if (operatorLaunchProject) {
@@ -1387,12 +1396,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           || current.home !== account.home || current.transcriptRoot !== account.transcriptRoot) {
           throw new AccountAdmissionChangedError();
         }
-        if (ranking && (engine === "claude" || engine === "codex")) {
-          const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
-            accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
-            bindings: accountProjectBindings(), requestedId: account.accountId, incumbentId: incumbentId(), requireCapacity: true, ranking });
-          if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
-        }
+        assertAutomaticCapacity(launchRequest.accountPin);
         dependencies.assertAccountAdmission?.(account.accountId);
         commitAccountAdmission?.({ guardOnly: !accountMutationHeld() });
       }
@@ -1721,12 +1725,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (!latest || !fromScratch(latest)) return;
           if (!fromScratch(current)) throw new AccountAdmissionChangedError();
           dependencies.assertLaunchReservation?.();
-          if (ranking && (engine === "claude" || engine === "codex")) {
-            const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
-              accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
-              bindings: accountProjectBindings(), requestedId: account.accountId, incumbentId: incumbentId(), requireCapacity: true, ranking });
-            if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
-          }
+          assertAutomaticCapacity(latest.accountPin);
           dependencies.assertAccountAdmission?.(account.accountId);
           commitReplayAdmission?.();
         };
