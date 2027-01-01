@@ -110,8 +110,8 @@ function git(args: string[], cwd: string): string {
   return result.stdout.trim();
 }
 
-function repository(): string {
-  const root = path.join(caseDir, "widgets");
+function repository(name = "widgets"): string {
+  const root = path.join(caseDir, name);
   fs.mkdirSync(root, { recursive: true });
   git(["init", "-q", "-b", "main"], root);
   // The isolated test preload supplies an empty Git template.
@@ -349,6 +349,174 @@ test("memory pressure inside a candidate audit keeps the slice and its cursor; t
   const resumed = await sweepMergedWorktrees(ports({ pipelines: lanes, prs: [merged(72, "pressure/inspect", tip)], previous: paused }));
   expect(resumed.removed).toEqual([expect.objectContaining({ path: dir, pr: expect.objectContaining({ number: 72 }) })]);
   expect(fs.existsSync(dir)).toBe(false);
+});
+
+type ReadFailure = "open" | "iterate";
+/** `opendir` fails for one directory: at the open, or on the read after its
+    last entry. The error's message must never reach a report. */
+function failDirectoryRead(matches: (file: string) => boolean, failure: ReadFailure, code: string, limit = Infinity, onFailure = () => {}) {
+  const open = fs.promises.opendir;
+  let failures = 0;
+  const fail = () => { failures++; onFailure(); throw Object.assign(new Error("private fixture diagnostic"), { code }); };
+  const spy = spyOn(fs.promises, "opendir").mockImplementation(async (file, options) => {
+    if (failures >= limit || !matches(String(file))) return open(file, options);
+    if (failure === "open") fail();
+    const handle = await open(file, options);
+    const iterate = handle[Symbol.asyncIterator].bind(handle);
+    return Object.assign(handle, { async *[Symbol.asyncIterator]() { yield* iterate(); fail(); } });
+  });
+  return { restore: () => spy.mockRestore(), failures: () => failures };
+}
+
+test.each([
+  ["open", "EPERM", "unreadable-tree"], ["iterate", "EACCES", "unreadable-tree"],
+  ["open", "EIO", "unreadable-tree"], ["iterate", "EIO", "unreadable-tree"],
+  ["open", "ESTALE", "tree-changed"], ["iterate", "ESTALE", "tree-changed"],
+  ["stat", "EIO", "unreadable-tree"],
+] as const)("a retained %s failure (%s) preserves the tree and reports another project's removal", async (failure, code, cause) => {
+  const preview = repository("preview");
+  git(["remote", "remove", "origin"], preview);
+  const kept = lane(preview, path.join(caseDir, "handmade"), "preview", true);
+  const blocked = path.join(kept.dir, "node_modules", "dep"), file = path.join(blocked, "index.js");
+  const root = repository();
+  const free = lane(root, path.join(caseDir, "finished"), "finished");
+  const cache = new WorktreeSweepCache(path.join(caseDir, "cache.json"));
+  const missed = failure === "open" ? await allocatedBytes(blocked)
+    : failure === "stat" ? fs.lstatSync(file).blocks * 512 : 0;
+  const lstat = fs.promises.lstat;
+  const statSpy = failure !== "stat" ? null : spyOn(fs.promises, "lstat").mockImplementation((async (target: fs.PathLike) => {
+    if (String(target) === file) throw Object.assign(new Error("private fixture diagnostic"), { code });
+    return lstat(target);
+  }) as typeof lstat);
+  const reads = failure === "stat" ? null : failDirectoryRead(target => target === blocked, failure, code);
+  try {
+    const report = await sweepMergedWorktrees(ports({
+      repositories: [preview, root], cache, now: () => Date.UTC(2031, 0, 1),
+      pipelines: [pipeline({ repoDir: root, worktreeDir: free.dir, branch: "finished" })],
+      prs: [merged(31, "finished", free.tip)],
+    }));
+    expect(report.errors).toEqual([]);
+    expect(report.progress).toMatchObject({ complete: true });
+    expect(report.keptCounts).toEqual({ "not-created-by-delegatus": 1 });
+    const row = report.kept[0]!;
+    expect(row).toMatchObject({ path: kept.dir, partialSize: `${cause} (${code})` });
+    expect(row.detail).toStartWith("not created by Delegatus");
+    expect(JSON.stringify(report)).not.toContain("private fixture diagnostic");
+    expect(row.allocation).toBeUndefined();
+    reads?.restore(); statSpy?.mockRestore();
+    const full = await allocatedBytes(kept.dir);
+    expect(row.bytes).toBe(full - missed);
+    expect(report.keptBytes).toEqual({ [row.reason]: row.bytes });
+    expect(report.removed).toEqual([expect.objectContaining({ path: free.dir })]);
+    expect(report.removedBytes).toBeGreaterThan(0);
+    expect(report.removedBytes).toBe(report.removed[0]!.bytes);
+    expect(fs.existsSync(free.dir)).toBe(false);
+    expect(fs.existsSync(file)).toBe(true);
+
+    const recovered = await sweepMergedWorktrees(ports({ repositories: [preview], cache, previous: report,
+      now: () => Date.UTC(2031, 0, 1) + WORKTREE_SWEEP_INTERVAL_MS }));
+    expect(recovered.kept[0]?.bytes).toBe(full);
+    expect(recovered.kept[0]?.allocation).toBeDefined();
+    expect(recovered.kept[0]?.partialSize).toBeUndefined();
+  } finally {
+    reads?.restore(); statSpy?.mockRestore();
+    cache.close();
+  }
+});
+
+test.each((["trim", "merged", "backup"] as const).flatMap(effect => (["open", "iterate"] as const).map(failure => [effect, failure] as const)))(
+  "one failed read while sizing a %s (%s) deletes nothing there and a later project is still cleaned", async (effect, failure) => {
+  const first = repository("preview"), root = repository();
+  const held = lane(first, path.join(caseDir, "preview-pipeline-held"), "pipeline/held");
+  const free = lane(root, path.join(caseDir, "finished"), "finished");
+  const now = Date.UTC(2031, 0, 1);
+  if (effect === "backup") fs.writeFileSync(path.join(held.dir, "unsaved.txt"), "unsaved work");
+  const modules = path.join(held.dir, "node_modules"), blocked = path.join(modules, "dep");
+  const contents = () => fs.readdirSync(held.dir, { recursive: true }).map(String).sort();
+  const before = contents();
+  const reads = failDirectoryRead(file => file === blocked, failure, "EACCES", 1);
+  try {
+    const report = await sweepMergedWorktrees(ports({ repositories: [first, root], now: () => now,
+      pipelines: [pipeline({ id: "held", repoDir: first, worktreeDir: held.dir, branch: "pipeline/held",
+        ...(effect === "backup" ? { state: "closed", baseRef: held.tip, closedAt: new Date(now - 2 * FINISHED_WORKTREE_RETENTION_MS).toISOString() } : {}) }),
+        pipeline({ repoDir: root, worktreeDir: free.dir, branch: "finished" })],
+      prs: [merged(31, "finished", free.tip), ...(effect === "merged" ? [merged(32, "pipeline/held", held.tip)] : [])],
+    }));
+    expect(reads.failures()).toBe(1);
+    expect(report.errors).toEqual([]);
+    expect(report.kept).toContainEqual(expect.objectContaining({ path: effect === "trim" ? modules : held.dir,
+      pipelineId: "held", reason: "unreadable-tree", detail: "size measurement incomplete (EACCES)" }));
+    expect(report.trimmed).toEqual([]);
+    expect(report.trimmedBytes).toBe(0);
+    expect(contents()).toEqual(before);
+    expect(report.removed.map(row => row.path)).toEqual([free.dir]);
+    expect(report.removedBytes).toBe(report.removed[0]!.bytes);
+    expect(fs.existsSync(free.dir)).toBe(false);
+  } finally { reads.restore(); }
+});
+
+test("a directory that vanishes while a removal is sized holds the checkout as changed", async () => {
+  const root = repository(), { dir, tip } = lane(root, path.join(caseDir, "vanishing"), "vanishing");
+  const reads = failDirectoryRead(file => file === path.join(dir, "node_modules", "dep"), "open", "ENOENT", 1);
+  try {
+    const report = await sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "vanishing" })],
+      prs: [merged(33, "vanishing", tip)] }));
+    expect(report.removed).toEqual([]);
+    expect(report.kept).toEqual([expect.objectContaining({ path: dir, reason: "changed-during-inspection" })]);
+    expect(fs.existsSync(dir)).toBe(true);
+  } finally { reads.restore(); }
+});
+
+test("a measurement stops on an exception that is no filesystem read failure", async () => {
+  const directory = path.join(caseDir, "unrelated"); fs.mkdirSync(directory);
+  const codes: string[] = [];
+  const reads = failDirectoryRead(file => file === directory, "iterate", "ERR_FIXTURE");
+  try {
+    await expect(measureKeptWorktreeAllocation(directory, [], new Set(), 4096, () => {}, code => { codes.push(code); }))
+      .rejects.toMatchObject({ code: "ERR_FIXTURE" });
+    expect(codes).toEqual([]);
+  } finally { reads.restore(); }
+});
+
+test("a memory pause after a failed read keeps the earlier figure and withdraws its reuse", async () => {
+  const root = repository();
+  const other = lane(root, path.join(caseDir, "aa-other"), "other").dir, kept = lane(root, path.join(caseDir, "kept"), "kept").dir;
+  const modules = path.join(kept, "node_modules");
+  fs.mkdirSync(path.join(modules, "sibling")); fs.writeFileSync(path.join(modules, "sibling/index.js"), "sibling");
+  const pipelines = [pipeline({ repoDir: root, worktreeDir: other, branch: "other", state: "running" }),
+    pipeline({ repoDir: root, worktreeDir: kept, branch: "kept", state: "running" })];
+  const cache = new WorktreeSweepCache(path.join(caseDir, "cache.json"));
+  let at = Date.UTC(2031, 0, 1), pressured = false, previous: WorktreeSweepReport | null = null;
+  const visit = async () => {
+    const report = await sweepMergedWorktrees(ports({ pipelines, cache, previous, now: () => at, pause: () => pressured }));
+    previous = JSON.parse(JSON.stringify(report)) as WorktreeSweepReport;
+    at += WORKTREE_SWEEP_INTERVAL_MS;
+    return { report, row: report.kept.find(row => row.path === kept)! };
+  };
+  try {
+    const { row: complete } = await visit();
+    expect(complete.allocation).toBeDefined();
+    // The other checkout changed, so this slice measures both again.
+    fs.writeFileSync(path.join(other, "new-entry"), "new");
+    const reads = failDirectoryRead(file => path.dirname(file) === modules, "open", "EIO", 1, () => { pressured = true; });
+    let paused;
+    try { paused = await visit(); } finally { reads.restore(); }
+    expect(reads.failures()).toBe(1);
+    expect(paused.report.progress).toMatchObject({ paused: true });
+    expect(paused.report.kept.find(row => row.path === other)?.allocation).toBeDefined();
+    expect(paused.row).toMatchObject({ bytes: complete.bytes, partialSize: "unreadable-tree (EIO)" });
+    expect(paused.row.allocation).toBeUndefined();
+
+    pressured = false;
+    const read = spyOn(fs.promises, "opendir");
+    try {
+      const { row } = await visit();
+      expect(read.mock.calls.some(([file]) => String(file).startsWith(modules))).toBe(true);
+      expect(row.bytes).toBe(complete.bytes);
+      expect(row.partialSize).toBeUndefined();
+      expect(row.allocation).toBeDefined();
+    } finally { read.mockRestore(); }
+  } finally { cache.close(); }
 });
 
 test("memory pressure during retained accounting keeps the slice's report and earlier figures", async () => {
@@ -1332,7 +1500,19 @@ test("proof-page deferrals preserve a finished lane's retention clock until proo
     previous = report;
     return report;
   };
-  for (const hour of [start, start + 1, start + 2]) await sweep(hour);
+  const reads = failDirectoryRead(file => file === path.join(dir, "node_modules", "dep"), "open", "EACCES");
+  try { await sweep(start); } finally { reads.restore(); }
+  expect(previous?.kept).toContainEqual(expect.objectContaining({ path: dir, partialSize: "unreadable-tree (EACCES)" }));
+  /* A slice that leaves the lane unvisited replays its row; the deferred proof
+     must still not count as activity there. */
+  const continued = await sweepMergedWorktrees(ports({ pipelines: [owner], prs: [], previous, now: () => hourOf(start) + 1,
+    conversationCwds: () => ({ held: [], deferred: [dir] }) }));
+  expect(continued.progress?.visited).toBe(0);
+  const replayed = continued.kept.find(row => row.path === dir);
+  expect(replayed).toMatchObject({ reason: "live-conversation", firstSettledAt: closedAt, partialSize: "unreadable-tree (EACCES)",
+    observedAt: reports[0]!.kept.find(row => row.path === dir)!.observedAt });
+  previous = continued;
+  for (const hour of [start + 1, start + 2]) await sweep(hour);
   expect(reports[0]!.kept).toContainEqual(expect.objectContaining({ path: dir, reason: "live-conversation",
     firstSettledAt: closedAt, detail: "owner proof deferred by per-pass budget" }));
   // Earlier dead proofs persist, so the next pass probes only what is left.
@@ -2744,7 +2924,7 @@ for (const idle of [false, true]) test.skipIf(process.platform !== "linux")(`hos
       patches.push(spyOn(fs, method).mockImplementation(((file: fs.PathLike, ...args: unknown[]) =>
         Reflect.apply(original, fs, [map(file), ...args])) as typeof original));
     }
-    for (const method of ["readdir", "lstat"] as const) {
+    for (const method of ["readdir", "opendir", "lstat"] as const) {
       const original = fs.promises[method];
       patches.push(spyOn(fs.promises, method).mockImplementation(((file: fs.PathLike, ...args: unknown[]) =>
         Reflect.apply(original, fs.promises, [map(file), ...args])) as typeof original));

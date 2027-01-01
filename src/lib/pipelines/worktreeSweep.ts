@@ -241,7 +241,10 @@ export type WorktreeRemoval = {
 
 export type WorktreeKept = { path: string; reason: WorktreeKeptReason; detail?: string; pipelineId?: string; bytes?: number; firstSettledAt?: string;
   /** Advisory display metadata, preserved when a later slice defers this row. */
-  repository?: string; observedAt?: string; allocation?: { at: number; stamp: string } };
+  repository?: string; observedAt?: string; allocation?: { at: number; stamp: string };
+  /** Why `bytes` is a lower bound. Kept apart from `detail`, which later
+      slices compare to decide whether activity was proved. */
+  partialSize?: string };
 
 export type WorktreeSweepReport = {
   at: string;
@@ -623,10 +626,33 @@ export function parseWorktreeList(raw: string): ListedWorktree[] {
   return out;
 }
 
+/** `unreadable` receives the code of each filesystem read that failed, so a
+    caller can tell a partial figure from a complete one. */
+type MeasureBudget = { entries: number; check: () => void; unreadable?: (code: string) => void };
+
+/** The code of a failed filesystem read; null for any other exception. */
+function readFailureCode(error: unknown): string | null {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" && /^E[A-Z0-9]+$/.test(code) ? code : null;
+}
+
+/** An entry that went away or was replaced mid-walk, as opposed to one that
+    is there and cannot be read. */
+const pathChanged = (code: string) => code === "ENOENT" || code === "ENOTDIR" || code === "ESTALE";
+
+/** A removal's size walk could not read everything it was about to delete. */
+class IncompleteMeasurement extends Error {
+  readonly reason: WorktreeKeptReason;
+  constructor(code: string) {
+    super(`size measurement incomplete (${code})`);
+    this.reason = pathChanged(code) ? "changed-during-inspection" : "unreadable-tree";
+  }
+}
+
 /** Bytes a removal frees: allocated blocks of entries with a single link,
     without following symlinks; a lower bound past the entry limit. */
 export function exclusiveBytes(directory: string, excludedDirectories: readonly string[] = [], seenEntries = new Set<string>(),
-  budget?: { entries: number; check: () => void }): Promise<number> {
+  budget?: MeasureBudget): Promise<number> {
   return measureDirectory(directory, excludedDirectories, seenEntries, true, MEASURE_ENTRY_LIMIT, Number.POSITIVE_INFINITY, budget);
 }
 
@@ -646,12 +672,30 @@ export function diskConsumerBytes(directory: string, excluded: readonly string[]
 
 async function measureDirectory(directory: string, excludedDirectories: readonly string[], seenEntries: Set<string>, singleLinksOnly: boolean,
   entryLimit = MEASURE_ENTRY_LIMIT, identityLimit = Number.POSITIVE_INFINITY,
-  budget?: { entries: number; check: () => void }): Promise<number> {
+  budget?: MeasureBudget): Promise<number> {
+  const unreadable = (error: unknown) => {
+    const code = budget?.unreadable && readFailureCode(error);
+    if (code) budget!.unreadable!(code);
+    return !!code;
+  };
+  // Catches only the directory's own reads: opening it, and each later read of
+  // a streamed one. What the loop body throws (a pause) passes it by.
+  async function* read(current: string): AsyncGenerator<fs.Dirent> {
+    let entries: fs.Dirent[] | fs.Dir;
+    try {
+      entries = budget ? await fs.promises.opendir(current) : await fs.promises.readdir(current, { withFileTypes: true });
+    } catch (error) { unreadable(error); return; }
+    try { yield* entries; }
+    catch (error) { if (!unreadable(error)) throw error; }
+  }
   if (budget && budget.entries <= 0) return 0;
   const excluded = new Set<string>();
   for (const excludedDirectory of excludedDirectories) {
     try { const stat = fs.statSync(excludedDirectory); excluded.add(`${stat.dev}:${stat.ino}`); }
-    catch { /* An unavailable directory contributes no measured bytes. */ }
+    catch (error) {
+      // An excluded directory that is gone leaves nothing to exclude.
+      if (!pathChanged(readFailureCode(error) ?? "")) unreadable(error);
+    }
   }
   try {
     const stat = fs.statSync(directory);
@@ -659,20 +703,14 @@ async function measureDirectory(directory: string, excludedDirectories: readonly
     if (excluded.has(identity) || seenEntries.has(identity) || seenEntries.size >= identityLimit) return 0;
     seenEntries.add(identity);
   }
-  catch { return 0; }
+  catch (error) { unreadable(error); return 0; }
   let bytes = 0;
   let visited = 0;
   const pending = [directory];
   while (pending.length > 0 && visited < entryLimit && seenEntries.size < identityLimit && (!budget || budget.entries > 0)) {
     budget?.check();
     const current = pending.pop()!;
-    let entries: fs.Dirent[] | fs.Dir;
-    try {
-      entries = budget ? await fs.promises.opendir(current) : await fs.promises.readdir(current, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for await (const entry of entries) {
+    for await (const entry of read(current)) {
       if (visited >= entryLimit || seenEntries.size >= identityLimit) break;
       visited += 1;
       if (budget) {
@@ -695,8 +733,8 @@ async function measureDirectory(directory: string, excludedDirectories: readonly
           if (entryLimit !== Infinity || stat.nlink > 1) seenEntries.add(identity);
           bytes += stat.blocks * 512;
         }
-      } catch {
-        /* Gone mid-walk. */
+      } catch (error) {
+        unreadable(error);
       }
     }
   }
@@ -707,9 +745,9 @@ async function measureDirectory(directory: string, excludedDirectories: readonly
  * checkout allocation. Keep the pause checks in the same recursive walk so a
  * pressure transition can stop this worker at its next directory boundary. */
 export function measureKeptWorktreeAllocation(directory: string, excludedDirectories: readonly string[], seenEntries: Set<string>,
-  entryLimit: number, check: () => void) {
+  entryLimit: number, check: () => void, unreadable?: (code: string) => void) {
   return measureDirectory(directory, excludedDirectories, seenEntries, false, entryLimit, Number.POSITIVE_INFINITY,
-    { entries: Number.POSITIVE_INFINITY, check });
+    { entries: Number.POSITIVE_INFINITY, check, unreadable });
 }
 
 type RegistryShape = {
@@ -1176,7 +1214,9 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
   const now = ports.now ?? Date.now;
   const accessible = ports.accessiblePath ?? ((directory: string) => directory);
   const measure = ports.measure ?? ((directory: string) => exclusiveBytes(accessible(directory), [], new Set(),
-    { entries: Number.POSITIVE_INFINITY, check: () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); } }));
+    { entries: Number.POSITIVE_INFINITY, check: () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); },
+      // A removal never proceeds on a partial walk, even if a retry would succeed.
+      unreadable: code => { throw new IncompleteMeasurement(code); } }));
   const maxRemovals = ports.maxRemovals ?? MAX_REMOVALS_PER_SWEEP;
   const dryRun = ports.mode === "dry-run";
   const inspect = (directory: string, git = false, afterQuarantine = false, quietMs = QUIET_FLOOR_MS): WorktreeKeptReason | null => {
@@ -1849,8 +1889,11 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
            read again later; the rest of the slice does not depend on it. */
         if (!inFlight) throw error;
         const detail = error instanceof Error ? error.message : String(error);
-        if (!(error instanceof StateSnapshotChangedError)) report.errors.push(`${inFlight.directory}: ${detail}`);
-        if (remaining.has(inFlight.directory)) keep({ path: inFlight.directory, reason: "changed-during-inspection", detail,
+        const incomplete = error instanceof IncompleteMeasurement;
+        // Nothing inside this checkout is trimmed in this slice either.
+        if (incomplete) selected.delete(inFlight.directory);
+        if (!incomplete && !(error instanceof StateSnapshotChangedError)) report.errors.push(`${inFlight.directory}: ${detail}`);
+        if (remaining.has(inFlight.directory)) keep({ path: inFlight.directory, reason: incomplete ? error.reason : "changed-during-inspection", detail,
           ...(previouslyKept.get(inFlight.directory)?.firstSettledAt ? { firstSettledAt: previouslyKept.get(inFlight.directory)!.firstSettledAt } : {}) });
         continue;
       }
@@ -1964,7 +2007,13 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         if (initialQuiet) { keep({ path: next, reason: initialQuiet, pipelineId: owner.id }); continue; }
         const tracked = await ports.git(["ls-files", "-z", "--", path.relative(worktree, next)], worktree);
         if (tracked.code !== 0 || tracked.stdout.length) continue;
-        const bytes = await measure(next);
+        let bytes: number;
+        try { bytes = await measure(next); }
+        catch (error) {
+          if (!(error instanceof IncompleteMeasurement)) throw error;
+          keep({ path: next, reason: error.reason, detail: error.message, pipelineId: owner.id });
+          continue;
+        }
         // The cache measurement yields; Git locks and nested checkouts may have
         // appeared meanwhile. Unknown metadata cannot authorize recursive removal.
         let currentListing;
@@ -2060,6 +2109,15 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
       stamps.set(row.path, stamp);
       return !!stamp && before?.stamp === stamp && accountingAt >= before.at && accountingAt - before.at < 4 * HOUR_MS;
     });
+  /** Without a finished walk the row carries its last figure. A read that
+      failed before a pause still withdraws that figure's reuse stamp. */
+  const keepEarlierFigure = (kept: WorktreeKept) => {
+    const before = previouslyKept.get(kept.path);
+    kept.bytes = before?.bytes ?? 0;
+    if (before?.partialSize) kept.partialSize ??= before.partialSize;
+    if (kept.partialSize) delete kept.allocation;
+    else if (before?.allocation) kept.allocation = before.allocation;
+  };
   for (const kept of report.kept) {
     kept.repository ??= repositoryByCheckout.get(kept.path);
     kept.pipelineId ??= ownersOf(ownersAtStart, kept.path)[0]?.id;
@@ -2079,27 +2137,22 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
       let measuredBytes: number | null = null;
       try {
         measuredBytes = await measureKeptWorktreeAllocation(accessible(kept.path), nested.map(row => accessible(row.path)), seenKept,
-          ports.accountingEntryLimit ?? 4096, () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); });
+          ports.accountingEntryLimit ?? 4096, () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); },
+          code => { kept.partialSize ??= `${pathChanged(code) ? "tree-changed" : "unreadable-tree"} (${code})`; });
       } catch (error) {
         // Accounting is advisory: a pause keeps the earlier figure and the
         // slice's progress, which the next slice resumes from.
         if (!(error instanceof SweepWalkDeferred)) throw error;
         progress.paused = true;
       }
-      if (measuredBytes === null) {
-        kept.bytes = previouslyKept.get(kept.path)?.bytes ?? 0;
-        const before = previouslyKept.get(kept.path)?.allocation;
-        if (before) kept.allocation = before;
-      } else {
+      if (measuredBytes === null) keepEarlierFigure(kept);
+      else {
         kept.bytes = rootBytes + measuredBytes;
-        if (stamp && stamp === allocationStamp(kept.path)) kept.allocation = { at: accountingAt, stamp };
+        // Only a complete walk can be reused by a later slice.
+        if (!kept.partialSize && stamp && stamp === allocationStamp(kept.path)) kept.allocation = { at: accountingAt, stamp };
       }
-    } else {
-      kept.bytes = previouslyKept.get(kept.path)?.bytes ?? 0;
-      const before = previouslyKept.get(kept.path)?.allocation;
-      if (before) kept.allocation = before;
-    }
-    report.keptBytes[kept.reason] = (report.keptBytes[kept.reason] ?? 0) + kept.bytes;
+    } else keepEarlierFigure(kept);
+    report.keptBytes[kept.reason] = (report.keptBytes[kept.reason] ?? 0) + (kept.bytes ?? 0);
   }
 
   pass.slices++;
