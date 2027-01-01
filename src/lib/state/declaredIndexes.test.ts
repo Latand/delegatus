@@ -30,6 +30,10 @@ test("state reopens with every declared index and preserves all table data", () 
   const open = () => {
     initializeStateCollections(filename, [{ collection: "pipelines", schemaVersion: 1, migrationId: "fixture",
       key: (row: { id: string }) => row.id, loadRecords: () => [{ id: "row", state: "running", runs: [], taskIds: ["task"] }] }]);
+    // Repairing the binding lookup refills its table from the stored tasks.
+    initializeStateCollections(filename, [{ collection: "tasks", schemaVersion: 1, migrationId: "fixture",
+      key: (row: { id: string }) => `t:${row.id}`, loadRecords: () => [{ id: "fixture",
+        origin: { kind: "launch", key: "launch_fixture" }, assignments: [{ conversationId: "conversation_fixture" }] }] }]);
   };
   try {
     open();
@@ -43,6 +47,8 @@ test("state reopens with every declared index and preserves all table data", () 
       fixture.exec("INSERT INTO pipeline_ref_inputs VALUES ('pipelines','fixture','{}')");
       fixture.exec("INSERT INTO pipeline_attempt_refs VALUES ('fixture',1,'build',1,0,0,0,1,1)");
       fixture.exec("INSERT INTO pipeline_owner_refs VALUES ('pipelines','fixture','conversation','conversation_fixture',1)");
+      expect(fixture.query("SELECT kind,identity FROM task_binding_refs ORDER BY kind").all()).toEqual([
+        { kind: "conversationId", identity: "conversation_fixture" }, { kind: "launch", identity: "launch_fixture" }]);
     } finally { fixture.close(); }
     const declared = indexes(filename);
     checkFixture("state", declared);
@@ -499,7 +505,7 @@ const fixtureSources: Record<string, string[]> = {
   state: [
     "lib/state/sqliteStateStore.ts", "lib/state/pipelineControllerIndex.ts", "lib/state/capacityQueue.ts",
     "lib/state/pipelineControllerSchedule.ts", "lib/state/pipelineControllerReferences.ts", "lib/state/historyProjection.ts",
-    "lib/state/pipelineEvidenceIndex.ts", "lib/state/taskListIndexes.ts", "lib/decisions/schema.ts",
+    "lib/state/pipelineEvidenceIndex.ts", "lib/state/taskListIndexes.ts", "lib/state/taskBindingIndex.ts", "lib/decisions/schema.ts",
     "lib/memory/rolePanelSchema.ts", "lib/monitor/seatAgendaSchema.ts",
     "lib/prototypeReview/legatusDecisionSchema.ts", "lib/prototypeReview/legatusTimerSchema.ts",
   ],
