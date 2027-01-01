@@ -2957,22 +2957,20 @@ async function defaultBindHost(
 }
 
 /**
- * Authorship of a spawn's FIRST message (#1117), from the receipt's recorded
- * delegation depth: 0 is an operator/external root whose prompt the operator
- * typed; a deeper launch was delegated, so its mandate is inter-agent traffic
- * from the parent conversation (named by its role when the registry knows one).
- * Legacy receipts without a depth stay unattributed — the feed must not guess.
+ * Seat mandates carry their own author through first delivery and recovery.
+ * Other launches use membership and delegation depth. Legacy receipts
+ * without a depth stay unattributed.
  */
 export function spawnMessageOrigin(receipt: SpawnReceipt, registry: AgentRegistry): MessageOrigin | undefined {
+  if (receipt.mandateOrigin) return receipt.mandateOrigin;
   const membership = registry.readOnlySnapshot().memberships[receipt.conversationId]
     ?.find((entry) => entry.kind === "pipeline" || entry.kind === "flow");
   if (membership) return delegatusMessageOrigin(membership.kind, receipt.explicitProject ?? receipt.launchProfile.project, receipt.cwd);
   if (receipt.delegationDepth === 0) {
-    // A rotated seat can inherit a speaker's workspace without that person launching it.
-    const workspace = receipt.launchProfile.workspace;
-    return workspace?.memberId && !workspace.fromMessage
-      ? personMessageOrigin({ kind: "member", memberId: workspace.memberId })
-      : { kind: "operator" };
+    // A legacy message fence cannot prove who ordered the launch. Keep
+    // the member check so revocation can still stop the first message.
+    const memberId = receipt.launchProfile.workspace?.memberId;
+    return personMessageOrigin(memberId ? { kind: "member", memberId } : { kind: "operator" });
   }
   if (receipt.delegationDepth === null || receipt.delegationDepth === undefined) return undefined;
   return agentMessageOrigin(registry.readOnlySnapshot(), receipt.parentConversationId, receipt.parentConversationId

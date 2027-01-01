@@ -3715,9 +3715,11 @@ for (const [by, lastAuthor] of [["tick", "member"], ["operator", "member"], ["ti
     const conversation = registry.ensureForkedConversation("claude", path.join(sandbox, "seat.jsonl"), null,
       emptyLaunchProfile({ cwd: sandbox, project: "proj-a" }));
     const { deps } = dependencies();
+    let admittedOrigin: import("@/lib/runtime/messageOrigin").MessageOrigin | undefined;
     let admittedWorkspace: import("@/lib/team/workspacePrincipal").WorkspacePrincipal | undefined;
     const spawn = deps.spawn;
     deps.spawn = (body, automatic, admission) => {
+      admittedOrigin = admission?.mandateOrigin;
       admittedWorkspace = admission?.workspace;
       return spawn(body, automatic, admission);
     };
@@ -3732,12 +3734,7 @@ for (const [by, lastAuthor] of [["tick", "member"], ["operator", "member"], ["ti
     const expected = lastAuthor === "owner" ? undefined : { memberId: "m_member", workspaceId };
     // The launch is told the fence came from a message; the seat record says so in its own field.
     expect(admittedWorkspace).toEqual(expected && { ...expected, fromMessage: true });
-    const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
-    const { spawnMessageOrigin } = await import("@/lib/runtime/structuredSpawn");
-    const launch = beginLegacySpawnFixture(registry, { engine: "claude", cwd: sandbox,
-      launchProfile: emptyLaunchProfile({ cwd: sandbox, project: "proj-a", workspace: admittedWorkspace }) });
-    if (launch.kind !== "created") throw new Error("rotation launch refused");
-    expect(spawnMessageOrigin(launch.receipt, registry)).toEqual({ kind: "operator" });
+    expect(admittedOrigin).toEqual({ kind: "operator" });
     expect(orchestratorSeatFor("proj-a").active?.workspace).toEqual(expected);
     expect(orchestratorSeatFor("proj-a").active?.workspaceFromMessage).toBe(expected ? true : undefined);
   } finally { registry.close(); resetTeamStoreForTests(); }

@@ -170,8 +170,13 @@ function seatWorkspace(project: string, admission: SeatLaunchAdmission | undefin
   if (incumbent?.workspace && !seatWorkspaceFromMessage(incumbent)) return { principal: incumbent.workspace, fromMessage: false };
   return incumbent?.conversationId ? reach(incumbent.conversationId) : { principal: null, fromMessage: false };
 }
-function seatWorkspaceInput(reach: WorkspaceReach): { workspace?: WorkspacePrincipal; workspaceFromMessage?: boolean } {
-  return reach.principal ? { workspace: reach.principal, ...(reach.fromMessage ? { workspaceFromMessage: true } : {}) } : {};
+function seatOrder(reach: WorkspaceReach, triggeredBy: OrchestratorSeatTrigger | null, admission?: SeatLaunchAdmission) {
+  const memberId = triggeredBy?.kind === "agent" ? reach.principal?.memberId : admission?.workspaceMemberId;
+  return {
+    triggeredBy,
+    mandateOrigin: mandateOrigin(triggeredBy, memberId),
+    ...(reach.principal ? { workspace: reach.principal, ...(reach.fromMessage ? { workspaceFromMessage: true } : {}) } : {}),
+  };
 }
 
 class SeatOwnerRequired extends Error {}
@@ -181,10 +186,11 @@ export interface SeatLaunchAdmission {
   /** Trusted serving-Viewer project start authority, never read from the body. */
   assertProjectStart?(): void;
   workspaceMemberId?: string;
-  workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
+  workspace?: WorkspacePrincipal;
   autonomous?: boolean;
   seatRecovery?: boolean;
   seatRulesInFile?: boolean;
+  mandateOrigin?: MessageOrigin;
   automaticReplacement?: OrchestratorSeat["intent"]["automaticReplacement"];
   assertAccount?(accountId: string): void;
   assertReservation?(): void;
@@ -391,6 +397,7 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
     /* The seat record is the launch's whole workspace decision, an unbound
        seat included: the handover parent never binds the successor. */
     workspacePrincipal: admission?.workspace ?? null,
+    mandateOrigin: admission?.mandateOrigin,
     // Seat ticks have no Next request lifetime. Select the shared background
     // scheduler explicitly; operator requests keep response-close deferral.
     defer: autonomous ? startDeferredSpawnWork : productionSpawnCommandDependencies.defer,
@@ -414,15 +421,19 @@ interface MandateDelivery {
   origin: MessageOrigin;
 }
 
-// The pending intent owns both the words and their author, even when a
-// different caller resumes it. Both delivery paths admit agent origins.
-function mandateOrigin(seat: OrchestratorSeat): MessageOrigin {
-  const memberId = seat.workspace?.memberId;
-  if (seat.triggeredBy?.kind === "agent" && seat.triggeredBy.conversationId) {
-    return { kind: "agent", conversationId: seat.triggeredBy.conversationId,
+// An operator or tick can inherit the incumbent's workspace without
+// inheriting its author. Only a member or a calling agent speaks for it.
+function mandateOrigin(trigger: OrchestratorSeatTrigger | null | undefined, memberId?: string): MessageOrigin {
+  if (trigger?.kind === "agent" && trigger.conversationId) {
+    return { kind: "agent", conversationId: trigger.conversationId,
       ...(memberId ? { teammate: true, teammateId: memberId } : {}) };
   }
   return personMessageOrigin(memberId ? { kind: "member", memberId } : { kind: "operator" });
+}
+
+function recordedMandateOrigin(seat: OrchestratorSeat): MessageOrigin {
+  // Older pending orders have only the recorded trigger and workspace.
+  return seat.intent.mandateOrigin ?? mandateOrigin(seat.triggeredBy, seat.workspace?.memberId);
 }
 
 async function deliverMandateInProcess(input: MandateDelivery): Promise<{ ok: boolean; error?: string; outcome?: string }> {
@@ -1560,7 +1571,7 @@ async function runOrchestratorSeatRequest(
       assertOwner: admission?.assertOwner,
       project,
       mandate,
-      ...seatWorkspaceInput(adopted),
+      ...seatOrder(adopted, triggeredBy, admission),
       roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
       clientRequestId,
       mode: "existing",
@@ -1568,7 +1579,6 @@ async function runOrchestratorSeatRequest(
       engine: target.engine ?? null,
       model: target.model ?? null,
       promptVersion,
-      triggeredBy,
       replayOnly: tooLarge !== null,
       now: dependencies.now(),
     });
@@ -1594,7 +1604,7 @@ async function runOrchestratorSeatRequest(
 
     const delivery = await dependencies.deliver({
       conversationId: deliveryTarget.conversationId,
-      origin: mandateOrigin(begun.seat),
+      origin: recordedMandateOrigin(begun.seat),
       path: deliveryTarget.path,
       /* Derived, never minted: a retry after a lost response reuses the same
          id and the delivery receipts answer it instead of delivering twice. */
@@ -1702,7 +1712,7 @@ async function runOrchestratorSeatRequest(
     mandate,
     confirmsDesignation,
     refreshMandate: ownPending?.intent.clientRequestId === clientRequestId && unadmittedBeforeConfirmation(ownPending, dependencies),
-    ...seatWorkspaceInput(workspace),
+    ...seatOrder(workspace, triggeredBy, admission),
     roleTable: rotation ? rotation.roleTable : legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
     linkedRotation: rotation?.linkedRotation,
     clientRequestId,
@@ -1713,7 +1723,6 @@ async function runOrchestratorSeatRequest(
     ...(firstRun ? { firstRun: true } : {}),
     automaticReplacement: admission?.automaticReplacement,
     promptVersion,
-    triggeredBy,
     replayOnly: tooLarge !== null,
     now: dependencies.now(),
   });
@@ -1806,6 +1815,7 @@ async function runOrchestratorSeatRequest(
     clientAttemptId: clientRequestId,
   };
   const spawnAdmission: SeatLaunchAdmission = { ...admission,
+    mandateOrigin: recordedMandateOrigin(begun.seat),
     seatRulesInFile: begun.seat.linkedRotation === "file",
     assertReservation: () => {
       const current = orchestratorSeatFor(project);

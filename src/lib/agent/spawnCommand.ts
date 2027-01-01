@@ -189,6 +189,8 @@ export interface SpawnCommandDependencies {
       `null` launches unbound, and absent leaves the launch to inherit its
       actor's or its parent's reach. */
   workspacePrincipal?: WorkspacePrincipal | null;
+  /** Supplied only by the in-process seat command. */
+  mandateOrigin?: SpawnRequest["mandateOrigin"];
   registry: typeof agentRegistry;
   resolveHealthySpawnAccount: typeof resolveHealthySpawnAccount;
   resolveSpawnAccount: typeof accountManager.resolveSpawn;
@@ -1046,6 +1048,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ? { kind: "agent", conversationId: authenticatedCaller.conversationId }
         : { kind: "operator" },
       launcher: launcher.value,
+      mandateOrigin: dependencies.mandateOrigin,
       launchProfile,
       clientAttemptId,
       ...(mcpDispatchId ? { mcpDispatchId } : {}),
