@@ -213,7 +213,7 @@ async function patchAssignment(
   const { id } = await ctx.params;
   const linkedPipeline = dependencies.linkedPipeline(id);
   const result = dependencies.mutateTasks((tasks) => {
-    const outcome = dismissUnstartedLaunch(tasks, id, ref, isoNow(), { linkedPipeline });
+    const outcome = dismissUnstartedLaunch(tasks, id, ref, isoNow(), { linkedPipeline, actor: "operator" });
     return { tasks: outcome.ok && outcome.tasks !== tasks ? outcome.tasks : undefined, result: outcome };
   });
   if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status });

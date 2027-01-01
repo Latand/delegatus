@@ -46,12 +46,12 @@ export function fieldValues(record: object | null | undefined) {
 }
 
 export function changedFieldNames(before: Map<string, string | undefined>, after: object) {
-  return [...new Set([...before.keys(), ...Object.keys(after)])].filter(key => before.get(key) !== JSON.stringify((after as Record<string, unknown>)[key]));
+  return [...new Set([...before.keys(), ...Object.keys(after)])].filter(key => key !== "fieldEdits" && before.get(key) !== JSON.stringify((after as Record<string, unknown>)[key]));
 }
 
 export function taskAcknowledgement(task: BoardTask, args: Record<string, unknown>, fields: string[]) {
   const full = fullAnswer(args);
-  const { prototypeReviews: _reviews, prototypeReviewReplica: _replica, prototypeReview: _summary,
+  const { fieldEdits: _fieldEdits, prototypeReviews: _reviews, prototypeReviewReplica: _replica, prototypeReview: _summary,
     prototypeReviewEvictions: _evictions, prototypeReviewHistoryTruncated: _historyTruncated, ...publicTask } = task;
   return {
     taskId: task.id, revision: taskRevision(task), task: full ? publicTask : compactTask(task),
@@ -68,7 +68,7 @@ export function taskAcknowledgement(task: BoardTask, args: Record<string, unknow
       if (value && typeof value === "object" && Buffer.byteLength(JSON.stringify(value)) > 300) return [key, { omitted: true }];
       return [key, value ?? null];
     })),
-    omittedFieldCount: full ? 0 : Object.keys(task).filter(key => !["id", "project", "status", "updatedAt", "revision", "placement", "board", "color", "icon", "pos", "note", "progress"].includes(key)).length,
+    omittedFieldCount: full ? 0 : Object.keys(task).filter(key => !["fieldEdits", "id", "project", "status", "updatedAt", "revision", "placement", "board", "color", "icon", "pos", "note", "progress"].includes(key)).length,
     ...answerHint(args, "get_task(taskId) reads the complete stored task; full:true returns it on a write."),
   };
 }
