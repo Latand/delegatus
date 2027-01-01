@@ -474,9 +474,10 @@ function ProjectDashboardView({
      one this browser remembered, then a readable key. An opaque `repo-`/`dir-`
      key with neither is a placeholder bar until the catalog is certified, and
      "Unnamed project" after. Every other surface takes the string. */
+  const projectEntry = projectCatalogEntries.find(entry => entry.project === project);
   const knownProjectName = projectTitle(
     project,
-    providedProjectName ?? projectCatalogEntries.find((entry) => entry.project === project)?.displayName,
+    providedProjectName ?? projectEntry?.displayName,
     cachedProjectName(project),
   );
   /* The surfaces that take the name as a string (the focus view, sheets, the
@@ -2312,7 +2313,11 @@ function ProjectDashboardView({
                   <ArchiveProjectButton files={projectFiles} allowEmpty={catalogKnown} onArchive={() => { setArchiveError(null); return onArchive(project); }} onError={(text) => setArchiveError({ project, text })} rowClassName={BAR_MENU_ROW} />
                 )}
                 {archiveError?.project === project ? <p role="alert" className="px-2 py-1 text-[11px] text-danger">{archiveError.text}</p> : null}
-                <DeleteProjectButton project={project} files={projectFiles} available={catalogKnown} rowClassName={BAR_MENU_ROW} />
+                <DeleteProjectButton key={project} project={project} name={projectName} files={projectFiles} available={catalogKnown} rowClassName={BAR_MENU_ROW}
+                  registered={projectEntry?.registered}
+                  hasWork={projectTasks.length > 0 || Boolean(projectEntry?.hasTasks)
+                    || pipelines.some(lane => lane.project === project && (lane.state !== "closed" || lane.restored))
+                    || workflows.some(flow => flow.project === project && flow.state !== "closed")} />
               </BarMenuSection>
             </BarMenuGroup>
           </>
