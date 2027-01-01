@@ -129,25 +129,28 @@ export const CATALOG_REFRESH_EVENT = "llv:launch-accounts-refresh";
 /** The stored-account catalog for both engines; null until `/api/accounts`
     answers, and null forever if it never does (the selector simply stays out
     of the way, exactly as the board draft has always behaved). */
-export function useLaunchAccountCatalog(): LaunchAccountCatalog | null {
+export function useLaunchAccountCatalog(enabled = true): LaunchAccountCatalog | null {
   const [catalog, setCatalog] = useState<LaunchAccountCatalog | null>(null);
   useEffect(() => {
-    let cancelled = false;
+    if (!enabled) return;
+    let latest = 0;
     const read = () => {
+      const request = ++latest;
       void fetch("/api/accounts")
         .then(async (res) => {
-          if (!res.ok || cancelled) return;
-          setCatalog(launchAccountCatalogOf(await res.json()));
+          if (!res.ok) return;
+          const body = await res.json();
+          if (request === latest) setCatalog(launchAccountCatalogOf(body));
         })
         .catch(() => {});
     };
     read();
     window.addEventListener(CATALOG_REFRESH_EVENT, read);
     return () => {
-      cancelled = true;
+      latest++;
       window.removeEventListener(CATALOG_REFRESH_EVENT, read);
     };
-  }, []);
+  }, [enabled]);
   return catalog;
 }
 
@@ -184,18 +187,24 @@ const SIGNED_OUT_RECHECK_MS = 4_000;
  */
 export function useLaunchReadiness(draft: AgentLaunchDraft): LaunchReadiness {
   const readiness = launchReadiness(draft);
-  const blocked = readiness.kind === "signed-out";
+  useLaunchRecheck(readiness.kind === "signed-out");
+  return readiness;
+}
+
+export function useLaunchRecheck(blocked: boolean, refreshPolicy?: () => void): void {
   useEffect(() => {
     if (!blocked) return;
-    const refresh = () => window.dispatchEvent(new Event(CATALOG_REFRESH_EVENT));
+    const refresh = () => {
+      refreshPolicy?.();
+      window.dispatchEvent(new Event(CATALOG_REFRESH_EVENT));
+    };
     const timer = window.setInterval(refresh, SIGNED_OUT_RECHECK_MS);
     window.addEventListener("focus", refresh);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [blocked]);
-  return readiness;
+  }, [blocked, refreshPolicy]);
 }
 
 /** Where a host keeps the draft between mounts. Absent: memory only. */
@@ -219,6 +228,7 @@ export interface AgentLaunchDraft {
   allowedAccounts?: ReadonlySet<string>;
   outsideAccountId?: string;
   accountMissing?: boolean;
+  refreshPolicy?(): void;
   accountPending?: boolean;
   pickAccount?(id: string): void;
   setEngine(engine: LaunchEngine): void;
@@ -253,7 +263,7 @@ export function useAgentLaunchDraft(options: {
   const { storage, onEngineChange } = options;
   const read = (name: string) => storage?.read(name) ?? "";
   const write = (name: string, value: string) => storage?.write(name, value);
-  const fetched = useLaunchAccountCatalog();
+  const fetched = useLaunchAccountCatalog(options.catalog === undefined);
   const catalog = options.catalog !== undefined ? options.catalog : fetched;
 
   const [engine, setEngineState] = useState<LaunchEngine>(() => {

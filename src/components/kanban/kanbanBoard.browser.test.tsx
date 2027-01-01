@@ -96,8 +96,10 @@ describe("orchestrator project accounts", () => {
     try {
       for (const width of [390, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
         const phone = width === 390;
-        for (const pool of ["allowed", "missing", "denied"]) {
-          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=orchestrator-first&pool=${pool}`, { width, height: phone ? 844 : 960 }, theme, lang, "reduce", phone);
+        for (const pool of ["allowed", "missing", "denied", "login", "rotate-login"]) {
+          const rotate = pool === "rotate-login";
+          const scenario = rotate ? "seat-head" : "orchestrator-first";
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=${scenario}&pool=${pool}`, { width, height: phone ? 844 : 960 }, theme, lang, "reduce", phone);
           try {
             const shot = async (name: string) => {
               await page.screenshot({ path: path.join(out, `${name}-${width}-${lang}-${theme}.png`), animations: "disabled" });
@@ -108,8 +110,15 @@ describe("orchestrator project accounts", () => {
               await shot(pool);
               continue;
             }
-            if (phone) await page.locator("[data-mobile2-seat-invitation]").click();
-            await page.locator("[data-orchestrator-runs-on-change]").click();
+            if (rotate) {
+              if (phone) await page.locator("[data-mobile2-open=seat]").first().click();
+              else await page.locator("[data-attention-toast-dismiss]").first().click({ timeout: 2000 }).catch(() => {});
+              await page.locator("[data-orchestrator-rotate]").first().click();
+              await page.locator('[data-orchestrator-draft="rotate"]').waitFor();
+            } else {
+              if (phone) await page.locator("[data-mobile2-seat-invitation]").click();
+              await page.locator("[data-orchestrator-runs-on-change]").click();
+            }
             const selected = page.locator('[data-launch-account][aria-checked="true"]');
             const warning = page.locator("[data-seat-account-warning]");
             if (phone) {
@@ -117,8 +126,14 @@ describe("orchestrator project accounts", () => {
               await row.waitFor();
               expect(await row.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
             }
-            if (pool === "missing") {
+            if (pool === "missing" || pool.endsWith("login")) {
               await warning.waitFor();
+              if (pool.endsWith("login")) {
+                const login = warning.locator("button");
+                await login.scrollIntoViewIfNeeded();
+                expect(await login.textContent()).toContain("Account B");
+                expect(await login.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+              }
               expect(await selected.count()).toBe(0);
               expect(await page.locator("[data-orchestrator-confirm]").isDisabled()).toBe(true);
               await shot(pool);

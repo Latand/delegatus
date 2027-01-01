@@ -75,6 +75,7 @@ const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrato
 interface SeatAnswer { seat: unknown; pending: unknown; exists: boolean }
 interface Recorded { url: string; method: string; body: Record<string, unknown> }
 
+let allowedId: string | null;
 let catalogDown: boolean;
 let seatAnswer: SeatAnswer;
 let incumbentAnswer: Record<string, unknown>;
@@ -108,7 +109,8 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.startsWith("/api/orchestrator/seat/status")) return json(incumbentAnswer);
   if (url.startsWith("/api/orchestrator/seat")) return json(seatAnswer);
   if (url.startsWith("/api/account-project-bindings?")) {
-    const policy = { restricted: catalogDown, allowed: catalogDown ? [{ accountId: "other" }] : [] };
+    const id = catalogDown ? "other" : allowedId;
+    const policy = { restricted: !!id, allowed: id ? [{ accountId: id }] : [] };
     return json({ engines: { claude: policy, codex: policy } });
   }
   if (url.startsWith("/api/accounts")) return catalogDown ? json({}, 500) : json(accounts);
@@ -125,6 +127,7 @@ beforeEach(() => {
   resetOrchestratorSeatCacheForTests();
   resetOrchestratorIncumbentCacheForTests();
   nav = createMobileNav(navHost());
+  allowedId = null;
   catalogDown = false;
   requests.length = 0;
   seatAnswer = { seat: seat(), pending: null, exists: true };
@@ -481,22 +484,68 @@ test("Rotate opens the seat's configuration prefilled from the incumbent, and th
   expect(rotatePosts()).toHaveLength(0);
 });
 
+async function openAccountDraft(rotate: boolean) {
+  if (!rotate) {
+    seatAnswer = { seat: null, pending: null, exists: true };
+    incumbentAnswer = { project: "atlas", designated: false };
+  }
+  const files = rotate ? [conversation({}), orchestrator] : [conversation({})];
+  const { host, root } = await mount(files);
+  if (rotate) {
+    await openControls(host, root, files);
+    await openRotate(host, root, files);
+  } else {
+    flushSync(() => host.querySelector<HTMLButtonElement>("[data-mobile2-seat-invitation]")!.click());
+    await settle(root, view(files), 4);
+  }
+  return { host, root, files };
+}
+
 for (const rotate of [false, true]) {
+  for (const remedy of ["sign in", "add account"]) {
+    test(`open phone ${rotate ? "rotation" : "creation"} recovers on the next interval after ${remedy}`, async () => {
+      const login = remedy === "sign in";
+      allowedId = login ? "primary" : "absent";
+      const primary = accounts.claude.accounts[0]!;
+      primary.authPresent = !login;
+      const interval = window.setInterval;
+      const clear = window.clearInterval;
+      const timers = new Map<number, () => void>();
+      window.setInterval = ((fn: () => void, ms: number) => {
+        if (ms !== 4000) return interval.call(window, fn, ms);
+        const id = -1 - timers.size;
+        timers.set(id, fn);
+        return id;
+      }) as typeof window.setInterval;
+      window.clearInterval = (id) => {
+        if (typeof id === "number" && timers.delete(id)) return;
+        clear.call(window, id);
+      };
+      try {
+        const { host, root, files } = await openAccountDraft(rotate);
+        if (!rotate) flushSync(() => host.querySelector<HTMLButtonElement>("[data-orchestrator-runs-on-change]")!.click());
+        expect(confirmButton(host).disabled).toBe(true);
+        expect(!!host.querySelector("[data-seat-account-warning] button")).toBe(login);
+        expect(timers.size).toBe(1);
+        primary.authPresent = true;
+        allowedId = "primary";
+        for (const tick of timers.values()) tick();
+        await settle(root, view(files), 4);
+        expect(host.querySelector("[data-seat-account-warning]")).toBeNull();
+        expect(host.querySelector('[data-launch-account][aria-checked="true"]')?.getAttribute("data-launch-account")).toBe("primary");
+        expect(confirmButton(host).disabled).toBe(false);
+        expect(timers.size).toBe(0);
+      } finally {
+        primary.authPresent = true;
+        window.setInterval = interval;
+        window.clearInterval = clear;
+      }
+    });
+  }
+
   test(`a phone ${rotate ? "rotation" : "creation"} omits account choices after a catalog failure`, async () => {
     catalogDown = true;
-    if (!rotate) {
-      seatAnswer = { seat: null, pending: null, exists: true };
-      incumbentAnswer = { project: "atlas", designated: false };
-    }
-    const files = rotate ? [conversation({}), orchestrator] : [conversation({})];
-    const { host, root } = await mount(files);
-    if (rotate) {
-      await openControls(host, root, files);
-      await openRotate(host, root, files);
-    } else {
-      flushSync(() => host.querySelector<HTMLButtonElement>("[data-mobile2-seat-invitation]")!.click());
-      await settle(root, view(files), 4);
-    }
+    const { host, root, files } = await openAccountDraft(rotate);
     expect(confirmButton(host).disabled).toBe(false);
     flushSync(() => confirmButton(host).click());
     await settle(root, view(files), 3);

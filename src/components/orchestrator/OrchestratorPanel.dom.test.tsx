@@ -116,6 +116,9 @@ const { SEAT_POLL_MS, resetOrchestratorSeatCacheForTests } = await import("./use
 const { resetOrchestratorIncumbentCacheForTests } = await import("./useOrchestratorIncumbent");
 
 let catalogDown: boolean;
+let policyReads = 0;
+let catalogReads = 0;
+let policyDown = false;
 let allowed: string[] | null;
 const accounts = {
   claude: { active: "primary", accounts: [{ id: "primary", label: "primary", authPresent: true }, { id: "spare", label: "spare", authPresent: true }] },
@@ -188,9 +191,12 @@ function installFetch(): void {
       return Response.json(target === "atlas" ? seatStatus : { seat: null, pending: null, exists: true });
     }
     if (url.startsWith("/api/account-project-bindings?")) {
+      policyReads++;
+      if (policyDown) return new Response(null, { status: 503 });
       const policy = { restricted: allowed !== null, allowed: (allowed ?? []).map(accountId => ({ accountId })) };
       return Response.json({ engines: { claude: policy, codex: policy } });
     }
+    if (url === "/api/accounts") catalogReads++;
     if (url === "/api/accounts" && catalogDown) return new Response(null, { status: 500 });
     if (url === "/api/accounts") return { ok: true, status: 200, json: async () => accounts } as Response;
     /* The seat's report log (#2146): an empty page. */
@@ -853,6 +859,58 @@ test("a designation left pending by a dead request can be finished, by re-postin
 });
 
 for (const rotate of [false, true]) {
+  for (const remedy of ["sign in", "add account"]) {
+    test(`open ${rotate ? "rotation" : "creation"} recovers on focus after ${remedy}`, async () => {
+      const login = remedy === "sign in";
+      allowed = [login ? "spare" : "absent"];
+      const spare = accounts.claude.accounts[1]!;
+      spare.authPresent = !login;
+      const requests: unknown[] = [];
+      const listen = (event: Event) => requests.push((event as CustomEvent).detail);
+      window.addEventListener("llv:open-accounts", listen);
+      try {
+        const host = rotate ? await mountLive() : mount();
+        if (rotate) flushSync(() => rotateButton(host).click());
+        await settle();
+        if (!rotate) openRunsOn(host);
+        expect(confirmButton(host).disabled).toBe(true);
+        expect(chosenAccount(host, "Claude")).toBeNull();
+        const action = host.querySelector<HTMLButtonElement>("[data-seat-account-warning] button");
+        if (login) {
+          expect(action?.textContent).toContain("Sign in");
+          flushSync(() => action!.click());
+          expect(requests).toEqual([{ engine: "claude", accountId: "spare" }]);
+          spare.authPresent = true;
+        } else {
+          expect(action).toBeNull();
+          allowed = ["spare"];
+        }
+        const before = policyReads;
+        const catalogs = catalogReads;
+        window.dispatchEvent(new Event("focus"));
+        await settle();
+        expect(policyReads).toBe(before + 1);
+        expect(catalogReads).toBe(catalogs + 1);
+        expect(host.querySelector("[data-seat-account-warning]")).toBeNull();
+        expect(chosenAccount(host, "Claude")).toBe("spare");
+        expect(confirmButton(host).disabled).toBe(false);
+        window.dispatchEvent(new Event("focus"));
+        await settle();
+        expect(policyReads).toBe(before + 1);
+        expect(catalogReads).toBe(catalogs + 1);
+        flushSync(() => confirmButton(host).click());
+        await settle();
+        const posts = rotate ? rotatePosts : seatPosts;
+        expect(posts).toHaveLength(1);
+        expect(posts[0]?.accountId).toBe("spare");
+        expect(posts[0]).not.toHaveProperty("outsideAccountId");
+      } finally {
+        spare.authPresent = true;
+        window.removeEventListener("llv:open-accounts", listen);
+      }
+    });
+  }
+
   test(`a failed catalog lets the server select the project account on ${rotate ? "rotation" : "creation"}`, async () => {
     allowed = ["other"];
     catalogDown = true;
@@ -868,6 +926,27 @@ for (const rotate of [false, true]) {
     expect(posts[0]).not.toHaveProperty("outsideAccountId");
   });
 }
+
+test("a failed refresh keeps the restriction and retries on the next focus", async () => {
+  allowed = ["absent"];
+  const host = mount();
+  await settle();
+  openRunsOn(host);
+  policyDown = true;
+  try {
+    window.dispatchEvent(new Event("focus"));
+    await settle();
+    expect(confirmButton(host).disabled).toBe(true);
+    expect(chosenAccount(host, "Claude")).toBeNull();
+  } finally {
+    policyDown = false;
+  }
+  allowed = ["spare"];
+  window.dispatchEvent(new Event("focus"));
+  await settle();
+  expect(chosenAccount(host, "Claude")).toBe("spare");
+  expect(confirmButton(host).disabled).toBe(false);
+});
 
 test("the project account replaces the default and only a fresh choice sends an exception", async () => {
   allowed = ["spare"];

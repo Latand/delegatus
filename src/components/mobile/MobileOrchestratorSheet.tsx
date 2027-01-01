@@ -619,6 +619,7 @@ function SeatDraftSheet({
             submitting={rotate.submitting}
             failure={rotate.failure}
             onConfirm={rotate.onConfirm}
+            onSignIn={onClose}
             onCancel={rotate.onCancel}
           />
         ) : !drafting ? (
@@ -651,7 +652,7 @@ function SeatDraftSheet({
               {/* The runtime in one card, the shared launch module behind its
                   Change, at the phone's 44px targets (#2166). */}
               <RunsOnRow draft={launch} disabled={submitting} phone />
-              <SeatAccountWarning draft={launch} />
+              <SeatAccountWarning draft={launch} onSignIn={onClose} />
 
               <MandateField
                 folded
@@ -740,6 +741,7 @@ function RotateDraft({
   submitting,
   failure,
   onConfirm,
+  onSignIn,
   onCancel,
 }: {
   project: string;
@@ -753,6 +755,7 @@ function RotateDraft({
   submitting: boolean;
   failure: SeatSubmitFailure | null;
   onConfirm: SeatRotateFlow["onConfirm"];
+  onSignIn: () => void;
   onCancel: () => void;
 }) {
   const { t } = useSeatLocale(project);
@@ -840,7 +843,7 @@ function RotateDraft({
           <AgentLaunchControls draft={launch} disabled={submitting} stacked inheritSpeed />
         </div>
 
-        <SeatAccountWarning draft={launch} />
+        <SeatAccountWarning draft={launch} onSignIn={onSignIn} />
         <RotateMandateSection
           id="mobile-orchestrator-rotate-mandate"
           seat={seat}

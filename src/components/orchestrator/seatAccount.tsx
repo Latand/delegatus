@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useAgentLaunchDraft, type AgentLaunchDraft } from "@/components/draft/AgentLaunchControls";
+import { useEffect, useReducer, useState } from "react";
+import { launchEngineLabel, openLaunchSignIn, useAgentLaunchDraft, useLaunchRecheck, type AgentLaunchDraft } from "@/components/draft/AgentLaunchControls";
 import { parseProjectPolicy, type ProjectPolicy } from "@/components/kanban/accountChoice";
 import { useLocale } from "@/lib/i18n";
 
@@ -11,14 +11,19 @@ export function useSeatLaunchDraft(project: string, options: Parameters<typeof u
   const draft = useAgentLaunchDraft(options);
   const [read, setRead] = useState<{ project: string; policy: ProjectPolicy }>();
   const [choice, setChoice] = useState<{ project: string; id: string }>();
+  const [revision, refreshPolicy] = useReducer(value => value + 1, 0);
   useEffect(() => {
     const controller = new AbortController();
     void fetch(`/api/account-project-bindings?project=${encodeURIComponent(project)}`, { cache: "no-store", signal: controller.signal })
       .then(async (response): Promise<ProjectPolicy> => response.ok ? parseProjectPolicy(await response.json()) : { state: "unknown" })
       .catch((): ProjectPolicy => ({ state: "unknown" }))
-      .then(policy => { if (!controller.signal.aborted) setRead({ project, policy }); });
+      .then(policy => {
+        if (controller.signal.aborted) return;
+        // A failed refresh must not erase the known restriction or stop retries.
+        setRead(previous => policy.state !== "known" && previous?.project === project ? previous : { project, policy });
+      });
     return () => controller.abort();
-  }, [project]);
+  }, [project, revision]);
 
   const { engine, accounts } = draft;
   if (engine !== "claude" && engine !== "codex") return draft;
@@ -34,7 +39,7 @@ export function useSeatLaunchDraft(project: string, options: Parameters<typeof u
   const launchAccountId = outsideAccountId ?? allowed.find(row => row.id === draft.accountId)?.id
     ?? allowed.find(row => row.id === draft.activeAccountId)?.id ?? allowed[0]?.id ?? "";
   return {
-    ...draft, launchAccountId, outsideAccountId, allowedAccounts: pool.allowed,
+    ...draft, launchAccountId, outsideAccountId, refreshPolicy, allowedAccounts: pool.allowed,
     // With no catalog the empty id lets the server select within the project.
     accountMissing: !!draft.catalog && !launchAccountId,
     setEngine(value) { setChoice(undefined); draft.setEngine(value); },
@@ -45,12 +50,27 @@ export function useSeatLaunchDraft(project: string, options: Parameters<typeof u
   };
 }
 
-export function SeatAccountWarning({ draft }: { draft: AgentLaunchDraft }) {
+export function SeatAccountWarning({ draft, onSignIn }: { draft: AgentLaunchDraft; onSignIn?: () => void }) {
   const { t } = useLocale();
+  // Only the visible form owns the timer. Rotation also mounts a hidden create draft.
+  useLaunchRecheck(!!draft.accountMissing, draft.refreshPolicy);
   if (!draft.accountMissing && !draft.outsideAccountId) return null;
+  const login = draft.accountMissing && draft.accounts.find(row => row.signedOut && draft.allowedAccounts?.has(row.id));
   return (
     <p role="status" data-seat-account-warning className="shrink-0 rounded-control border border-warning/45 bg-warning-soft px-3 py-2 text-ui text-warning">
       {t(draft.accountMissing ? "orchPanel.noAccount" : "orchPanel.outsideAccount")}
+      {login && (
+        <button
+          type="button"
+          className="mt-1 block min-h-11 max-w-full text-left font-medium underline underline-offset-2 [overflow-wrap:anywhere]"
+          onClick={() => {
+            onSignIn?.();
+            openLaunchSignIn({ kind: "signed-out", engine: draft.engine, accountId: login.id, label: login.label });
+          }}
+        >
+          {t("launch.signInFirst", { engine: launchEngineLabel(draft.engine) })} · {login.label}
+        </button>
+      )}
     </p>
   );
 }
