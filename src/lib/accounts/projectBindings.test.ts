@@ -458,15 +458,15 @@ test("the refusal wording names capacity, the project and the accounts it may us
 test("a refusal names the project, with the short key after the name, and a stored one reads the same", () => {
   const [named, nameless] = [`repo-${"1".repeat(32)}`, `dir-${"2".repeat(32)}`] as const;
   recordProjectRemote({ project: named, canonicalRemote: "github.com/example/lantern-shop" });
-  const refusals = [
+  const refusals: Parameters<typeof projectAccountRefusalDetail>[0][] = [
     { kind: "not_allowed", accountId: SHARED, allowedAccountIds: [RESERVED] },
     { kind: "exhausted", resetsAt: null, allowedAccountIds: [RESERVED] },
     { kind: "unavailable", allowedAccountIds: [] },
     { kind: "exhausted", resetsAt: null, allowedAccountIds: [RESERVED], signInAgain: [RESERVED] },
     { kind: "unavailable", allowedAccountIds: [RESERVED], signInAgain: [RESERVED] },
-  ] as const;
+  ];
   for (const refusal of refusals) {
-    const text = (project: string) => projectAccountRefusalDetail({ ...refusal, allowedAccountIds: [...refusal.allowedAccountIds], ...("signInAgain" in refusal ? { signInAgain: [...refusal.signInAgain] } : {}) }, "codex", project);
+    const text = (project: string) => projectAccountRefusalDetail(refusal, "codex", project);
     for (const [project, shown] of [[named, "lantern-shop (repo-11111111)"], [nameless, "Unnamed project (dir-22222222)"]] as const) {
       expect(text(project)).toBe(text(ATLAS).replaceAll(ATLAS, shown));
       expect(readableAccountRefusal(text(ATLAS).replaceAll(ATLAS, project))).toBe(text(project));
