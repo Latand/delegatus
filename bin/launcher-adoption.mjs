@@ -2,8 +2,8 @@
    install socket in their own environment. An occupied port alone owns no PID. */
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, readlinkSync, realpathSync, rmSync } from "node:fs";
-import { probeBind, RELAY_DRAIN_MS } from "./launcher-deadline.mjs";
-import { join } from "node:path";
+import { childStopGraceMs, probeBind, RELAY_DRAIN_MS, STANDBY_DRAIN_MS } from "./launcher-deadline.mjs";
+import { dirname, join } from "node:path";
 import { installedRelease, readStartIdentity, runtimeHostStartIdentity } from "./self-update-supervisor.mjs";
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -70,7 +70,10 @@ export async function stopRecorded(candidate, socket, port = null, installRoot =
     try { process.kill(candidate.pid, value); } catch (error) { if (error.code !== "ESRCH") throw error; }
   };
   signal("SIGTERM");
-  const deadline = Date.now() + RELAY_DRAIN_MS;
+  // The socket lives in the state directory. Only an installation with relay
+  // state has claims to drain, and a candidate without a port is its host.
+  const drainMs = childStopGraceMs(dirname(socket), port === null ? STANDBY_DRAIN_MS : RELAY_DRAIN_MS);
+  const deadline = Date.now() + Math.max(10_000, drainMs);
   while (alive(candidate.pid, candidate.startIdentity) && Date.now() < deadline) await wait(50);
   if (alive(candidate.pid, candidate.startIdentity)) signal("SIGKILL");
   const killedDeadline = Date.now() + 5_000;

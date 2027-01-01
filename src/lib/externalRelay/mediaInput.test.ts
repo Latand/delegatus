@@ -13,7 +13,7 @@ import { richRequest } from "./rich.fixture";
 import { contextRequest } from "./request.fixture";
 import { ExternalRelayError, relayDownloadMedia } from "./client";
 import { admittedSeedMedia, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_VIDEO, type InputMedia } from "./mediaInputValidation";
-import { validPdf } from "./pdf.fixture";
+import { runPdfWorkerUnscoped, validPdf } from "./pdf.fixture";
 const MiB = 1024 * 1024;
 const ref = (id = "media_a", size = 5) => ({ ref: id, kind: "document" as const, availability: "ready" as const, mime_type: "text/plain", byte_size: size, filename: "input.txt", expires_at: "2099-01-01T00:00:00Z" });
 function request(items: InputMedia[] = [ref()]): ExternalRelayRequest {
@@ -932,6 +932,7 @@ test("without file access only images and extracted documents are downloaded", a
     const item = items[id]!;
     res.writeHead(200, { "content-type": item.served, "content-length": item.bytes.length }); res.end(item.bytes);
   });
+  const restorePdfWorker = runPdfWorkerUnscoped();
   try {
     const parsed = requestSchema.parse(r);
     const restricted = await prepareInboundMedia(f.relay, parsed, f.directory, { ...options(), fileAccess: false });
@@ -950,7 +951,7 @@ test("without file access only images and extracted documents are downloaded", a
     expect(projectedMedia(local.prompt).every(item => typeof item.local_path === "string")).toBe(true);
     await local.dispose();
     expect(await fs.readdir(f.directory)).toEqual([]);
-  } finally { await f.close(); }
+  } finally { restorePdfWorker(); await f.close(); }
 });
 
 test("without file access at most ten images download, in admitted order; later ones are listed as image_limit", async () => {

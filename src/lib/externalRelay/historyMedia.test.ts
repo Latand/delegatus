@@ -17,19 +17,20 @@ import { setRelaySwitch } from "./switches";
 import { readAnswerRecord } from "./answers";
 import { startTestRelay } from "./testRelay";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
-import { validPdf } from "./pdf.fixture";
+import { runPdfWorkerUnscoped, validPdf } from "./pdf.fixture";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-history-media-"));
 process.env.LLV_STATE_DIR = path.join(root, "state");
 const home = path.join(root, "account"); fs.mkdirSync(home);
 fs.writeFileSync(path.join(home, "auth.json"), "{}");
 fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: "fixture" }] }));
+const restorePdfWorker = runPdfWorkerUnscoped();
 const resolve = accountManager.resolveHeadlessSpawn;
 accountManager.resolveHeadlessSpawn = ((engine: string) => ({ kind: "available", account: {
   engine, accountId: "fixture", kind: "managed", home, transcriptRoot: home, env: { ...process.env },
 } as AccountContext })) as typeof resolve;
 beforeEach(() => fs.rmSync(path.join(root, "state"), { recursive: true, force: true }));
-afterAll(() => { accountManager.resolveHeadlessSpawn = resolve; fs.rmSync(root, { recursive: true, force: true }); });
+afterAll(() => { restorePdfWorker(); accountManager.resolveHeadlessSpawn = resolve; fs.rmSync(root, { recursive: true, force: true }); });
 type Role = "owner" | "group" | "guest";
 const photo = (ref: string, size = 77) => ({ ref, kind: "photo" as const, availability: "ready" as const,
   mime_type: "image/png", byte_size: size, expires_at: "2099-01-01T00:00:00Z" });

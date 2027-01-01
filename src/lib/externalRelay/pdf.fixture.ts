@@ -1,3 +1,21 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+/** Runs the real PDF worker without its systemd memory scope, for cases that
+ * are not about that scope: hosted runners have no systemd user manager.
+ * Returns the restore step. */
+export function runPdfWorkerUnscoped(): () => void {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-worker-"));
+  fs.writeFileSync(path.join(directory, "systemd-run"), '#!/bin/sh\nwhile [ "${1#--}" != "$1" ]; do shift; done\nexec "$@"\n', { mode: 0o755 });
+  const before = process.env.PATH;
+  process.env.PATH = `${directory}${path.delimiter}${before ?? ""}`;
+  return () => {
+    if (before === undefined) delete process.env.PATH; else process.env.PATH = before;
+    fs.rmSync(directory, { recursive: true, force: true });
+  };
+}
+
 /** The smallest structurally valid one-page PDF that the inbound PDF check accepts. */
 export function validPdf() {
   const parts = ["%PDF-1.4\n"];
