@@ -183,7 +183,19 @@ test("a newly admitted native turn holds before its engine event and running pub
   expect((await probe()).quiet).toBe(true);
 });
 
+const RETIREMENT_BATCH = 512;
+
+// Put the deciding start at the end of the first batch. The older idle
+// publication immediately after it must survive automatic retirement.
+function alignRetentionBoundary(retention: string) {
+  if (retention !== "production") return;
+  for (let i = 0; i < RETIREMENT_BATCH - 2; i++) f.journal.append({
+    scope: "system:fixture", kind: "fixture.history", payload: { i },
+  });
+}
+
 test.each(["minimal", "production"])("a compacted deciding start cannot turn queued older idle into release proof: %s", async (retention) => {
+  alignRetentionBoundary(retention);
   const path = transcript("settled", new Date(Date.now() - 60_000).toISOString()), c = conversation(path), worker = spawn();
   const claim = claimHost(c.key, path, worker.identity, "live");
   publish(c.id, c.key, path, claim.fence, null, 10);
@@ -1634,6 +1646,7 @@ describe("each owner's evidence beside another record", () => {
 });
 
 test.each(["minimal", "production"])("safety comparison: compacted deciding start holds under %s retention", async (retention) => {
+  alignRetentionBoundary(retention);
   const path = transcript("settled", new Date(Date.now() - 60_000).toISOString());
   const c = conversation(path), worker = spawn();
   const claim = claimHost(c.key, path, worker.identity, "live", null);
@@ -1651,7 +1664,7 @@ test.each(["minimal", "production"])("safety comparison: compacted deciding star
     for (let i = 0; i < 19_998; i++) f.journal.append({ scope: { type: "session", id: "noise" }, kind: "delta",
       producer: { kind: "codex-app-server", eventKey: `noise:${i}` }, payload: { text: "output" } });
   } else f.journal.compact(2);
-  expect(f.journal.replay(0)).toMatchObject({ reset: true, floorSeq: 2 });
+  expect(f.journal.replay(0)).toMatchObject({ reset: true, floorSeq: retention === "production" ? RETIREMENT_BATCH : 2 });
   expect(productionLivenessSources().probe.pidAlive(worker.child.pid)).toBe(true);
   expect(await probe(ports())).toMatchObject({ quiet: false, blockers: { turns: 1, unreadable: null } });
   if (retention === "minimal") {
@@ -1687,6 +1700,7 @@ test("safety comparison: busy answering handle with no start identity must survi
 });
 
 test.each(["minimal", "production"])("safety comparison: caught-up production idle publisher settles retained work under %s retention", async (retention) => {
+  alignRetentionBoundary(retention);
   const path = transcript("settled", new Date(Date.now() - 60_000).toISOString()), c = conversation(path), worker = spawn();
   const claim = claimHost(c.key, path, worker.identity, "live", null);
   publish(c.id, c.key, path, claim.fence, null, 10);
@@ -1773,6 +1787,7 @@ test("safety comparison: own idle can attribute a retained terminal after the pr
 });
 
 async function retainedCompletion(retention: string) {
+  alignRetentionBoundary(retention);
   const c = conversation(transcript("settled")), worker = spawn();
   const claim = claimHost(c.key, c.path, worker.identity, "live", null);
   publish(c.id, c.key, c.path, claim.fence, null, 10);
@@ -1783,7 +1798,7 @@ async function retainedCompletion(retention: string) {
     for (let i = 0; i < 19_998; i++) f.journal.append({ scope: { type: "session", id: "noise" }, kind: "delta",
       producer: { kind: "codex-app-server", eventKey: `noise:${i}` }, payload: { text: "output" } });
   } else f.journal.compact(2);
-  expect(f.journal.replay(0)).toMatchObject({ reset: true, floorSeq: 2 });
+  expect(f.journal.replay(0)).toMatchObject({ reset: true, floorSeq: retention === "production" ? RETIREMENT_BATCH : 2 });
   f.journal.append(projectEngineHostEvent(c.id, sessionKeyId(c.key), { kind: "turn-ended", turnId: "current-turn", seq: 30, status: "completed" } as never)!);
   return { c, worker, claim };
 }
@@ -1915,7 +1930,7 @@ test.each(["minimal", "production"])("retention custody: an older terminal canno
     conversationId: c.id, text: "continue", policy: "queue" });
   f.journal.completeOperation(operationId, "turn-started", { turnId: "native-next-turn" });
   expect(row(c.id)).toMatchObject({ turn: "running", activeTurnId: "native-next-turn" });
-  for (let i = 0; i < (retention === "production" ? 20_000 : 2); i++) f.journal.append({ scope: { type: "session", id: "noise" }, kind: "delta",
+  for (let i = 0; i < (retention === "production" ? 20_000 + RETIREMENT_BATCH : 2); i++) f.journal.append({ scope: { type: "session", id: "noise" }, kind: "delta",
     producer: { kind: "codex-app-server", eventKey: `noise:${i}` }, payload: { text: "output" } });
   if (retention === "minimal") f.journal.compact(1);
   expect(f.journal.replay(0).reset).toBe(true);

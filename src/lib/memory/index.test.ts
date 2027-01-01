@@ -202,7 +202,7 @@ test("a trusted absent root recovers all ninety-nine native history paths on unc
     await index.refresh(sources);
     for (const i of [0, 1, 95, 99]) expect(await index.injectionCandidates(`UniqueToken${i}`, project, "claude", `unlinked-${i}`, Infinity, { cwd: current })).toEqual([]);
     persistProjectAliases([{ source: directoryProjectId(old), target: project, displayName: "Widget recovered root" }]);
-    const refreshed = await index.refresh(sources); expect(refreshed.filesRead).toBe(100);
+    const refreshed = await index.refresh(sources); expect(refreshed.filesRead).toBe(99); expect(refreshed.filesSkipped).toBeGreaterThanOrEqual(1);
     for (let i = 0; i < 99; i++) for (const engine of ["claude", "codex"]) {
       const candidates = await index.injectionCandidates(`UniqueToken${i}`, project, engine, `linked-${i}-${engine}`);
       expect(candidates).toHaveLength(1); expect(candidates[0].body).toContain(`UniqueToken${i} `);
@@ -1292,4 +1292,108 @@ test("a contended scope update keeps keys an earlier turn recorded and drops onl
     db.exec("BEGIN IMMEDIATE"); locked = true;
     expect((await index.injectionCandidates("widget", project, "claude", "second-turn", Infinity, { cwd: root })).map(item => item.title)).toEqual(["Widget directory"]);
   } finally { if (locked) db.exec("ROLLBACK"); db.close(); index.close(); }
+});
+
+test("unrelated project resolution changes write nothing across three refreshes", async () => {
+  const sources = Array.from({ length: 64 }, (_, i) => ({
+    path: fixture(`history-${i}.md`, `cwd: /workspace/widget\n# Widget ${i}\n- Synthetic history ${i}.\n`),
+    engine: "codex" as const, sourceKind: "rollout_summary" as const,
+  }));
+  const index = functionalIndex();
+  try {
+    await index.refresh([]);
+    const db = (index as unknown as { db: Database }).db;
+    const transactions = spyOn(db, "transaction");
+    const count = () => db.query<{ n: number }, []>("SELECT total_changes() AS n").get()!.n;
+    try {
+      expect(await index.refresh(sources)).toMatchObject({ filesFailed: 0, entriesIndexed: 64 });
+      const initial = transactions.mock.calls.length;
+      const samples = [];
+      for (let round = 0; round < 3; round++) {
+        persistProjectAliases([{ source: directoryProjectId(`/workspace/other-${round}`), target: "another-project", displayName: "Unrelated" }]);
+        transactions.mockClear();
+        const before = count();
+        const result = await index.refresh(sources);
+        samples.push({ changes: count() - before, transactions: transactions.mock.calls.length, ...result });
+      }
+      console.log({ initial, samples });
+      expect(samples).toEqual(Array(3).fill({ changes: 0, transactions: 0, filesRead: 0, filesSkipped: 64, entriesIndexed: 0, filesFailed: 0 }));
+      expect(initial).toBeGreaterThan(1);
+      expect(initial).toBeLessThan(64);
+    } finally { transactions.mockRestore(); }
+  } finally { index.close(); }
+});
+
+test("one Codex task moves, a previously ambiguous task appears, and an unrelated task is untouched", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "memory-move-")); roots.push(root);
+  const recovered = directoryProjectId(path.join(root, "recovered"));
+  const task = (n: number, dirs: string[]) => `## Task ${n}: Widget ${n}\n${dirs.map(dir => `- source (cwd=${path.join(root, dir)})`).join("\n")}\n### Learnings\n- Lesson${n}\n`;
+  const source = { engine: "codex" as const, sourceKind: "codex_memory" as const,
+    path: fixture("MEMORY.md", "# Task Group: Widget\n" + task(1, ["fixed"]) + task(2, ["moving"]) + task(3, ["moving", "other"])) };
+  const index = functionalIndex();
+  try {
+    expect((await index.refresh([source])).entriesIndexed).toBe(2);
+    index.close();
+    const db = new Database(path.join(process.env.LLV_STATE_DIR!, "memory-index.sqlite"));
+    try {
+      const rows = () => db.query<{ id: string; project: string; body: string; pos: number }, []>(
+        "SELECT e.id, e.project, e.body, f.rowid AS pos FROM memory_entries e JOIN memory_fts f ON e.id=f.id ORDER BY e.body").all();
+      const before = rows();
+      db.exec(`CREATE TRIGGER keep_fixed BEFORE UPDATE ON memory_entries WHEN OLD.body='Lesson1'
+          BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END;
+        CREATE TRIGGER keep_original BEFORE DELETE ON memory_entries
+          BEGIN SELECT RAISE(ABORT, 'unexpected removal'); END;`);
+      fs.writeFileSync(path.join(process.env.LLV_STATE_DIR!, "flows.json"), JSON.stringify({
+        flows: ["moving", "other"].map(dir => ({ cwd: path.join(root, dir), project: recovered })),
+      }));
+      expect(await index.refresh([source])).toMatchObject({ filesFailed: 0, entriesIndexed: 2 });
+      expect(rows()).toEqual([before[0], { ...before[1], project: recovered },
+        expect.objectContaining({ body: "Lesson3", project: recovered })]);
+      db.exec("DROP TRIGGER keep_original");
+      fs.writeFileSync(path.join(process.env.LLV_STATE_DIR!, "flows.json"), '{"flows":[]}');
+      expect((await index.refresh([source])).filesFailed).toBe(0);
+      expect(rows()).toEqual(before);
+      expect(db.query("SELECT id FROM memory_fts WHERE memory_fts MATCH 'Lesson3'").all()).toEqual([]);
+    } finally { db.close(); }
+  } finally { index.close(); }
+});
+
+test("a rejected note rolls back its file and prevents complete pruning without losing its neighbours", async () => {
+  const sources = ["first", "blocked", "last", "unlisted"].map(name => ({
+    path: fixture(name + ".md", name), engine: "shared" as const, sourceKind: "instruction" as const,
+  }));
+  const index = functionalIndex();
+  try {
+    await index.refresh(sources);
+    const db = new Database(path.join(process.env.LLV_STATE_DIR!, "memory-index.sqlite"));
+    try {
+      db.exec("CREATE TRIGGER reject_note BEFORE INSERT ON memory_entries WHEN NEW.body='blocked edit' BEGIN SELECT RAISE(ABORT, 'fixture refusal'); END");
+      const edits = sources.slice(0, 3);
+      for (const source of edits) fs.appendFileSync(source.path, " edit");
+      expect(await index.refresh(edits, { complete: true })).toMatchObject({ filesFailed: 1, entriesIndexed: 2 });
+      const bodies = () => db.query<{ body: string }, []>("SELECT body FROM memory_entries ORDER BY body").all().map(row => row.body);
+      expect(bodies()).toEqual(["blocked", "first edit", "last edit", "unlisted"]);
+      db.exec("DROP TRIGGER reject_note");
+      expect(await index.refresh(edits, { complete: true })).toMatchObject({ filesFailed: 0, entriesIndexed: 1 });
+      expect(bodies()).toEqual(["blocked edit", "first edit", "last edit"]);
+    } finally { db.close(); }
+  } finally { index.close(); }
+});
+
+test("an edit while a later source is being read fences the earlier pending write", async () => {
+  const sources = ["first", "second"].map(name => ({
+    path: fixture(name + ".md", name), engine: "shared" as const, sourceKind: "instruction" as const,
+  }));
+  const index = functionalIndex();
+  const read = fs.promises.readFile;
+  const intercept = spyOn(fs.promises, "readFile").mockImplementation((async (...args: Parameters<typeof read>) => {
+    if (args[0] === sources[1].path) fs.appendFileSync(sources[0].path, " revised");
+    return read(...args);
+  }) as typeof read);
+  try {
+    expect(await index.refresh(sources)).toMatchObject({ filesFailed: 1, entriesIndexed: 1 });
+    expect((await index.search({ query: "first" })).items).toEqual([]);
+    expect(await index.refresh(sources)).toMatchObject({ filesFailed: 0, entriesIndexed: 1 });
+    expect((await index.search({ query: "revised" })).items).toHaveLength(1);
+  } finally { intercept.mockRestore(); index.close(); }
 });
