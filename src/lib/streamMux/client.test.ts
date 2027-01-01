@@ -618,7 +618,7 @@ test("a late team answer selects one shared transport for owner and solo, direct
       const h = harness();
       const stop = followReader(h.mux);
       const reply = Promise.withResolvers<Response>();
-      globalThis.fetch = (() => reply.promise) as typeof fetch;
+      globalThis.fetch = Object.assign(() => reply.promise, { preconnect: original.preconnect });
       const loaded = refreshTeamView();
       const channel = h.mux.open("/api/runtime/stream?after=0");
       h.mux.open("/api/logs/stream").close();
