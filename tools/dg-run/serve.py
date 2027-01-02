@@ -456,6 +456,39 @@ def host_full(cpus, running, promised):
     return "load" if os.getloadavg()[0] >= LOAD_LIMIT else None
 
 
+def eligible(rows):
+    """Under dispatch_lock. The oldest request of each pool whose project's cache is free, and every project in `rows`."""
+    seen = set()
+    ready = {}
+    for row in rows:
+        _, kind, project, _ = row
+        if project in seen:
+            continue
+        seen.add(project)
+        if kind not in ready:
+            held = lock("p-" + project)
+            if held:
+                held.close()
+                ready[kind] = row
+    return ready, seen
+
+
+def held_back(ready, pool, cpus):
+    """Under dispatch_lock. Whether an older eligible() request of the other pool keeps a job of `cpus` cores waiting."""
+    for other, row in ready.items():
+        slot = None if other == pool else free_slot(other)
+        if not slot:
+            continue
+        slot.close()
+        need = memory_floor(other)
+        if other == "regular" and need:
+            return True
+        both = promised_cores()[1] + ticket_cpus("waiting", row) + cpus
+        if both > CPU_LIMIT and not (need and memory_available() < need):
+            return True
+    return False
+
+
 def try_admit(rows, key, job, pool, floor, cpus):
     """Select the oldest eligible request per pool, preserving cache order.
 
@@ -467,37 +500,13 @@ def try_admit(rows, key, job, pool, floor, cpus):
     Cores are kept the same way for an older request of either pool that has
     its cache and a slot free: unless both fit, the younger one waits, so no
     request is passed for ever. One that lacks memory keeps no cores."""
-    seen = set()
-    ready = {}
-    for row in rows:
-        _, kind, project, other = row
-        if other == job:
-            break
-        if project in seen:
-            continue
-        seen.add(project)
-        if kind not in ready:
-            held = lock("p-" + project)
-            if held:
-                held.close()
-                ready[kind] = row
-    else:
-        raise ProtocolError("job registration lost")
+    place = next((n for n, row in enumerate(rows) if row[3] == job), None)
+    require(place is not None, "job registration lost")
+    ready, seen = eligible(rows[:place])
     if key in seen:
         return None, "cache"
-    if pool in ready:
+    if pool in ready or held_back(ready, pool, cpus):
         return None, "queue"
-    for other, row in ready.items():
-        slot = free_slot(other)
-        if not slot:
-            continue
-        slot.close()
-        need = memory_floor(other)
-        if other == "regular" and need:
-            return None, "queue"
-        both = promised_cores()[1] + ticket_cpus("waiting", row) + cpus
-        if both > CPU_LIMIT and not (need and memory_available() < need):
-            return None, "queue"
     lease = lock("p-" + key)
     if not lease:
         return None, "cache"
@@ -1010,10 +1019,14 @@ def serve():
     is_draining = draining(op)
     if op == "status":
         with dispatch_lock():
-            counts, queued = waiting_summary(waiting(), key)
+            rows = waiting()
+            counts, queued = waiting_summary(rows, key)
             all_jobs = active_jobs()
             running, promised = promised_cores()
-        info.update(queue=counts, waiting=queued)
+            # A request that came in now would be younger than every queued one.
+            ready, _ = eligible(rows)
+            held = {name: held_back(ready, name, LIMITS[name][0]) for name in ("regular", "light")}
+        info.update(held_back=held, queue=counts, waiting=queued)
         active = sorted(name[len(key)+1:] for name in all_jobs if name.startswith(key + "-"))
         small = sum(all_jobs.values())
         ordinary = len(all_jobs)-small

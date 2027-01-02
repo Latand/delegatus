@@ -170,7 +170,9 @@ cores it needs and those promised, or the load and its limit.
 An older request whose cache and slot are free keeps the cores it waits for: a
 younger one of either pool starts first only if both fit, so none is passed for
 ever. While it lacks memory it keeps no cores, except as described next. A job
-still leaves the queue at its own `--queue-timeout`.
+still leaves the queue at its own `--queue-timeout`. For each pool, `status
+--json` reports whether a new job would wait for cores or load (`host_full`) or
+behind such an older request of the other pool (`held_back`).
 
 With the default caps a 16-core runner carries two regular jobs and two light
 ones at once, however many slots it has. A runner with more slots runs fewer

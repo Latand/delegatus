@@ -1,4 +1,5 @@
 """Twelve jobs and three guests on 16 cores, each a real serve.py session with a faked container."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -58,6 +59,27 @@ class Burst(unittest.TestCase):
         self.assertFalse(late.runs())
         running[1].finish()
         burst.until(late.runs, "the waiting job runs alone under the same load")
+
+    def test_status_says_that_an_older_regular_request_holds_light_jobs_back(self):
+        host = self.host()
+
+        def status():
+            asked = host.start("light", "status")
+            burst.until(lambda: asked.result, "status answers")
+            return asked.result
+        self.assertEqual(status()["held_back"], {"regular": False, "light": False})
+        for kind in ("regular", "guest", "light"):
+            session = host.start(kind)
+            burst.until(session.runs, "the job runs")
+        self.assertEqual(status()["held_back"], {"regular": False, "light": False})
+        burst.until(host.start("regular").waits, "the fourth waits")
+        # scripts/local-gate.runner.test.ts builds a queue budget from this file.
+        expected = json.loads((Path(__file__).resolve().parent / "status-held.json").read_text())
+        record = status()
+        self.assertEqual({name: record.get(name) for name in expected}, expected)
+        light = host.start("light")
+        burst.until(light.waits, "a light job is held back as status said")
+        self.assertIn("waiting for an earlier eligible request", light.waits())
 
     def test_a_killed_session_gives_its_cores_back(self):
         host = self.host(cpu_limit=6)

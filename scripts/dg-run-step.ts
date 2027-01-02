@@ -26,7 +26,8 @@
  * Every launch passes dg-run an explicit `--queue-timeout` and `--timeout`.
  * The queue budget comes from the runner's own account of its slot class just
  * before the launch (`dg-run -p NAME status`): one typical job length for each
- * wave of jobs ahead of this one plus one more, at least 10 and at most 90
+ * wave of jobs ahead of this one (the other class's too while the host holds
+ * this one back) plus one more, at least 10 and at most 90
  * minutes (20 when the status cannot be read). Lane publications and hand
  * pushes take the same budget, so a later request keeps its place in the
  * runner's first-come queue instead of giving it up after a few minutes.
@@ -170,38 +171,54 @@ export function parseArguments(argv: readonly string[]): Options {
 }
 
 /** One slot class as the runner reported it: its slots, the jobs running in
-    them, the requests queued for them, and whether the host's cores or load
-    hold the next job back whatever slots are free. */
-export interface RunnerLoad { slots: number; running: number; queued: number; hostFull?: true }
+    them, the requests queued for them, and whether the next job waits
+    whatever slots are free: `hostFull` for the host's cores or load,
+    `heldBack` for an older request of the other class that keeps the cores or
+    memory it waits for. `other` is the other class, whose queued requests then
+    go first. */
+export interface RunnerLoad { slots: number; running: number; queued: number; hostFull?: true; heldBack?: true; other?: { slots: number; running: number; queued: number } }
 
 /** The load of `light`'s slot class from a `dg-run status --json` record, or
     undefined when the record does not carry it. */
 export function runnerLoad(record: unknown, light: boolean): RunnerLoad | undefined {
-  const value = record as { regular_slots?: unknown; regular_jobs?: unknown; light_slots?: unknown; light_jobs?: unknown; queue?: { regular?: unknown; light?: unknown }; host_full?: { regular?: unknown; light?: unknown } } | null;
+  type PerClass = Partial<Record<SlotClass, unknown>>;
+  const value = record as { regular_slots?: unknown; regular_jobs?: unknown; light_slots?: unknown; light_jobs?: unknown; queue?: PerClass; host_full?: PerClass; held_back?: PerClass } | null;
   if (!value || typeof value !== "object") return;
-  const slots = light ? value.light_slots : value.regular_slots, running = light ? value.light_jobs : value.regular_jobs;
-  const queued = light ? value.queue?.light : value.queue?.regular;
   const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
-  if (!count(slots) || slots < 1 || !count(running) || !count(queued)) return;
-  const hostFull = (light ? value.host_full?.light : value.host_full?.regular) === true;
-  return { slots, running, queued, ...(hostFull ? { hostFull } : {}) };
+  const read = (name: SlotClass) => {
+    const slots = value[`${name}_slots`], running = value[`${name}_jobs`], queued = value.queue?.[name];
+    return count(slots) && slots >= 1 && count(running) && count(queued) ? { slots, running, queued } : undefined;
+  };
+  const slotClass: SlotClass = light ? "light" : "regular";
+  const own = read(slotClass);
+  if (!own) return;
+  // An older runner reports neither field, and there the classes do not wait for each other's cores.
+  const hostFull = value.host_full?.[slotClass] === true, heldBack = value.held_back?.[slotClass] === true;
+  const other = hostFull || heldBack ? read(light ? "regular" : "light") : undefined;
+  return { ...own, ...(hostFull ? { hostFull } : {}), ...(heldBack ? { heldBack } : {}), ...(other?.queued ? { other } : {}) };
 }
 
 /** How long a job of `light`'s class may wait for a slot: a typical job
     length for every wave of jobs ahead of it (the queued requests fill the
     slots that many times over, and a full class makes one wave by itself),
-    plus one job length of headroom, within the floor and the ceiling. */
+    the same for the other class's waves when those go first, plus one job
+    length of headroom, within the floor and the ceiling. */
 export function queueBudget(load: RunnerLoad | undefined, light: boolean): { ms: number; basis: string } {
   const slotClass: SlotClass = light ? "light" : "regular";
   if (!load) return { ms: QUEUE_UNKNOWN_MS, basis: `${slotClass} queue depth unknown` };
-  // A full host admits about as many jobs of this class as it runs now.
-  const places = load.hostFull ? Math.max(1, Math.min(load.slots, load.running)) : load.slots;
-  const waves = !load.hostFull && load.running < load.slots && load.queued === 0 ? 0 : Math.floor(load.queued / places) + 1;
+  // A full host admits about as many jobs of a class as it runs now.
+  const blocked = load.hostFull || load.heldBack;
+  const wavesOf = ({ slots, running, queued }: { slots: number; running: number; queued: number }) =>
+    Math.floor(queued / (blocked ? Math.max(1, Math.min(slots, running)) : slots)) + 1;
+  const waves = !blocked && load.running < load.slots && load.queued === 0 ? 0 : wavesOf(load);
+  // This request is the youngest, so all that the other class has queued goes first.
+  const otherClass: SlotClass = light ? "regular" : "light";
+  const otherMs = load.other ? wavesOf(load.other) * TYPICAL_JOB_MS[otherClass] : 0;
   // Even a shallow queue can be blocked for a full regular job. Two light
   // job lengths alone would abandon a busy slot after just 16 minutes.
   const floor = waves ? TYPICAL_JOB_MS.regular : QUEUE_FLOOR_MS;
-  const ms = Math.min(QUEUE_CEILING_MS, Math.max(floor, (waves + 1) * TYPICAL_JOB_MS[slotClass]));
-  return { ms, basis: `${slotClass} ${load.running}/${load.slots} running, ${load.queued} queued${load.hostFull ? ", host cores or load full" : ""}` };
+  const ms = Math.min(QUEUE_CEILING_MS, Math.max(floor, otherMs + (waves + 1) * TYPICAL_JOB_MS[slotClass]));
+  return { ms, basis: `${slotClass} ${load.running}/${load.slots} running, ${load.queued} queued${load.hostFull ? ", host cores or load full" : ""}${load.heldBack ? ", held back" : ""}${load.other ? `, ${load.other.queued} ${otherClass} queued ahead` : ""}` };
 }
 
 export interface Budgets { queueSeconds: number; timeoutSeconds: number; stopAt?: number; basis: string; credited: boolean }
