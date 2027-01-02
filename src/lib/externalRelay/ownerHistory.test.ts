@@ -3,13 +3,20 @@ import fs from "node:fs";
 import path from "node:path";
 import type { PairedRelay } from "./store";
 import type { OwnerDestinationReason } from "./ownerDestination";
+import Ajv2020 from "ajv/dist/2020";
+import addFormats from "ajv-formats";
 import { historyDouble } from "./ownerHistory.fixture";
+import ownerHistorySchemas from "./fixtures/relay_v1/owner-history-schemas.json";
 import { readOwnerHistory, readOwnerGroups, readOwnerGroupMessages } from "./ownerHistory";
 import { CloneDirectory } from "./cloneDirectory";
 import { knownRelay } from "./knownRelays";
 import { updateOperatorSettings } from "@/lib/operator/settings";
 import os from "node:os";
 
+const ajv = new Ajv2020({ strict: false });
+addFormats(ajv);
+ajv.addSchema(ownerHistorySchemas);
+const wireValid = (definition: string, value: unknown) => ajv.getSchema(`${ownerHistorySchemas.$id}#/$defs/${definition}`)!(value) === true;
 const double = await historyDouble();
 afterAll(() => double.close());
 let now = Date.parse("2026-10-12T09:00:00Z");
@@ -280,6 +287,45 @@ test("reads log one allowlisted failure line and never store history content", a
       elapsedMs: expect.any(Number), loopGapMs: expect.any(Number) });
     expect(files(directory)).toEqual(before);
   } finally { for (const spy of spies) spy.mockRestore(); }
+});
+
+test("groups and messages read the current relay_v1 wire shapes; the group list stays strict", async () => {
+  reset();
+  // relay_v1 OwnerHistoryGroups: present_targets is required and may be empty; older services omit it.
+  const current = { groups: [{ chat_id: -201, title: "Synthetic group A", present_targets: ["first", "second_target"] },
+    { chat_id: -202, title: "Synthetic group B", present_targets: [] }] };
+  expect(wireValid("OwnerHistoryGroups", current)).toBe(true);
+  double.state.forced = { body: current };
+  expect(await readOwnerHistory({ action: "groups" }, ports)).toEqual({ available: true, privacy: expect.any(String),
+    groups: [{ chat: "-201", title: "Synthetic group A" }, { chat: "-202", title: "Synthetic group B" }] });
+  double.state.forced = { body: { groups: [{ chat_id: -201, title: "Synthetic group A" }] } };
+  expect(await readOwnerHistory({ action: "groups" }, ports)).toMatchObject({ available: true, groups: [{ chat: "-201" }] });
+  const refused = [{ present_targets: ["first", "first"] }, { present_targets: ["not an id"] }, { present_targets: "first" },
+    { present_targets: [7] }, { present_targets: null }, { present_targets: [], extra: "private" }];
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    for (const variant of refused) {
+      const body = { groups: [{ chat_id: -201, title: "Synthetic group A", ...variant }] };
+      expect(wireValid("OwnerHistoryGroups", body)).toBe(false);
+      double.state.forced = { body };
+      expect(await readOwnerHistory({ action: "groups" }, ports)).toMatchObject({ available: false, reason: "malformed_response" });
+    }
+  } finally { warn.mockRestore(); }
+
+  // relay_v1 OwnerHistoryPage as Celestia serializes it: zoned window bounds, UTC Z times with microseconds.
+  const message = { message_id: 7, sent_at: "2026-10-12T07:15:00.123456Z", edited_at: null,
+    author: { user_id: 11, name: "Member one", username: null }, from_assistant: false, thread_id: null, reply_to_message_id: null,
+    text: "Synthetic message", media: { kind: "photo", description: null, file_name: null, mime_type: null, size: null,
+      duration: null, width: 640, height: 480, fetch: "unavailable" }, truncated: false };
+  const page = { chat_id: -101, title: "Synthetic group A", timezone: "Europe/Kyiv",
+    start: "2026-10-12T00:00:00+03:00", end: "2026-10-13T00:00:00+03:00", oldest_stored_at: "2026-10-01T05:00:00.5Z",
+    messages: [message], next_cursor: "7" };
+  expect(wireValid("OwnerHistoryPage", page)).toBe(true);
+  double.state.forced = { body: page };
+  expect(await readOwnerHistory({ action: "messages", chat: "-101" }, ports)).toMatchObject({ available: true, chat: "-101",
+    start: "2026-10-12T00:00:00+03:00", oldestStoredAt: "2026-10-01T05:00:00.5Z", nextCursor: expect.any(String),
+    messages: [{ messageId: 7, sentAt: message.sent_at, text: "Synthetic message", editedAt: null, media: { kind: "photo", width: 640 } }] });
+  double.state.forced = null;
 });
 
 test("invalid JSON and an active trickle both stay bounded through real HTTP", async () => {
