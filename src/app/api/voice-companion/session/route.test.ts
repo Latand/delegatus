@@ -357,6 +357,10 @@ test("session events and transcript return the same usage contract; context chan
   const input = { action: "start", project: "fixture", locale: "en", sdp: "v=0", requestId: "context-contract" };
   const minted = await (await POST(request(input))).json();
   expect(f.service.storage.read().sessions[minted.sessionId].startedBy).toEqual({ operator: true });
+  const toggle = (enabled: unknown) => POST(request({ action: "command", sessionId: minted.sessionId, command: { type: "hands-free", enabled } }));
+  expect((await toggle("true")).status).toBe(400);
+  expect((await toggle(true)).status).toBe(200);
+  expect((await (await get(minted.sessionId)).json()).events).toContainEqual(expect.objectContaining({ type: "hands-free.updated", enabled: true }));
   for (const project of ["another-project", null]) {
     const answer = await POST(request({ action: "context", sessionId: minted.sessionId, project }));
     expect(answer.status).toBe(200);
@@ -396,6 +400,7 @@ test("a team call is private to its starting human across events, transcripts, c
     expect((await read(view, starter.cookie)).status).toBe(200);
   }
   for (const body of [input, { action: "close", requestId: input.requestId }, { action: "close", sessionId: minted.sessionId },
+    { action: "command", sessionId: minted.sessionId, command: { type: "hands-free", enabled: true } },
     { action: "context", sessionId: minted.sessionId, project: null }, { action: "command", sessionId: minted.sessionId, command: { type: "mute", muted: true } },
     { action: "command", sessionId: minted.sessionId, command: { type: "cut", cutId: "foreign-cut", cursor: {} } }]) {
     expect(await (await POST(request(body, cookie(owner.cookie)))).json()).toEqual({ code: "MEMBER_REQUIRED" });

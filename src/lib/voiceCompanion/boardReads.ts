@@ -1,3 +1,4 @@
+import type { BriefFacts } from "./handsFree/brief";
 import { randomUUID } from "node:crypto";
 import { projectPage, seatRead, type VoiceSeat } from "./readCursors";
 import { hardenedRedact } from "@/lib/view/compactText";
@@ -16,6 +17,7 @@ export interface VoiceProject { project: string; displayName: string; liveSeat: 
 export type ReadToolName = typeof READ_TOOL_NAMES[number];
 export const VOICE_IMAGES = Symbol("voice prototype frames");
 export interface BoardReadPaths {
+  brief?(project: string, since: number, now: number): Promise<BriefFacts>;
   call(name: string, args: Record<string, unknown>, redactText?: (text: string) => string): Promise<Record<string, unknown>>;
   projectFor(kind: "task" | "pipeline" | "conversation", id: string): Promise<string | null>;
   recipient(project: string): VoiceSeat;
@@ -40,6 +42,10 @@ export interface SpeechReadResult {
   scanned?: { bytes: number; capped: boolean };
   [VOICE_IMAGES]?: Array<{ mime: string; data: string }>;
 }
+const missingCard = (): SpeechReadResult => ({
+  status: "refused", code: "TASK_NOT_FOUND", truncated: false,
+  speech: "No such card in this project. Search now with list_tasks using the title or PR number as query. Use the returned handle for get_task.",
+});
 const clean = (value: string) => withoutLocalPaths(hardenedRedact(value).replace(/<!--[^]*?-->/g, ""));
 const encoder = new TextEncoder();
 const NO_SECRETS: readonly string[] = Object.freeze([]);
@@ -88,6 +94,10 @@ export class CompanionBoardReads {
   private readonly directSession = randomUUID();
   private readonly redactors = new WeakMap<readonly string[], (text: string) => string>();
   constructor(private readonly paths: BoardReadPaths) {}
+  async brief(current: string | null, since: number, now: number) {
+    if (!this.paths.brief) throw new Error("TOOL_NOT_ALLOWED");
+    return this.paths.brief(this.resolveProject(current), since, now);
+  }
   projects(): VoiceProject[] { return this.paths.projects?.() ?? []; }
   projectRows(current?: string | null, all = false) { return voiceProjectRows(this.projects(), current ? canonicalProject(current) : current, all); }
   resolveProject(current: string | null, requested?: string, seated = false) { return this.paths.resolveProject(current, requested, seated); }
@@ -128,7 +138,11 @@ export class CompanionBoardReads {
     project = canonicalProject(project);
     const kind = (name === "agent_fleet" && args.pipelineId) || name === "get_pipeline" ? "pipeline" : name === "get_task" || name.includes("prototype") ? "task" : name === "conversation_messages" || (["agent_activity", "agent_fleet"].includes(name) && args.conversationId) ? "conversation" : null;
     const id = String(args[kind === "pipeline" ? "pipelineId" : kind === "task" ? "taskId" : "conversationId"] ?? "");
-    if (kind && (id || !name.includes("prototype")) && canonicalProject(await this.paths.projectFor(kind,id) ?? "") !== project) throw new Error("PROJECT_REFUSED");
+    if (kind && (id || !name.includes("prototype")) && canonicalProject(await this.paths.projectFor(kind,id) ?? "") !== project) {
+      // A lookup must not disclose whether a handle belongs to another board.
+      if (name === "get_task") return missingCard();
+      throw new Error("PROJECT_REFUSED");
+    }
     checkSeat?.();
     if (name === "read_prototype_review" || name === "view_prototype_frame") {
       if (!this.paths.prototypeTasks) throw new Error("TOOL_NOT_ALLOWED");
@@ -188,7 +202,10 @@ export class CompanionBoardReads {
       return { item, speech: item.liveSeat ? `The project's orchestrator is designated (${short(item.engine)}).` : "This project has no designated orchestrator.", truncated: false };
     }
     if (name === "get_task") {
-      const row = object(source.task); const item = {...taskRow(row),note:short(object(row.note).text,320),hold:short(object(row.hold).note,200),steps:rows(row.steps).slice(0,8).map(step=>({text:short(step.text),state:short(step.state,32)}))};
+      const row = object(source.task);
+      // The card can move between the ownership lookup and the record read.
+      if (row.id !== id || typeof row.project !== "string" || canonicalProject(row.project) !== project) return missingCard();
+      const item = {...taskRow(row),note:short(object(row.note).text,320),hold:short(object(row.hold).note,200),steps:rows(row.steps).slice(0,8).map(step=>({text:short(step.text),state:short(step.state,32)}))};
       return {item,speech:short(`${item.title}: ${item.state}. ${item.note} ${item.hold} ${item.steps.map(step=>`${step.text}: ${step.state}`).join(". ")}`,600),truncated:rows(row.steps).length>8};
     }
     if (name === "get_pipeline") {

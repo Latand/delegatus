@@ -32805,6 +32805,188 @@ describe("parallel ask idle fallback", () => {
  * are never committed); the measurement records are written to `evidence/voice-companion/`.
  */
 describe("floating voice companion", () => {
+  browserTest("hands-free call control, badge and default on desktop and phone", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "hands-free-fix");
+    fs.mkdirSync(out, { recursive: true });
+    const browser = await chromium.launch(LAUNCH);
+    const servers: { stop(): void }[] = [];
+    const whole = async (page: Page, selector: string) => {
+      const reading = await page.locator(selector).evaluate(node => {
+        const rect = node.getBoundingClientRect();
+        let top = 0, bottom = innerHeight, left = 0, right = innerWidth;
+        for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+          const box = parent.getBoundingClientRect(), style = getComputedStyle(parent);
+          if (/auto|scroll|clip|hidden/.test(style.overflowY)) { top = Math.max(top, box.top); bottom = Math.min(bottom, box.bottom); }
+          if (/auto|scroll|clip|hidden/.test(style.overflowX)) { left = Math.max(left, box.left); right = Math.min(right, box.right); }
+        }
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const inside = (r: DOMRect) => r.top >= top && r.bottom <= bottom && r.left >= left && r.right <= right;
+        const text = [...range.getClientRects()].filter(r => r.width && r.height);
+        return { visible: inside(rect) && text.length > 0 && text.every(inside), label: node.textContent, height: rect.height };
+      });
+      expect(reading.visible, JSON.stringify(reading)).toBe(true);
+      return reading;
+    };
+    try {
+      const board = await serveEvidenceFixture(path.resolve(".artifacts/hands-free/desktop"));
+      servers.push(board);
+      const phone = await serveEvidenceFixture(path.resolve(".artifacts/hands-free/mobile"), "src/components/mobile/issue1671Evidence.fixture.tsx");
+      servers.push(phone);
+      for (const width of [390, 520, 1000, 1220, 1440]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const mobile = width < 640;
+        const viewport = { width, height: mobile ? 844 : 900 };
+        const frame = (state: string) => path.join(out, `${width}-${lang}-${scheme}-${state}.png`);
+        for (const variant of mobile ? ["sheet", "pop"] : ["desktop", "mic"]) {
+          const context = await browser.newContext({ viewport, colorScheme: scheme, hasTouch: mobile, isMobile: mobile, reducedMotion: "reduce" });
+          try {
+            await context.addInitScript(lang => localStorage.setItem("llv_lang", lang), lang);
+            if (variant === "mic") await context.addInitScript(() => {
+              const track = { label: "USB Microphone", stop() {} };
+              Object.defineProperty(navigator, "mediaDevices", { value: {
+                enumerateDevices: async () => [],
+                getUserMedia: async () => ({ getAudioTracks: () => [track], getTracks: () => [track] }),
+              } });
+            });
+            const page = await context.newPage();
+            page.setDefaultTimeout(8000);
+            const errors: string[] = [];
+            page.on("pageerror", error => errors.push(error.message));
+            const surface = variant === "pop" ? "kanban=1&runtime=structured" : "voice-long=1&runtime=structured#c=conversation_running";
+            await page.goto(mobile ? `${phone.base}?voice=reconnect&${surface}` : `${board.base}?scenario=voice-companion&reconnect=1${variant === "mic" ? "&dev=default" : ""}`);
+            const head = page.locator("[data-phone-voice-head]");
+            if (mobile) await head.tap();
+            else {
+              await page.locator("[data-voice-companion][data-placed]").waitFor();
+              const expand = page.locator("[data-companion-expand]");
+              if (await expand.isVisible()) await expand.click();
+            }
+            await page.locator(mobile ? "[data-phone-voice-talk]" : "[data-companion-talk]").click();
+            await page.locator(mobile ? '[data-phone-voice][data-phase="idle"]' : '[data-voice-companion][data-phase="idle"]').waitFor({ state: "attached" });
+            const selector = mobile ? "[data-phone-voice-hands-free]" : "[data-companion-hands-free]";
+            const toggle = page.locator(selector);
+            const verify = async (enabled: boolean, failed: boolean, name?: string) => {
+              if (mobile && !await toggle.isVisible()) await head.tap();
+              const action = translate(lang, enabled ? "voiceCompanion.handsFree.disable" : "voiceCompanion.handsFree.enable");
+              const error = translate(lang, enabled ? "voiceCompanion.handsFree.disableFailed" : "voiceCompanion.handsFree.enableFailed");
+              const label = failed ? `${error} ${translate(lang, "voiceCompanion.handsFree.retry")}` : action;
+              await page.getByRole(variant === "pop" ? "menuitem" : "button", { name: label, exact: true }).waitFor();
+              expect(await toggle.isEnabled()).toBe(true);
+              const phase = mobile ? "[data-phone-voice-status] b" : "[data-companion-phase]";
+              expect((await whole(page, phase)).label).toBe(translate(lang, "voiceCompanion.phase.idle"));
+              if (enabled) expect((await whole(page, "[data-hands-free-badge]")).label).toBe(translate(lang, "voiceCompanion.handsFree"));
+              else expect(await page.locator("[data-hands-free-badge]").count()).toBe(0);
+              if (mobile) {
+                expect((await whole(page, selector)).label).toBe(label);
+                if (variant === "pop") expect((await page.locator("[data-phone-voice-pop]").boundingBox())?.width).toBe(236);
+                for (const row of ["mute", "end", "transcript", "hide"]) await whole(page, `[data-phone-voice-${row}]`);
+              } else {
+                expect(await toggle.getAttribute("title")).toBe(label);
+                expect(await toggle.getAttribute("aria-pressed")).toBe(String(enabled));
+                if (failed) expect((await whole(page, ".vc-hands-error")).label).toBe(error);
+                if (variant === "mic") expect((await whole(page, ".vc-mic-name")).label).toBe("USB Microphone");
+                const reading = await readCompanion(page);
+                expect(reading.covered, frame(name ?? "restored")).toEqual([]);
+                expect(reading.textUnderCharacter, reading.textCovered.join(" | ")).toBe(0);
+                const geometry = await toggle.evaluate(button => {
+                  const box = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+                  const status = box(".vc-state"), controls = box(".vc-controls"), block = box(".vc-block");
+                  const padding = getComputedStyle(document.querySelector(".vc-state")!);
+                  const rect = button.getBoundingClientRect();
+                  return {
+                    gaps: [status.top - box(".vc-figure").bottom, controls.top - status.bottom],
+                    padding: [padding.paddingTop, padding.paddingBottom],
+                    fits: controls.bottom <= block.bottom && controls.left >= block.left && controls.right <= block.right
+                      && block.top >= 0 && block.bottom <= innerHeight && block.left >= 0 && block.right <= innerWidth,
+                    button: [rect.width, rect.height, getComputedStyle(button).borderRadius],
+                  };
+                });
+                expect(geometry).toEqual({ gaps: [4, 4], padding: ["2px", "2px"], fits: true, button: [28, 28, "50%"] });
+              }
+              if (!mobile && !failed) await page.mouse.move(1, 1);
+              if (name) await page.screenshot({ path: frame(variant === "mic" || variant === "pop" ? `${variant}-${name}` : name) });
+            };
+            /* The toggle as drawn once its transition is over: glyph, fill and outline. */
+            const look = () => toggle.evaluate(async button => {
+              await Promise.all(button.getAnimations().map(animation => animation.finished));
+              const { color, backgroundColor, borderColor } = getComputedStyle(button);
+              return { color, backgroundColor, borderColor };
+            });
+            const badgeContrast = () => page.locator("[data-hands-free-badge]").evaluate(badge => {
+              const light = (color: string) => {
+                const [r, g, b] = color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map(value => value / 255).map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+                return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+              };
+              const ratio = (a: string, b: string) => (Math.max(light(a), light(b)) + 0.05) / (Math.min(light(a), light(b)) + 0.05);
+              const chip = getComputedStyle(badge), pill = getComputedStyle(badge.parentElement!).backgroundColor;
+              const behind = pill === "rgba(0, 0, 0, 0)" ? getComputedStyle(document.body).backgroundColor : pill;
+              return { text: ratio(chip.color, chip.backgroundColor), outline: ratio(chip.boxShadow.match(/rgba?\([^)]*\)/)?.[0] ?? chip.backgroundColor, behind), height: badge.getBoundingClientRect().height };
+            });
+            type Controls = ReturnType<typeof import("@/components/voiceCompanion/reconnectEvidence.fixture").reconnectEvidence>["controls"];
+            await verify(false, false, "off");
+            const off: Awaited<ReturnType<typeof look>>[] = [];
+            if (!mobile) {
+              off.push(await look());
+              await toggle.hover();
+              off.push(await look());
+              await page.screenshot({ path: frame(variant === "mic" ? "mic-off-hover" : "off-hover") });
+              await page.locator("[data-companion-phase]").click({ force: true });
+              expect(await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.modeChanges())).toBe(0);
+            }
+            for (const enabled of [false, true]) {
+              await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.fail());
+              await toggle.click();
+              await verify(enabled, true, enabled ? "retry" : "retry-enable");
+              await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.recover());
+              await toggle.click();
+              await verify(!enabled, false, enabled ? undefined : "on");
+              if (!mobile && !enabled) {
+                const on = await look();
+                await toggle.hover();
+                expect(await look()).toEqual(on);
+                for (const state of off) {
+                  expect(on.backgroundColor).not.toBe(state.backgroundColor);
+                  expect(on.borderColor).not.toBe(state.borderColor);
+                }
+                const chip = await badgeContrast();
+                expect(chip.outline).toBeGreaterThanOrEqual(3);
+                expect(chip.text).toBeGreaterThanOrEqual(4.5);
+                expect(chip.height).toBe(14);
+              }
+            }
+            expect(errors).toEqual([]);
+          } finally { await context.close(); }
+        }
+        const settings = await openVoice(browser, board.base, "&mount=product&backend=codex", { viewport, lang, scheme, product: true, phone: mobile, motion: "reduce" });
+        try {
+          const { page } = settings;
+          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-voice-companion-settings")));
+          const row = page.locator("[data-start-hands-free]");
+          await row.waitFor();
+          await row.evaluate(node => node.scrollIntoView({ block: "center" }));
+          const control = row.getByRole("switch");
+          for (const enabled of [false, true]) {
+            if (enabled) await control.click();
+            await row.locator(`[aria-checked="${enabled}"]:enabled`).waitFor();
+            await control.evaluate(async button => {
+              await Promise.all(button.getAnimations({ subtree: true }).map(animation => animation.finished));
+            });
+            expect((await whole(page, "[data-start-hands-free] [data-settings-line]")).label).toBe(translate(lang, "voiceCompanion.handsFree.start"));
+            if (enabled) {
+              const appearance = (button: Element) => {
+                const track = button.firstElementChild!, knob = track.firstElementChild!;
+                return [getComputedStyle(button).opacity, getComputedStyle(track).backgroundColor, knob.getBoundingClientRect().left - track.getBoundingClientRect().left];
+              };
+              expect(await control.evaluate(appearance)).toEqual(await page.locator("[data-call-memory]").getByRole("switch").evaluate(appearance));
+            }
+            await page.screenshot({ path: frame(enabled ? "default" : "default-off") });
+          }
+          expect(settings.pageErrors).toEqual([]);
+        } finally { await settings.context.close(); }
+      }
+    } finally { await browser.close(); for (const server of servers) server.stop(); }
+  }, 900_000);
+
   browserTest("same-part voice recovery notice on desktop", async () => {
     const out = path.resolve(process.env.LLV_VOICE_RECONNECT_EVIDENCE ?? ".artifacts/voice-reconnect", "desktop");
     fs.mkdirSync(out, { recursive: true });
@@ -32904,7 +33086,7 @@ describe("floating voice companion", () => {
           await capture("reconnecting");
           /* Standing on no page text it keeps the glass: only the board case below stands over the page. */
           expect(await page.locator("[data-companion-bubble]").last().evaluate(node => getComputedStyle(node).backdropFilter)).toContain("blur");
-          const mute = page.locator("[data-voice-companion] .vc-controls button[aria-pressed]");
+          const mute = page.locator("[data-companion-mute]");
           expect(await mute.isEnabled()).toBe(true); await mute.click(); expect(await mute.getAttribute("aria-pressed")).toBe("true");
           expect((await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.read())).muted).toBe(true);
           await control("release");
@@ -33465,13 +33647,13 @@ describe("floating voice companion", () => {
           const mic = state === "callchosen" || state === "callnext" ? "Навушники AirPods Pro (Bluetooth)" : "Microphone Array (Realtek(R) Audio)";
           const reading = await page.evaluate(() => {
             const block = document.querySelector<HTMLElement>(".vc-block")!;
-            const status = document.querySelector<HTMLElement>("[data-companion-phase]")!;
+            const status = document.querySelector<HTMLElement>(".vc-state")!;
             const line = document.querySelector<HTMLElement>("[data-companion-mic]")!;
             const name = line.querySelector<HTMLElement>(".vc-mic-name")!;
             const controls = document.querySelector<HTMLElement>(".vc-controls")!;
             const box = (element: Element) => { const r = element.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height, bottom: r.bottom, right: r.right }; };
             const range = document.createRange(); range.selectNodeContents(name);
-            const mute = document.querySelector<HTMLElement>(".vc-btn[aria-pressed]")!;
+            const mute = document.querySelector<HTMLElement>("[data-companion-mute]")!;
             /* The same block with the microphone line taken out, to read what the line adds. */
             line.style.display = "none";
             const without = { block: box(block), status: box(status), controls: box(controls) };
@@ -33481,7 +33663,7 @@ describe("floating voice companion", () => {
             const hit = document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2)?.closest("[data-companion-mic]") === line;
             return { without, block: box(block), status: box(status), line: box(line), controls: box(controls), text: range.getBoundingClientRect().width, title: line.title, hit,
               nameCut: name.scrollWidth > name.clientWidth + 0.5, name: name.textContent ?? "", muteLabel: mute.getAttribute("aria-label") ?? "", muteTitle: mute.title,
-              statusHidden: status.getAttribute("aria-hidden"), blockOverflow: block.scrollHeight - block.clientHeight };
+              statusHidden: status.querySelector("[data-companion-phase]")?.getAttribute("aria-hidden"), blockOverflow: block.scrollHeight - block.clientHeight };
           });
           expect(reading.name, label).toBe(mic);
           expect([reading.title, reading.hit], `${label}: hovering the microphone line shows the whole name`).toEqual([mic, true]);
@@ -35226,7 +35408,7 @@ describe("floating voice companion", () => {
           try {
             await page.locator("[data-companion-talk]").click();
             await page.waitForSelector('[data-voice-companion]:not([data-phase="offline"])', { timeout: 20_000 });
-            await page.locator('[data-voice-companion] .vc-controls [aria-pressed]').click();
+            await page.locator('[data-companion-mute]').click();
             await page.evaluate(() => {
               const field = document.createElement("div");
               field.dataset.voiceButtons = "";

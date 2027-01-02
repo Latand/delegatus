@@ -34,7 +34,7 @@ test("the Live configuration exposes the explicit read allowlist and the delegat
   expect(LIVE_API_VERSION).toBe("v1/live");
   expect(COMPANION_TOOLS.map(tool => tool.name)).toEqual([
     "list_tasks", "get_task", "list_pipelines", "get_pipeline", "agent_activity", "conversation_messages", "orchestrator_messages", "orchestrator_actions", "search_transcripts", "read_prototype_review", "view_prototype_frame",
-    "agent_fleet", "get_orchestrator", "list_projects", "show_orchestrator_message", "relay_owner_history", "call_clock", "orchestrator_reports", "reread_orchestrator_report", "request_orchestrator_delegation", "resolve_orchestrator_confirmation", "timer", "end_conversation",
+    "agent_fleet", "get_orchestrator", "list_projects", "show_orchestrator_message", "relay_owner_history", "call_clock", "orchestrator_reports", "reread_orchestrator_report", "request_orchestrator_delegation", "resolve_orchestrator_confirmation", "timer", "hands_free", "hands_free_brief", "end_conversation",
   ]);
   for (const locale of ["en", "uk"] as const) {
     const config = liveSessionConfiguration(locale);

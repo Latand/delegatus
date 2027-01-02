@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, ChevronDown, CircleAlert, LoaderCircle, Mic, MicOff, Minimize2, PhoneOff, RotateCcw, SendHorizontal, Settings, X } from "lucide-react";
+import { Check, ChevronDown, CircleAlert, Headphones, LoaderCircle, Mic, MicOff, Minimize2, PhoneOff, RotateCcw, SendHorizontal, Settings, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { COMPOSER_FIELD_RESIZE_EVENT } from "@/lib/composerFocus";
@@ -8,6 +8,7 @@ import { COMPOSER_FIELD_RESIZE_EVENT } from "@/lib/composerFocus";
 import { EngineMark } from "@/components/EngineMark";
 import { useActiveVoiceInput, useVoiceOutputFellBack } from "@/lib/audio/voiceDevices";
 import { useLocale } from "@/lib/i18n";
+import { useHandsFree } from "./useHandsFree";
 import { createCompanionStore } from "@/hooks/useVoiceCompanion";
 import type { Locale, VoiceCompanionAdapter } from "@/lib/voiceCompanion/contract";
 import { companionErrorMessage } from "@/lib/voiceCompanion/errors";
@@ -91,6 +92,7 @@ const UNSENT_NOTE: Record<string, "voiceCompanion.declined" | "voiceCompanion.un
 const TOOL_LINE = {
   list_tasks: "voiceCompanion.tool.list_tasks", get_task: "voiceCompanion.tool.get_task", list_pipelines: "voiceCompanion.tool.list_pipelines",
   get_pipeline: "voiceCompanion.tool.get_pipeline", agent_activity: "voiceCompanion.tool.agent_activity",
+  hands_free: "voiceCompanion.tool.handsFree", hands_free_brief: "voiceCompanion.tool.brief",
   conversation_messages: "voiceCompanion.tool.conversation_messages", end_conversation: "voiceCompanion.tool.end_conversation",
 } as const;
 /** Failures whose remedy is in the settings. */
@@ -435,6 +437,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
   const [store] = useState(() => createCompanionStore(adapter));
   useEffect(() => store.connect(), [store]);
   const state = useSyncExternalStore(store.subscribe, store.get, store.get);
+  const hands = useHandsFree(store, state);
   /* Between the tap on Talk and the session being ready (the microphone prompt, the mint): the end control is already there. */
   const [starting, setStarting] = useState(false);
   /* A failure known before any session exists, with a count so the same one can be said again. */
@@ -520,7 +523,11 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
   const pageObstacles = useCallback(() => [...controlRects(root.current, protect, rows), ...(reserve?.() ?? []), ...overRects(root.current, over), ...overRects(root.current, keepOff)], [protect, rows, reserve, over, keepOff]);
 
   const shape = SHAPE;
-  const block = BLOCK;
+  const connected = state.phase !== "offline";
+  // BLOCK includes two 14px lines. Reserve extra lines in the placement calculation too.
+  const statusLines = 1 + Number(adapter.mode === "simulated") + Number(connected && !!micInUse?.label)
+    + Number(connected && state.handsFree) + (connected && hands.error ? 2 : 0);
+  const block = useMemo(() => statusLines <= 2 ? BLOCK : { ...BLOCK, height: BLOCK.height + (statusLines - 2) * 14 }, [statusLines]);
   const [shellReady, setShellReady] = useState(() => !ready || ready());
   useEffect(() => {
     if (shellReady) return;
@@ -543,7 +550,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     lastRead.current = { obstacles, text };
     const surfaces = rowSurfaces(root.current, rows);
     const corner = anchor.current ?? { x: viewport.width - 16, y: viewport.height - 16 };
-    const inputs = JSON.stringify([viewport, isCollapsed, corner, chosen.current, openAsked.current, callWords.current, outsideRows.current, unused.current, openedByHand.current, obstacles, text, surfaces]);
+    const inputs = JSON.stringify([viewport, block, isCollapsed, corner, chosen.current, openAsked.current, callWords.current, outsideRows.current, unused.current, openedByHand.current, obstacles, text, surfaces]);
     if (inputs === settledFor.current) return;
     settledFor.current = inputs;
     let next: Layout | null = null;
@@ -1187,7 +1194,6 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     settle(collapsed);
   };
 
-  const connected = state.phase !== "offline";
   const callHeld = connected || starting || !!state.resumable;
   useEffect(() => {
     if (callHeld || !openAsked.current) return;
@@ -1292,6 +1298,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     return () => { alive = false; clearInterval(timer); };
   }, [reading, adapter, following, waitingForReport, target, observe]);
   const phaseLabel = state.phase === "reconnecting" || state.connectionUnsteady ? companionErrorMessage("RECONNECT_PHASE", speechLocale) : starting && !connected ? t("voiceCompanion.phase.connecting") : t(`voiceCompanion.phase.${state.phase}`);
+  const phase = <span className="vc-phase" data-companion-phase aria-hidden><span className="vc-dot" />{state.phase === "reconnecting" || state.connectionUnsteady ? <span className="vc-sr">{phaseLabel}</span> : phaseLabel}</span>;
   const muteLabel = `${t(muted ? "voiceCompanion.unmute" : "voiceCompanion.mute")}${connected && micInUse?.label ? ` · ${t("voiceCompanion.micInUse", { name: micInUse.label })}` : ""}`;
   const failing = floaters.some((floater) => floater.kind === "notice" && floater.tone === "failure");
   const attention = stage === "awaiting-confirmation" || stage === "answered" || failing;
@@ -1492,13 +1499,21 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
           >
             <CompanionCharacter ref={character} size={CHARACTER} />
           </button>
-          <span className="vc-state" data-companion-phase aria-hidden><span className="vc-phase"><span className="vc-dot" />{state.phase === "reconnecting" || state.connectionUnsteady ? <span className="vc-sr">{phaseLabel}</span> : phaseLabel}</span>{adapter.mode === "simulated" ? <span className="vc-sim">{t("voiceCompanion.simulated")}</span> : null}{connected && micInUse?.label ? <span className="vc-mic" data-companion-mic title={micInUse.label}><Mic size={10} aria-hidden /><span className="vc-mic-name">{micInUse.label}</span></span> : null}</span>
+          <span className="vc-state">
+            {phase}
+            {connected && state.handsFree ? <span data-hands-free-badge="on">{t("voiceCompanion.handsFree")}</span> : null}
+            {connected && hands.error ? <span className="vc-hands-error" role="alert">{hands.error}</span> : null}
+            {adapter.mode === "simulated" ? <span className="vc-sim">{t("voiceCompanion.simulated")}</span> : null}{connected && micInUse?.label ? <span className="vc-mic" aria-hidden data-companion-mic title={micInUse.label}><Mic size={10} aria-hidden /><span className="vc-mic-name">{micInUse.label}</span></span> : null}</span>
           <div className="vc-controls">
             {connected || starting ? (
               <>
-                <button type="button" className="vc-btn" data-on={muted ? "" : undefined} aria-pressed={muted} disabled={!connected} aria-label={muteLabel} title={muteLabel} onClick={toggleMute}>
+                <button type="button" className="vc-btn" data-companion-mute data-on={muted ? "" : undefined} aria-pressed={muted} disabled={!connected} aria-label={muteLabel} title={muteLabel} onClick={toggleMute}>
                   {muted ? <MicOff size={15} aria-hidden /> : <Mic size={15} aria-hidden />}
                 </button>
+                {connected ? <button type="button" className="vc-btn" data-companion-hands-free
+                  aria-label={hands.label} title={hands.label} aria-pressed={state.handsFree} disabled={hands.pending} onClick={hands.toggle}>
+                  {hands.error ? <RotateCcw size={15} aria-hidden /> : <Headphones size={15} aria-hidden />}
+                </button> : null}
                 <button type="button" className="vc-btn" data-companion-end aria-label={t("voiceCompanion.end")} title={t("voiceCompanion.end")} onClick={end}><PhoneOff size={15} aria-hidden /></button>
               </>
             ) : (

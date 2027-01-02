@@ -1,3 +1,4 @@
+import { openVoiceMicrophone, type VoiceMicrophone } from "@/lib/audio/voiceDevices";
 import { OfficialVoiceCompanionAdapter } from "@/lib/voiceCompanion/liveAdapter";
 import type { CompanionEvent, Payload } from "@/lib/voiceCompanion/contract";
 import type { MediaCallbacks } from "@/lib/voiceCompanion/media";
@@ -6,6 +7,7 @@ import type { MediaCallbacks } from "@/lib/voiceCompanion/media";
 export function reconnectEvidence(locale: "en" | "uk") {
   let callbacks: MediaCallbacks;
   let starts = 0, opens = 0, muted = false, failing = false;
+  let modeChanges = 0;
   let release: (() => void) | null = null;
   const sounds: string[] = [];
   const sessions: Array<{ id: string; request: string; events: CompanionEvent[]; closed: string | null }> = [];
@@ -14,8 +16,16 @@ export function reconnectEvidence(locale: "en" | "uk") {
   const adapter = new OfficialVoiceCompanionAdapter({
     media: cb => {
       callbacks = cb;
-      return { open: async () => { opens++; return "offer"; }, restart: async cb => { callbacks = cb; return "offer"; },
-        answer: async () => {}, mute: value => { muted = value; }, interrupt() {}, close: async () => {} };
+      let microphone: VoiceMicrophone | undefined;
+      return { open: async () => {
+        if (new URLSearchParams(location.search).has("dev")) microphone = await openVoiceMicrophone({});
+        opens++;
+        return "offer";
+      }, restart: async cb => { callbacks = cb; return "offer"; },
+        answer: async () => {}, mute: value => { muted = value; }, interrupt() {}, close: async () => {
+          microphone?.stream.getTracks().forEach(track => track.stop());
+          microphone?.release();
+        } };
     },
     cues: { prepare() {}, connect() { sounds.push("connect"); }, disconnect() { sounds.push("disconnect"); }, timer() {},
       tick() { sounds.push("tick"); }, giveUp() { sounds.push("give-up"); }, dispose() {} },
@@ -42,6 +52,12 @@ export function reconnectEvidence(locale: "en" | "uk") {
         if (body.resume) await new Promise<void>(resolve => { release = resolve; });
         return Response.json({ sessionId: part.id, sdp: "answer" });
       }
+      if (body.action === "command" && body.command?.type === "hands-free") {
+        modeChanges++;
+        const part = sessions.find(row => row.id === body.sessionId);
+        if (!part || part.closed || failing) return Response.json({ code: "SESSION_CLOSED" }, { status: 409 });
+        event(part, { type: "hands-free.updated", enabled: body.command.enabled });
+      }
       if (body.action === "close") {
         const part = sessions.find(row => row.id === body.sessionId || row.request === body.requestId);
         if (part && !part.closed) { part.closed = body.reason ?? "operator"; event(part, { type: "session.closed", reason: body.reason ?? "operator" }); }
@@ -50,6 +66,7 @@ export function reconnectEvidence(locale: "en" | "uk") {
     }) as typeof fetch,
   });
   return { adapter, controls: {
+    modeChanges: () => modeChanges,
     blip() { callbacks.connection("disconnected"); },
     heal() { callbacks.connection("connected"); },
     drop() { callbacks.playback({ rms: 0.4, speaking: true, playedMs: 500 }); callbacks.lost("PROVIDER_ERROR", "ice-failed"); },

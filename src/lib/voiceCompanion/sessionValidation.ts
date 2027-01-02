@@ -9,6 +9,8 @@ export function sessionValid(key: string, session: unknown): boolean {
     || !Number.isSafeInteger(session.generation) || (session.generation as number) < 1 || !Number.isFinite(session.createdAt)
     || !Number.isSafeInteger(session.seq) || (session.seq as number) < 0 || !Array.isArray(session.inputs)
     || !Array.isArray(session.events) || session.events.length > 512 || !record(session.proposals)) return false;
+  if (session.handsFree !== undefined && typeof session.handsFree !== "boolean") return false;
+  if (session.briefAt !== undefined && !Number.isFinite(session.briefAt)) return false;
   if (session.authority !== undefined && session.authority !== "live-model") return false;
   if (session.backend !== undefined && session.backend !== "codex") return false;
   const window = (row: unknown) => row === null || (record(row) && typeof row.usedPercent === "number" && row.usedPercent >= 0 && row.usedPercent <= 100

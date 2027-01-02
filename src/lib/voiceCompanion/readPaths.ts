@@ -81,6 +81,22 @@ export function createCompanionBoardReadPaths(dependencies: { domain?: ViewerMcp
     } finally { closeSync(pinned.descriptor); }
   }));
   return {
+    brief: (project, since, now) => withViewerOperation("voice.hands-free-brief", async () => {
+      const signal = AbortSignal.timeout(3500);
+      const { operatorBoardRepresentation } = await import("@/app/api/files/operatorProjection");
+      const { readDoneRowsReadonly } = await import("@/lib/done/store");
+      const { briefFacts } = await import("./handsFree/brief");
+      const [board, fleet] = await Promise.all([
+        operatorBoardRepresentation(signal),
+        readsFor().agent_fleet({ project }, { signal, deadlineAt: Date.now() + 3500 }).catch(() => null),
+      ]);
+      signal.throwIfAborted();
+      const counts = fleet?.agents as Record<string, unknown> | undefined;
+      return briefFacts(project, since, now, board, readDoneRowsReadonly(),
+        counts && typeof counts.running === "number" && typeof counts.stalled === "number" && typeof counts.limitWait === "number"
+          ? { running: counts.running, stalled: counts.stalled,
+          limitWait: counts.limitWait, partial: !!fleet?.coverage } : undefined);
+    }),
     async seatMessages(project, args, redact) { return readSeat(project, (source, filename) => seatMessages(source, filename, args, redact)); },
     async seatActions(project, args, redact) {
       const retained: SeatActionRead = {};

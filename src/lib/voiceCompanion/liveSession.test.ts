@@ -1,5 +1,6 @@
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import { fixtureBoardReads } from "./boardReads.fixture";
+import { handsFreeCommands } from "./handsFree/commands.fixture";
 import { afterAll, afterEach, beforeEach, expect, jest, test, spyOn } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -1729,7 +1730,7 @@ test("the session record survives 800 fragments, keeps each segment once, and st
   expect(speech[0].data.fragments).toHaveLength(10);
   const tool = open.entries.find(entry => entry.kind === "tool")!;
   expect(tool.data.arguments).toContain("[redacted]");
-  expect(tool.data.result).toContain("PROJECT_REFUSED");
+  expect(tool.data.result).toContain("TASK_NOT_FOUND");
   expect(tool.data.status).toBe("failed");
   const read = open.entries.find(entry => entry.id === "tool-record-read")!;
   expect(read.data.status).toBe("done");
@@ -3968,6 +3969,115 @@ test("a concurrent policy denial stays sticky and fences the slower and next Voi
     plan.dispose();
     if (oldClient === undefined) delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID; else process.env.LLV_CHATGPT_PLAN_CLIENT_ID = oldClient;
   }
+});
+
+const MODE_ROWS = 16;
+for (let from = 0; from < handsFreeCommands.length; from += MODE_ROWS) test(`API hands-free requests distinguish commands from quotes across replies and silent delegations, from row ${from + 1}`, async () => {
+  const f = fixture("synthetic-credential", undefined, () => Date.UTC(2026, 10, 4, 12));
+  const s = await f.service.start({ project: "fixture", locale: "uk", sdp: "v=0" });
+  const rows = handsFreeCommands.slice(from, from + MODE_ROWS);
+  try {
+    await f.admission.setHandsFree(s.sessionId, !rows[0].enabled, "tap");
+    for (const [i, { prefix, reply, text, enabled, refused }] of rows.entries()) {
+      const at = i * 5000;
+      if (prefix && !reply) {
+        f.provider.responder = (_, index) => backendResponse(`resp_${index}`, [message("Go on.")]);
+        f.provider.replay(s.providerId, said(prefix, at), delegationCreated("prefix-" + i, at + 700));
+        await f.service.drain(s.sessionId);
+      }
+      f.provider.responder = calling(functionCall("mode-" + i, "hands_free", { enabled }));
+      f.provider.replay(s.providerId, ...(prefix && reply ? [said(prefix, at), said(reply, at + 700, "output")] : []),
+        said(text, at + 1500), delegationCreated("change-" + i, at + 2500));
+      await f.service.drain(s.sessionId);
+      const result = f.provider.requests.at(-1)!.input.find(row => row.type === "function_call_output");
+      const answer = JSON.parse(String(result?.output));
+      expect([text, answer.status, f.admission.session(s.sessionId).handsFree], prefix)
+        .toEqual([text, refused ? "refused" : "done", refused ? !enabled : enabled]);
+      if (refused) expect(answer.speech).toContain(enabled ? "«Без рук»" : "«Досить без рук»");
+    }
+  } finally { await f.service.close(s.sessionId); }
+});
+
+test("a quoted command is inert, hands-free crosses a dropped part, and off lasts only for this call", async () => {
+  const now = () => Date.UTC(2026, 10, 4, 12);
+  const f = fixture("synthetic-credential", undefined, now);
+  const start = { project: "fixture", locale: "en" as const, sdp: "v=0" };
+  let s = await f.service.start(start);
+  const ask = async (text: string, enabled: boolean, at: number) => {
+    f.provider.responder = calling(functionCall("mode-" + at, "hands_free", { enabled }));
+    f.provider.replay(s.providerId, said(text, at), delegationCreated("change-" + at, at + 600));
+    await f.service.drain(s.sessionId);
+  };
+  const enabled = () => new CompanionStorage(now).read().sessions[s.sessionId].handsFree;
+  try {
+    expect(enabled()).toBe(false);
+    await ask("If I say hands-free…", true, 0);
+    expect(enabled()).toBe(false);
+    await ask("Hands-free", true, 5000);
+    expect(enabled()).toBe(true);
+    f.provider.disconnect(s.providerId);
+    await f.service.drain(s.sessionId);
+    await f.service.close(s.sessionId);
+    s = await f.service.start({ ...start, resume: s.sessionId });
+    expect(enabled()).toBe(true);
+    expect(f.admission.events(s.sessionId, 0)).toContainEqual(expect.objectContaining({ type: "session.ready", handsFree: true }));
+    f.storage.updateSettings({ startHandsFree: true });
+    await ask("Hands-free off", false, 10000);
+    expect(enabled()).toBe(false);
+    await f.service.close(s.sessionId);
+    s = await f.service.start(start);
+    expect(enabled()).toBe(true);
+    expect(f.sends()).toBe(0);
+  } finally { await f.service.close(s.sessionId); }
+});
+
+for (const locale of ["en", "uk"] as const) test(`one hands-free brief round, ordered and bounded in ${locale}`, async () => {
+  const f = fixture("synthetic-credential", undefined, () => Date.UTC(2026, 10, 4, 12));
+  const read = spyOn(f.reads, "brief").mockResolvedValue({
+    titles: ["#2800 task_abcdef deadbeef pipeline-123 Review layout " + "Перевірка ".repeat(50), "Next"],
+    landed: 2, failed: 1, shipped: 3, lanes: 5, agents: { running: 9, limitWait: 2, stalled: 1, partial: true },
+  });
+  const s = await f.service.start({ project: "fixture", locale, sdp: "v=0" });
+  try {
+    f.provider.responder = (request, index) => {
+      const result = request.input.find(item => item.type === "function_call_output");
+      return backendResponse("brief-" + index, [result ? message(JSON.parse(String(result.output)).speech)
+        : functionCall("overview", "hands_free_brief", { cursor: null })]);
+    };
+    f.provider.replay(s.providerId, said(locale === "uk" ? "Що там?" : "What's going on?", 0), delegationCreated("brief", 600));
+    await f.service.drain(s.sessionId);
+    const outputs = f.provider.requests.at(-1)!.input.filter(row => row.type === "function_call_output");
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(outputs).toHaveLength(1);
+    const raw = String(outputs[0].output);
+    const { speech } = JSON.parse(raw);
+    expect(speech).toMatch(locale === "uk" ? /^Чекають на вас: 2 — Review layout.*запитів.*Злито.*ліній.*агентів.*ліміту.*зупинились.*\?$/ : /^Needs you: 2 — Review layout.*requests.*Merged.*lanes.*agents.*limit waits.*stalled.*\?$/);
+    expect(speech).not.toMatch(/2800|task_|deadbeef|pipeline|Next/);
+    expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(500);
+    expect(spoken(f).at(-1)?.content).toBe(speech);
+    console.log("brief measurement", locale, outputs.length, Buffer.byteLength(speech), Buffer.byteLength(raw));
+  } finally { await f.service.close(s.sessionId); }
+});
+
+test("the backend can recover from a PR used as a task handle in the same delegation", async () => {
+  const f = fixture("synthetic-credential", undefined, () => Date.UTC(2026, 10, 4, 12));
+  const s = await f.service.start({ project: "fixture", locale: "en", sdp: "v=0" });
+  try {
+    f.provider.responder = (request, index) => {
+      const result = request.input.filter(row => row.type === "function_call_output").at(-1);
+      const output = result && JSON.parse(String(result.output));
+      const next = !output ? functionCall("lookup", "get_task", { taskId: "2800" })
+        : output.code === "TASK_NOT_FOUND" ? functionCall("search", "list_tasks", { query: "Review the plan" })
+        : output.rows ? functionCall("detail", "get_task", { taskId: output.rows[0].handle })
+        : message(output.item.state);
+      return backendResponse("card-" + index, [next]);
+    };
+    f.provider.replay(s.providerId, said("Read the Review the plan card for PR 2800", 0), delegationCreated("card", 600));
+    await f.service.drain(s.sessionId);
+    expect(f.provider.requests).toHaveLength(4);
+    expect(spoken(f).at(-1)?.content).toBe("inbox");
+    expect(f.sends()).toBe(0);
+  } finally { await f.service.close(s.sessionId); }
 });
 
 for (const backend of ["api", "codex"] as const) for (const count of [65, 320]) {

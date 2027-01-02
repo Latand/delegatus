@@ -24,6 +24,23 @@ test("agent_fleet speaks compact counts for its project and fences targeted deta
   expect(calls).toHaveLength(1);
 });
 
+test("a card moved after the ownership check yields the same hint as a missing card", async () => {
+  let calls = 0;
+  const reads = new CompanionBoardReads({
+    resolveProject: () => "fixture", recipient: () => null,
+    projectFor: async (_, id) => id === "missing" ? null : id === "foreign" ? "other" : "fixture",
+    call: async () => { calls++; return { task: { id: "moving", project: "other", text: "Private title" } }; },
+    review: () => { throw new Error("unused"); }, frame: async () => { throw new Error("unused"); },
+  });
+  const read = (taskId: string) => reads.call("fixture", "get_task", { taskId });
+  const miss = await read("missing");
+  expect(miss).toMatchObject({ status: "refused", code: "TASK_NOT_FOUND" });
+  expect(await read("foreign")).toEqual(miss);
+  expect(calls).toBe(0);
+  expect(await read("moving")).toEqual(miss);
+  expect(calls).toBe(1);
+});
+
 test("active credentials are masked before a speech projection can cut their fragments", async () => {
   const key = `fixture-private-${"Q7vLm2Xr9TbW4nZc8KpY3dHs6FgJ1aE5".repeat(5)}`;
   const pieces = key.match(/.{1,6}/g)!.join(" ");
@@ -76,7 +93,7 @@ test("every speech read tool stays on its board, bounds output, and refuses the 
   }
   await expect(reads.call("project-a", "create_task", withTaskDue({}))).rejects.toThrow("TOOL_NOT_ALLOWED");
   await expect(reads.call("project-a", "list_tasks", { project: "project-b" })).rejects.toThrow("PROJECT_REFUSED");
-  await expect(reads.call("project-a", "get_task", { taskId: "task-b" })).rejects.toThrow("PROJECT_REFUSED");
+  expect(await reads.call("project-a", "get_task", { taskId: "task-b" })).toEqual(await reads.call("project-a", "get_task", { taskId: "missing-card" }));
   await expect(reads.call("project-a", "conversation_messages", { conversationId: "conversation_b" })).rejects.toThrow("PROJECT_REFUSED");
 });
 
@@ -105,7 +122,7 @@ test("no read field carries a machine path to the model, the card or speech, and
   expect(task.item).toMatchObject({ hold: expect.stringContaining("Hold see [path]"), steps: [{ text: expect.stringContaining("Step see [path]") }] });
   expect(task.speech).toContain("src/lib/x.ts");
   expect(task.speech).toContain("https://example.test/a/b");
-  await expect(reads.call("project-b", "get_task", { taskId: "task-a" })).rejects.toThrow("PROJECT_REFUSED");
+  expect(await reads.call("project-b", "get_task", { taskId: "task-a" })).toEqual(await reads.call("project-b", "get_task", { taskId: "missing-card" }));
 });
 
 test("an absolute path whose first segment is a number is a machine path in every read", async () => {
@@ -127,6 +144,49 @@ test("an absolute path whose first segment is a number is a machine path in ever
   const task = await reads.call("project-a", "get_task", { taskId: "task-a" });
   expect(task.item).toMatchObject({ note: expect.stringContaining("Note read [path] then"), hold: expect.stringContaining("Hold read [path] then") });
   expect(task.speech).not.toContain("12345");
+});
+
+test("the hands-free brief preserves quoted and hyphenated title words without reading identifiers", async () => {
+  const { speakBrief } = await import("./handsFree/brief");
+  for (const [locale, title, expected] of [
+    ["en", "Turn off auto-merge for hot-fix lanes", "Turn off auto-merge for hot-fix lanes"],
+    ["uk", 'Вибрати "веб-застосунок" чи бот-помічник', "Вибрати веб-застосунок чи бот-помічник"],
+    ["en", "Hands-free voice: choose the 'badge'", "Hands-free voice choose the badge"],
+  ] as const) {
+    const raw = '#2800 task_private pipeline-123 8aeea34 "deadbeef" rev-deadbeef @handle src/file ' + title;
+    const facts = { titles: [raw, raw], landed: 1, failed: 2, shipped: 3, lanes: 4 };
+    const first = speakBrief(facts, [], locale);
+    const more = speakBrief(facts, [], locale, [], first.nextCursor);
+    expect(first.speech).toContain(` — ${expected},`);
+    expect(more.speech).toBe(expected);
+    for (const answer of [first, more]) expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(500);
+  }
+});
+
+test("the brief follows the panel, bounds title words and counts only recent project outcomes", async () => {
+  const { briefFacts, speakBrief } = await import("./handsFree/brief");
+  const { prototypeTask } = await import("./prototypeRead.fixture");
+  const now = Date.UTC(2026, 10, 4, 12);
+  const at = new Date(now).toISOString();
+  const task = prototypeTask();
+  task.text = "Review layout #2800 task_private 8aeea34";
+  const landed = { key: "merged", kind: "pr", project: "fixture", at, createdAt: at, title: "", look: "technical",
+    icon: null, frame: null, frameCheckedAt: null, acknowledgedAt: null, acknowledgedBy: null, refs: {} } as const;
+  const facts = briefFacts("fixture", now - 60_000, now, {
+    files: [], pipelines: [], tasks: [task],
+    secretRequestNotices: ["other", "fixture"].map(project => ({ id: project, project, createdAt: now, expiresAt: now + 60_000, target: "hidden" })),
+  }, [landed, { ...landed, project: "other" }, { ...landed, at: new Date(now - 60_000).toISOString() },
+    { ...landed, kind: "deploy", project: null, look: "incident", refs: { phase: "failed" } },
+    { ...landed, kind: "deploy", project: null, look: "deploy", refs: { phase: "succeeded" } }]);
+  expect(facts).toMatchObject({ landed: 1, failed: 1, shipped: 1 });
+  expect(facts.titles).toHaveLength(2);
+  const answer = speakBrief(facts, [2, 15, 8], "en");
+  expect(answer.speech).toContain("requests waiting: 3, oldest 15 min");
+  expect(answer.nextCursor).toBe(1);
+  const more = speakBrief(facts, [], "en", [], answer.nextCursor);
+  expect([answer.speech, more.speech].join(" ")).toContain("Review layout");
+  expect([answer.speech, more.speech].join(" ")).toContain("Secret request");
+  expect(JSON.stringify([answer, more])).not.toMatch(/hidden|2800|private|8aeea34/);
 });
 
 test("directory pages seek by folded label and handle across inserts, deletes and view changes", async () => {

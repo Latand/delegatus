@@ -92,6 +92,7 @@ export interface CompanionState {
   usage: CompanionUsage | null;
   orchestratorReports: readonly OrchestratorReport[];
   closure: { reason: Extract<CompanionEvent, { type: "session.closed" }>["reason"]; incomplete: boolean } | null;
+  handsFree: boolean;
   mode: CompanionMode | null;
   generation: number;
   phase: CompanionPhase;
@@ -131,7 +132,7 @@ const ID_LIMIT = 200;
 
 export const INITIAL_COMPANION_STATE: CompanionState = {
   usage: null, orchestratorReports: [], closure: null,
-  mode: null, generation: 0, phase: "offline", connectionUnsteady: false, mouth: 0, playedMs: 0, revision: 0, lines: [], calls: [], delegation: null,
+  handsFree: false, mode: null, generation: 0, phase: "offline", connectionUnsteady: false, mouth: 0, playedMs: 0, revision: 0, lines: [], calls: [], delegation: null,
   playing: null, error: null, errorResetsAt: null, seen: new Set(), levelSeq: -1, reports: new Set(), deliveryCards: [], resumable: null, reconnected: false,
 };
 
@@ -295,13 +296,15 @@ function reduceCurrent(state: CompanionState, event: CompanionEvent): CompanionS
     ({ ...base, ...change, seen: new Set(base.seen).add(event.eventId), revision });
 
   switch (event.type) {
+    case "hands-free.updated":
+      return typeof event.enabled === "boolean" ? next({ handsFree: event.enabled }) : base;
     case "session.ready":
-      return next({ mode: event.mode, phase: "idle", connectionUnsteady: false, error: null, errorResetsAt: null, closure: null });
+      return next({ mode: event.mode, handsFree: event.handsFree === true, phase: "idle", connectionUnsteady: false, error: null, errorResetsAt: null, closure: null });
     case "session.closed": {
       const lines = base.playing ? cut(base.lines, base.playing.itemId, base.playedMs, revision) : base.lines;
       const delegation = base.delegation && ["proposed", "awaiting-confirmation"].includes(base.delegation.stage)
         ? { ...base.delegation, stage: "cancelled" as const, refusal: "session_closed" } : base.delegation;
-      return next({ phase: "offline", connectionUnsteady: false, playing: null, mouth: 0, lines, closure: { reason: event.reason, incomplete: event.incomplete ?? false },
+      return next({ phase: "offline", handsFree: false, connectionUnsteady: false, playing: null, mouth: 0, lines, closure: { reason: event.reason, incomplete: event.incomplete ?? false },
         delegation,
         error: ["operator", "tool"].includes(event.reason) ? null : event.reason === "cap" ? "CAP_REACHED" : event.reason === "limit" ? "CODEX_LIMIT_ENDED"
           : event.reason === "content" ? "CONTENT_BLOCKED" : base.error ?? "CONNECTION_LOST",

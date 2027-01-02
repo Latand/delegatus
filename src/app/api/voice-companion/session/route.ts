@@ -75,6 +75,8 @@ export async function POST(req: NextRequest) {
         if (!id(command.episodeId) || !durationValid(command.ms) || !Number.isSafeInteger(command.failures) || command.failures < 1) throw new Error("INVALID_REQUEST");
       } else if (command.type === "cut") {
         if (!id(command.cutId) || !resumeCursorValid(command.cursor)) throw new Error("INVALID_REQUEST");
+      } else if (command.type === "hands-free") {
+        if (typeof command.enabled !== "boolean") throw new Error("INVALID_REQUEST");
       } else if (command.type === "mute") { if (typeof command.muted !== "boolean") throw new Error("INVALID_REQUEST"); }
       else if (command.type === "interrupt") { if (!id(command.responseId) || (command.cutId !== undefined && !id(command.cutId))) throw new Error("INVALID_REQUEST"); }
       else throw new Error("INVALID_REQUEST");

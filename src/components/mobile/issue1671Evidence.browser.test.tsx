@@ -247,7 +247,7 @@ describe("voice timers", () => {
           await row.scrollIntoViewIfNeeded();
           await page.waitForTimeout(200);
           const setting = await page.evaluate(whole, "[data-timer-telegram]");
-          const control = await page.locator("[data-timer-telegram] input[role=switch]").boundingBox();
+          const control = await row.getByRole("switch").boundingBox();
           await page.screenshot({ path: path.join(out, `${prefix}-setting.png`) });
           readings.push({ size: size.width, lang, scheme, screen, hosts, toasts, floating, toast, setting, control });
           if (hosts !== 1 || toasts !== 1) failures.push(`${prefix}: ${hosts} hosts, ${toasts} toasts`);
@@ -13928,7 +13928,7 @@ describe("phone voice head", () => {
       words: (bubbleNode ?? saidNode)?.textContent ?? null,
       dot: rect(document.querySelector("[data-phone-voice-dot]"))?.width ?? null,
       headLook: headNode ? { border: getComputedStyle(headNode).borderTopStyle, character: getComputedStyle(headNode.querySelector(".vc-char")!).opacity } : null,
-      popRows: [...document.querySelectorAll<HTMLElement>("[data-phone-voice-pop] [role=menuitem], [data-phone-voice-sheet] :is([data-phone-voice-mute], [data-phone-voice-end], [data-phone-voice-resume], [data-phone-voice-talk], [data-phone-voice-settings], [data-phone-voice-transcript], [data-phone-voice-hide])")].map((row) => {
+      popRows: [...document.querySelectorAll<HTMLElement>("[data-phone-voice-pop] [role=menuitem], [data-phone-voice-sheet] :is([data-phone-voice-mute], [data-phone-voice-end], [data-phone-voice-resume], [data-phone-voice-talk], [data-phone-voice-settings], [data-phone-voice-transcript], [data-phone-voice-hands-free], [data-phone-voice-hide])")].map((row) => {
         const r = row.getBoundingClientRect(); const label = document.createRange(); label.selectNodeContents(row);
         return { key: [...row.attributes].find((a) => a.name.startsWith("data-phone-voice-"))?.name.replace("data-phone-voice-", "") ?? null, height: Math.round(r.height), text: row.textContent, cut: label.getBoundingClientRect().right > r.right + 0.5 };
       }),
@@ -14111,7 +14111,7 @@ describe("phone voice head", () => {
               await tapAt(HEAD);
               await page.waitForSelector("[data-phone-voice-sheet] [data-phone-voice-end]", { timeout: 5_000 });
               const menu = await shot("menu");
-              if (menu.popRows.map((row) => row.key).join() !== "mute,end,hide") fail("menu", `the rows in a call are ${JSON.stringify(menu.popRows.map((row) => row.key))}`);
+              if (menu.popRows.map((row) => row.key).join() !== "mute,end,hands-free,hide") fail("menu", `the rows in a call are ${JSON.stringify(menu.popRows.map((row) => row.key))}`);
               if (menu.popRows.some((row) => row.height < 44 || row.cut)) fail("menu", `a row is under 44 px or cut: ${JSON.stringify(menu.popRows)}`);
               if (!/\d+:\d\d/u.test(menu.status ?? "")) fail("menu", `the status line has no clock: ${menu.status}`);
               await tapVoiceHead(page);
@@ -14187,7 +14187,7 @@ describe("phone voice head", () => {
               if (mic.text !== translate(lang, "voiceCompanion.micInUse", { name: "Microphone Array (Realtek(R) Audio)" })) fail("mic-line", `the line reads ${JSON.stringify(mic.text)}`);
               if (!mic.inPop || !mic.textInPop) fail("mic-line", `the line leaves the popover: ${JSON.stringify(mic)}`);
               if (mic.cut) fail("mic-line", `the line is cut by its box without room (${mic.popWidth}px popover)`);
-              if (line.popRows.map((row) => row.key).join() !== "mute,end,settings,hide") fail("mic-line", `the rows are ${JSON.stringify(line.popRows.map((row) => row.key))}`);
+              if (line.popRows.map((row) => row.key).join() !== "mute,end,settings,hands-free,hide") fail("mic-line", `the rows are ${JSON.stringify(line.popRows.map((row) => row.key))}`);
               if (line.popRows.some((row) => row.height < 44 || row.cut)) fail("mic-line", `a row is under 44 px or cut: ${JSON.stringify(line.popRows)}`);
               await headRow("end");
               await pause(page, 400);
