@@ -89,6 +89,7 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
   if (typeof raw.fingerprint !== "string" || !raw.fingerprint) return null;
   if (typeof raw.eventsThrough !== "number" || !Number.isInteger(raw.eventsThrough) || raw.eventsThrough < 0) return null;
   return {
+    ...(Number.isSafeInteger(raw.shadowObservation) ? { shadowObservation: Number(raw.shadowObservation) } : {}),
     ...(raw.urgentLegatus && typeof raw.urgentLegatus === "object"
       && "project" in raw.urgentLegatus && typeof raw.urgentLegatus.project === "string"
       && "conversationId" in raw.urgentLegatus && typeof raw.urgentLegatus.conversationId === "string"
@@ -376,6 +377,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
         covers: conversationIds((raw.catchUpProgress as Record<string, unknown>).covers),
         ...(typeof (raw.catchUpProgress as Record<string, unknown>).after === "string" ? { after: String((raw.catchUpProgress as Record<string, unknown>).after) } : {}) } } : {}),
     ...(Array.isArray(raw.itemsShown) ? { itemsShown: conversationIds(raw.itemsShown) } : {}),
+    ...(Number.isSafeInteger(raw.shadowLanded) ? { shadowLanded: Number(raw.shadowLanded) } : {}),
     lastWakeAt: isoOrNull(raw.lastWakeAt),
     ...(lastTaskWakeAt ? { lastTaskWakeAt } : {}),
     lastWakeReasons: (Array.isArray(raw.lastWakeReasons) ? raw.lastWakeReasons : [])
@@ -518,6 +520,7 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
     ...(row.memoryProblemCreditOwed ? { memoryProblemCreditOwed: row.memoryProblemCreditOwed } : {}),
     eventsThrough: row.eventsThrough,
     localFinishedLaneCursor: row.localFinishedLaneCursor ?? null,
+    ...(row.shadowLanded ? { shadowLanded: row.shadowLanded } : {}),
     lastWakeAt: row.lastWakeAt,
     ...(row.lastTaskWakeAt ? { lastTaskWakeAt: row.lastTaskWakeAt } : {}),
     ...(row.formPageAfter ? { formPageAfter: row.formPageAfter } : {}),

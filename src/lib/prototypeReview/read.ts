@@ -28,9 +28,9 @@ export function resolvedPrototypeSummary(task: BoardTask, index: ReadonlyMap<str
     ...(record?.kind === "prototype" && record.taskId === task.id ? { waitingDismissal: { at: record.at, by: record.by } } : {}) };
 }
 
-export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonly T[], index: ReadonlyMap<string, AttentionDismissalV1> = prototypeDismissals(), now = Date.now()): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica" | "prototypeReviewEvictions" | "prototypeReviewHistoryTruncated"> & { prototypeReview?: PrototypeReviewSummary }> {
+export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonly T[], index: ReadonlyMap<string, AttentionDismissalV1> = prototypeDismissals(), now = Date.now()): Array<Omit<T, "fieldEdits" | "prototypeReviews" | "prototypeReviewReplica" | "prototypeReviewEvictions" | "prototypeReviewHistoryTruncated"> & { prototypeReview?: PrototypeReviewSummary }> {
   const context = tasks.some(task => task.machine) ? linkedContext() : null;
-  return tasks.map(({ prototypeReviews, prototypeReviewReplica, prototypeReviewEvictions: _evictions,
+  return tasks.map(({ fieldEdits: _fieldEdits, prototypeReviews, prototypeReviewReplica, prototypeReviewEvictions: _evictions,
     prototypeReviewHistoryTruncated: _historyTruncated, ...task }) => {
     if (context && task.machine) task.runsHere = runsHere(task, context);
     const prototypeReview = resolvedPrototypeSummary({ ...task, prototypeReviews, prototypeReviewReplica }, index, now);
@@ -40,9 +40,10 @@ export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonl
 /** What a caller that names itself with a capability gets on a shared board
     read: the task, and nothing of its review. The board has no project fence,
     so an agent reads a review only through the project-scoped review tool. */
-export function withoutPrototypeReviews<T extends BoardTask>(tasks: readonly T[]): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica" | "prototypeReview" | "prototypeReviewEvictions" | "prototypeReviewHistoryTruncated">> {
+export function withoutPrototypeReviews<T extends BoardTask>(tasks: readonly T[]): Array<Omit<T, "fieldEdits" | "prototypeReviews" | "prototypeReviewReplica" | "prototypeReview" | "prototypeReviewEvictions" | "prototypeReviewHistoryTruncated">> {
   return tasks.map(held => {
     const task = { ...held };
+    delete task.fieldEdits;
     delete task.prototypeReviews; delete task.prototypeReviewReplica; delete task.prototypeReview;
     delete task.prototypeReviewEvictions; delete task.prototypeReviewHistoryTruncated;
     return task;
