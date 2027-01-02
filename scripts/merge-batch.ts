@@ -365,6 +365,12 @@ export function verifyBatchIdentity(cwd: string, env: NodeJS.ProcessEnv = proces
   }
 }
 
+/** A closing keyword and the issue it names, in every form GitHub acts on. */
+const CLOSING_REFERENCE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+((?:https:\/\/github\.com\/)?(?:([\w.-]+\/[\w.-]+)(?:#|\/issues\/)|#|GH-)([1-9]\d*))\b/gi;
+
+/** GitHub also closes issues from commit messages on main. A commit is fixed
+ * when the batch is built, so only the batch PR body, which follows its
+ * members until the merge, carries closing references. */
 export function batchMessage(number: number, title: string, body: string, authors: Credit[]): string {
   const trailers = new Set<string>();
   for (const author of authors) {
@@ -384,7 +390,8 @@ export function batchMessage(number: number, title: string, body: string, author
   if (/\r|\n/.test(title) || /^Co-Authored-By:/im.test(body)) throw new Error("Invalid PR summary or attribution");
   const source = body.trim().split(/\n\s*\n/)[0]!;
   const summary = (publicationLanguageHints("body", source).length ? publicationSummary(source) : source).slice(0, 600);
-  return [`${publicationTitle(title, body)} (#${number})`, ...(summary ? [summary] : []), ...(trailers.size ? [[...trailers].sort().join("\n")] : [])].join("\n\n") + "\n";
+  const mention = (text: string) => text.replace(CLOSING_REFERENCE, "refs $1");
+  return [`${mention(publicationTitle(title, body))} (#${number})`, ...(summary ? [mention(summary)] : []), ...(trailers.size ? [[...trailers].sort().join("\n")] : [])].join("\n\n") + "\n";
 }
 
 type BatchCommit = { number: number; commit: string; paths: string[] };
@@ -508,7 +515,8 @@ export function patchId(cwd: string, base: string, head: string): string {
 type PrView = {
   number: number; title: string; body: string; state: string; isDraft: boolean;
   baseRefName: string; headRefOid: string; headRefName: string;
-  closingIssuesReferences: { number: number }[];
+  /** `repository` is absent only in run state saved before it was recorded. */
+  closingIssuesReferences: { repository?: string; number: number }[];
   headRepository: { name: string } | null;
   reviewDecision?: string | null;
 };
@@ -655,12 +663,19 @@ function batchReference(repository: string, url: string) {
 }
 
 const PR_FIELDS = "number,title,body,state,isDraft,baseRefName,headRefOid,headRefName,headRepository,reviewDecision";
-const BATCH_FIELDS = "number,url,state,baseRefName,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit,reviewDecision";
+
+/** The lines of a batch PR body GitHub could close an issue from. */
+function closingLines(body: string | undefined): string {
+  return (body ?? "").split(/\r?\n/).map(line => line.trim())
+    .filter(line => /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b/i.test(line)).join("\n");
+}
+
+const BATCH_FIELDS = "number,url,body,state,baseRefName,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit,reviewDecision";
 
 type LandingPull = Pick<PrView, "number" | "state" | "baseRefName" | "headRefName" | "headRefOid" | "isDraft">;
 type LandingSnapshot = {
   main: string;
-  batch: LandingPull & { mergeCommit: { oid: string } | null };
+  batch: LandingPull & { body?: string; mergeCommit: { oid: string } | null };
   members: { reviewed: BatchRow; current: LandingPull }[];
 };
 
@@ -913,22 +928,29 @@ export class MergeBatch {
   private async view(number: number): Promise<PrView> {
     const view = JSON.parse(await this.gh(["pr", "view", String(number), "--json", PR_FIELDS])) as PrView;
     if (view.number !== number || !/^[a-f0-9]{40}$/.test(view.headRefOid)) throw new Error("Invalid PR response");
+    view.closingIssuesReferences = await this.closingReferences(number);
+    return view;
+  }
+
+  private async closingReferences(number: number): Promise<PrView["closingIssuesReferences"]> {
     // gh 2.45 does not expose this field through `pr view --json`. GraphQL
     // pagination preserves all references, including members closing >100 issues.
     const references = await this.gh(["api", "graphql", "--paginate",
       "-F", "owner={owner}", "-F", "name={repo}", "-F", `number=${number}`,
-      "-f", "query=query($owner:String!,$name:String!,$number:Int!,$endCursor:String) { repository(owner:$owner,name:$name) { pullRequest(number:$number) { closingIssuesReferences(first:100,after:$endCursor) { nodes { number } pageInfo { hasNextPage endCursor } } } } }",
-      "--jq", ".data.repository.pullRequest.closingIssuesReferences.nodes[].number"]);
-    view.closingIssuesReferences = references.trim() ? references.trim().split(/\s+/).map(value => {
-      const issue = Number(value);
-      if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(issue)) throw new Error("Invalid closing issue response");
-      return { number: issue };
+      "-f", "query=query($owner:String!,$name:String!,$number:Int!,$endCursor:String) { repository(owner:$owner,name:$name) { pullRequest(number:$number) { closingIssuesReferences(first:100,after:$endCursor) { nodes { number repository { nameWithOwner } } pageInfo { hasNextPage endCursor } } } } }",
+      "--jq", '.data.repository.pullRequest.closingIssuesReferences.nodes[] | .repository.nameWithOwner + "#" + (.number | tostring)']);
+    return references.trim() ? references.trim().split(/\s+/).map(value => {
+      const match = /^([\w.-]+\/[\w.-]+)#([1-9]\d*)$/.exec(value);
+      const issue = Number(match?.[2]);
+      if (!match || !Number.isSafeInteger(issue)) throw new Error("Invalid closing issue response");
+      return { repository: match[1]!, number: issue };
     }) : [];
-    return view;
   }
 
   private async unchanged(row: BatchRow): Promise<boolean> {
     const view = await this.view(row.number);
+    // An edited PR body changes what the member closes without moving its head.
+    row.view.closingIssuesReferences = view.closingIssuesReferences;
     return view.state === "OPEN" && !view.isDraft && view.baseRefName === "main"
       && view.headRefOid === row.head && view.headRefName === row.view.headRefName;
   }
@@ -1844,13 +1866,31 @@ export class MergeBatch {
     }
   }
 
-  private body(state: RunState): string {
+  /** A bare number names an issue of the batch PR's own repository, so any
+   * other repository stays in the reference. */
+  private body(state: RunState, repository: string): string {
     const rows = state.rows.filter((row) => row.status === "clean");
-    const issues = [...new Set(rows.flatMap((row) => row.view.closingIssuesReferences.map((issue) => issue.number)))];
+    const issues = [...new Set(rows.flatMap((row) => row.view.closingIssuesReferences.map((issue) => {
+      if (!issue.repository) throw new Error(`Closing issue #${issue.number} has no recorded repository`);
+      const issueRepository = issue.repository.toLowerCase();
+      return issueRepository === repository.toLowerCase() ? `#${issue.number}` : `${issueRepository}#${issue.number}`;
+    })))];
     return ["Reviewed patches, one commit per pull request.", ...rows.map((row) => `- #${row.number} at ${row.head}`),
-      "", ...issues.map((number) => `Closes #${number}`),
+      "", ...issues.map((issue) => `Closes ${issue}`),
       ...testDecisionReport(state.testInventories?.flatMap(inventory => inventory.decisions) ?? state.gated?.decisions ?? [], state.attributionLog),
       ...hostedAttributionReport(state)].join("\n");
+  }
+
+  /** A batch built before commit messages dropped closing keywords can still
+   * carry one its member no longer has. */
+  private assertCommitReferences(state: RunState, repository: string): void {
+    const allowed = new Set(state.rows.filter(row => row.status === "clean").flatMap(row =>
+      row.view.closingIssuesReferences.map(issue => `${issue.repository}#${issue.number}`.toLowerCase())));
+    const messages = git(state.work, ["log", "--format=%B", `${state.base}..${state.tip}`]);
+    for (const [, , named, number] of messages.matchAll(CLOSING_REFERENCE)) {
+      const issue = `${named ?? repository}#${number}`.toLowerCase();
+      if (!allowed.has(issue)) throw new Error(`A batch commit closes ${issue}, which no member closes now. Build a fresh batch; nothing merged.`);
+    }
   }
 
   private async trustedPrivacy(state: RunState, args: string[], candidate = state.work, base = state.base, publication = false): Promise<CommandResult> {
@@ -1903,7 +1943,8 @@ export class MergeBatch {
     this.requireGate(state);
     const title = mergeBatchTitle(state.rows.filter((row) => row.status === "clean").map((row) => row.number));
     const bodyFile = join(dirname(this.stateFile), "merge-batch-body.md");
-    writeFileSync(bodyFile, this.body(state), { mode: 0o600 });
+    const body = this.body(state, repository);
+    writeFileSync(bodyFile, body, { mode: 0o600 });
     // Recheck the exact candidate and public body with the pinned main scanner
     // immediately before any push or PR edit.
     const candidatePrivacy = await this.trustedPrivacy(state, ["--check-commits", "--require-known-values"], state.work, state.base, true);
@@ -1911,29 +1952,31 @@ export class MergeBatch {
     const bodyPrivacy = await this.trustedPrivacy(state, ["--require-known-values", "--paths", bodyFile], state.work, state.base, true);
     if (bodyPrivacy.code) throw new Error(`Batch PR body failed the publication gate: ${redactBounded(bodyPrivacy.output, 4_000)}\nReturn the finding to its pull request, then build a fresh batch.`);
     await this.assertMachineForgePrincipal(repository);
-    if (await this.refresh(state)) return false;
+    if (await this.refresh(state) || this.body(state, repository) !== body) return false;
     this.assertCandidate(state);
     await this.checkSelected(state, repository);
     this.assertReleased(state, repository);
     this.requireGate(state);
     this.assertTip(state);
     const recovering = !!state.published && !state.batch;
-    const push = ["push", ...(state.published ? [`--force-with-lease=refs/heads/${state.branch}:${state.published}`] : []),
-      "origin", `${state.tip}:refs/heads/${state.branch}`];
-    // Main's trusted scanner has already checked the exact candidate and body.
-    try { git(state.work, push, undefined, { ...process.env, LLV_SKIP_HOOKS: "1" }); }
-    catch (error) {
-      // Main or a member can move between the refresh above and the push. The
-      // stage guard then stops it, and the rebuilt tip is pushed instead.
-      if (await this.refresh(state)) return false;
-      throw error;
+    if (state.published !== state.tip || !state.batch) {
+      const push = ["push", ...(state.published ? [`--force-with-lease=refs/heads/${state.branch}:${state.published}`] : []),
+        "origin", `${state.tip}:refs/heads/${state.branch}`];
+      // Main's trusted scanner has already checked the exact candidate and body.
+      try { git(state.work, push, undefined, { ...process.env, LLV_SKIP_HOOKS: "1" }); }
+      catch (error) {
+        // Main or a member can move between the refresh above and the push. The
+        // stage guard then stops it, and the rebuilt tip is pushed instead.
+        if (await this.refresh(state)) return false;
+        throw error;
+      }
+      state.published = state.tip;
+      this.save(state);
+      // Before the batch PR's own runs queue, free the runners its members hold.
+      await this.cancelLaneRuns(state, repository);
+      await this.assertMachineForgePrincipal(repository);
+      if (await this.refresh(state) || this.body(state, repository) !== body) return false;
     }
-    state.published = state.tip;
-    this.save(state);
-    // Before the batch PR's own runs queue, free the runners its members hold.
-    await this.cancelLaneRuns(state, repository);
-    await this.assertMachineForgePrincipal(repository);
-    if (await this.refresh(state)) return false;
     this.assertCandidate(state);
     // A previous create may have succeeded before its response was saved.
     if (recovering) state.batch = await this.existingBatch(state, repository);
@@ -2111,7 +2154,7 @@ export class MergeBatch {
     const members = clean.map(row => `p${row.number}: pullRequest(number:${row.number}) { ${fields} }`);
     const query = `query LandingSnapshot($owner:String!,$name:String!) { repository(owner:$owner,name:$name) {
       main: ref(qualifiedName:"refs/heads/main") { target { oid } }
-      batch: pullRequest(number:${state.batch!.number}) { ${fields} mergeCommit { oid } }
+      batch: pullRequest(number:${state.batch!.number}) { ${fields} body mergeCommit { oid } }
       ${members.join("\n")} } }`;
     const response = JSON.parse(await this.gh(["api", "graphql", "--hostname", "github.com", "-f", `owner=${owner}`, "-f", `name=${name}`,
       "-f", `query=${query}`, "--jq", ".data.repository"])) as Record<`p${number}`, LandingPull> & {
@@ -2155,6 +2198,7 @@ export class MergeBatch {
     }
     this.requireGate(state);
     const required = await this.requiredChecks(repository);
+    let corrected: string | undefined;
     while ((state.landPolls ?? 0) < MAX_REQUIRED_CHECK_POLLS) {
       state.landPolls = (state.landPolls ?? 0) + 1;
       this.save(state);
@@ -2170,7 +2214,7 @@ export class MergeBatch {
         if (!await this.publish(state, repository)) continue;
       }
       const view = JSON.parse(await this.gh(["pr", "view", String(state.batch!.number), "--json", BATCH_FIELDS])) as {
-        state: string; baseRefName: string; headRefName: string; headRefOid: string;
+        state: string; baseRefName: string; headRefName: string; headRefOid: string; body?: string;
         mergeStateStatus: string; statusCheckRollup: Check[]; reviewDecision?: string | null;
       };
       if (view.headRefOid !== state.tip || view.state !== "OPEN" || view.baseRefName !== "main" || view.headRefName !== state.branch) {
@@ -2178,6 +2222,14 @@ export class MergeBatch {
       }
       if (view.mergeStateStatus === "BEHIND") {
         if (!await this.refresh(state)) await this.sleep();
+        continue;
+      }
+      // The published body decides what GitHub closes. It can predate this run
+      // (an older version wrote bare numbers) or a member's edited references.
+      const closes = closingLines(this.body(state, repository));
+      if (closingLines(view.body) !== closes) {
+        if (corrected === closes) throw new Error("Batch PR body does not carry its members' closing references; nothing merged");
+        if (await this.publish(state, repository)) corrected = closes;
         continue;
       }
       const checkRuns = await this.checkRuns(repository, state.tip);
@@ -2225,7 +2277,11 @@ export class MergeBatch {
         this.assertCandidate(state);
         await this.checkSelected(state, repository);
         this.requireGate(state);
+        const references = await Promise.all(clean.map(row => this.closingReferences(row.number)));
+        clean.forEach((row, index) => { row.view.closingIssuesReferences = references[index]!; });
         const before = await this.landingSnapshot(state, repository);
+        // The next pass corrects the body, or refuses.
+        if (closingLines(before.batch.body) !== closingLines(this.body(state, repository))) continue;
         if (before.batch.state !== "OPEN" || before.batch.isDraft || before.batch.baseRefName !== "main"
           || before.batch.headRefName !== state.branch || before.batch.headRefOid !== state.tip) {
           throw new Error("Batch destination or head changed at merge boundary; nothing merged");
@@ -2238,6 +2294,7 @@ export class MergeBatch {
         // The patch chain was verified before the read and is immutable at
         // this SHA. Only the local checkout can have changed during the await.
         this.assertTip(state);
+        this.assertCommitReferences(state, repository);
         this.assertReleased(state, repository);
         state.mergeIntent = state.tip; this.save(state);
         try {

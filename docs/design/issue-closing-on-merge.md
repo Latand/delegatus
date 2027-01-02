@@ -26,6 +26,13 @@ Acceptance, as pinned on the task:
    blocks publication, merge or completion.
 5. Tests check behaviour, never prompt wording.
 
+**Changed on 2026-12-31 (#4928).** The task's links in acceptance 1 no longer
+deliver anything. Closing every issue on the board task closed an epic after
+each of its sub-lanes, and a sibling lane's issue while its PR was still open.
+A merge now closes what the lane delivers: the issues its PR names with a
+closing keyword, and the issues attached to the lane itself as fully delivered.
+An issue that only sits on the task stays open and gets no comment.
+
 ## 1. What happened
 
 These are GitHub's own records, read on 2026-11-12: `pulls/N`, `issues/N` and
@@ -91,7 +98,7 @@ A new module, `src/lib/forge/issueDelivery.ts`, is the only code that closes,
 reopens or comments on an issue for a lane. It holds four parts:
 
 - the creation rule (§4.2);
-- `deliveredIssues(lane, tasks)`;
+- `deliveredIssues(lane)`;
 - `laneLanding(lane, cache)`;
 - `sweepIssueDelivery(ports)`.
 
@@ -103,7 +110,7 @@ carried PRs that no lane owns.
 
 ### 4.2 Which issues a lane delivers
 
-The set is the union of four sources:
+The sweep's set is the union of three sources, all of them links on the lane:
 
 1. **The lane's own stored links:** attach-link, plus the link the client
    attaches to a lane created from an issue link.
@@ -123,8 +130,14 @@ The set is the union of four sources:
 
    A successor copies those issue links with partial delivery intent. It can
    explicitly mark full delivery for each issue it completes.
-4. **Issue links stored on the lane's tasks.** These are read at settlement, so a
-   link added while the lane runs still counts.
+A link stored on the lane's task is not a source. It shows as a chip on the card
+and the sweep never reads it.
+
+An issue the PR names with a closing keyword is GitHub's to close, when the PR
+merges into the default branch (`merge-batch.ts` repeats the keyword on its
+batch PR, §4.6). Delegatus does not parse PR text. Where GitHub ignores the
+keyword, such as a PR merged into a batch branch whose batch PR does not repeat
+it, the issue closes only if it is attached to the lane.
 
 A link counts when its kind is `issue` or `null` and it names the landed PR's
 repository by canonical name. It never counts with kind `pr`.
@@ -161,9 +174,12 @@ title was the only place the reported lanes named their issue.
 - `true` marks partial delivery. `false` authorizes closure when the lane lands.
 - Omission preserves the stored value.
 
-Both values are stored on lane links. At settlement, a successor defaults to
-partial for unmarked links from its lane and tasks, including links stored before
-the change. The sweep uses a refresh reference, a delivery ownership epoch above
+Both values are stored on lane links. They matter only for a link the lane
+delivers: an issue of the landed PR's own repository, attached to the lane
+(§4.2). At settlement, an unmarked lane link is a full delivery, except on a
+successor, where it defaults to partial, including links stored before the
+change. A link that only sits on the task gets no default, no note and no
+receipt, on a successor as on any other lane. To find a successor, the sweep uses a refresh reference, a delivery ownership epoch above
 one, or an earlier same-task lane with a recorded PR matching the title's
 repository and number. A reference to the current lane's own PR supplies no
 predecessor evidence.
@@ -253,12 +269,17 @@ type IssueDelivery = {
 - **No backfill.** The first pass writes `since` once, atomically, to
   `state/issue-delivery.json`. Landings before `since` are never settled, so
   deploying this cannot close a backlog of old issues.
-- **Archive hold.** `pipelineSettledForArchive` (`src/lib/pipelines/store.ts:2438`)
-  keeps a completed lane hot while an issue link or pending delivery receipt
+- **Receipts the lane no longer carries.** A pending or refused receipt whose
+  issue is not attached to the lane is dropped at the start of a pass, with no
+  forge call: a task-level delivery recorded before #4928, or a detached link.
+  Nothing is retried, the seat line goes, and attaching the issue to the lane
+  later delivers it. Every other receipt stays, including a close already made.
+- **Archive hold.** `pipelineSettledForArchive` (`src/lib/pipelines/store.ts`)
+  keeps a completed lane hot while a lane issue link or pending delivery receipt
   has no final entry, for at most 30 days after `closedAt`. This mirrors the task-finish
   hold at `:2450-2451`.
 - **Cost.** Each controller cycle makes one in-memory pass over the shared lane
-  and task lists. GitHub I/O happens only for landed, unsettled issues. No speed
+  list. It reads no board task. GitHub I/O happens only for landed, unsettled issues. No speed
   change is claimed.
 
 ### 4.6 Batch merges and Git-only projects
@@ -285,7 +306,14 @@ policy. Changes to the lane, issue link or reviewed head invalidate an in-flight
 attempt before any issue write. Persisted attempt times let other waiting lanes
 make progress within the ten-issue quota.
 
-`merge-batch.ts` is unchanged. When its forwarded `Closes #N` closes a lane's
+`merge-batch.ts` repeats each carried PR's closing references on the batch PR
+with the repository they name: `Closes #N` for the batch PR's own repository,
+`Closes owner/repo#N` for any other. It reads the members' references again
+until the merge and edits the batch body when they change on the same head, or
+when an open batch still has a body from an older version. A body that cannot be
+corrected stops the merge. Batch commit messages carry no closing keyword, and a
+batch built before that rule is refused when a commit closes an issue no member
+closes now. When a forwarded reference closes a lane's
 issue first, the lane records `already-closed`. When that issue is marked
 `part`, the closer check in §4.3 reopens it.
 
@@ -389,8 +417,9 @@ isolated HOME, XDG_CONFIG_HOME, TMPDIR and `LLV_STATE_DIR`, and with
    stored. An uncached number that GitHub reads as a PR ends `skipped`, and
    nothing is written. A lane created from an issue link (`Issue #N: …`) stores
    the issue even if the client never attaches it.
-3. **A task link.** An issue link on the lane's task closes the issue, including
-   a link added after the lane started.
+3. **A task link.** An issue that only sits on the lane's task stays open with no
+   comment: an epic beside the lane's sub-issue, a sibling lane's issue, and an
+   issue somebody reopened before the next lane of the task.
 4. **Partial delivery.** The issue stays open and gets one note. If the PR's
    closing reference closed it (closer = that PR), the issue is reopened and
    noted. There is no reopen when another landed lane delivers it in full.
@@ -452,9 +481,6 @@ The build runs `git merge-file` against those branches before it publishes.
   merged lanes.
 - **Issues in a repository other than the PR's.** These need another token and a
   rule for which repository's identity applies.
-- **Task-inherited issues on a lane archived before its PR lands.** This needs
-  the merge setting off and a person merging more than three days after
-  completion. The archive hold covers the lane's own links.
 - **Reopening when a revert lands.** Post-merge recovery owns reverts, and a
   revert lane can link the issue itself.
 - **A per-project switch to turn closing off.** The requirement asks for one
@@ -468,7 +494,7 @@ The build runs `git merge-file` against those branches before it publishes.
 
 | acceptance | how it holds |
 |---|---|
-| Linked issue closes on merge, nobody remembers | The title rule, task links, predecessor copy and attach-link feed one sweep that closes the issue after the landing (§4.2-4.5). Test 1 replays #3909. |
+| Linked issue closes on merge, nobody remembers | The title rule, predecessor copy and attach-link feed one sweep that closes the issue after the landing (§4.2-4.5). Test 1 replays #3909. |
 | Partial lane stays open with a note | The `part` marker, a note naming the PR, and a reopen when the PR closed the issue anyway (§4.3). Test 4. |
 | Batch closes every carried PR's issues | Each carried lane settles through the batch landing, and the batch body still forwards closing references (§4.6). Test 5. |
 | Git-only keeps working; no GitHub call blocks | No GitHub repository means no link and no call. The sweep runs on its own slot, outside publication, merge and completion (§4.6). Tests 9 and 10. |

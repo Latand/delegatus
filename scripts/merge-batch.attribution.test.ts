@@ -214,7 +214,7 @@ for (const mode of ["literal copy", "parameterized move", "parameterized copy"] 
   expect(state.attributionLog).toEqual([]);
   expect(f.batch.read().testInventories![0]!.decisions[0]!.preExisting).toEqual(first.decisions[0]!.preExisting);
   expect(report(state)).toContain(`Pre-existing failures (permitted):\n- destination.test.ts >  > ${name}`);
-  expect(f.batch["body"](state)).toContain(`Pre-existing failures (permitted):\n- destination.test.ts >  > ${name}`);
+  expect(f.batch["body"](state, "example/fixture")).toContain(`Pre-existing failures (permitted):\n- destination.test.ts >  > ${name}`);
   expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["merged", "merged"]);
 }, 60_000);
 

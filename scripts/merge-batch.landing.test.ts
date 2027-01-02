@@ -85,7 +85,7 @@ test("a required check from another GitHub App stays pending and cannot merge", 
       required_status_checks: { checks: [{ context: "privacy", app_id: 17 }], strict: true },
     });
     if (args[0] === "pr" && args[1] === "view" && args[2] === "99") return JSON.stringify({
-      state: "OPEN", baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: f.batch.read().tip,
+      state: "OPEN", body: f.batchBody(), baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: f.batch.read().tip,
       mergeStateStatus: "CLEAN", statusCheckRollup: [{ name: "privacy", app: { id: "MDM6QXBwMjM=", databaseId: 23 }, status: "COMPLETED", conclusion: "SUCCESS" }],
     });
     return f.batch.gh(args);
@@ -108,7 +108,7 @@ test("a red check run from the required App attributes only the member red on it
       return JSON.stringify({ name: "typecheck", status: "completed", conclusion: failing ? "failure" : "success", app_id: 17 });
     }
     if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && f.batch.read().tip === built.tip) return JSON.stringify({
-      state: "OPEN", baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: built.tip,
+      state: "OPEN", body: f.batchBody(), baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: built.tip,
       mergeStateStatus: "CLEAN", statusCheckRollup: [{ name: "typecheck", status: "COMPLETED", conclusion: "FAILURE" }],
     });
     if (args[0] === "pr" && args[1] === "view" && args[2] === "12" && args[4]?.includes("statusCheckRollup")) return JSON.stringify({
@@ -135,7 +135,7 @@ test("same-name red check from another App cannot identify a member", async () =
       statusCheckRollup: [{ name: "privacy", app: { id: "MDM6QXBwMjM=", databaseId: 23 }, status: "COMPLETED", conclusion: "FAILURE" }],
     });
     if (args[0] === "pr" && args[1] === "view" && args[2] === "99") return JSON.stringify({
-      state: "OPEN", baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: built.tip,
+      state: "OPEN", body: f.batchBody(), baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: built.tip,
       mergeStateStatus: "CLEAN", statusCheckRollup: [{ name: "privacy", app: { id: "MDM6QXBwMTc=", databaseId: 17 }, status: "COMPLETED", conclusion: "FAILURE" }],
     });
     return f.batch.gh(args);
@@ -530,7 +530,7 @@ test.each([0, 3])("a later review-read failure preserves membership and its cap 
       async () => ({code: 0, output: ""}), async args => {
         if (args[0] === "api" && args[1] === "graphql") {
           const number = Number(args.find(arg => arg.startsWith("number=")).slice(7));
-          return views.get(number).closingIssuesReferences.map(issue => issue.number).join("\\n");
+          return views.get(number).closingIssuesReferences.map(issue => issue.repository + "#" + issue.number).join("\\n");
         }
         return JSON.stringify(views.get(Number(args[2])));
       }).gate();`;

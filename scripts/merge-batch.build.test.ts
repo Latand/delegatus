@@ -10,21 +10,21 @@ installMergeBatchFixtures();
 test("gh 2.45 builds a batch with the same closing lines despite its unsupported JSON field", async () => {
   const f = fixture();
   const head = f.addPr(12, "a.txt", "healthy");
-  f.views.get(12)!.closingIssuesReferences = [{ number: 112 }, { number: 113 }];
+  f.views.get(12)!.closingIssuesReferences = [{ repository: "example/fixture", number: 112 }, { repository: "example/fixture", number: 113 }];
   const calls: string[][] = [];
   const gh = async (args: string[]) => {
     calls.push(args);
     if (args[0] === "pr" && args[1] === "view" && args[args.indexOf("--json") + 1]?.split(",").includes("closingIssuesReferences")) {
       throw new Error('Unknown JSON field: "closingIssuesReferences"\nAvailable fields:\n  baseRefName\n  body\n  headRefOid\n  number');
     }
-    if (args[0] === "api" && args[1] === "graphql") return "112\n113";
+    if (args[0] === "api" && args[1] === "graphql") return "example/fixture#112\nexample/fixture#113";
     return f.gh(args);
   };
   const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), f.good, gh);
   const state = await batch.build(`12@${head}`);
   expect(state.rows.map(row => row.status)).toEqual(["clean"]);
-  expect(state.rows[0]!.view.closingIssuesReferences).toEqual([{ number: 112 }, { number: 113 }]);
-  expect(batch["body"](state).split("\n").filter(line => line.startsWith("Closes "))).toEqual(["Closes #112", "Closes #113"]);
+  expect(state.rows[0]!.view.closingIssuesReferences).toEqual([{ repository: "example/fixture", number: 112 }, { repository: "example/fixture", number: 113 }]);
+  expect(batch["body"](state, "example/fixture").split("\n").filter(line => line.startsWith("Closes "))).toEqual(["Closes #112", "Closes #113"]);
   expect(calls.some(args => args[0] === "api" && args[1] === "graphql" && args.includes("--paginate"))).toBeTrue();
 });
 
@@ -59,13 +59,13 @@ test.each(["2.18.0", "3.0.0"])("gh %s can build at the metadata floor or a later
     args[0] === "--version" ? `gh version ${version} (fixture)` : f.gh(args));
   const state = await batch.build(`12@${head}`);
   expect(state.rows.map(row => row.status)).toEqual(["clean"]);
-  expect(batch["body"](state)).toContain("Closes #112");
+  expect(batch["body"](state, "example/fixture")).toContain("Closes #112");
 });
 
 test.each([0, 101])("GraphQL closing references preserve all %i issues in the batch body", async count => {
   const f = fixture();
   const head = f.addPr(12, "a.txt", "healthy");
-  const references = Array.from({ length: count }, (_, index) => ({ number: index + 100 }));
+  const references = Array.from({ length: count }, (_, index) => ({ repository: "example/fixture", number: index + 100 }));
   f.views.get(12)!.closingIssuesReferences = references;
   const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), f.good, async args => {
     if (args[0] === "api" && args[1] === "graphql") {
@@ -73,14 +73,35 @@ test.each([0, 101])("GraphQL closing references preserve all %i issues in the ba
       expect(args).toContain("owner={owner}");
       expect(args).toContain("name={repo}");
       expect(args).toContain("number=12");
-      expect(args[args.indexOf("--jq") + 1]).toBe(".data.repository.pullRequest.closingIssuesReferences.nodes[].number");
+      expect(args[args.indexOf("--jq") + 1]).toBe('.data.repository.pullRequest.closingIssuesReferences.nodes[] | .repository.nameWithOwner + "#" + (.number | tostring)');
+      expect(args.find(arg => arg.startsWith("query="))).toContain("nodes { number repository { nameWithOwner } }");
     }
     return f.gh(args);
   });
   const state = await batch.build(`12@${head}`);
   expect(state.rows[0]!.view.closingIssuesReferences).toEqual(references);
-  expect(batch["body"](state).split("\n").filter(line => line.startsWith("Closes ")))
+  expect(batch["body"](state, "example/fixture").split("\n").filter(line => line.startsWith("Closes ")))
     .toEqual(references.map(issue => `Closes #${issue.number}`));
+});
+
+test.each([
+  { name: "a foreign-only reference", carried: [["other/widgets#42"]], closes: ["Closes other/widgets#42"] },
+  { name: "equal numbers in two repositories", carried: [["other/widgets#42"], ["example/fixture#42"]], closes: ["Closes other/widgets#42", "Closes #42"] },
+  { name: "one issue named by two members", carried: [["other/widgets#42", "example/fixture#7"], ["Other/Widgets#42", "Example/Fixture#7"]], closes: ["Closes other/widgets#42", "Closes #7"] },
+])("the batch closes each issue in its own repository: $name", async ({ carried, closes }) => {
+  const f = fixture();
+  const heads = carried.map((references, index) => {
+    const number = 12 + index, head = f.addPr(number, `${number}.txt`, "healthy");
+    f.views.get(number)!.closingIssuesReferences = references.map(reference => {
+      const [repository, issue] = reference.split("#");
+      return { repository, number: Number(issue) };
+    });
+    return `${number}@${head}`;
+  });
+  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), f.good, f.gh);
+  await batch.build(heads.join(","));
+  // The saved state is what a restarted run writes the body from.
+  expect(batch["body"](batch.read(), "example/fixture").split("\n").filter(line => line.startsWith("Closes "))).toEqual([...closes]);
 });
 
 test.each(["refused", "invalid"])("an unreadable closing reference response refuses batch construction: %s", async fault => {
@@ -92,7 +113,7 @@ test.each(["refused", "invalid"])("an unreadable closing reference response refu
   }, async args => {
     if (args[0] === "api" && args[1] === "graphql") {
       if (fault === "refused") throw new Error("GraphQL read refused");
-      return "112\ninvalid";
+      return "example/fixture#112\ninvalid";
     }
     return f.gh(args);
   });

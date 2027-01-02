@@ -23,11 +23,13 @@ function fixture(lanes = [lane()]) {
   const data: ForgeCacheFile = { schemaVersion: 1, repositories: { [REPO]: emptyRepositoryEntry() } };
   const writes: string[][] = [], reads: string[][] = [];
   const comments: Array<{ body: string; created_at: string }> = [];
+  // What the board tasks hold. The sweep has no port for it (#4928); it is
+  // offered here so the tests below go red if task links are ever read again.
   const tasks: BoardTask[] = [];
   const issue = { state: "open", state_reason: null as string | null, pull_request: undefined as unknown };
   const primary = { number: 3909, state: "closed", merged_at: AT as string | null, merge_commit_sha: "c".repeat(40), base: { ref: "main", repo: { default_branch: "main" } }, title: "Deliver widget controls", head: { ref: "pipeline/lane", sha: "a".repeat(40) } };
   let closer: { number: number; repository: { nameWithOwner: string } } | null = null;
-  const ports: IssueDeliveryPorts = {
+  const ports: IssueDeliveryPorts & { loadTasks(ids: ReadonlySet<string>): BoardTask[] } = {
     now: () => now, since: () => "2026-11-01T00:00:00.000Z", loadPipelines: () => lanes, loadTasks: ids => tasks.filter(t => ids.has(t.id)),
     repositoryOf: p => p.delivery ? REPO : null, pullRequestOf: p => p.delivery?.target.pr ? { repository: REPO, number: p.delivery.target.pr } : null,
     cache: () => ({ data, view: forgeViewOf(data) }), inspectTitle: async () => true,
@@ -183,12 +185,103 @@ test.each(["pr", "404"])("uncached title that resolves to %s is skipped without 
   else { const run = f.ports.run; f.ports.run = args => args[1]!.endsWith("/issues/3900") ? Promise.reject(new Error("HTTP 404")) : run(args); }
   await f.sweep(); expect(f.writes).toEqual([]); expect(f.lanes[0]!.issueDelivery).toMatchObject([{ state: "skipped", reason: "not-an-issue" }]);
 });
-test("task links added after creation count, lane partial markers override them", async () => {
-  const f = fixture(); f.lanes[0]!.workLinks = [];
+/** The base fixture answers every issue route with one object; these tests need
+ * each repository's own issues. `mergeWith` is GitHub's part of a merge: it
+ * closes exactly what the PR body names with a closing keyword. */
+function separateIssues(f: ReturnType<typeof fixture>) {
+  const closed = new Set<string>();
+  const { run, write } = f.ports;
+  const issueOf = (route: string) => /^repos\/(.+)\/issues\/(\d+)$/.exec(route);
+  f.ports.run = async args => {
+    const issue = issueOf(args[1]!);
+    if (!issue) return run(args);
+    f.reads.push(args);
+    return JSON.stringify(closed.has(`${issue[1]}#${issue[2]}`) ? { state: "closed", state_reason: "completed" } : { state: "open" });
+  };
+  f.ports.write = async (args, repository, before) => {
+    const result = await write(args, repository, before);
+    const issue = issueOf(args[1]!);
+    if (issue && args.includes("state=closed")) closed.add(`${issue[1]}#${issue[2]}`);
+    return result;
+  };
+  return {
+    state: (reference: string) => closed.has(reference) ? "closed" : "open",
+    mergeWith: (body: string) => {
+      const references = [...body.matchAll(/\bCloses ([\w.-]+\/[\w.-]+)?#(\d+)/g)].map(([, repository = REPO, number]) => ({ repository, number: Number(number) }));
+      cached(f, 3909, "merged");
+      f.data.repositories[REPO]!.prs["3909"]!.closes = references.filter(r => r.repository === REPO).map(r => r.number);
+      for (const reference of references) closed.add(`${reference.repository}#${reference.number}`);
+    },
+  };
+}
+test.each([
+  { through: "a lane link", attached: true, body: "", target: `${REPO}#3901` },
+  { through: "a closing keyword", attached: false, body: "Closes #3901", target: `${REPO}#3901` },
+  // The same number as the local epic, in another repository.
+  { through: "a closing keyword for another repository", attached: false, body: "Closes other/widgets#3900", target: "other/widgets#3900" },
+])("a merge delivering a sub-issue through $through leaves the task's epic and sibling issue alone", async ({ attached, body, target }) => {
+  const f = fixture(); f.lanes[0]!.task = "Deliver the first slice"; f.lanes[0]!.workLinks = attached ? [link(3901)] : [];
+  f.tasks.push({ id: "outcome", workLinks: [link(3900), link(3901), link(3902)] } as BoardTask);
+  const issues = separateIssues(f);
+  issues.mergeWith(body);
+  await f.sweep();
+  expect(issues.state(target)).toBe("closed");
+  expect([3900, 3902].map(number => issues.state(`${REPO}#${number}`))).toEqual(["open", "open"]);
+  // The sweep adds nothing to what the keyword closed.
+  expect(f.writes.map(args => args[1])).toEqual(attached ? [`repos/${REPO}/issues/3901/comments`, `repos/${REPO}/issues/3901`] : []);
+  expect([...new Set(f.reads.flatMap(args => /\/issues\/(\d+)/.exec(args[1]!)?.[1] ?? []))]).toEqual(attached ? ["3901"] : []);
+  expect(f.lanes[0]!.issueDelivery?.map(row => row.number) ?? []).toEqual(attached ? [3901] : []);
+});
+test("merging one lane leaves the issue of its sibling on the same task open", async () => {
+  const first = lane("first", 3909), second = lane("second", 3910);
+  first.workLinks = [link(3901)]; second.workLinks = [link(3902)]; delete second.merge;
+  const f = fixture([first, second]);
+  f.tasks.push({ id: "outcome", workLinks: [link(3901), link(3902)] } as BoardTask);
+  separateIssues(f);
+  await f.sweep();
+  expect(f.writes.map(args => args[1])).toEqual([`repos/${REPO}/issues/3901/comments`, `repos/${REPO}/issues/3901`]);
+  expect(second.issueDelivery).toBeUndefined();
+});
+test("a lane's partial link is never closed and its full link still closes, on the delivery repository only", async () => {
+  const f = fixture();
+  f.lanes[0]!.workLinks = [link(3901, true), { ...link(3902), part: false }, { ...link(3903), repository: "other/widgets" }];
+  f.tasks.push({ id: "outcome", workLinks: [link(3901), link(3903)] } as BoardTask);
+  separateIssues(f);
+  await f.sweep();
+  expect(f.writes.filter(args => args.includes("state=closed")).map(args => args[1])).toEqual([`repos/${REPO}/issues/3902`]);
+  expect(f.comments.map(c => c.body).sort()).toEqual(["Landed in #3909.", "Part of this issue landed in #3909: Deliver widget controls"]);
+  expect(f.reads.filter(args => args[1]!.includes("3903"))).toEqual([]);
+  expect(deliveredIssues(f.lanes[0]!, REPO, forgeViewOf(f.data)).map(l => l.number)).toEqual([3901, 3902]);
+});
+test("an issue somebody reopened is not closed again by the next lane of the same task", async () => {
+  const first = lane("first", 3909);
+  const f = fixture([first]);
   f.tasks.push({ id: "outcome", workLinks: [link()] } as BoardTask);
   await f.sweep(); expect(f.issue.state).toBe("closed");
-  f.lanes[0]!.workLinks = [link(3900, true)];
-  expect(deliveredIssues(f.lanes[0]!, f.tasks, REPO, forgeViewOf(f.data))).toEqual([link(3900, true)]);
+  f.issue.state = "open";
+  const next = lane("next", 3910); next.task = "Deliver the next slice"; next.workLinks = [];
+  f.lanes.push(next);
+  const io = [f.reads.length, f.writes.length];
+  await f.sweep();
+  expect([f.reads.length, f.writes.length]).toEqual(io);
+  expect(f.issue.state).toBe("open");
+  expect(next.issueDelivery).toBeUndefined();
+});
+test.each(["pending", "refused"] as const)("a %s task-level receipt from before the change is dropped without a write, and a close already made stays", async state => {
+  const f = fixture(); const p = f.lanes[0]!; p.task = "Deliver the first slice"; p.workLinks = [];
+  f.tasks.push({ id: "outcome", workLinks: [link(), link(3901)] } as BoardTask);
+  const made = { repository: REPO, number: 3901, mode: "close" as const, pr: 3909, at: AT, state: "closed" as const };
+  p.issueDelivery = [{ repository: REPO, number: 3900, mode: "close", pr: 3909, at: AT, state, failures: state === "refused" ? 3 : 1, reason: "github-unavailable", retryAt: AT }, made];
+  expect(issueDeliverySeatSignals(f.lanes, "fixture")).toHaveLength(state === "refused" ? 1 : 0);
+  await f.sweep(); f.advance(); await f.sweep();
+  expect(f.reads).toEqual([]); expect(f.writes).toEqual([]); expect(f.issue.state).toBe("open");
+  expect(p.issueDelivery).toEqual([made]);
+  expect(issueDeliverySeatSignals(f.lanes, "fixture")).toEqual([]);
+  expect(issueDeliveryHoldsArchive(p, NOW)).toBe(false);
+  // Attaching it to the lane afterwards is a delivery like any other.
+  p.workLinks = [link()];
+  await f.sweep();
+  expect(f.issue.state).toBe("closed");
 });
 test("attach-link partial flag sets, preserves, clears and reports changes", () => {
   const meta = { now: AT, addedBy: "agent" as const };
@@ -603,7 +696,7 @@ test("a waiting batch delivery leaves the sweep free to settle a peer", async ()
   expect(f.writes.every(args => args[1]!.includes("/issues/3901"))).toBe(true);
 });
 
-test("a durable pending task-only issue holds archival until its existing thirty-day bound", () => {
+test("a durable pending receipt holds archival until its existing thirty-day bound", () => {
   const p = lane(); p.workLinks = [];
   p.issueDelivery = [{ repository: REPO, number: 3900, pr: 3909, mode: "close", state: "pending", at: AT }];
   expect(issueDeliveryHoldsArchive(p, Date.parse(AT) + 10 * 86400_000)).toBe(true);
@@ -728,15 +821,6 @@ test("a merged carrier without patch proof exhausts its durable retries and rais
   expect(issueDeliverySeatSignals([p], "fixture")).toHaveLength(1);
   await f.sweep(); expect(proofs).toBe(3); expect(f.writes).toEqual([]);
 });
-
-test("task-only issue links keep a completed lane hot until delivery is settled", () => {
-  const p = lane(); p.workLinks = []; p.issueDelivery = undefined;
-  expect(issueDeliveryHoldsArchive(p, NOW, [link()])).toBe(true);
-  p.issueDelivery = [{ repository: REPO, number: 3900, pr: 3909, mode: "close", state: "closed", at: AT }];
-  expect(issueDeliveryHoldsArchive(p, NOW, [link()])).toBe(false);
-  expect(issueDeliveryHoldsArchive(p, Date.parse(AT) + 31 * 86400_000, [link()])).toBe(false);
-});
-
 
 test.each(["delivered", "head-changed", "carrier-changed"] as const)("an ordinary default-branch carrier binds its proof through settlement (%s)", async mode => {
   const f = fixture(), p = f.lanes[0]!; p.merge = undefined;

@@ -155,7 +155,7 @@ else {
 process.stdout.write(route.includes("/branches/") ? String(result) : JSON.stringify(result));
 `, { mode: 0o700 });
     scheduleAutoMerge({ loadPipelines: () => [], now: () => NOW, log: () => {}, issueDelivery: {
-      loadPipelines: () => [lane], since: () => AT, loadTasks: () => [], repositoryOf: () => REPO,
+      loadPipelines: () => [lane], since: () => AT, repositoryOf: () => REPO,
       pullRequestOf: () => ({ repository: REPO, number: 9 }), cache: () => ({ data, view: forgeViewOf(data) }),
       inspectTitle: async () => true, mutate: async (_id, change) => change(lane),
     } });

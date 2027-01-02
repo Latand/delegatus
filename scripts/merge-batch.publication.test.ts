@@ -6,7 +6,7 @@ import { instanceCpuPrioritySource } from "../src/lib/runtime/cpuAdmissionScope"
 import { cpuPriorityEnv } from "../src/lib/runtime/cpuPriority";
 import { applyClaudeSpawnPolicy } from "../src/lib/agent/spawnPolicy";
 import { agentCodexPublicationPolicy } from "../src/lib/git/agentPublicationIdentity";
-import { git, MergeBatch, commandRunner, laneRunsToCancel, report, type CommandRunner, type WorkflowRun } from "./merge-batch";
+import { candidateOf, git, MergeBatch, commandRunner, laneRunsToCancel, report, type CommandRunner, type WorkflowRun } from "./merge-batch";
 import { batchView, cleanupBatchFixtures, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, seedRealTrustedPrivacyFiles, realBodyPrivacyRunner, seedTrustedPrivacyFiles, trustedPrivacyRunner } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
@@ -117,6 +117,162 @@ test("the real main scanner checks the batch, then an unproven hosted red blocks
   expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${built.branch}`])).not.toBe("");
 }, 30_000);
 
+test("a batch saved without issue repositories reads them again before it publishes", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "healthy.txt", "healthy change\n");
+  f.views.get(12)!.closingIssuesReferences = [{ repository: "other/widgets", number: 42 }];
+  await f.batch.build(`12@${head}`);
+  await f.batch.gate();
+  const state = f.batch.read();
+  state.rows[0]!.view.closingIssuesReferences = [{ number: 42 }];
+  f.batch.save(state);
+  await restartBatch(f).land();
+  expect(f.batchCloses()).toEqual(["Closes other/widgets#42"]);
+});
+
+const legacyBody = "Reviewed patches, one commit per pull request.\n\nCloses #42";
+/** An open batch PR published by the version that dropped issue repositories. */
+async function legacyBatch() {
+  const f = landingFixture();
+  const head = f.addPr(12, "healthy.txt", "healthy change\n");
+  f.views.get(12)!.closingIssuesReferences = [{ repository: "other/widgets", number: 42 }];
+  await f.batch.build(`12@${head}`);
+  await f.batch.gate();
+  await expect(restartBatch(f, async args => {
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "99") throw new Error("stopped after creation");
+    return f.batch.gh(args);
+  }).land()).rejects.toThrow("stopped after creation");
+  const state = f.batch.read();
+  expect(state).toMatchObject({ published: state.tip, batch: { number: 99 } });
+  state.rows[0]!.view.closingIssuesReferences = [{ number: 42 }];
+  f.batch.save(state);
+  f.setBatchBody(legacyBody);
+  f.calls.length = 0;
+  return f;
+}
+
+test("an open batch published without issue repositories is corrected before it merges", async () => {
+  const f = await legacyBatch();
+  expect((await restartBatch(f).land()).rows[0]!.status).toBe("merged");
+  expect(f.batchCloses()).toEqual(["Closes other/widgets#42"]);
+  const edit = f.calls.findIndex(args => args[0] === "pr" && args[1] === "edit");
+  expect(edit).toBeGreaterThanOrEqual(0);
+  expect(edit).toBeLessThan(f.calls.findIndex(isBatchMerge));
+});
+
+test.each(["refused", "not applied"])("a correction of the open batch body that is %s merges nothing, also after a restart", async fault => {
+  const f = await legacyBatch();
+  let edits = 0;
+  const gh = async (args: string[]) => {
+    if (args[0] === "pr" && args[1] === "edit") {
+      edits++;
+      if (fault === "refused") throw new Error("edit refused");
+      return "";
+    }
+    return f.batch.gh(args);
+  };
+  const message = fault === "refused" ? "edit refused" : "does not carry its members' closing references";
+  for (const run of [1, 2]) {
+    await expect(restartBatch(f, gh).land()).rejects.toThrow(message);
+    expect(edits).toBe(run);
+  }
+  expect(f.calls.filter(isBatchMerge)).toEqual([]);
+  expect((await restartBatch(f).land()).rows[0]!.status).toBe("merged");
+  expect(f.batchCloses()).toEqual(["Closes other/widgets#42"]);
+});
+
+const local = { repository: "example/fixture", number: 42 }, foreign = { repository: "other/widgets", number: 42 };
+const edits = [
+  { name: "moved to another repository", before: [local], after: [foreign], closes: ["Closes other/widgets#42"] },
+  { name: "removed", before: [local], after: [], closes: [] },
+  { name: "added", before: [], after: [local], closes: ["Closes #42"] },
+];
+const moments = ["before publication", "during the publication checks", "between the push and the creation", "while checks are pending", "at the merge boundary"] as const;
+test.each(moments.flatMap(moment => edits.map(edit => ({ ...edit, moment }))))("a member reference $name $moment on the same head reaches the batch body", async ({ before, after, closes, moment }) => {
+  const f = landingFixture();
+  const head = f.addPr(12, "healthy.txt", "healthy change\n");
+  const member = f.views.get(12)!;
+  member.closingIssuesReferences = before;
+  await f.batch.build(`12@${head}`);
+  await f.batch.gate();
+  let batchViews = 0, principals = 0;
+  const change = () => { member.closingIssuesReferences = after; };
+  if (moment === "before publication") change();
+  const gh = async (args: string[]) => {
+    // The branch is pushed before its PR exists, so the next pass looks for one.
+    if (args[0] === "pr" && args[1] === "list") return "[]";
+    const result = await f.batch.gh(args);
+    // land() proves its principal before publish(), publish() before its push.
+    if (args[1]?.startsWith("installation/repositories") && ++principals === 2 && moment === "during the publication checks") change();
+    if (args[1]?.includes("/actions/runs?") && moment === "between the push and the creation") change();
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "99") {
+      batchViews++;
+      if (moment === "while checks are pending" && batchViews === 1) {
+        change();
+        return JSON.stringify({ ...JSON.parse(result), mergeStateStatus: "BLOCKED" });
+      }
+      // The second read is the last one before the landing snapshot.
+      if (moment === "at the merge boundary" && batchViews === 2) change();
+    }
+    return result;
+  };
+  const landed = await restartBatch(f, gh).land();
+  expect(landed.rows[0]).toMatchObject({ status: "merged", head });
+  expect(member.closingIssuesReferences).toEqual(after);
+  expect(f.batchCloses()).toEqual(closes);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+});
+
+test("a closing keyword written into the batch body at the merge boundary is removed before the merge", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "healthy.txt", "healthy change\n");
+  await f.batch.build(`12@${head}`);
+  await f.batch.gate();
+  let batchViews = 0;
+  await restartBatch(f, async args => {
+    const result = await f.batch.gh(args);
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && ++batchViews === 2) f.setBatchBody("Closes #112\nFixes #7");
+    return result;
+  }).land();
+  expect(f.calls.filter(args => args[0] === "pr" && args[1] === "edit")).toHaveLength(1);
+  expect(f.batchCloses()).toEqual(["Closes #112"]);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+});
+
+test.each(["Closes #42", "fixes: example/fixture#42", "Resolved https://github.com/example/fixture/issues/42", "closed GH-42"])("a reference corrected after the build leaves no closing keyword in the batch commits: %s", async reference => {
+  const f = landingFixture();
+  const head = f.addPr(12, "healthy.txt", "healthy change\n");
+  const member = f.views.get(12)!;
+  Object.assign(member, { title: `Feature 12 ${reference}`, body: `${reference}\n\nDetails.`, closingIssuesReferences: [local] });
+  const built = await f.batch.build(`12@${head}`);
+  await f.batch.gate();
+  Object.assign(member, { body: "Closes other/widgets#42", closingIssuesReferences: [foreign] });
+  const landed = await f.batch.land();
+  expect(landed.rows[0]!.status).toBe("merged");
+  const message = git(f.repo, ["show", "-s", "--format=%B", landed.rows[0]!.commit]);
+  expect(message).toContain("42");
+  expect(message).not.toMatch(/\b(?:closes|closed|fixes|resolved)\b/i);
+  expect(built.rows[0]!.head).toBe(head);
+  expect(f.batchCloses()).toEqual(["Closes other/widgets#42"]);
+});
+
+test.each([{ now: foreign, merges: false }, { now: local, merges: true }])("a batch commit written with a closing keyword merges only while its member closes that issue: $merges", async ({ now, merges }) => {
+  const f = landingFixture();
+  const head = f.addPr(12, "healthy.txt", "healthy change\n");
+  f.views.get(12)!.closingIssuesReferences = [now];
+  await f.batch.build(`12@${head}`);
+  // The commit the version before this change wrote.
+  const state = f.batch.read();
+  git(state.work, ["commit", "--amend", "-m", "Feature 12 (#12)\n\nCloses #42"]);
+  state.tip = state.rows[0]!.commit = git(state.work, ["rev-parse", "HEAD"]);
+  f.batch.save(state);
+  await f.batch.gate();
+  const landing = restartBatch(f).land();
+  if (merges) expect((await landing).rows[0]!.status).toBe("merged");
+  else await expect(landing).rejects.toThrow("A batch commit closes example/fixture#42");
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(merges ? 1 : 0);
+});
+
 test("the real main scanner blocks a sensitive generated PR body before push", async () => {
   const scans: { code: number; output: string }[] = [];
   const f = landingFixture("green", undefined, (fixture) => {
@@ -129,7 +285,7 @@ test("the real main scanner blocks a sensitive generated PR body before push", a
   await f.batch.gate();
   // Exercise the publication fence even if persisted metadata is corrupted.
   const state = f.batch.read();
-  state.rows[0]!.view.closingIssuesReferences = [{ number: sensitiveBody as unknown as number }];
+  state.hostedAttribution = [{ candidate: candidateOf(state), tip: state.tip, check: sensitiveBody, prs: [12], source: "reviewed head" }];
   f.batch.save(state);
 
   await expect(f.batch.land()).rejects.toThrow("Batch PR body failed the publication gate");

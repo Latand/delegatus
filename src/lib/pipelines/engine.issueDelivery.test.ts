@@ -121,7 +121,9 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full",
     const writes: string[][] = [];
     const reads: string[][] = [];
     const title = "Widget controller";
-    const fakeForge: IssueDeliveryPorts = {
+    // The task holds the issue link in every scenario; the sweep has no task
+    // port (#4928), and this one is offered to catch a read that comes back.
+    const fakeForge: IssueDeliveryPorts & { loadTasks: typeof loadTasksByIds } = {
       now: () => Date.parse(LANDED) + 1000, since: () => CREATED,
       loadPipelines, loadTasks: loadTasksByIds, repositoryOf: pipelineRepository,
       loadTaskHistory: loadPipelinesForTasks, hasArchivedOwner: hasLaterArchivedDeliveryOwner,
@@ -155,6 +157,13 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full",
     };
     const note = full ? `Landed in #${PR}.` : `Part of this issue landed in #${PR}: ${title}`;
     await sweepIssueDelivery(fakeForge);
+    if (scenario === "task-only") {
+      // An issue that only sits on the board task is delivered by neither lane.
+      expect([reads, writes]).toEqual([[], []]);
+      expect(current().issueDelivery).toBeUndefined();
+      expect(findPipelineRecord(predecessor.id)?.issueDelivery).toBeUndefined();
+      return;
+    }
     expect(writes).toEqual([
       ["api", `${route}/comments`, "--method", "POST", "-f", `body=${note}`],
       ...(full ? [["api", route, "--method", "PATCH", "-f", "state=closed", "-f", "state_reason=completed"]] : []),
