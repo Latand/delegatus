@@ -248,6 +248,18 @@ export function deliveryIO(request: Operation) {
   return submit(request);
 }
 
+/** A refused revision rolled back without storing anything, and it means some
+ * other append won. Replay and decide again. Every other failure, a deadline
+ * included, can hide a stored append and passes through untouched. */
+export async function onCurrentRevision<T>(decide: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try { return await decide(); }
+    catch (error) {
+      if (attempt === 8 || !String(error).includes("Claude delivery ledger changed before append")) throw error;
+    }
+  }
+}
+
 async function submit(request: Request): Promise<Snapshot | null> {
   if (pending.size >= 512) throw new Error("Claude delivery worker queue full");
   if (!worker) {

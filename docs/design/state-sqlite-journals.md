@@ -109,7 +109,15 @@ Before writing legacy CLI input, the broker appends a queued record with
 imported pending id. Replay retains the original queue position. An
 unconfirmed claim blocks another write across broker restarts, even
 if the broker stopped just before stdin. A matching echo can still
-establish delivery.
+establish delivery. If the turn changes while the claim is being stored, the
+broker refuses the send without writing. Only that running broker can use the
+claim once more for a retry; after a restart the claim stays fenced.
+
+An append refused for a changed revision stored nothing, so the writer replays
+the session and decides again, up to eight times. An echo, another input or a
+Viewer's confirmation can therefore land between a read and its append. A
+deadline or any other failure gets no such retry, because its append may have
+been stored.
 
 The original ledger bytes stay intact. **A direct downgrade cannot see delivery
 evidence added after activation.** The release owner must quiesce delivery

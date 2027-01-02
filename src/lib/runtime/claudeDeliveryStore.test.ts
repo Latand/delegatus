@@ -74,7 +74,9 @@ test("two imported retries that read the same revision cannot both claim stdin",
     expect(waiting).toBe(2);
     expect(attempts.filter(result => result.status === "fulfilled")).toHaveLength(1);
     const refused = attempts.find(result => result.status === "rejected");
-    expect(String(refused?.reason)).toContain("changed before append");
+    // The loser reads the winner's claim. It never mistakes a lost revision
+    // for a failed ledger, and never claims a second write.
+    expect(String(refused?.reason)).toContain("input remains fenced");
   } finally { deliveryBusy.unsubscribe(release); db.close(); }
   const child = Bun.spawn([process.execPath, "-e", `
     import { FileClaudeDeliveryLedger } from "./src/lib/runtime/claudeStreamBrokerHost";
@@ -246,6 +248,51 @@ test("a file-era native cache cannot allocate again after cutover", async () => 
   const db = new Database(filename, { readonly: true });
   try { expect(db.query("SELECT count(*) AS n FROM claude_delivery_records").get()).toEqual({ n: 1 }); }
   finally { db.close(); }
+});
+
+test("another writer's append leaves a cached native revision usable", async () => {
+  await importClaudeDeliveries(root);
+  const native = new FileClaudeDeliveryLedger(), elsewhere = new FileClaudeDeliveryLedger();
+  await native.recordNativeIntent(session, operation, "turn-started", input);
+  await elsewhere.queueDurable(session, { id: "legacy", text: "other" }, "queued-next-turn");
+  await native.recordNativeIntent(session, { id: "next", text: "next" }, "queued-next-turn", { ...input, inputUuid: uuid(9) });
+  await elsewhere.confirmDurable(session, "legacy", uuid(10));
+  // The refreshed replay still decides: a conflicting allocation stays refused.
+  expect(String(await native.recordNativeIntent(session, { id: "next", text: "next" }, "queued-next-turn", other).catch(error => error)))
+    .toContain("allocation conflicts");
+  expect((await native.loadDurable(session)).map(row => [row.entry.id, row.native?.inputUuid])).toEqual([
+    ["shared", input.inputUuid], ["legacy", undefined], ["next", uuid(9)]]);
+});
+
+test("the documented export command feeds a previous release and imports back", async () => {
+  await importClaudeDeliveries(root);
+  const ledger = new FileClaudeDeliveryLedger();
+  await ledger.queueDurable(session, { id: "confirmed", text: "done" }, "turn-started");
+  expect(await ledger.confirmDurable(session, "confirmed", "echo")).toBe("accepted");
+  await ledger.queueDurable(session, { id: "unconfirmed", text: "maybe" }, "turn-started");
+  const exported = path.join(root, "export");
+  const run = async () => {
+    // Nothing preset: the operator runs this with the Viewer stopped.
+    const env = { ...process.env, LLV_STATE_DIR: undefined, LLV_STATE_OWNER: undefined, LLV_RUNTIME_JOURNAL: undefined };
+    const child = Bun.spawn([process.execPath, "scripts/export-claude-deliveries.ts", filename, exported], { env, stderr: "pipe" });
+    return { stderr: await new Response(child.stderr).text(), code: await child.exited };
+  };
+  expect(await run()).toMatchObject({ code: 0 });
+  expect((await run()).code).not.toBe(0);
+  const previous = new FileClaudeDeliveryLedger(exported, false, "").load(session);
+  expect(previous.map(row => [row.entry.id, row.delivered, row.engineMessageId, row.confirmation])).toEqual([
+    ["confirmed", true, "echo", "inferred"], ["unconfirmed", true, null, "unverified"]]);
+
+  const directory = path.join(root, "claude-delivery-ledger");
+  fs.renameSync(directory, path.join(root, "prior-gate"));
+  if (fs.existsSync(directory + ".preserved")) fs.renameSync(directory + ".preserved", path.join(root, "prior-archive"));
+  fs.renameSync(exported, directory);
+  new FileClaudeDeliveryLedger(directory, false, "").recordQueued(session, { id: "rolled-back", text: "later" }, "turn-started");
+  await importClaudeDeliveries(root);
+  expect((await new FileClaudeDeliveryLedger().loadDurable(session)).map(row => [row.entry.id, row.confirmation])).toEqual([
+    ["confirmed", "inferred"], ["unconfirmed", "unverified"], ["rolled-back", undefined]]);
+  expect(String(await new FileClaudeDeliveryLedger().queueDurable(session, { id: "unconfirmed", text: "maybe" }, "turn-started").catch(error => error)))
+    .toContain("outcome changed before dispatch");
 });
 
 test("an already running file-only broker cannot dispatch after activation", async () => {
