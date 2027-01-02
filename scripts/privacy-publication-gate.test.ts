@@ -393,11 +393,21 @@ function installTool(directory: string, name: string, body = "exit 0"): Record<s
   return { PATH: `${directory}:${process.env.PATH ?? ""}` };
 }
 
+// Concurrent commit scans should exercise the local lock without competing
+// with other fixtures or a real publication. Keep stderr assertions strict.
+function fixtureSlot(): string {
+  const directory = mkdtempSync(join(tmpdir(), "llv-privacy-slot-"));
+  temporaryDirectories.push(directory);
+  return directory;
+}
+
 async function runGateArguments(arguments_: string[], environment: Record<string, string> = {}, cwd = join(import.meta.dir, "..")) {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...environment, NO_COLOR: "1" };
+  if (arguments_.includes("--check-commits")) env.LLV_GATE_LOCK_DIR = fixtureSlot();
   return runPrivacyTestProcess({
     cmd: [process.execPath, gate, ...arguments_],
     cwd,
-    env: { ...process.env, ...environment, NO_COLOR: "1" },
+    env,
     stderr: "pipe",
     stdout: "pipe",
   });
@@ -4968,6 +4978,374 @@ describe("mergeBoundaryReview", () => {
     });
     return result.stdout.toString().trim();
   }
+
+  function approvedPairFixture() {
+    const name = "Fixture-Lantern";
+    const approved = { name, email: [`4242+${name}`, forgeAccountDomain].join("@") };
+    const other = { ...approved, email: approved.email.replace("4242", "4243") };
+    const quiet = { name: "Fixture Tool", email: ["noreply", "example.invalid"].join("@") };
+    const pair = `${name}\0${approved.email}`;
+    const collision = knownValueFingerprint({ value: name + "4" });
+    // Install invented approval data beside a private scanner. The candidate
+    // repository and its environment have no way to supply that module.
+    const root = mkdtempSync(join(tmpdir(), "llv-privacy-pair-"));
+    temporaryDirectories.push(root);
+    const scripts = join(root, "scripts");
+    cpSync(import.meta.dir, scripts, { recursive: true, filter: path =>
+      path === import.meta.dir || /[/\\](?:generate-)?privacy-.*\.ts$/.test(path) });
+    symlinkSync(join(import.meta.dir, "../src"), join(root, "src"), "dir");
+    symlinkSync(join(import.meta.dir, "../node_modules"), join(root, "node_modules"), "dir");
+    const approval = { length: Buffer.byteLength(pair), sha256: createHash("sha256").update(pair).digest("hex"), collision };
+    writeFileSync(join(scripts, "privacy-approved-identity.ts"), `export const approvedIdentity = ${JSON.stringify(approval)};`);
+    const catalog = join(root, "catalog.json");
+    const scan = async (repo: string, count: number, options: {
+      extra?: string[]; raw?: string; flags?: string[]; landedBase?: string; environment?: Record<string, string>;
+      finding?: string;
+    } = {}) => {
+      const { extra = [], raw = "", flags = [], landedBase, environment, finding = "known_value" } = options;
+      writeFileSync(catalog, JSON.stringify({
+        schemaVersion: 1, normalization: "nfkc-lower-alnum-v1",
+        fingerprints: [collision, ...[name, approved.email, ...extra].flatMap(value =>
+          [false, true].map(exactOnly => knownValueFingerprint({ value, exactOnly })))],
+      }));
+      const result = await runPrivacyTestProcess({
+        cmd: landedBase ? [process.execPath, join(scripts, "privacy-landed-publication.ts")]
+          : [process.execPath, join(scripts, "privacy-publication-gate.ts"), "--require-known-values",
+            "--check-commits", "--base", "main", ...flags],
+        cwd: landedBase ? scripts : repo, stdout: "pipe", stderr: "pipe",
+        env: { ...process.env, ...environment, LLV_GATE_LOCK_DIR: fixtureSlot(),
+          PRIVACY_BASE_SHA: landedBase, PRIVACY_PUSH_TOKEN: undefined,
+          LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: catalog, LLV_PRIVACY_KNOWN_VALUES_FILE: "",
+          LLV_PRIVACY_KNOWN_VALUES: raw, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain",
+          LLV_REPOSITORY_PUBLICATION_IDENTITY: JSON.stringify({ policy: "repository", env: {
+            GIT_AUTHOR_NAME: other.name, GIT_AUTHOR_EMAIL: other.email,
+            GIT_COMMITTER_NAME: other.name, GIT_COMMITTER_EMAIL: other.email,
+          } }) },
+      });
+      const output = result.stdout.toString();
+      expect(result.stderr.toString()).toBe("");
+      expect(output).not.toContain(name);
+      expect(result.exitCode, output).toBe(count ? 1 : 0);
+      if (count) expect(output).toContain(`${finding}: ${count}\n`);
+      else expect(output).toBe("PRIVACY GATE: PASS\n");
+      return output;
+    };
+    return { root, name, approved, other, quiet, scan };
+  }
+
+  test("only the approved raw pair passes in author and committer fields", async () => {
+    const { name, approved, other, quiet, scan } = approvedPairFixture();
+    const repo = await gitRepo();
+    await commitWithIdentities(repo, "First", approved, quiet);
+    await commitWithIdentities(repo, "Second", quiet, approved);
+    await scan(repo, 0);
+    await scan(repo, 0, { raw: name });
+    for (const extra of ["Lantern", "4242", name + "42", "by: " + name]) {
+      await scan(repo, 2, { extra: [extra] });
+    }
+    await scan(repo, 2, { raw: name + " 42" });
+    for (const changed of [other, { ...approved, name: "Different" }, { ...approved, name: name.toLowerCase() },
+      { ...approved, email: approved.email.toLowerCase() }, { ...approved, name: name.replace("F", "%46") }]) {
+      await commitWithIdentities(repo, "Different committer", approved, changed);
+      await commitWithIdentities(repo, "Different author", changed, approved);
+    }
+    const refused = await scan(repo, 10);
+    for (const field of ["author", "committer"]) {
+      expect(refused.split(` ${field} identity contains known_value`)).toHaveLength(6);
+    }
+
+    const text = await gitRepo();
+    const attribution = `${name} <${approved.email}>`;
+    writeFileSync(join(text, "sample.txt"), attribution);
+    // Prime the ordinary policy's cache with the exact synthetic message.
+    writeFileSync(join(text, "same.txt"), `squash merge\n\nCo-authored-by: ${name} ${approved.email}\n`);
+    await commit(text, `Body\n\n${attribution}`, approved);
+    await commit(text, `Trailer\n\nCo-authored-by: ${attribution}`, approved);
+    expect(await scan(text, 4)).not.toContain("merge_boundary:");
+    const paths = await gitRepo();
+    writeFileSync(join(paths, name + ".txt"), "harmless");
+    writeFileSync(join(paths, approved.email + ".txt"), "harmless");
+    await commit(paths, "Named file", approved);
+    for (const flags of [[], ["--added-lines"]]) {
+      await scan(paths, 2, { flags });
+    }
+  }, 15000);
+
+  test("a second protected value inside an approved commit is still reported", async () => {
+    const { approved, quiet, scan } = approvedPairFixture();
+    const second = "Second-Harbour-Value";
+    const extra = [second];
+    const repo = await gitRepo();
+    await commit(repo, "Clean", approved);
+    await scan(repo, 0, { extra });
+    writeFileSync(join(repo, "second.txt"), second);
+    await commit(repo, `Body ${second}`, approved);
+    await commitWithIdentities(repo, "Committer", approved, { ...quiet, name: second });
+    for (const flags of [[], ["--added-lines"]]) {
+      const output = await scan(repo, 3, { extra, flags });
+      expect(output).not.toContain(second);
+      expect(output).toContain(" message known_value");
+      expect(output).toContain(" committer identity contains known_value");
+      expect(output).not.toContain(" author identity");
+    }
+  }, 15000);
+
+  test("the approved pair is refused in every pull request text", async () => {
+    const { root, name, approved, scan } = approvedPairFixture();
+    // Write the catalog and prove the same installation accepts the pair in Git's fields.
+    const repo = await gitRepo();
+    await commit(repo, "Fixture", approved);
+    await scan(repo, 0);
+    const audit = join(root, "scripts", "audit-fixture.ts");
+    writeFileSync(audit, `
+      import { auditGithubPublication } from "./privacy-github-audit";
+      import { formatPrivacyReport } from "./privacy-publication-gate";
+      const pair = process.env.FIXTURE_PAIR;
+      const surfaces = {
+        "/issues/7": { body: "", title: "", pull_request: {} }, "/issues/7/comments": [],
+        "/pulls/7": { body: "", title: "" }, "/pulls/7/comments": [], "/pulls/7/reviews": [],
+      };
+      const cases = { none: {}, title: { "/pulls/7": { body: "", title: pair } },
+        body: { "/pulls/7": { body: "Co-authored-by: " + pair, title: "" } },
+        comment: { "/issues/7/comments": [{ body: pair }] },
+        reviewComment: { "/pulls/7/comments": [{ body: pair }] }, review: { "/pulls/7/reviews": [{ body: pair }] } };
+      const reports = {};
+      for (const [label, changed] of Object.entries(cases)) {
+        reports[label] = formatPrivacyReport(await auditGithubPublication({
+          apiUrl: "https://api.github.test/", number: 7, repo: "example/repository", requireKnownValues: true,
+          token: "synthetic-github-audit-token",
+          fetcher: async input => {
+            const path = new URL(input).pathname.replace("/repos/example/repository", "");
+            const answer = { ...surfaces, ...changed }[path];
+            return answer ? Response.json(answer) : new Response(null, { status: 404 });
+          },
+        }));
+      }
+      console.log(JSON.stringify(reports));
+    `);
+    const result = await runPrivacyTestProcess({
+      cmd: [process.execPath, audit], cwd: root, stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, FIXTURE_PAIR: `${name} <${approved.email}>`,
+        LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: join(root, "catalog.json"),
+        LLV_PRIVACY_KNOWN_VALUES_FILE: "", LLV_PRIVACY_KNOWN_VALUES: "" },
+    });
+    expect(result.stderr.toString()).toBe("");
+    const { none, ...reports } = JSON.parse(result.stdout.toString()) as Record<string, string>;
+    expect(none).toBe("PRIVACY GATE: PASS\n");
+    expect(Object.keys(reports)).toHaveLength(5);
+    for (const report of Object.values(reports)) {
+      expect(report).toStartWith("PRIVACY GATE: FAIL\n");
+      expect(report).toContain("known_value: 1\n");
+      expect(report).not.toContain(name);
+    }
+  }, 15000);
+
+  test("no environment, dotenv, Git setting, account or candidate file can approve an identity", async () => {
+    const { root, name, approved, other, scan } = approvedPairFixture();
+    const repo = await gitRepo();
+    await commit(repo, "Different pair", other);
+    const expected = await scan(repo, 1);
+    const pair = `${other.name}\0${other.email}`;
+    const approval = { length: Buffer.byteLength(pair), sha256: createHash("sha256").update(pair).digest("hex"),
+      collision: knownValueFingerprint({ value: name + "4" }) };
+    const claims = {
+      approvedIdentity: JSON.stringify(approval), APPROVED_IDENTITY: JSON.stringify(approval),
+      LLV_PRIVACY_APPROVED_IDENTITY: JSON.stringify(approval), LLV_PRIVACY_APPROVED_IDENTITY_SHA256: approval.sha256,
+      GIT_AUTHOR_NAME: other.name, GIT_AUTHOR_EMAIL: other.email,
+      GIT_COMMITTER_NAME: other.name, GIT_COMMITTER_EMAIL: other.email,
+    };
+    const home = join(root, "home");
+    const settings = `[user]\n\tname = ${other.name}\n\temail = ${other.email}\n[log]\n\tmailmap = true\n`
+      + `[mailmap]\n\tfile = ${join(home, "mailmap")}\n`;
+    const mailmap = `${approved.name} <${approved.email}> ${other.name} <${other.email}>\n`;
+    mkdirSync(join(home, ".config", "gh"), { recursive: true });
+    writeFileSync(join(home, "mailmap"), mailmap);
+    writeFileSync(join(home, ".gitconfig"), settings);
+    writeFileSync(join(home, ".config", "gh", "hosts.yml"), JSON.stringify({ "github.com": { user: other.name } }));
+    // Excluded files reach Bun and Git without becoming publication input.
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "exclude"), ".env*\n.mailmap\n/scripts/\n");
+    writeFileSync(join(repo, ".git", "config"), readFileSync(join(repo, ".git", "config"), "utf8") + settings);
+    writeFileSync(join(repo, ".mailmap"), mailmap);
+    const dotenv = Object.entries(claims).map(([key, value]) => `${key}='${value}'\n`).join("");
+    for (const directory of [repo, root]) {
+      for (const file of [".env", ".env.local"]) writeFileSync(join(directory, file), dotenv);
+    }
+    mkdirSync(join(repo, "scripts"));
+    writeFileSync(join(repo, "scripts", "privacy-approved-identity.ts"), `export const approvedIdentity = ${claims.approvedIdentity};`);
+    const planted = { ...claims, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), GIT_CONFIG_GLOBAL: join(home, ".gitconfig") };
+    // The settings are live: Git itself now reads the approved pair here.
+    const mapped = await runPrivacyTestProcess({ cmd: ["git", "log", "-1", "--format=%aN <%aE>"], cwd: repo,
+      env: { ...process.env, ...planted }, stdout: "pipe", stderr: "pipe" });
+    expect(mapped.stdout.toString()).toBe(`${approved.name} <${approved.email}>\n`);
+    expect(await scan(repo, 1, { environment: planted })).toBe(expected);
+  }, 15000);
+
+  async function rawPairFixture() {
+    const { root, approved, other, scan } = approvedPairFixture();
+    // The landed entry point resolves ../candidate from the trusted scripts.
+    const repo = join(root, "candidate");
+    cpSync(await gitRepo(), repo, { recursive: true });
+    const base = await head(repo);
+    const tree = await identityField(repo, "%T");
+    const pair = `${approved.name} <${approved.email}>`;
+    const different = `${other.name} <${other.email}>`;
+    const record = async (author: string, committer: string, options: {
+      parent?: string; message?: string; malformed?: boolean; encoding?: string; stray?: string; decoy?: string;
+    } = {}) => {
+      const { parent = base, message = "Fixture", malformed, encoding, stray, decoy } = options;
+      const body = `tree ${tree}\n` + (parent ? `parent ${parent}\n` : "")
+        + `author ${author} 1 +0000\n` + (stray ? `${stray}\n` : "") + `committer ${committer} 1 +0000\n`
+        + (decoy ? `${decoy}\n` : "") + (encoding ? `encoding ${encoding}\n` : "") + `\n${message}\n`;
+      const object = await runPrivacyTestProcess({
+        cmd: ["git", "hash-object", "-t", "commit", "-w", "--stdin", ...(malformed ? ["--literally"] : [])], cwd: repo,
+        // One character is one byte, so a case can record bytes outside UTF-8.
+        stdin: Buffer.from(body, "latin1"), stdout: "pipe", stderr: "pipe",
+      });
+      expect(object.exitCode).toBe(0);
+      return object.stdout.toString().trim();
+    };
+    const check = async (count: number) => {
+      const output = await scan(repo, count);
+      expect(await scan(repo, count, { landedBase: base })).toBe(output);
+      return output;
+    };
+    return { repo, base, pair, different, record, scan, check };
+  }
+
+  test.each(["author", "committer"])("raw %s header refuses extra space around the name or the address", async (field) => {
+    const { repo, pair, record, check } = await rawPairFixture();
+    await runGit(repo, ["update-ref", "HEAD", await record(pair, pair)]);
+    await check(0);
+    for (const spaced of [` ${pair}`, pair.replace(" <", "  <"), pair.replace(" <", "\t <"),
+      pair.replace("<", "< "), pair.replace(">", " >")]) {
+      const tip = await record(field === "author" ? spaced : pair, field === "committer" ? spaced : pair, { malformed: true });
+      await runGit(repo, ["update-ref", "HEAD", tip]);
+      expect(await check(1)).toContain(`merge_boundary: ${tip.slice(0, 12)} ${field} identity contains known_value`);
+    }
+  }, 15000);
+
+  test("a declared legacy encoding refuses the approved pair", async () => {
+    const { repo, pair, record, scan } = await rawPairFixture();
+    await runGit(repo, ["update-ref", "HEAD", await record(pair, pair, { encoding: "UTF-8" })]);
+    await scan(repo, 0);
+    for (const encoding of ["ISO-8859-1", "UTF-16", "utf-7"]) {
+      await runGit(repo, ["update-ref", "HEAD", await record(pair, pair, { encoding })]);
+      const result = await scan(repo, 2, { finding: "inspection_error" });
+      expect(result).toContain("commit_message: framed messages unreadable\n");
+      expect(result).toContain("merge_boundary: range unreadable\n");
+    }
+  }, 15000);
+
+  // Each decoy reads as its own encoding line once a carriage return ends a
+  // line or the high bit is dropped. Git sees one header or one continuation.
+  const encodingDecoys = [
+    ["a carriage return", (encoding: string) => `note \rencoding ${encoding}`],
+    ["byte 0x8a", (encoding: string) => `note \x8aencoding ${encoding}`],
+    ["byte 0x8d", (encoding: string) => `note \x8dencoding ${encoding}`],
+    ["a high bit in the key", (encoding: string) => `\xe5ncoding ${encoding}`],
+    ["a carriage return in a signature", (encoding: string) => `gpgsig fixture\n \rencoding ${encoding}\n end`],
+    ["byte 0x8a in a signature", (encoding: string) => `gpgsig fixture\n \x8aencoding ${encoding}\n end`],
+  ] as const;
+
+  test.each(encodingDecoys)("%s cannot hide a declared legacy encoding", async (_label, decoy) => {
+    const { repo, base, pair, record, scan } = await rawPairFixture();
+    const mailbox = `<${["noreply", "example.invalid"].join("@")}>`;
+    const quiet = `Fixture Tool ${mailbox}`;
+    const protectedName = "J\xf6rg Nebelf\xfcrst";
+    const hiddenIdentity = `${protectedName} ${mailbox}`;
+    const verdict = async (author: string, committer: string, count: number, options: Parameters<typeof record>[2]) => {
+      const tip = await record(author, committer, options);
+      await runGit(repo, ["update-ref", "HEAD", tip]);
+      for (const [flags, landedBase] of [[[], undefined], [["--added-lines"], undefined], [[], base]] as const) {
+        const output = await scan(repo, count, { extra: [protectedName], finding: "inspection_error", flags: [...flags], landedBase });
+        if (count) expect(output).toContain("commit_message: framed messages unreadable\n");
+      }
+    };
+    const hidden = { decoy: decoy("UTF-8"), encoding: "ISO-8859-1" };
+    await verdict(hiddenIdentity, quiet, 2, hidden);
+    // The case is live: Git applies the encoding behind the decoy.
+    expect(await identityField(repo, "%an")).toBe(protectedName);
+    await verdict(quiet, hiddenIdentity, 2, hidden);
+    expect(await identityField(repo, "%cn")).toBe(protectedName);
+    await verdict(pair, pair, 2, hidden);
+    await verdict(pair, pair, 0, { decoy: decoy("UTF-8"), encoding: "UTF-8" });
+    // The gate refused a decoy naming a legacy encoding before; it still does.
+    await verdict(pair, pair, 2, { decoy: decoy("ISO-8859-1"), encoding: "UTF-8" });
+  }, 30000);
+
+  test("an encoding name is compared by its exact bytes", async () => {
+    const { repo, base, pair, record, scan } = await rawPairFixture();
+    // The C library ignores a carriage return in a name; byte 0xd5 is U with its high bit set.
+    for (const encoding of ["\rISO-8859-1", "UTF-8\r", "UTF-8\x8aISO-8859-1", "\xd5TF-8", " ISO-8859-1"]) {
+      await runGit(repo, ["update-ref", "HEAD", await record(pair, pair, { encoding })]);
+      for (const landedBase of [undefined, base]) await scan(repo, 2, { finding: "inspection_error", landedBase });
+    }
+  }, 15000);
+
+  test("a malformed identity header is scanned whole and never approved", async () => {
+    const { repo, pair, different, record, scan, check } = await rawPairFixture();
+    const quiet = `Fixture Tool <${["noreply", "example.invalid"].join("@")}>`;
+    const verdict = async (author: string, committer: string, count: number) => {
+      await runGit(repo, ["update-ref", "HEAD", await record(author, committer, { malformed: true })]);
+      return scan(repo, count);
+    };
+    // Harmless headers pass, as they did when Git split them for the gate.
+    for (const harmless of [quiet.replace(" <", "<"), quiet.slice(quiet.indexOf("<")), "Fixture Tool", `${quiet} extra`,
+      `${quiet} 1 +0000\ncommitter ${quiet}`]) {
+      await verdict(quiet, harmless, 0);
+    }
+    for (const field of ["author", "committer"]) {
+      for (const malformed of [pair.replace(" <", "<"), pair.slice(pair.indexOf("<")), pair.replace(">", ""),
+        pair.replace(/ <.*/, ""), `${pair} ${pair}`, `${pair} 1 +0000 `]) {
+        const output = await verdict(field === "author" ? malformed : quiet, field === "committer" ? malformed : quiet, 1);
+        expect(output).toContain(` ${field} identity contains known_value`);
+      }
+    }
+    // Git reads only the last of two committers; each one is reviewed here.
+    await runGit(repo, ["update-ref", "HEAD", await record(pair, `${different} 1 +0000\ncommitter ${pair}`, { malformed: true })]);
+    expect(await check(1)).toContain(" committer identity contains known_value");
+  }, 30000);
+
+  test("only parents directly after the tree make a forge-committed commit a merge", async () => {
+    const { repo, base, record, scan } = await rawPairFixture();
+    const quiet = `Fixture Tool <${["noreply", "example.invalid"].join("@")}>`;
+    const forge = `GitHub <${["noreply", "github.com"].join("@")}>`;
+    const side = await record(quiet, quiet, { message: "Side" });
+    const merge = `${base}\nparent ${side}`;
+    const verdict = async (parents: string, count: number, options: Parameters<typeof record>[2]) => {
+      const tip = await record(quiet, forge, { malformed: true, ...options });
+      await runGit(repo, ["update-ref", "HEAD", tip]);
+      // The layout is one Git reads, with the parents it reads from it.
+      expect(await identityField(repo, "%P")).toBe(parents);
+      for (const landedBase of [undefined, base]) await scan(repo, count, { finding: "email_address", landedBase });
+    };
+    await verdict(`${base} ${side}`, 0, { parent: merge });
+    await verdict(`${base} ${side}`, 0, { parent: merge, stray: "parent zz" });
+    await verdict(base, 1, {});
+    for (const stray of [`parent ${base}`, `parent ${side}`, "parent zz", `parent ${base}\nparent ${side}`]) {
+      await verdict(base, 1, { stray });
+      await verdict("", 1, { parent: "", stray });
+    }
+    await verdict(base, 1, { parent: `${base}\nfixture header\nparent ${side}` });
+  }, 30000);
+
+  test("local replacements cannot change the original range, messages or recorded identities", async () => {
+    const { repo, pair, different, record, check } = await rawPairFixture();
+    const parent = await record(different, pair, { message: pair });
+    const tip = await record(pair, different, { parent });
+    await runGit(repo, ["update-ref", "HEAD", tip]);
+    const original = await check(3);
+    expect(original).toContain(`commit_message: ${parent.slice(0, 12)} message`);
+    expect(original).toContain(`merge_boundary: ${parent.slice(0, 12)} author identity contains known_value`);
+    expect(original).toContain(`merge_boundary: ${tip.slice(0, 12)} committer identity contains known_value`);
+    // Replace just the identity, then hide the parent, then disconnect main.
+    for (const options of [{ parent }, {}, { parent: "" }]) {
+      const replacement = await record(pair, pair, options);
+      await runGit(repo, ["replace", "-f", tip, replacement]);
+      expect(await check(3)).toBe(original);
+    }
+  });
 
   test.concurrent.each(escapedVersionSourceLines)("escaped version source lines pass files and commit messages (%#)", async (line) => {
     const repo = await gitRepo();
