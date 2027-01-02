@@ -14,7 +14,7 @@ import { conversationIdentity } from "@/lib/accounts/identity";
 import {
   isQuietReconfigureFailure, onAccountChoiceRequest, pickApplying, readPickedAccount, requestAccountChoice, setPickedAccount, useIntendedAccount,
 } from "@/lib/accounts/intendedAccount";
-import { effortScale, registerCopilotEffortScales } from "@/lib/agent/efforts";
+import { acceptsEffort, effortAfterPersistent, effortScale, PERSISTENT_EFFORT, registerCopilotEffortScales } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, listedModels, modelDisplayName } from "@/lib/agent/models";
 import type { AgentModelOption } from "@/lib/agent/models";
 import type { CopilotModelEntry } from "@/lib/agent/copilotModels";
@@ -26,13 +26,13 @@ import type { FileEntry, RateLimitState } from "@/lib/types";
 import { accountWeeklyLeft, WeeklyColumn, weeklyLeftAria, weeklyLeftHint, type WeeklyLeft } from "./accountWeekly";
 import type { StripSurface } from "./agentCapabilities";
 import type { SendMenuAction } from "./ComposerBar";
-import { speedRefusalText, ULTRA_TIER, ultraRowOf, useCodexTierOffer, type UltraRow } from "./codexTierOffer";
+import { speedRefusalText, ULTRA_TIER, ultraRowOf, useCodexTierOffer, usePersistentOffer, type UltraRow } from "./codexTierOffer";
 import { reasoningTierLabel } from "./reasoningTier";
 import { EffortScale } from "./EffortPills";
 import { EngineMark } from "./EngineMark";
 import { browserPipelinePorts } from "./kanban/pipelinePorts";
 import type { RuntimeSession } from "./runtime/runtimeModel";
-import { stagePipelineId, stageRunOf, stageSwitchRequest, switchFailureText, switchOpen, switchRefusalText, type StageRun } from "./stageRuntimeSwitch";
+import { stagePipelineId, stageRunOf, stageSwitchRequest, switchFailureText, switchOpen, switchRefusalText, turnEndChangeOf, type StageRun } from "./stageRuntimeSwitch";
 import { pushTaskToast } from "./tasks/taskToast";
 import { engineTintOf } from "./utils";
 import {
@@ -52,7 +52,10 @@ import {
   storageKey,
   unlistedModelName,
   writeProfile,
+  draftWithEffort,
+  dropResumeSelection,
   dropStoredSelection,
+  resumeSelectionApplied,
   writeResumeProfile,
   type RuntimeDraft,
   type RuntimeProfile,
@@ -245,7 +248,8 @@ export function RuntimePill({
   );
   const stageRoute = stageRun?.live ? stageRun : null;
   const stageSwitch = stageRun?.attempt.runtimeSwitches?.at(-1) ?? null;
-  const stageMoving = switchOpen(stageSwitch) && stageRun?.attempt.state !== "needs_decision";
+  const turnEndChange = turnEndChangeOf(stageRun?.attempt);
+  const stageMoving = (switchOpen(stageSwitch) || turnEndChange?.phase === "waiting") && stageRun?.attempt.state !== "needs_decision";
   const stageFailure = useMemo(
     () => (stageRun ? switchFailureText(t, stageRun, { account: nameOf, effort: (tier) => reasoningTierLabel(t, tier) }) : null),
     [nameOf, stageRun, t],
@@ -299,7 +303,7 @@ export function RuntimePill({
   /* The structured face follows what the conversation runs. A poll that brings
      a different runtime replaces the face unless the operator's own change is
      still in flight; an applied change stands until the runtime moves. */
-  const observedKey = `${file.model ?? ""}|${file.launchModel ?? ""}|${file.effort ?? ""}|${file.fast ?? ""}|${file.serviceTier ?? ""}`;
+  const observedKey = `${file.model ?? ""}|${file.launchModel ?? ""}|${file.effort ?? ""}|${file.effortBeforePersistent ?? ""}|${file.fast ?? ""}|${file.serviceTier ?? ""}`;
   const seenObserved = useRef({ key: observedKey, path: file.path });
   /* eslint-disable react-hooks/set-state-in-effect -- syncing the face to the
      runtime the poll observed, the same external-store sync as the load above. */
@@ -319,6 +323,18 @@ export function RuntimePill({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [observedKey, file.path]);
   /* eslint-enable react-hooks/set-state-in-effect */
+
+  /* The choice saved for a resume is spent once the live conversation runs on it, and
+     void once a later choice took. A resume that failed leaves it for the next try. */
+  const seenApplyState = useRef(applyState);
+  useEffect(() => {
+    const took = applyState === "applied" && seenApplyState.current !== "applied";
+    seenApplyState.current = applyState;
+    if (!engine || (pillSurface !== "structured" && pillSurface !== "live-root")) return;
+    if (took || resumeSelectionApplied(file)) dropResumeSelection(file);
+    // The observed runtime and the settled phase are the triggers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [observedKey, file.path, pillSurface, applyState]);
 
   const clearBrowserProfileRollback = useCallback((operationId: string | null = null) => {
     const rollback = rollbackRef.current ?? readBrowserProfileRollback(file);
@@ -389,14 +405,14 @@ export function RuntimePill({
   /* A running stage: the pipeline takes the choice and continues the attempt on
      it. Nothing is kept in the browser profile, so a switch that does not take
      leaves the face on what the conversation runs. */
-  const applyStageSwitch = useCallback(async (run: StageRun, draft: RuntimeDraft, accountId?: string, speedChanged = false): Promise<boolean> => {
+  const applyStageSwitch = useCallback(async (run: StageRun, draft: RuntimeDraft, accountId?: string, speedChanged = false, atTurnEnd = false): Promise<boolean> => {
     if (!engine) return false;
     const revision = revisionRef.current;
     setApplyState("saving");
     setSpeedPending(null);
     setError("");
     const displayedTier = !speedChanged && engine === "codex" && file.serviceTier && draft.fast === !["default", "standard"].includes(file.serviceTier) ? file.serviceTier : null;
-    const answer = await browserPipelinePorts.patch(run.pipeline.id, stageSwitchRequest(run, engine, draft, accountId, displayedTier));
+    const answer = await browserPipelinePorts.patch(run.pipeline.id, stageSwitchRequest(run, engine, draft, accountId, displayedTier, atTurnEnd));
     if (revision !== revisionRef.current) return answer.ok;
     if (!answer.ok) {
       const refusal = switchRefusalText(t, answer);
@@ -409,7 +425,8 @@ export function RuntimePill({
     }
     /* The record the answer carries shows the switch under way and is watched below; with none, the attempt
        already runs on the choice. */
-    setApplyState(switchOpen(stageRunOf(file, answer.pipeline)?.attempt.runtimeSwitches?.at(-1)) ? "idle" : "applied");
+    const attempt = stageRunOf(file, answer.pipeline)?.attempt;
+    setApplyState(switchOpen(attempt?.runtimeSwitches?.at(-1)) || turnEndChangeOf(attempt)?.phase === "waiting" ? "idle" : "applied");
     return true;
   }, [engine, file, t]);
 
@@ -466,18 +483,19 @@ export function RuntimePill({
 
   /* The switch this page watched settle. One that was already over when the
      page opened is only shown, never announced again. */
-  const stageSwitchKey = stageSwitch ? `${stageSwitch.id}|${stageSwitch.phase}|${stageRun?.attempt.state ?? ""}` : null;
+  const followed = turnEndChange ?? stageSwitch;
+  const stageSwitchKey = followed ? `${followed.id}|${followed.phase}|${stageRun?.attempt.state ?? ""}` : null;
   const seenStageSwitch = useRef<string | null>(stageSwitchKey);
   /* eslint-disable react-hooks/set-state-in-effect -- settling the face on the
      switch record the poll brought, the same external-store sync as above. */
   useEffect(() => {
     const seen = seenStageSwitch.current;
     seenStageSwitch.current = stageSwitchKey;
-    if (!stageSwitch || seen === stageSwitchKey || !seen?.startsWith(`${stageSwitch.id}|`)) return;
-    if (stageSwitch.phase === "committed") {
+    if (!followed || seen === stageSwitchKey || !seen?.startsWith(`${followed.id}|`)) return;
+    if (followed.phase === "committed" || followed.phase === "applied") {
       setApplyState("applied");
       pushTaskToast("ok", t("runtimeConfig.applied"));
-    } else if (stageSwitch.phase === "superseded") {
+    } else if (followed.phase === "superseded") {
       setApplyState("idle");
     } else if (stageFailure) {
       liveDraftRef.current = defaults(file);
@@ -653,6 +671,19 @@ export function RuntimePill({
   const modelHold = modelUnknown ? modelHoldMessage(t, file) ?? t("runtimeConfig.modelUnknown") : null;
   const lockReason = modelHold ?? t("composer.settingsNextResume");
 
+  /* Persistent mode is a switch beside the reasoning levels. Turning it off goes
+     back to the effort it replaced, which the shown choice carries: this page's own
+     while it is unsaved, the server's once it is what the conversation runs. */
+  const persistentOn = face.effort === PERSISTENT_EFFORT;
+  // Asked of the account the next message goes to, which a waiting pick may have changed.
+  const persistentOffered = usePersistentOffer({ engine: engine ?? "", model: face.model, account: nextAccount, enabled: open && !persistentOn });
+  const keptEffort = useCallback((model: string, { effort: current, effortBeforePersistent }: RuntimeDraft) => {
+    const scale = effortScaleForModel(model);
+    return engine && acceptsEffort(engine, model, current, scale) ? current
+      : current === PERSISTENT_EFFORT && scale.length ? effortAfterPersistent(scale, effortBeforePersistent)
+        : scale[0] ?? current;
+  }, [effortScaleForModel, engine]);
+
   const announceCommit = useCallback((next: RuntimeDraft) => {
     const model = next.model ? (engine ? modelLabel(engine, next.model) : next.model) : unlistedModelName(file);
     const effort = reasoningTierLabel(t, next.effort);
@@ -664,15 +695,11 @@ export function RuntimePill({
     if (stageRoute) {
       revisionRef.current += 1;
       const current = liveDraftRef.current;
-      const scale = effortScaleForModel(patch.model ?? current.model);
-      const next: RuntimeDraft = {
-        ...current,
-        ...patch,
-        effort: patch.effort ?? (scale.includes(current.effort) ? current.effort : scale[0] ?? current.effort),
-      };
+      const next = draftWithEffort({ ...current, ...patch, effort: current.effort }, patch.effort ?? keptEffort(patch.model ?? current.model, current));
       liveDraftRef.current = next;
       setLiveDraft(next);
-      void applyStageSwitch(stageRoute, next, undefined, patch.fast !== undefined);
+      const modeAlone = Object.keys(patch).length === 1 && (next.effort === PERSISTENT_EFFORT) !== (current.effort === PERSISTENT_EFFORT);
+      void applyStageSwitch(stageRoute, next, undefined, patch.fast !== undefined, modeAlone);
       return;
     }
     if (pillSurface === "live-root" || pillSurface === "structured") {
@@ -699,12 +726,7 @@ export function RuntimePill({
       };
       rollbackRef.current = rollback;
       writeBrowserProfileRollback(file, rollback);
-      const scale = effortScaleForModel(patch.model ?? current.model);
-      const next: RuntimeDraft = {
-        ...current,
-        ...patch,
-        effort: patch.effort ?? (scale.includes(current.effort) ? current.effort : scale[0] ?? current.effort),
-      };
+      const next = draftWithEffort({ ...current, ...patch, effort: current.effort }, patch.effort ?? keptEffort(patch.model ?? current.model, current));
       liveDraftRef.current = next;
       setLiveDraft(next);
       try {
@@ -717,9 +739,9 @@ export function RuntimePill({
     }
     // Resume keeps a client-side profile that the next host launch consumes.
     if (pillSurface === "resume") {
-      const scale = effortScaleForModel(patch.model ?? face.model);
-      const nextPatch = patch.model && patch.effort === undefined && !scale.includes(face.effort)
-        ? { ...patch, effort: scale[0] ?? face.effort }
+      const kept = keptEffort(patch.model ?? face.model, face);
+      const nextPatch = patch.model && patch.effort === undefined && kept !== face.effort
+        ? { ...patch, effort: kept }
         : patch;
       announceCommit(writeResumeProfile(file, nextPatch));
     } else {
@@ -727,7 +749,7 @@ export function RuntimePill({
       announceCommit(effectiveProfile(file));
     }
     setVersion((v) => v + 1);
-  }, [engine, pillSurface, file, announceCommit, applyReconfigure, applyStageSwitch, runtimeSession, effortScaleForModel, face, stageRoute]);
+  }, [engine, pillSurface, file, announceCommit, applyReconfigure, applyStageSwitch, runtimeSession, keptEffort, face, stageRoute]);
 
   /**
    * #1846: an account pick for THIS conversation. It is shown in the same frame and sent as the
@@ -829,6 +851,10 @@ export function RuntimePill({
     commit({ effort: tier });
     if (!isMobile) closePopover();
   };
+  const persistentMode: PersistentMode | null = persistentOn || persistentOffered ? {
+    on: persistentOn,
+    toggle: () => selectEffort(persistentOn ? effortAfterPersistent(efforts, face.effortBeforePersistent) : PERSISTENT_EFFORT),
+  } : null;
   const selectModel = (id: string) => {
     if (modelLocked) return;
     if (face.model === id) return closePopover();
@@ -891,7 +917,7 @@ export function RuntimePill({
             ? `${faceLabel} · ${t(stageRoute ? "mobile2.composer.accountRunsOnMoving" : "mobile2.composer.accountRunsOnNext", { account: nameOf(runsOnAccount), next: nameOf(nextAccount) })}`
             : faceLabel}
         engine={engine}
-        text={limitedAccount ? chipText : `${faceModelShort}${tierSuffix}`}
+        text={limitedAccount ? chipText : `${faceModelShort}${persistentOn ? ` · ${faceTier}` : ""}${tierSuffix}`}
         effort={limitedAccount ? null : face.effort}
         nextAccount={accountChoice && moving ? nameOf(nextAccount) : null}
         title={shownError ?? chipText}
@@ -930,6 +956,7 @@ export function RuntimePill({
           lockReason={lockReason}
           hold={modelHold}
           onSelectEffort={selectEffort}
+          persistent={persistentMode}
           onSelectModel={selectModel}
           onSelectSpeed={selectSpeed}
           ultra={ultraRow}
@@ -965,6 +992,7 @@ export function RuntimePill({
           speedPending={applyState === "saving" ? speedPending : null}
           delivery={delivery}
           onSelectEffort={selectEffort}
+          persistent={persistentMode}
           onSelectModel={selectModel}
           onSelectSpeed={selectSpeed}
           ultra={ultraRow}
@@ -1133,6 +1161,9 @@ function accountLine(t: TFunction, account: string, choice: AccountChoice | null
     : t("mobile2.composer.accountRunsOn", { account: nameOf(account) });
 }
 
+/** The persistent-mode switch of the runtime panels. */
+export interface PersistentMode { on: boolean; toggle: () => void }
+
 interface PanelProps {
   accessibleLabel?: string;
   t: TFunction;
@@ -1169,6 +1200,8 @@ interface PanelProps {
   /** Visible words for why reasoning and speed are held (no model, or one the pickers cannot send); absent when nothing is held. */
   hold?: string | null;
   onSelectEffort: (tier: string) => void;
+  /** Codex's persistent mode, where it is offered or on; absent, there is no row. */
+  persistent?: PersistentMode | null;
   onSelectModel: (id: string) => void;
   onSelectSpeed: (tier: SpeedTier) => void;
   /** The Ultra speed row, on a surface that offers it; absent, the rows are Standard and Fast. */
@@ -1181,7 +1214,7 @@ interface PanelProps {
 export function RuntimePopover({
   t, accessibleLabel, engine, modelOptions, account, nameOf, accountChoice, error, accountStart = null, menuLabel = null, ownAccounts = null, face, modelName = null, efforts, speedShown, speedDetail, panel, setPanel,
   effortLocked, modelLocked, speedLocked, lockReason, hold = null,
-  onSelectEffort, onSelectModel, onSelectSpeed, ultra = null, speedError = null, onClose, at, owner,
+  onSelectEffort, persistent = null, onSelectModel, onSelectSpeed, ultra = null, speedError = null, onClose, at, owner,
 }: PanelProps & {
   panel: Panel;
   setPanel: (p: Panel) => void;
@@ -1200,9 +1233,9 @@ export function RuntimePopover({
   // Rows for the current panel (document order), each with an enabled flag.
   const rows = useMemo(() => buildRows({
     t, engine, modelOptions, face, modelName, efforts, speedShown, speedDetail, panel, effortLocked, modelLocked, speedLocked, lockReason,
-    onSelectEffort, onSelectModel, onSelectSpeed, ultra, onOpenPanel: setPanel, accountChoice, accountOptions, nameOf, accountStart, now,
+    onSelectEffort, persistent, onSelectModel, onSelectSpeed, ultra, onOpenPanel: setPanel, accountChoice, accountOptions, nameOf, accountStart, now,
   }), [accountStart, now, t, engine, face, modelName, efforts, speedShown, speedDetail, panel, effortLocked, modelLocked, speedLocked, lockReason,
-    onSelectEffort, onSelectModel, onSelectSpeed, ultra, setPanel, accountChoice, accountOptions, nameOf, modelOptions]);
+    onSelectEffort, persistent, onSelectModel, onSelectSpeed, ultra, setPanel, accountChoice, accountOptions, nameOf, modelOptions]);
 
   const focusableIndexes = useMemo(
     () => rows.map((row, index) => (row.enabled || row.unavailable ? index : -1)).filter((index) => index >= 0),
@@ -1303,6 +1336,12 @@ export function RuntimePopover({
             ))}
           </RowGroup>
           <div className="mx-2 my-1 border-t border-border/70" role="separator" />
+          {rows.filter((row) => row.kind === "mode").map((row) => (
+            <div key={row.key} role="none">
+              <MenuRow row={row} active={rows.indexOf(row) === activeIndex} refFor={(el) => { rowRefs.current[rows.indexOf(row)] = el; }} />
+              <div className="mx-2 my-1 border-t border-border/70" role="separator" />
+            </div>
+          ))}
           {rows.filter((row) => row.kind === "submenu").map((row) => (
             <MenuRow key={row.key} row={row} active={rows.indexOf(row) === activeIndex} refFor={(el) => { rowRefs.current[rows.indexOf(row)] = el; }} />
           ))}
@@ -1333,7 +1372,7 @@ function RowGroup({ label, children }: { label: string; children: React.ReactNod
 
 interface Row {
   key: string;
-  kind: "tier" | "submenu" | "back" | "model" | "speed" | "account";
+  kind: "tier" | "mode" | "submenu" | "back" | "model" | "speed" | "account";
   label: string;
   /** Accessible name when it must differ from the visible label (the back row:
       "Back — Model", so it never collides with the submenu row's name). */
@@ -1349,7 +1388,7 @@ interface Row {
   /** Why the row cannot be chosen, as a visible line under it rather than a tooltip. */
   note?: string;
   submenu?: "model" | "speed" | "account";
-  role: "menuitemradio" | "menuitem";
+  role: "menuitemradio" | "menuitemcheckbox" | "menuitem";
   /** An account row's weekly limit left, drawn as the footer draws it; absent without a weekly reading. */
   weekly?: WeeklyLeft | null;
   /** Some account row of the list has a weekly reading, so every account row keeps the weekly column. */
@@ -1385,7 +1424,7 @@ function EngineAccountsFeed({ engine, onAccounts }: {
 
 function buildRows({
   t, engine, modelOptions, face, modelName, efforts, speedShown, speedDetail, panel, effortLocked, modelLocked, speedLocked, lockReason,
-  onSelectEffort, onSelectModel, onSelectSpeed, ultra = null, onOpenPanel, accountChoice, accountOptions, nameOf, accountStart, now,
+  onSelectEffort, persistent = null, onSelectModel, onSelectSpeed, ultra = null, onOpenPanel, accountChoice, accountOptions, nameOf, accountStart, now,
 }: Omit<PanelProps, "onClose" | "account" | "accessibleLabel"> & {
   panel: Panel;
   onOpenPanel: (panel: Panel) => void;
@@ -1506,7 +1545,12 @@ function buildRows({
       checked: false, enabled: true, submenu: "account", role: "menuitem", activate: () => onOpenPanel("account"),
     });
   }
-  return [...tiers, ...submenus];
+  const mode: Row[] = persistent ? [{
+    key: "persistent", kind: "mode", label: t("reasoningTier.persistent"), note: t("reasoningTier.persistentHint"),
+    checked: persistent.on, enabled: !effortLocked, reason: effortLocked ? lockReason : undefined,
+    role: "menuitemcheckbox", activate: persistent.toggle,
+  }] : [];
+  return [...tiers, ...mode, ...submenus];
 }
 
 /** A single popover row; the container wires `activate` and the roving-focus
@@ -1544,7 +1588,7 @@ function MenuRow({
       ref={refFor}
       type="button"
       role={row.role}
-      aria-checked={row.role === "menuitemradio" ? row.checked : undefined}
+      aria-checked={row.role !== "menuitem" ? row.checked : undefined}
       aria-haspopup={isSubmenu ? "menu" : undefined}
       aria-disabled={!row.enabled || undefined}
       disabled={!row.enabled && !row.unavailable}
@@ -1584,7 +1628,7 @@ function MenuRow({
 export function RuntimeSheet({
   t, accessibleLabel, engine, modelOptions, account, nameOf, accountChoice, error, accountStart = null, menuLabel = null, ownAccounts = null, owner, face, modelName = null, efforts, speedShown, speedDetail,
   effortLocked, modelLocked, speedLocked, lockReason, hold = null, limit = null, heading = null, tierName = null, speedPending = null,
-  onSelectEffort, onSelectModel, onSelectSpeed, ultra = null, speedError = null, delivery = null, onClose,
+  onSelectEffort, persistent = null, onSelectModel, onSelectSpeed, ultra = null, speedError = null, delivery = null, onClose,
 }: PanelProps & {
   /** How the next message is delivered: its switches stand first, the other
       ways to send it last. */
@@ -1727,6 +1771,13 @@ export function RuntimeSheet({
           ))}
         </SheetSection>
 
+        {persistent ? (
+          <div className="mb-2 border-t border-border pt-2" data-runtime-persistent>
+            <SheetRow role="switch" label={t("reasoningTier.persistent")} note={t("reasoningTier.persistentHint")} checked={persistent.on}
+              disabled={effortLocked} reason={effortLocked ? lockReason : undefined} onSelect={persistent.toggle} />
+          </div>
+        ) : null}
+
         {speedShown ? (
           <SheetSection label={t("composer.speedGroup")}>
             <SheetRow label={t("composer.speedStandard")} checked={speed === "default"} disabled={speedLocked} reason={speedLocked ? lockReason : undefined} pending={speedPending === "default" ? pendingWords : undefined} onSelect={() => onSelectSpeed("default")} />
@@ -1787,12 +1838,17 @@ function DeliveryRow({ action, onClose }: { action: SendMenuAction; onClose: () 
         <span className="block text-body text-primary">{action.label}</span>
         {action.description ? <span className="block text-label leading-snug text-secondary">{action.description}</span> : null}
       </span>
-      {setting ? (
-        <span aria-hidden className={`relative inline-flex h-6 w-10 shrink-0 rounded-full transition-colors ${action.checked ? "bg-accent" : "bg-muted"}`}>
-          <span className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-card transition-[left] ${action.checked ? "left-[19px]" : "left-[3px]"}`} />
-        </span>
-      ) : null}
+      {setting ? <SwitchTrack on={action.checked!} /> : null}
     </button>
+  );
+}
+
+/** The track every switch of the sheet draws, in both of its states. */
+function SwitchTrack({ on }: { on: boolean }) {
+  return (
+    <span aria-hidden data-runtime-switch={on ? "on" : "off"} className={`relative inline-flex h-6 w-10 shrink-0 rounded-full transition-colors ${on ? "bg-accent" : "bg-muted"}`}>
+      <span className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-card transition-[left] ${on ? "left-[19px]" : "left-[3px]"}`} />
+    </span>
   );
 }
 
@@ -2048,8 +2104,9 @@ function AccountSectionRows({ t, engine, account, nameOf, limit, choice, start =
 }
 
 function SheetRow({
-  label, checked, disabled = false, unavailable = false, reason, note, pending, value, onSelect,
+  label, checked, disabled = false, unavailable = false, reason, note, pending, value, onSelect, role = "radio",
 }: {
+  role?: "radio" | "switch";
   label: string;
   checked: boolean;
   disabled?: boolean;
@@ -2068,7 +2125,7 @@ function SheetRow({
     <>
     <button
       type="button"
-      role="radio"
+      role={role}
       aria-checked={checked}
       aria-disabled={disabled || unavailable || undefined}
       disabled={disabled}
@@ -2080,7 +2137,7 @@ function SheetRow({
       data-runtime-sheet-row
       data-runtime-sheet-value={value}
       className={`flex min-h-11 w-full items-center gap-2 rounded-control px-2 text-left text-body hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50 aria-disabled:opacity-50 ${
-        checked ? "text-primary" : "text-secondary"
+        checked || role === "switch" ? "text-primary" : "text-secondary"
       }`}
     >
       <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -2091,7 +2148,7 @@ function SheetRow({
           <span className="shrink-0 text-label font-semibold text-accent" data-runtime-sheet-pending>{pending}</span>
           <Loader2 className="h-4 w-4 shrink-0 animate-spin text-accent motion-reduce:animate-none" aria-hidden />
         </>
-      ) : checked ? <Check className="h-4 w-4 shrink-0 text-accent" aria-hidden /> : null}
+      ) : role === "switch" ? <SwitchTrack on={checked} /> : checked ? <Check className="h-4 w-4 shrink-0 text-accent" aria-hidden /> : null}
     </button>
     {/* Outside the button, so the reason keeps full contrast while the row is dimmed. */}
     {note ? <span id={noteId} role="none" className="-mt-1 block px-2 pb-1.5 text-label leading-snug text-muted" data-runtime-row-note>{note}</span> : null}

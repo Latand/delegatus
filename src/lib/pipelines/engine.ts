@@ -53,7 +53,7 @@ import { claimIdleStop, claimWithdrawal, consumeWithdrawalRefusal, hasWithdrawal
 import { pipelineStageHostTerminationSourceCurrent, probePipelineStageHostTermination, type HostTerminationInput, type HostTerminationProbe } from "./hostTermination";
 import { guardHostTerminationCheckpoint, hostTerminationKey } from "./hostTerminationProof";
 import { settleAttemptAccounting } from "./attemptAccounting";
-import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntimeSwitch, pendingRuntimeSwitchRetry, recoverableRuntimeSwitch, parkRuntimeSwitch, requestRuntimeSwitchRetry, switchOperationKey, driveRuntimeSwitch, runtimeTargetsEqual, hasRuntimeSwitchKill, cancelPendingRuntimeSwitch, RuntimeSwitchSuperseded, runtimeSwitchControlAcknowledgement, runtimeSwitchReconfigureOutcome, RUNTIME_SWITCH_BUDGET_MS } from "./runtimeSwitch";
+import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntimeSwitch, pendingRuntimeSwitchRetry, recoverableRuntimeSwitch, parkRuntimeSwitch, requestRuntimeSwitchRetry, switchOperationKey, driveRuntimeSwitch, runtimeTargetsEqual, hasRuntimeSwitchKill, cancelPendingRuntimeSwitch, RuntimeSwitchSuperseded, runtimeSwitchControlAcknowledgement, runtimeSwitchReconfigureOutcome, turnEndChangeState, type TurnEndChangeState, RUNTIME_SWITCH_BUDGET_MS } from "./runtimeSwitch";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { firstMessageReceiptFor, resolveSendReceipt, SEND_LOST_REASON, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
@@ -61,7 +61,7 @@ import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationSt
 import { stageRepairDelivery } from "./repairDelivery";
 import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication, STAGE_SETTLEMENT_ADMISSION_SUPERSEDED, supersededAdmission } from "./publicationHistory";
 import type { RuntimeSwitchDelivery } from "./runtimeSwitch";
-import type { PipelineAccountHold, PipelineRuntimeSwitch } from "./types";
+import type { PipelineAccountHold, PipelineRuntimeSwitch, PipelineTurnEndChange } from "./types";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { isAccountMutationContention } from "@/lib/accounts/contentionMessage";
 import { AccountCommitBusyError } from "@/lib/accounts/accountMutationContext";
@@ -83,6 +83,8 @@ import path from "node:path";
 
 import { activeDrain, type DrainLease } from "@/lib/selfUpdate/drain";
 import { tryConversationActuation, withConversationActuation } from "@/lib/deliveryActuation";
+import { readCodexCliVersion } from "@/lib/accounts/codexCliPersistent";
+import { accountsWithoutPersistent, PersistentModeUnavailableError, persistentRefusal } from "@/lib/accounts/codexPersistent";
 import { codexServiceTierRefusal, hiddenAccountsTierRefusal, tierOffers, CodexServiceTierUnavailableError } from "@/lib/accounts/codexServiceTiers";
 import { codexSessionRoots, listCodexAccounts } from "@/lib/accounts/codex";
 import { listAntigravityAccounts } from "@/lib/accounts/antigravity";
@@ -106,7 +108,7 @@ import { claudeProjectRoots, listClaudeAccounts, mirroredClaudeTranscriptPath } 
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
-import { freshSpecFor } from "@/lib/agent/cli";
+import { freshSpecFor, resolveCodexBinary } from "@/lib/agent/cli";
 import { agentRegistry, conversationIdsResolvingTo, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, setupTreeProvenGone, resolveConversationAlias, isRegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
@@ -191,7 +193,7 @@ import { loadPipelinesForTasks } from "./store";
 import { preparePipelineRepository, readRepositoryInitialization } from "./initializeRepository";
 import { classifyProviderCondition, CODEX_CYBERSECURITY_REFUSAL, CODEX_WORKSPACE_REQUIREMENTS_FAILURE, type ProviderCondition } from "./providerConditions";
 import { equivalentConfig } from "@/lib/roles/equivalents";
-import { clampEffortToScale } from "@/lib/agent/efforts";
+import { clampEffortToScale, effortWithoutMode, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { isStagePromptContext, keptReportText, renderCutRetryInput, renderKeptReportInput, renderDecisionInput, renderOutOfMemoryRetryInput } from "./prompts";
 import { composeStageInput, composeStageMessage } from "./stageInput";
 import { publicationDecisionQuestion, publicationRefusalHandoff, publicationRefusalText, publicationRepairInput, withoutPublicationRefusals } from "./publicationRefusal";
@@ -637,6 +639,10 @@ export interface PipelinePorts {
   runtimeSwitchTierCut?(conversationId: string, operationId: string, turnId?: string): "armed" | "cut" | "turn-ended" | "cancelled" | "host-gone" | "unknown" | Promise<"armed" | "cut" | "turn-ended" | "cancelled" | "host-gone" | "unknown">;
   cancelRuntimeSwitchTierCut?(conversationId: string, operationId: string): void | Promise<void>;
   runtimeSwitchOutcome?(conversationId: string, operationId: string): Promise<{ state: "pending" | "applied" | "failed" | "superseded"; error?: string }>;
+  /** What became of a change that waits for the turn's end. `absent`: nothing ever took it, so it may be sent again under its key. */
+  turnEndChangeOutcome?(conversationId: string, operationId: string): Promise<TurnEndChangeState>;
+  /** The effort the conversation's running turn was accepted with; null while none runs or nothing recorded it. */
+  conversationTurnEffort?(conversationId: string): string | null;
   cancelRuntimeSwitch?(conversationId: string, operationId: string): Promise<void>;
   runtimeSwitchDelivery?(conversationId: string, clientMessageId: string): RuntimeSwitchDelivery | Promise<RuntimeSwitchDelivery>;
   /** Withdraw old producers; null proves they cannot create another writer. */
@@ -833,6 +839,13 @@ function stageSizingRefusal(
   return violations.length ? { error: pipelineValidationError(violations), violations, status: 400 } : null;
 }
 
+/** Whether a request chooses persistent mode for a stage: the checks below read the CLI's
+    last answer, so the callers ask it before they take the pipeline lock. */
+function namesPersistentMode(req: { effort?: unknown; stages?: unknown; stage?: unknown }): boolean {
+  const stages = [req, req.stage, ...(Array.isArray(req.stages) ? req.stages : [])] as ({ effort?: unknown } | null | undefined)[];
+  return stages.some(stage => stage && typeof stage === "object" && stage.effort === PERSISTENT_EFFORT);
+}
+
 /** Create/override-time reading of #1279's rule, over stages already
     normalized. The launch re-reads it at the seam; this is what keeps a plan
     that could never run from being stored in the first place. */
@@ -864,10 +877,24 @@ function stageAccountRefusal(
         continue;
       }
     }
+    const persistent = engine === "codex" && stage.effectiveRole.effort === PERSISTENT_EFFORT && !isCloudRuntime(stage.runtime);
+    if (persistent) {
+      const read = stageAccountPool(ports, project, engine);
+      if ("refusal" in read) return read.refusal;
+      const refusal = persistentRefusal(listCodexAccounts().filter(account => (read.pool === null || read.pool.includes(account.id)) && (!requested || account.id === requested)),
+        engine, stage.effectiveRole.model, PERSISTENT_EFFORT);
+      if (refusal) {
+        violations.push({ field: `stages[${index}].effort`, message: refusal, expected: "an effort the stage's model and account list" });
+        continue;
+      }
+    }
     if (tier && tier !== "default" && tier !== "standard" && stage.effectiveRole.serviceTierSource === "explicit") {
       const read = stageAccountPool(ports, project, "codex");
       if ("refusal" in read) return read.refusal;
-      const accounts = listCodexAccounts().filter(account => (read.pool === null || read.pool.includes(account.id)) && (!requested || account.id === requested));
+      const allowedAccounts = listCodexAccounts().filter(account => (read.pool === null || read.pool.includes(account.id)) && (!requested || account.id === requested));
+      // One account has to offer both: a tier on an account without the mode serves nothing.
+      const withoutMode = persistent ? accountsWithoutPersistent(allowedAccounts, stage.effectiveRole.model!) : [];
+      const accounts = allowedAccounts.filter(account => !withoutMode.includes(account.id));
       const offers = tierOffers(accounts, stage.effectiveRole.model!, tier);
       if (!offers.offering.length) violations.push({ field: `stages[${index}].serviceTier`,
         message: memberBound && read.pool === null ? hiddenAccountsTierRefusal(stage.effectiveRole.model!, tier) : codexServiceTierRefusal(accounts, stage.effectiveRole.model!, tier, requested),
@@ -978,8 +1005,16 @@ async function spawnPipelineAgent(
   let serviceTier = desiredTier ?? null;
   const accounts = input.role.engine === "codex" ? listCodexAccounts() : [];
   const pool = input.role.engine === "antigravity" ? null : allowedAccountIdsForProject(input.project, input.role.engine);
-  const candidates = accounts.filter(account => (pool === null || pool.includes(account.id))
+  const permitted = accounts.filter(account => (pool === null || pool.includes(account.id))
     && (!input.requestedAccountId || account.id === input.requestedAccountId));
+  /* The CLI is asked now, under both names a launch runs it by: the host's and the command's. */
+  if (input.role.engine === "codex" && input.role.effort === PERSISTENT_EFFORT)
+    await Promise.all([undefined, resolveCodexBinary()].map(binary => readCodexCliVersion({ binary, fresh: true })));
+  const persistentUnavailable = persistentRefusal(permitted, input.role.engine, input.role.model, input.role.effort);
+  if (persistentUnavailable) throw new PersistentModeUnavailableError(persistentUnavailable);
+  /* The chosen mode comes before a speed: tiers are read among the accounts that run it. */
+  const withoutMode = input.role.effort === PERSISTENT_EFFORT ? accountsWithoutPersistent(permitted, input.role.model!) : [];
+  const candidates = permitted.filter(account => !withoutMode.includes(account.id));
   let offers = desiredTier ? tierOffers(candidates, input.role.model!, desiredTier) : null;
   const required = input.role.serviceTierSource !== "role-default";
   if (offers && !offers.offering.length) {
@@ -990,11 +1025,12 @@ async function spawnPipelineAgent(
       : codexServiceTierRefusal(candidates, input.role.model!, desiredTier!, input.requestedAccountId));
     serviceTier = null;
   }
+  const unavailableAccountIds = [...input.unavailableAccountIds ?? [], ...withoutMode];
   const request = {
     project: input.project, requestedId: input.requestedAccountId, model: input.role.model,
     requireCapacity: input.requireAccountCapacity,
-    ...((input.unavailableAccountIds?.length || (serviceTier && offers?.lacking.length))
-      ? { unavailableIds: [...input.unavailableAccountIds ?? [], ...(serviceTier ? offers?.lacking ?? [] : [])] } : {}),
+    ...((unavailableAccountIds.length || (serviceTier && offers?.lacking.length))
+      ? { unavailableIds: [...unavailableAccountIds, ...(serviceTier ? offers?.lacking ?? [] : [])] } : {}),
   };
   let resolution;
   if (automaticTierPreference && input.role.engine === "codex" && input.role.model) {
@@ -1009,7 +1045,7 @@ async function spawnPipelineAgent(
       serviceTier = choice.tier;
       offers = choice.offers;
       const attemptRequest = { ...request,
-        unavailableIds: [...input.unavailableAccountIds ?? [], ...choice.offers.lacking],
+        unavailableIds: [...unavailableAccountIds, ...choice.offers.lacking],
       };
       resolution = await resolveProjectSpawnAfterLiveRead(input.role.engine, attemptRequest);
       if (resolution.kind === "available") break;
@@ -1020,7 +1056,7 @@ async function spawnPipelineAgent(
     resolution = await resolveProjectSpawnAfterLiveRead(input.role.engine, request);
     if (resolution.kind !== "available" && serviceTier && !required) {
       serviceTier = null;
-      resolution = await resolveProjectSpawnAfterLiveRead(input.role.engine, { ...request, unavailableIds: input.unavailableAccountIds ?? [] });
+      resolution = await resolveProjectSpawnAfterLiveRead(input.role.engine, { ...request, unavailableIds: unavailableAccountIds });
     }
   }
   if (resolution.kind !== "available") {
@@ -3579,6 +3615,19 @@ export function defaultPipelinePorts(
       if (status?.receipt.status === "failed") return { state: "failed", error: "runtime switch failed" };
       return { state: current && status?.receipt.status === "applied" ? "superseded" : "pending" };
     },
+    turnEndChangeOutcome: async (conversationId, operationId) => {
+      const conversation = registry.conversation(conversationId as ViewerConversationId);
+      const client = runtimeHostClient();
+      try { return turnEndChangeState(operationId, conversation?.reconfigure, client ? (await client.operationStatus(operationId))?.receipt : null); }
+      catch { return turnEndChangeState(operationId, conversation?.reconfigure, undefined); }
+    },
+    conversationTurnEffort: (conversationId) => {
+      const conversation = registry.conversation(conversationId as ViewerConversationId);
+      const generation = conversation?.generations.at(-1);
+      const host = conversation && generation
+        ? registry.readOnlySnapshot().entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })]?.structuredHost : null;
+      return host?.activeTurnRef ? host.activeTurnEffort ?? null : null;
+    },
     cancelRuntimeSwitch: async (conversationId, operationId) => {
       await cancelPendingRuntimeSwitch(registry, conversationId, operationId);
     },
@@ -5337,7 +5386,7 @@ async function recoverProviderCut(
     if (!pinned && !claudeStays && !triedAccounts.includes(migration.targetId)) {
       try {
         const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-          project: pipeline.project, model: attempt.effectiveRole.model, requestedId: migration.targetId,
+          project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, requestedId: migration.targetId,
           unavailableIds: triedAccounts,
         });
         if (resolution.kind === "available" && resolution.account.accountId === migration.targetId) {
@@ -5352,7 +5401,7 @@ async function recoverProviderCut(
     if (condition.kind === "usage_limit") exhaustedReset = providerRetryReset(pipeline, attempt, ports);
     try {
       const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-        project: pipeline.project, model: attempt.effectiveRole.model,
+        project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort,
         unavailableIds: usageLimitsOn(attempt, engine)
           .filter((item) => !providerAccountRecovered(pipeline, attempt, item.accountId, item.limitedAt ?? null, item.resetsAt, ports))
           .map((item) => item.accountId).concat(wait.failedAccounts ?? [], triedAccounts),
@@ -5980,6 +6029,8 @@ async function newAttempt(pipeline: Pipeline, stage: PipelineStage, now: string,
 function bindAttemptDefinition(stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts): void {
   delete attempt.readsRoleTable;
   if (attempt.definition) return;
+  // A stage whose creator named no effort never starts in a mode something else left on it.
+  if (stage.effort !== PERSISTENT_EFFORT) stage.effectiveRole.effort = effortWithoutMode(stage.effectiveRole.effort);
   attempt.effectiveRole = structuredClone(stage.effectiveRole);
   attempt.definition = {
     boundAt: ports.now(),
@@ -7115,6 +7166,35 @@ function recordSettledPublicationFailure(pipeline: Pipeline, attempt: PipelineSt
     notLanded && !failure ? [0, ...PUBLICATION_RETRY_DELAYS_MS.slice(1)] : PUBLICATION_RETRY_DELAYS_MS);
 }
 
+/** Whether the repair turn runs, or ran, in persistent mode. The attempt records what it was
+    launched with, and the effort may have changed since: a running turn says what it was
+    accepted with, and a finished one is placed before or after the change. */
+function persistentRepairTurn(worker: PipelineStageAttempt, ports: PipelinePorts, durable: StageTurnEvidence | null): boolean {
+  const running = worker.conversationId ? ports.conversationTurnEffort?.(worker.conversationId) ?? null : null;
+  if (running) return running === PERSISTENT_EFFORT;
+  const change = worker.turnEndChange;
+  if (change?.phase === "applied" && change.settledAt) {
+    const lastAt = Math.max(durable?.lastRecordAt ?? 0, durable?.message?.ts ?? 0);
+    return (lastAt > unixMs(change.settledAt) ? change.toEffort : change.fromEffort) === PERSISTENT_EFFORT;
+  }
+  return worker.effectiveRole.effort === PERSISTENT_EFFORT;
+}
+
+/** Whether a repair asked of a producer in persistent mode is still being worked on.
+    The windows below bound asking for a repair and losing it. The running time of a
+    turn that was chosen to last for hours is not theirs. */
+async function persistentRepairRuns(worker: PipelineStageAttempt, ports: PipelinePorts, active: boolean | null, durable: StageTurnEvidence | null): Promise<boolean> {
+  if (!worker.conversationId || !persistentRepairTurn(worker, ports, durable)) return false;
+  if (active !== null) return active;
+  return durable?.turn === "busy" && await ports.publicationRepairProducerState?.(worker.conversationId) !== "gone";
+}
+
+/** When a repair window closes. After a persistent producer's turn it is counted from that turn's last record. */
+function repairDeadline(worker: PipelineStageAttempt, ports: PipelinePorts, durable: StageTurnEvidence | null, askedAt: string, windowMs: number): number {
+  const from = unixMs(askedAt);
+  return (persistentRepairTurn(worker, ports, durable) ? Math.max(from, durable?.lastRecordAt ?? 0, durable?.message?.ts ?? 0) : from) + windowMs;
+}
+
 const PR_INSPECTION_RETRY_MS = [1_000, 5_000, 15_000];
 const SUMMARY_REWRITE_LIMIT = 2;
 const SUMMARY_REWRITE_WAIT_MS = 10 * 60_000;
@@ -7195,9 +7275,11 @@ async function settleSummaryRewrite(pipeline: Pipeline, owner: PipelineStageAtte
   const evidence = await stageRepairEvidence(worker, ports);
   const background = liveBackgroundTasks(evidence?.backgroundTasks ?? [], unixMs(ports.now())).length > 0;
   const finished = active === false && !outstanding && evidence?.turn === "terminal" && !background;
-  const deadline = unixMs(repair.requestedAt) + SUMMARY_REWRITE_WAIT_MS;
+  // A request nobody took keeps its own window; only an accepted turn has running time.
+  const taken = repair.state === "answered" || repair.delivered === true;
+  const deadline = taken ? repairDeadline(worker, ports, evidence, repair.requestedAt, SUMMARY_REWRITE_WAIT_MS) : unixMs(repair.requestedAt) + SUMMARY_REWRITE_WAIT_MS;
   if (repair.state === "answered" && finished && repair.answeredAt && unixMs(repair.answeredAt) < deadline) return true;
-  if (unixMs(ports.now()) >= deadline) {
+  if (unixMs(ports.now()) >= deadline && !(taken && await persistentRepairRuns(worker, ports, active, evidence))) {
     const held = [repair.state !== "answered" && "replacement report pending",
       active === true && "producer active", active === null && "producer activity unknown", outstanding && "delivery outstanding",
       evidence?.turn !== "terminal" && "terminal transcript evidence unavailable", background && "background work active"].filter(Boolean);
@@ -8259,7 +8341,8 @@ async function settlePublicationRepairWithCustody(
   if (worker?.attempt.launchId && worker.attempt.effectiveRole.access === "read-write" && repair.cleanHead
     && (repair.requestedAt || repair.sendingAt) && !repair.outcome && !declined && !repair.rollback && !repair.commitStartedHead && !repair.committedSha
     && (repair.retainedHead || evidence?.delivery?.state === "failed" || unreviewed
-      || unixMs(ports.now()) >= unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS)) {
+      || unixMs(ports.now()) >= repairDeadline(worker.attempt, ports, evidence?.durable ?? null, repair.refusedAt, COMMIT_REPAIR_WAIT_MS)
+        && !await persistentRepairRuns(worker.attempt, ports, evidence?.active ?? null, evidence?.durable ?? null))) {
     if (await settleTimedPublicationRepairCommit(pipeline, stage, attempt, worker.attempt, ports, persist) === "waiting") return false;
   }
   // An explicit publication retry replaces the refused operation. Preserve
@@ -8727,7 +8810,7 @@ async function stageCommitRepairSettled(
     return false;
   }
   if (repair.settledAt) return true;
-  const deadline = unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS;
+  let deadline = unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS;
   const expired = unixMs(ports.now()) >= deadline;
   const giveUp = async (cause: string) => {
     const why = publication ? cause + await unpublishedRepairCommit(pipeline, attempt.publicationRepair!, ports) : cause;
@@ -8756,21 +8839,23 @@ async function stageCommitRepairSettled(
     return false;
   }
   const durable = await stageRepairEvidence(worker.attempt, ports);
+  const active = await ports.conversationAgentActive(worker.attempt.conversationId);
   const answered = durable?.turn === "terminal" && (durable.message?.ts ?? 0) > (repair.messageTs ?? 0)
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(repair.requestedAt)
     && ports.conversationDeliveryOutstanding?.(worker.attempt.conversationId) !== true
-    && await ports.conversationAgentActive(worker.attempt.conversationId) !== true
+    && active !== true
     && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
   const declined = answered ? stageCommitRepairDeclined(durable.message?.text ?? "") : null;
   if (publication && declined !== null) return giveUp(`${asked} and reported it cannot: ${declined}`);
   // A delayed tick may first see a terminal turn. Its durable timestamps must
   // still fall inside the repair window; a timely turn can survive a late tick.
   const completedAt = Math.max(durable?.lastRecordAt ?? 0, durable?.message?.ts ?? 0);
+  if (completedAt >= unixMs(repair.requestedAt)) deadline = repairDeadline(worker.attempt, ports, durable, repair.refusedAt, COMMIT_REPAIR_WAIT_MS);
   if (answered && completedAt >= deadline) {
     return giveUp(`${asked} and did not finish that turn in time.`);
   }
   if (!answered) {
-    if (expired) return giveUp(`${asked} and did not finish that turn in time.`);
+    if (unixMs(ports.now()) >= deadline && !await persistentRepairRuns(worker.attempt, ports, active, durable)) return giveUp(`${asked} and did not finish that turn in time.`);
     if (publication) ports.scheduleTick?.(Math.max(1_000, deadline - unixMs(ports.now())));
     return false;
   }
@@ -9208,6 +9293,59 @@ function updateAttemptIdentity(pipeline: Pipeline, attempt: PipelineStageAttempt
   if (attempt.agentPath) {
     attempt.conversationId ??= ports.conversationIdForPath(attempt.agentPath);
     attempt.sessionId ??= sessionKeyFromTranscript(attempt.effectiveRole.engine, attempt.agentPath)?.sessionId ?? null;
+  }
+}
+
+/** Takes back a stage's choice that its conversation refused, unless the stage was edited since. */
+function restoreStageEffort(pipeline: Pipeline, stageId: string, change: PipelineTurnEndChange): void {
+  const stage = pipeline.stages.find(item => item.id === stageId);
+  if (!stage || stage.effort !== change.toEffort || stage.effectiveRole.effort !== change.toEffort) return;
+  if (change.stageEffort === null) delete stage.effort; else stage.effort = change.stageEffort;
+  stage.effectiveRole.effort = change.configuredEffort;
+}
+
+/** Follows the effort changes that wait for a turn to end. The attempt says it runs on the new
+    effort once the conversation took it; a refusal leaves the attempt and the stage on what
+    they had and says why. An attempt that has settled is followed too: its conversation may
+    still be asked for a repair. */
+async function reconcileTurnEndChanges(pipeline: Pipeline, ports: PipelinePorts): Promise<boolean> {
+  let changed = false;
+  for (const run of controllerRuns(pipeline)) for (const attempt of run.attempts) {
+    const change = attempt.turnEndChange;
+    if (change?.phase !== "waiting" || !attempt.conversationId || !ports.turnEndChangeOutcome) continue;
+    let outcome = await ports.turnEndChangeOutcome(attempt.conversationId, change.id);
+    if (outcome.state === "absent") {
+      // Recorded, and the Viewer stopped before the conversation had it.
+      try {
+        if (await sendTurnEndChange(attempt, change, ports) === "already-current") outcome = { state: "applied" };
+      } catch (error) {
+        if (unixMs(ports.now()) - unixMs(change.requestedAt) >= RUNTIME_SWITCH_BUDGET_MS)
+          outcome = { state: "failed", error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    const { state, error } = outcome;
+    if (state === "pending" || state === "absent") continue;
+    settleTurnEndChange(pipeline, run.stageId, attempt, { state, ...(error ? { error } : {}) }, ports);
+    changed = true;
+  }
+  return changed;
+}
+
+async function sendTurnEndChange(attempt: PipelineStageAttempt, change: PipelineTurnEndChange, ports: PipelinePorts): Promise<"already-current" | void> {
+  const seat = ports.conversationGeneration?.(attempt.conversationId!) ?? currentRuntimeSeat(attempt);
+  // No account: naming one would read as a move.
+  return await ports.runtimeSwitchControl!(attempt.conversationId!, attempt.agentPath!, "reconfigure", change.id,
+    { engine: seat.engine, model: seat.model, effort: change.toEffort, serviceTier: seat.serviceTier, accountId: null, accountPinned: false });
+}
+
+function settleTurnEndChange(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt, outcome: { state: "applied" | "failed" | "superseded"; error?: string }, ports: PipelinePorts): void {
+  const change = attempt.turnEndChange!;
+  Object.assign(change, { phase: outcome.state, settledAt: ports.now(), ...(outcome.error ? { outcome: hardenedRedact(outcome.error).slice(0, 2000) } : {}) });
+  if (outcome.state === "applied") attempt.effectiveRole.effort = change.toEffort;
+  else {
+    const generation = ports.conversationGeneration?.(attempt.conversationId!);
+    if (generation?.engine === attempt.effectiveRole.engine && generation.effort) attempt.effectiveRole.effort = generation.effort;
+    if (outcome.state === "failed") restoreStageEffort(pipeline, stageId, change);
   }
 }
 
@@ -11847,7 +11985,7 @@ async function spawnCorrelatedRunStage(
       const accountFailure = error instanceof ProjectAccountRefusedError
         || error instanceof AccountAuthenticationRequiredError && error.accountId === wait.switchedAccountId
         || classifyProviderCondition(attempt.effectiveRole.engine, null, detail).kind === "auth_required";
-      if (!accountFailure && !(error instanceof CodexServiceTierUnavailableError)) {
+      if (!accountFailure && !(error instanceof CodexServiceTierUnavailableError) && !(error instanceof PersistentModeUnavailableError)) {
         await parkProviderUsageLimit(pipeline, attempt, `stage cut by ${wait.condition.label}; target preflight failed: ${detail}`, ports);
         return;
       }
@@ -11863,7 +12001,7 @@ async function spawnCorrelatedRunStage(
           .filter(item => !providerAccountRecovered(pipeline, attempt, item.accountId, item.limitedAt ?? null, item.resetsAt, ports))
           .map(item => item.accountId).concat(providerSpentAccountsOn(pipeline, attempt, engine, ports), wait.failedAccounts ?? []);
         try {
-          const request = { project: pipeline.project, model: attempt.effectiveRole.model, unavailableIds };
+          const request = { project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, unavailableIds };
           const resolution = ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
           if (resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)) {
             const target = resolution.account.accountId;
@@ -14075,7 +14213,7 @@ async function tickRunStage(
       let resolution: ReturnType<typeof accountManager.resolveProjectSpawn>;
       try {
         const model = attempt.definition ? attempt.effectiveRole.model : stage.effectiveRole.model;
-        const request = { project: pipeline.project, model, requestedId, unavailableIds, ...(claudeSource ? { requireCapacity: true } : {}) };
+        const request = { project: pipeline.project, model, effort: (attempt.definition ? attempt : stage).effectiveRole.effort, requestedId, unavailableIds, ...(claudeSource ? { requireCapacity: true } : {}) };
         resolution = ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
@@ -15900,12 +16038,12 @@ function availableProviderRetryAccount(pipeline: Pipeline, stage: PipelineStage,
       if (condition === "usage_limit" && own === wait.accountId && wait.resetsAt !== null
         && wait.resetsAt * 1_000 + 60_000 <= unixMs(ports.now())) return null;
       const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-        project: pipeline.project, model: attempt.effectiveRole.model, requestedId: own, requireCapacity: true,
+        project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, requestedId: own, requireCapacity: true,
       });
       return resolution.kind === "available" && resolution.account.accountId === own && (!allowed || allowed.includes(own)) ? own : null;
     }
     const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-      project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
+      project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, requestedId: pinned, unavailableIds,
     });
     return resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
       && (!allowed || allowed.includes(resolution.account.accountId))
@@ -15952,7 +16090,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
         const unavailableIds = priorPool.filter(id => ports.accountRecovered?.(engine, id, cutAt,
           attempt.effectiveRole.model, "usage_limit") !== true).concat(failedAccounts);
         const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-          project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
+          project: pipeline.project, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, requestedId: pinned, unavailableIds,
         });
         const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
         if (resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
@@ -18541,6 +18679,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         }
         if (pipelineHasActivation(pipeline)) return;
         let pipelineChanged = performanceSpans.sync("controller.lane", () => rebindPipelineAttemptPaths(pipeline, lanePorts));
+        if (await reconcileTurnEndChanges(pipeline, lanePorts)) pipelineChanged = true;
         const guardedStage = currentStage(pipeline);
         const guardedAttempt = guardedStage && currentAttempt(pipeline, guardedStage.id);
         if (guardedStage && guardedAttempt && !pipeline.closedAt && !pipeline.hiddenAt
@@ -19583,6 +19722,7 @@ async function admitPipelineFromRequest(
   // validation/preflight work, leaving time for the acknowledgement to render.
   const taskClass = declaredClassSchema.safeParse(req.taskClass ?? {});
   if (!taskClass.success) return { error: "invalid taskClass declaration", status: 400 };
+  if (namesPersistentMode(req)) await readCodexCliVersion();
   const admissionDeadline = options.queueWhenBusy ? performance.now() + 500 : undefined;
   assertWorkspaceExecution();
   if (options.conversationSource !== undefined && !isPipelineConversationSource(options.conversationSource)) {
@@ -20613,7 +20753,8 @@ function discardDraft(pipeline: Pipeline, ports: PipelinePorts): void {
 export type PipelinePatchResult = Omit<PipelineMutationResult, "code" | "field"> & {
   code?: PipelineMutationResult["code"] | PipelineGuardErrorCode | WorkLinkErrorCode | "RUNTIME_SWITCH_IN_PROGRESS" | "STAGE_ALREADY_REPORTED" | "ATTEMPT_STARTING" | "RUNTIME_SWITCH_UNAVAILABLE" | "PIPELINE_ARCHIVED";
   runtimeSwitch?: PipelineRuntimeSwitch | null;
-  appliedNow?: "already-current";
+  /** `turn-end`: the running attempt's `turnEndChange` follows it from here. */
+  appliedNow?: "already-current" | "turn-end";
   field?: PipelineMutationResult["field"] | PipelineGuardField;
   /** The journal entry an accepted graph edit wrote (graph slice 1). */
   graphEdit?: PipelineGraphEdit;
@@ -21243,6 +21384,7 @@ export async function patchPipeline(
   callerProven = true,
 ): Promise<PipelinePatchResult> {
   let before: BriefTextSnapshot | undefined;
+  if (namesPersistentMode(req)) await readCodexCliVersion();
   try {
     const result = await applyPipelinePatch(id, req, ports, actor, assertAuthority, workspaceMemberId,
       pipeline => { before = briefTextSnapshot(pipeline); }, callerProven);
@@ -23565,6 +23707,7 @@ async function applyPipelinePatch(
         const unavailableIds = [
           ...usageLimitsOn(live, engine).filter(item => !providerAccountRecovered(pipeline, { ...live, effectiveRole: { ...live.effectiveRole, engine, model } }, item.accountId, item.limitedAt ?? null, item.resetsAt, ports)).map(item => item.accountId),
           ...(offers?.lacking ?? []),
+          ...(engine === "codex" && effort === PERSISTENT_EFFORT ? accountsWithoutPersistent(listCodexAccounts(), model) : []),
         ];
         let migrationTarget: AccountContext | undefined;
         let accountId = turboTierOnly && req.applyNowCut === "none"
@@ -23599,6 +23742,41 @@ async function applyPipelinePatch(
         if (open && typeof req.turbo === "string" && open.turbo !== req.turbo) return { error: "another runtime switch is in progress", status: 409, code: "RUNTIME_SWITCH_IN_PROGRESS" };
         if (open) return runtimeTargetsEqual(open.to, to) && open.to.accountPinned === to.accountPinned ? { pipeline, runtimeSwitch: open, replayed: true }
           : { error: "another runtime switch is in progress", status: 409, code: "RUNTIME_SWITCH_IN_PROGRESS" };
+        /* An effort change that asked for no cut, and every step into or out of persistent
+           mode, waits in the conversation's own queue for the turn to end, as a change in any
+           other conversation does. Nothing is stopped, so nothing is continued. A choice equal
+           to what runs is sent too, since it may take back a waiting one. */
+        const runsOn = nativeGeneration ?? currentRuntimeSeat(live);
+        const earlier = live.turnEndChange?.phase === "waiting" ? live.turnEndChange : null;
+        const mode = [runsOn.effort, to.effort, earlier?.toEffort].filter(item => item === PERSISTENT_EFFORT).length;
+        const stepsMode = mode > 0 && (runsOn.effort !== to.effort || !!earlier);
+        if (req.applyNowCut !== "boundary" && (req.applyNowCut === "none" || stepsMode) && !req.turbo && engine === "codex" && runsOn.engine === engine && runsOn.model === to.model
+          && runsOn.accountId === to.accountId && req.effort !== undefined && ports.runtimeSwitchControl) {
+          const change: PipelineTurnEndChange = { id: `stage-turn-end-${crypto.randomUUID()}`, requestedAt: ports.now(), fromEffort: runsOn.effort ?? null, toEffort: to.effort,
+            stageEffort: earlier ? earlier.stageEffort : storedTarget!.effort ?? null, configuredEffort: earlier ? earlier.configuredEffort : storedTarget!.effectiveRole.effort, phase: "waiting" };
+          const before = structuredClone(storedTarget!), edits = JSON.stringify(storedTarget) !== JSON.stringify(target);
+          // Recorded first: whatever becomes of the Viewer now, the change is followed to its end.
+          live.turnEndChange = change;
+          replaceStage(storedTarget!, target);
+          await persist();
+          try {
+            if (await sendTurnEndChange(live, change, ports) === "already-current") settleTurnEndChange(pipeline, target.id, live, { state: "applied" }, ports);
+          } catch (error) {
+            // A lost answer may hide an admission; only a change nothing took is undone.
+            const state = (await ports.turnEndChangeOutcome?.(live.conversationId, change.id))?.state ?? "absent";
+            if (state === "absent" || state === "failed") {
+              replaceStage(storedTarget!, before);
+              if (earlier) live.turnEndChange = earlier; else delete live.turnEndChange;
+              await persist();
+              return { error: error instanceof Error ? error.message : String(error), status: 409, code: "RUNTIME_SWITCH_UNAVAILABLE" as const };
+            }
+          }
+          if (edits) graphEdit = recordGraphEdit(pipeline, ports, actor, { action: "override-stage", stageId: target.id, ...reach,
+            summary: `changed effort of stage ${target.id}; attempt ${live.n} takes it when its running turn ends` });
+          await persist();
+          requestPipelineTick();
+          return { pipeline, ...(graphEdit ? { graphEdit } : {}), runtimeSwitch: null, appliedNow: "turn-end" };
+        }
         if (runtimeTargetsEqual(nativeGeneration ?? currentRuntimeSeat(live), to)) {
           if (nativeGeneration) {
             Object.assign(live.effectiveRole, { engine: nativeGeneration.engine, model: nativeGeneration.model, effort: nativeGeneration.effort, serviceTier: nativeGeneration.serviceTier ?? undefined });

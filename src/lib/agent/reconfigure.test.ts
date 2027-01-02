@@ -56,3 +56,9 @@ describe("reconfigurationFromBody", () => {
     expect(reconfigurationFromBody("claude", { model: "opus", effort: "max", fast: true }).error).toContain("speed");
   });
 });
+
+test("a live conversation switches to persistent mode only on the model that has it", () => {
+  expect(reconfigurationFromBody("codex", { model: "gpt-6.3-astra", effort: "persistent", fast: false })).toEqual({ value: { model: "gpt-6.3-astra", effort: "persistent", fast: false } });
+  expect(reconfigurationFromBody("codex", { model: "gpt-6.2-sol", effort: "persistent", fast: false }).error).toContain("not available for gpt-6.2-sol");
+  expect(reconfigurationFromBody("claude", { model: "opus", effort: "persistent" }).error).toContain("not available for opus");
+});

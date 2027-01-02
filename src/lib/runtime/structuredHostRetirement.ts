@@ -1,6 +1,7 @@
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
 import { observeAgentProcess } from "@/lib/agentState/process";
-import { AGENT_STATE_POLICY } from "@/lib/agentState/model";
+import { AGENT_STATE_POLICY, type AgentFacts } from "@/lib/agentState/model";
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { fileSignature, NATIVE_SIZE_REFUSALS } from "@/lib/agentState/transcript";
 import { servingAgentStateService } from "@/lib/agentState/service";
@@ -1520,6 +1521,13 @@ export function treeHasOnlyMcpChildren(identity: ProcessIdentity, captured?: rea
   } catch { return false; }
 }
 
+/** A turn in persistent mode may sleep for longer than any silence limit, and it
+    outlives its Viewer. While its process runs, only that thread can say it is over. */
+function persistentTurn(entry: RegistryFile["entries"][string], facts: AgentFacts): boolean {
+  return (entry.structuredHost?.activeTurnEffort ?? entry.launchProfile?.effort) === PERSISTENT_EFFORT
+    || facts.activity.determined && facts.activity.value.flags.includes(PERSISTENT_EFFORT);
+}
+
 function retirementSubject(
   entry: RegistryFile["entries"][string],
   inputs: RetirementInputs,
@@ -1584,6 +1592,7 @@ function retirementSubject(
           if (centralSettled === false && turnOpen !== false && !oversizedIdle && facts.owner.value === "absent"
             && facts.obligations.value.length === 0 && currentAttention.length === 0
             && inputs.nowMs - facts.transcript.value.mtimeMs >= AGENT_STATE_POLICY.abandonedTurnMs
+            && !(persistentTurn(entry, facts) && observeAgentProcess(hostProcess) !== "dead")
             && treeHasOnlyMcpChildren(hostProcess, retainedProof ? entry.structuredTerminationSurvivors : undefined)) {
             abandonedTurn = true;
             centralSettled = true;

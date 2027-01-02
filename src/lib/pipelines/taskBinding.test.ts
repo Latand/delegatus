@@ -267,3 +267,9 @@ test("adopt, link the outcome, unlink the placeholder: no re-adoption, and the n
   expect(adoptPipelineFallbackTask(pipeline, [placeholder, outcome])).toBe(true);
   expect(pipeline.taskIds).toEqual(["fallback-card"]);
 });
+
+test("a pipeline drawn from a conversation in persistent mode starts without the mode", () => {
+  const params = { repoDir: "/repo", engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent", srcPath: "/sessions/builder.jsonl" };
+  expect(ensurePipelineForTask(task(), [], params)!.stages[0]).toMatchObject({ model: "gpt-6.3-astra", effort: "high" });
+  expect(ensurePipelineForTask(task(), [], { ...params, effort: "xhigh" })!.stages[0]).toMatchObject({ effort: "xhigh" });
+});

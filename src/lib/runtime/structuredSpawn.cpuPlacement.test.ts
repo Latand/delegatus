@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterAll, expect, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { setCodexCliVersionForTest } from "@/lib/accounts/codexCliPersistent";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import type { RuntimeHostClient } from "./client";
@@ -216,4 +217,27 @@ test.each([["off", false], ["scope", false], ["off", true], ["scope", true]] as 
       }
     } finally { reopened.close(); }
   } finally { registry.close(); }
+});
+
+test("a launch in persistent mode is asked about once more before its process, and its stage memory cap holds", async () => {
+  const cwd = fs.mkdtempSync(path.join(sandbox, "persistent-"));
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const launchProfile = emptyLaunchProfile({ cwd, model: "gpt-6.3-astra", effort: "persistent", agentMemoryMaxBytes: 3 * GIB });
+  const begun = beginLegacySpawnFixture(registry, { engine: "codex", cwd, transport: "structured", launchProfile });
+  if (begun.kind !== "created") throw new Error("fixture receipt missing");
+  const seen: CodexAppServerHostOptions[] = [];
+  const start = spyOn(CodexAppServerHost, "start").mockImplementation(async (options) => { seen.push(options); throw new Error("captured host options"); });
+  const catalog = (...efforts: string[]) => fs.writeFileSync(path.join(cwd, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: efforts.map(effort => ({ effort })) }] }));
+  const launch = () => defaultStartHost({ engine: "codex", registry, receipt: begun.receipt, spec: { command: "codex", engine: "codex", cwd, windowName: "persistent", launchProfile },
+    account: { engine: "codex", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }, prompt: "", client: {} as RuntimeHostClient }, "fixture-capability");
+  setCodexCliVersionForTest("0.180.0");
+  try {
+    catalog("high");
+    await expect(launch()).rejects.toThrow("persistent mode is not available for gpt-6.3-astra");
+    expect(seen).toEqual([]);
+    catalog("high", "persistent");
+    await expect(launch()).rejects.toThrow("captured host options");
+    expect(seen[0]).toMatchObject({ model: "gpt-6.3-astra", effort: "persistent" });
+    expect(seen[0]!.memoryCell!.plan.cap).toMatchObject({ limitBytes: 3 * GIB, source: "stage" });
+  } finally { start.mockRestore(); setCodexCliVersionForTest(null); }
 });

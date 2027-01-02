@@ -4174,3 +4174,85 @@ for (const proof of [true, false]) test(`failed setup cleanup ${proof ? "with a 
     store.close();
   }
 });
+
+test("a conversation remembers the effort it had before persistent mode until it leaves the mode", () => {
+  const store = registry();
+  const conversation = store.ensureConversation("codex", `/sessions/${crypto.randomUUID()}.jsonl`, null);
+  const model = "gpt-6.3-astra";
+  const profile = () => new AgentRegistry(store.filename).conversation(conversation.id)!.generations.at(-1)!.launchProfile;
+  const set = (effort: string, fast = false) => store.updateConversationLaunchProfile(conversation.id, { model, effort, fast });
+  set("xhigh");
+  expect(profile().effortBeforePersistent).toBeUndefined();
+  set("persistent");
+  expect(profile()).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+  // A speed change inside the mode keeps the memory, and so does a resume.
+  set("persistent", true);
+  expect(profile()).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh", fast: true });
+  expect(store.beginSpawnRequest({ engine: "codex", cwd: "/repo", accountId: null, conversationId: conversation.id, purpose: "resume-successor" })
+    .receipt.launchProfile).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+  set("low");
+  expect(profile().effort).toBe("low");
+  expect(profile().effortBeforePersistent).toBeUndefined();
+});
+
+test("a switch that does not take puts back the mode and the effort it returns to", () => {
+  const astra = (effort: string, fast = false) => ({ model: "gpt-6.3-astra", effort, fast });
+  const begin = (...efforts: string[]) => {
+    const store = registry();
+    const conversation = store.ensureConversation("codex", `/sessions/${crypto.randomUUID()}.jsonl`, null);
+    for (const effort of efforts) store.updateConversationLaunchProfile(conversation.id, astra(effort));
+    let revision = 0;
+    return { store, id: conversation.id,
+      claim: (effort: string, fast = false) => { const operationId = crypto.randomUUID();
+        store.claimConversationReconfigure(conversation.id, { operationId, revision: ++revision, profile: astra(effort, fast) });
+        return (status: "applied" | "failed") => store.settleConversationReconfigure(conversation.id, operationId, revision, status); },
+      profile: () => new AgentRegistry(store.filename).conversation(conversation.id)!.generations.at(-1)!.launchProfile };
+  };
+  // Leaving the mode fails: the conversation is in it again, with its memory.
+  const leaving = begin("xhigh", "persistent");
+  leaving.claim("low")("failed");
+  expect(leaving.profile()).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+  // A speed change inside the mode fails.
+  leaving.claim("persistent", true)("failed");
+  expect(leaving.profile()).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh", fast: false });
+  // A second choice replaces the first before it took, and then fails too.
+  leaving.claim("low");
+  leaving.claim("max")("failed");
+  expect(leaving.profile()).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+  // Entering the mode fails: nothing of it stays.
+  const entering = begin("xhigh");
+  entering.claim("persistent")("failed");
+  expect(entering.profile().effort).toBe("xhigh");
+  expect(entering.profile().effortBeforePersistent).toBeUndefined();
+  entering.claim("persistent")("applied");
+  expect(entering.profile()).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+});
+
+test("resuming a stopped conversation into persistent mode remembers the effort that resume replaced", () => {
+  const store = registry();
+  const conversation = store.ensureConversation("codex", `/sessions/${crypto.randomUUID()}.jsonl`, null);
+  store.updateConversationLaunchProfile(conversation.id, { model: "gpt-6.3-astra", effort: "max", fast: false });
+  const resumed = store.beginSpawnRequest({ engine: "codex", cwd: "/repo", accountId: null, conversationId: conversation.id, purpose: "resume-successor",
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", model: "gpt-6.3-astra", effort: "persistent" }) });
+  expect(new AgentRegistry(store.filename).spawnReceipt(resumed.receipt.launchId)!.launchProfile).toMatchObject({ effort: "persistent", effortBeforePersistent: "max" });
+  // The resume says which level it was switched on from: that one is newer than the durable one.
+  const other = store.ensureConversation("codex", `/sessions/${crypto.randomUUID()}.jsonl`, null);
+  store.updateConversationLaunchProfile(other.id, { model: "gpt-6.3-astra", effort: "max", fast: false });
+  expect(store.beginSpawnRequest({ engine: "codex", cwd: "/repo", accountId: null, conversationId: other.id, purpose: "resume-successor",
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", model: "gpt-6.3-astra", effort: "persistent", effortBeforePersistent: "low" }) })
+    .receipt.launchProfile).toMatchObject({ effort: "persistent", effortBeforePersistent: "low" });
+});
+
+test("a transcript that shows persistent mode puts no conversation in it", () => {
+  const store = registry();
+  const observe = (effort: string | null) => store.reconcileConversations([{ engine: "codex", path: "/sessions/observed.jsonl", accountId: null,
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", model: "gpt-6.3-astra", effort }),
+    turn: { state: "idle", source: "empty", terminalAt: null }, observedAt: new Date().toISOString() }]);
+  const effort = () => store.conversationForPath("/sessions/observed.jsonl")!.generations.at(-1)!.launchProfile.effort;
+  observe("persistent");
+  expect(effort()).toBeNull();
+  observe("persistent");
+  expect(effort()).toBeNull();
+  observe("medium");
+  expect(effort()).toBe("medium");
+});

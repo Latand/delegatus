@@ -5,6 +5,9 @@ import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { ENGINE_MODELS, validateLaunchModel } from "@/lib/agent/models";
 import { effortScale } from "@/lib/agent/efforts";
 import { ROLE_VARIANT_DEFAULTS } from "@/lib/roles/paramConfig";
+import { listCodexAccounts } from "@/lib/accounts/codex";
+import { askCliForModeOffer } from "@/lib/accounts/codexPersistent";
+import { roleModeRefusal } from "@/lib/roles/mcpMapping";
 import { OPERATOR_SETTINGS_WRITER, RoleAuditError } from "@/lib/roles/audit";
 import { changeProjectRoleMapping, changeRoleMapping, loadRoleRegistrySnapshot, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, ROLE_OVERRIDES_SCHEMA_VERSION } from "@/lib/roles/store";
 import type { RoleRegistrySnapshot } from "@/lib/roles/types";
@@ -83,6 +86,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 export async function PUT(req: NextRequest): Promise<NextResponse> {
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
+  await askCliForModeOffer(listCodexAccounts());
   let body: unknown;
   try {
     body = await req.json();
@@ -111,6 +115,8 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
       if (config.engine !== "claude" && config.engine !== "codex" && config.engine !== "antigravity") return NextResponse.json({ error: "role engine must be claude, codex or antigravity" }, { status: 400 });
       const model = validateLaunchModel(config.engine, config.model);
       if ("error" in model) return NextResponse.json({ error: model.error }, { status: 400 });
+      const refusal = roleModeRefusal(config, project);
+      if (refusal) return NextResponse.json({ error: refusal }, { status: 400 });
     }
   }
   try {

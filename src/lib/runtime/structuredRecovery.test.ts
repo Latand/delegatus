@@ -67,7 +67,7 @@ for (const scenario of ["released", "delegated", "stale-owner", "foreign-owner",
   const key = { engine: "codex" as const, sessionId };
   const identity = captureProcessIdentity(process.pid);
   const endpoint = `codex-unix:${socketPath}`;
-  registry.upsert({ key, artifactPath, cwd, accountId: "default", launchProfile: emptyLaunchProfile({ cwd, omitSkillsInstructions: scenario === "delegated" }),
+  registry.upsert({ key, artifactPath, cwd, accountId: "default", launchProfile: emptyLaunchProfile({ cwd, model: "gpt-6.3-astra", effort: "persistent", omitSkillsInstructions: scenario === "delegated" }),
     status: "idle", host: null, claimEpoch: 2, claimOwner: null, pendingAction: null,
     structuredHost: { kind: "codex-app-server", endpoint, process: identity, eventCursor: 73,
       protocolVersion: "fixture", writerClaimEpoch: 2, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
@@ -186,6 +186,8 @@ for (const scenario of ["released", "delegated", "stale-owner", "foreign-owner",
     expect(result?.reconnected).toBeTrue();
     expect(adopt.mock.calls[0]?.[1].socketOwner).toMatchObject({ endpoint, process: identity });
     expect(adopt.mock.calls[0]?.[1].initialEventCursor).toBe(73);
+    // The reconnected host needs the mode to keep protecting a silent turn.
+    expect(adopt.mock.calls[0]?.[1].effort).toBe("persistent");
     expect(adopt.mock.calls[0]?.[1].omitSkillsInstructions === true).toBe(scenario === "delegated");
     expect(await adopt.mock.calls[0]?.[1].readProtocolVersion?.("unused", { NODE_ENV: "test" })).toBe("fixture");
     expect(hasStructuredDeliveryHost(key)).toBeTrue();

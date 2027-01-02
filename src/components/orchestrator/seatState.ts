@@ -1075,6 +1075,11 @@ function rotationHintOf(file: FileEntry | null, liveness: SeatLiveness, incumben
   };
 }
 
+/** Whether a submission became the active seat, so the draft it came from is spent. */
+export function seatRequestLanded(status: OrchestratorSeatStatus | null, clientRequestId: string): boolean {
+  return Boolean(clientRequestId) && status?.seat?.intent.clientRequestId === clientRequestId;
+}
+
 /**
  * Whether the durable read has SETTLED the fate of a submission key that was
  * kept because its own reply never came.

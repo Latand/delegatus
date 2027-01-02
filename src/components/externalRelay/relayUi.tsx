@@ -10,11 +10,11 @@ export const QUIET = `inline-flex h-7 items-center gap-1.5 rounded-control px-1 
 export const HEAD = "text-label font-semibold uppercase tracking-wide text-muted";
 export const PRIMARY = `inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-control bg-brand px-3 text-ui font-semibold text-on-brand shadow-1 hover:opacity-90 disabled:opacity-50 max-sm:h-11 ${FOCUS}`;
 
-export async function call<T>(url: string, method: string, body?: object): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+export async function call<T>(url: string, method: string, body?: object): Promise<{ ok: true; value: T } | { ok: false; error: string; reason?: string }> {
   try {
     const response = await fetch(url, { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
     const result = response.status === 204 ? {} : await response.json();
-    return response.ok ? { ok: true, value: result as T } : { ok: false, error: typeof result?.error === "string" ? result.error : "unavailable" };
+    return response.ok ? { ok: true, value: result as T } : { ok: false, error: typeof result?.error === "string" ? result.error : "unavailable", ...(typeof result?.reason === "string" ? { reason: result.reason } : {}) };
   } catch { return { ok: false, error: "unavailable" }; }
 }
 
