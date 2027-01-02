@@ -1,3 +1,4 @@
+import { grantQueueWorkspace } from "@/test-helpers/queueWorkspace";
 import { expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -57,6 +58,7 @@ async function withCutTurn(cut: Cut, run: (f: {
   projectHostedRestart(journal, "codex", id, SESSION, directory, artifactPath);
   for (const role of ["owner", "member"] as const) teamStore().insertMember({ id: `m_${role}`, name: role, role, status: "active",
     color: "teal", telegram: null, createdAt: "2026-01-01T00:00:00.000Z", createdBy: "claim", revokedAt: null });
+  grantQueueWorkspace(directory);
   const send = (role: "owner" | "member", operationId: string) => {
     // The order of every send route: authority first, then the command.
     teamStore().admitConversationMember(id, `m_${role}`);
