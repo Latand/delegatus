@@ -40,10 +40,10 @@ one case deliberately share a database.
 
 The job builds upstream SQLite 3.39.4 and substitutes it through
 `minimumSqlite.preload.ts` in the collecting test process. Child fixtures use
-Bun's native SQLite. Since January 2027 the preload also reaches worker
-threads. Before that a worker kept Bun's own SQLite beside the substituted
+Bun's native SQLite. Since January 2027 the preload also reaches the Claude
+delivery worker, which shares locks with the test. Before that it kept Bun's own SQLite beside the substituted
 one, and POSIX locks do not conflict between two libraries in one process, so
-a worker read past a lock that the test held on 3.39.4. The affected state, memory-delivery and catalog admission
+it read past a lock that the test held on 3.39.4. The affected state, memory-delivery and catalog admission
 paths use a zero busy timeout; the state and catalog stores also enable WAL.
 `waitForStateLock` owns asynchronous retry. Increasing
 SQLite's busy timeout would change that contract. The failures provide no

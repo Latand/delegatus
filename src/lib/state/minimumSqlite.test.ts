@@ -35,7 +35,7 @@ test("standalone Bun children use the minimum SQLite through all three loaders",
   expect(JSON.parse(child.stdout.toString())).toEqual(["3.39.4", "3.39.4", "3.39.4"]);
 }, 300_000);
 
-test("a worker thread runs the minimum SQLite and sees a lock the main thread holds", () => {
+test("a worker that shares locks runs the minimum SQLite and sees one the main thread holds", () => {
   const child = Bun.spawnSync([process.execPath, "--preload", path.join(import.meta.dir, "minimumSqlite.preload.ts"), "-e", `
     import { Database } from "bun:sqlite";
     import fs from "node:fs";
@@ -55,7 +55,7 @@ test("a worker thread runs the minimum SQLite and sees a lock the main thread ho
         try { read = db.query("SELECT count(*) AS n FROM held").get().n; } catch (error) { read = error.code; }
         db.close();
         parentPort.postMessage([version, read]);
-      \`, { eval: true, workerData: filename });
+      \`, { eval: true, name: "claude-delivery", workerData: filename });
       worker.once("error", reject);
       worker.once("message", reply => { resolve(reply); void worker.terminate(); });
     });
