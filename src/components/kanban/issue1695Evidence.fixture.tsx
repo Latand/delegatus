@@ -6278,9 +6278,13 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const containerPriority = priority?.startsWith("container-");
     const priorityWarning = priority?.endsWith("warning") ?? false;
     const diskWarning = new URLSearchParams(location.search).get("disk-level") === "warning";
-    /* `memory=calm|swap|tmp`: RAM, swap and a tmpfs /tmp, quiet or over one warning line. */
-    const memory = new URLSearchParams(location.search).get("memory");
-    const swapUsed = (memory === "swap" ? 6 : 1) * 1024 ** 3;
+    /* The cleanup watch reports the same swap episode with and without kernel stalls. */
+    const memory = resourceParams.get("memory");
+    const episode = memory !== "calm" && memory !== "stalls";
+    const highSwap = memory === "swap" || memory === "resident" || memory === "disk";
+    const swapUsed = (highSwap ? 6 : 1) * GiB;
+    const ramTotal = (highSwap ? 126 : 32) * GiB;
+    const ramAvailable = (highSwap ? memory === "swap" ? 6 : 77 : 9) * GiB;
     /* `load=calm|busy|over`: one-minute load average over 24 cores, 5.8 (quiet), 18 (amber) or 30 (red); absent without it. */
     const loadAverage = ({ calm: 5.8, busy: 18, over: 30 } as Record<string, number>)[new URLSearchParams(location.search).get("load") ?? ""];
     const host = (target: string, title: string, over: Record<string, unknown>) => ({
@@ -6290,7 +6294,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return json({
       ...(priority ? { servicePriority: {
         viewer: { cpu: containerPriority ? 51200 : 1000, io: priorityWarning ? null : 1000 },
-        agents: containerPriority ? null : { cpu: priorityWarning ? 100 : 20, io: priorityWarning ? null : 20 },
+        agents: containerPriority ? null : { cpu: priorityWarning && priority !== "io-warning" ? 100 : 20, io: priorityWarning ? null : 20 },
         warning: priorityWarning,
       } } : {}),
       ...(new URLSearchParams(location.search).has("worktree-state") ? { worktreeSweep: {
@@ -6323,12 +6327,14 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           ? [{ kind: "state", bytes: 2.1 * 1024 ** 3, measuredAt: iso(0) }, { kind: "worktrees", bytes: 187 * 1024 ** 3, measuredAt: iso(0) }, { kind: "temp", bytes: 15 * 1024 ** 3, measuredAt: iso(0) }]
           : [{ kind: "worktrees", bytes: 90 * 1024 ** 3, measuredAt: iso(0) }],
       } } : {}),
-      system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3, swapUsed, ...(loadAverage === undefined ? {} : { loadAverage, cpuCores: 24 }), capturedAt: iso(30) },
-      ...(memory ? { memoryPressure: {
+      system: { ramTotal, ramAvailable, swapTotal: 8 * GiB, swapUsed, ...(loadAverage === undefined ? {} : { loadAverage, cpuCores: 24 }), capturedAt: iso(30) },
+      ...(memory ? { memoryStalled: memory === "swap" || memory === "stalls", memoryPressure: {
         at: iso(0), swapWarnPercent: 50, tmpWarnBytes: 4e9,
-        episode: memory === "calm" ? null : iso(MIN), reasons: memory === "calm" ? [] : [memory],
-        ram: { usedBytes: 23 * 1024 ** 3, totalBytes: 32 * 1024 ** 3 }, swap: { usedBytes: swapUsed, totalBytes: 8 * 1024 ** 3 },
-        tmp: { usedBytes: (memory === "tmp" ? 5.5 : 1.2) * 1024 ** 3, totalBytes: 16 * 1024 ** 3, tmpfs: true, view: "host" },
+        episode: episode ? iso(MIN) : null, reasons: episode ? [highSwap ? "swap" : memory] : [],
+        ram: { usedBytes: ramTotal - ramAvailable, totalBytes: ramTotal }, swap: { usedBytes: swapUsed, totalBytes: 8 * GiB },
+        tmp: memory === "tmp"
+          ? { usedBytes: 5.5 * GiB, totalBytes: 16 * GiB, tmpfs: true, view: "host" }
+          : { usedBytes: 1202 * GiB, totalBytes: 2048 * GiB, tmpfs: false, view: "host" },
       } } : {}),
       sessions: RAIL ? [
         host("host-ledger-build", "Reconciling the ledger export", { activity: "live", lastActiveAt: iso(20), rssBytes: 1_400 * 1024 ** 2, turnBusy: true }),
