@@ -1,12 +1,12 @@
 // One driver for the native launcher. Runs only on disposable macOS CI machines.
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readdirSync, readFileSync, statSync, rmSync, symlinkSync, cpSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readdirSync, readFileSync, statSync, renameSync, rmSync, symlinkSync, cpSync } from "node:fs";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
-import { alive, appLogs, appSessionData, comparablePath, commandFailure, end as endOwnedProcess, exited, hasFinishedPageEvidence, hasRenderedEvidence, holdSlowServer, intelIsTranslated, legacyPageModes, processCensus, reapEvidenceFilters, relaunchServerSource, runCommand, smokeEnvironment, smokeStdio, startReleased, plainFailureMessage } from "./smoke-platform.mjs";
+import { alive, appLogs, appSessionData, comparablePath, commandFailure, end as endOwnedProcess, exited, hasFinishedPageEvidence, hasRenderedEvidence, holdSlowServer, hostAnswered, installOutage, intelIsTranslated, legacyPageModes, openReleasedApp, outageAllowanceMs, processCensus, reapEvidenceFilters, RecordedPIDs, relaunchServerSource, releasedStartAccepted, releasedStartLimit, runCommand, silentHost, smokeEnvironment, smokeStdio, startReleased, throughOutage, unansweredDownload, waitForHosts, plainFailureMessage } from "./smoke-platform.mjs";
 
 const [image, reportArg] = process.argv.slice(2);
 if (process.platform !== "darwin" || !image || !reportArg || process.env.CI !== "true") throw new Error("Usage on disposable macOS CI: node smoke.mjs DMG REPORT");
@@ -37,7 +37,7 @@ const homes = [];
 let mount;
 const owned = new Map();
 const appEntries = new Map();
-const cleanupPIDs = new Set();
+const cleanupPIDs = new RecordedPIDs();
 const evidenceFilters = new Map();
 // Launchers this driver started itself; `stop --all` must see them reaped.
 const replacements = new Set();
@@ -137,6 +137,14 @@ async function end(entry) {
   await endOwnedProcess(entry, { owned, until, run, cleanupPIDs, evidenceFilters });
   appEntries.delete(entry?.pid);
 }
+// Closes an app whose start is repeated and keeps its frames beside the final ones.
+async function setAside(entry, start) {
+  await end(entry);
+  if (existsSync(entry.frames)) renameSync(entry.frames, `${entry.frames}-start-${start}`);
+}
+const outageAllowance = { leftMs: outageAllowanceMs };
+const hostsAnswer = urls => waitForHosts({ probe: () => silentHost(urls), allowance: outageAllowance, sleep, log: line => console.log(redact(line)) });
+const registry = "https://registry.npmjs.org/";
 function startViewer(bun, cli, settings = {}) {
   const child = spawn(bun, [cli, "--no-open", "--port", String(port)], { env: caseEnvironment(home, settings), stdio: "ignore" });
   child.on("error", () => {});
@@ -147,6 +155,12 @@ function startViewer(bun, cli, settings = {}) {
 }
 async function http(method = "GET", authorized = false) {
   try { return await fetch(origin() + (method === "HEAD" ? "/api/onboarding/diagnostics" : "/"), { method, headers: authorized ? { Authorization: `Bearer ${accessKey}` } : {}, signal: AbortSignal.timeout(2000) }); } catch { return null; }
+}
+// One silent 2 s sample says nothing about a slow server. The first answer decides.
+async function answer(method = "GET", authorized = false) {
+  let response = null;
+  await until(`an answer to ${method}`, async () => !!(response = await http(method, authorized)), 60_000, listenerSnapshot);
+  return response;
 }
 const runtimeOf = caseHome => join(caseHome, "Library/Application Support/Delegatus/Runtime");
 function launcherPID() {
@@ -206,9 +220,17 @@ async function regression(name, action) {
   catch (error) { exit = 1; console.error(`Regression failed: ${name}\n${redact(error.message)}`); }
 }
 async function download(url) {
-  const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(120_000) });
-  assert(response.ok, `fixture download HTTP ${response.status}`);
-  return Buffer.from(await response.arrayBuffer());
+  return throughOutage({ ready: () => hostsAnswer([url]), step: async () => {
+    let response, bytes;
+    try {
+      response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(120_000) });
+      bytes = Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      throw Object.assign(new Error(`fixture download from ${new URL(url).host}: ${error.cause?.message ?? error.message}`), { outage: true });
+    }
+    if (!response.ok) throw Object.assign(new Error(`fixture download from ${new URL(url).host}: HTTP ${response.status}`), { outage: !hostAnswered(response.status) });
+    return bytes;
+  } });
 }
 async function legacyFixture() {
   const directory = join(root, "legacy"); mkdirSync(directory);
@@ -234,7 +256,10 @@ async function legacyFixture() {
   const packageRoot = join(directory, "package");
   const installed = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
   assert.equal(installed.name, "delegatus-cli"); assert.equal(installed.version, "1.11.0");
-  await inHome(directory, bun, ["install", "--production", "--ignore-scripts"], { cwd: packageRoot });
+  await throughOutage({ ready: () => hostsAnswer([registry]), step: async () => {
+    try { await inHome(directory, bun, ["install", "--production", "--ignore-scripts"], { cwd: packageRoot }); }
+    catch (error) { throw Object.assign(error, { outage: error.message.split("\n").some(unansweredDownload) }); }
+  } });
   return { bun, packageRoot };
 }
 function seedInstallation(fixture, caseHome, community = false) {
@@ -517,14 +542,15 @@ async function notFoundCases() {
             return { closed: () => closed, output: () => log };
           } });
           if (starts > 1) console.log(`released-1.11.0-${mode}: the old launcher met its own 15 s start limit; it answered on start ${starts}`);
-          assert.equal((await http("HEAD", protectedServer))?.status, 404, "real released package lacks diagnostics");
+          assert.equal((await answer("HEAD", protectedServer)).status, 404, "real released package lacks diagnostics");
           if (mode === "missing-key") rmSync(join(caseHome, ".config/delegatus/token"), { force: true });
           if (mode === "wrong-key") writeFileSync(join(caseHome, ".config/delegatus/token"), randomBytes(16).toString("hex"), { mode: 0o600 });
           checks.push({ name: `reproduced-1.11.0-${mode}-diagnostics-404`, exit: 0 });
         }
         for (const language of ["en", "uk"]) {
           const label = `legacy-${mode}-${language}`;
-          instance = launch(caseHome, ["-AppleLanguages", `(${language})`, "-AppleInterfaceStyle", language === "uk" ? "Dark" : "Light"], label);
+          const open = () => launch(caseHome, ["-AppleLanguages", `(${language})`, "-AppleInterfaceStyle", language === "uk" ? "Dark" : "Light"], label);
+          instance = open();
           const diagnostics = () => `${instance.diagnostics()}\n${processLog(instance)}\n${listenerSnapshot()}`;
           if (mode === "community-stopped") {
             await until("stopped community installation offers install", () => processLog(instance).includes("STATE needs-install"), 60_000, diagnostics);
@@ -540,15 +566,35 @@ async function notFoundCases() {
             if (mode === "already-running" || mode === "community-running") {
               await until("AppKit disables legacy menu actions after validation", () => processLog(instance).includes("MENU-VALIDATED stop=disabled login=disabled"), 60_000, diagnostics);
             }
-            await until("legacy opens in app", () => {
-              if (/STATE (port-busy|failed)/.test(processLog(instance))) throw new Error(diagnostics());
-              return /STATE (ready|reused)/.test(processLog(instance)) && /WEB language=/.test(processLog(instance));
+            // The app starts the old launcher here; every later window finds it running.
+            const startsLauncher = mode === "app-started" && language === "en";
+            const opened = () => until("legacy opens in app", () => {
+              const log = processLog(instance);
+              if (/STATE (port-busy|failed)/.test(log)) throw new Error(diagnostics());
+              if (startsLauncher && log.includes("STATE ready") && log.includes(releasedStartLimit)) throw new Error(`the old launcher stopped the server the app had accepted\n${diagnostics()}`);
+              return /STATE (ready|reused)/.test(log) && /WEB language=/.test(log) && (!startsLauncher || releasedStartAccepted.test(log));
             },
               APP_START_BOUND_MS + 30_000, diagnostics);
+            if (startsLauncher) {
+              const starts = await openReleasedApp({ opened, log: () => processLog(instance), reopen: async start => {
+                // A person would press Try Again; the app has no outside control for
+                // that button, so the same installation is opened again instead.
+                const launcher = Number(processLog(instance).match(/APP-LAUNCHER pid (\d+)/)?.[1]);
+                assert(Number.isSafeInteger(launcher) && launcher > 1, `the app recorded its launcher\n${diagnostics()}`);
+                await until(`old launcher ${launcher} exits after its own limit`, () => !alive(launcher), 30_000, diagnostics);
+                let leftover;
+                try { leftover = fixtureListenerPID(installation); } catch { /* The launcher stopped its server. */ }
+                await setAside(instance, start); instance = undefined;
+                await stopLegacy(caseHome, installation, undefined, leftover, [launcher]);
+                if (leftover) await until(`released fixture server ${leftover} exits`, () => !alive(leftover), 30_000);
+                instance = open();
+              } });
+              if (starts > 1) console.log(`released-1.11.0-${mode}: the old launcher met its own 15 s start limit; it answered on start ${starts}`);
+            } else await opened();
             if (mode === "app-started") {
               listenerPID = fixtureListenerPID(installation);
               if (language === "en") {
-                assert.equal((await http("HEAD"))?.status, 404, "app-started real release lacks diagnostics");
+                assert.equal((await answer("HEAD")).status, 404, "app-started real release lacks diagnostics");
                 checks.push({ name: `reproduced-1.11.0-${mode}-diagnostics-404`, exit: 0 });
               }
             }
@@ -764,15 +810,34 @@ try {
   // recovery and the busy port are what these cases test.
   let original;
   await check("first-run-http-200", async () => {
-    const instance = launch(home, ["--accept-install", "-AppleLanguages", "(en)"], "first-en-light");
     const bootResponses = [];
-    await until("HTTP 200", async () => {
-      const head = await http("HEAD");
-      bootResponses.push({ elapsedMs: Date.now() - startedAt, status: head?.status ?? "unavailable-or-timeout", marker: head?.headers.get("x-delegatus-diagnostics") ?? null });
-      return (await http())?.status === 200;
-    }, 720_000, () => `${instance.diagnostics()}\napp log:\n${processLog(instance) || "(empty)"}`);
+    const pinned = JSON.parse(readFileSync(join(app, "../../Resources/runtime-manifest.json"), "utf8"));
+    const sources = [pinned.bun[process.arch === "arm64" ? "arm64" : "x86_64"].url, pinned.delegatus.tarball, registry].filter(url => url.startsWith("https://"));
+    const instance = await throughOutage({ ready: () => hostsAnswer(sources), step: async start => {
+      const opened = launch(home, ["--accept-install", "-AppleLanguages", "(en)"], "first-en-light");
+      const installing = () => `${opened.diagnostics()}\napp log:\n${processLog(opened) || "(empty)"}`;
+      try {
+        await until("HTTP 200", async () => {
+          if (processLog(opened).includes("STATE failed")) {
+            // The installer's last lines can reach the log after the verdict.
+            await sleep(2_000);
+            throw Object.assign(new Error(`App reported failure before HTTP 200\n${installing()}`), { outage: installOutage(processLog(opened)) });
+          }
+          const head = await http("HEAD");
+          bootResponses.push({ elapsedMs: Date.now() - startedAt, status: head?.status ?? "unavailable-or-timeout", marker: head?.headers.get("x-delegatus-diagnostics") ?? null });
+          return (await http())?.status === 200;
+        }, 720_000, installing);
+      } catch (error) {
+        if (error.outage) {
+          console.log(`first-run-http-200: a download host (${sources.map(url => new URL(url).host).join(", ")}) did not answer the installer on start ${start}`);
+          await setAside(opened, start);
+        }
+        throw error;
+      }
+      return opened;
+    } });
     writeFileSync(join(report, "first-run-head.json"), JSON.stringify(bootResponses, null, 2));
-    const head = await http("HEAD"); assert.equal(head?.status, 204); assert.equal(head?.headers.get("x-delegatus-diagnostics"), "1");
+    const head = await answer("HEAD"); assert.equal(head.status, 204); assert.equal(head.headers.get("x-delegatus-diagnostics"), "1");
     // The app gives its start 180 s from STATE starting; wait that bound plus
     // margin, and stop at once when the app reports failure.
     const firstRun = () => `${instance.diagnostics()}\napp log:\n${processLog(instance) || "(empty)"}\n${listenerSnapshot()}`;
@@ -785,8 +850,13 @@ try {
     await until("supported menu actions remain enabled after AppKit validation", () => processLog(instance).includes("MENU-VALIDATED stop=enabled login=enabled"), 60_000, firstRun);
     original = launcherPID();
     for (const entry of readdirSync(home).filter(entry => !before.includes(entry))) assert(["Library", ".config", ".cache"].includes(entry), `unexpected home entry ${entry}`);
+    const server = Number(processLog(instance).match(/^LISTENER verified .*?\(PID (\d+)\)/m)?.[1]);
+    assert(Number.isSafeInteger(server) && server > 1, `the app names its verified server\n${firstRun()}`);
+    cleanupPIDs.add(server);
     await sleep(4000); await end(instance);
-    assert.equal((await http())?.status, 200, "server survives app exit");
+    assert(alive(server), "server survives app exit");
+    assert.equal((await answer()).status, 200, "server answers after app exit");
+    assert(alive(server) && launcherPID() === original, "the same server and launcher answer after app exit");
   });
   for (const { language, appearance, size, args } of visualCases) {
     const label = `reuse-${language}-${appearance}-${size}`;
@@ -808,8 +878,7 @@ try {
     const protectedPID = startViewer(join(runtime, "bun/bin/bun"), join(runtime, "packages/node_modules/delegatus-cli/bin/cli.mjs"), { LLV_TOKEN: accessKey });
     original = protectedPID;
     await until("protected anonymous rejection", async () => (await http())?.status === 403);
-    const authorized = await fetch(origin() + "/", { headers: { Authorization: `Bearer ${accessKey}` }, signal: AbortSignal.timeout(2000) });
-    assert.equal(authorized.status, 200, "the saved key opens the protected Viewer");
+    assert.equal((await answer("GET", true)).status, 200, "the saved key opens the protected Viewer");
     const instance = launch(home, ["-AppleLanguages", "(uk)", "-AppleInterfaceStyle", "Dark"], "protected-reuse-uk-dark");
     await until("protected saved-key reuse", () => processLog(instance).includes("STATE reused") && /WEB language=uk/.test(processLog(instance)), 60_000,
       () => `${instance.diagnostics()}\napp log:\n${processLog(instance) || "(empty)"}`);
@@ -838,7 +907,7 @@ try {
     listener.on("error", () => {});
     own(listener, "foreign listener");
     await until("foreign listener", async () => !!(await http()));
-    assert.equal((await http("HEAD"))?.status, 401, "foreign listener exercises the app's HEAD authorization path");
+    assert.equal((await answer("HEAD")).status, 401, "foreign listener exercises the app's HEAD authorization path");
     // /usr/bin/python3 can be a shim, so the listener names its own PID.
     await until("foreign listener PID", () => existsSync(join(home, "listener.pid")));
     const pid = Number(readFileSync(join(home, "listener.pid"), "utf8").trim());
@@ -902,8 +971,9 @@ finally {
   if (home && existsSync(runtimeOf(home))) { try { await stopAll(); } catch { /* failed installation has no server */ } }
   try { await check("cleanup-evidence-filters", () => reapEvidenceFilters({ evidenceFilters, until, run, requireStopped: true })); }
   catch { exit = 1; }
-  try { await check("cleanup-process-census", () => until("all recorded smoke processes exit", () => processCensus(cleanupPIDs).every(row => !row.running), 30_000)); }
-  catch { exit = 1; }
+  try { await check("cleanup-process-census", () => until("all recorded smoke processes exit", () => processCensus(cleanupPIDs).every(row => !row.running), 30_000, () => processCensus(cleanupPIDs).filter(row => row.running)
+    .map(({ pid }) => { try { return run("/bin/ps", ["-ww", "-p", String(pid), "-o", "pid=,lstart=,command="]).trim(); } catch { return `${pid} exited`; } }).join("\n"))); }
+  catch (error) { exit = 1; console.error(redact(error.message)); }
   writeFileSync(join(report, "cleanup-processes.json"), JSON.stringify(processCensus(cleanupPIDs), null, 2));
   if (mount) { try { run("hdiutil", ["detach", mount]); } catch { exit = 1; } }
   try { resetSessionData(); } catch { /* the runner is discarded after the job */ }
