@@ -3,8 +3,8 @@ import { orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
 import type { AgentRegistry, RegistryFile } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { isOpaqueProjectKey, projectDisplayName } from "@/lib/displayNames";
-import { projectAliasSnapshot, recordedProjectRemote } from "@/lib/projects/aliases";
+import { projectDisplayName, readableProjectName } from "@/lib/displayNames";
+import { projectNamer } from "@/lib/projects/projectName";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
 
 import { messageOriginConversationId, messageOriginRole, type MessageOrigin } from "./messageOrigin";
@@ -12,17 +12,11 @@ import { messageOriginConversationId, messageOriginRole, type MessageOrigin } fr
 function senderProjectName(project: string | null, cwd?: string | null): string | null {
   const info = cwd ? projectInfoFromCwd(cwd) : null;
   if (!project) return info?.displayName ?? null;
-  try {
-    const named = projectAliasSnapshot().displayNames[project];
-    if (named) return named;
-  } catch { /* use the source cwd or recorded remote */ }
-  if (info?.project === project) return info.displayName;
-  try {
-    const remote = recordedProjectRemote(project);
-    const name = remote?.replace(/\.git$/, "").split(/[/:]/).at(-1);
-    if (name && name.length <= 120) return name;
-  } catch { /* the remote is optional presentation evidence */ }
-  return isOpaqueProjectKey(project) ? null : projectDisplayName(project);
+  // The MCP process and the Viewer both derive this label and compare it, so
+  // it leaves out the scan only the Viewer holds.
+  const name = projectNamer({ scan: false }).name(project);
+  if (name && name !== projectDisplayName(project)) return name.slice(0, 120).trim();
+  return info?.project === project ? readableProjectName(info.displayName) ?? name : name;
 }
 
 /** Capture the sender while the server still knows its registry identity.

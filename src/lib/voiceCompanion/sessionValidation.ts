@@ -22,6 +22,7 @@ export function sessionValid(key: string, session: unknown): boolean {
       || !Number.isFinite(session.usage.plan.observedAt))))) return false;
   if (record(session.usage) && session.usage.codexTokens !== undefined && (!record(session.usage.codexTokens)
     || Object.values(session.usage.codexTokens).some(n => !Number.isSafeInteger(n) || (n as number) < 0))) return false;
+  if (session.callProject !== undefined && !identifier(session.callProject)) return false;
   if (session.currentProject !== undefined && session.currentProject !== null && !identifier(session.currentProject)) return false;
   if (session.startedBy !== undefined && (!record(session.startedBy)
     || !(Object.keys(session.startedBy).length === 1 && (identifier(session.startedBy.memberId) || session.startedBy.operator === true)))) return false;

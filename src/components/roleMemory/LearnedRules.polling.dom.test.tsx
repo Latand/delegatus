@@ -5,7 +5,8 @@ import { Window } from "happy-dom";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
 import type { RoleMemoryProjectView, RuleView, ScopeView } from "@/lib/memory/roleTypes";
-import { LearnedRulesRow, LearnedRulesWindowHost, RulesWindow } from "./LearnedRules";
+import { RulesWindow } from "./LearnedRules";
+import { LearnedRulesRow, LearnedRulesWindowHost } from "./rulesEntry";
 import { pressedView, rolePanelAnswer } from "./rolePanel.fixture";
 
 /* How the window reads: bounded pages, one at a time per project, over a

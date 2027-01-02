@@ -110,7 +110,7 @@ const normalizeAttribution = String.raw`render_attribution() {
         if (canonical) {
           key=tolower(canonical)
           if ((!enabled && key == managed_key) || seen[key]++) { i=continuation-1; continue }
-          print key == managed_key ? managed : canonical
+          print (key == managed_key ? managed : canonical)
           i=continuation-1
           continue
         }

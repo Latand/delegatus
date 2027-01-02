@@ -1,5 +1,6 @@
 import { types } from "node:util";
-import { isTelegramBotErrorCode, RETRYABLE_TELEGRAM_BOT_CODES, TELEGRAM_BOT_ERROR_TEXT, type TelegramBotErrorCode, type TelegramBotRefusal } from "./contracts";
+import { isTelegramBotErrorCode, RETRYABLE_TELEGRAM_BOT_CODES, TELEGRAM_BOT_ERROR_TEXT, type TelegramBotErrorCode, type TelegramBotRefusal, type TelegramChatType } from "./contracts";
+import { personRefusal } from "./postingRule";
 import type { BotCallResult, CloneOutcomeReason } from "./transport";
 
 /* The production build compiles this module more than once: the
@@ -58,8 +59,10 @@ export function cloneOutcomeText(result: BotCallResult): string | null {
   return reason ? CLONE_OUTCOME_TEXT[reason] : null;
 }
 
-/** Classify the provider response and expose only controlled messages. */
-export function sendFailure(result: Extract<BotCallResult, { ok: false }>): TelegramBotError {
+/** Classify the provider response and expose only controlled messages. In a
+    private chat, a person who never opened the bot or blocked it is named as
+    such: that refusal has one cure, and it is theirs. */
+export function sendFailure(result: Extract<BotCallResult, { ok: false }>, chatType?: TelegramChatType): TelegramBotError {
   if (result.classified) {
     const { code } = result.classified;
     const seconds = result.retryAfterSeconds;
@@ -79,6 +82,8 @@ export function sendFailure(result: Extract<BotCallResult, { ok: false }>): Tele
     return new TelegramBotError("rate_limited", `Telegram is rate-limiting this bot; retry after ${seconds} s`, { retryAfterSeconds: seconds });
   }
   if (result.status === 401 || result.status === 404) return new TelegramBotError("token_rejected", "Telegram rejected the bot token. Replace it in the Telegram panel");
+  const person = chatType === "private" ? personRefusal(result.status, result.description) : null;
+  if (person) return new TelegramBotError(result.status === 403 ? "forbidden" : "bot_not_in_chat", person);
   if (result.status === 403) return new TelegramBotError("forbidden", "Telegram refused the post: the bot was blocked or removed, lacks the right to post, or the user never wrote to it");
   if (result.status === 400 && /CHANNEL_PRIVATE|can't access the chat|cannot access the chat|chat not found/i.test(result.description ?? "")) {
     return new TelegramBotError("bot_not_in_chat", TELEGRAM_BOT_ERROR_TEXT.bot_not_in_chat);

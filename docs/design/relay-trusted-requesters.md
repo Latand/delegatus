@@ -118,7 +118,9 @@ An entry lives on the relay target record in `relays.json`, under
   `requester` (matches one requester key);
 - `key`, for `requester` entries only: the opaque per-target key the
   enrolment code proved (§4.5);
-- `project`: the canonical project key the entry was granted for;
+- `project`: the canonical project key at enrolment, or `null` for an unassigned
+  target. On disk an unassigned requester uses a NUL followed by `unassigned:`
+  and its entry id so older builds keep the owner and suspend that requester;
 - `label`: the owner's local name for the person, unique on the target;
 - `addedAt`, and `source`: `board`, `mcp` or `earlier-switch`.
 
@@ -177,9 +179,9 @@ entry, or nothing:
 2. The relay is not paused and the target is enabled.
 3. An entry on this target matches: `paired-owner` when `is_owner === true`;
    `requester` when the key is equal. Its `project` equals the canonical form
-   of `target.project`. A `requester` entry needs a non-null project; a
-   `paired-owner` entry carried from the old switch may hold `null` and then
-   matches only while the target has no project, as today.
+   of `target.project`. An unassigned entry matches only while the target
+   has no project. At requester tier it permits work in the person's own run
+   and grants no project seat handoff or private-message board task.
 4. The entry's tier is computed (§4.1). The instruction is the owner's for an
    `owner`-tier entry and the trusted requester's for every other.
 
@@ -268,7 +270,7 @@ service never sends a platform id. A display name is chosen by its holder and
 can copy anyone's. So enrolment proves the key by a message:
 
 1. The owner, signed in, opens the target, presses "Add person" and types a
-   label. The project must be set. The server creates a pending enrolment bound
+   label. The server creates a pending enrolment bound
    to relay, target, label and the owner's session: a short single-use code,
    valid ten minutes, at most one per target. Pending enrolments are held in
    the Viewer's memory. A restart drops them and the owner starts again.

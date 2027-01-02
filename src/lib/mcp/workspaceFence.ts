@@ -6,7 +6,7 @@ import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { LEGATUS_REMOTE_SEAT_REFUSAL } from "@/lib/links/seatMessageContract";
+import { LEGATUS_REMOTE_SEAT_REFUSAL, LINKED_LEGATUS_REFUSAL, namesLegatus } from "@/lib/links/seatMessageContract";
 import { legatusHistoryFormEvidence, legatusHistoryFormProject, legatusHistoryText, type LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { readIndexedMessageAt, type TranscriptSearchItem } from "@/lib/search/transcriptSearch";
 import { snippetSegments } from "@/lib/search/snippet";
@@ -53,7 +53,7 @@ const PROJECT_TOOLS = new Set([
   "grant_agent_browser_access",
   "set_form_deadline",
   "record_operator_decision",
-  "spawn_agent", "send_message", "message_receipt", "create_task", "update_task", "create_pipeline", "pipeline_action", "pipeline_checks",
+  "list_unknown_launch_claims", "spawn_agent", "send_message", "message_receipt", "create_task", "update_task", "create_pipeline", "pipeline_action", "pipeline_checks",
   "stage_report", "leave_lesson", "link_task_to_pipeline", "list_conversations", "search_transcripts", "search_memory", "get_conversation", "conversation_deliverability",
   "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "list_tasks", "get_task",
   "conversation_action", "conversation_migration", "agent_fleet", "agent_activity", "lifecycle_events", "bridge_report", "bridge_directive",
@@ -74,7 +74,7 @@ const ROUTE_FENCED_TOOLS = new Set(["publish_prototype_review", "read_prototype_
 // conversation to pass it on, so a member held to workspaces cannot launch
 // through these. `create_pipeline` carries the member to the pipeline instead.
 const OAUTH_MEMBER_LAUNCH_TOOLS = new Set(["spawn_agent", "create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "conversation_migration"]);
-const COLLECTIONS = new Set(["list_conversations", "search_transcripts", "search_memory", "board_snapshot", "list_pipelines", "list_tasks", "agent_fleet", "agent_activity", "lifecycle_events"]);
+const COLLECTIONS = new Set(["list_unknown_launch_claims", "list_conversations", "search_transcripts", "search_memory", "board_snapshot", "list_pipelines", "list_tasks", "agent_fleet", "agent_activity", "lifecycle_events"]);
 const CONVERSATIONS = new Set(["conversationId", "expectedConversationId", "sourceConversationId", "srcConversationId", "seatConversationId", "parentConversationId", "launcherConversationId", "parent", "supersedes", "reviews", "src", "srcPath", "transcriptPath", "path", "paths", "voiceFor"]);
 const TASKS = new Set(["taskId", "taskIds", "parentTaskId", "sourceTaskId", "finishesTask"]);
 const PIPELINES = new Set(["pipelineId", "sourcePipelineId"]);
@@ -334,8 +334,11 @@ export function withWorkspaceMcpFence(
         const progress = () => readDeliveryProgress([operationId]).get(operationId);
         add("message-receipt-target", () => { const id = progress()?.conversationId; return id ? conversationProject(id) : null; });
       }
-      // The same refusal the binding gives an unrestricted Legatus: it names the route that works.
-      if (args.machine && legatus && tool === "send_message_to_orchestrator") return { ...refuse("installation-target"), code: LEGATUS_REMOTE_SEAT_REFUSAL.code, error: LEGATUS_REMOTE_SEAT_REFUSAL.message };
+      // Unrestricted callers already took the fast path above.
+      if (args.machine && legatus && tool === "send_message_to_orchestrator") {
+        const reason = typeof input.project === "string" && namesLegatus(input.project) ? LINKED_LEGATUS_REFUSAL : LEGATUS_REMOTE_SEAT_REFUSAL;
+        return { ...refuse("installation-target"), code: reason.code, error: reason.message };
+      }
       if (args.machine || ["bridge_report", "bridge_directive"].includes(tool) && (args.seq !== undefined || args.ref !== undefined)) denied("installation-target");
       if (tool === "conversation_action" && ["kill-target", "compact-all"].includes(String(args.action))) denied("installation-action");
       const workspaceRevision = historyRead ? store.workspaceAccessRevision() : null;

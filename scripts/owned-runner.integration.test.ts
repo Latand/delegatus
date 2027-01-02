@@ -57,6 +57,13 @@ for (const mode of ["exit", "timeout", "TERM", "KILL", "test-KILL", "deadline"] 
     expect(processIdentityStatus(other)).toBe("alive");
     expect(processIdentityStatus(otherFixture)).toBe("alive");
     if (mode === "exit") { expect(runner.exitCode).not.toBe(0); expect(diagnostic).toContain("surviving owned processes"); }
+    // The declared limit is the only cause named: no leak, no failed broker.
+    if (mode === "deadline") {
+      expect(runner.exitCode, diagnostic).toBe(124);
+      expect(diagnostic).toContain("owned runner: deadline expired");
+      expect(diagnostic).not.toContain("surviving owned processes");
+      expect(diagnostic).not.toContain("admission broker closed");
+    }
   } finally {
     // Recover the evidence even if an assertion failed before readiness.
     const file = path.join(root, "owned.jsonl");

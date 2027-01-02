@@ -188,3 +188,78 @@ test("the brief follows the panel, bounds title words and counts only recent pro
   expect([answer.speech, more.speech].join(" ")).toContain("Secret request");
   expect(JSON.stringify([answer, more])).not.toMatch(/hidden|2800|private|8aeea34/);
 });
+
+test("directory pages seek by folded label and handle across inserts, deletes and view changes", async () => {
+  const { projectHandle } = await import("./projectNames");
+  const projects = Array.from({ length: 64 }, (_, i) => ({ project: "key-" + i, displayName: "Board " + String(i).padStart(2, "0"),
+    liveSeat: i % 2 === 0, openTaskCount: i }));
+  const reads = new CompanionBoardReads({
+    projects: () => projects, recipient: () => null, resolveProject: () => "unused",
+    call: async () => ({}), projectFor: async () => null, review: () => { throw Error(); }, frame: async () => { throw Error(); },
+  });
+  const expected = projects.map(row => projectHandle(row.project));
+  const page = (cursor: unknown, all = true) => reads.call("key-63", "list_projects", { all, cursor });
+  const first = await page(null);
+  expect(first).toMatchObject({ more: true, total: 64 });
+  expect(first.next_cursor).toBeString();
+  const handles = (result: typeof first) => (result.rows as { handle: string }[]).map(row => row.handle);
+  const seen = handles(first);
+  expect(seen).toEqual(expected.slice(0, seen.length));
+  const cursor = first.next_cursor!;
+  for (const bad of ["", "wrong", cursor + "x"]) await expect(page(bad)).rejects.toThrow("INVALID_CURSOR");
+  await expect(page(cursor, false)).rejects.toThrow("INVALID_CURSOR");
+  const removed = projects.splice(seen.length - 1, 1)[0];
+  const second = await page(cursor);
+  expect(handles(second)[0]).toBe(expected[seen.length]);
+  projects.push(removed, { ...removed, project: "insert", displayName: "A new board" });
+  expect(handles(await page(cursor))).toEqual(handles(second));
+  seen.push(...handles(second));
+  let last = second;
+  while (last.more && seen.length <= expected.length) {
+    last = await page(last.next_cursor);
+    seen.push(...handles(last));
+  }
+  expect(seen).toEqual(expected);
+  expect(last).toMatchObject({ more: false, next_cursor: null, truncated: false });
+  projects.forEach((row, i) => { row.displayName = i % 2 ? "Twin" : "twin"; row.liveSeat = false; });
+  const twins: string[] = [];
+  let next: string | null | undefined;
+  do {
+    const result = await page(next);
+    twins.push(...handles(result));
+    next = result.next_cursor;
+  } while (next && twins.length <= projects.length);
+  expect(twins).toEqual(projects.map(row => projectHandle(row.project)).sort());
+});
+
+test("foreign reads check seat ownership before handle lookup and after each await", async () => {
+  const calls: string[] = [];
+  let seat = "seat-a", rotateAt = "";
+  const record = (at: string) => { calls.push(at); if (rotateAt === at) seat = "seat-b"; };
+  const reads = new CompanionBoardReads({
+    resolveProject: (current, requested) => requested ?? current!, recipient: () => seat,
+    projectFor: async () => { record("lookup"); return "away"; },
+    call: async () => { record("read"); return { records: [{ text: "Seat reply" }], nextCursor: "older" }; },
+    seatMessages: async () => { record("messages"); return { speech: "Summary", shown: 0, more: true, before: "older", truncated: true }; },
+    seatActions: async () => { record("actions"); return { speech: "Summary", before: "older", truncated: true }; },
+    review: () => { throw Error(); }, frame: async () => { throw Error(); },
+  });
+  const foreign = (name: string, args = {}) => reads.call("home", name, { project: "away", ...args });
+  await expect(foreign("agent_activity")).rejects.toThrow("ORCHESTRATOR_ONLY");
+  await expect(foreign("search_transcripts", { query: "board" })).rejects.toThrow("ORCHESTRATOR_ONLY");
+  await expect(foreign("conversation_messages", { conversationId: "worker" })).rejects.toThrow("ORCHESTRATOR_ONLY");
+  expect(calls).toEqual([]);
+  const generic = (cursor?: string | null) => foreign("conversation_messages", { conversationId: seat, cursor });
+  const first = await generic();
+  expect(first.rows).toMatchObject([{ excerpt: "Seat reply" }]);
+  expect((await generic(first.nextCursor)).rows).toEqual(first.rows);
+  seat = "seat-b";
+  calls.length = 0;
+  await expect(generic(first.nextCursor)).rejects.toThrow("INVALID_CURSOR");
+  expect(calls).toEqual([]);
+  for (const step of ["lookup", "read", "messages", "actions"]) {
+    seat = "seat-a"; rotateAt = step; calls.length = 0;
+    await expect(step === "messages" || step === "actions" ? foreign("orchestrator_" + step) : generic()).rejects.toThrow("STALE_SEAT");
+    expect(calls).toEqual(step === "read" ? ["lookup", "read"] : [step]);
+  }
+});

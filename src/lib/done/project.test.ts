@@ -15,7 +15,6 @@ import { lookupDoneFrame } from "./frames";
 import { DONE_PROJECTION_THROTTLE_MS, projectDoneItems, resetDoneProjectionThrottleForTests, type DoneWorld } from "./project";
 import { acknowledgeDoneItems, DONE_ACKNOWLEDGED_RETENTION_MS, DONE_MAX_ROWS, DONE_SETTLED_RETENTION_MS, doneRevision, readDoneMemory, readDoneRows, resetDoneCollectionsForTests, unacknowledgedDoneItems, writeDoneProjection } from "./store";
 import { DONE_SWEEP_INTERVAL_MS, runDoneSweepOnce, startDoneSweep, stopDoneSweep } from "./sweep";
-import type { DoneFrame } from "./types";
 import { preserveDoneFrame, removeDoneMedia } from "./media";
 import { copyDoneFrameSource } from "./source";
 import { GET as imageGET } from "@/app/api/image/route";
@@ -86,7 +85,7 @@ interface World {
   reports: BridgeReportV1[];
   limits: Record<string, LimitSample[]>;
   rounds: Record<string, PrototypeRoundRead[]>;
-  album: (taskId: string, pipeline: Pipeline) => Promise<{ frame: DoneFrame | null; settled: boolean }>;
+  album: DoneWorld["album"];
 }
 
 function world(over: Partial<World> = {}): World {

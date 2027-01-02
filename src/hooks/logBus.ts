@@ -242,7 +242,9 @@ export function subscribeLog(sub: LogSubscriber): () => void {
     kickPoll();
   } else {
     const settled = Date.now() - streamStartedAt >= RECONNECT_DEBOUNCE_MS;
-    scheduleSseReconnect(settled ? PROMPT_RECONNECT_DEBOUNCE_MS : RECONNECT_DEBOUNCE_MS);
+    // The first pane has no transport to interrupt. Batch the mounts of
+    // this turn, keeping both debounce windows for an existing stream.
+    scheduleSseReconnect(!source ? 0 : settled ? PROMPT_RECONNECT_DEBOUNCE_MS : RECONNECT_DEBOUNCE_MS);
   }
   return () => {
     subs.delete(sub);

@@ -137,6 +137,28 @@ test.each(["en", "uk"] as const)("the state stands in words beside the time, wit
   } finally { await act(async () => root.unmount()); }
 });
 
+test("a restored receipt with a proven journal loss offers one explicit terminal retry", async () => {
+  const prior = globalThis.fetch;
+  const receipt = unknown("fenced", 4);
+  globalThis.fetch = (async (_input: RequestInfo | URL) => Response.json({ operatorMessages: [{
+    operationId: receipt.operationId, conversationId: CONVERSATION, submissionId: receipt.idempotencyKey,
+    state: "lost", proof: "journal-fence",
+  }] })) as typeof fetch;
+  const retried: unknown[] = [];
+  const { host, root } = await render(<Surface receipts={[receipt]} onRetry={(r, mode) => retried.push([r.operationId, mode])} />);
+  try {
+    expect(host.querySelector("[data-delivery-line]")?.textContent).toContain("Not delivered");
+    expect(host.querySelector("[data-unconfirmed-counter]")).toBeNull();
+    expect(host.querySelector("[data-lost-counter]")?.textContent).toContain("Not delivered");
+    expect(retried).toEqual([]);
+    await press(host.querySelector("[data-send-again]"));
+    expect(retried).toEqual([["fenced", undefined]]);
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = prior;
+  }
+});
+
 test("a message longer than its receipt's summary is read in full; until then the cut is marked", async () => {
   const words = `${"One sentence of a long report. ".repeat(30)}The last word is here.`;
   const summary = words.slice(0, 240);
@@ -148,6 +170,7 @@ test("a message longer than its receipt's summary is read in full; until then th
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
     const operationId = url.searchParams.get("operationId")!;
+    if (url.searchParams.has("submissionId")) return Response.json({ operatorMessages: [] });
     asked.push(`${url.pathname} ${operationId} ${url.searchParams.get("text")}`);
     await opened;
     return Response.json({ texts: [{ operationId, text: answers[operationId] }] });
@@ -310,3 +333,60 @@ test("a team member's unconfirmed message names that member, and the viewer's ow
     expect(row("mine").querySelector("[data-message-sender]")).toBeNull();
   } finally { await act(async () => root.unmount()); }
 });
+
+test("a restored receipt loses its warning and count when the delivery read confirms it", async () => {
+  const prior = globalThis.fetch;
+  const receipt = unknown("restored", 4);
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const params = new URL(String(input), "http://localhost").searchParams;
+    return Response.json({ operatorMessages: [{
+      operationId: params.get("operationId"), conversationId: params.get("conversationId"), submissionId: params.get("submissionId"),
+      state: "confirmed", proof: "delivery-progress",
+    }] });
+  }) as typeof fetch;
+  const { host, root } = await render(<Surface receipts={[receipt]} />);
+  try {
+    expect(host.querySelector("[data-user-bubble]")?.textContent).toContain("Message restored");
+    expect(host.querySelector("[data-operator-delivery=confirmed]")).not.toBeNull();
+    expect(host.querySelector("[data-unconfirmed-counter], [data-unconfirmed-indicator], [data-send-again]")).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = prior;
+  }
+});
+
+for (const canonical of [false, true]) for (const verified of [false, true]) {
+  test.each(["en", "uk"] as const)(`recovered handoff requires proof (canonical=${canonical}, verified=${verified}, %s)`, async locale => {
+    setLocale(locale);
+    const { OperatorMessageRow } = await import("./OperatorMessageRow");
+    const prior = globalThis.fetch;
+    const receipt = {
+      ...unknown(`handoff-${locale}-${canonical}-${verified}`, 4),
+      status: "delivered" as const, observationOrder: 1, reason: null, resend: "not-needed" as const,
+      text: "Check this screenshot", redirectedTo: { conversationId: "conversation_next", operationId: "next" },
+    };
+    const reads: (string | null)[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const params = new URL(String(input), "http://localhost").searchParams;
+      reads.push(params.get("operationId"));
+      return Response.json({ operatorMessages: [{
+        operationId: params.get("operationId"), conversationId: params.get("conversationId"), submissionId: params.get("submissionId"),
+        ...(verified ? { state: "confirmed", proof: "claude-input", redirected: true } : { state: "unknown" }),
+      }] });
+    }) as typeof fetch;
+    try {
+      const { host, root } = await render(canonical
+        ? <OperatorMessageRow conversationId={CONVERSATION} submissionId={receipt.idempotencyKey} restoredOperationId={receipt.operationId}
+            entry={null} canonical={{ text: receipt.text }} at={Date.parse(receipt.at)} />
+        : <Surface receipts={[receipt]} />);
+      try {
+        expect(reads).toEqual([receipt.operationId]);
+        expect(host.textContent).toContain(receipt.text);
+        expect(host.textContent?.includes(locale === "uk" ? "Передано новому оркестратору" : "Passed to the new orchestrator")).toBe(verified);
+        expect(!!host.querySelector("[data-operator-delivery=confirmed]")).toBe(verified);
+        expect(!!host.querySelector("[data-operator-delivery=unknown]")).toBe(!verified);
+        expect(host.querySelector("[data-send-again], [data-unconfirmed-retry]")).toBeNull();
+      } finally { await act(async () => root.unmount()); }
+    } finally { globalThis.fetch = prior; }
+  });
+}

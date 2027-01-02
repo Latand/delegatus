@@ -14,6 +14,7 @@ import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
 import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
 import { namedProjectDirectory } from "@/lib/projects/nameResolution";
+import { distinctProjectLabels } from "@/lib/projects/projectName";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -381,9 +382,9 @@ export async function answerDmTask(
         const fallback = answer(`${copy.chooseProject} ${copy.retry}`);
         if (!choicesAvailable || allowed.length > 100) return fallback;
         if (!prior) {
-          const projects = allowed.sort().map(project => ({
-            project, value: digest(JSON.stringify([identity, project])),
-            label: [...((directory.labels.get(project) ?? project).replace(/[\x00-\x1f\x7f]/g, " ").trim() || project)].slice(0, 64).join(""),
+          const labels = distinctProjectLabels(allowed.sort(), operatorLocale() ?? "en", 64);
+          const projects = allowed.map(project => ({
+            project, value: digest(JSON.stringify([identity, project])), label: labels.get(project)!,
           }));
           prior = { phase: "choice", request: requestHash, sender, choice: { projects,
             expiresAt: new Date(Date.now() + choiceLifetimeMs).toISOString() } };

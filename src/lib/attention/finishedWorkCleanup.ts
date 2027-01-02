@@ -1,7 +1,7 @@
 import { agentRegistry, readOnlyConversationLookupFromSnapshot } from "@/lib/agent/registry";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
-import { loadPipelinesForList, loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, pipelineRegistryHealth } from "@/lib/pipelines/store";
+import { loadPipelinesForList, loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, assertPipelineListsReadable } from "@/lib/pipelines/store";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { loadTasksFile, mutateTasksFile } from "@/lib/tasks/store";
@@ -25,7 +25,7 @@ export async function cleanupFinishedWorkAtStartup(now = new Date().toISOString(
       // Read AFTER admission. No earlier snapshot can overwrite a reopening.
       const pipelines = [...loadPipelinesForList(), ...loadArchivedPipelinesForList()];
       const finished = finishedWorkIndex(state.tasks, pipelines);
-      if (pipelineRegistryHealth().length) throw new Error("cannot verify pipeline membership for finished work cleanup");
+      assertPipelineListsReadable();
       const stageReferences = new Map<string, { conversationId?: string | null; path?: string | null }[]>();
       for (const pipeline of pipelines) for (const taskId of pipeline.taskIds ?? []) {
         const references = stageReferences.get(taskId) ?? [];

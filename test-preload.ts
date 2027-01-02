@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, beforeAll } from "bun:test";
+import { afterAll, beforeAll, beforeEach } from "bun:test";
 
 import { spawn } from "node:child_process";
 
@@ -168,6 +168,9 @@ const { beginCodexFeatureFixture } = await import("./src/lib/agent/codexSpawnPol
 beginCodexFeatureFixture();
 setHeadlessSpawnForTests(spawn);
 beforeAll(async () => { if (!run) await beginRepetition(); });
+// The browser downloads a dialog when it is first opened. A suite finds every
+// one its modules name already there; `onDemand.dom.test.tsx` covers the wait.
+beforeEach((await import("./src/lib/client/part")).loadPartsEagerlyForTests());
 // Ownership teardown drains recorded processes and waits for its guardian,
 // which together outlast Bun's five-second default hook timeout.
 afterAll(async () => {

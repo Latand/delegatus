@@ -10,21 +10,22 @@ import { messageRowModel, messageRowOperationId, UNCONFIRMED_RECEIPT_PREFIX } fr
 import { operatorMessageCopy } from "./operatorMessageCopy";
 import { FeedMessageRow } from "./OutboxBubbles";
 import { MessageDeliveryMenu, UnconfirmedDot, type MessageMenuAction } from "./MessageDeliveryMenu";
-import { isWaitingHead, useReportUnconfirmedRow, useWaitingHead } from "./unconfirmedDeliveries";
+import { isWaitingHead, useReportDeliveryIssue, useWaitingHead } from "./unconfirmedDeliveries";
 
 /** Keep the same feed renderer from draft through adoption. Only the
  * delivery controls and their evidence change when custody passes to the
  * Viewer. The local queue still owns unsent entries and launch prompts. */
-export function OperatorMessageRow({ conversationId, submissionId, menuScope, ...props }: ComponentProps<typeof FeedMessageRow> & {
+export function OperatorMessageRow({ conversationId, submissionId, menuScope, restoredOperationId, ...props }: ComponentProps<typeof FeedMessageRow> & {
   conversationId?: string;
   submissionId: string;
+  restoredOperationId?: string;
   /** The composer's card the counter files menu requests under. */
   menuScope?: string;
 }) {
   const { entry, canonical, actions, readOnly } = props;
   const { t, locale } = useLocale();
   const provenance = useMessageProvenance();
-  const operationId = entry ? messageRowOperationId(entry) : null;
+  const operationId = entry ? messageRowOperationId(entry) : restoredOperationId;
   const key = entry?.id ?? submissionId;
   // A proven local refusal has no journal operation to look up.
   const localFailure = entry?.state === "failed" && !entry.deliveryUncertain && !operationId && !canonical;
@@ -42,8 +43,9 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
     : null;
   const [interrupting, setInterrupting] = useState(false);
   const waiting = delivery.state === "accepted" && delivery.wait === "awaiting-turn";
-  // The composer's counter counts exactly the bubbles that read unconfirmed.
-  useReportUnconfirmedRow(menuScope, key, (projected || localRetry) && !readOnly && delivery.state === "unknown" ? entry?.at ?? 0 : null);
+  const provenLoss = projected && !canonical && delivery.state === "lost" && entry?.intent !== "context";
+  useReportDeliveryIssue(menuScope, key, projected && !readOnly && (delivery.state === "unknown" || provenLoss)
+    ? entry?.at ?? 0 : null, provenLoss);
   /* Only the oldest waiting message is the one the next turn takes; the
      interrupt is offered there and nowhere else. A message with no local
      send time cannot be placed in that order and is never offered it. */
@@ -69,10 +71,13 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
         } finally { setInterrupting(false); check(); }
       })();
     } });
+  const proof = provenLoss && expected ? { operationId: expected, unclaimed: delivery.proof === "reservation-fence" } : undefined;
   if (!readOnly && entry && delivery.state === "lost" && actions) {
-    if (row?.failure?.action === "retry-operation" && actions.onRetryOperation) actionsList.push({ id: "retry", label: t("outbox.action.retry"),
+    if ((proof || row?.failure?.action === "retry-operation") && actions.onRetryOperation
+      && (!proof?.unclaimed || (entry.deliveryReceipt?.resend === "safe" && !entry.deliveryUncertain
+        && !entry.images && !entry.files && !entry.selectedContext && entry.state === "failed"))) actionsList.push({ id: "retry", label: t("outbox.action.retry"),
       icon: RotateCcw, disabled: !!actions.sendBlockedReason, attrs: { "data-outbox-operation-retry": key },
-      onSelect: () => actions.onRetryOperation?.(entry) });
+      onSelect: () => actions.onRetryOperation?.(entry, proof) });
     else if (row?.failure?.action === "retry") actionsList.push({ id: "retry", label: t("outbox.action.retry"), icon: RotateCcw,
       disabled: !!actions.sendBlockedReason, attrs: { "data-outbox-retry": key }, onSelect: () => actions.onRetry(entry.id) });
     else if (row?.failure?.action === "edit" && actions.onEdit) actionsList.push({ id: "edit", label: t("outbox.action.edit"),
@@ -89,8 +94,8 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
   /* A proven failure says its reason in the interface language; the
      runtime's own sentence is behind "Details" in the menu. */
   const failure = delivery.state === "lost" ? row?.failure ?? null : null;
-  const label = failure ? failure.reason : copy.label;
-  const detail = failure ? undefined : copy.detail || undefined;
+  const label = failure && !provenLoss ? failure.reason : copy.label;
+  const detail = failure && !provenLoss ? undefined : copy.detail || undefined;
   const technical = failure && !failure.selfExplaining ? failure.detail ?? undefined : undefined;
   if (!readOnly && entry && actions?.onDiscard && row?.discardable && delivery.state === "accepted") actionsList.push({
     id: "discard", label: t("runtime.receipt.discard"), icon: Trash2, danger: true, disabled: handover,
@@ -106,12 +111,13 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
     <MessageDeliveryMenu scope={menuScope} messageKey={key} text={text} state={delivery.state} at={entry?.at ?? at}
       dot={delivery.state === "unknown" ? <UnconfirmedDot /> : undefined}
       tone={delivery.state === "lost" ? "danger" : delivery.state === "unknown" ? "warning" : undefined}
-      words={waiting ? copy.detail : undefined}
+      words={delivery.state === "accepted" && delivery.wait ? copy.detail : undefined}
+      inlineRetry={provenLoss}
       indicatorAttrs={{ "data-waiting-turn": waiting ? "" : undefined }}
       label={label} detail={detail} technical={technical} actions={actionsList} />
   );
   const presentation = projected || localRetry ? {
-    controls, state: delivery.state, sender: provenance.senderForSubmission(key),
+    controls, state: delivery.state, redirect: copy.redirect, sender: provenance.senderForSubmission(key),
     local: !!entry && !canonical,
   } : null;
   return (

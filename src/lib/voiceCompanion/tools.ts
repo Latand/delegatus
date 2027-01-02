@@ -28,7 +28,7 @@ export interface CompanionToolContext {
   /** Now, this call's moments and the time between two of them. */
   clock?(args: Record<string, unknown>): unknown;
   secrets?: readonly string[];
-  read?(name: string, args: Record<string, unknown>): Promise<unknown>;
+  read?(name: string, args: Record<string, unknown>, prepared: ReturnType<CompanionBoardReads["prepare"]>): Promise<unknown>;
   endConversation(): void;
 }
 /** A strict schema lists every property as required; one the model may leave out is nullable. */
@@ -42,7 +42,7 @@ interface ToolEntry {
   egress?: boolean;
   class: "owner-read" | "board-read" | "call-read" | "delegation" | "session-control" | "timer";
   parameters: { type: "object"; properties: Record<string, ToolProperty>; required: string[]; additionalProperties: false };
-  handler(context: CompanionToolContext, args: Record<string, unknown>): unknown | Promise<unknown>;
+  handler(context: CompanionToolContext, args: Record<string, unknown>, start: string): unknown | Promise<unknown>;
 }
 
 const schema = (properties: ToolEntry["parameters"]["properties"] = {}): ToolEntry["parameters"] =>
@@ -77,18 +77,18 @@ export const waitingRequest = (request: CallRequest) => ({ request: request.hand
   sentMinutesAgo: request.sentMinutesAgo, progressReports: request.progressReports, ...(request.askedBack ? { orchestratorAskedBack: true } : {}) });
 
 const READ_CAPABILITIES: Record<typeof READ_TOOL_NAMES[number], { capability: string; description: string }> = {
-  list_projects: { capability: "Project directory: human names and handles for projects with an orchestrator.", description: "List projects with an orchestrator, the project in view first, by the names the operator sees. Pass all true to include projects without an orchestrator. Select a name or handle; never speak handles." },
+  list_projects: { capability: "Project directory with names, orchestrator presence and open task counts.", description: "List projects by name. Pass all true to include projects without an orchestrator. For a complete list keep all unchanged and pass next_cursor as cursor while more is true, up to eight pages per question. Say how many you read of the total. Never speak handles or cursors." },
   get_orchestrator: { capability: "Orchestrator: whether a project has a designated seat and its engine.", description: "Read the project's designated orchestrator. Null project uses the project currently in view." },
   list_tasks: { capability: "Board tasks: the project's tasks by status, newest first.", description: "Read the project's tasks by status, newest first." },
   get_task: { capability: "One task: its note, hold and steps.", description: "Read one project's task with its note, hold and steps. taskId is a handle returned by list_tasks." },
   list_pipelines: { capability: "Pipelines: the project's pipelines by state, newest first.", description: "Read the project's pipelines by state, newest first." },
   get_pipeline: { capability: "One pipeline: its stages and where each stands.", description: "Read one project's pipeline and its stages. pipelineId is a handle returned by list_pipelines." },
   agent_fleet: { capability: "Fleet summary: counts by engine, model, effort and account, and account limit waits.", description: "Use this summary first for fleet questions. Request detail or filters for individual agents and pipelines." },
-  agent_activity: { capability: "Running agents: who is working on the project now.", description: "Read agents currently working on this project and their conversation handles." },
-  conversation_messages: { capability: "Conversation messages: any conversation of the selected project, newest first.", description: "Read a project conversation by its handle, including inactive conversations, as excerpts. The cursor pages to OLDER messages. For the orchestrator's own messages call orchestrator_messages, which returns them whole." },
+  agent_activity: { capability: "Running agents in the project where the call started.", description: "Read running agents and conversation handles only in the call's starting project. Elsewhere use orchestrator_messages." },
+  conversation_messages: { capability: "Conversation messages in the starting project and current orchestrators elsewhere.", description: "Read conversation excerpts by handle in the starting project. Elsewhere only the current orchestrator handle is allowed. The cursor pages to OLDER messages. For the orchestrator's own messages call orchestrator_messages, which returns them whole." },
   orchestrator_messages: { capability: "Orchestrator messages: its latest replies whole, with stable continuation handles.", description: "Read what the project's current orchestrator wrote, newest first and whole, up to 12 KB of text: its own messages, never the prompts it was sent. Each row has its time, text and after (voice, wake, form, relay, agent, other: what opened its turn). A row with rest continues: pass rest.message as message and rest.offset as offset. message alone reads one message; at reads the message written at or before that ISO time. before reads messages OLDER than that handle; new messages never move it. While more is true, follow before even when rows is empty; a bounded scan may stop among incoming prompts. Null project = the project in view." },
   orchestrator_actions: { capability: "Orchestrator actions: what it did through Delegatus, with each outcome.", description: "Read what the project's orchestrator did through Delegatus, newest first, apart from what it wrote: lanes started or changed, merges retried, deploys, tasks, reports, decision forms and messages to agents. Each row has time, action in plain words and outcome (done, failed, running). Reads and shell commands are excluded. since keeps actions at or after an ISO time; before reads OLDER actions. While more is true, follow before even when rows is empty; it advances past read-only records. Null project = the project in view." },
-  search_transcripts: { capability: "Search: find project conversations by what was said in them.", description: "Search project conversation text. A project name selects another project; unknown or ambiguous names are refused." },
+  search_transcripts: { capability: "Search conversations in the project where the call started.", description: "Search conversation text in the starting project. For other projects use orchestrator_messages." },
   read_prototype_review: { capability: "Prototype reviews: find waiting reviews by project or words, and read one compact round with every variant, question, recommendation and saved decision.", description: "With taskId null, find reviews by the operator's words in query (round title, variants, questions or task); query null lists waiting reviews. One match returns that round with complete descriptions, questions, options, recommendations, saved answers and exact comment, frame counts and available views. Several matches return taskId/reviewId rows. A supplied taskId selects its waiting or latest round; reviewId selects an earlier round. Pictures have not been viewed by this read. Makes no choice and sends nothing." },
   view_prototype_frame: { capability: "Prototype frames: compare up to three variants by view, width and language, through pictures the backend inspects.", description: "Use the same taskId or query from read_prototype_review, with up to three variant numbers, view words, width and language. Returns stored pictures in variant order, or their originals with original true. The backend receives each image; the speaking model speaks its description. Missing pictures are named explicitly. Say what a picture shows only after it was attached in this conversation, naming variant and view. Makes no decision and sends nothing." },
 };
@@ -99,15 +99,27 @@ export const COMPANION_TOOL_REGISTRY: readonly ToolEntry[] = [
   ...READ_TOOL_NAMES.map((name): ToolEntry => ({ name, class: "board-read",
     ...READ_CAPABILITIES[name],
     parameters: schema(READ_SCHEMAS[name]),
-    handler: (context, args) => context.read ? context.read(name,args) : context.reads.call(context.project ?? "",name,args),
+    handler: async (context, args, start) => {
+      const prepared = context.reads.prepare(context.project, name, args, start, context.sessionId);
+      if (!context.read) return prepared.run(context.secrets);
+      const result = await context.read(name, args, prepared);
+      prepared.seat?.check();
+      return result;
+    },
   })),
   { name: "show_orchestrator_message", class: "call-read", capability: "Show or read an orchestrator message whole on the existing companion surfaces.",
     description: "Put one orchestrator message in front of the operator whole: it appears in the companion's lane and conversation panel, and with read_aloud true it is read from its own text, every line in order. message is a handle from orchestrator_messages, or null for its newest reply (every message of its newest turn). Call it when the operator asks to hear, read out or see a message whole; never retell it yourself. read_aloud false only when they asked to see it without hearing it. Afterwards say one short sentence introducing it and never restate it.",
     parameters: schema({ project: READ_SCHEMAS.get_orchestrator.project, message: { type: ["string", "null"], maxLength: 40 }, read_aloud: { type: "boolean" } }),
-    handler: (context, args) => {
-      const project = context.reads.resolveProject(context.project, typeof args.project === "string" ? args.project : undefined, true);
-      return context.admission.showMessage(context.sessionId, context.delegationId, project, args.message, args.read_aloud === true,
-        () => context.reads.showMessage(project, undefined, args.message, context.secrets));
+    handler: (context, args, start) => {
+      const { normalized, seat } = context.reads.prepare(context.project, "orchestrator_messages",
+        { project: args.project, message: args.message }, start, context.sessionId);
+      const project = String(normalized.project);
+      return context.admission.showMessage(context.sessionId, JSON.stringify([context.delegationId, seat?.key]), project, args.message, args.read_aloud === true,
+        async () => {
+          const result = await context.reads.showMessage(project, seat?.input.message, context.secrets);
+          seat?.check();
+          return result;
+        });
     } },
   { name: "relay_owner_history", class: "owner-read", privateResult: true,
     capability: "Telegram groups: the operator's groups where Celestia or a clone is present, and what was written in one of them on a day or over a range.",
@@ -231,6 +243,6 @@ export async function runCompanionTool(context: CompanionToolContext, name: stri
   const values = entry.class === "board-read" ? withoutUnlistedNulls(properties, args as Record<string, unknown>) : args as Record<string, unknown>;
   if (Object.keys(values).some(key => !Object.hasOwn(properties, key))
     || entry.parameters.required.some(key => !validToolValue(properties[key],values[key]))) throw new Error("INVALID_TOOL_ARGUMENTS");
-  const result = await entry.handler(context, values);
+  const result = await entry.handler(context, values, session.callProject ?? session.project);
   return entry.class === "delegation" ? nothingSent(result as { status?: unknown; speech?: unknown }) : result;
 }

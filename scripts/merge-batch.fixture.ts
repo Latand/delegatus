@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync, readFileSync
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
-import { report, git, MergeBatch, commandRunner, type CommandRunner, type LaneSnapshot } from "./merge-batch";
+import { report, git, MergeBatch, commandRunner, type CommandRunner, type LaneSnapshot, type WorkflowRun } from "./merge-batch";
 
 import { loadPipelines } from "../src/lib/pipelines/store";
 import type { TestRun, TestSite } from "./local-gate-tests";
@@ -114,6 +114,10 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   let baseAtCreation: string | undefined;
   let batchChecks: Record<string, unknown>[] = [];
   const commands: string[][] = [];
+  /** Hosted workflow runs by id, as the Actions REST API reports them. */
+  const workflowRuns: (WorkflowRun & { id: number; conclusion?: string })[] = [];
+  const refusedCancels = new Set<number>();
+  let unreadableRuns = false;
   const votes = new Map<number, string>();
   const lanes: LaneSnapshot = { repository: "example/fixture", pulls: {} };
   const saveLanes = () => writeFileSync(join(f.root, "merge-batch-lanes.json"), JSON.stringify(lanes));
@@ -262,11 +266,29 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
       return "";
     }
     if (args[0] === "pr" && ["edit", "close"].includes(args[1]!)) return "";
+    const listed = /^repos\/example\/fixture\/actions\/runs\?branch=([^&]+)&head_sha=([a-f0-9]{40})&per_page=100$/.exec(args[1] ?? "");
+    if (args[0] === "api" && listed) {
+      expect(args.slice(2)).toEqual(["--paginate", "--jq", ".workflow_runs[] | {id,status,path,head_sha,head_branch}"]);
+      if (unreadableRuns) throw new Error("GitHub command failed; no merge verdict can be established");
+      const [, branch, head] = listed;
+      return workflowRuns.filter(run => run.head_branch === decodeURIComponent(branch!) && run.head_sha === head)
+        .map(({ id, status, path, head_sha, head_branch }) => JSON.stringify({ id, status, path, head_sha, head_branch })).join("\n");
+    }
+    const cancel = /^repos\/example\/fixture\/actions\/runs\/(\d+)\/cancel$/.exec(args[1] ?? "");
+    if (args[0] === "api" && cancel) {
+      expect(args.slice(2)).toEqual(["-X", "POST"]);
+      const run = workflowRuns.find(entry => entry.id === Number(cancel[1]));
+      // GitHub answers 409 for a run that already finished.
+      if (!run || refusedCancels.has(run.id) || run.status === "completed") throw new Error("GitHub command failed; no merge verdict can be established");
+      Object.assign(run, { status: "completed", conclusion: "cancelled" });
+      return "";
+    }
     throw new Error(`Unexpected GH call ${args.slice(0, 2).join(" ")}`);
   };
   git(f.repo, ["config", `url.${join(f.root, "origin.git")}.insteadOf`, "https://github.com/example/fixture.git"]);
   const batch = new MergeBatch(f.repo, stateFile, run, gh, async () => {});
-  return { ...f, batch, calls, commands, forge, votes, evidence, saveLanes, setBatchBase: (base: string) => { batchBase = base; } };
+  return { ...f, batch, calls, commands, forge, votes, evidence, saveLanes, workflowRuns, refusedCancels,
+    setUnreadableRuns: (value: boolean) => { unreadableRuns = value; }, setBatchBase: (base: string) => { batchBase = base; } };
 }
 
 export function seedTrustedPrivacyFiles(f: ReturnType<typeof fixture>): void {
@@ -350,6 +372,21 @@ export function realBodyPrivacyRunner(results: { code: number; output: string }[
 
 export const realTests: CommandRunner = async (cwd, args, env) => args[2] === "bun" && args[3] === "test"
   ? commandRunner(cwd, args.slice(2), env) : successfulCommand(args);
+
+export function reorderedNamesakes(f: ReturnType<typeof fixture>, sharedFingerprint = false) {
+  const file = "namesakes.test.ts";
+  const first = "expect(ready).toBe(true)";
+  const second = sharedFingerprint ? first : "expect(!ready).toBe(false)";
+  const source = "import { test, expect } from 'bun:test';\nfunction first(value: boolean) {\n"
+    + "  let ready = false;\n  ready = value;\n"
+    + "\n".repeat(6) + `  test('shared invariant', () => ${first});\n}\n`
+    + "function second(value: boolean) {\n  let ready = false;\n  ready = value;\n"
+    + "\n".repeat(12) + `  test('shared invariant', () => ${second});\n}\n`
+    + "if (require('./order.js').reversed) { second(false); first(true); } else { first(false); second(true); }\n";
+  f.seed("order.js", "exports.reversed = false;\n");
+  f.seed(file, source);
+  return { file, source };
+}
 
 export const limitTest = (expected: number, extra = "") => "const { test, expect } = require('bun:test');\n"
   + `const { limit } = require('./limit.js');\ntest('limit', () => expect(limit).toBe(${expected}));\n// one\n// two\n// three\n${extra}`;

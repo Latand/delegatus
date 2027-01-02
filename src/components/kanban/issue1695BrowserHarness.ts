@@ -895,12 +895,13 @@ export async function serveEvidenceFixture(
   outDir: string,
   entryFixture = "src/components/kanban/issue1695Evidence.fixture.tsx",
   responses: Record<string, unknown> = {},
-  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1"; /** The case fills the fixture from a file outside the repository. */ outsideData?: boolean } = {},
+  options: { tls?: { key: string; cert: string; site: string }; derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1"; /** The case fills the fixture from a file outside the repository. */ outsideData?: boolean } = {},
 ): Promise<{ base: string; stop: () => void }> {
   const record = options.outsideData ? undefined : recorder?.fixture(entryFixture);
   const { entry, css } = await buildEvidenceAssets(outDir, entryFixture, options);
   const server = Bun.serve({
     hostname: options.hostname ?? "127.0.0.1",
+    tls: options.tls ? { key: options.tls.key, cert: options.tls.cert } : undefined,
     port: 0,
     // Browser Stop aborts an in-flight HTTP response. Bun's fixture adapter
     // needs the same aborted-request boundary the Next adapter supplies.
@@ -927,8 +928,8 @@ export async function serveEvidenceFixture(
       );
     },
   });
-  const hostname = options.hostname === "::1" ? "[::1]" : "127.0.0.1";
-  const origin = `http://${hostname}:${server.port}`;
+  const hostname = options.tls?.site ?? (options.hostname === "::1" ? "[::1]" : "127.0.0.1");
+  const origin = `${options.tls ? "https" : "http"}://${hostname}:${server.port}`;
   if (record) recordedOrigins.set(origin, record);
   const stop = () => { recordedOrigins.delete(origin); return server.stop(true); };
   adopt(stop);
@@ -974,6 +975,25 @@ export async function openFixture(
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.goto(url);
   return { context, page, pageErrors };
+}
+
+/** Dialogs a case opens by the window event their buttons send. */
+const EVENT_DIALOGS = {
+  "delegatus:open-linked-settings": "[data-linked-settings]",
+  "delegatus:open-external-relay-settings": "[data-external-relay-settings]",
+  "llv:open-self-update": "[data-self-update-dialog]",
+  "llv:open-onboarding": "[data-onboarding-dialog]",
+} as const;
+
+/** Sends the event until its dialog is drawn. The page may still be on its first
+    paint when a case gets here, before the dialog's host listens. The hosts only
+    set their open state, so a repeat changes nothing. */
+export async function openEventDialog(page: Page, event: keyof typeof EVENT_DIALOGS, detail?: { mode: string; step: string | null }) {
+  await page.waitForFunction(({ event, dialog, detail }) => {
+    if (document.querySelector(dialog)) return true;
+    window.dispatchEvent(new CustomEvent(event, { detail }));
+    return false;
+  }, { event, dialog: EVENT_DIALOGS[event], detail }, { polling: 50 });
 }
 
 export async function captureSecretRequestCards(browser: Browser, out: string, phone: boolean) {
@@ -2975,6 +2995,37 @@ const openDot = async (page: Page, attr: string) => {
   await dot.click();
   await page.locator("[data-settings-dot-popover]").waitFor();
 };
+/* A private chat is open to agents from the start, and its switch turns one person off: the list's word, the page's
+   switch and whether a test post is offered must all say the same thing. */
+const PERSON_OPEN = 'data-telegram-chat-row="700000303"', PERSON_OFF = 'data-telegram-chat-row="700000404"';
+const personRow = async (page: Page, row: string, open: boolean) => {
+  const lang = await page.evaluate(() => localStorage.getItem("llv_lang") === "uk" ? "uk" : "en");
+  const word = translate(lang, open ? "settings.telegram.chat.personOpen" : "settings.telegram.chat.personOff");
+  const shown = (await page.locator(`[${row}] [data-settings-row-value]`).innerText()).trim();
+  if (shown !== word) throw new Error(`the list says «${shown}» for a person agents ${open ? "may" : "may not"} write to`);
+};
+const personPage = (row: string, open: boolean, press = false) => async (page: Page) => {
+  await personRow(page, row, press ? !open : open);
+  await pressRow(page, row);
+  const toggle = page.locator("[data-telegram-chat-switch]");
+  if (press) await toggle.click();
+  await page.locator(`[data-telegram-chat-switch][aria-checked=${open}]`).waitFor({ timeout: 10_000 });
+  /* The switch slides: the frame shows where it stopped. */
+  await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
+  const offered = await page.locator("[data-telegram-chat-test]").count();
+  if (Boolean(offered) !== open) throw new Error(`a test post is ${offered ? "" : "not "}offered while the switch is ${open ? "on" : "off"}`);
+};
+/* A person who stopped the bot: the page names the block or the missing Start and its cure, and its switch promises no delivery. */
+const stoppedPage = (row: string, line: string, folded = false) => async (page: Page) => {
+  if (folded) await page.locator("[data-telegram-inactive-fold]").click();
+  await pressRow(page, row);
+  const text = await page.locator("[data-telegram-chat-page]").innerText();
+  const lang = await page.evaluate(() => localStorage.getItem("llv_lang") === "uk" ? "uk" : "en");
+  if (text.includes(translate(lang, "telegram.bot.privateOn"))) throw new Error("the switch says the person opened the bot");
+  if (!(await page.locator(line).innerText()).includes("Start")) throw new Error("the page does not name the cure");
+};
+const foldedDot = (row: string) => async (page: Page) => { await page.locator("[data-telegram-inactive-fold]").click(); await openDot(page, row); };
+const PERSON_REFUSED = 'data-telegram-chat-row="700000505"', PERSON_NEVER = 'data-telegram-chat-row="700000606"', PERSON_GONE = 'data-telegram-chat-row="700000707"';
 const NO_KEY_OR_SPEND = /\bkeys?\b|\bcap\b|spend|\$|ключ|витрат|межа/i;
 const OPEN_MENU = async (page: Page, phone: boolean) => {
   await page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
@@ -3176,6 +3227,21 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "telegram", name: "chat-intake-refused", scene: "telegram-intake-refused", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-intake-refused]", absent: /rate_limited/ },
   { surface: "telegram", name: "chat-intake-not-owner", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000202"'); await page.locator("[data-telegram-chat-intake]").click(); }, defining: "[data-telegram-failure='intake_not_owner_group']" },
   { surface: "telegram", name: "chat-no-suggestion", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000505"'), defining: "[data-telegram-chat-alias]" },
+  /* A person's chat: in the list, on its page open and turned off, the switch pressed both ways, and a post the person's side refuses. */
+  { surface: "telegram", name: "person-list", scene: "telegram-rest", section: "telegram", steps: async (page) => { await personRow(page, PERSON_OPEN, true); await personRow(page, PERSON_OFF, false); }, defining: `[${PERSON_OFF}]` },
+  { surface: "telegram", name: "person-popover", scene: "telegram-rest", section: "telegram", steps: async (page) => openDot(page, PERSON_OFF), defining: "[data-settings-dot-popover]" },
+  { surface: "telegram", name: "person-open", scene: "telegram-rest", section: "telegram", steps: personPage(PERSON_OPEN, true), defining: "[data-telegram-chat-switch][aria-checked=true]" },
+  { surface: "telegram", name: "person-off", scene: "telegram-rest", section: "telegram", steps: personPage(PERSON_OFF, false), defining: "[data-telegram-chat-switch][aria-checked=false]" },
+  { surface: "telegram", name: "person-turned-off", scene: "telegram-rest", section: "telegram", steps: personPage(PERSON_OPEN, false, true), defining: "[data-telegram-chat-switch][aria-checked=false]" },
+  { surface: "telegram", name: "person-turned-on", scene: "telegram-rest", section: "telegram", steps: personPage(PERSON_OFF, true, true), defining: "[data-telegram-chat-switch][aria-checked=true]" },
+  { surface: "telegram", name: "person-unreachable", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, PERSON_OPEN); await page.locator("[data-telegram-chat-test]").click(); }, defining: "[data-telegram-failure]" },
+  /* The three ways a person stops the bot: the dot's popover in the list, and the page. */
+  { surface: "telegram", name: "person-blocked-popover", scene: "telegram-people-stopped", section: "telegram", steps: async (page) => openDot(page, PERSON_REFUSED), defining: "[data-settings-dot-popover]" },
+  { surface: "telegram", name: "person-never-popover", scene: "telegram-people-stopped", section: "telegram", steps: async (page) => openDot(page, PERSON_NEVER), defining: "[data-settings-dot-popover]" },
+  { surface: "telegram", name: "person-gone-popover", scene: "telegram-people-stopped", section: "telegram", steps: foldedDot(PERSON_GONE), defining: "[data-settings-dot-popover]" },
+  { surface: "telegram", name: "person-blocked-page", scene: "telegram-people-stopped", section: "telegram", steps: stoppedPage(PERSON_REFUSED, "[data-telegram-delivery=refused]"), defining: "[data-telegram-delivery=refused]" },
+  { surface: "telegram", name: "person-never-page", scene: "telegram-people-stopped", section: "telegram", steps: stoppedPage(PERSON_NEVER, "[data-telegram-delivery=refused]"), defining: "[data-telegram-delivery=refused]" },
+  { surface: "telegram", name: "person-gone-page", scene: "telegram-people-stopped", section: "telegram", steps: stoppedPage(PERSON_GONE, "[data-telegram-person-blocked]", true), defining: "[data-telegram-person-blocked]" },
   { surface: "telegram", name: "chat-post-refused", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000101"'); await page.locator("[data-telegram-chat-test]").click(); }, defining: "[data-telegram-failure]" },
   { surface: "telegram", name: "chat-long-title", scene: "telegram-long", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-chat-name]" },
   { surface: "telegram", name: "add-chat", scene: "telegram-rest", section: "telegram", steps: async (page) => { await pressRow(page, "data-telegram-add-chat-row"); await page.locator("[data-telegram-add-chat-input]").fill("-1000000000808"); await page.locator("[data-telegram-add-chat-submit]").click(); await page.locator("[data-telegram-add-chat-added]").waitFor(); }, defining: "[data-telegram-add-chat-added]" },
@@ -6016,7 +6082,7 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
       await page.goto(base);
       await page.evaluate((theme) => document.documentElement.setAttribute("data-theme", theme), theme);
       await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 30_000 });
-      await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+      await openEventDialog(page, "llv:open-self-update");
       const dialog = page.locator("[data-self-update-dialog]");
       await dialog.waitFor();
       for (const state of states) {
@@ -7080,4 +7146,277 @@ export async function readVoiceOverlap(page: Page) {
         text: covered(lines), pictures: over("svg, img") },
     };
   });
+}
+
+type NewAgentView = { width: number; height: number; scheme: "light" | "dark"; lang: "en" | "uk" };
+interface NewAgentWalk {
+  page: Page;
+  phone: boolean;
+  /** Picks from the project's or the agent's list: a menu on the desktop, a sheet on the phone. */
+  pick: (of: "project" | "agent", id: string) => Promise<void>;
+  /** Opens what the agent receives. */
+  contents: () => Promise<void>;
+  write: () => Promise<void>;
+  start: () => Promise<void>;
+  /** The phone's keyboard, which shrinks the visual viewport alone. */
+  keyboard: () => Promise<void>;
+  rule: (enter: boolean) => Promise<void>;
+}
+const newAgentClean = (page: Page) => page.click("[data-start-figure='clean']");
+const newAgentRole = (page: Page, role: string) => page.click(`[data-role-choice='${role}']`);
+/** Every state of the New agent window (docs/design/new-agent-window/clean-mode, look 1), reached through its own controls. */
+const NEW_AGENT_STATES: readonly { name: string; seed?: string; only?: "phone" | "desktop"; act?: (walk: NewAgentWalk) => Promise<void> }[] = [
+  { name: "opened" },
+  { name: "clean", act: async ({ page, pick }) => { await newAgentClean(page); await pick("project", "atlas"); } },
+  { name: "role", act: async ({ page, pick, write }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); } },
+  { name: "contents", act: async ({ page, pick, write, contents, rule }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await contents(); await rule(true); } },
+  { name: "rules", act: async ({ page, write, contents }) => { await newAgentClean(page); await newAgentRole(page, "builder"); await write(); await contents(); await page.click("[data-read-rules]"); } },
+  { name: "rules-all", only: "desktop", act: async ({ page, pick, write, contents, rule }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "builder"); await write(); await contents(); await rule(true); await page.click("[data-read-rules]"); await page.click("[data-more-rules]"); } },
+  { name: "writing-rule", act: async ({ page, pick, write, contents, rule }) => { await newAgentClean(page); await pick("project", "atlas"); await write(); await contents(); await rule(false); } },
+  { name: "home-clean", act: async ({ page, contents }) => { await newAgentClean(page); await contents(); } },
+  { name: "usual-project", act: async ({ pick, write, contents }) => { await pick("project", "atlas"); await write(); await contents(); } },
+  { name: "claude-repo", act: async ({ page, pick, write }) => { await newAgentClean(page); await pick("project", "atlas"); await page.click("[data-repository-switch]"); await write(); } },
+  { name: "codex-repo", act: async ({ page, pick, write }) => {
+    await newAgentClean(page); await pick("project", "atlas"); await pick("agent", "codex/"); await newAgentRole(page, "merger"); await page.click("[data-repository-switch]"); await write();
+  } },
+  { name: "projects", act: async ({ page }) => { await page.click("[data-pick='project']"); } },
+  { name: "agents", act: async ({ page }) => { await newAgentClean(page); await page.click("[data-pick='agent']"); } },
+  { name: "refused", seed: "window-refused", act: async ({ page, pick, write, start }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "deployer"); await write(); await start(); await page.waitForSelector("[data-start-error]"); } },
+  { name: "starting", act: async ({ page, write, start }) => { await newAgentClean(page); await write(); await start(); } },
+  { name: "started", act: async ({ page, pick, write, start }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await start(); await newAgentAnswered(page); } },
+  { name: "started-usual", act: async ({ page, write, start }) => { await write(); await start(); await newAgentAnswered(page); } },
+  { name: "started-clean", act: async ({ page, write, start }) => { await newAgentClean(page); await write(); await start(); await newAgentAnswered(page); } },
+  { name: "received", act: async ({ page, pick, write, start, contents, rule, phone }) => {
+    await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await contents(); await rule(true);
+    if (phone) await page.keyboard.press("Escape");
+    await start(); await newAgentAnswered(page); await page.click("[data-start-received]"); await page.waitForSelector("[data-start-received-list] [data-read-rules]");
+  } },
+  { name: "received-all", only: "desktop", act: async ({ page, write, start }) => {
+    await write(); await start(); await newAgentAnswered(page); await page.click("[data-start-received]"); await page.click("[data-start-received-list] [data-read-rules]"); await page.click("[data-start-received-list] [data-more-rules]");
+  } },
+  { name: "keyboard", only: "phone", act: async ({ page, pick, write, keyboard }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await keyboard(); } },
+  { name: "keyboard-usual", only: "phone", act: async ({ write, keyboard }) => { await write(); await keyboard(); } },
+  { name: "keyboard-started", only: "phone", act: async ({ page, write, start, keyboard }) => { await newAgentClean(page); await write(); await start(); await newAgentAnswered(page); await page.locator("[data-new-agent-screen] textarea").first().focus(); await keyboard(); } },
+];
+const newAgentAnswered = async (page: Page) => {
+  await page.waitForSelector("[data-start-received]");
+  await page.waitForFunction(() => /1,204|1204/.test(document.querySelector("[data-nav-window='new-agent'], [data-new-agent-screen]")?.textContent ?? ""), null, { timeout: 25_000 });
+};
+
+/** What a frame of the window must hold: words whole and readable, controls big enough to press, the question and Start in sight. */
+const readNewAgentFrame = (page: Page, phone: boolean) => page.evaluate((phone) => {
+  const problems = new Set<string>();
+  const place = document.querySelector<HTMLElement>("[data-nav-window='new-agent'], [data-new-agent-screen]");
+  if (!place) return ["the window is not drawn"];
+  const over = [...document.querySelectorAll<HTMLElement>("[data-mobile2-sheet], [data-drop-menu]")].filter((entry) => entry.getClientRects().length);
+  const bottom = window.visualViewport?.height ?? innerHeight;
+  const clipOf = (owner: Element) => {
+    const clip = { left: 0, top: 0, right: innerWidth, bottom };
+    for (let box: Element | null = owner; box && box !== document.body; box = box.parentElement) {
+      const style = getComputedStyle(box);
+      if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+      const edge = box.getBoundingClientRect();
+      clip.left = Math.max(clip.left, edge.left); clip.right = Math.min(clip.right, edge.right);
+      /* A list that is read paints whole lines only, and says how much of its box it leaves out. */
+      clip.top = Math.max(clip.top, edge.top + Number((box as HTMLElement).dataset.cutAbove ?? 0)); clip.bottom = Math.min(clip.bottom, edge.bottom - Number((box as HTMLElement).dataset.cutBelow ?? 0));
+    }
+    return clip;
+  };
+  const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+  const rgba = (color: string) => { paint.clearRect(0, 0, 1, 1); paint.fillStyle = color; paint.fillRect(0, 0, 1, 1); return [...paint.getImageData(0, 0, 1, 1).data] as [number, number, number, number]; };
+  const light = ([r, g, b]: readonly number[]) => { const [x, y, z] = [r!, g!, b!].map((value) => { const part = value / 255; return part <= 0.03928 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4; }); return 0.2126 * x! + 0.7152 * y! + 0.0722 * z!; };
+  for (const root of [place, ...over]) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const owner = node.parentElement!;
+      if (!node.textContent?.trim() || owner.closest(".sr-only, style, [data-log-feed-scroller]") || !owner.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+      const text = node.textContent.trim().slice(0, 50);
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const clip = clipOf(owner);
+      let seen = false;
+      for (const box of range.getClientRects()) {
+        if (box.width < 0.5 || box.bottom <= clip.top + 1 || box.top >= clip.bottom - 1) continue;
+        seen = true;
+        const ellipsis = getComputedStyle(owner).textOverflow === "ellipsis" && (owner.title === node.textContent || owner.matches("[data-mobile2-title-text]"));
+        if (!ellipsis && (box.left < clip.left - 1 || box.right > clip.right + 1)) problems.add(`«${text}» is cut at the side`);
+        if (!phone && root === place && (box.top < clip.top - 1.5 || box.bottom > clip.bottom + 1.5)) problems.add(`«${text}» is cut in half`);
+      }
+      if (!seen || owner.closest(":disabled")) continue;
+      let back = [255, 255, 255];
+      for (let box: Element | null = owner; box; box = box.parentElement) { const color = rgba(getComputedStyle(box).backgroundColor); if (color[3] > 250) { back = color; break; } }
+      const [one, two] = [light(rgba(getComputedStyle(owner).color)), light(back)].sort((a, b) => b - a) as [number, number];
+      const contrast = (one + 0.05) / (two + 0.05);
+      if (contrast < 4.5) problems.add(`«${text}» has a contrast of ${contrast.toFixed(2)}`);
+    }
+  }
+  const form = place.querySelector<HTMLElement>("[data-start-form]");
+  const small = phone ? 44 : 24;
+  for (const control of (form ?? place).querySelectorAll<HTMLElement>(form ? "button" : "[data-start-received], [data-start-close], [data-mobile2-back]")) {
+    const box = control.getBoundingClientRect();
+    if (box.height && box.height < small - 0.5) problems.add(`«${(control.getAttribute("aria-label") ?? control.textContent)?.slice(0, 40)}» is ${Math.round(box.height)} px high`);
+  }
+  if (form && !over.some((entry) => entry.matches("[data-mobile2-sheet]"))) {
+    for (const [what, selector, least] of [["the question", "[data-start-question]", 40], ["Start", "[data-start-agent]", 28]] as const) {
+      const element = form.querySelector<HTMLElement>(selector)!, box = element.getBoundingClientRect(), clip = clipOf(element);
+      const height = Math.min(box.bottom, clip.bottom) - Math.max(box.top, clip.top);
+      if (height < Math.min(least, box.height - 0.5) || (what === "Start" && height < box.height - 1)) problems.add(`${what} shows ${Math.round(height)} of ${Math.round(box.height)} px`);
+    }
+  }
+  if (document.documentElement.scrollWidth > innerWidth + 1) problems.add("the page scrolls sideways");
+  for (const list of place.querySelectorAll<HTMLElement>("*")) if (/auto|scroll/.test(getComputedStyle(list).overflowX) && list.scrollWidth > list.clientWidth + 1 && !list.closest("[data-log-feed-scroller]")) problems.add("a part of the window scrolls sideways");
+  if (!phone && !place.contains(document.activeElement) && !over.some((entry) => entry.contains(document.activeElement))) problems.add("the focus is outside the window");
+  return [...problems];
+}, phone);
+
+/** Draws every state of the New agent window at one size and reads each frame. `only` narrows it by the frame's name. */
+export async function captureNewAgentWindow(browser: Browser, base: string, out: string, { width, height, scheme, lang }: NewAgentView, only: RegExp | null): Promise<{ frames: string[]; failures: string[] }> {
+  const phone = width < 640;
+  const question = lang === "uk" ? "Чому два експорти за той самий місяць мають різні підсумки?" : "Why do two exports of the same month have different totals?";
+  const own = lang === "uk" ? "Покажи розрахунок, перш ніж щось міняти." : "Show the calculation before you change anything.";
+  const frames: string[] = [], failures: string[] = [];
+  const states = NEW_AGENT_STATES.filter((state) => !state.only || (state.only === "phone") === phone);
+  await Promise.all(Array.from({ length: 3 }, async () => {
+    for (let state = states.shift(); state; state = states.shift()) {
+      const frame = `${width}x${height}-${scheme}-${lang}-${state.name}`;
+      if (only && !only.test(frame)) continue;
+      const { context, page, pageErrors } = await openFixture(browser, `${base}?scenario=new-agent&rail=many&naseed=${state.seed ?? "window"}`, { width, height }, scheme, lang, "reduce", phone);
+      try {
+        const field = "[data-start-question]";
+        const walk: NewAgentWalk = {
+          page, phone,
+          pick: async (of, id) => {
+            await page.click(`[data-pick='${of}']`);
+            await page.locator(`[data-drop-choice^='${id}'], [data-start-choice^='${id}']`).first().click();
+            if (phone) await page.waitForSelector("[data-start-choice]", { state: "detached" });
+          },
+          contents: async () => { await page.click("[data-start-gets] [data-start-contents]"); await page.waitForSelector("[data-parts]"); },
+          write: async () => { await page.fill(field, question); },
+          start: async () => { await page.waitForSelector("[data-start-agent]:not([disabled])"); await page.click("[data-start-agent]"); },
+          keyboard: async () => {
+            await page.evaluate(() => { const visual = window.visualViewport!; Object.defineProperty(visual, "height", { configurable: true, value: 508 }); visual.dispatchEvent(new Event("resize")); });
+          },
+          rule: async (enter) => { await page.click("[data-add-rule]"); await page.fill("[data-rule-field]", own); if (enter) await page.keyboard.press("Enter"); },
+        };
+        await page.waitForSelector(phone ? "[data-mobile2-open='projects']" : "[data-rail-new-agent]", { timeout: 30_000 });
+        await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice], [role='tooltip'] { display: none !important; }" });
+        if (phone) { await page.click("[data-mobile2-open='projects']"); await page.click("[data-mobile2-new-agent]"); } else await page.click("[data-rail-new-agent]");
+        await page.waitForSelector(field);
+        await state.act?.(walk);
+        if (!phone) await page.mouse.move(4, height - 4);
+        await page.waitForTimeout(450);
+        await page.screenshot({ path: path.join(out, `${frame}.png`) });
+        frames.push(frame);
+        for (const problem of await readNewAgentFrame(page, phone)) failures.push(`${frame}: ${problem}`);
+        if (pageErrors.length) failures.push(`${frame}: ${pageErrors.join(" | ")}`);
+      } catch (error) {
+        failures.push(`${frame}: ${(error as Error).message.split("\n").slice(0, 3).join(" ")}`);
+        await page.screenshot({ path: path.join(out, `${frame}.failed.png`) }).catch(() => {});
+      } finally { await context.close().catch(() => {}); }
+    }
+  }));
+  return { frames, failures };
+}
+
+/** The open list of the desktop's window, as it stands at one moment. */
+const readNewAgentRules = (page: Page) => page.evaluate(() => {
+  const px = (value: number) => Math.round(value * 10) / 10;
+  const place = document.querySelector<HTMLElement>("[data-nav-window='new-agent']")!;
+  const list = place.querySelector<HTMLElement>("[data-reading-list]")!;
+  const box = list.getBoundingClientRect();
+  const top = box.top + Number(list.dataset.cutAbove ?? 0), bottom = box.bottom - Number(list.dataset.cutBelow ?? 0);
+  const range = document.createRange();
+  const shown: string[] = [], all: string[] = [];
+  let first = Infinity, last = 0;
+  const texts = document.createTreeWalker(list, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    range.selectNodeContents(texts.currentNode);
+    const owner = texts.currentNode.parentElement!.closest("li");
+    const rule = owner ? [...list.querySelectorAll("li")].indexOf(owner) : -1;
+    [...range.getClientRects()].forEach((line, index) => {
+      if (rule >= 0) all.push(`${rule}.${index}`);
+      if (line.top < top - 0.5 || line.bottom > bottom + 0.5) return;
+      if (rule >= 0) shown.push(`${rule}.${index}`);
+      first = Math.min(first, line.top); last = Math.max(last, line.bottom);
+    });
+  }
+  const row = list.querySelector("[data-read-rules]")!.closest("[data-part]")!.getBoundingClientRect();
+  const more = list.scrollHeight - list.scrollTop - list.clientHeight > 1;
+  const frame = place.getBoundingClientRect(), start = place.querySelector("[data-start-agent]")!.getBoundingClientRect();
+  return {
+    /* What stands still while the list scrolls. */
+    still: [frame.top, frame.height, start.top, box.top, box.height].map(px).join(" "),
+    height: Math.round(frame.height), room: Math.round(innerHeight - 88), list: Math.round(box.height),
+    shown, all, row: row.top >= top - 0.5 && row.bottom <= bottom + 0.5,
+    blank: { above: Math.round(first - box.top), below: Math.round(box.bottom - (more ? 30 : 0) - last) },
+    more, said: Boolean(place.querySelector("[data-below]")), top: list.scrollTop,
+  };
+});
+
+/**
+ * Reads the learned rules before the start, as a person does: the press, «more», down to the end by the wheel and back.
+ * The first rules stand under their row, every line of every rule is whole at some step in both directions, no step
+ * leaves a gap, and the window, the list and Start keep their places all the way.
+ */
+export async function walkNewAgentRules(browser: Browser, base: string, out: string, { width, height, scheme, lang, clean, own, long }: NewAgentView & { clean: boolean; own: boolean; long: boolean }): Promise<string[]> {
+  const name = `${width}x${height}-${scheme}-${lang}-read-${clean ? "clean" : "usual"}-${long ? "long" : "short"}${own ? "-own" : ""}`;
+  const failures: string[] = [];
+  const { context, page, pageErrors } = await openFixture(browser, `${base}?scenario=new-agent&rail=many&naseed=window${long ? "&narules=long" : ""}`, { width, height }, scheme, lang, "reduce");
+  const fail = (step: string, words: string) => failures.push(`${name}: ${step}: ${words}`);
+  const settle = () => page.waitForTimeout(180);
+  const look = async (step: string, frame = false) => {
+    await settle();
+    const now = await readNewAgentRules(page);
+    if (frame) await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+    if (now.more !== now.said) fail(step, now.more ? "nothing says there is more" : "the foot says there is more at the end");
+    if (now.blank.above > 36 || now.blank.below > 36) fail(step, `a gap of ${now.blank.above} px above and ${now.blank.below} px below`);
+    if (now.more && now.height < now.room - 1) fail(step, `the window is ${now.height} px high and has room for ${now.room}`);
+    for (const problem of await readNewAgentFrame(page, false)) fail(step, problem);
+    return now;
+  };
+  try {
+    await page.waitForSelector("[data-rail-new-agent]", { timeout: 30_000 });
+    await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice], [role='tooltip'] { display: none !important; }" });
+    await page.click("[data-rail-new-agent]");
+    await page.waitForSelector("[data-start-question]");
+    if (clean) { await newAgentClean(page); await newAgentRole(page, "architect"); }
+    await page.click("[data-pick='project']");
+    await page.locator("[data-drop-choice^='atlas']").first().click();
+    await page.click("[data-start-gets] [data-start-contents]");
+    if (own) { await page.click("[data-add-rule]"); await page.fill("[data-rule-field]", lang === "uk" ? "Коротко." : "Be brief."); await page.keyboard.press("Enter"); }
+    await page.click("[data-read-rules]");
+    for (const step of ["1-pressed", "2-more"]) {
+      if (step === "2-more") {
+        await page.locator("[data-more-rules]").scrollIntoViewIfNeeded();
+        await page.click("[data-more-rules]");
+      }
+      const now = await look(step, true);
+      if (step === "1-pressed" && !(now.row && now.shown.includes("0.0"))) fail(step, `the first rule is out of sight under its row; shown: ${now.shown.join(" ") || "none"}`);
+      if (now.shown.length < 3) fail(step, `${now.shown.length} lines of the rules are in sight`);
+    }
+    await page.locator("[data-reading-list]").hover();
+    const still = (await readNewAgentRules(page)).still;
+    for (const [way, delta] of [["down", 60], ["up", -60]] as const) {
+      if (way === "down") { await page.locator("[data-reading-list]").evaluate((list) => { list.scrollTop = 0; }); }
+      const seen = new Set<string>();
+      let lines: string[] = [];
+      for (let step = 0, before = -1; step < 200; step += 1) {
+        const now = await look(`${way}-${step}`, step === 4);
+        if (now.still !== still) fail(`${way}-${step}`, `the window moved: ${still} -> ${now.still}`);
+        now.shown.forEach((line) => seen.add(line));
+        lines = now.all;
+        if (now.top === before) break;
+        before = now.top;
+        await page.mouse.wheel(0, delta);
+      }
+      const missed = lines.filter((line) => !seen.has(line));
+      if (missed.length || !lines.length) fail(way, `never whole: ${missed.join(" ")} of ${lines.length} lines`);
+      await look(way === "down" ? "3-end" : "4-top", true);
+    }
+    if (pageErrors.length) fail("page", pageErrors.join(" | "));
+  } catch (error) {
+    fail("walk", (error as Error).message.split("\n").slice(0, 3).join(" "));
+    await page.screenshot({ path: path.join(out, `${name}.failed.png`) }).catch(() => {});
+  } finally { await context.close().catch(() => {}); }
+  return failures;
 }

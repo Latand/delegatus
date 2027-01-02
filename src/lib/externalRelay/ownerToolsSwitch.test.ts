@@ -171,6 +171,7 @@ test("a live owner relay run may propose; requester-tier and guest runs may not,
   const conversation = root("relay-run");
   const cases: Array<[string, RunRecord, boolean]> = [
     ["owner run", run(conversation.conversation, "owner_run"), true],
+    ["requester without project", run(conversation.conversation, "unassigned_run", { entry: { ...requester, project: null } }), false],
     ["requester custody", run(conversation.conversation, "requester_run", { entry: requester }), false],
     ["settled requester run", run(conversation.conversation, "requester_settled", { entry: requester }, true), false],
     ["guest run", run(conversation.conversation, "guest_run", { rawRequest: { delivery: "guest" } } as never), false],

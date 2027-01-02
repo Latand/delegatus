@@ -2,11 +2,11 @@ import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 import { formatGuide } from "@/lib/externalRelay/rich.fixture";
 import { relayReply } from "@/lib/externalRelay/request.fixture";
-import { ownerAnswerFixture, ownerIntentDecisionFixture, ownerIntentFixture, startTestRelay } from "@/lib/externalRelay/testRelay";
+import { ownerAnswerFixture, ownerIntentDecisionFixture, ownerIntentFixture, ownerPublicationIntentFixture, startTestRelay } from "@/lib/externalRelay/testRelay";
 
 // Isolate before importing the route's state-resolving module graph.
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-owner-seat-relay-"));
@@ -93,6 +93,7 @@ function toolsFor(sender: ReturnType<typeof actor> | null, control?: ViewerContr
   else delete process.env.LLV_SPAWN_CAPABILITY;
   const domain: Partial<ViewerMcpDomainDependencies> = {
     registrySnapshot: () => registry.readOnlySnapshot(),
+    loadTasks: () => loadTasks(),
     completedFileScan: async () => ({ generation: 1, targetGeneration: 1, cacheStatus: "hit", requestCount: 1, cloneDurationMs: 0, snapshot: {
       files: [], complete: true, projectCatalog: [
         { project: "project-a", displayName: "Example sender", smt: 1, conversations: 1 },
@@ -130,7 +131,7 @@ const { endRequesterLease, openRequesterLease, requesterLeaseWriter } = await im
 const { ownerTierFor } = await import("@/lib/externalRelay/profile");
 const { runOwnerAgent } = await import("@/lib/externalRelay/ownerRun");
 const { structuredHostAccessPolicy } = await import("@/lib/runtime/structuredSpawn");
-const { requestSchema } = await import("@/lib/externalRelay/protocol");
+const { relayFormatSchema, requestSchema } = await import("@/lib/externalRelay/protocol");
 const { contextRequest } = await import("@/lib/externalRelay/request.fixture");
 const { loadTasks } = await import("@/lib/tasks/store");
 const { evidenceFromTasks } = await import("@/lib/monitor/evidence");
@@ -906,13 +907,14 @@ for (const cloudTarget of [false, true]) for (const pairedProject of ["project-b
   }, 20000);
 }
 
-async function requesterRun(sender: ReturnType<typeof actor>) {
+async function requesterRun(sender: ReturnType<typeof actor>, project: string | null = "project-b") {
+  const { storedRequesterEntry } = await import("@/lib/externalRelay/trustedRequesters");
   ownerRun(sender);
   const addedAt = "2026-10-01T00:00:00.000Z";
-  const entry = { id: "requester", kind: "requester" as const, key: "u1", project: "project-b",
+  const entry = { id: "requester", kind: "requester" as const, key: "u1", project,
     label: "Trusted person", addedAt, source: "board" as const };
   updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, targets: relay.targets.map(target => ({
-    ...target, ownerTier: undefined, project: entry.project, requesters: { revision: 1, entries: [entry] },
+    ...target, ownerTier: undefined, project, requesters: { revision: 1, entries: [storedRequesterEntry(entry)] },
   })) })) }));
   const deadlineAt = Date.now() + 60_000;
   const runDir = await fs.promises.mkdtemp(path.join(root, "requester-lease-"));
@@ -930,6 +932,27 @@ function revokeRequester() {
     ...target, requesters: { revision: 2, entries: [] },
   })) })) }));
 }
+
+test("a projectless requester cannot send to any local or linked seat or decide an owner form", async () => {
+  const { linkedRelayCaller } = await import("./relay");
+  const sender = actor();
+  await requesterRun(sender, null);
+  expect(liveOwnerRelayConversation(sender.id)).toBe(true);
+  const { service } = toolsFor(sender);
+  for (const project of ["project-a", "project-b"]) {
+    const seat = actor(project);
+    const args = { ...relayArgs(`unassigned-${project}`), project };
+    expect(await service.callTool("send_message_to_orchestrator", args)).toMatchObject({ ok: false, code: "orchestrator_relay_refused" });
+    expect((await orchestratorPOST(request(sender.capability, {
+      ...args, conversationId: seat.id, clientMessageId: args.clientRequestId,
+    }))).status).toBe(403);
+    expect(linkedRelayCaller(sender.id, project, args.text)).toBeNull();
+  }
+  expect(await service.callTool("legatus_decide", {
+    clientRequestId: "unassigned-form", reviewId: `pr_${"a".repeat(32)}`, skip: true,
+  })).toMatchObject({ ok: false, code: "legatus_seat_required" });
+  expect(delivered).toEqual([]);
+});
 
 test("trusted requester handoffs are delivered to the granted project on the MCP and HTTP paths", async () => {
   const sender = actor(); const own = actor("project-b"); const other = actor("project-a");
@@ -1098,6 +1121,291 @@ for (const approval of [false, true])
       else expect(delivered[0].text).not.toContain(reportText);
     } finally { select.mockRestore(); await server.close(); }
   }, 20000);
+
+async function stoppedOwnerRun(wire: ReturnType<typeof requestSchema.parse>) {
+  // The first process produces the frozen turn through normal admission
+  // and exits at launch before either an agent or a handoff can run.
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { accountManager } from "./src/lib/accounts/manager.ts";
+    import { runClaimedRequest } from "./src/lib/externalRelay/runner.ts";
+    import { readRelayStore } from "./src/lib/externalRelay/store.ts";
+    accountManager.resolveHeadlessSpawn = () => ({ kind: "available", account: { engine: "codex", accountId: "fixture",
+      kind: "managed", home: process.env.HOME, transcriptRoot: process.env.HOME, env: { ...process.env } } });
+    await runClaimedRequest(readRelayStore().relays[0], JSON.parse(process.env.RELAY_TEST_WIRE), undefined,
+      { leaseWorker: false, ownerPorts: { launch: async () => process.exit(0) } });
+    process.exit(1);
+  `], { env: { ...process.env, RELAY_TEST_WIRE: JSON.stringify(wire) }, stdout: "pipe", stderr: "pipe" });
+  const [code, err] = await Promise.all([child.exited, new Response(child.stderr).text(), new Response(child.stdout).text()]);
+  if (code !== 0) throw new Error(`initial relay process failed (${code}) ${err}`);
+  const { confirmOwnerStop } = await import("@/lib/externalRelay/ownerRun");
+  changeRun(wire.request_id, current => ({ ...current, ownerTurn: {
+    ...current.ownerTurn!, cancel: "kill", admissionComplete: true, restartPending: true,
+  } }));
+  const stopped = readRunLedger().runs.find(entry => entry.requestId === wire.request_id)!;
+  expect(await confirmOwnerStop(stopped, {
+    launch: async () => { throw new Error("a stopped turn must not launch"); },
+    observe: async () => ({ state: "failed" }), stop: async () => { throw new Error("the process already exited"); },
+    noExecution: async () => code === 0 && !stopped.conversationId,
+  })).toBe(true);
+  return readRunLedger().runs.find(entry => entry.requestId === wire.request_id)!;
+}
+
+type DecisionCase = "form" | "continued" | "context-file" | "direct" | "copied" | "report" | "free-text" | "question"
+  | "forged" | "member" | "guest-member" | "guest-owner" | "cloud-owner" | "recovery" | "answered";
+const decisionCases: DecisionCase[] = ["form", "continued", "context-file", "direct", "copied", "report", "free-text", "question", "forged",
+  "member", "guest-member", "guest-owner", "cloud-owner", "recovery", "answered"];
+
+for (const scenario of decisionCases) test(`owner decision handoff through the runner (${scenario})`, async () => {
+  const { accountManager } = await import("@/lib/accounts/manager");
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { readAnswerRecord } = await import("@/lib/externalRelay/answers");
+  const { cloneReceipt } = await import("@/lib/externalRelay/clone.fixture");
+  const { appendBridgeReports, recordBridgeReportTelegram } = await import("@/lib/bridge/store");
+  const { readExistingPrototypeDismissals } = await import("@/lib/attention/dismissals");
+  const { saveTasks } = await import("@/lib/tasks/store");
+  const { openPublicationBot, publicationAt, ownerDecisionAt, publicationPr, publicationHead,
+    fixtureReportChat, seedPublicationTask, rememberPublication } = await import("@/lib/externalRelay/ownerPublications.fixture");
+  type Publication = import("@/lib/externalRelay/ownerPublications").OwnerPublication;
+  const guest = scenario === "guest-owner" || scenario === "guest-member";
+  const isOwner = scenario !== "member" && scenario !== "guest-member";
+  const reportCase = ["report", "guest-owner", "cloud-owner"].includes(scenario);
+  const hasPublication = scenario !== "free-text" && scenario !== "forged" && scenario !== "copied";
+  const sender = actor(undefined, "builder", guest ? "claude" : "codex", guest && isOwner);
+  const receiver = actor("project-b");
+  const other = actor("project-a");
+  const lateReplies: unknown[] = [];
+  const server = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/send")) {
+      lateReplies.push(body);
+      return { body: cloneReceipt(27) };
+    }
+    return { body: { status: "accepted", duplicate: false } };
+  });
+  ownerRun(sender);
+  dropRun("owner-request");
+  updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
+    api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target,
+      project: "project-a", engine: scenario === "cloud-owner" ? "codex-cloud" : guest ? "claude" : "codex",
+      ...(scenario === "cloud-owner" ? { cloudEnvironmentId: "fixture-cloud" } : {}),
+    })),
+  })) }));
+  const paired = readRelayStore().relays[0]!;
+  const bot = openPublicationBot();
+  const seeded = seedPublicationTask();
+  const { task, lane, round } = seeded;
+  let subject = round.id;
+  const publicationKey = "published-subject";
+  if (reportCase) {
+    bot.recordLookedUpChat({ id: Number(fixtureReportChat), type: "supergroup", title: "Orchard" }, null, new Date(publicationAt));
+    const report = appendBridgeReports([{ key: "decision-report", project: "project-b", cards: [task.id], at: publicationAt,
+      origin: { kind: "manager", conversationId: receiver.id, role: "orchestrator" }, class: "question",
+      body: "Which orchard labels should stay?", telegram: { chat: fixtureReportChat, html: "Which orchard labels should stay?" } }]).appended[0]!;
+    recordBridgeReportTelegram(report.id, { at: publicationAt, state: "sent", messageIds: [25] });
+    subject = report.id;
+    await rememberPublication(paired, publicationKey, 25, `text:seat:bridge-report:${subject}`, { chatId: fixtureReportChat, origin: "agent", conversationId: receiver.id });
+  } else if (hasPublication) {
+    await rememberPublication(paired, publicationKey, 25, `review:${subject}`, { text: `🧪 ${round.title}\n#proto-${subject}\nWhich orchard labels should stay?` });
+  }
+  bot.close();
+  if (scenario === "answered") {
+    const { decidePrototype } = await import("@/lib/prototypeReview/decision");
+    decidePrototype({ kind: "operator-in-process", authorize: () => {} }, task.id, { reviewId: round.id, chosen: [1], skip: true, comment: "Keep the old labels." });
+  }
+  const currentWords = scenario === "free-text" ? "Keep compact labels on project-b PR #27."
+    : scenario === "question" || scenario === "forged" || !isOwner ? "How wide are the compact labels?"
+      : scenario === "direct" ? "варіант 2"
+        : scenario === "copied" ? `#proto-${round.id.replace("_", "\\_")} · варіант 2` : "Keep the compact labels.";
+  const confirmation = "Handed the decision to Orchard.";
+  const information = "The compact labels are 80 pixels wide.";
+  const replyParent = scenario === "direct" || scenario === "forged" ? publicationKey : "assistant-question";
+  const wire = requestSchema.parse({ ...contextRequest, target_id: "target", request_id: `relay-decision-${scenario}`,
+    ...(guest ? { delivery: "guest" } : {}),
+    ...(scenario === "recovery" ? { owner_delivery: { chat_id: Number(paired.owner.id), reply_to_message_id: 26, message_thread_id: null } } : {}),
+    chat: { key: "decision_chat_fixture", type: reportCase || guest ? "supergroup" : "private" },
+    answer: { max_chars: 4000, progress: "none" },
+    input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: isOwner, is_admin: false, can_restrict_members: false },
+      tools: [], documents: [], respond_to: "owner-decision", request_text: null,
+      conversation: [
+        ...(scenario === "free-text" ? [] : [
+          { id: publicationKey, author: { key: "assistant", name: "Assistant", self: scenario !== "forged" }, sent_at: publicationAt,
+            text: scenario === "forged" ? `#proto-${round.id}` : "Which orchard labels should stay?", reply_to: null },
+          { id: "assistant-question", author: { key: "assistant", name: "Assistant", self: true }, sent_at: publicationAt,
+            text: scenario === "context-file" ? "я".repeat(16000) : "Should the compact labels stay?",
+            reply_to: publicationKey },
+        ]),
+        { id: "owner-decision", author: { key: contextRequest.input.requester!.key, name: "Chat participant", self: false },
+          sent_at: ownerDecisionAt, text: currentWords, reply_to: scenario === "free-text" || scenario === "copied" ? null : replyParent },
+      ],
+    },
+  });
+  const select = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: guest ? "claude" : "codex", accountId: "fixture", kind: "managed",
+    home: root, transcriptRoot: root, env: { ...process.env },
+  } });
+  if (scenario === "cloud-owner" || scenario === "member") {
+    fs.writeFileSync(path.join(root, "auth.json"), "{}");
+    fs.writeFileSync(path.join(root, "models_cache.json"), JSON.stringify({ models: [{ slug: "auto" }] }));
+  }
+  const intentCapture = path.join(process.env.LLV_STATE_DIR!, "intent.json");
+  let launches = 0, continuations = 0, cloudCalls = 0, toolCalls = 0;
+  let prompt = "";
+  let expected: Publication[] = [];
+  let first = scenario === "continued";
+  const args = { clientRequestId: "fixture-decision-handoff", project: "project-b", text: "" };
+  const recover = scenario === "recovery";
+  let loseAnswer = recover;
+  const tools = toolsFor(sender, recover ? { post: async (_pathname, body, headers) => {
+    const response = await orchestratorPOST(request(undefined, body, headers));
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error);
+    if (loseAnswer) { loseAnswer = false; throw new McpDispatchUncertainError("fixture response lost"); }
+    return payload;
+  } } : undefined);
+  if (recover) realAdmission();
+  try {
+    const ownerRecovery = recover ? await (async () => {
+      saveTasks([task], path.join(process.env.LLV_STATE_DIR!, "tasks.json"));
+      const row = await stoppedOwnerRun(wire);
+      expected = row.ownerTurn!.publications!;
+      expect(expected).toMatchObject([{ review_id: round.id, state: "open" }]);
+      // Move the live form away. A recovered turn that makes a new join
+      // would have no publication and would lose the original quote.
+      saveTasks([]);
+      return row;
+    })() : undefined;
+    const runtime: NonNullable<Parameters<typeof runClaimedRequest>[3]> = {
+      leaseWorker: false, timeoutMs: 15_000, ownerRecovery,
+      command: ownerAnswerFixture(root, { action: "reply", text: information, reply_to: scenario === "member" ? wire.input.respond_to : null }),
+      ownerIntentCommand: ownerPublicationIntentFixture(root, intentCapture),
+      ownerPorts: {
+        launch: async input => {
+          launches++;
+          prompt = String(input.prompt);
+          return { status: 202, body: { conversationId: sender.id, launchId: "decision-fixture", initialMessage: "delivered" } };
+        },
+        continue: async (turn, nextPrompt) => {
+          continuations++;
+          prompt = nextPrompt;
+          expect(turn.conversationId).toBe(sender.id);
+          const held = registry.holdDelivery(sender.id, nextPrompt, turn.clientAttemptId, "text", [], null, { operationId: turn.clientAttemptId });
+          registry.recordDeliveryOutcome(held.id, "delivered");
+          return { ok: true, structured: true, outcome: "delivered", target: turn.conversationId!, operationId: turn.clientAttemptId,
+            receipt: { operationId: turn.clientAttemptId, idempotencyKey: turn.clientAttemptId, conversationId: turn.conversationId!,
+              kind: "send", status: "delivered", at: ownerDecisionAt, revision: 1 } };
+        },
+        observe: async () => {
+          if (first) return { state: "ended", finalText: relayReply("Ready.") };
+          const held = readRunLedger().runs.find(entry => entry.requestId === wire.request_id)?.ownerTurn;
+          expect(held?.request?.text).toBe(currentWords);
+          const records = held?.publications ?? [];
+          if (scenario === "free-text" || scenario === "forged") expect(records).toEqual([]);
+          else {
+            expect(records).toHaveLength(1);
+            expect(records[0]).toMatchObject({ message_id: publicationKey, relation: "reply_chain", task_id: task.id,
+              project: { key: "project-b" }, pr: publicationPr, pipeline_id: lane.id, ...(reportCase
+                ? { kind: "bridge_report", report_id: subject, source_seat: receiver.id }
+                : { kind: "decision_form", review_id: subject, checked_revision: publicationHead, state: scenario === "answered" ? "answered" : "open" }),
+            });
+            expect(promptSection<Publication[]>(prompt, "delegatus_publications")).toEqual(records);
+          }
+          if (scenario === "context-file") {
+            const file = promptSection<string>(prompt, "relay_context_file");
+            expect(promptSection<Publication[]>(fs.readFileSync(file, "utf8"), "delegatus_publications")).toEqual(records);
+          }
+          if (scenario === "question" || scenario === "forged") return { state: "ended", finalText: relayReply(information) };
+          if (scenario === "form") {
+            const { ownerRelayHandoff } = await import("@/lib/externalRelay/ownerAuthority");
+            const unrelated = ownerRelayHandoff("Another project", sender.id, "project-a").payload;
+            expect(unrelated).not.toBeNull();
+            expect(unrelated!.text).not.toContain(subject);
+          }
+          if (recover) expect(records).toEqual(expected);
+          const reference = records[0]?.pr?.url || publicationPr.url;
+          args.text = reference;
+          toolCalls++;
+          expect(await tools.service.callTool("send_message_to_orchestrator", args)).toMatchObject({ ok: true, conversationId: receiver.id,
+            ...(recover ? { recovered: true } : {}) });
+          if (recover) {
+            const [heldDelivery] = Object.values(registry.readOnlySnapshot().heldDeliveries);
+            registry.recordDeliveryOutcome(heldDelivery!.id, "delivered", null, "delivered");
+            const retry = await orchestratorPOST(request(sender.capability, {
+              text: args.text, project: args.project, clientMessageId: heldDelivery!.clientMessageId,
+            }));
+            expect(retry.status).toBe(200);
+          }
+          expect(await tools.service.callTool("send_message_to_orchestrator", args)).toMatchObject({ ok: true });
+          return { state: "ended", finalText: relayReply(confirmation) };
+        },
+        stop: async () => {}, pollMs: 1,
+      },
+      cloudTransport: async () => { cloudCalls++; throw new Error("classified seat handoffs run locally"); },
+    };
+    if (first) {
+      const greeting = structuredClone(wire);
+      greeting.request_id = "relay-decision-greeting";
+      greeting.input.conversation.at(-1)!.text = "Hello.";
+      expect(await runClaimedRequest(paired, greeting, undefined, runtime)).toMatchObject({ outcome: "answered" });
+      first = false;
+    }
+    const answer = await runClaimedRequest(paired, wire, undefined, runtime);
+    if (scenario === "direct" || scenario === "copied") {
+      expect(launches).toBe(0);
+      expect(toolCalls).toBe(0);
+      expect(answer).toMatchObject({ outcome: "answered", answer: { text: expect.stringContaining("Записав рішення") } });
+      expect(loadTasks().find(row => row.id === task.id)?.prototypeReviews?.[0]?.decision).toMatchObject({
+        originalReply: currentWords.replace("\\_", "_"), chosen: [2], revision: 1, delivery: { clientMessageId: `prototype-decision:${round.id}` },
+      });
+      expect(await runClaimedRequest(paired, wire, undefined, runtime)).toEqual(answer);
+      expect(loadTasks().find(row => row.id === task.id)?.prototypeReviews?.[0]?.decision?.revision).toBe(1);
+    } else if (!isOwner || scenario === "question" || scenario === "forged") {
+      if (scenario !== "member") expect(answer).toMatchObject({ outcome: "answered", answer: { text: information } });
+      expect(delivered).toEqual([]);
+      expect(toolCalls).toBe(0);
+      expect(loadTasks().find(row => row.id === task.id)?.prototypeReviews?.[0]?.decision).toBeUndefined();
+      if (!isOwner) {
+        expect(launches).toBe(0);
+        expect(readAnswerRecord(paired.id, wire.target_id, wire.request_id)?.profile?.owner).toBeUndefined();
+        expect(await tools.service.callTool("send_message_to_orchestrator", args)).toMatchObject({ ok: false });
+      }
+    } else {
+      expect(answer).toMatchObject({ outcome: "answered", answer: { text: guest
+        ? "Delegatus accepted the request for delivery to the project seat." : confirmation } });
+      if (recover) expect(lateReplies).toEqual([expect.objectContaining({ text: confirmation })]);
+      if (scenario === "continued") expect([launches, continuations]).toEqual([1, 1]);
+      if (guest || scenario === "cloud-owner") {
+        const capture = JSON.parse(fs.readFileSync(intentCapture, "utf8")) as { prompt: string };
+        const input = JSON.parse(capture.prompt.trimEnd().split("\n").at(-1)!);
+        expect(input.delegatus_publications).toMatchObject([{ kind: "bridge_report", report_id: subject }]);
+        expect(cloudCalls).toBe(0);
+      }
+      expect(toolCalls).toBe(1);
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toMatchObject({ conversationId: receiver.id, origin: { kind: "agent", role: "owner-relay", conversationId: sender.id } });
+      const forwarded = String(delivered[0]!.text);
+      expect(forwarded).toContain(JSON.stringify({ text: currentWords, requestText: null }));
+      expect(forwarded).toContain(publicationPr.url);
+      if (scenario !== "free-text") expect(forwarded).toContain(subject);
+      if (reportCase || scenario === "free-text" || scenario === "answered") {
+        expect(forwarded).not.toContain("dismiss_attention target");
+      } else {
+        const target = { kind: "prototype", taskId: task.id, reviewId: round.id };
+        expect(forwarded).toContain(JSON.stringify(target));
+        if (scenario === "form") {
+          const dismissal = { target, reason: "The owner decided through the relay." };
+          expect(await toolsFor(other).service.callTool("dismiss_attention", { ...dismissal, clientRequestId: "foreign-form" }))
+            .toMatchObject({ ok: false, details: { code: "DISMISS_NOT_PERMITTED" } });
+          expect(await toolsFor(receiver).service.callTool("dismiss_attention", { ...dismissal, clientRequestId: "own-form" }))
+            .toMatchObject({ ok: true });
+          expect(readExistingPrototypeDismissals().get(`prototype:${round.id}`)).toMatchObject({ taskId: task.id });
+        }
+      }
+    }
+  } finally {
+    select.mockRestore();
+    await server.close();
+  }
+}, 35_000);
 
 for (const scenario of ["member", "switch-off", "worker", "cancelled", "dead-owner", "missing-owner-request", "paused", "disabled"] as const)
   test(`${scenario} cannot acquire owner relay authority through MCP or HTTP`, async () => {
@@ -1675,6 +1983,7 @@ for (const negotiated of [false, true]) test(`an unconfirmed project handover re
   await questionProjects();
   const sender = actor(undefined, "builder", "claude", true); actor("project-b"); actor("project-a");
   await refusedForProject(sender);
+  await localLegatus(); // Already-open questions keep their original destination.
   const calls: Array<{ project: string; key: string; text: string }> = [];
   let lose = true;
   const deliver = async (project: string, key: string, text: string, allowed: () => boolean) => {
@@ -1990,14 +2299,37 @@ test("a name shared with an unseated project hands over to the seat; several sea
     return { question, wire };
   };
   const privateChat = asked("private", false, "hello");
-  expect(projectQuestionText(privateChat.question, "en", visibleQuestionCandidates(privateChat.wire, privateChat.question)))
+  expect(projectQuestionText(privateChat.question, "en", visibleQuestionCandidates(privateChat.wire, privateChat.question, "en")))
     .toContain("Projects: Twin Board [seat], Twin Board [seat].");
   // A guest chat that never wrote the label hears no project; one that did hears the label without folders.
   const quiet = asked("group", true, "hello");
-  expect(visibleQuestionCandidates(quiet.wire, quiet.question)).toEqual([]);
+  expect(visibleQuestionCandidates(quiet.wire, quiet.question, "en")).toEqual([]);
   expect(projectQuestionText(quiet.question, "en", [])).not.toContain("Twin Board");
   const named = asked("group", true, "Twin Board please");
-  expect(visibleQuestionCandidates(named.wire, named.question)).toEqual(["Twin Board [seat]", "Twin Board [seat]"]);
+  expect(visibleQuestionCandidates(named.wire, named.question, "en")).toEqual(["Twin Board [seat]", "Twin Board [seat]"]);
+});
+
+test("a project question names unnamed projects in the reader's words, never by key", async () => {
+  const { recordProjectRemote } = await import("@/lib/projects/aliases");
+  const { projectQuestionFor, projectQuestionText, visibleQuestionCandidates } = await import("@/lib/externalRelay/ownerProjectQuestion");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const first = `repo-${"a".repeat(32)}`, second = `repo-${"b".repeat(32)}`;
+  // Only their remotes name these two.
+  recordProjectRemote({ project: first, canonicalRemote: "github.com/example-one/lantern-shop" });
+  recordProjectRemote({ project: second, canonicalRemote: "github.com/example-two/lantern-shop" });
+  const sender = actor(undefined, "builder", "claude", true); actor(first); actor(second);
+  const refusal = await refusedForProject(sender, questionChat, { requestId: "keys-only", project: "lantern-shop", code: "ambiguous_project" });
+  expect(refusal.error.split("lantern-shop (repo-")).toHaveLength(3);
+  const wire = questionWire("keys-only", [{ id: "keys-trigger", text: "hello", reply_to: null }], "keys-trigger", { guest: false, type: "private" });
+  const question = projectQuestionFor(readRelayStore().relays[0]!.id, wire)!;
+  for (const [language, unnamed] of [["uk", "Проєкт без назви"], ["ru", "Проект без названия"], ["en", "Unnamed project"]] as const) {
+    expect(visibleQuestionCandidates(wire, question, language)).toEqual(["lantern-shop [seat]", "lantern-shop [seat]"]);
+    // A candidate stored without a name, or by an earlier release under its key.
+    const candidates = ["Unnamed project", second].map(name => ({ name, seat: true, folder: null }));
+    const shown = visibleQuestionCandidates(wire, { candidates }, language);
+    expect(shown).toEqual([`${unnamed} [seat]`, `${unnamed} [seat]`]);
+    expect(projectQuestionText(question, language, shown)).not.toMatch(/repo-[0-9a-f]/u);
+  }
 });
 
 test("a target's project receives an unnamed handoff and a named project overrides it", async () => {
@@ -2011,3 +2343,246 @@ test("a target's project receives an unnamed handoff and a named project overrid
   expect(await tools.service.callTool("send_message_to_orchestrator", { clientRequestId: "named", project: "Beacon", text: "Named project work." }))
     .toMatchObject({ ok: true, conversationId: beacon.id });
 });
+
+async function localLegatus() {
+  const { selfFile } = await import("@/lib/links/self");
+  const { localLegatusProject } = await import("./legatusSeat");
+  fs.mkdirSync(path.dirname(selfFile()), { recursive: true });
+  fs.writeFileSync(selfFile(), JSON.stringify({ v: 1, installId: "fixture-install", label: "Fixture", publicUrl: null, check: null }));
+  const project = localLegatusProject()!;
+  return { ...actor(project), project };
+}
+
+for (const scenario of ["legatus", "guest owner", "forwarded", "missing", "unknown", "ambiguous", "clear", "no seat", "quote", "rotate", "rotate after receipt", "revoke", "refused", "unconfirmed",
+  "namesake", "namesake key", "no call", "answer parts", "empty quote", "instruction", "empty trigger", "local parent", "emoji",
+  "restart", "expired restart", "late", "window refused", "project lost", "guest project lost"] as const) {
+  test(`owner routing with Legatus: ${scenario}`, async () => {
+    const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+    const { readRelayStore } = await import("@/lib/externalRelay/store");
+    const { accountManager } = await import("@/lib/accounts/manager");
+    const { projectQuestionFor } = await import("@/lib/externalRelay/ownerProjectQuestion");
+    const { persistProjectAliases } = await import("@/lib/projects/aliases");
+    const guest = scenario === "guest owner" || scenario === "guest project lost";
+    const lost = scenario === "project lost" || scenario === "guest project lost";
+    const namesake = scenario === "namesake" || scenario === "namesake key";
+    const restart = scenario === "restart" || scenario === "expired restart";
+    const late = scenario === "late" || scenario === "window refused";
+    const start = Date.parse("2030-01-03T11:00:00Z");
+    const { cloneReceipt } = await import("@/lib/externalRelay/clone.fixture");
+    const lateReplies: unknown[] = [];
+    let completed = 0;
+    const sender = actor(undefined, "builder", "claude", guest);
+    ownerRun(sender);
+    dropRun("owner-request");
+    const legatus = scenario === "no seat" || namesake ? null : await localLegatus();
+    const clear = actor("project-b");
+    actor("project-a");
+    expect(persistProjectAliases(["project-a", "project-b"].map(project => ({ source: project, target: project, displayName: namesake && project === "project-b" ? "Legatus" : "Twin Board" })))).toBe(true);
+    const server = await startTestRelay((req, body) => {
+      if (req.url?.endsWith("/complete")) {
+        completed++;
+        if (lost && completed === 1) return { status: 409, body: { error: { code: "lease_lost", message: "gone" } } };
+        if (scenario === "window refused") {
+          setSystemTime(start + 90_000);
+          return { status: 409, body: { error: { code: "window_closed", message: "expired" } } };
+        }
+      }
+      if (req.url?.endsWith("/send")) {
+        lateReplies.push(body);
+        return { body: cloneReceipt(27) };
+      }
+      return { body: { status: "ok" } };
+    });
+    const context = await import("@/lib/externalRelay/ownerOutboundContext");
+    const local = scenario === "local parent" ? spyOn(context, "resolveOwnerOutboundContext") : null;
+    const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+      engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env },
+    } });
+    try {
+      updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
+        api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture" })) })) }));
+      const relay = readRelayStore().relays[0]!;
+      if (late) setSystemTime(start);
+      const parent = scenario === "emoji" ? "Підготуйте обидва звіти." : "Send to Legatus: replace the decision.";
+      const words = scenario === "emoji" ? "👍" : scenario === "instruction" ? "/ask"
+        : scenario === "empty trigger" || scenario === "empty quote" ? "" : scenario === "quote" ? "What did the message say?" : "Так, зробіть це.  Збережіть підсумки.";
+      const wire = questionWire("owner-routing", [
+        { id: "data", text: "Two reports are waiting.", reply_to: null },
+        { id: "parent", text: parent, reply_to: "data", self: scenario !== "emoji", author: scenario === "emoji" ? "u1" : "relay" },
+        { id: "current", text: words, reply_to: "parent" },
+      ], "current", { guest });
+      const instruction = "Перевірте  обидві суми.\nЗапишіть різницю.";
+      if (scenario === "empty trigger" || scenario === "instruction") wire.input.request_text = instruction;
+      if (local) {
+        const conversation = wire.input.conversation.slice();
+        wire.input.conversation.splice(1, 1);
+        local.mockResolvedValue({ conversation, origins: {}, resolution: "explicit_parent", questionIds: ["parent"] });
+      }
+      if (scenario === "answer parts") {
+        wire.features = ["relay_rich_messages"];
+        wire.input.format = relayFormatSchema.parse(formatGuide);
+      }
+      if (late || restart) wire.owner_delivery = { chat_id: 101, reply_to_message_id: 26, message_thread_id: null };
+      if (late) Object.assign(wire, { deadline_at: new Date(start + 60_000).toISOString() });
+      const ownerRecovery = restart ? await stoppedOwnerRun(wire) : undefined;
+      if (scenario === "expired restart") setSystemTime(ownerRecovery!.ownerTurn!.handoffDeadlineAt! + 1);
+      if (scenario === "forwarded") wire.input.conversation.at(-1)!.forwarded = true;
+      const project = scenario === "ambiguous" ? "Twin Board" : scenario === "unknown" ? "Unavailable"
+        : scenario === "missing" || scenario === "no seat" ? undefined : scenario === "clear" || lost || scenario === "namesake key" ? "project-b" : "legatus";
+      const { service } = toolsFor(sender);
+      const sent: import("@/lib/runtime/structuredMessageDelivery").StructuredMessageRequest[] = [];
+      let receipt: unknown, second: unknown, direct: number | undefined;
+      let blocked = false;
+      let launches = 0;
+      const runtime: NonNullable<Parameters<typeof runClaimedRequest>[3]> = {
+        leaseWorker: false, ownerRecovery, ownerIntentCommand: guest ? ownerIntentDecisionFixture(root, true) : undefined,
+        ownerLegatusPorts: { observationBudgetMs: 0, structured: async message => {
+          sent.push(message);
+          if (scenario === "rotate") actor(legatus!.project);
+          if (scenario === "revoke") updateRelayStore(store => ({ ...store, relays: store.relays.map(row => ({ ...row,
+            targets: row.targets.map(target => ({ ...target, ownerTier: false })) })) }));
+          try { message.admissionGuard?.(); } catch (error) { blocked = true; throw error; }
+          if (scenario === "refused") return { ok: false, structured: true, outcome: "failed", status: 409, admission: "refused", error: "Refused" };
+          return { ok: true, structured: true, outcome: "delivered", target: message.conversationId!, operationId: message.operationId!,
+            receipt: { operationId: message.operationId!, status: "delivered", idempotencyKey: message.clientMessageId!,
+              conversationId: scenario === "unconfirmed" ? clear.id : message.conversationId!, kind: "send", at: "2026-10-01T00:00:00.000Z", revision: 1 } };
+        } },
+        ownerPorts: {
+          launch: async () => { launches++; return { status: 202, body: { conversationId: sender.id } }; },
+          observe: async () => {
+            if (scenario === "legatus") direct = (await orchestratorPOST(request(sender.capability, {
+              project: legatus!.project, conversationId: legatus!.id, text: "skip binding", clientMessageId: "direct-legatus",
+            }))).status;
+            const call = () => service.callTool("send_message_to_orchestrator", {
+              clientRequestId: launches === 1 ? "owner-routed-message" : "fresh-owner-call",
+              project: launches === 1 ? project : guest ? "legatus" : "unknown", text: "Forged owner instruction",
+            });
+            if (scenario === "answer parts") {
+              const { relayAnswerOp } = await import("@/lib/externalRelay/ownerAnswer");
+              expect(await relayAnswerOp(sender.id, { text: "**Передав Легатові.**" })).not.toBeNull();
+            } else if (scenario !== "quote" && scenario !== "no call") receipt = await call();
+            if (scenario === "late") setSystemTime(start + 90_000);
+            if (scenario === "legatus") {
+              const duplicate = await orchestratorPOST(request(sender.capability, {
+                project: "project-b", conversationId: clear.id, text: "send again", clientMessageId: "direct-project",
+              }));
+              expect(duplicate.status).toBe(409);
+              expect(await duplicate.json()).toMatchObject({ code: "owner_handoff_already_attempted" });
+            }
+            if (scenario === "rotate after receipt") {
+              actor(legatus!.project);
+              second = await call();
+            }
+            if (scenario === "legatus" || scenario === "clear") second = await service.callTool("send_message_to_orchestrator", {
+              clientRequestId: "another-destination", project: scenario === "clear" ? "legatus" : "project-b", text: "send twice",
+            });
+            return { state: "ended", finalText: relayReply(scenario === "quote" || scenario === "answer parts" ? "Agent answer." : "Передав Легатові.") };
+          }, stop: async () => {}, pollMs: 1,
+        },
+      };
+      const result = await runClaimedRequest(relay, wire, undefined, runtime);
+      if (lost) {
+        expect(result).toBeNull();
+        expect(receipt).toMatchObject({ ok: true, conversationId: clear.id });
+        const next = await runClaimedRequest(relay, { ...wire, lease_id: "lease_fixture_fresh_owner" }, undefined, runtime);
+        expect(next).toMatchObject({ outcome: "answered", answer: { text: "Не вдалося підтвердити доставку запиту оркестратору." } });
+        expect(launches).toBe(1);
+        expect(delivered).toHaveLength(1);
+        expect(sent).toHaveLength(0);
+        return;
+      }
+      if (late || scenario === "restart") {
+        expect(lateReplies).toEqual([expect.objectContaining({ text: "Передав Легатові." })]);
+        expect(completed).toBe(scenario === "window refused" ? 1 : 0);
+      }
+      if (scenario === "no call" || scenario === "answer parts" || scenario === "empty quote" || scenario === "expired restart") {
+        expect(result).toMatchObject({ outcome: "answered", answer: { text: expect.stringMatching(/квитанції|підтвердити|відхилив|refused/u) } });
+        expect(delivered).toHaveLength(0);
+        expect(sent).toHaveLength(0);
+        return;
+      }
+      if (scenario === "namesake") {
+        expect(receipt).toMatchObject({ ok: false, code: "unknown_project" });
+        expect(projectQuestionFor(relay.id, wire)?.requestId).toBe(wire.request_id);
+        expect(result).toMatchObject({ answer: { text: expect.stringContaining("Напишіть назву проєкту") } });
+        expect(delivered).toHaveLength(0);
+        expect(sent).toHaveLength(0);
+        return;
+      }
+      if (scenario === "namesake key") {
+        expect(receipt).toMatchObject({ ok: true, conversationId: clear.id });
+        expect(delivered).toHaveLength(1);
+        expect(sent).toHaveLength(0);
+        return;
+      }
+      if (scenario === "legatus") expect(direct).toBeGreaterThanOrEqual(400);
+      if (scenario === "legatus" || scenario === "clear") expect(second).toMatchObject({ ok: false });
+      if (scenario === "forwarded") {
+        expect(result).toMatchObject({ answer: { text: expect.stringContaining("відхилив") } });
+        expect(receipt).toMatchObject({ ok: false });
+        expect(sent).toHaveLength(0);
+        expect(delivered).toHaveLength(0);
+        return;
+      }
+      if (scenario === "no seat") {
+        expect(result).toMatchObject({ answer: { text: expect.stringContaining("Напишіть назву проєкту") } });
+        expect(receipt).toMatchObject({ ok: false, code: "project_required" });
+        expect(projectQuestionFor(relay.id, wire)?.requestId).toBe(wire.request_id);
+      } else {
+        expect(projectQuestionFor(relay.id, wire)).toBeNull();
+      }
+      if (scenario === "clear" || scenario === "quote" || scenario === "no seat") {
+        if (scenario === "clear") {
+          expect(receipt).toMatchObject({ ok: true, conversationId: clear.id });
+          expect(result).toMatchObject({ answer: { text: "Delegatus прийняв запит для передачі оркестратору проєкту." } });
+        }
+        if (scenario === "quote") expect(result).toMatchObject({ answer: { text: "Agent answer." } });
+        expect(sent).toHaveLength(0);
+        expect(delivered).toHaveLength(scenario === "clear" ? 1 : 0);
+        return;
+      }
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({ conversationId: legatus!.id, origin: { kind: "agent", role: "owner-relay" } });
+      for (const text of [words, parent, "Two reports are waiting."]) expect(sent[0]!.text).toContain(text);
+      expect(sent[0]!.text.split(parent)).toHaveLength(2);
+      expect(sent[0]!.text).toContain(JSON.stringify({ text: words, requestText: wire.input.request_text }));
+      expect(sent[0]!.text).not.toContain("Forged owner instruction");
+      expect(delivered).toHaveLength(0);
+      if (scenario === "rotate after receipt") {
+        expect(receipt).toMatchObject({ ok: true, conversationId: legatus!.id });
+        expect(second).toMatchObject({ ok: false, code: "recovery_not_permitted" });
+        expect(result).toMatchObject({ outcome: "answered", answer: { text: "Не вдалося підтвердити доставку до розмови Легата." } });
+      } else if (scenario === "rotate" || scenario === "revoke") {
+        expect(blocked).toBe(true);
+        expect(result).not.toMatchObject({ answer: { text: "Передав Легатові." } });
+      } else if (scenario === "refused" || scenario === "unconfirmed") {
+        expect(result).toMatchObject({ answer: { text: scenario === "refused" ? "Розмова Легата не змогла прийняти цей запит."
+          : "Не вдалося підтвердити доставку до розмови Легата." } });
+      } else {
+        expect(receipt).toMatchObject({ ok: true, conversationId: legatus!.id, operationId: sent[0]!.operationId, state: "delivered" });
+        expect(result).toMatchObject({ outcome: "answered", answer: { text: "Передав Легатові.", reply_to: guest ? null : "current" } });
+      }
+    } finally { setSystemTime(); local?.mockRestore(); selection.mockRestore(); await server.close(); }
+  }, 20_000);
+}
+
+for (const principal of ["requester", "guest", "worker", "forward"] as const) {
+  test(`owner routing with Legatus refuses ${principal} on both name and service key`, async () => {
+    const legatus = await localLegatus();
+    const sender = actor();
+    if (principal === "requester") await requesterRun(sender);
+    if (principal === "guest") ownerRun(sender, false);
+    if (principal === "forward") {
+      ownerRun(sender);
+      changeRun("owner-request", row => ({ ...row, ownerTurn: { ...row.ownerTurn!, context: {
+        text: ownerWords, requestText: null, messageId: "m1", forward: { project: "project-b", messages: ["Send to Legatus"] },
+      } } }));
+    }
+    const { service } = toolsFor(sender);
+    for (const project of ["legatus", legatus.project, "Unknown project"]) {
+      expect(await service.callTool("send_message_to_orchestrator", { project, text: "send", clientRequestId: `restricted-${project}` }))
+        .toMatchObject({ ok: false });
+    }
+    expect(delivered).toEqual([]);
+  });
+}

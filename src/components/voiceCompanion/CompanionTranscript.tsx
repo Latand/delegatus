@@ -10,6 +10,7 @@ import type { CompanionUsage } from "@/lib/voiceCompanion/contract";
 import { REQUEST_STAGES, requestStage, type RetainedCall } from "@/lib/voiceCompanion/callHistoryTypes";
 import { delegationReason } from "@/lib/voiceCompanion/delegationOutcome";
 import { CompanionSpend } from "./CompanionSpend";
+import { projectTitle } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import { CONTROL_CLEARANCE, laneLayout, type Rect, type Size } from "@/lib/voiceCompanion/placement";
 import type { SessionTranscriptRecord, TranscriptEntry } from "@/lib/voiceCompanion/transcriptRecord";
@@ -99,7 +100,7 @@ export function transcriptRows(entries: readonly TranscriptEntry[]): Row[] {
     } else if (entry.kind === "report") {
       const request = requests.get(str((data.delivery as { callId?: string } | undefined)?.callId) ?? "");
       if (request) request.answers.push({ key: entry.id, atMs: entry.atMs, text: str(data.text) ?? "", status: str(data.status) });
-      else rows.push({ kind: "report", key: entry.id, atMs: entry.atMs, project: str(data.projectName) ?? str(data.project), status: str(data.status), text: str(data.text) ?? "" });
+      else rows.push({ kind: "report", key: entry.id, atMs: entry.atMs, project: str(data.projectName) ?? (str(data.project) ? projectTitle(str(data.project)!) : null), status: str(data.status), text: str(data.text) ?? "" });
     } else if (entry.kind === "handoff") {
       calls.get(str(data.delegationId) ?? "")?.handoffs.push(str(data.text) ?? "");
     } else if (entry.kind === "session_start" && str(data.resumes)) {

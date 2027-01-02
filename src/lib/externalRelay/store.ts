@@ -1,8 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Database } from "bun:sqlite";
 import { yieldToRuntime } from "@/lib/cooperative";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { mayRunStateStartupMutation } from "@/lib/stateOwnership";
 import { statePath } from "@/lib/configDir";
 import { procBackend } from "@/lib/proc";
 import type { ExternalRelayAnswer, ExternalRelayCompletion, ExternalRelayOwner, ExternalRelayTarget } from "./protocol";
@@ -140,12 +142,13 @@ export type RunRecord = {
     priorHandoffUncertain?: true;
     entry?: RelayRunEntry;
     leaseDeadlineAt?: number;
+    handoffDeadlineAt?: number;
     delivery?: import("./protocol").OwnerDelivery;
     /** A service refusal closed this lease. Recovery may settle local custody only. */
     leaseLoss?: { at: string; delivery: "unconfirmed" | null; answerStartedAt?: string };
     /** Persisted before /complete; an absent ACK never authorizes /send. */
     completionAttempt?: { body: ExternalRelayCompletion; files: import("./attachments").StagedAttachment[] };
-    lateAnswer?: { body: ExternalRelayCompletion; files: import("./attachments").StagedAttachment[];
+    lateAnswer?: { body: ExternalRelayCompletion; legatusReceipt?: string; files: import("./attachments").StagedAttachment[];
       /** Local outcome and private cause for a converted handoff. */
       failureNotice?: OwnerTurnDiagnostic;
       clientKey?: string; payload?: import("./cloneSend").CloneSendInput; firstAttemptAt?: number; nextAttemptAt?: number;
@@ -155,7 +158,9 @@ export type RunRecord = {
     diagnostic?: OwnerTurnDiagnostic; continuation?: { operationId: string; retryOfOperationId?: string; deadlineAt?: string; failureReason?: string; primaryFailure?: OwnerTurnDiagnostic["primaryFailure"]; quota?: import("./ownerQuota").OwnerQuotaRetry }; clientAttemptId: string; prototype?: true;
     /** A carried switch still has to be present when a prototype decision is written. */
     prototypeGrant?: Pick<TrustedRequesterEntry, "id" | "project">;
-    request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext; admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
+    request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext;
+    publications?: import("./ownerPublications").OwnerPublication[];
+    admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
     /** When the cutoff was first written; older rows are stamped on recovery. */
     cancelledAt?: string;
     /** Terminal local recovery; executor termination is still unproven. The
@@ -199,7 +204,7 @@ export function runHoldsCapacity(run: RunRecord): boolean {
 }
 type RelayRequestClaim = { requestId: string; leaseId: string; ownerPid: number; ownerIdentity: string; claimedAt: number; terminalAt?: number; completion?: ExternalRelayCompletion };
 export type RelayActionVerification = { deadlineAt: number; reads: number; sent?: true };
-export type LegatusHandoffBinding = {
+type OwnerHandoffBinding = {
   relayId: string;
   pairedAt: string;
   ownerId: string;
@@ -207,12 +212,24 @@ export type LegatusHandoffBinding = {
   requestId: string;
   grantId: string;
   grantProject: string | null;
+  deadlineAt: number;
+};
+export type ProjectHandoffBinding = OwnerHandoffBinding & {
+  project: string;
+  recipient: string | null;
+  downstreamKey: string;
+  sender: string;
+  text: string;
+};
+export type LegatusHandoffBinding = OwnerHandoffBinding & {
   seatProject: string;
   conversationId: string;
   seatEpoch: number;
-  deadlineAt: number;
+  // Older bindings may already have emitted a message.
+  dispatch?: { state: "reserved" | "started"; text: string; instructionHash: string };
 };
 type RelayRequestLedger = { v: 1; claims: RelayRequestClaim[]; actionVerifications?: Record<string, Record<string, RelayActionVerification>>;
+  projectHandoffs?: Record<string, ProjectHandoffBinding>;
   legatusHandoffs?: Record<string, LegatusHandoffBinding> };
 const RELAY_REQUEST_CLAIM_RETENTION_MS = 24 * 60 * 60_000;
 export const externalRelayFile = (name: "relays" | "runs" | "requests") =>
@@ -246,9 +263,10 @@ function custodyDatabase(file: string, readonly = false): Database {
   return new sqlite.Database(file, readonly ? { readonly: true } : { readwrite: true, create: true });
 }
 
+const custodyIndex = "CREATE INDEX IF NOT EXISTS by_conversation ON custody(conversation)";
 const custodySchema = `CREATE TABLE source(identity TEXT NOT NULL);
   CREATE TABLE custody(request TEXT PRIMARY KEY, conversation TEXT NOT NULL, entry TEXT NOT NULL);
-  CREATE INDEX by_conversation ON custody(conversation)`;
+  ${custodyIndex}`;
 
 type CustodyChange = { requestId: string; run?: RunRecord };
 
@@ -314,6 +332,7 @@ function advanceCustodyIndex(file: string, before: string | null, next: string, 
     if (!db.query("SELECT 1 FROM pragma_table_info('custody') WHERE name = 'request'").get()
       || !db.query("SELECT 1 FROM source WHERE identity = ?").get(before)) return false;
     db.transaction(() => {
+      if (mayRunStateStartupMutation(path.dirname(file))) db.exec(custodyIndex);
       writeCustody(db, change);
       db.query("UPDATE source SET identity = ?").run(next);
     })();
@@ -713,34 +732,71 @@ export function readLegatusHandoff(operationId: string): LegatusHandoffBinding |
   return readRelayRequestLedger().legatusHandoffs?.[operationId];
 }
 
-/** Recovery keeps the first claim's recipient, grant and dispatch deadline. */
-export async function bindLegatusHandoff(operationId: string, leaseId: string, binding: LegatusHandoffBinding): Promise<boolean> {
+function ownsRequest(ledger: RelayRequestLedger, requestId: string, leaseId: string) {
+  return ledger.claims.some(claim => claim.requestId === requestId && claim.leaseId === leaseId
+    && claim.ownerPid === process.pid && claim.ownerIdentity === procBackend.processIdentity(process.pid)
+    && claim.terminalAt === undefined);
+}
+
+/** Both destinations compete under the same request lock, even on different leases. */
+export async function bindOwnerHandoff(operationId: string, leaseId: string,
+  binding: LegatusHandoffBinding | ProjectHandoffBinding): Promise<boolean> {
   const file = externalRelayFile("requests");
   let bound = false;
   await withFileLockAsync(file, () => {
     const ledger = readRelayRequestLedger();
-    const claim = ledger.claims.find(claim => claim.requestId === binding.requestId && claim.leaseId === leaseId);
     const now = Date.now();
-    if (!claim || claim.ownerPid !== process.pid || claim.terminalAt !== undefined || now >= binding.deadlineAt) return;
-    const retained = Object.fromEntries(Object.entries(ledger.legatusHandoffs ?? {})
-      .filter(([, handoff]) => now - handoff.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS));
-    if (!retained[operationId]) writeRelayFile(file, { ...ledger, legatusHandoffs: { ...retained, [operationId]: binding } });
+    if (!ownsRequest(ledger, binding.requestId, leaseId) || now >= binding.deadlineAt) return;
+    const retain = <T extends OwnerHandoffBinding>(rows?: Record<string, T>) => Object.fromEntries(
+      Object.entries(rows ?? {}).filter(([, row]) => now - row.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS));
+    const legatusHandoffs = retain(ledger.legatusHandoffs);
+    const projectHandoffs = retain(ledger.projectHandoffs);
+    if ([legatusHandoffs, projectHandoffs].some(rows => rows[operationId]
+      || Object.values(rows).some(row => row.requestId === binding.requestId))) return;
+    if ("downstreamKey" in binding) projectHandoffs[operationId] = binding;
+    else legatusHandoffs[operationId] = binding;
+    writeRelayFile(file, { ...ledger, legatusHandoffs, projectHandoffs });
     bound = true;
   }, binding.deadlineAt);
   return bound;
 }
+
+/** Only an explicitly unstarted reservation can cross the dispatch boundary. */
+export async function startLegatusHandoff(operationId: string, leaseId: string, binding: LegatusHandoffBinding,
+  current: () => boolean): Promise<boolean> {
+  const file = externalRelayFile("requests");
+  let started = false;
+  await withFileLockAsync(file, () => {
+    const ledger = readRelayRequestLedger();
+    const row = ledger.legatusHandoffs?.[operationId];
+    if (row?.dispatch?.state !== "reserved" || !ownsRequest(ledger, binding.requestId, leaseId)
+      || !isDeepStrictEqual(row, binding) || !current() || Date.now() >= row.deadlineAt) return;
+    row.dispatch.state = "started";
+    writeRelayFile(file, ledger);
+    started = true;
+  }, binding.deadlineAt);
+  return started;
+}
+type RequestClaimResult = { kind: "claimed"; legatusOperationId?: string; projectHandoff?: ProjectHandoffBinding & { key: string } }
+  | { kind: "duplicate" } | { kind: "terminal"; completion: ExternalRelayCompletion | null };
 /** Atomically claim request identity independently of the execution-slot ledger. */
-export async function claimRelayRequestAsync(requestId: string, leaseId: string, until: number): Promise<
-  { kind: "claimed" } | { kind: "duplicate" } | { kind: "terminal"; completion: ExternalRelayCompletion | null }
-> {
+export async function claimRelayRequestAsync(requestId: string, leaseId: string, until: number): Promise<RequestClaimResult> {
   const file = externalRelayFile("requests");
   const ownerPid = process.pid;
   const ownerIdentity = procBackend.processIdentity(ownerPid);
   if (!ownerIdentity) throw new Error("relay request owner identity unavailable");
-  let result: { kind: "claimed" } | { kind: "duplicate" } | { kind: "terminal"; completion: ExternalRelayCompletion | null } = { kind: "duplicate" };
+  let result: RequestClaimResult = { kind: "duplicate" };
   await withFileLockAsync(file, () => {
     const now = Date.now();
     const ledger = readRelayRequestLedger();
+    const claimed = (): RequestClaimResult => {
+      const project = Object.entries(ledger.projectHandoffs ?? {}).find(([, row]) => row.requestId === requestId
+        && now - row.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS);
+      if (project) return { kind: "claimed", projectHandoff: { key: project[0], ...project[1] } };
+      const prior = Object.entries(ledger.legatusHandoffs ?? {}).find(([, row]) => row.requestId === requestId
+        && now - row.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS);
+      return prior ? { kind: "claimed", legatusOperationId: prior[0] } : { kind: "claimed" };
+    };
     // A claim whose owner process is gone can be claimed again at any time, so
     // past the retention window it fences nothing and leaves with the tombstones.
     const claims = ledger.claims.filter(claim => claim.terminalAt === undefined
@@ -759,7 +815,7 @@ export async function claimRelayRequestAsync(requestId: string, leaseId: string,
       }
       const recovered = claims.filter(claim => claim.requestId !== requestId || claim.leaseId !== leaseId);
       writeRelayFile(file, { ...ledger, claims: [...recovered, { requestId, leaseId, ownerPid, ownerIdentity, claimedAt: now }] });
-      result = { kind: "claimed" };
+      result = claimed();
       return;
     }
     const actionVerifications = Object.fromEntries(Object.entries(ledger.actionVerifications ?? {}).flatMap(([key, values]) => {
@@ -767,7 +823,7 @@ export async function claimRelayRequestAsync(requestId: string, leaseId: string,
       return Object.keys(retained).length ? [[key, retained]] : [];
     }));
     writeRelayFile(file, { ...ledger, actionVerifications, claims: [...claims, { requestId, leaseId, ownerPid, ownerIdentity, claimedAt: now }] });
-    result = { kind: "claimed" };
+    result = claimed();
   }, until);
   return result;
 }

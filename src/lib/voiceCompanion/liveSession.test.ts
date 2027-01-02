@@ -3439,7 +3439,7 @@ for (const backend of ["api", "codex"] as const) for (const crash of [false, tru
   const now = Date.UTC(2026, 10, 11, 12);
   const f = fixture("synthetic-credential", undefined, () => now);
   if (backend === "codex") { f.storage.updateSettings({ backend }); Object.defineProperty(f.provider, "backend", { value: "codex" }); }
-  const p = await f.service.start({ project: "fixture", locale: "en", sdp: "v=0" });
+  const p = await f.service.start({ project: "original", locale: "en", sdp: "v=0" });
   f.provider.replay(p.providerId, said("Please check the", 0)); await f.service.drain(p.sessionId);
   await f.service.close(p.sessionId, "transport");
   const script = `
@@ -3479,6 +3479,7 @@ for (const backend of ["api", "codex"] as const) for (const crash of [false, tru
   expect(n2.lines).toHaveLength(1); expect(n2.lines[0]).toContain("Please check the");
   const n3 = await run(n2.id, true, false, true);
   expect(n3.lines).toEqual([]); expect(n3.owed).toBe(0);
+  expect(f.storage.read().sessions[n3.id]).toMatchObject({ callProject: "original", project: "fixture", currentProject: "fixture" });
 });
 
 for (const backend of ["api", "codex"] as const) for (const replied of [false, true])
@@ -4074,4 +4075,263 @@ test("the backend can recover from a PR used as a task handle in the same delega
     expect(spoken(f).at(-1)?.content).toBe("inbox");
     expect(f.sends()).toBe(0);
   } finally { await f.service.close(s.sessionId); }
+});
+
+for (const backend of ["api", "codex"] as const) for (const count of [65, 320]) {
+  test(`${backend} walks ${count} visible projects in one question up to eight pages`, async () => {
+    const { CompanionBoardReads } = await import("./boardReads");
+    const { codexVoiceToolResult } = await import("./codexProvider");
+    const now = () => Date.UTC(2026, 11, 1);
+    const f = fixture(undefined, undefined, now);
+    if (backend === "codex") { f.storage.updateSettings({ backend }); Object.defineProperty(f.provider, "backend", { value: backend }); }
+    const projects = Array.from({ length: count }, (_, i) => ({ project: "key-" + i, displayName: "Board " + String(i).padStart(3, "0") + " Ї".repeat(12),
+      liveSeat: i % 2 === 0, openTaskCount: i }));
+    const reads = new CompanionBoardReads({
+      projects: () => projects, recipient: () => null, resolveProject: () => "unused",
+      call: async () => ({}), projectFor: async () => null, review: () => { throw Error(); }, frame: async () => { throw Error(); },
+    });
+    const service = new CompanionLiveSessions(f.storage, f.admission, reads, f.provider, { key: () => "synthetic-credential", now, timers: false });
+    const s = await service.start({ project: "key-60", locale: "en", sdp: "v=0" });
+    type Page = { rows: { name: string; orchestrator: boolean; openTasks: number }[]; next_cursor: string | null; more: boolean; speech: string };
+    const pages: Page[] = [];
+    const args = () => ({ all: true, cursor: pages.at(-1)?.next_cursor ?? null, refresh: null });
+    try {
+      if (backend === "api") {
+        f.provider.responder = (request, index) => {
+          const output = request.input.filter(item => item.type === "function_call_output").at(-1);
+          if (output) pages.push(JSON.parse(String(output.output)));
+          const done = output && (!pages.at(-1)?.more || request.tool_choice === "none");
+          return backendResponse("resp_" + index, [done ? message("Done.") : functionCall("page-" + index, "list_projects", args())]);
+        };
+        f.provider.replay(s.providerId, delegationCreated("directory", 100));
+        await service.drain(s.sessionId);
+      } else {
+        do {
+          const raw = await f.provider.callTool(s.providerId, "list_projects", args(), "page-" + pages.length, "directory");
+          const item = codexVoiceToolResult(raw).contentItems[0];
+          if (!("text" in item)) throw Error("missing page");
+          pages.push(JSON.parse(item.text));
+        } while (pages.at(-1)?.more && pages.length <= 8);
+      }
+      if (count === 320 && backend === "api") {
+        expect(f.provider.requests.slice(4, 8).map(request => request.tools.map(tool => tool.name)))
+          .toEqual(Array.from({ length: 4 }, () => ["list_projects"]));
+        expect(f.provider.requests.at(-1)?.tool_choice).toBe("none");
+      }
+      if (count === 320 && backend === "codex") {
+        expect(await f.provider.callTool(s.providerId, "list_projects", { all: true }, "restart", "directory"))
+          .toMatchObject({ status: "refused", code: "PAGE_LIMIT" });
+      }
+      expect(pages.length).toBeGreaterThan(1);
+      const seen: Page["rows"] = [];
+      for (const page of pages) {
+        expect(page.rows.length).toBeGreaterThan(0);
+        expect(Buffer.byteLength(JSON.stringify(page.rows))).toBeLessThanOrEqual(3200);
+        expect(page.more).toBe(!!page.next_cursor);
+        seen.push(...page.rows);
+        expect(page.speech).toContain(`${seen.length} of ${count}`);
+      }
+      expect(seen.map(row => [row.name, row.orchestrator, row.openTasks])).toEqual(projects.slice(0, seen.length).map(row => [row.displayName, row.liveSeat, row.openTaskCount]));
+      expect(pages.at(-1)).toMatchObject({ more: false, next_cursor: null, truncated: count === 320 });
+      if (count === 65) expect(seen.length).toBe(count);
+      else { expect(pages).toHaveLength(8); expect(seen.length).toBeLessThan(count); }
+    } finally { await service.close(s.sessionId); }
+  });
+}
+
+for (const invalid of ["mismatched", "null", "malformed"] as const) {
+  test(`an invalid directory continuation (${invalid}) gets one tools-off answer without another read`, async () => {
+    const f = fixture(undefined, undefined, () => Date.UTC(2026, 11, 1));
+    const projects = spyOn(f.reads, "projects").mockReturnValue(Array.from({ length: 200 }, (_, i) =>
+      ({ project: "key-" + i, displayName: "Board " + i, liveSeat: true, openTaskCount: i })));
+    const s = await f.service.start({ project: "key-1", locale: "en", sdp: "v=0" });
+    projects.mockClear();
+    let answer = "";
+    f.provider.responder = (request, index) => {
+      const last = request.input.findLast(item => item.type === "function_call_output");
+      const page = last && JSON.parse(String(last.output));
+      if (request.tool_choice === "none") {
+        answer = `Read ${page.read} of ${page.total} projects.`;
+        return backendResponse("final", invalid === "malformed" ? [] : [message(answer)]);
+      }
+      const next = functionCall("page-" + index, "list_projects", { all: true, cursor: page?.next_cursor ?? null });
+      if (request.tools.length === 1) {
+        next.arguments = invalid === "malformed" ? "{" : JSON.stringify({ all: true, cursor: invalid === "null" ? null : "wrong" });
+      }
+      return backendResponse("resp_" + index, [next]);
+    };
+    try {
+      f.provider.replay(s.providerId, delegationCreated("directory", 100));
+      await f.service.drain(s.sessionId);
+      expect(projects).toHaveBeenCalledTimes(4);
+      expect(f.provider.requests.map(request => request.tool_choice)).toEqual(["auto", "auto", "auto", "auto", "auto", "none"]);
+      expect(f.provider.requests.at(-1)!.input.filter(item => item.type === "function_call_output")).toHaveLength(4);
+      expect(answer).toMatch(/^Read \d+ of 200 projects\.$/);
+      expect(spoken(f)).toMatchObject([{ content: invalid === "malformed" ? expect.stringContaining("I could not finish within the allowed steps") : answer }]);
+    } finally { projects.mockRestore(); await f.service.close(s.sessionId); }
+  });
+}
+
+for (const backend of ["api", "codex"] as const) test(`${backend} resumes keep the original read scope and default to the project in view`, async () => {
+  const { CompanionBoardReads } = await import("./boardReads");
+  const now = () => Date.UTC(2026, 11, 1);
+  const f = fixture(undefined, undefined, now);
+  if (backend === "codex") { f.storage.updateSettings({ backend }); Object.defineProperty(f.provider, "backend", { value: backend }); }
+  const touched: string[] = [];
+  const board = new CompanionBoardReads({
+    resolveProject: (current, requested) => requested ?? current!, recipient: project => project + "-seat",
+    projectFor: async (_kind, id) => { touched.push(id); return id === "home-worker" ? "home" : "away"; },
+    call: async (name, args) => {
+      touched.push(name + ":" + args.project);
+      return { records: [{ role: "assistant", text: "Worker reply" }], items: [], conversations: [], projectScope: { resolved: args.project } };
+    },
+    seatMessages: async project => ({ speech: project + " reply", shown: 1, more: false, before: null, truncated: false }),
+    review: () => { throw Error(); }, frame: async () => { throw Error(); },
+  });
+  const service = new CompanionLiveSessions(f.storage, f.admission, board, f.provider, { now, timers: false, key: () => "synthetic-credential" });
+  let s = await service.start({ project: "home", locale: "en", sdp: "v=0" });
+  let n = 0;
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const id = "read-" + ++n;
+    f.provider.responder = calling(functionCall(id, name, args));
+    f.provider.replay(s.providerId, delegationCreated(id, n * 1000));
+    await service.drain(s.sessionId);
+    if (backend === "codex") return f.provider.callTool(s.providerId, name, args, id, id);
+    return JSON.parse(String(f.provider.requests.at(-1)!.input.find(item => item.type === "function_call_output")!.output));
+  };
+  try {
+    await service.context(s.sessionId, "away");
+    for (const part of [1, 2]) {
+      f.provider.replay(s.providerId, said("Continue.", 0, "output"));
+      await service.drain(s.sessionId);
+      await service.close(s.sessionId, "transport");
+      s = await service.start({ project: "away", locale: "en", sdp: "v=" + part, resume: s.sessionId });
+      const active = service["active"].get(s.sessionId)!;
+      const settled = spyOn(active.reads, "get"), pending = spyOn(active.reading, "get");
+      touched.length = 0;
+      try {
+        for (const [name, args] of [["conversation_messages", { conversationId: "away-worker" }], ["search_transcripts", { query: "board" }], ["agent_activity", {}]] as const) {
+          for (const input of [args, { ...args, project: "away" }]) {
+            expect(await call(name, input)).toMatchObject({ status: "refused", code: "ORCHESTRATOR_ONLY" });
+          }
+        }
+        expect(settled).not.toHaveBeenCalled();
+        expect(pending).not.toHaveBeenCalled();
+        expect(touched).toEqual([]);
+      } finally { settled.mockRestore(); pending.mockRestore(); }
+      expect(await call("orchestrator_messages")).toMatchObject({ speech: "away reply" });
+      expect(await call("conversation_messages", { project: "home", conversationId: "home-worker" }))
+        .toMatchObject({ rows: [{ excerpt: "Worker reply" }] });
+      expect(touched).toEqual(["home-worker", "conversation_messages:home"]);
+    }
+  } finally { await service.close(s.sessionId); }
+});
+
+test("legacy resumes recover the original scope only from a complete call chain", async () => {
+  const f = fixture(undefined, undefined, () => Date.UTC(2026, 11, 1));
+  const start = (project: string, resume?: string) => f.service.start({ project, locale: "en", sdp: "v=0", resume });
+  const drop = async (part: Awaited<ReturnType<typeof start>>) => {
+    f.provider.replay(part.providerId, said("Continue.", 0, "output"));
+    await f.service.drain(part.sessionId);
+    await f.service.close(part.sessionId, "transport");
+  };
+  const first = await start("home");
+  await drop(first);
+  const second = await start("away", first.sessionId);
+  await drop(second);
+  f.storage.change(({ sessions }) => { delete sessions[second.sessionId].callProject; });
+  const third = await start("away", second.sessionId);
+  expect(f.admission.session(third.sessionId).callProject).toBe("home");
+  await drop(third);
+  f.storage.change(({ sessions }) => {
+    delete sessions[third.sessionId].callProject;
+    delete sessions[first.sessionId];
+  });
+  await expect(start("away", third.sessionId)).rejects.toThrow("SESSION_UNAVAILABLE");
+  expect(f.provider.sessions).toHaveLength(3);
+});
+
+test("a view switch cannot expose cached workers and rotation fences settled and pending seat reads", async () => {
+  const { CompanionBoardReads } = await import("./boardReads");
+  const now = () => Date.UTC(2026, 11, 1);
+  const f = fixture(undefined, undefined, now);
+  f.storage.updateSettings({ backend: "codex" }); Object.defineProperty(f.provider, "backend", { value: "codex" });
+  const held = deferred(), reached = deferred();
+  let seat = "first", reads = 0;
+  const board = new CompanionBoardReads({
+    resolveProject: (current, requested) => requested ?? current!, recipient: () => seat,
+    projectFor: async () => { reads++; return "home"; },
+    call: async (_name, args) => { reads++; return { records: [], conversations: [], items: [], projectScope: { resolved: args.project } }; },
+    seatMessages: async () => {
+      const speech = seat;
+      if (seat === "held") { reached.resolve(); await held.promise; }
+      return { shown: 1, speech, more: true, before: "previous", truncated: true };
+    },
+    review: () => { throw Error(); }, frame: async () => { throw Error(); },
+  });
+  const service = new CompanionLiveSessions(f.storage, f.admission, board, f.provider, { now, timers: false });
+  const s = await service.start({ project: "home", locale: "en", sdp: "v=0" });
+  let n = 0;
+  const call = (name: string, args = {}) => f.provider.callTool(s.providerId, name, args, "read-" + ++n, "question");
+  const state = service["active"].get(s.sessionId)!;
+  const settled = spyOn(state.reads, "get"), pending = spyOn(state.reading, "get");
+  try {
+    await service.context(s.sessionId, "away");
+    f.provider.replay(s.providerId, delegationCreated("question", 100));
+    await service.drain(s.sessionId);
+    for (const [name, args] of [["agent_activity", {}], ["search_transcripts", { query: "board" }], ["conversation_messages", { conversationId: "worker" }]] as const) {
+      const normalized = board.normalize("away", name, args);
+      if (Array.isArray(normalized.roles)) normalized.roles.sort();
+      const key = name + ":" + JSON.stringify(normalized, Object.keys(normalized).sort());
+      const result = { speech: "cached worker", truncated: false };
+      state.reads.set(key, { name, arguments: normalized, result, atMs: now(), delegationId: "question" });
+      state.reading.set(key, Promise.resolve(result));
+      for (const input of [args, { ...args, project: "away", refresh: true }]) {
+        expect(await call(name, input)).toMatchObject({ status: "refused", code: "ORCHESTRATOR_ONLY", speech: expect.stringContaining("orchestrator_messages") });
+      }
+    }
+    expect(settled).not.toHaveBeenCalled(); expect(pending).not.toHaveBeenCalled(); expect(reads).toBe(0);
+    expect(await call("conversation_messages", { project: "home", conversationId: "worker" })).toMatchObject({ rows: [] });
+    expect(reads).toBe(2);
+    const first = await call("orchestrator_messages") as { before: string };
+    expect(first).toMatchObject({ speech: "first" });
+    seat = "second";
+    expect(await call("orchestrator_messages")).toMatchObject({ speech: "second" });
+    expect(await call("orchestrator_messages", { before: first.before })).toMatchObject({ status: "refused", code: "INVALID_CURSOR" });
+    seat = "held";
+    const waiting = call("orchestrator_messages", { refresh: true });
+    await reached.promise;
+    seat = "successor";
+    expect(await call("orchestrator_messages")).toMatchObject({ speech: "successor" });
+    held.resolve();
+    expect(await waiting).toMatchObject({ status: "refused", code: "STALE_SEAT" });
+    expect(await call("orchestrator_messages")).toMatchObject({ speech: "successor", repeated: true });
+  } finally { held.resolve(); settled.mockRestore(); pending.mockRestore(); await service.close(s.sessionId); }
+});
+
+test("the API never replays a predecessor from either the ledger or earlier read summaries", async () => {
+  const { CompanionBoardReads } = await import("./boardReads");
+  const now = () => Date.UTC(2026, 11, 1);
+  const f = fixture(undefined, undefined, now);
+  let seat = "predecessor";
+  const board = new CompanionBoardReads({
+    resolveProject: () => "away", recipient: () => seat,
+    call: async () => ({}), projectFor: async () => null,
+    seatMessages: async () => ({ shown: 1, speech: seat, more: true, before: "previous", truncated: true }),
+    review: () => { throw Error(); }, frame: async () => { throw Error(); },
+  });
+  const service = new CompanionLiveSessions(f.storage, f.admission, board, f.provider, { now, timers: false, key: () => "synthetic-credential" });
+  const s = await service.start({ project: "home", locale: "en", sdp: "v=0" });
+  const read = async (id: string, offset: number) => {
+    f.provider.responder = calling(functionCall(id, "orchestrator_messages", { project: "away" }));
+    f.provider.replay(s.providerId, delegationCreated(id, offset));
+    await service.drain(s.sessionId);
+    return JSON.parse(String(f.provider.requests.at(-1)!.input.find(item => item.type === "function_call_output")!.output));
+  };
+  try {
+    expect(await read("first", 100)).toMatchObject({ speech: "predecessor" });
+    seat = "successor";
+    expect(await read("second", 200)).toMatchObject({ speech: "successor" });
+    expect(JSON.stringify(f.provider.requests.at(-2)!.input)).not.toContain("predecessor");
+  } finally { await service.close(s.sessionId); }
 });

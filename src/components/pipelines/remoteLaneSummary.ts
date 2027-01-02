@@ -46,6 +46,7 @@ export function remoteLaneSummary(row: LaneRow, taskTitle: string): KanbanPipeli
   })) as unknown as Pipeline["runs"];
   const parked = row.g.find((entry) => entry.st === "needs_decision");
   const pipeline = {
+    ...(row.unpublished === 1 ? { remoteUnpublished: true } : {}),
     id: row.k.slice(2), task: taskTitle, taskIds: [...row.tk], project: row.p, repoDir: "", worktreeDir: "", branch: "", baseBranch: "", baseRef: "", lastPassedCommit: "",
     stages, runs,
     cursor: row.s === "needs_decision" && parked ? { stageId: parked.id, state: "pending", input: null, activatedBy: null } : null,

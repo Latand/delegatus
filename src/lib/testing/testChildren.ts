@@ -48,9 +48,11 @@ export async function beginTestChildOwnership(root: string, launch?: { prefix: s
   const rawBunSpawn = Bun.spawn;
   const rawBunSpawnSync = Bun.spawnSync;
   // An admitted cgroup owns the complete tree in the test's private service.
-  // Otherwise a portable guardian retains the recorded child identities.
+  // Otherwise a portable guardian retains the recorded child identities,
+  // under the limit declared to this test's own runner.
+  const limit = process.env.LLV_OWNED_RUN_TIMEOUT_MS;
   const guardian = cgroup ? null : rawBunSpawn([...(launch?.prefix ?? [process.execPath]),
-    path.resolve(import.meta.dir, "../../../scripts/test-child-guardian.ts"), ledger, JSON.stringify(owner)],
+    path.resolve(import.meta.dir, "../../../scripts/test-child-guardian.ts"), ledger, JSON.stringify(owner), ...(limit ? [limit] : [])],
     { env: launch?.env ?? process.env, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
   if (guardian) await awaitGuardian(guardian);
   const nodeChildren = new Map<ChildProcess, ProcessIdentity>();

@@ -20,6 +20,7 @@ import { clockDuration, humanizeDuration } from "../turnDuration";
 import { fileModelLabel, fmtAgeWith } from "../utils";
 
 import {
+  BADGE_LABEL,
   buildMobileBoard,
   catalogContinuation,
   type MobileBoardConversation,
@@ -152,17 +153,6 @@ export function statePhrase(t: TFunction, state: MobileRowState, now: number): s
       return t("mobile2.board.done", { age: fmtAgeWith(t, seconds) });
   }
 }
-
-export const BADGE_LABEL = {
-  question: "mobile2.board.badgeQuestion",
-  plan: "mobile2.board.badgePlan",
-  decision: "mobile2.board.badgeDecision",
-  permission: "attention.decisionPermission",
-  delivery: "needs.delivery",
-  launch: "needs.launch",
-  memory: "needs.memory",
-  ask: "needs.ask",
-} as const;
 
 /** A conversation as a phone row: the board's, and the task screen's agents
     (#2072 slice 5). */

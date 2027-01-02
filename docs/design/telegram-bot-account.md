@@ -65,7 +65,7 @@ by design (see below). Everything past what the quote asks for is under
 | `src/lib/telegram/sessionStore.ts` | Owner-only secret files under `<state>/telegram/` (0700 dir, 0600 files, symlink/uid/mode fence, atomic tmp+fsync+rename): `atomicSecretWrite`, `readSafeJson`, `removeSafeFile`, `ensureTelegramStateDir` | **Yes**: the token file uses exactly this. |
 | `src/lib/telegram/contracts.ts` | Browser-safe payload types; sanitized error-code vocabulary | Pattern reused in a sibling `bot/contracts.ts`. |
 | `src/app/api/telegram/route.ts` | Status GET + action POST, `rejectCrossOrigin`, sanitized payloads only | Pattern reused in `/api/telegram/bot`. |
-| `src/components/TelegramConnect.tsx` (`TelegramPanel`, opened from `TelegramFooterRow` in `LimitsFooter`) | The Telegram panel: personal login, API credentials, Daily Reports | **Yes**: the bot gets a section in this panel. |
+| `src/components/TelegramPanel.tsx` (`TelegramPanel`, opened from `navigation/TelegramLine.tsx` or the phone’s `TelegramFooterRow` in `TelegramConnect.tsx`) | The Telegram panel: personal login, API credentials, Daily Reports | **Yes**: the bot gets a section in this panel. |
 | `src/lib/viewerInstrumentation.ts` | Starts the Telegram connector boot and report scheduler in the release that owns traffic | **Yes**: the bot's update poller starts here too. |
 | `src/lib/agent/operatorAuthority.ts` | `callerConversationId(request)` resolves the calling agent from the forwarded spawn capability; `requireOperatorAuthority` refuses any caller that names itself as an agent | **Yes**: attribution of sends, and the fence that keeps agents from editing their own allowlist. |
 | `src/lib/mcp/server.ts`, `bindings.ts` | `MCP_TOOL_NAMES`, `TOOL_INPUT_SCHEMAS` (zod, `clientRequestId` on every call), `TOOL_DESCRIPTIONS`, `MUTATING_MCP_TOOL_NAMES` (durable receipts), bindings that reach the Viewer through `viewerControlForCall` with `callerCapabilityHeaders()` | **Yes**: three new tools follow this exact path. |
@@ -275,29 +275,78 @@ credential.
 still holds, which is at most 24 hours. Chats active in that window appear
 immediately.
 
-## Decision 5 — chats and the allowlist
+## Decision 5 — chats and who agents may write to
 
 - A chat appears once the bot has evidence of it: a message it could see, or a
   `my_chat_member` change such as being added, promoted or removed. The Bot API
   cannot list a bot's chats. So in a privacy-mode group where nobody has written
   anything the bot can see, the panel's hint asks the operator to mention the
   bot there once (for example `/start@<botname>`).
-- **Posting is allowed only when the operator has set `post_allowed` *and* an
-  alias.** The alias is how agents name the chat. It is lowercase, 1–32
+- **A private chat takes agent posts by default.** The person opened the bot,
+  and nothing more is asked of the operator or of a form. The operator decided
+  this on 2026-12-30; before that a private chat needed the same permission as
+  a group.
+- **On a private chat the switch is a block.** Turning "Agents may post" off
+  refuses agents there with `chat_not_allowed`, and the refusal says that the
+  operator turned it off. The block survives restarts and later messages from
+  the person.
+- **A group, supergroup or channel takes posts only when the operator has set
+  `post_allowed` *and* an alias.** The alias is how agents name the chat. It is lowercase, 1–32
   characters, `[a-z0-9][a-z0-9_-]*`, never digits alone, and unique. Digits
   alone are refused because a chat is also named by its numeric id and the
   alias is resolved first: an alias `700000303` would capture the private chat
   whose id that is. Switching posting on for a chat with no alias adopts the
   one the panel suggests from the title (for example `team-reports`), so
   allowing a chat is one tap; a title that yields no suggestion asks for one.
-- **Only the operator edits the allowlist.** `POST /api/telegram/bot` passes
+- **One rule.** `agentsMayPost` in `src/lib/telegram/bot/postingRule.ts` reads
+  a stored row, and `ChatRow.postAllowed` carries its answer to the send paths,
+  reactions, the status payload, `telegram_bot_chats` and the panel; the
+  publication guard in `outbound.ts` calls it on its own row. A private chat is
+  blocked exactly when it has an alias and `post_allowed = 0`. That is how a
+  private chat turned off by hand was always stored, so there is no migration:
+  on upgrade such a chat stays blocked, one that was never set (no alias)
+  becomes allowed, and an older release reading the file refuses both. Turning
+  off a private chat without an alias therefore gives it one.
+- **Project reports still go only where the operator set a chat up**
+  (`reportsMayGoTo`). A private chat that is merely open to agents is not
+  offered as a report destination.
+- **Only the operator edits these switches.** `POST /api/telegram/bot` passes
   `rejectCrossOrigin` and then `requireOperatorAuthority`. A caller presenting
-  an agent capability gets 403, so an agent cannot widen its own reach. No MCP tool writes the allowlist.
+  an agent capability gets 403. No MCP tool writes a switch or an alias.
 - A chat whose `bot_status` is `left` or `kicked` keeps its row and alias
   (re-adding the bot restores posting) but refuses posts with `bot_not_in_chat`.
   The panel lists such chats greyed out under "no longer a member".
-- Private chats (a user wrote to the bot) appear like any other chat and can be
-  allowlisted the same way.
+- **A person who never opened the bot, or who blocked it, cannot be written
+  to**, and only that person can change it: they open the bot and press Start.
+  The refusal says which of the two happened and names that cure
+  (`personRefusal`). A block recorded from the bot's own updates refuses before
+  Telegram is called. When another program holds the updates, the stored status
+  may be stale, so Telegram is asked instead.
+
+### Naming a person
+
+A post-only bot never shows its private chats here, so an agent may name a
+person by numeric chat id even when Delegatus has never seen the chat.
+`agentDestination` in `service.ts` does this for the agent route alone:
+
+- An unknown positive id is only marked for a lookup. The send or reaction asks
+  `getChat` on the receiving bot (`firstContact`) after everything local has
+  passed: the request id, the text and format, the message id and reaction, the
+  files and the secret scan. Only an answer of type `private` with the same id
+  goes on. Any other type is `chat_not_allowed`.
+- The person is stored (`recordLookedUpChat`, no alias) once Telegram accepts
+  the post or the reaction. A refused or unconfirmed call stores nobody, so an
+  agent cannot walk through ids and read names in `telegram_bot_chats`. The
+  send's claim is opened before the lookup: a lookup refusal frees its
+  `clientRequestId`, and an unconfirmed send still answers under it.
+- An unknown negative id is a group or channel. It is refused as `chat_unknown`
+  without a call, and the refusal says that the operator adds it.
+- A `@username` resolves among the known chats. An unknown one is refused with
+  the reason: Telegram finds a person only by numeric id.
+- `telegram_bot_reactions` is a read, so it records nothing. Sends and
+  `telegram_bot_set_reaction` do the lookup.
+- Reports, alerts, voice timers and forms go to a stored destination and never
+  come through here. Neither does a document sent under `operatorOrder`.
 
 ### Chats added by id
 
@@ -346,7 +395,7 @@ binding reaches the Viewer through `viewerControlForCall(...)` with
 `callerCapabilityHeaders()`, so stdio and `/api/mcp` callers behave
 identically, and the Viewer is the only process that holds the token. The tools
 are on every agent's surface (the B+ policy in `toolAllowlist.ts`). The
-operator's allowlist is the control.
+posting rule of Decision 5 is the control.
 
 Every answer carries `limits`: the three sentences under
 [Limits](#limits-surfaced-honestly), plus the per-chat reason where a chat is
@@ -384,7 +433,7 @@ clamp-over-reject convention.
 ```ts
 input: {
   clientRequestId: string,
-  chat: string,                    // alias or chatId from telegram_bot_chats
+  chat: string,                    // alias, chatId or @username of a known chat, or a person's numeric id
   text: string,
   format?: "plain" | "html",       // default plain; html = Telegram's HTML subset
   replyToMessageId?: number,       // → reply_parameters { message_id, allow_sending_without_reply: true }
@@ -406,11 +455,13 @@ answer: { chat: string, chatId: string, messageIds: number[], sentAt: string,
   `tool_failed` with `retryable: true` would invite a retry under a new key
   after `send_uncertain`, which is the double post this design exists to
   prevent.
-- **Allowlist refusal** comes before any network call, as a non-retryable
-  failure with a code and a sentence: `chat_unknown` ("no chat named X; list
-  them with telegram_bot_chats"), `chat_not_allowed` ("the operator has not
-  allowed posting to <title>; ask them to allow it in the Telegram panel"),
-  `bot_not_in_chat`, `bot_not_connected`.
+- **A refusal by the operator's switch** comes before any network call, as a
+  non-retryable failure with a code and a sentence: `chat_unknown` ("no chat
+  named X; list them with telegram_bot_chats"), `chat_not_allowed` ("the
+  operator has not allowed posting to <title>; ask them to allow it in the
+  Telegram panel", or for a private chat "the operator turned posting off"),
+  `bot_not_in_chat`, `bot_not_connected`. Checking a person's id with
+  `getChat` is the one call that can come earlier, and it posts nothing.
 - **Attribution.** The Viewer route resolves the caller with
   `callerConversationId(request)` from the forwarded capability, never from an
   argument. The conversation id is written on the `sends` row, on every
@@ -440,8 +491,8 @@ answer: { chat: string, chatId: string, messageIds: number[], sentAt: string,
   ("send plain or split it"), because a split can cut a tag.
 - **Telegram's own refusals** map to codes, with the sanitized description in
   the error text: 400 entity-parse → `format_invalid`; 403 → `forbidden` (the
-  bot was blocked, removed, or never messaged by that user; this is where "a
-  bot cannot start a chat with a user who never wrote to it" surfaces); 429 →
+  bot was blocked, removed, or never messaged by that user); in a private chat
+  400 "chat not found" → `bot_not_in_chat`, and both name the person's cure; 429 →
   `rate_limited`, retryable, with `retryAfterSeconds`; a `migrate_to_chat_id`
   response moves the chat row and retries once. The transport tells two
   network failures apart by the error's code. A connection that never opened
@@ -477,15 +528,15 @@ answer: {
 
 Newest first, ordered by `(date DESC, message_id DESC)`. The cursor is the
 opaque base64url of the last row's `(date, message_id)` pair, which stays
-stable while new messages arrive. Reading is not limited to allowlisted chats:
-the requirement says agents read "the messages the bot sees", and the
-allowlist governs posting. `text` passes through the MCP layer's existing
+stable while new messages arrive. Reading is not limited to chats agents may
+post in: the requirement says agents read "the messages the bot sees", and the
+switch governs posting. `text` passes through the MCP layer's existing
 `redactPayload` like every other answer.
 
 ### Agent file sends
 
-`telegram_bot_send_document` and `telegram_bot_send_media` send directly to an
-allowlisted chat without owner confirmation. Use an absolute path that resolves
+`telegram_bot_send_document` and `telegram_bot_send_media` send directly to any
+chat agents may post in, without owner confirmation. Use an absolute path that resolves
 inside a configured document folder. The default is `handoff/` in the Viewer
 host's home. Hidden paths and the Delegatus state directory are refused.
 
@@ -522,7 +573,7 @@ relay. Three server-side checks hold the path narrow:
   current relay pairing names for owner reviews. It checks this at admission
   and again before the file leaves. A group, another person's private chat, or
   a missing pairing answers `secret_order_chat_refused`. That check stands in
-  for the allowlist, and the file goes as a document.
+  for the posting switch, and the file goes as a document.
 - The content scan reports its class instead of refusing. Paths, the shown
   filename and the caption are screened as before.
 
@@ -566,7 +617,7 @@ and on a team install without a member session, which no script has
 (`src/app/api/telegram/bot/notify/route.ts`, `src/lib/telegram/bot/alertRoute.ts`).
 
 - **Settings.** `LLV_ALERT_CHAT` names the one chat; it must also be
-  allowlisted for posting. `LLV_ALERT_KEY_SHA256` lists the hex SHA-256
+  one agents may post in. `LLV_ALERT_KEY_SHA256` lists the hex SHA-256
   digests of the alert keys, one per sending host. Each also reads under its
   `DELEGATUS_` name. Without both the route answers 404 and the proxy treats
   the path like any other.
@@ -624,6 +675,11 @@ string unchanged. That is the one visible change to the personal side.
   apply"). The last post time and the posting conversation's title follow
   when there is one. A collapsed "No longer a member (n)" group holds left and
   kicked chats.
+- **A person's row** names the permission: "Agents may write" or "Agents may
+  not write". When the person blocked the bot or never opened it, the status
+  popover says so in one sentence, and the chat's page adds the cure (they open
+  the bot and press Start) and no longer says that the person opened the bot.
+  The folded group is named "Bot has no access (n)" once it holds a person.
 - **Limits:** the bot-wide privacy state ("Privacy mode on: …") and the three
   sentences, as one collapsed "What a bot can see" note, plus the
   mention-the-bot hint when the list is empty. The receiving state is spelled
@@ -654,10 +710,10 @@ Each rests on a verified source.
    group." (`/bots/features`: "bot admins always receive all messages"; "the
    bot will need to be re-added to the group for this change to take effect".)
    "Bots never see messages from other bots." (`/bots/faq`, verbatim.)
-3. "A bot cannot start a chat with a user who never wrote to it." This comes
-   from the requirement and is enforced by Telegram, which answers such a send
-   with 403. The implementation maps every 403 to `forbidden` with Telegram's
-   description, so the check does not depend on the wording.
+3. "A bot cannot start a chat with a person: they open the bot and press Start
+   first." Telegram enforces it with 403, or with 400 "chat not found" when the
+   bot has never met the person. Every 403 maps to `forbidden`; the wording is
+   read only to say which of the two happened in a private chat.
 
 Rate limits (`/bots/faq`: about one message per second per chat, 20 per minute
 per group) are not pre-enforced. Telegram's 429 is returned with its
@@ -781,7 +837,7 @@ Verification before the PR:
 | Paste a token, see name and status, remove it | Decisions 7 and 8 |
 | Token stored like other credentials; never logged, in browser payloads, transcripts or MCP answers | Decision 2 (owner-only file, closure-held token, URL-leak handling, sentinel tests) |
 | Bot learns the chats it is added to | Decision 4 (`my_chat_member`, messages, `getChatMember`) |
-| Operator allowlist with aliases; outside it refused with a clear reason | Decision 5, `telegram_bot_send` refusals, operator-only edits |
+| Operator allowlist with aliases; outside it refused with a clear reason | Decision 5 (groups and channels; private chats are open since 2026-12-30), `telegram_bot_send` refusals, operator-only edits |
 | List chats: alias, type, posting allowed, sees all messages | `telegram_bot_chats` |
 | Send plain or safe formatting, reply-to, forum topic, to an allowed chat, attributed to the calling conversation | `telegram_bot_send` |
 | Read recent received messages: bounded, paged, newest first, stored locally | Decision 4 + `telegram_bot_messages` |
@@ -836,10 +892,8 @@ so an idle successor can receive them without another Telegram message.
 - **Taking over from a webhook** (`deleteWebhook` from the panel). Automating
   that would break another deployment silently. Manual removal is one BotFather
   or curl step, and the panel explains it.
-- **Adding a chat by id or @username** before the bot has seen it. The mention
-  hint covers the privacy-mode case at no cost.
 - **A read fence per chat.** The requirement gives agents the bot's inbox; the
-  allowlist is for posting only.
+  switch is for posting only.
 - **Multiple bots.** The requirement says "a Telegram BOT". The store has one
   bot row; a second bot would add a bot key to every table.
 - **Reacting, editing or deleting sent messages; inline keyboards; commands

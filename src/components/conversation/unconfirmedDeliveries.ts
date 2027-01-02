@@ -33,6 +33,8 @@ export interface UnconfirmedDeliveryAction {
 
 export interface UnconfirmedDelivery {
   operationId: string;
+  /** Restores send time and identity. Arrival still needs an operator read. */
+  recovered?: boolean;
   /** The message's original idempotency key. */
   key: string;
   text: string;
@@ -42,14 +44,17 @@ export interface UnconfirmedDelivery {
   status: string;
   /** Retry or Re-check, by the composer's rule; absent when neither applies. */
   retry: (UnconfirmedDeliveryAction & { label: string; kind: "retry" | "check" }) | null;
+  /** A journal-proven loss can use the normal terminal retry. */
+  retryLost?: () => void;
   /** Discard, and why it is held (a hand-over in progress) when it is. */
   discard: (UnconfirmedDeliveryAction & { reason: string | null }) | null;
   /** A Discard that did not take, in the sentence the menu shows. */
   failure: string | null;
 }
 
-/** A message row whose indicator reads «delivery not confirmed». */
-export interface UnconfirmedRow {
+/** A row the sender may need to find after newer replies. */
+export interface DeliveryIssueRow {
+  lost: boolean;
   key: string;
   /** When it was sent, in ms: the counter opens the oldest. */
   at: number;
@@ -60,8 +65,8 @@ interface Entry {
   signature: string;
   painters: number;
   open: { key: string; seq: number } | null;
-  rows: Map<string, number>;
-  ordered: readonly UnconfirmedRow[];
+  rows: Map<string, DeliveryIssueRow>;
+  ordered: readonly DeliveryIssueRow[];
   /** Messages drawn as waiting for the running turn, by key, sent at (ms). */
   waiting: Map<string, number>;
   /** The oldest of them: the one the queue hands the next turn. */
@@ -71,7 +76,7 @@ interface Entry {
 const entries = new Map<string, Entry>();
 const listeners = new Set<() => void>();
 const NONE: readonly UnconfirmedDelivery[] = [];
-const NO_ROWS: readonly UnconfirmedRow[] = [];
+const NO_ROWS: readonly DeliveryIssueRow[] = [];
 let seq = 0;
 
 function announce(): void {
@@ -100,7 +105,7 @@ function forget(cardId: string): void {
 /** What decides a repaint: every field the row draws. The actions' functions
     are the publisher's forwarders and are not compared. */
 function signatureOf(items: readonly UnconfirmedDelivery[]): string {
-  return JSON.stringify(items.map((item) => [item.operationId, item.key, item.text, item.at, item.status, item.failure,
+  return JSON.stringify(items.map((item) => [item.operationId, item.key, item.text, item.at, item.status, item.recovered, item.failure, !!item.retryLost,
     item.retry ? [item.retry.label, item.retry.kind, item.retry.disabled] : null,
     item.discard ? [item.discard.disabled, item.discard.reason] : null]));
 }
@@ -150,17 +155,12 @@ export function usePaintUnconfirmedDeliveries(cardId: string | null): readonly U
   return useUnconfirmedDeliveries(cardId);
 }
 
-/**
- * A row says its indicator reads «delivery not confirmed» while it is drawn
- * (`at` set) and stops saying so when it settles or leaves (`at` null). The
- * composer's counter counts exactly these, so it never counts a message whose
- * own bubble reads anything else.
- */
-export function useReportUnconfirmedRow(cardId: string | undefined | null, key: string, at: number | null): void {
+/** Report proven failures separately so they never count as unconfirmed. */
+export function useReportDeliveryIssue(cardId: string | undefined | null, key: string, at: number | null, lost: boolean): void {
   useLayoutEffect(() => {
     if (!cardId || at === null) return;
     const target = entry(cardId);
-    target.rows.set(key, at);
+    target.rows.set(key, { key, at, lost });
     target.ordered = order(target.rows);
     announce();
     return () => {
@@ -170,16 +170,16 @@ export function useReportUnconfirmedRow(cardId: string | undefined | null, key: 
       forget(cardId);
       announce();
     };
-  }, [cardId, key, at]);
+  }, [cardId, key, at, lost]);
 }
 
-function order(rows: Map<string, number>): readonly UnconfirmedRow[] {
+function order(rows: Map<string, DeliveryIssueRow>): readonly DeliveryIssueRow[] {
   if (!rows.size) return NO_ROWS;
-  return [...rows].map(([key, at]) => ({ key, at })).sort((left, right) => left.at - right.at || left.key.localeCompare(right.key));
+  return [...rows.values()].sort((left, right) => left.at - right.at || left.key.localeCompare(right.key));
 }
 
-/** The rows of this conversation reading «delivery not confirmed», oldest first. */
-export function useUnconfirmedRows(cardId: string | null): readonly UnconfirmedRow[] {
+/** The conversation's delivery issues, oldest first. */
+export function useDeliveryIssues(cardId: string | null): readonly DeliveryIssueRow[] {
   return useSyncExternalStore(subscribe, () => (cardId ? entries.get(cardId)?.ordered ?? NO_ROWS : NO_ROWS), () => NO_ROWS);
 }
 

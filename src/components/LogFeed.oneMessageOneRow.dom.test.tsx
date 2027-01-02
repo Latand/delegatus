@@ -531,6 +531,39 @@ function messageRows(host: HTMLElement) {
   });
 }
 
+test("unsettled and failed sends precede newer transcript rows without a local submission to join", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const { publishUnconfirmedDeliveries } = await import("./conversation/unconfirmedDeliveries");
+  const at = Date.parse("2026-12-25T08:19:55Z");
+  publishUnconfirmedDeliveries(CARD, [{
+    operationId: "restored", key: "missing-local", text: "Restored request", at: new Date(at + 1500).toISOString(),
+    status: "Checking", retry: null, discard: null, failure: null,
+  }]);
+  serveProvenance({});
+  lines = [
+    codexAgentLine(new Date(at - 1000).toISOString(), "Before restart"),
+    codexAgentLine(new Date(at + 1000).toISOString(), "After restart"),
+    codexUserLine(new Date(at + 3000).toISOString(), "Later question"),
+  ];
+  enqueueOutbox(CARD, { id: "waiting", text: "First request", images: 0, at });
+  updateOutbox(CARD, "waiting", { state: "delivering", operationId: "pending-send" });
+  enqueueOutbox(CARD, { id: "failed", text: "Second request", images: 0, at: at + 2000 });
+  updateOutbox(CARD, "failed", { state: "failed", error: "refused" });
+  try {
+    await settle(() => root.render(surface()));
+    const words = host.textContent!;
+    const positions = ["Before restart", "First request", "After restart", "Restored request", "Second request", "Later question"]
+      .map(text => words.indexOf(text));
+    expect(positions).not.toContain(-1);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+  } finally {
+    await settle(() => root.unmount());
+    publishUnconfirmedDeliveries(CARD, []);
+  }
+});
+
 test("a lost acknowledgement keeps its one row, and the transcript's record lands in it", async () => {
   /* Round-4 P1. The submission whose acknowledgement never came back was
      excluded from echo binding, so when the transcript's own record of the
@@ -636,9 +669,7 @@ test("two identical submissions, one of them unacknowledged, keep two rows and t
   await settle(() => root.render(surface()));
   const half = messageRows(host);
   expect(half).toHaveLength(2);
-  /* Both rows are the nodes they were painted on. The one that arrived moved
-     into the transcript's own order — that is where its record is — and the
-     one still waiting stays in the tail below it. */
+  /* Both rows keep their nodes and the order in which they were sent. */
   const halfFirst = half.find((entry) => entry.row === before[0]!.row);
   const halfSecond = half.find((entry) => entry.row === before[1]!.row);
   expect(halfFirst).toBeDefined();
@@ -671,10 +702,8 @@ test("two identical submissions, one of them unacknowledged, keep two rows and t
   expect(bothSecond).toBeDefined();
   expect(bothFirst!.bubble).toBe(before[0]!.bubble);
   expect(bothSecond!.bubble).toBe(before[1]!.bubble);
-  /* Each record kept its own submission: the one whose acknowledgement was
-     lost sits at ITS record, after the agent's answer, and the other at its
-     own — never merged, never swapped. */
-  expect(bothSecond!.position).toBeLessThan(bothFirst!.position);
+  /* The late acknowledgement does not move the first send below the second. */
+  expect(bothFirst!.position).toBeLessThan(bothSecond!.position);
   /* Two messages, two bubbles — never one merged into the other. */
   expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(2);
   await act(async () => root.unmount());
@@ -1164,8 +1193,8 @@ test("two admitted equal-text sends: the second's record leaves the first pendin
   expect(bothSecond!.adopted).toBe(true);
   expect(bothFirst!.bubble).toBe(before[0]!.bubble);
   expect(bothSecond!.bubble).toBe(before[1]!.bubble);
-  /* Now each sits at its own record. */
-  expect(bothSecond!.position).toBeLessThan(bothFirst!.position);
+  /* The records arrived in reverse order. The messages keep send order. */
+  expect(bothFirst!.position).toBeLessThan(bothSecond!.position);
   expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(2);
   await act(async () => root.unmount());
   host.remove();

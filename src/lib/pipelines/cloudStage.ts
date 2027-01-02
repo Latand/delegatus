@@ -3,16 +3,18 @@ import type { CloudSessionUsage } from "@/lib/activity/tokenUsage";
 import type { EffectivePipelineRole, PipelineStage, PipelineStageRuntime, PipelineStageAttempt } from "./types";
 import { stageVerdictFrom, type ParsedStageVerdict, type RejectedStageVerdict } from "./verdict";
 
-/** Budget of a cloud stage from its admission. For Codex Cloud it covers preparation and submission. */
+/** Budget of a cloud stage from its admission: preparation and submission. */
 export const CLOUD_STAGE_TIMEOUT_MS = 30 * 60_000;
-/** How long a submitted Codex Cloud turn is observed, from its task receipt,
- * before the lane parks (#4773). Builds and reviews run 40–120 minutes, and a
- * reader or a writer that is still running is not a reason to park. */
-export const CLOUD_CODEX_TURN_LIMIT_MS = 4 * 60 * 60_000;
+/** How long a submitted cloud turn is observed, from its task receipt, before the
+ * lane parks (#4773). Builds and reviews run 40–120 minutes, and a reader or a
+ * writer that is still running is not a reason to park. A stage may name its own. */
+export const CLOUD_TURN_LIMIT_MS = 4 * 60 * 60_000;
+/** The bounds of a stage's own `cloudLimitMinutes`. */
+export const CLOUD_LIMIT_MIN_MINUTES = 10;
+export const CLOUD_LIMIT_MAX_MINUTES = 24 * 60;
+export const CLOUD_LIMIT_REFUSAL = `cloudLimitMinutes must be null or whole minutes from ${CLOUD_LIMIT_MIN_MINUTES} through ${CLOUD_LIMIT_MAX_MINUTES}`;
 export const CLOUD_POLL_BASE_MS = 2_000;
 export const CLOUD_POLL_MAX_MS = 30_000;
-/** A Claude session also exports its diff turn by turn, so a writer gets longer. */
-export const CLOUD_WRITER_STAGE_TIMEOUT_MS = 90 * 60_000;
 /** A finished turn's diff travels in small sequential container reads, so its
  * time grows with its size (#4797). This bounds each step of the export — the
  * setup, then every chunk — and restarts after each chunk that arrives. */
@@ -68,6 +70,13 @@ export function cloudTurnRunning(pipeline: { closedAt?: string | null }, attempt
   return cloud?.phase === "polling" && !pipeline.closedAt && !attempt.historical && !attempt.completedAt
     && !cloud.save?.completed && (cloud.observed?.state ?? "pending") === "pending";
 }
+/** What the record knows of how the remote turn ended. The stage's own state is
+ * no answer: the engine also fails an attempt after its turn completed (a moved
+ * head, a refused diff), and stops watching a task that may still be running. */
+export function cloudTurnEnd(cloud: CloudStageAttempt): "completed" | "failed" | "unknown" {
+  if (cloud.observed?.state === "completed" || cloud.phase === "completed" || cloud.result || cloud.patch || cloud.save?.completed) return "completed";
+  return cloud.failureConfirmed || cloud.observed?.state === "failed" ? "failed" : "unknown";
+}
 /** Shared result projection, including durable records written before fallback was refused. */
 export function stageExecution(stage: Pick<PipelineStage, "runtime">, attempt: PipelineStageAttempt | null | undefined) {
   const requestedRuntime = attempt?.definition ? attempt.definition.runtime ?? "local"
@@ -86,13 +95,15 @@ export function stageExecution(stage: Pick<PipelineStage, "runtime">, attempt: P
         : isCloudRuntime(requestedRuntime) && attempt?.state === "failed" ? attempt.error : null) ?? null };
 }
 
-export function cloudStageDeadlineMs(runtime: CloudRuntime, access: EffectivePipelineRole["access"]): number {
-  return runtime === "claude-cloud" && access === "read-write" ? CLOUD_WRITER_STAGE_TIMEOUT_MS : CLOUD_STAGE_TIMEOUT_MS;
+/** Absent and null both mean the default limit. */
+export function validCloudLimitMinutes(value: unknown): value is number | null | undefined {
+  return value === undefined || value === null
+    || Number.isSafeInteger(value) && Number(value) >= CLOUD_LIMIT_MIN_MINUTES && Number(value) <= CLOUD_LIMIT_MAX_MINUTES;
 }
 
-/** The deadline that starts once the provider holds the task. */
-export function cloudTaskDeadlineMs(runtime: CloudRuntime, access: EffectivePipelineRole["access"]): number {
-  return runtime === "codex-cloud" ? CLOUD_CODEX_TURN_LIMIT_MS : cloudStageDeadlineMs(runtime, access);
+/** The observation limit a stage gets, in minutes. */
+export function cloudTurnLimitMinutes(stageLimit: number | null | undefined): number {
+  return stageLimit ?? CLOUD_TURN_LIMIT_MS / 60_000;
 }
 
 /** Hosted app-server notifications and reads must be scoped to this pair. */
@@ -145,6 +156,9 @@ export type CloudStageAttempt = {
       is the accepted head the lane must still hold when the result settles. */
   continuedFrom?: { sha: string; parentSha: string; attempt: number };
   deadlineAt: string;
+  /** The observation limit `deadlineAt` was set from, once a receipt or a retry
+      granted one. Absent before that, and on attempts an earlier version stored. */
+  limitMinutes?: number;
   nextPollAt: string;
   polls: number;
   taskId: string | null;
@@ -208,6 +222,8 @@ export type CloudTranscriptInput = CloudTaskAccess & {
   environmentPrincipal?: string;
   /** Claude's own journal: the submitting user, and the tokens its framing left in the session's text. */
   claudeSubmission?: Pick<ClaudeSubmission, "nonce" | "login">;
+  /** Digest of the sign-in this installation already read the attempt under: proof enough when nothing else names the submitter. */
+  provenBy?: string;
   before: string | null;
   limit: number;
 };
@@ -216,9 +232,14 @@ export type CloudTranscriptPage = {
   /** Newest first, as the provider lists them. */
   entries: CloudTranscriptEntry[];
   before: string | null;
+  /** Digest of the sign-in this page was read under, shown to be the submitter's. Without it nothing is kept. */
+  who?: string;
   /** Removes this login's token, organization and account ids; the values stay in the transport. */
   scrub: (text: string) => string;
 };
+
+/** Who an account is signed in as, as far as this machine knows. `who` compares with a page's; null when the sign-in names no user. */
+export type CloudSignIn = { state: "nobody" | "unknown" } | { state: "somebody"; who: string | null };
 
 /** A transport owns authenticated, abortable I/O and removes credentials from
  * every returned value/error. Hosted permissions are danger-full-access and
@@ -243,6 +264,8 @@ export interface CloudStageClient {
   /** One page of the session's steps, for a person who has its window open.
    * It never resumes, steers or runs anything in the session. */
   readTranscript?(input: CloudTranscriptInput): Promise<CloudTranscriptPage>;
+  /** Asks no provider: kept steps are shown by it while the provider is out of reach. */
+  signedIn?(input: { account: AccountContext; signal: AbortSignal }): Promise<CloudSignIn>;
 }
 
 export function validCloudThreadReference(value: unknown): value is CloudThreadReference {
@@ -282,6 +305,7 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
       && Number.isSafeInteger(record(row.continuedFrom).attempt) && Number(record(row.continuedFrom).attempt) > 0
       && String(record(row.continuedFrom).sha).toLowerCase() === row.headSha.toLowerCase()))
     && typeof row.deadlineAt === "string" && Number.isFinite(Date.parse(row.deadlineAt))
+    && (row.limitMinutes === undefined || Number.isSafeInteger(row.limitMinutes) && Number(row.limitMinutes) > 0)
     && typeof row.nextPollAt === "string" && Number.isFinite(Date.parse(row.nextPollAt))
     && Number.isSafeInteger(row.polls) && Number(row.polls) >= 0
     && (row.taskId === null ? row.taskUrl === null : validCloudTaskReference(row.taskId, row.taskUrl))

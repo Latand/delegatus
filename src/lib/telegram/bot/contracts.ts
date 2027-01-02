@@ -135,7 +135,7 @@ export function validTelegramChatId(value: unknown): string | null {
 export const TELEGRAM_BOT_LIMITS: readonly string[] = [
   "A bot sees only messages sent after it joined a chat. Telegram holds undelivered updates for at most 24 hours, and Delegatus keeps what it received since the bot was connected.",
   "In groups, a bot with privacy mode on sees only commands, replies and messages meant for it. It sees everything when it is an admin, or when privacy mode is turned off in @BotFather and the bot is then re-added to the group. Bots never see messages from other bots.",
-  "A bot cannot start a chat with a user who never wrote to it.",
+  "A bot cannot start a chat with a person: they open the bot and press Start first. Agents may then post in that private chat unless the operator turns it off; a group or channel needs the operator's permission.",
 ];
 
 export const RECEIVING_NOTES: Record<TelegramBotReceiving, string> = {
@@ -212,9 +212,10 @@ export type TelegramBotChatView = {
   isForum: boolean | null;
   member: boolean;
   alias: string | null;
-  /** The operator's switch, as stored. */
+  /** Whether agents may post here (`postingRule.ts`): a private chat unless
+      the operator turned it off, any other chat once they switched it on. */
   postAllowed: boolean;
-  /** Whether a post would actually be accepted: switch on, alias set, bot a member. */
+  /** Whether a post would actually be accepted: allowed, and a bot that may post. */
   postable: boolean;
   seesAllMessages: boolean;
   /** Needs the bot re-added before a privacy change reaches this group. */

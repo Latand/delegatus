@@ -5,6 +5,7 @@ import { useRef, useState } from "react";
 import type { TelegramBotState } from "@/hooks/useTelegramBot";
 import { type TFunction, useLocale } from "@/lib/i18n";
 import { suggestChatAlias, type TelegramBotChatView, type TelegramBotRefusal, type TelegramBotReceiving, validChatAlias } from "@/lib/telegram/bot/contracts";
+import { PERSON_BLOCKED_BOT, PERSON_NEVER_STARTED } from "@/lib/telegram/bot/postingRule";
 
 import { ActionButton } from "./TelegramControls";
 
@@ -61,7 +62,9 @@ const roomyButton = "min-h-9 shrink-0 rounded-control border border-border bg-ca
  * that draws a chat. The switch works on its own: with no name typed, the
  * server assigns one from the chat's title. The name field is a secondary row
  * shown once posting is on; clearing it asks the server for a fresh automatic
- * one rather than turning posting off.
+ * one rather than turning posting off. `postAllowed` is the server's answer
+ * (`postingRule.ts`): a private chat is on with no name until the operator
+ * turns it off.
  */
 export function useChatPosting(chat: TelegramBotChatView, onSave: (chatId: string, alias: string, postAllowed: boolean) => void) {
   const saved = chat.alias ?? "";
@@ -78,7 +81,7 @@ export function useChatPosting(chat: TelegramBotChatView, onSave: (chatId: strin
   const switching = useRef(false);
   const draft = alias.trim().toLowerCase();
   const suggestion = suggestChatAlias(chat.title);
-  const posting = chat.postAllowed && saved !== "";
+  const posting = chat.postAllowed;
   const showField = posting;
   const toggle = () => {
     if (posting) onSave(chat.chatId, validChatAlias(draft) ? draft : saved, false);
@@ -97,9 +100,31 @@ export function useChatPosting(chat: TelegramBotChatView, onSave: (chatId: strin
   return { alias, setAlias, suggestion, posting, showField, toggle, blur, pressStart, fieldFocus };
 }
 
+/** Why the bot is not in a chat: only the person can end that in a private one. */
+export function telegramAbsentLabel(t: TFunction, chat: TelegramBotChatView): string {
+  return t(chat.type === "private" ? "telegram.bot.personBlocked" : "telegram.bot.notInChat");
+}
+
+/** What the person's side did to stop the bot, as far as Delegatus knows: from
+    the bot's place in the chat, else from the last refused post. */
+export function personStops(chat: TelegramBotChatView): "blocked" | "neverStarted" | null {
+  if (chat.type !== "private") return null;
+  if (!chat.member) return "blocked";
+  const reasons = chat.lastDelivery?.state === "refused" ? chat.lastDelivery.refusals.filter((refusal) => !refusal.clone).map((refusal) => refusal.reason) : [];
+  return reasons.includes(PERSON_BLOCKED_BOT) ? "blocked" : reasons.includes(PERSON_NEVER_STARTED) ? "neverStarted" : null;
+}
+
+/** The line for a failed action on a chat's own page. */
+export function chatFailureKey(chat: TelegramBotChatView | undefined, code: string): Key {
+  if (chat?.type === "private" && (code === "bot_not_in_chat" || code === "forbidden")) return "telegram.bot.err.person_unreachable";
+  return ERROR_KEYS[code] ?? "telegram.actionFailed";
+}
+
 /** Why a bot could not post: the chat row's words for a stored refusal. */
 export function telegramRefusalLabel(t: TFunction, chat: TelegramBotChatView, refusal: TelegramBotRefusal): string {
   if (refusal.clone) return refusal.reason;
+  if (refusal.reason === PERSON_BLOCKED_BOT) return t("telegram.bot.personBlocked");
+  if (refusal.reason === PERSON_NEVER_STARTED) return t("telegram.bot.personNeverStarted");
   const bot = chat.bots?.find(bot => bot.username === refusal.bot.username);
   return bot?.status === "kicked" ? t("telegram.bot.removedFromChat")
     : refusal.code === "bot_not_in_chat" ? t("telegram.bot.notInChat")

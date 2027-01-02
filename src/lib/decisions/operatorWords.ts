@@ -65,6 +65,13 @@ const words = (text: string) => text.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu)
     answers name an option the agent offered, as a decision often does. */
 const COPIED_WORDS = 5;
 
+/** Any excerpt the copy check could reject includes at least one of
+    these word sequences. Use the same normalization at retention time. */
+export function* copyWindows(text: string) {
+  const tokens = words(text.normalize("NFC"));
+  for (let i = COPIED_WORDS; i <= tokens.length; i++) yield tokens.slice(i - COPIED_WORDS, i).join(" ");
+}
+
 /** The quote, and the sentence around it within its line and across line wraps, where long enough to be a copy. */
 export function copyCandidates(text: string, at: number, quote: string): string[] {
   const sentence = (lineEnd: string) => {

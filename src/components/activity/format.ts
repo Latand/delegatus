@@ -2,7 +2,7 @@ import { dateTimeFormatter } from "@/lib/dateTimeFormatter";
 import type { HostReport } from "@/lib/activity/hostSources";
 import type { DayActivity } from "@/lib/activity/method";
 import type { ActivityProjectRow, ActivityResponse } from "@/lib/activity/report";
-import { isOpaqueProjectKey, projectDisplayName } from "@/lib/displayNames";
+import { projectLabel } from "@/lib/displayNames";
 import type { Locale, TFunction } from "@/lib/i18n";
 
 /*
@@ -182,8 +182,7 @@ export function datesText(dates: readonly string[], days: readonly DayActivity[]
 
 export function projectName(project: string | null, name: string | null, t: TFunction): string {
   if (project === null) return t("activity.unattributed");
-  if (name) return name;
-  return isOpaqueProjectKey(project) ? t("activity.unnamedProject") : projectDisplayName(project);
+  return projectLabel(t, project, name);
 }
 
 export function projectNames(rows: readonly ActivityProjectRow[], t: TFunction): Map<string | null, string> {

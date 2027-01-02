@@ -1,6 +1,6 @@
 import { expect, test, patchPipeline, fs, path, savePipelines } from "./engine.fixture";
 import { pipelineStageRead } from "@/lib/mcp/compactAnswers";
-import { CLOUD_CODEX_TURN_LIMIT_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
+import { CLOUD_TURN_LIMIT_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
 import { StateSnapshotChangedError, injectStateWriteFaultForTests } from "@/lib/state/sqliteStateStore";
 import { CONTAINER_TASK } from "./fixtures/cloudContainer";
 import { lane, attempt, step } from "./engine.cloud.fixture";
@@ -14,7 +14,7 @@ test("a turn that ends after the stage wait limit is saved by the parked lane an
   const f = await builderLane({ status: "inProgress" });
   try {
     // One read past the limit: still pending, so the lane parks.
-    await stepAfter(f, CLOUD_CODEX_TURN_LIMIT_MS);
+    await stepAfter(f, CLOUD_TURN_LIMIT_MS);
     await step(f.h);
     expect(lane().state).toBe("needs_decision");
     expect(attempt().error).toContain("may still be running");

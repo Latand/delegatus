@@ -91,9 +91,11 @@ shows how to move the roles to the engine you have.
 
 ## Codex CLI versions
 
-Delegatus supports Codex CLI 0.154.0, 0.159.0 and 0.162.1. With any other
-version, a Codex session does not start and the error lists the supported
-versions. See the [protocol boundary](../design/codex-pinned-protocol.md).
+This release tests Codex CLI 0.178.0, 0.179.0 and 0.180.0. The setup guide
+warns about versions without a reviewed protocol. Delegatus checks those
+versions for compatibility at launch. If the check fails, install the
+version in [Getting started](getting-started.md#what-you-need).
+See the [protocol boundary](../design/codex-pinned-protocol.md).
 
 ## Who agents commit as
 

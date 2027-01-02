@@ -59,7 +59,7 @@ import { ImagePane } from "@/components/preview/ImagePane";
 import { createFeedSession, splitInboxBatchFeed, buildFeed, type Item } from "@/components/feed/parse";
 import { codexHistoryCorpus, codexHistorySeams, historyCall } from "@/components/feed/__fixtures__/codexHistory";
 import { LogFeed } from "@/components/LogFeed";
-import { appendComposerDraft, RuntimeComposerReceipts, ConversationComposer } from "@/components/ConversationComposer";
+import { appendComposerDraft, RuntimeComposerReceipts, ConversationComposer, writePendingDeliveries } from "@/components/ConversationComposer";
 import { setLogFeedDependenciesForTests } from "@/components/logFeedDependencies";
 import { setConversationComposerRuntimeDependenciesForTests } from "@/components/conversationComposerRuntime";
 import { setRuntimeBusForTests, setRuntimeUiEnabledForTests, type RuntimeBusState } from "@/hooks/runtimeBus";
@@ -67,6 +67,7 @@ import { ConversationAttention } from "@/components/runtime/ConversationAttentio
 import { emptyStore, type RuntimeAttention } from "@/components/runtime/runtimeModel";
 import type { RuntimeSession } from "@/lib/runtime/contracts";
 import { conversationIdentity } from "@/lib/accounts/identity";
+import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
 import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
 import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceBus";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
@@ -134,6 +135,7 @@ const ECHO = `You are the Orchestrator. Drive work through the production Viewer
 export type ConversationWindowCase =
   | "timeline"
   | "operator-delivery"
+  | "restart-delivery"
   | "dictation-status"
   | "document-links"
   | "project-setup"
@@ -600,6 +602,7 @@ const LIFE_SESSION = () => ({
       structuredAttention: false,
       imageInput: { supported: true },
       runtimeSettings: { perTurnEffort: true, perTurnModel: false },
+      ...(params.has("queue") ? { nativeQueue: true } : {}),
     },
     activeTurnId: null,
   },
@@ -623,7 +626,7 @@ const LIFE_CODEX_FILE = {
   pid: 4242,
   conversationId: LIFE_CARD,
   generation: 1,
-  activity: "live",
+  activity: params.get("case") === "restart-delivery" ? "idle" : "live",
   mtime: 1,
   size: 1,
 } as unknown as FileEntry;
@@ -1233,7 +1236,9 @@ function installFakeComposerHost(): void {
      the previous one would refuse the next submission before it started. The
      composer's durable records live in sessionStorage, so the page starts by
      forgetting them — the language seeded into localStorage stays. */
-  try { sessionStorage.clear(); } catch { /* opaque origin */ }
+  if (requested !== "restart-delivery") {
+    try { sessionStorage.clear(); } catch { /* opaque origin */ }
+  }
   resetOutboxForTests();
 }
 
@@ -2394,6 +2399,59 @@ function installDeliveredMessages(conversationId: string, steps: readonly Step[]
   }) as typeof fetch;
 }
 
+/* Messages the composer still answers for (operator, 2026-12-25), in the
+   conversation `conversationId`. `notices=one|long|three|six` keeps copies in this
+   browser whose rows are gone, so the composer says it over the field: one the
+   server refused, one nobody confirmed, one that was never handed over.
+   `states=1` puts a sending, an unconfirmed and a failed message in the feed.
+   A private window of WebKit stores no files, so `memory=1` keeps the copies in
+   the page. */
+const NOTICE_WORDS = {
+  en: { refused: "Is it ready?", failed: "Put the new prices on the site.", reason: "the recipient changed before dispatch", long: "Tell me how the move to version 19 goes, stage by stage: what is finished, what is left, and who has to look at the receipts before we switch the shop over.",
+    unknown: "And check the printer at the second till.", local: "Leave the night report as it is.",
+    rows: ["Send me the totals for November.", "Did the refund for order 1184 go out?", "Print the labels again, please."] },
+  uk: { refused: "Уже готово?", failed: "Постав нові ціни на сайт.", reason: "одержувач змінився до початку доставки", long: "Розкажи, як іде перехід на версію 19, по етапах: що зроблено, що лишилося і хто має переглянути чеки, перш ніж ми переведемо магазин.",
+    unknown: "І перевір принтер на другій касі.", local: "Нічний звіт лиши як є.",
+    rows: ["Надішли мені підсумки за листопад.", "Чи пішло повернення за замовлення 1184?", "Надрукуй етикетки ще раз, будь ласка."] },
+} as const;
+
+/* `queue=1`: two messages wait in Codex's own queue. */
+const waitingQueue = (conversationId: string, lang: "en" | "uk") => NOTICE_WORDS[lang].rows.slice(0, 2).map((text, index): NativeQueueRecord => ({
+  ...consumedQueueEntry(`queued-${index}`, false), conversationId, binding: { threadId: "thread-timeline", accountId: "account-a" },
+  versions: [{ revision: 1, operationId: `queued-${index}`, text, images: [], contentDigest: `digest-${index}`, input: [{ type: "text", text, text_elements: [] }] }],
+}));
+
+async function keepUndelivered(conversationId: string, lang: "en" | "uk"): Promise<void> {
+  const words = NOTICE_WORDS[lang], asked = params.get("notices");
+  const keep = async (key: string, text: string, ending: "refused" | "unknown" | "local") => {
+    const ref = await composerSubmissionPayloads.retain({ conversationId, key }, { text, images: [], files: [] });
+    if (ending === "local") return;
+    await composerSubmissionPayloads.seal(ref, { route: "runtime", body: { conversationId, text, idempotencyKey: key } });
+    await composerSubmissionPayloads.beginAttempt(ref);
+    composerSubmissionPayloads.consumeAttempt(ref);
+    if (ending === "refused") await composerSubmissionPayloads.refuse(ref, { status: 503, reason: words.reason });
+    else await composerSubmissionPayloads.observe(ref, { operationId: `op-${key}`, idempotencyKey: key, conversationId, revision: 1, status: "queued", at: "2026-12-22T09:20:00.000Z" });
+  };
+  if (asked) await keep("notice-refused", asked === "one" ? words.refused : words.long, "refused");
+  if (asked === "three") {
+    await keep("notice-unknown", words.unknown, "unknown");
+    await keep("notice-local", words.local, "local");
+  }
+  if (asked === "six") for (const [index, text] of [words.unknown, words.local, ...words.rows].entries()) await keep(`notice-${index}`, text, index % 2 ? "refused" : "unknown");
+}
+
+/* Sent from the composer on screen: one it finds when it opens it asks about first. */
+function sendStates(conversationId: string, lang: "en" | "uk"): void {
+  NOTICE_WORDS[lang].rows.forEach((text, index) => {
+    const id = `row-${index}`, at = Date.now() - (4 - index) * 1_000;
+    enqueueOutbox(conversationId, { id, text, images: 0, at });
+    updateOutbox(conversationId, id, index === 0 ? { state: "delivering", dispatchedAt: at, operationId: `op-${id}`,
+      deliveryReceipt: { operationId: `op-${id}`, idempotencyKey: id, conversationId, kind: "send", status: "pending", revision: 1, text, at: new Date(at).toISOString() } as RuntimeReceipt }
+      : index === 1 ? { state: "delivering", dispatchedAt: at, deliveryUncertain: true }
+        : { state: "failed", error: "recipient replaced", settledAt: at });
+  });
+}
+
 function mountTimeline(root: HTMLElement): void {
   const engine: Engine = params.get("engine") === "codex" ? "codex" : "claude";
   const lang = params.get("lang") === "uk" ? "uk" : "en";
@@ -2426,6 +2484,8 @@ function mountTimeline(root: HTMLElement): void {
     model: engine === "claude" ? "claude-opus-5-6" : "gpt-6.3-astra", cwd: "/workspace/demo", userAuthored: true,
     proc: "running", activity: running ? "live" : "idle", mtime: Date.now() / 1000,
     lastTurn: { startedAt: start, endedAt: running ? null : Date.now() - 5_000 }, pendingQuestion: null, waitingInput: null,
+    /* `hold=1`: a message waits because the account it was to go from refused. */
+    ...(params.has("hold") ? { switchHold: { targetAccountId: "default", reason: "target account requires authentication", since: "2026-12-22T09:00:00.000Z" } } : {}),
   }) as unknown as FileEntry;
   let state!: RuntimeBusState;
   let tail!: LogTailState;
@@ -2452,6 +2512,10 @@ function mountTimeline(root: HTMLElement): void {
     start: () => undefined, stop: () => undefined, refresh: async () => true,
   });
   setLogFeedDependenciesForTests({ useLogTail: () => useSyncExternalStore(subscribe, () => tail, () => tail) });
+  if (params.has("memory")) {
+    Object.defineProperty(window, "indexedDB", { value: undefined, writable: true, configurable: true });
+    installComposerStorageForTests();
+  }
   installFakeComposerHost();
   installDeliveredMessages(conversationId, steps, lang);
   if (params.get("agent") !== "starting") publishConversationAvailability(new Set([REVIEWER]), new Map([["native-1", REVIEWER]]));
@@ -2463,7 +2527,24 @@ function mountTimeline(root: HTMLElement): void {
       reason: "delivery was started by an earlier executor; whether it reached the recipient is unverified", resend: "verify-first",
     } as RuntimeReceipt];
   }
+  /* `failed=1`: a message the server refused, which the composer counts and lists. */
+  const words = NOTICE_WORDS[lang];
+  if (params.has("failed")) fakeHost.receipts = [...fakeHost.receipts, {
+    operationId: "timeline-failed", idempotencyKey: "timeline-failed-key", conversationId, kind: "send", status: "failed", revision: 2,
+    text: words.failed, at: new Date(Date.now() - 30_000).toISOString(), reason: words.reason, resend: "safe",
+  } as RuntimeReceipt];
   if (params.has("refuse")) fakeHost.scenario = "safe-failure";
+  if (params.has("queue")) {
+    const answer = window.fetch, entries = waitingQueue(conversationId, lang);
+    window.fetch = (async (input, init) => String(input).startsWith("/api/runtime/queue")
+      ? Response.json({ entries, native: { threadId: "thread-timeline", stale: false, items: [] } }) : answer(input, init)) as typeof fetch;
+  }
+  /* `slow=1`: a message with a picture is still unanswered after a reload, and the server's reads before the next send wait. */
+  if (params.has("slow")) {
+    writePendingDeliveries(conversationId, [{ key: "timeline-earlier", text: words.refused, images: [], payloadComplete: false }]);
+    const answer = window.fetch;
+    window.fetch = (async (input, init) => String(input).startsWith("/api/orchestrator/seat?") ? new Promise<Response>(() => {}) : answer(input, init)) as typeof fetch;
+  }
   /* `dictate=1` answers a recording with words, `dictate=fail` with nothing. */
   if (params.has("dictate")) {
     const answer = window.fetch;
@@ -2529,7 +2610,11 @@ function mountTimeline(root: HTMLElement): void {
     <FinishedAgentView file={file()} surface={surface} width={params.has("column") ? "max-w-[420px]" : ""} />
     {params.has("voice") ? <VoiceCompanionHost project="demo" mobile={window.innerWidth < 768} /> : null}
   </>);
-  render();
+  if (params.has("notices") || params.has("states")) void keepUndelivered(conversationId, lang).then(() => {
+    render();
+    if (params.has("states")) window.setTimeout(() => sendStates(conversationId, lang), 50);
+  });
+  else render();
 }
 const timelineStepsLast = (lang: "en" | "uk") => { const last = timelineSteps(lang, "done", []).at(-1)!; return "say" in last ? last.say : ""; };
 
@@ -2733,9 +2818,77 @@ else if (root && requested === "lifecycle") mountLifecycle(root);
 else if (root && requested === "payload-notice") mountPayloadNotice(root);
 else if (root && (requested === "long-history" || requested === "codex-history")) mountLongHistory(root);
 else if (root && requested === "own-message-steps") mountOwnMessageSteps(root);
+else if (root && requested === "restart-delivery") {
+  const state = params.get("state");
+  const redirect = state === "redirected" || state === "unverified";
+  const restored = redirect || state === "restored" || state === "transcribed";
+  const compacted = state === "compacted" || restored;
+  const waiting = state === "waiting" || state === "orphan";
+  const delivered = state === "delivered";
+  const key = "restart-message";
+  const operationId = lifeOperationId(key);
+  const uk = params.get("lang") === "uk";
+  const text = uk ? "Перевір, чи всі зміни потрапили до звіту." : "Check that the report includes all the changes.";
+  const at = Date.parse("2026-12-25T08:19:55Z");
+  const line = (seconds: number, message: string, type = "agent_message") => JSON.stringify({
+    type: "event_msg", timestamp: new Date(at + seconds * 1000).toISOString(), payload: { type, message },
+  });
+  mountLifecycle(root);
+  fakeHost.host = waiting ? "registering" : "hosted";
+  fakeHost.lines = [line(-120, uk ? "Звіт за тиждень готовий." : "The weekly report is ready.")];
+  if (!sessionStorage.getItem("restart-seeded")) {
+    sessionStorage.setItem("restart-seeded", "1");
+    if (!restored) enqueueOutbox(LIFE_CARD, { id: key, text, at, images: 0 });
+    const status = compacted ? "uncertain" : waiting ? "queued" : delivered ? "delivered" : state === "unclaimed" ? "failed" : "rejected";
+    const receipt = lifecycleReceipt(key, status, { admittedAt: new Date(at).toISOString(), at: new Date(at + 4000).toISOString(),
+      ...(state === "unclaimed" ? { resend: "safe" } : {}) });
+    if (restored) sessionStorage.setItem("llvRecoveryReceipts:" + LIFE_CARD, JSON.stringify([{ ...receipt, text }]));
+    else updateOutbox(LIFE_CARD, key, { operationId, deliveryReceipt: receipt, deliveryUncertain: compacted || undefined, state: waiting || compacted ? "delivering" : delivered ? "delivered" : "failed" });
+  }
+  if (compacted) {
+    fakeHost.lines.push(line(10, uk ? "Додаю до звіту останню зміну." : "Adding the last change to the report."),
+      ...(state === "restored" || redirect ? [] : [line(22, structuredUserText(key, text), "user_message")]),
+      line(60, uk ? "Перевірив. У звіті є всі шість змін." : "I checked. All six changes are in the report."),
+      line(86400, uk ? "Оновив підсумок за сьогодні." : "I updated today's summary."));
+    fakeHost.receipts = [lifecycleReceipt("no-proof", "uncertain", { admittedAt: new Date(at + 35_000).toISOString(),
+      at: new Date(at + 86400_000).toISOString(), text: uk ? "Додай посилання на звіт." : "Add a link to the report." })];
+  }
+  if (delivered) fakeHost.lines.push(line(0, structuredUserText(key, text), "user_message"),
+    line(140, uk ? "Перевірив. У звіті є всі шість змін." : "I checked. All six changes are in the report."));
+  if (state === "later") fakeHost.lines.push(line(150, uk ? "Де лежить звіт?" : "Where is the report?", "user_message"),
+    line(155, uk ? "У папці проєкту, у розділі «Звіти»." : "In the Reports section of the project folder."));
+  const transport = window.fetch;
+  window.fetch = (async (input, init) => {
+    const url = new URL(String(input), location.origin);
+    if (compacted && url.pathname.startsWith("/api/runtime/operations/")) {
+      if (url.pathname !== "/api/runtime/operations/" + operationId) return new Response(null, { status: 404 });
+      return Response.json({ receipt: lifecycleReceipt(key, "delivered", {
+        admittedAt: new Date(at).toISOString(), at: new Date(at + 22_000).toISOString(), text: undefined,
+        ...(redirect ? { redirectedTo: { operationId: "next", conversationId: "conversation_next" } } : {}),
+      }) });
+    }
+    if (state === "unclaimed" && url.pathname === "/api/runtime/send" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body));
+      if (body.idempotencyKey !== key && body.text === text) root.dataset.retried = String(Number(root.dataset.retried ?? 0) + 1);
+      return Response.json({ error: "fixture" }, { status: 409 });
+    }
+    if (state !== "unclaimed" && url.pathname === "/api/runtime/operations/" + operationId && init?.method === "POST") {
+      root.dataset.retried = String(Number(root.dataset.retried ?? 0) + 1);
+      return Response.json({ error: "fixture" }, { status: 409 });
+    }
+    if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
+    const delivery = state === "unverified" ? { state: "unknown" }
+      : compacted ? { state: "confirmed", proof: "delivery-progress", ...(redirect ? { redirected: true } : {}) }
+      : waiting ? { state: "accepted", wait: state === "orphan" ? "awaiting-orchestrator" : "recovering-host" }
+      : delivered ? { state: "confirmed", proof: "codex-rollout" } : { state: "lost", proof: state === "unclaimed" ? "reservation-fence" : "rejected" };
+    return Response.json({ operatorMessages: url.searchParams.getAll("submissionId").map((submissionId, i) => ({
+      conversationId: LIFE_CARD, submissionId, operationId: url.searchParams.getAll("operationId")[i], ...(compacted && submissionId !== key ? { state: "unknown" } : delivery),
+    })) });
+  }) as typeof fetch;
+}
 else if (root && requested === "operator-delivery") {
   const conversationId = "conversation_evidence";
-  const records = [
+  const records: import("@/lib/runtime/operatorMessageState").OperatorMessageState[] = [
     { state: "accepted", wait: "awaiting-turn" }, { state: "confirmed", proof: "claude-input" },
     { state: "unknown" }, { state: "lost", proof: "journal-fence" },
   ];
@@ -2744,7 +2897,7 @@ else if (root && requested === "operator-delivery") {
     const url = new URL(String(input), location.origin);
     if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
     const keys = url.searchParams.getAll("submissionId");
-    if (keys.length === 1 && keys[0] === "item-2") records[2] = { state: "confirmed", proof: "codex-rollout" };
+    if (keys.length === 1 && keys[0] === "item-2") records[2] = { state: "confirmed", proof: "codex-rollout", redirected: true };
     root.dataset.method = init?.method ?? "GET";
     return Response.json({ operatorMessages: keys.map((submissionId, i) => ({ conversationId, submissionId,
       operationId: url.searchParams.getAll("operationId")[i],

@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import crypto from "node:crypto";
 import path from "node:path";
 import { AgentRegistry, normalizeRegistry } from "./registry";
-import { SqliteAgentRegistryStore } from "./sqliteRegistryStore";
+import { registryRowKeys, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 import { archiveRetirementReport, RETIREMENT_GRACE_MS, publishRetirement } from "./registryArchiveRetirement";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 
@@ -118,6 +118,13 @@ async function worker(filename: string, mode: string) {
   Date.now = () => RETIREMENT_NOW + (mode === "observe" ? 0 : RETIREMENT_GRACE_MS + 1);
   const registry = new AgentRegistry(path.join(path.dirname(filename),"agent-registry.json"),undefined,undefined,{ sqliteMode: "sqlite",sqliteFilename: filename });
   const store = (registry as unknown as { sqliteStore: SqliteAgentRegistryStore }).sqliteStore;
+  if (mode === "receipt-versions") {
+    try {
+      const { receipts } = registry.readOnlySnapshot();
+      console.log(JSON.stringify({ keys: registryRowKeys(receipts), error: receipts["added-513"]?.error }));
+    } finally { registry.close(); }
+    return;
+  }
   let commits = 0;
   const original = store.retireSupersededArchive.bind(store);
   store.retireSupersededArchive = (...args) => {

@@ -299,10 +299,21 @@ export async function readBoardReportGithub(options: {
   };
 }
 
+type BoardLane = Pick<Pipeline, "project" | "repoDir" | "createdAt" | "branch">;
+
+export function boardLaneLocations(hot: readonly BoardLane[], projectLanes: readonly BoardLane[],
+  archived: readonly BoardLane[], ours: (project: string) => boolean, directory: (path: string) => string | null) {
+  const newestRepoDir = [...projectLanes, ...archived.filter(lane => ours(lane.project))]
+    .filter(lane => directory(lane.repoDir))
+    .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))[0]?.repoDir ?? null;
+  const laneBranches = new Set([...hot, ...archived].map(lane => lane.branch).filter(Boolean));
+  return { newestRepoDir, laneBranches };
+}
+
 async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number): Promise<BoardReportFacts> {
   const [
     fs,
-    { loadArchivedPipelinesForList, loadPipelinesForList },
+    { loadArchivedPipelinesForListAsync, loadPipelinesForList },
     { loadTasksForList },
     { projectTaskPipelineIds },
     { canonicalOrchestratorProject, orchestratorRevocations },
@@ -313,7 +324,7 @@ async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number)
     { DEFAULT_SEAT_TICK_POLICY, SEAT_TICK_WAKE_INTERVAL_MS },
     { repositoryRootForPath },
     { recordedProjectRoot },
-    { projectDisplayName },
+    { projectLabelOf },
   ] = await Promise.all([
     import("node:fs"),
     import("@/lib/pipelines/store"),
@@ -327,7 +338,7 @@ async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number)
     import("@/lib/monitor/seatTick"),
     import("@/lib/projects/identity"),
     import("./seatCommand"),
-    import("@/lib/displayNames"),
+    import("@/lib/projects/projectName"),
   ]);
   const now = Date.now();
   const clock = () => Date.now();
@@ -343,8 +354,11 @@ async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number)
   };
   const ours = (key: string) => canonicalOrchestratorProject(key) === project;
 
+  const archived = await loadArchivedPipelinesForListAsync().catch(() => {
+    gaps.push({ source: "archived lanes", reason: "unreadable" });
+    return [];
+  });
   const hot = read("lanes", () => loadPipelinesForList(), [] as Pipeline[]);
-  const archived = read("archived lanes", () => loadArchivedPipelinesForList(), [] as Pipeline[]);
   const projectLanes = hot.filter((pipeline) => ours(pipeline.project) && !pipeline.hiddenAt);
   const tasks = read("tasks", () => loadTasksForList(), [] as readonly BoardTask[])
     .filter((task) => ours(task.project) && task.status !== "done");
@@ -377,9 +391,7 @@ async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number)
     if (!candidate) return null;
     try { return fs.statSync(candidate).isDirectory() ? candidate : null; } catch { return null; }
   };
-  const newestRepoDir = [...projectLanes, ...archived.filter((pipeline) => ours(pipeline.project))]
-    .filter((pipeline) => directory(pipeline.repoDir))
-    .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))[0]?.repoDir ?? null;
+  const { newestRepoDir, laneBranches } = boardLaneLocations(hot, projectLanes, archived, ours, directory);
   const root = (directory(seatCwd) ? repositoryRootForPath(seatCwd!) : null) ?? recordedProjectRoot(project) ?? newestRepoDir;
 
   const reportLanes = projectLanes.map(reportLaneFrom);
@@ -405,14 +417,12 @@ async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number)
   }
   gaps.push(...github.gaps);
 
-  const laneBranches = new Set([...hot, ...archived].map((pipeline) => pipeline.branch).filter(Boolean));
-  const origin = delegatusMessageOrigin(BOARD_REPORT_ORIGIN_ROLE, project);
   let needsYou: BoardReportFacts["needsYou"] = null;
   if (needsRead && needsRead !== "timed-out") needsYou = needsRead;
   else gaps.push({ source: "needs-you", reason: needsRead === "timed-out" ? "timed out" : "unreadable" });
   return {
     needsYou,
-    projectName: origin.project ?? projectDisplayName(project),
+    projectName: projectLabelOf(project, "en"),
     seatEpoch: seat.seatEpoch,
     seatConversationId: seat.conversationId,
     now,

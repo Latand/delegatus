@@ -95,10 +95,15 @@ test("pipeline_action carries an account resume condition through MCP to the rea
   const resumeCondition = { kind: "account-usage" as const, engine: "codex" as const,
     accountId: "fixture", window: "weekly" as const, belowPercent: 80 };
   const args = TOOL_INPUT_SCHEMAS.pipeline_action.parse({ clientRequestId: "pause-with-condition", pipelineId: lane.id,
-    action: "pause", reason: "wait for quota recovery", resumeCondition });
+    action: "pause", stopNow: true, reason: "wait for quota recovery", resumeCondition });
+  expect(TOOL_INPUT_SCHEMAS.pipeline_action.safeParse({ ...args, stopNow: "true" }).success).toBeFalse();
+  expect((await patchPipeline(lane.id, { action: "pause", stopNow: "true" } as never, h.ports)).status).toBe(400);
   const conversationId = ["conversation", "fixture-seat"].join("_");
   const dependencies: Partial<ViewerMcpDomainDependencies> = {
-    patchPipeline: (id, request, _ports, actor) => patchPipeline(id, request, h.ports, actor),
+    patchPipeline: (id, request, _ports, actor) => {
+      expect(request.stopNow).toBe(true);
+      return patchPipeline(id, request, h.ports, actor);
+    },
     callerAttribution: () => ({ kind: "manager", conversationId, role: "orchestrator" }),
   };
   const bindings = viewerMcpBindings(undefined, undefined, dependencies as ViewerMcpDomainDependencies);

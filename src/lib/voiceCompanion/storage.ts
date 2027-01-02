@@ -91,6 +91,8 @@ export interface StoredSession {
   briefAt?: number;
   backend?: "codex";
   startedBy?: SessionStarter;
+  /** Resumed parts inherit the call's read scope. project stays the initial view of this part. */
+  callProject?: string;
   currentProject?: string | null;
   reportWatermarks?: Record<string, number>;
   spokenReports?: string[];

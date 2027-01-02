@@ -893,16 +893,17 @@ test("Add to context sends nothing while an ordinary send is still saving the sa
     await stageFile(host, "design-notes.md", "# notes\n");
     await settle(() => press(textarea(host), "Enter"));
     await settle(() => {});
-    /* The save holds the draft and its document until it commits. */
+    /* The row has the words. The save holds the document until it commits. */
     expect(composerSubmissionSaving(CARD)).toBe(true);
     expect(host.textContent).toContain("design-notes.md");
-    expect(textarea(host).value).toBe("read the notes");
+    expect(textarea(host).value).toBe("");
+    expect(readOutbox(CARD).map((entry) => entry.text)).toEqual(["read the notes"]);
 
     await openSendMenu(host);
     await settle(() => menuAction(host, "Add to context")!.click());
     await settle(() => {});
     expect(injections).toEqual([]);
-    expect(textarea(host).value).toBe("read the notes");
+    expect(host.textContent).toContain("design-notes.md");
 
     await settleUntil(() => sends.length > 0, held.release);
     expect(sends).toHaveLength(1);

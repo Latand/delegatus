@@ -35,7 +35,7 @@ export interface SeatTransitionBlocker {
   automatic: boolean;
   state: "stranded" | "launching" | "unadmitted" | "failing" | "unknown";
   clearsAt: string | null;
-  /** No live launch holds it, so the operator, Legatus or the seat may close it with a reason. */
+  /** A closable launching intent is a late materialized manual replacement. Only the operator can close that case. */
   closable: boolean;
 }
 
@@ -68,6 +68,8 @@ export interface OrchestratorSeatIntent {
       guarded retirement of an undispatched reservation succeeded. Absent for
       every other terminal outcome, whatever its error text says. */
   launchRetired?: "unadmitted" | "stranded";
+  /** The operator cancelled this designation after its launch materialized. */
+  designationCancelled?: true;
 }
 
 /**
@@ -129,6 +131,10 @@ export interface OrchestratorSeat {
   roleTable?: string | null;
   /** A linked rotation freezes the launch format. In file mode only the link and safety fences travel inline. */
   linkedRotation?: "with-core" | "link-only" | "file";
+  /** Set on a rotation whose text tells its reader that the designation is
+      still pending and how to confirm it (#5490). An intent recorded before
+      that says the predecessor's authority is already gone. */
+  confirmsDesignation?: true;
   /** Version of the approved default prompt the mandate was based on; null
       when the designation predates versioning or the mandate is bespoke. */
   promptVersion: number | null;
@@ -287,6 +293,7 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
     mandate: seat.mandate,
     ...(seat.linkedRotation === "with-core" || seat.linkedRotation === "link-only" || seat.linkedRotation === "file" ? { linkedRotation: seat.linkedRotation } : {}),
     ...(typeof seat.roleTable === "string" ? { roleTable: seat.roleTable } : {}),
+    ...(seat.confirmsDesignation === true ? { confirmsDesignation: true as const } : {}),
     promptVersion: typeof seat.promptVersion === "number" && Number.isInteger(seat.promptVersion) ? seat.promptVersion : null,
     predecessorConversationId: typeof seat.predecessorConversationId === "string" ? seat.predecessorConversationId : null,
     triggeredBy: normalizeSeatTrigger(seat.triggeredBy),
@@ -305,6 +312,7 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
           ...(intent.automaticReplacement.provisional === true ? { provisional: true as const } : {}),
           ...(intent.automaticReplacement.capacityPolicy === "headroom" || intent.automaticReplacement.capacityPolicy === "quota"
             ? { capacityPolicy: intent.automaticReplacement.capacityPolicy } : {}) } } : {}),
+      ...(intent.designationCancelled === true ? { designationCancelled: true as const } : {}),
       ...(intent.launchRetired === "unadmitted" || intent.launchRetired === "stranded" ? { launchRetired: intent.launchRetired } : {}),
     },
     designatedAt: seat.designatedAt,
@@ -326,6 +334,12 @@ function lineageKey(entry: SeatLineageEntry): string {
     element is. Lineage entries derived from active seats have no source. */
 export type SeatDocumentTracker = (section: "revocations" | "seatLineage" | "history", element: object, sourceIndex: number) => void;
 
+/** Called for each seat or revocation the tolerant read drops, with the
+    project key or the index it stood at; null names the whole section. A
+    dropped row denies the authority it would have granted, and it may just as
+    well have been the revocation that denies someone else theirs (#5490). */
+export type SeatDocumentDropped = (section: "seats" | "revocations", source: string | number | null, candidate?: unknown) => void;
+
 /**
  * The tolerant read, with one distinction the authority callers do not need
  * and #747 does: null means the durable record could not be ESTABLISHED — a
@@ -333,10 +347,11 @@ export type SeatDocumentTracker = (section: "revocations" | "seatLineage" | "his
  * and holds nothing.
  *
  * Individual malformed rows are dropped rather than refused: a row that does
- * not normalize is not evidence of a seat, and the next designation rewrites
- * the record without it.
+ * not normalize is not evidence of a seat. `dropped` names the seats and
+ * revocations among them, for the store to keep and for whoever would read
+ * their absence as permission (#5490).
  */
-export function normalizeOrchestratorSeatDocument(value: unknown, resolve: ProjectResolver, track?: SeatDocumentTracker): OrchestratorSeatFile | null {
+export function normalizeOrchestratorSeatDocument(value: unknown, resolve: ProjectResolver, track?: SeatDocumentTracker, dropped?: SeatDocumentDropped): OrchestratorSeatFile | null {
   try {
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     const parsed = value as Partial<Record<keyof OrchestratorSeatFile, unknown>>;
@@ -346,13 +361,15 @@ export function normalizeOrchestratorSeatDocument(value: unknown, resolve: Proje
     file.nextSeatEpoch = typeof parsed.nextSeatEpoch === "number" && Number.isInteger(parsed.nextSeatEpoch) && parsed.nextSeatEpoch >= 1
       ? parsed.nextSeatEpoch
       : 1;
+    if (parsed.seats !== undefined && (!parsed.seats || typeof parsed.seats !== "object" || Array.isArray(parsed.seats))) dropped?.("seats", null);
+    if (parsed.revocations !== undefined && !Array.isArray(parsed.revocations)) dropped?.("revocations", null);
     for (const [project, candidate] of Object.entries(parsed.seats ?? {})) {
       const seat = normalizeSeat(candidate);
-      if (seat && seat.project === project && seat.state === "active" && seat.conversationId) {
+      if (seat && seat.project === project && seat.state === "active" && seat.conversationId?.trim()) {
         const canonical = resolve(project);
         seatLineage.push({ project: canonical, conversationId: seat.conversationId, seatEpoch: seat.seatEpoch });
         retainNewestSeat(file.seats, { ...seat, project: canonical });
-      }
+      } else dropped?.("seats", project, candidate);
     }
     for (const [index, candidate] of (Array.isArray(parsed.seatLineage) ? parsed.seatLineage : []).entries()) {
       if (candidate && typeof candidate === "object") {
@@ -379,8 +396,9 @@ export function normalizeOrchestratorSeatDocument(value: unknown, resolve: Proje
     }
     for (const [index, candidate] of (Array.isArray(parsed.revocations) ? parsed.revocations : []).entries()) {
       const revocation = candidate as Partial<OrchestratorRevocation> | null;
-      if (revocation && typeof revocation.project === "string" && typeof revocation.conversationId === "string"
-        && typeof revocation.seatEpoch === "number" && Number.isInteger(revocation.seatEpoch)
+      if (revocation && typeof revocation.project === "string" && revocation.project
+        && typeof revocation.conversationId === "string" && revocation.conversationId.trim()
+        && typeof revocation.seatEpoch === "number" && Number.isInteger(revocation.seatEpoch) && revocation.seatEpoch >= 1
         && typeof revocation.revokedAt === "string") {
         const entry: OrchestratorRevocation = {
           project: resolve(revocation.project),
@@ -393,7 +411,7 @@ export function normalizeOrchestratorSeatDocument(value: unknown, resolve: Proje
         };
         track?.("revocations", entry, index);
         file.revocations.push(entry);
-      }
+      } else dropped?.("revocations", index, candidate);
     }
     for (const [index, candidate] of (Array.isArray(parsed.history) ? parsed.history : []).entries()) {
       const entry = candidate as Partial<OrchestratorSeatTerminalization> | null;

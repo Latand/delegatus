@@ -442,6 +442,10 @@ export interface ConversationMigration {
 }
 
 export interface ProjectCatalogEntry {
+  /** A manual registration can be removed even when the scanner finds no transcripts. */
+  registered?: true;
+  /** A task keeps the project reachable after its last conversation is erased. */
+  hasTasks?: true;
   project: string;
   /** Human repository label; grouping and routing continue to use `project`. */
   displayName?: string;
@@ -640,6 +644,14 @@ export interface WaitingInput {
   target: string;
   /** Structured dialog when the screen parsed as one; null keeps the raw tail. */
   menu: WaitingMenu | null;
+}
+
+/** `GET /api/log?lineage=1`: the transcripts one conversation is written in. */
+export interface TranscriptLineage {
+  /** Oldest first; the last one is the transcript asked about. */
+  paths: string[];
+  /** False when an older file of this conversation is gone and those here do not carry its turns. */
+  complete: boolean;
 }
 
 /** Response of GET /api/log (forward tail polling and `before` history reads). */

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { databaseFileIdentity, openCurrentDatabase } from "@/lib/state/currentDatabase";
+import { inRowOrder } from "@/lib/state/sqliteStateStore";
 import { observeSqlite } from "@/lib/sqliteReadAttribution";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { pendingRoleViewQuery, roleViewQueries } from "./roleViewQueries";
@@ -1227,10 +1228,10 @@ export function activeProfileBasis(scopes: readonly string[]): Map<string, Array
  * decoding a row. A rule row that cannot be read fails the whole read: the
  * privacy check it feeds refuses when it cannot name every lesson. */
 export function storedRuleTexts(): { rule: string; why: unknown }[] {
-  return reader("__llvCurationVersionReader").query<{ fields: string | null }, []>(`
-    SELECT json_extract(value_json, '$.kind', '$.id', '$.rule', '$.why') AS fields FROM state_rows
-    WHERE collection='role_memory' AND row_key > 'r:' AND row_key < 'r;' ORDER BY row_order, row_key
-  `).all().map(row => {
+  return inRowOrder(reader("__llvCurationVersionReader").query<{ fields: string | null; row_order: number }, []>(`
+    SELECT json_extract(value_json, '$.kind', '$.id', '$.rule', '$.why') AS fields, row_order FROM state_rows
+    WHERE collection='role_memory' AND row_key > 'r:' AND row_key < 'r;' ORDER BY row_key
+  `).all()).map(row => {
     const [kind, id, rule, why] = JSON.parse(row.fields ?? "[]") as unknown[];
     // The same shape the collection's decoder requires of a rule row.
     if (kind !== "rule" || typeof id !== "string" || typeof rule !== "string") throw new Error("role_memory SQLite row is malformed");

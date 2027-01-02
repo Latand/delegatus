@@ -213,6 +213,10 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
       return NextResponse.json({ error: error.message, code: error.code, outcome: "not-executed",
         evidence: "not-admitted", nextAction: "new-request-permitted", retryable: false }, { status: 422 });
     }
+    if (error instanceof Error && "code" in error && error.code === "deploy_admission_timeout") {
+      return NextResponse.json({ error: error.message, code: error.code, outcome: "not-executed",
+        evidence: "not-admitted", nextAction: "retry-same-key", retryable: true }, { status: 409 });
+    }
     if (error && typeof error === "object" && "code" in error && error.code === "deploy_attempt_superseded") {
       return NextResponse.json({ error: "This admission attempt was refused before execution. Retry with the same request key.",
         code: "deploy_attempt_superseded", outcome: "not-executed", evidence: "not-admitted", nextAction: "retry-same-key", retryable: true }, { status: 409 });

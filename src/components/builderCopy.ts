@@ -1,5 +1,4 @@
-import { en } from "@/lib/i18n/en";
-import type { MessageKey, TFunction } from "@/lib/i18n/core";
+import { hasMessage, type TFunction } from "@/lib/i18n/core";
 import type { RoleParameter } from "@/lib/roles/types";
 
 /**
@@ -12,10 +11,8 @@ import type { RoleParameter } from "@/lib/roles/types";
  * fields, stage chips, and the runtime pickers.
  */
 
-const known = (key: string): key is MessageKey => key in en;
-
 function copy(t: TFunction, key: string, fallback: string): string {
-  return known(key) ? t(key) : fallback;
+  return hasMessage(key) ? t(key) : fallback;
 }
 
 /** Localized display name for a catalog role (select options, descriptions). */

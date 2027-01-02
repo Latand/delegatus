@@ -325,3 +325,51 @@ test("workspace, recorded-check, voice-tool and cloud actions distinguish change
     expect(ACTION_LINES[name]({ action }, title)).toBeNull();
   }
 });
+
+test("both voice schemas carry the directory cursor and the registry binds it to the call", async () => {
+  const { codexVoiceThread } = await import("./codexProvider");
+  const { backendRequest } = await import("./sessionConfig");
+  const api = backendRequest([]).tools.find(tool => tool.name === "list_projects")!;
+  const codex = codexVoiceThread(root).dynamicTools.find(tool => tool.name === "list_projects")!;
+  if (!("inputSchema" in codex)) throw Error("missing dynamic function");
+  for (const schema of [api.parameters, codex.inputSchema]) {
+    expect(schema).toMatchObject({ additionalProperties: false, properties: { cursor: { type: ["string", "null"] } } });
+    expect(schema.required).toContain("cursor");
+  }
+  const now = () => 1792713600000;
+  const admission = new CompanionAdmission(new CompanionStorage(now), { recipient: () => null, reports: () => [], send: async () => { throw Error(); } }, now);
+  const reads = fixtureBoardReads({ tasks: () => Array.from({ length: 60 }, (_, i) => ({ id: "card-" + i, project: "board-" + i, text: "Task", status: "inbox" })),
+    pipelines: () => [], activity: async () => [], messages: async () => [] });
+  const start = () => admission.create({ project: "home", locale: "en", authority: "live-model" }).id;
+  const call = (sessionId: string, cursor: unknown) => runCompanionTool({ sessionId, project: "home", admission, reads, callId: "directory", delegationId: "question",
+    endConversation() {} }, "list_projects", { all: true, cursor });
+  const id = start();
+  const first = await call(id, null) as { next_cursor: string };
+  expect(first.next_cursor).toBeString();
+  const child = Bun.spawn([process.execPath, "-e", `
+    const { CompanionBoardReads } = await import("./src/lib/voiceCompanion/boardReads");
+    const reads = new CompanionBoardReads({ projects: () => [] });
+    try { await reads.prepare("home", "list_projects", { all: true, cursor: process.env.PAGE }, "home", process.env.CALL).run(); }
+    catch (error) { console.log(error.message); }
+  `], { env: { ...process.env, PAGE: first.next_cursor, CALL: id }, stdout: "pipe" });
+  expect(await child.exited).toBe(0);
+  expect((await new Response(child.stdout).text()).trim()).toBe("INVALID_CURSOR");
+  await expect(call(start(), first.next_cursor)).rejects.toThrow("INVALID_CURSOR");
+  await expect(call(id, 1)).rejects.toThrow("INVALID_TOOL_ARGUMENTS");
+  expect(await call(id, first.next_cursor)).toMatchObject({ rows: expect.any(Array) });
+});
+
+test("registry refuses foreign worker reads after a view switch even with an injected ledger", async () => {
+  const now = () => 1792713600000;
+  const admission = new CompanionAdmission(new CompanionStorage(now), { recipient: () => null, reports: () => [], send: async () => { throw Error(); } }, now);
+  const sessionId = admission.create({ project: "home", locale: "en", authority: "live-model" }).id;
+  admission.setProject(sessionId, "away");
+  const reads = fixtureBoardReads({ tasks: () => [], pipelines: () => [], activity: async () => [], messages: async () => [] });
+  let hits = 0;
+  const context = { sessionId, project: "away", admission, reads, callId: "worker", delegationId: "question", endConversation() {} };
+  for (const [name, args] of [["agent_activity", {}], ["search_transcripts", { query: "board" }], ["conversation_messages", { conversationId: "worker" }]] as const) {
+    await expect(runCompanionTool(context, name, args)).rejects.toThrow("ORCHESTRATOR_ONLY");
+    await expect(runCompanionTool({ ...context, read: async () => { hits++; return {}; } }, name, args)).rejects.toThrow("ORCHESTRATOR_ONLY");
+  }
+  expect(hits).toBe(0);
+});
