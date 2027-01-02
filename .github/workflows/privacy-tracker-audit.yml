@@ -41,6 +41,17 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.repository.default_branch }}
 
+      # GitHub can keep an old base commit on the pull request, so read the branch
+      # tip. Before the candidate checkout, whose full fetch then contains it.
+      - name: Resolve current protected base
+        if: github.event.pull_request != null
+        env:
+          PRIVACY_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git fetch --no-tags --force origin "+refs/heads/${PRIVACY_BASE_REF}:refs/remotes/origin/${PRIVACY_BASE_REF}"
+          PRIVACY_BASE_SHA="$(git rev-parse --verify "refs/remotes/origin/${PRIVACY_BASE_REF}^{commit}")"
+          printf 'PRIVACY_BASE_SHA=%s\n' "$PRIVACY_BASE_SHA" >> "$GITHUB_ENV"
+
       - name: Check out candidate as inspection input
         if: github.event.pull_request != null
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -78,14 +89,15 @@ jobs:
 
       - name: Refuse mixed privacy repairs
         if: github.event.pull_request != null
-        env:
-          PRIVACY_GUARD_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           bun -e '
             const { execFileSync } = require("node:child_process");
+            const base = process.env.PRIVACY_BASE_SHA ?? "";
             let diff;
             try {
-              diff = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `${process.env.PRIVACY_GUARD_BASE}...HEAD`], { cwd: "candidate", encoding: "utf8" });
+              // Git reads an empty base as HEAD and reports no changes.
+              if (!/^[0-9a-f]{40}$/.test(base)) throw new Error("base unavailable");
+              diff = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `${base}...HEAD`], { cwd: "candidate", encoding: "utf8" });
             } catch {
               console.error("::error::Unable to compare the candidate with the pull request base; refusing the privacy workflow.");
               process.exit(1);
