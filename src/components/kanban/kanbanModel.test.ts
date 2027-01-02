@@ -973,7 +973,7 @@ test("the report's two cards: days of stage attempts that started list no launch
     /* Each started: it counts, as a conversation this board did not load. */
     expect(card.notLoaded).toBe(stored.assignments.length);
     expect(card.conversations).toBe(stored.assignments.length);
-    expect(card.stageRefs.map((ref) => ref.conversationId).sort()).toEqual(stored.assignments.map((row) => row.conversationId).sort());
+    expect(card.stageRefs.map((ref) => ref.conversationId).sort()).toEqual(stored.assignments.map((row) => row.conversationId ?? null).sort());
     expect(card.notLoadedRefs).toEqual([]);
   }
 });
