@@ -217,6 +217,10 @@ export interface SqliteStateCollectionOptions<T> {
       field in a detached controller copy must be independent of that cache. */
   cloneController?(record: T): T;
   controllerActive?(record: T): boolean;
+  /** A reader of the `controllerActive` rows alone: history is neither read
+      nor decoded, and a row that leaves the set is dropped by its next
+      change. Such a collection is never written through. */
+  activeRowsOnly?: boolean;
   validate?(record: T): void;
   strictDecode?: boolean;
   /** A parsed record this release cannot interpret stays in its original row.
@@ -2638,6 +2642,7 @@ export class SqliteStateCollection<T> {
   private cacheSlot?: ReadCacheSlot<CollectionCache<T>>;
   private cacheIdentity: string | null = null;
   private cacheAuthority: unknown;
+  private get activeRows(): string { return this.options.activeRowsOnly ? " AND controller_active = 1" : ""; }
   private get cache(): CollectionCache<T> | null { return this.cacheSlot ? this.cacheSlot.value : this.localCache; }
 
   private refreshReadCache(): CollectionReadContext {
@@ -2855,7 +2860,7 @@ export class SqliteStateCollection<T> {
         await forEachCooperatively([...keys], key => {
           const row = withViewerOperation("pipelines.controller-read", () => this.readDb.query<CollectionRow, [string, string]>(`
             SELECT row_key, value_json, row_order, row_revision, controller_active
-            FROM state_rows WHERE collection = ? AND row_key = ?
+            FROM state_rows WHERE collection = ? AND row_key = ?${this.activeRows}
           `).get(this.options.collection, key));
           const value = row && withViewerOperation("pipelines.controller-decode", () => this.decodeRow(row.value_json));
           if (!row || value === null) records.delete(key);
@@ -2871,7 +2876,8 @@ export class SqliteStateCollection<T> {
         // display order. createCache restores that order after decoding.
         const rows: CollectionRow[] = withViewerOperation("pipelines.controller-read", () => this.readDb.query<CollectionRow, [string, string]>(`
           SELECT row_key, value_json, row_order, row_revision, controller_active FROM state_rows
-          WHERE collection = ? AND row_key ${key === null ? ">=" : ">"} ? ORDER BY row_key LIMIT 16
+          ${this.activeRows && "INDEXED BY state_rows_controller_active_key"}
+          WHERE collection = ?${this.activeRows} AND row_key ${key === null ? ">=" : ">"} ? ORDER BY row_key LIMIT 16
         `).all(this.options.collection, key ?? ""));
         await forEachCooperatively(rows, row => {
           const value = withViewerOperation("pipelines.controller-decode", () => this.decodeRow(row.value_json));
@@ -4039,7 +4045,7 @@ export class SqliteStateCollection<T> {
         const bindings = [this.options.collection, ...chunk] as SQLQueryBindings[];
         for (const row of this.readDb.query<CollectionRow, SQLQueryBindings[]>(`
           SELECT row_key, value_json, row_order, row_revision, controller_active
-          FROM state_rows WHERE collection = ? AND row_key IN (${placeholders})
+          FROM state_rows WHERE collection = ? AND row_key IN (${placeholders})${this.activeRows}
         `).all(...bindings)) rows.set(row.row_key, row);
       }
       const next = new Map(cache.records);
@@ -4581,7 +4587,7 @@ export class SqliteStateCollection<T> {
     const records = new Map<string, CachedRecord<T>>();
     for (const row of this.readDb.query<CollectionRow, [string]>(`
       SELECT row_key, value_json, row_order, row_revision
-      FROM state_rows WHERE collection = ? ORDER BY row_order, row_key
+      FROM state_rows WHERE collection = ?${this.activeRows} ORDER BY row_order, row_key
     `).iterate(this.options.collection)) {
       const decoded = this.decodeRow(row.value_json);
       if (decoded === null) continue;

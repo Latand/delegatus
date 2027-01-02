@@ -8,6 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 
 import { isTaskNote } from "./note";
+import { taskMonitorRef } from "@/lib/monitor/cards";
 import { lazyTaskMutationView, type TaskMutationView } from "./mutationView";
 import { TaskAdmissionEvidence } from "./admissionEvidence";
 import { taskShowsOnBoard } from "./boardVisibility";
@@ -37,6 +38,8 @@ import {
   type LegacyImportOutcome,
   type LegacyReconcileSummary,
 } from "@/lib/state/legacyImport";
+import { readTaskFacts, type TaskFact, type TaskFactsRevision } from "@/lib/state/taskFacts";
+import { TaskFactsIndex } from "./closedTasks";
 import { readStateCollectionRevision, readStateImport, sharedStateReadonlyDatabase, SqliteStateCollection, StateSnapshotChangedError, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
 
 import { TASK_SYNC_GROUPS } from "./types";
@@ -431,11 +434,16 @@ function bodyFromRows(rows: readonly TaskStateRow[]): TasksFile {
 
 const taskCollections = new Map<string, SqliteStateCollection<TaskStateRow>>();
 
-function openTaskCollection(database: string): SqliteStateCollection<TaskStateRow> {
-  const held = taskCollections.get(database);
+// The same rows read without closed tasks, in a cache slot of their own.
+const openOnlyCollections = new Map<string, SqliteStateCollection<TaskStateRow>>();
+
+function openTaskCollection(database: string, openOnly = false): SqliteStateCollection<TaskStateRow> {
+  const collections = openOnly ? openOnlyCollections : taskCollections;
+  const held = collections.get(database);
   if (held) return held;
   const collection = new SqliteStateCollection<TaskStateRow>(database, {
-    readCacheKey: "task-v1",
+    readCacheKey: openOnly ? "task-open-v1" : "task-v1",
+    activeRowsOnly: openOnly,
     collection: TASK_COLLECTION,
     schemaVersion: 1,
     busyMessage: TASK_BUSY,
@@ -446,7 +454,7 @@ function openTaskCollection(database: string): SqliteStateCollection<TaskStateRo
     strictDecode: true,
     decodeError: (error) => new Error("invalid persisted task row", { cause: error }),
   });
-  taskCollections.set(database, collection);
+  collections.set(database, collection);
   return collection;
 }
 
@@ -740,6 +748,7 @@ const taskListOwner = globalThis as typeof globalThis & { __delegatusTaskListRea
 const taskListReaders = taskListOwner.__delegatusTaskListReaders ??= { rows: new WeakMap(), snapshots: new WeakMap() };
 const listRows = taskListReaders.rows;
 const listSnapshots = taskListReaders.snapshots;
+const openSnapshots = new WeakMap<readonly TaskStateRow[], { aliases: string; tasks: readonly BoardTask[] }>();
 // Weak references add no retained payload beyond the existing read cache.
 const latestListSnapshots = taskListOwner.__delegatusTaskListLatestV1 ??= new Map();
 function rememberTaskList(collection: SqliteStateCollection<TaskStateRow>, snapshot: TaskListSnapshot, identity: string | null, revision: number): void {
@@ -791,6 +800,70 @@ export async function loadTasksForListAsync(filePath = TASKS_FILE): Promise<read
   const rows = await collection.loadReadonlyAsync();
   if (collection.revision() !== revision || databaseFileIdentity(collection.filename) !== identity) throw new StateSnapshotChangedError();
   return taskListFromRows(filePath, collection, identity, revision, rows);
+}
+
+/** The tasks that are not done, in the full list's order and with its
+ * projection, kept by revision like it. Closed tasks are about nine tenths of
+ * the stored bytes; neither the first read nor a refresh touches one. The
+ * project key index and the command projections stay the full list's. */
+export function loadOpenTasksForList(filePath = TASKS_FILE): readonly BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) return openLegacyTasks(filePath);
+  return openTasksFromRows(openTaskCollection(collection.filename, true).loadReadonly());
+}
+
+export async function loadOpenTasksForListAsync(filePath = TASKS_FILE): Promise<readonly BoardTask[]> {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) return openLegacyTasks(filePath);
+  return openTasksFromRows(await openTaskCollection(collection.filename, true).loadReadonlyAsync());
+}
+
+function openLegacyTasks(filePath: string): readonly BoardTask[] {
+  return Object.freeze(legacyTaskList(filePath).filter(task => task.status !== "done"));
+}
+
+function openTasksFromRows(rows: readonly TaskStateRow[]): readonly BoardTask[] {
+  const aliasSnapshot = projectAliasSnapshot();
+  const aliases = JSON.stringify(aliasSnapshot.aliases);
+  const cached = openSnapshots.get(rows);
+  if (cached?.aliases === aliases) return cached.tasks;
+  const tasks = Object.freeze(projectTaskRows(rows, projectAliasResolver(aliasSnapshot), aliases).filter(task => task.status !== "done"));
+  openSnapshots.set(rows, { aliases, tasks });
+  return tasks;
+}
+
+// One store is live at a time; the slot is replaced with its next revision.
+const taskFactsOwner = globalThis as typeof globalThis & { __delegatusTaskFactsV1?: {
+  filename: string; aliases: string; revision: TaskFactsRevision; index: TaskFactsIndex } };
+
+/** Every stored task as facts from an index, for a reader of the open list to
+ * ask about closed ones. A write costs the tasks it changed, and an unchanged
+ * store answers with the same object. */
+export function loadTaskFacts(filePath = TASKS_FILE): TaskFactsIndex {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) return taskFactsOf(legacyTaskList(filePath));
+  const aliasSnapshot = projectAliasSnapshot();
+  const aliases = JSON.stringify(aliasSnapshot.aliases);
+  const held = taskFactsOwner.__delegatusTaskFactsV1;
+  const prior = held?.filename === collection.filename && held.aliases === aliases ? held : undefined;
+  const { whole, changed, ...revision } = readTaskFacts(collection.filename, prior?.revision);
+  if (prior && !whole && prior.revision.revision === revision.revision) return prior.index;
+  const index = prior && !whole ? prior.index.with(changed) : TaskFactsIndex.of([...changed.values()].filter(fact => fact !== null), projectAliasResolver(aliasSnapshot));
+  taskFactsOwner.__delegatusTaskFactsV1 = { filename: collection.filename, aliases, revision, index };
+  return index;
+}
+
+/** The same answers for tasks already in memory: the legacy file and adapters. */
+export function taskFactsOf(tasks: readonly BoardTask[]): TaskFactsIndex {
+  const owes = new Set(["failed", "uncertain", "no-orchestrator", "pending"]), holds = new Set(["delivered", "spawning", "handoff", "linked"]);
+  return TaskFactsIndex.of(tasks.map((task, order): TaskFact => ({
+    id: task.id, project: task.project, status: task.status, updatedAt: task.updatedAt, order,
+    waitingSince: task.statusBy?.at ?? task.createdAt ?? task.updatedAt,
+    shown: task.board !== "hidden" && !task.groupHidden, chosen: task.chosen === true,
+    assigned: (task.assignments ?? []).some(assignment => holds.has(assignment.state)), ...(task.hold ? { hold: task.hold } : {}),
+    monitorRef: task.status === "done" ? taskMonitorRef(task) : null,
+    unsettledRound: (task.prototypeReviews ?? []).some(round => owes.has(round.decision?.delivery.state ?? "") || owes.has(round.telegramPost?.state ?? "")),
+  })), canonicalProject);
 }
 
 const openTaskOwner = globalThis as typeof globalThis & { __delegatusOpenRetentionTasks?: { key: string; tasks: readonly BoardTask[] } };
@@ -845,7 +918,23 @@ function taskListFromRows(filePath: string, collection: SqliteStateCollection<Ta
     replaceProjectKeySource(`tasks:${filePath}`, cached.projects);
     return cached.tasks;
   }
-  const canonical = projectAliasResolver(aliasSnapshot);
+  const resolved = projectTaskRows(rows, projectAliasResolver(aliasSnapshot), aliases);
+  const byProject = new Map<string, BoardTask[]>();
+  for (const task of resolved) {
+    const project = byProject.get(task.project);
+    if (project) project.push(task); else byProject.set(task.project, [task]);
+  }
+  Object.freeze(resolved);
+  const projects = canonicalProjectKeys(resolved.map(task => task.project));
+  const snapshot = { aliases, tasks: resolved, projects, byProject };
+  listSnapshots.set(rows, snapshot);
+  rememberTaskList(collection, snapshot, identity, revision);
+  replaceProjectKeySource(`tasks:${filePath}`, projects);
+  return resolved;
+}
+
+/** Stored rows as the frozen tasks every list reader shares. */
+function projectTaskRows(rows: readonly TaskStateRow[], canonical: (project: string) => string, aliases: string): BoardTask[] {
   const tasks: BoardTask[] = [];
   for (const row of rows) {
     if (!taskRowKey(row).startsWith("t:")) continue;
@@ -860,21 +949,11 @@ function taskListFromRows(filePath: string, collection: SqliteStateCollection<Ta
     }
     tasks.push(task);
   }
-  const byProject = new Map<string, BoardTask[]>();
-  const resolved = reconcileOpenFindings(tasks).map((task, index) => {
+  return reconcileOpenFindings(tasks).map((task, index) => {
     if (task !== tasks[index]) persistedRows.set(task, persistedRows.get(tasks[index]!));
     if (!Object.isFrozen(task)) Object.assign(task, { revision: `task-legacy:${taskFingerprint(task)}` });
-    const project = byProject.get(task.project);
-    if (project) project.push(task); else byProject.set(task.project, [task]);
     return deepFreeze(task);
   });
-  Object.freeze(resolved);
-  const projects = canonicalProjectKeys(resolved.map(task => task.project));
-  const snapshot = { aliases, tasks: resolved, projects, byProject };
-  listSnapshots.set(rows, snapshot);
-  rememberTaskList(collection, snapshot, identity, revision);
-  replaceProjectKeySource(`tasks:${filePath}`, projects);
-  return resolved;
 }
 
 /** The persisted body: optional sections stay omitted while empty so an

@@ -49,7 +49,7 @@ const LIVENESS_STALL_AFTER_MS = 30 * 60_000;
 const LIVENESS_ROWS = 20;
 
 export interface StuckLaneTriagePorts {
-  sources: Pick<SeatTickSources, "now" | "pipelines" | "tasks" | "liveness">;
+  sources: Pick<SeatTickSources, "now" | "pipelines" | "tasks" | "allTasks" | "liveness">;
   /** Runs Git in `cwd` and answers its output; throws when it fails. */
   git?: (args: string[], cwd: string, timeoutMs: number) => Promise<string>;
   exists?: (directory: string) => boolean;
@@ -367,12 +367,13 @@ export async function triageStuckLanes(project: string, input: StuckLaneTriagePo
   const lanes = ports.sources.pipelines().filter(lane => canonicalOrchestratorProject(lane.project) === project);
   /* What the board holds against these lanes, as it reads at this moment. */
   const board = (rows: readonly Pipeline[], at: number) => {
-    const tasks = ports.sources.tasks().filter(task => canonicalOrchestratorProject(task.project) === project);
+    const every = (ports.sources.allTasks ?? ports.sources.tasks)();
+    const tasks = every.filter(task => canonicalOrchestratorProject(task.project) === project);
     /* The routes are stamped on copies: the stored records keep none. */
     const routed = rows.filter(isStoppedLane).map(lane => ({ ...lane }));
     if (routed.length) {
       const decisions = seatDecisionNotices(project);
-      overlayAttentionRoutes([], routed, waitingRoundIds(withPrototypeReviewSummaries(ports.sources.tasks(), undefined, at), decisions), at / 1000);
+      overlayAttentionRoutes([], routed, waitingRoundIds(withPrototypeReviewSummaries(every, undefined, at), decisions), at / 1000);
     }
     return {
       tasks,

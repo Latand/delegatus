@@ -152,6 +152,9 @@ export function seatMayInheritInstruction(line: SeatTickInstructionLine, project
       || author.seatEpoch === writer.seatEpoch && author.conversationId === writer.conversationId);
 }
 
+/** Every word of a line that could name a lane, a task or a pull request. */
+export function seatTickInstructionReferences(text: string): string[] { return text.match(/#\d+|\b[\w-]+\b/g) ?? []; }
+
 export function seatTickInstructionReview(lines: readonly SeatTickInstructionLine[], context: {
   project: string; now: number; instructionsReviewedAt?: string | null;
   canonicalProject?: (project: string) => string;
@@ -163,7 +166,7 @@ export function seatTickInstructionReview(lines: readonly SeatTickInstructionLin
   lines.forEach((line, index) => {
     if (!seatMayInheritInstruction(line, context.project, context.canonicalProject, context.seat)) return;
     const at = Math.max(Date.parse(line.at ?? "") || 0, reviewed || 0);
-    const references = line.text.match(/#\d+|\b[\w-]+\b/g) ?? [];
+    const references = seatTickInstructionReferences(line.text);
     const finished = references.find(id => Date.parse(context.finished.get(id) ?? "") > at);
     if (finished) facts.push(`line ${index + 1} names ${finished}, completed ${context.finished.get(finished)}`);
     else if (!at || context.now - at > 3 * 24 * 60 * 60_000) facts.push(`line ${index + 1} (${!at ? "author/date unknown" : `${Math.floor((context.now - at) / 86_400_000)} days since review`})`);

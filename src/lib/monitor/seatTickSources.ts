@@ -3,7 +3,7 @@ import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
-import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
+import { seatTickInstructionLines, seatTickInstructionReferences, seatTickInstructionReview } from "./seatTickInstructions";
 import type { SeatOrderPorts } from "./seatTickOrders";
 import { readOrdersInForce } from "@/lib/decisions/orderReads";
 import { compactionMark } from "@/lib/orchestrator/compactionScan";
@@ -73,7 +73,7 @@ import { readJsonCache } from "@/lib/state/durableJson";
 import { journaledDeliveries, pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
 import { refreshLifecycleJournal, type LifecycleDelivery } from "@/lib/lifecycle/projector";
 import { scopedReportId } from "@/lib/bridge/store";
-import { recordDeploySnapshots } from "@/lib/bridge/taskChanges";
+import { readDeploySnapshot, recordDeploySnapshots, type SnapshotTask } from "@/lib/bridge/taskChanges";
 import type { SeatTickReportLog } from "./seatTickReports";
 import { operatorLocale } from "@/lib/operator/settings";
 import { bridgeReportsEnabled } from "@/lib/projects/settings";
@@ -118,7 +118,8 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { scanRootEntries } from "@/lib/scanner/roots";
 import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import type { StructuredHostRetirementReport } from "@/lib/runtime/structuredHostRetirement";
-import { loadTasks, loadTasksForList, loadTasksForListAsync, overdueTasks, type OverdueBoardTask } from "@/lib/tasks/store";
+import { loadOpenTasksForList, loadOpenTasksForListAsync, loadTaskFacts, loadTasksByIds, loadTasksForList, overdueTasks, taskFactsOf, type OverdueBoardTask } from "@/lib/tasks/store";
+import { closedTaskLine, taskMovementLine, type MovementPurpose, type TaskFactsIndex } from "@/lib/tasks/closedTasks";
 import { telegramPostSignals } from "@/lib/prototypeReview/telegramPostSignals";
 import { loadSeatRounds } from "@/lib/prototypeReview/seatRounds";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -605,7 +606,17 @@ export interface SeatTickSources extends SeatOrderPorts {
       finished lane leaves behind outlives the lane's three days of residence. */
   archivedPipelines: () => readonly ListLane[];
   archivedPipelinesAsync?: () => Promise<readonly ListLane[]>;
+  /** The tasks that are not done. An adapter without `taskFacts` may hand over
+      its done tasks here too; the check reads them as closed. */
   tasks: () => readonly BoardTask[];
+  /** What the check asks of done tasks without loading them: their movement for
+      the fingerprints, and the ids it has to load. The same object while the
+      board stands still. */
+  taskFacts?: () => TaskFactsIndex;
+  tasksByIds?: (ids: ReadonlySet<string>) => readonly BoardTask[];
+  /** Every task, for a board maintenance run's brief and triage. No check
+      reads it. Absent: `tasks` already is the whole board. */
+  allTasks?: () => readonly BoardTask[];
   overdueTasks?: (project: string, now: number, shown: readonly string[], cursor: OverdueTaskCursor | null, known: readonly string[]) => readonly OverdueBoardTask[];
   registry: () => ReturnType<typeof agentRegistry>;
   /** The registry's own activity verdict — `agent_activity`'s answer, which is
@@ -852,7 +863,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     prepareMemoryProblems,
     prepareRead: () => preparing ??= withViewerOperation("seat-tick.prepare", () => performanceSpans.wait("seat-tick.prepare", async () => {
       await loadPipelinesForListAsync();
-      await loadTasksForListAsync();
+      await loadOpenTasksForListAsync();
       await prepareMemoryProblems();
     })).finally(() => { preparing = undefined; }),
     liveness: query => query.project ? withViewerOperation("seat-tick.liveness", () => performanceSpans.wait("seat-tick.liveness", async () => {
@@ -898,7 +909,10 @@ export function defaultSeatTickSources(): SeatTickSources {
     pipelines: () => deepFreeze(loadBoardPipelines()),
     archivedPipelines: () => loadArchivedPipelinesForList(),
     archivedPipelinesAsync: () => withViewerOperation("seat-tick.prepare", loadArchivedPipelinesForListAsync),
-    tasks: () => loadTasksForList(),
+    tasks: () => loadOpenTasksForList(),
+    taskFacts: () => loadTaskFacts(),
+    tasksByIds: ids => loadTasksByIds(ids),
+    allTasks: () => loadTasksForList(),
     overdueTasks: (project, now, shown, cursor, known) => overdueTasks(project, now, undefined, shown, cursor, known),
     lifecycleJournal: readLifecycleJournal,
     seatDeployments: (conversationId) => seatDeploymentsFor(conversationId),
@@ -962,7 +976,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     },
     recordDeploySnapshots: (project) => {
       if (!viewerOwnProjectKeys().includes(project)) return;
-      snapshotSettledDeploys(project, ledgerDeployments(DEPLOY_SNAPSHOT_WINDOW), loadTasks);
+      snapshotSettledDeploys(project, ledgerDeployments(DEPLOY_SNAPSHOT_WINDOW), () => boardStatuses(project));
     },
   };
 }
@@ -978,10 +992,10 @@ export function defaultSeatTickSources(): SeatTickSources {
 export function snapshotSettledDeploys(
   project: string,
   read: ReturnType<typeof ledgerDeployments>,
-  tasks: () => readonly BoardTask[],
+  tasks: () => readonly SnapshotTask[],
 ): number {
   if (read.state !== "ok") return 0;
-  const terminal = read.value.filter((deployment) => deployment.terminal);
+  const terminal = read.value.filter((deployment) => deployment.terminal && !readDeploySnapshot(project, deployment.deploymentId));
   if (terminal.length === 0) return 0;
   return recordDeploySnapshots(project, terminal.map((deployment) => ({
     deploymentId: deployment.deploymentId,
@@ -990,6 +1004,13 @@ export function snapshotSettledDeploys(
     terminal: deployment.terminal,
     updatedAt: deployment.updatedAt,
   })), tasks());
+}
+
+/** Every task of the project as a snapshot records it, in stored order. Open and
+    closed tasks come from one read of the index: a snapshot is kept for good,
+    so a card that closes meanwhile may not fall between two. */
+export function boardStatuses(project: string): SnapshotTask[] {
+  return loadTaskFacts().inProject(project).map(task => ({ id: task.id, project, status: task.status as BoardTask["status"], board: task.shown ? "shown" : "hidden" }));
 }
 
 /** Terminal deployments each pass looks at for a missing snapshot (§3.8). */
@@ -1735,13 +1756,40 @@ export function readRetirementJournalWindow(filename: string, sinceMs: number): 
   return { covered: false, sweeps };
 }
 
+/** The tasks that are not done and the facts about those that are, of one
+    revision: a card that closes or reopens between two reads is in neither. */
+function readBoard(sources: SeatTickSources): { tasks: readonly BoardTask[]; facts: TaskFactsIndex } {
+  for (let attempt = 0; ; attempt++) {
+    const facts = sources.taskFacts?.(), tasks = sources.tasks();
+    if (!facts) return { tasks, facts: taskFactsOf(tasks) };
+    // Under continuous writes the last reads stand, as any check's reads do.
+    if (attempt >= 2 || sources.taskFacts!() === facts) return { tasks, facts };
+  }
+}
+function loadNamedTasks(sources: SeatTickSources, ids: ReadonlySet<string>, tasks: readonly BoardTask[]): readonly BoardTask[] {
+  if (!ids.size) return [];
+  return sources.tasksByIds?.(ids) ?? tasks.filter(task => ids.has(task.id));
+}
+
+/** The open tasks, and the closed ones whose prototype rounds may still owe a
+    delivery, in stored order: an answer the operator gave outlives its card. */
+function tasksWithRounds(sources: SeatTickSources): readonly BoardTask[] {
+  const { tasks, facts } = readBoard(sources);
+  const open = tasks.filter(task => task.status !== "done");
+  const held = new Set(open.map(task => task.id));
+  const ids = new Set(facts.unsettledRounds.map(task => task.id).filter(id => !held.has(id)));
+  if (!ids.size) return open;
+  return [...open.filter(task => task.prototypeReviews?.length), ...loadNamedTasks(sources, ids, tasks)]
+    .sort((left, right) => facts.order(left.id) - facts.order(right.id));
+}
+
 function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, latest: ReturnType<typeof latestLedgerDeployment>, shown: readonly string[] = [], projectKeys: readonly string[] = [project],
   telegramFailuresShown: readonly SeatTickTelegramFailureShown[] = []): SeatTickSignalInput[] {
   /* A Telegram failure a landed wake showed is not raised again, also not to
      a successor seat after rotation, and is recorded on its round. */
   const telegramDelivery = { landed: telegramFailuresShown, ...(seat?.conversationId ? { shown, versionOf: (signal: SeatTickSignalInput) => seatTickSignalVersion(signal, seat),
     recipient: { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch } } : {}) };
-  const found: SeatTickSignalInput[] = [...sendFailureSignals(seat?.conversationId), ...telegramPostSignals(project, sources.tasks(), loadSeatRounds(project), telegramDelivery), ...postMergeSeatSignals(sources.pipelines(), project, seatProjectResolver()), ...issueDeliverySeatSignals(sources.pipelines(), project, seatProjectResolver())];
+  const found: SeatTickSignalInput[] = [...sendFailureSignals(seat?.conversationId), ...telegramPostSignals(project, tasksWithRounds(sources), loadSeatRounds(project), telegramDelivery), ...postMergeSeatSignals(sources.pipelines(), project, seatProjectResolver()), ...issueDeliverySeatSignals(sources.pipelines(), project, seatProjectResolver())];
   if (seat) {
     try {
       const warning = curationNoAccountWarning(projectKeys);
@@ -1987,8 +2035,9 @@ function changeFingerprint(
   ownLanes: readonly SeatTickOwnLaneInput[],
   settledDeploys: readonly SeatTickDeployInput[] = [],
   settledMaintenance: readonly MaintenanceRun[] = [],
-  purpose: "guard" | "digest" = "guard",
+  purpose: MovementPurpose = "guard",
   pullRequestsObserved = true,
+  closed: ClosedMovement | null = null,
 ): string {
   /* A child's status and outcome instant decide two wake reasons (#1465), so
      they are in the half the guard reads: a child finishing, or a harvested one
@@ -1999,7 +2048,7 @@ function changeFingerprint(
     ...pipelines.map((pipeline) => `p:${pipeline.id}:${pipeline.state}:${pipeline.updatedAt ?? ""}:${JSON.stringify([pipeline.pausedBy, pipeline.pausedAt, pipeline.pauseGeneration, pipeline.pause, pipeline.pauseConditionMet])}${purpose === "digest" ? `:${JSON.stringify([pipeline.stageId, pipeline.stageState, pipeline.stageAttempt, pipeline.stageAttemptState])}` : ""}`),
     // Notes, details and report bookkeeping bump task timestamps. The guard
     // needs those instants for backlog eligibility; a digest needs state changes.
-    ...tasks.map((task) => `t:${task.id}:${task.status}:${task.owned}:${purpose === "guard" ? task.updatedAt ?? "" : ""}:${JSON.stringify([task.accepted, task.hold, purpose === "guard" ? task.waitingSince : null])}`),
+    ...tasks.map((task) => taskMovementLine(task, purpose)),
     ...children.map((child) => `c:${child.conversationId}:${child.outcomeId ?? ""}:${child.status}:${child.terminalAt ?? ""}`),
     /* The seat's own settled lanes decide a wake reason of their own (#1749),
        so the guard has to see them move: closing the lane out is the discharge,
@@ -2010,7 +2059,7 @@ function changeFingerprint(
        deploy settling behind the first is movement the guard has to see. */
     ...settledDeploys.map((deploy) => `d:${deploy.deploymentId}:${deploy.phase}`),
     ...settledMaintenance.map(run => `m:${run.runId}:${run.state}`),
-  ].sort();
+  ];
   /* The set of unmerged pull requests, for the same reason the card's movement
      instant is in the half above: it decides a wake reason, so a guard keyed on
      less than it would hold the reason suppressed while a SECOND pull request
@@ -2022,19 +2071,34 @@ function changeFingerprint(
      unreadable source says `unread` here and the guard declines to conclude
      anything from this half at all. */
   const open = pullRequests.map((pullRequest) => `pr:${pullRequest.number}:${pullRequest.pipelineId}`).sort();
-  return `${purpose === "digest" ? "digest-v1:" : ""}${digest(board)}.${pullRequestsUnavailable || (purpose === "digest" && !pullRequestsObserved) ? FINGERPRINT_UNREAD : digest(open)}`;
+  return `${purpose === "digest" ? "digest-v1:" : ""}${digest(closed ? closed.woven(purpose, board) : board.sort())}.${pullRequestsUnavailable || (purpose === "digest" && !pullRequestsObserved) ? FINGERPRINT_UNREAD : digest(open)}`;
+}
+
+/** The project's closed work cards in a fingerprint. They decide no reason, and
+    a seat still hears that one moved: it was edited, or a lane took it up. */
+interface ClosedMovement { rows: number; woven(purpose: MovementPurpose, lines: readonly string[]): string[] }
+
+/** Closed cards kept as they stand, except the few this check reads another
+    way: one a lane links has an owner, and one the open list still holds is
+    told there. Work follows the lanes and the open tasks, not the history. */
+function closedMovement(facts: TaskFactsIndex, project: string, open: readonly SeatTickTaskInput[], lanes: readonly Pipeline[], openTasks: ReadonlySet<string>): ClosedMovement {
+  const work = (id: string) => { const fact = facts.closed(project, id); return fact && !fact.monitorRef ? [fact] : []; };
+  const held = open.flatMap(task => work(task.id)), heldIds = new Set(held.map(fact => fact.id));
+  const linked = [...linkedTaskIds(lanes)].flatMap(work).filter(fact => !heldIds.has(fact.id) && (fact.chosen ? openTasks.has(fact.id) : !fact.assigned));
+  return { rows: held.length + linked.length, woven: (purpose, lines) => facts.closedLines(project, purpose).woven(
+    [...lines, ...linked.map(fact => closedTaskLine(fact, purpose, true))], [...held, ...linked].map(fact => closedTaskLine(fact, purpose))) };
 }
 
 function seatTickFingerprint(
   pipelines: readonly SeatTickPipelineInput[], tasks: readonly SeatTickTaskInput[], children: readonly SeatTickChildInput[],
   pullRequests: readonly SeatTickPullRequestInput[], pullRequestsUnavailable: SeatTickPullRequestGap | null,
   ownLanes: readonly SeatTickOwnLaneInput[], settledDeploys: readonly SeatTickDeployInput[],
-  settledMaintenance: readonly MaintenanceRun[],
+  settledMaintenance: readonly MaintenanceRun[], closed: ClosedMovement | null,
 ): string {
-  const rows = pipelines.length + tasks.length + children.length + pullRequests.length + ownLanes.length
+  const rows = pipelines.length + tasks.length + (closed?.rows ?? 0) + children.length + pullRequests.length + ownLanes.length
     + settledDeploys.length + settledMaintenance.length;
   return performanceSpans.sync("seat-tick.project", () => changeFingerprint(pipelines, tasks, children,
-    pullRequests, pullRequestsUnavailable, ownLanes, settledDeploys, settledMaintenance), rows);
+    pullRequests, pullRequestsUnavailable, ownLanes, settledDeploys, settledMaintenance, "guard", true, closed), rows);
 }
 
 function digest(parts: readonly string[]): string {
@@ -3088,13 +3152,14 @@ function stageAttemptIdentity(lane: Pipeline): string | null {
  */
 export function refreshSeatTickInput(input: SeatTickCheckInput, sources: SeatTickSources): SeatTickCheckInput {
   const hotLanes = sources.pipelines();
-  const sourceTasks = sources.tasks();
+  const { tasks: sourceTasks, facts } = readBoard(sources);
   const now = sources.now();
   const settings = effectiveSeatTickSettings(sources.settings(input.project), now, SEAT_TICK_WAKE_INTERVAL_MS);
   const announcedKey = announcedLaneKey(input.state, seatTickCatchUp({ ...input, now, settings })?.key ?? null);
   const cache = seatTickRefreshCache.get(input);
   if (cache && Object.isFrozen(hotLanes) && Object.isFrozen(sourceTasks)
     && cache.pipelinesSource === hotLanes && cache.tasksSource === sourceTasks
+    && (!sources.taskFacts || cache.taskFacts === facts)
     && cache.project === input.project && cache.seatKey === seatInputKey(input.seat)
     && cache.announcedKey === announcedKey
     && cache.aliasesKey === `${projectRowsAliasKey(hotLanes)}\0${projectRowsAliasKey(sourceTasks)}`
@@ -3121,7 +3186,7 @@ export function refreshSeatTickInput(input: SeatTickCheckInput, sources: SeatTic
     ...stoppedLane(lane, pauses.get(lane.id)?.pausedBy),
   }));
   const sourceById = performanceSpans.sync("seat-tick.project", () => new Map(projectRows(sourceTasks, input.project).map(task => [task.id, task] as const)), sourceTasks.length);
-  const board = performanceSpans.sync("seat-tick.project", () => seatTaskPipelineIds(projectRows(sourceTasks, input.project).filter(task => !taskMonitorRef(task)), hotLanes));
+  const board = performanceSpans.sync("seat-tick.project", () => seatTaskPipelineIds(projectRows(sourceTasks, input.project).filter(task => task.status !== "done" && !taskMonitorRef(task)), hotLanes));
   const taskEvidence = performanceSpans.sync("seat-tick.project", () => board.map(task => taskEvidenceFor(sourceById.get(task.id) ?? task, task.pipelineIds)), board.length);
   const linked = board.some((task) => task.machine) ? linkedContext() : null;
   const tasks: SeatTickTaskInput[] = board.map((task, index) => ({
@@ -3134,20 +3199,21 @@ export function refreshSeatTickInput(input: SeatTickCheckInput, sources: SeatTic
   const ownLanes = performanceSpans.sync("seat-tick.project", () => ownSettledLanes(
     input.project, input.seat, input.state.announcedLanes ?? [], projectRows(hotLanes, input.project), !!seatTickCatchUp({ ...input, now, settings })), hotLanes.length);
   const openIds = openSeatPipelineIds(hotLanes);
+  const closed = closedMovement(facts, input.project, tasks, hotLanes, openTasks);
   const refreshed: SeatTickCheckInput = {
     ...input, now, pipelines, tasks, ownLanes,
-    instructionReview: instructionReviewFor(input.project, now, settings, hotLanes, sourceTasks, input.seat),
+    instructionReview: instructionReviewFor(input.project, now, settings, hotLanes, sourceTasks, facts, sources, input.seat),
     overdueTasks: overdueTaskInputs(sources, input.project, now, openTasks, input.state.itemsShown ?? [], sourceTasks),
     ...(sources.memoryProblems ? { signals: [...input.signals.filter(signal => !signal.id.startsWith("memory-problem:")), ...sources.memoryProblems(input.project, input.state.itemsShown ?? [], input.seat?.conversationId ? input.seat : null)] } : {}),
     events: input.events.map((event) => ({ ...event, pipelineTerminal: event.pipelineId !== null && !openIds.has(event.pipelineId) })),
     settings,
     changeFingerprint: seatTickFingerprint(pipelines, tasks, input.children, input.pullRequests, input.pullRequestsUnavailable, ownLanes,
-      input.settledDeploys ?? [], input.settledMaintenance ?? []),
-    digestFingerprint: changeFingerprint(pipelines, tasks, input.children, input.pullRequests, input.pullRequestsUnavailable, ownLanes, input.settledDeploys, input.settledMaintenance, "digest", input.pullRequestsObserved !== false),
+      input.settledDeploys ?? [], input.settledMaintenance ?? [], closed),
+    digestFingerprint: changeFingerprint(pipelines, tasks, input.children, input.pullRequests, input.pullRequestsUnavailable, ownLanes, input.settledDeploys, input.settledMaintenance, "digest", input.pullRequestsObserved !== false, closed),
   };
   if (Object.isFrozen(hotLanes) && Object.isFrozen(sourceTasks)) {
     seatTickRefreshCache.set(refreshed, {
-      pipelinesSource: hotLanes, tasksSource: sourceTasks, project: input.project,
+      pipelinesSource: hotLanes, tasksSource: sourceTasks, taskFacts: facts, closed, project: input.project,
       seatKey: seatInputKey(input.seat), announcedKey,
       aliasesKey: `${projectRowsAliasKey(hotLanes)}\0${projectRowsAliasKey(sourceTasks)}`, pipelines, tasks, ownLanes,
       linkedKey: linked ? JSON.stringify(linked) : null,
@@ -3164,6 +3230,8 @@ export function refreshSeatTickInput(input: SeatTickCheckInput, sources: SeatTic
 type SeatTickRefreshCache = {
   pipelinesSource: readonly Pipeline[];
   tasksSource: readonly BoardTask[];
+  taskFacts: TaskFactsIndex;
+  closed: ClosedMovement;
   project: string;
   seatKey: string;
   announcedKey: string;
@@ -3232,10 +3300,10 @@ function reuseSeatTickProjection(input: SeatTickCheckInput, sources: SeatTickSou
     && input.settledDeploys === cache.settledDeploys && input.settledMaintenance === cache.settledMaintenance;
   const refreshed: SeatTickCheckInput = {
     ...input, now, pipelines, tasks: cache.tasks, ownLanes: cache.ownLanes, events: linked, signals, settings,
-    instructionReview: instructionReviewFor(input.project, now, settings, cache.pipelinesSource, cache.tasksSource, input.seat),
+    instructionReview: instructionReviewFor(input.project, now, settings, cache.pipelinesSource, cache.tasksSource, cache.taskFacts, sources, input.seat),
     overdueTasks: overdueTaskInputs(sources, input.project, now, cache.openTasks, input.state.itemsShown ?? [], cache.tasksSource),
     changeFingerprint: fingerprintStable ? cache.fingerprint : seatTickFingerprint(pipelines, cache.tasks, input.children,
-      input.pullRequests, input.pullRequestsUnavailable, cache.ownLanes, input.settledDeploys ?? [], input.settledMaintenance ?? []),
+      input.pullRequests, input.pullRequestsUnavailable, cache.ownLanes, input.settledDeploys ?? [], input.settledMaintenance ?? [], cache.closed),
   };
   seatTickRefreshCache.set(refreshed, { ...cache, pipelines, children: input.children, pullRequests: input.pullRequests,
     pullRequestsUnavailable: input.pullRequestsUnavailable, settledDeploys: input.settledDeploys,
@@ -3255,12 +3323,12 @@ async function refreshSeatTickInputCooperatively(
   return withViewerOperation("seat-tick.check", async () => {
     // Observe queued publications even when every prepared row is a cache hit.
     await yieldToRuntime();
-    let pipelines = sources.pipelines(), tasks = sources.tasks();
+    let pipelines = sources.pipelines(), { tasks, facts } = readBoard(sources);
     /* Even a projection cache hit crosses preparation once so durable alias
        changes invalidate its in-memory grouping before the rows are reused. */
     for (let attempt = 0; ; attempt++) {
       pipelines = sources.pipelines();
-      tasks = sources.tasks();
+      ({ tasks, facts } = readBoard(sources));
       await performanceSpans.wait("seat-tick.project", () => prepareSeatTickProjection(sources, input.project, pipelines, tasks));
       // Prefer the replacement, but bound preparation under continuous churn.
       // The captured rows already have their metadata prepared; projecting
@@ -3272,6 +3340,7 @@ async function refreshSeatTickInputCooperatively(
     const preparedSources = Object.create(sources) as SeatTickSources;
     preparedSources.pipelines = () => pipelines;
     preparedSources.tasks = () => tasks;
+    if (sources.taskFacts) preparedSources.taskFacts = () => facts;
     return performanceSpans.sync("seat-tick.project", () => refreshSeatTickInput(input, preparedSources));
   });
 }
@@ -3409,6 +3478,11 @@ function seatTaskPipelineIds(tasks: readonly BoardTask[], pipelines: readonly Pi
   const linked = new Map<string, Pipeline>();
   for (const task of tasks) for (const lane of held.taskLanes.get(task.id) ?? []) linked.set(lane.id, lane);
   return projectTaskPipelineIds(tasks, [...linked.values()].sort((left, right) => held.order.get(left)! - held.order.get(right)!));
+}
+/** Every task a lane of any project or state names, which is what owns it. */
+function linkedTaskIds(pipelines: readonly Pipeline[]): Iterable<string> {
+  const held = Object.isFrozen(pipelines) ? projectRowsCache.get(pipelines) : undefined;
+  return held?.complete ? held.taskLanes.keys() : new Set(pipelines.flatMap(lane => lane.taskIds));
 }
 function openSeatPipelineIds(pipelines: readonly Pipeline[]): Set<string> {
   const held = Object.isFrozen(pipelines) ? projectRowsCache.get(pipelines) : undefined;
@@ -3626,14 +3700,15 @@ export async function gatherSeatTickDeployInput(project: string, state: SeatTick
     pipelines.push({ id: lane.id, title: evidence.title, state: evidence.state, updatedAt: lane.pausedAt ?? lane.createdAt,
       stageActivity: null, stageId: lane.cursor?.stageId ?? null, ...pauses.get(lane.id) });
   }, { batchSize: 4, timeBudgetMs: 8 });
+  const board = readBoard(sources);
   return { project, now: sources.now(), seat, state, policy, settings,
     pipelines, tasks: [], events: [], children: [], childrenUnavailable: null,
     workerAsksObserved, ...(workerAsks ? { workerAsks } : {}),
     ...(pauseWaitingTasks ? { pauseWaitingTasks } : {}), ...(decisionForms ? { decisionForms } : {}),
-    instructionReview: instructionReviewFor(project, sources.now(), settings, sources.pipelines(), sources.tasks(), seat),
+    instructionReview: instructionReviewFor(project, sources.now(), settings, sources.pipelines(), board.tasks, board.facts, sources, seat),
     ownLanes: [], pullRequests: [], pullRequestsUnavailable: null, pullRequestsObserved: false,
     signals: [], settledDeploys, deploySettlementWakeDue: true, ...(observedReports ? { reports: observedReports } : {}),
-    changeFingerprint: seatTickFingerprint(pipelines, [], [], [], null, [], settledDeploys, []),
+    changeFingerprint: seatTickFingerprint(pipelines, [], [], [], null, [], settledDeploys, [], null),
     digestFingerprint: state.checkFingerprint ?? undefined,
   };
 }
@@ -3674,7 +3749,7 @@ async function gatherSeatTickInputWork(
   const catchUp = !!seatTickCatchUp({ state, now, settings, seat });
   canonicalProject = seatProjectResolver();
   const hotLanes = performanceSpans.sync("seat-tick.project", sources.pipelines);
-  const hotTasks = sources.tasks();
+  const { tasks: hotTasks, facts } = readBoard(sources);
   await prepareSeatTickProjection(sources, canonical, hotLanes, hotTasks);
   const { lanes: openLanes, tasks: openTasks } = performanceSpans.sync("seat-tick.project",
     () => openTickLanes(projectRows(hotLanes, canonical), canonical, canonicalProject), hotLanes.length);
@@ -3704,7 +3779,7 @@ async function gatherSeatTickInputWork(
      means the same thing here as it does on the card. */
   canonicalProject = seatProjectResolver();
   const sourceById = performanceSpans.sync("seat-tick.project", () => new Map(projectRows(hotTasks, canonical).map(task => [task.id, task] as const)), hotTasks.length);
-  const board = performanceSpans.sync("seat-tick.project", () => seatTaskPipelineIds(projectRows(hotTasks, canonical).filter(task => !taskMonitorRef(task)), hotLanes));
+  const board = performanceSpans.sync("seat-tick.project", () => seatTaskPipelineIds(projectRows(hotTasks, canonical).filter(task => task.status !== "done" && !taskMonitorRef(task)), hotLanes));
   const taskEvidence = performanceSpans.sync("seat-tick.project", () => board.map(task => taskEvidenceFor(sourceById.get(task.id) ?? task, task.pipelineIds)), board.length);
   const linked = board.some((task) => task.machine) ? linkedContext() : null;
   const tasks: SeatTickTaskInput[] = board.map((task, index) => ({
@@ -3833,6 +3908,7 @@ async function gatherSeatTickInputWork(
     if (settings.release?.enabled && release.blocked && now - release.blocked.since >= 24 * 3_600_000) releaseAlerts.push({ kind: "release-blocked", id: `release-blocked:${release.blocked.episode}`, label: `A due release has waited 24 hours: ${release.observation?.reason ?? "unreadable blocker"}. Read seat_tick_settings release status.` });
   } catch { /* The release controller journals store failures; other seat work still wakes. */ }
 
+  const closed = closedMovement(facts, canonical, tasks, hotLanes, openTasks);
   const gathered: SeatTickCheckInput = {
     project: canonical,
     now,
@@ -3846,7 +3922,7 @@ async function gatherSeatTickInputWork(
     pipelines,
     tasks,
     overdueTasks: overdueTaskInputs(sources, canonical, now, openTasks, state.itemsShown ?? [], hotTasks),
-    instructionReview: instructionReviewFor(canonical, now, settings, hotLanes, hotTasks, seat),
+    instructionReview: instructionReviewFor(canonical, now, settings, hotLanes, hotTasks, facts, sources, seat),
     workerAsksObserved,
     ...(decisionForms ? { decisionForms } : {}),
     ...(pauseWaitingTasks ? { pauseWaitingTasks } : {}),
@@ -3864,8 +3940,8 @@ async function gatherSeatTickInputWork(
     children,
     childrenUnavailable,
     childrenCatchUpPending,
-    changeFingerprint: seatTickFingerprint(pipelines, tasks, children, pullRequests, pullRequestsUnavailable, ownLanes, settledDeploys, settledMaintenance),
-    digestFingerprint: changeFingerprint(pipelines, tasks, children, pullRequests, pullRequestsUnavailable, ownLanes, settledDeploys, settledMaintenance, "digest", pullRequestsObserved),
+    changeFingerprint: seatTickFingerprint(pipelines, tasks, children, pullRequests, pullRequestsUnavailable, ownLanes, settledDeploys, settledMaintenance, closed),
+    digestFingerprint: changeFingerprint(pipelines, tasks, children, pullRequests, pullRequestsUnavailable, ownLanes, settledDeploys, settledMaintenance, "digest", pullRequestsObserved, closed),
     /* The sealed cursor travels on the state the decision carries forward, so a
        check of any verdict — a skip included, which remembers nothing else —
        persists where the journal stood when the tick first saw this project.
@@ -3884,7 +3960,7 @@ async function gatherSeatTickInputWork(
   if (Object.isFrozen(hotLanes) && Object.isFrozen(hotTasks)
     && samePipelineSource(sources.pipelines(), hotLanes) && sameTaskSource(sources.tasks(), hotTasks)) {
     seatTickRefreshCache.set(gathered, {
-      pipelinesSource: hotLanes, tasksSource: hotTasks, project: canonical,
+      pipelinesSource: hotLanes, tasksSource: hotTasks, taskFacts: facts, closed, project: canonical,
       seatKey: seatInputKey(seat),
       announcedKey: announcedLaneKey(gathered.state, seatTickCatchUp(gathered)?.key ?? null),
       aliasesKey: `${projectRowsAliasKey(hotLanes)}\0${projectRowsAliasKey(hotTasks)}`, pipelines, tasks, ownLanes,
@@ -3900,7 +3976,7 @@ async function gatherSeatTickInputWork(
   return gathered;
 }
 
-function instructionReviewFor(project: string, now: number, settings: ReturnType<typeof effectiveSeatTickSettings>, lanes: readonly Pipeline[], tasks: readonly BoardTask[], seat: SeatTickCheckInput["seat"]): string | undefined {
+function instructionReviewFor(project: string, now: number, settings: ReturnType<typeof effectiveSeatTickSettings>, lanes: readonly Pipeline[], tasks: readonly BoardTask[], facts: TaskFactsIndex, sources: SeatTickSources, seat: SeatTickCheckInput["seat"]): string | undefined {
   if (!settings.reason) return undefined;
   const finished = new Map<string, string>();
   for (const lane of projectRows(lanes, project)) {
@@ -3915,6 +3991,10 @@ function instructionReviewFor(project: string, now: number, settings: ReturnType
       if (number) finished.set(`#${number}`, lane.merge.updatedAt);
     }
   }
-  for (const task of projectRows(tasks, project)) if (task.status === "done") finished.set(task.id, task.doneAt ?? task.updatedAt);
-  return seatTickInstructionReview(seatTickInstructionLines(settings), { project, now, instructionsReviewedAt: settings.instructionsReviewedAt, ...(seat ? { seat } : {}), finished, canonicalProject: seatProjectResolver() });
+  const lines = seatTickInstructionLines(settings);
+  // Only a closed task a line names can be reported, so only those are loaded.
+  const named = new Set(lines.flatMap(line => seatTickInstructionReferences(line.text)));
+  const ids = new Set([...named].filter(id => facts.closed(project, id)));
+  for (const task of loadNamedTasks(sources, ids, tasks)) if (task.status === "done") finished.set(task.id, task.doneAt ?? task.updatedAt);
+  return seatTickInstructionReview(lines, { project, now, instructionsReviewedAt: settings.instructionsReviewedAt, ...(seat ? { seat } : {}), finished, canonicalProject: seatProjectResolver() });
 }
