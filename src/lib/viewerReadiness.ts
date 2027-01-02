@@ -1,6 +1,20 @@
+import { bootEn } from "./i18n/boot";
+
 // Instrumentation and the route can load in separate Next bundle realms.
-const viewer = process as typeof process & { __llvReadyRevision?: string };
+const viewer = process as typeof process & { __llvReadyRevision?: string; __llvWorkerFailed?: boolean };
 declare const __DELEGATUS_BUILD_REVISION__: string;
+
+const workerFailure = bootEn["load.workerFailure"];
+
+export function viewerWorkerFailed(): boolean {
+  return viewer.__llvWorkerFailed === true;
+}
+
+export function markViewerWorkerFailed(): void {
+  viewer.__llvWorkerFailed = true;
+  delete viewer.__llvReadyRevision;
+  console.error(workerFailure);
+}
 
 export function markViewerHttpReady(buildRevision: string | null =
   typeof __DELEGATUS_BUILD_REVISION__ === "string" ? __DELEGATUS_BUILD_REVISION__ : null): void {
@@ -54,6 +68,10 @@ export function viewerReadinessResponse(request: Request): Response {
   const headers = new Headers({ "cache-control": "no-store" });
   if (expected.length !== 1 || !/^[a-f0-9]{40}$/.test(expected[0])) {
     return new Response(null, { status: 400, headers });
+  }
+  if (viewerWorkerFailed()) {
+    headers.set("x-delegatus-startup-failure", "mcp-worker");
+    return new Response(workerFailure, { status: 503, headers });
   }
   const revision = viewer.__llvReadyRevision;
   if (!revision) return new Response(null, { status: 503, headers });

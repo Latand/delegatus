@@ -74,3 +74,30 @@ test("registry errors and oversized metadata refuse before signature verificatio
     expect(await fs.readdir(f.directory)).toEqual([]);
   }
 });
+
+test("the archive limit counts streamed bytes and removes partial downloads", async () => {
+  const f = await fixture();
+  const chunk = new Uint8Array(1024 * 1024);
+  let emitted = 0;
+  const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) =>
+    String(input).endsWith(".tgz") ? new Response(new ReadableStream({
+      pull(controller) {
+        controller.enqueue(++emitted <= 256 ? chunk : chunk.subarray(0, 1));
+        if (emitted === 257) controller.close();
+      },
+    })) : f.fetcher(input, init)) as unknown as typeof fetch;
+  await expect(verifiedPackageArchive(f.version, f.target, f.directory, fetcher, async () => {}))
+    .rejects.toThrow("npm archive exceeds the 256 MiB limit");
+  expect(emitted).toBe(257);
+  expect(await fs.readdir(f.directory)).toEqual([]);
+});
+
+test("Bun alone reports the missing verifier before contacting the registry", async () => {
+  const f = await fixture();
+  const previous = process.env.PATH;
+  try {
+    process.env.PATH = f.directory;
+    const fetcher = (async () => { throw new Error("unexpected download"); }) as unknown as typeof fetch;
+    await expect(verifiedPackageArchive(f.version, f.target, f.directory, fetcher)).rejects.toThrow("needs Node.js");
+  } finally { process.env.PATH = previous; }
+});

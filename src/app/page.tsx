@@ -1,4 +1,6 @@
-import { ViewerStart } from "@/components/ViewerStart";
+import { connection } from "next/server";
+import { viewerWorkerFailed } from "@/lib/viewerReadiness";
+import { ViewerStart, WorkerFailure } from "@/components/ViewerStart";
 
 /**
  * Nothing sensitive may appear here.
@@ -15,6 +17,8 @@ import { ViewerStart } from "@/components/ViewerStart";
  * server, never logged with the request, and never appear in any response body — so
  * there is nothing here for a local process to fetch and replay.
  */
-export default function Home() {
+export default async function Home() {
+  await connection();
+  if (viewerWorkerFailed()) return <WorkerFailure />;
   return <ViewerStart />;
 }

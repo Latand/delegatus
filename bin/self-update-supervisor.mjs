@@ -407,6 +407,8 @@ function readinessError(error) {
 
 /** @typedef {{ phase: "files" | "page" | "chunk", status: "running" | "ready" | "failed", elapsedMs?: number, detail?: string | null, httpStatus?: number, error?: string, endpoint?: string }} ReadinessPhase */
 
+export const MCP_WORKER_FAILURE = "The MCP task worker could not start. Reinstall Delegatus.";
+
 const READY_ROUTE = "/api/ready";
 const LEGACY_READY_ROUTE = "/api/files";
 const readinessSleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -446,7 +448,11 @@ function probeViewer(port, endpoint, revision, timeoutMs, headers, signal) {
     const suffix = endpoint === READY_ROUTE ? `?revision=${encodeURIComponent(revision ?? "")}` : "";
     const request = httpGet(`http://127.0.0.1:${port}${endpoint}${suffix}`, { headers, signal }, response => {
       response.resume();
-      resolve({ httpStatus: response.statusCode, revision: response.headers["x-delegatus-viewer-revision"] });
+      resolve({
+        httpStatus: response.statusCode,
+        revision: response.headers["x-delegatus-viewer-revision"],
+        startupFailure: response.headers["x-delegatus-startup-failure"],
+      });
     });
     request.on("error", error => resolve({ error: readinessError(error) }));
     const timer = setTimeout(() => {
@@ -511,6 +517,10 @@ export async function waitForViewerReadiness(port, {
           : (httpStatus >= 200 && httpStatus < 400) || (accessKeyUnsendable && accessRefused));
         onPhase({ phase: "files", status: ready ? "ready" : "failed", endpoint, httpStatus, error, elapsedMs: now() - started,
           detail: error ?? (ready ? null : "http-status") });
+        // Only the explicit terminal signal ends startup. Never echo probe text.
+        if (!error && endpoint === READY_ROUTE && httpStatus === 503 && result.startupFailure === "mcp-worker") {
+          throw new Error(MCP_WORKER_FAILURE);
+        }
         // A legacy build's perimeter can deny the unknown route before Next
         // returns 404. Both statuses still require legacy eligibility.
         if (endpoint === READY_ROUTE && allowLegacyFallback && (httpStatus === 404 || accessRefused)) {

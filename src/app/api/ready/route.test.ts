@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { markViewerHttpReady } from "@/lib/viewerReadiness";
+import { markViewerHttpReady, markViewerWorkerFailed } from "@/lib/viewerReadiness";
 import { GET } from "./route";
 
 test("only a matching full revision can pass after essential startup", () => {
@@ -32,5 +32,23 @@ test("only a matching full revision can pass after essential startup", () => {
     delete process.env.LLV_DIAGNOSTIC_REVISION;
     if (previousReady === undefined) delete viewer.__llvReadyRevision;
     else viewer.__llvReadyRevision = previousReady;
+  }
+});
+
+test("an MCP startup failure withdraws readiness and offers one repair", async () => {
+  const viewer = process as typeof process & { __llvReadyRevision?: string; __llvWorkerFailed?: boolean };
+  const previous = viewer.__llvReadyRevision;
+  const revision = "c".repeat(40);
+  try {
+    markViewerHttpReady(revision);
+    markViewerWorkerFailed();
+    const response = GET(new Request(`http://127.0.0.1/api/ready?revision=${revision}`));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-delegatus-startup-failure")).toBe("mcp-worker");
+    expect(response.headers.has("x-delegatus-viewer-revision")).toBe(false);
+    expect(await response.text()).toBe("The MCP task worker could not start. Reinstall Delegatus.");
+  } finally {
+    delete viewer.__llvWorkerFailed;
+    if (previous !== undefined) viewer.__llvReadyRevision = previous;
   }
 });
