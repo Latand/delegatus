@@ -1,4 +1,4 @@
-import { relayBinding } from "@/lib/monitor/legatusRelay";
+import { mainLegatusSeat, relayBinding } from "@/lib/monitor/legatusRelay";
 import { readSeatText } from "@/lib/orchestrator/seatText";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
@@ -69,8 +69,9 @@ import { namedProjectDirectory, projectsNamed, resolveNamedProject, ProjectNameR
 import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
-import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
-import { hasRequesterRelayCustody, linkedOwnerRelayAllowed, liveOwnerRelayProject, liveOwnerRelayRequest, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
+import { liveOwnerHandoffTurn } from "@/lib/externalRelay/ownerRun";
+import { PROJECT_QUESTION_CODES, forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
+import { isLegatusHandoffKey, hasRequesterRelayCustody, linkedOwnerRelayAllowed, liveOwnerRelayProject, liveOwnerRelayRequest, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { isLinkedLegatusTarget, LEGATUS_REMOTE_SEAT_REFUSAL, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL, namesLegatus } from "@/lib/links/seatMessageContract";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
@@ -270,7 +271,8 @@ import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
 import { thermalPolicySection } from "@/lib/runtime/thermalPolicy";
 import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
-import { roleLaunchChoices, roleMappingRow, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
+import { askCliForModeOffer } from "@/lib/accounts/codexPersistent";
+import { roleLaunchChoices, roleLaunchModes, roleMappingRow, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
 import { listRoles, resolveSpawnRole } from "@/lib/roles/registry";
 import { spawnSizingRefusal } from "@/lib/roles/sizing";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
@@ -6275,6 +6277,7 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     if (args.expectedRevision !== undefined) throw new Error("expectedRevision applies to a write; send it with overrides");
     if (args.until !== undefined) throw new Error("until ends a project's row; send it with overrides and project");
     const detail = args.detail === true;
+    if (detail) await askCliForModeOffer(listCodexAccounts());
     const { own, counts } = workerContext();
     const stored = readWorkerLimits();
     const machine = effectiveWorkerLimit("");
@@ -6282,7 +6285,7 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     const named = text(args.project) ? await resolveOrchestratorToolProject(text(args.project), dependencies, false) : "";
     /* Without a project the roles are the machine's; the rows of the caller's own project are named beside them. */
     const ownRows = !named && project ? projectRowsAnswer(project) : null;
-    return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(named), { detail }), ...(ownRows ? { projectRows: ownRows } : {}), ...(detail ? { choices: roleLaunchChoices() } : {}), workerLimit: {
+    return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(named), { detail }), ...(ownRows ? { projectRows: ownRows } : {}), ...(detail ? { choices: roleLaunchChoices(), modes: roleLaunchModes(named || null) } : {}), workerLimit: {
       machine: { value: machine.machine, source: stored.machine ? "machine" : "default", changedAt: stored.machine?.changedAt ?? null, changedBy: stored.machine?.changedBy ?? null },
       here: project ? { project, value: projectWorkerLimit(project, stored)?.value ?? null, effective: effectiveWorkerLimit(project).value, source: effectiveWorkerLimit(project).source, running: counts.byProject.get(project) ?? 0 } : null,
       runningMachine: counts.machine, bounds: [1, 64],
@@ -6311,19 +6314,20 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
   if (expectedRevision !== undefined && (typeof expectedRevision !== "string" || !expectedRevision.trim() || expectedRevision.length > 128)) {
     throw new Error("expectedRevision must be a non-empty revision string");
   }
+  if (args.project !== undefined && !text(args.project)) throw new Error("project must be non-empty");
+  await askCliForModeOffer(listCodexAccounts());
   const patch = parseRoleMappingPatch(args.overrides);
   if (typeof patch === "string") throw new McpToolRefusal(patch, { code: "role_presets_invalid", choices: roleLaunchChoices() });
-  const violations = roleMappingViolations(patch);
+  const project = args.project === undefined ? null : await resolveOrchestratorToolProject(text(args.project), dependencies, false);
+  const violations = roleMappingViolations(patch, project);
   if (violations.length > 0) {
     throw new McpToolRefusal(
       `role mapping refused, nothing written: ${violations.map((violation) => `${violation.field}: ${violation.message} (${violation.expected})`).join("; ")}`,
-      { code: "role_presets_invalid", violations, choices: roleLaunchChoices() },
+      { code: "role_presets_invalid", violations, choices: roleLaunchChoices(), modes: roleLaunchModes(project) },
     );
   }
 
   if (args.until != null && (typeof args.until !== "string" || !Number.isFinite(Date.parse(args.until)))) throw new Error("until must be an ISO date and time, or null for no end");
-  if (args.project !== undefined && !text(args.project)) throw new Error("project must be non-empty");
-  const project = args.project === undefined ? null : await resolveOrchestratorToolProject(text(args.project), dependencies, false);
   if (project === null && args.until !== undefined) throw new Error("until ends a project's row; name the project");
 
   const confirmedAntigravity = args.confirmAntigravity;
@@ -6986,14 +6990,44 @@ async function sendMessageToOrchestrator(
   context?: McpToolCallContext,
 ): Promise<McpToolPayload> {
   requireOrchestratorRelayCaller(dependencies, args);
-  const project = context?.binding?.target.project ?? resolveOrchestratorToolProject(
-    orchestratorSendProject(args, ownerRelayCaller(dependencies) ? attributionOf(dependencies).conversationId : null), dependencies);
+  const direct = text(args.machine) && namesLegatus(text(args.project));
+  const project = context?.binding?.target.project ?? (direct ? "legatus" : resolveOrchestratorToolProject(
+    orchestratorSendProject(args, ownerRelayCaller(dependencies) ? attributionOf(dependencies).conversationId : null), dependencies));
   requiredMessageText(args);
   const key = requestId(args);
   const bound = context?.binding;
   const relayCaller = attributionOf(dependencies);
   const legatus = relayCaller.via ? null : currentLegatusSeat(relayCaller.conversationId);
-  if (legatus || bound?.sendPayload?.origin?.role === "legatus") {
+  if (bound && isLegatusHandoffKey(bound.downstreamKey)) {
+    const sender = relayCaller.conversationId;
+    const turn = sender && ownerRelayCaller(dependencies) ? liveOwnerHandoffTurn(sender, true) : null;
+    const recipient = bound.target.identity;
+    if (!turn || !sender || sender !== bound.caller.conversationId || !recipient || turn.key !== bound.downstreamKey
+      || turn.started() || turn.payload().text !== bound.sendPayload?.text || text(args.machine)) {
+      throw new McpDispatchNotExecutedError("The original owner handoff is no longer available.", { code: "orchestrator_relay_refused" });
+    }
+    if (context?.dispatch) context.dispatch.attempted = true;
+    const result = await turn.send(recipient, () => {
+      context?.assertCaller?.();
+      return !context?.signal?.aborted && liveOwnerHandoffTurn(sender, true) === turn;
+    });
+    if (!result || result.verdict === "pending") throw new McpDispatchUncertainError("Delivery to Legatus is unconfirmed.", {
+      project, conversationId: recipient, operationId: turn.key,
+    });
+    if (result.receiptOperationId !== turn.key) throw new McpDispatchNotExecutedError("The Legatus handoff was refused.", {
+      code: "owner_legatus_refused", project,
+    });
+    return { ok: true, project, conversationId: recipient, operationId: turn.key, outcome: "delivered", state: "delivered" };
+  }
+  // Local MCP and direct HTTP sends share the last admission in conversation-host.
+  if (bound?.sendPayload?.origin?.role === "owner-relay" && relayCaller.conversationId && bound.target.identity?.startsWith("machine:")) {
+    const turn = liveOwnerHandoffTurn(relayCaller.conversationId);
+    if (turn && (!await turn.reserveProject(project, bound.target.identity, bound.downstreamKey, relayCaller.conversationId, bound.sendPayload.text)
+      || liveOwnerHandoffTurn(relayCaller.conversationId) !== turn || context?.signal?.aborted))
+      throw new McpDispatchNotExecutedError("This request already has a handoff.", { code: "owner_handoff_already_attempted" });
+  }
+  if (!direct && (legatus || bound?.sendPayload?.origin?.role === "legatus")) {
+    if (text(args.machine)) refuseLegatusRemoteSeat();
     const clientMessageId = bound?.downstreamKey ?? orchestratorSendDownstreamKey(key);
     const body = { project, conversationId: bound?.target.identity, clientMessageId,
       text: bound?.sendPayload?.text ?? requiredMessageText(args), urgent: args.urgent === true };
@@ -7012,12 +7046,12 @@ async function sendMessageToOrchestrator(
     if (link) {
       assertLinkedSeatRecipient(args);
       try {
-        const message = bound?.sendPayload ? splitRelayMessageText(bound.sendPayload.text)?.body ?? bound.sendPayload.text
+        const message = bound?.sendPayload ? linkedMessageBody(bound.sendPayload)
           : requiredMessageText(args);
         // The Viewer rebuilds an owner relay's quote from the live run; it
         // receives the context words and queues the bound text exactly.
         const ownerRelay = bound?.sendPayload?.origin?.role === "owner-relay";
-        if (!bound?.sendPayload && !(dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()))
+        if (!direct && !bound?.sendPayload && !(dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()))
           .some(seat => seat.conversationId === attributionOf(dependencies).conversationId && seat.project && canonicalOrchestratorProject(seat.project) === project))
           throw new McpDispatchNotExecutedError("an owner relay over a link needs its bound quote", { code: "orchestrator_relay_refused" });
         const clientMessageId = bound?.downstreamKey ?? orchestratorSendDownstreamKey(key);
@@ -9701,7 +9735,7 @@ function orchestratorSendProject(args: McpToolArgs, ownerConversationId: string 
   if (args.project !== undefined || !ownerConversationId) return required(args, "project");
   const project = text(liveOwnerRelayProject(ownerConversationId));
   if (project) return project;
-  throw new McpToolRefusal("This relay target has no configured project. Ask which project should receive the request; the owner's next message naming one hands this request over without repeating it.", {
+  throw new McpToolRefusal("No project is configured and no local Legatus handoff is available.", {
     code: "project_required", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
   });
 }
@@ -9710,7 +9744,9 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
   try {
     if (!forRecovery && ownerRelayCaller(dependencies)) {
       const ownerConversationId = attributionOf(dependencies).conversationId!;
-      if (!await markGuestOwnerHandoffAttempt(ownerConversationId))
+      const request = liveOwnerRelayRequest(ownerConversationId);
+      if (!request || !await markGuestOwnerHandoffAttempt(ownerConversationId)
+        || liveOwnerRelayRequest(ownerConversationId)?.requestId !== request.requestId)
         throw new McpToolRefusal("The guest handoff attempt could not be recorded.", { code: "relay_evidence_unavailable" });
     }
     return await bindOrchestratorSendCore(args, dependencies, forRecovery);
@@ -9728,6 +9764,8 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
       // A project the target itself names wrongly is a settings fault, not a question.
       const remembered = !(error instanceof McpDispatchUncertainError) && (args.project !== undefined || details?.code === "project_required")
         ? await rememberProjectQuestion(attribution.conversationId, text(args.text), details?.code, Date.now(), (details as { candidateNames?: unknown } | undefined)?.candidateNames).catch(() => null) : null;
+      if (remembered?.recorded && error instanceof McpToolRefusal)
+        error.message += " Ask which project should receive this request. The owner's next message can name it.";
       // Only one request waits for a project in a chat: the owner hears which one stopped waiting.
       if (remembered?.replaced && error instanceof McpToolRefusal)
         error.message = `${error.message} The owner's earlier request ${JSON.stringify(remembered.replaced)} was also waiting for a project; it was not handed over and no longer waits. Tell the owner.`;
@@ -9738,11 +9776,20 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
 
 async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, forRecovery = false): Promise<McpRequestBindingInput> {
   requireOrchestratorRelayCaller(dependencies, args);
-  if (text(args.machine) && isLinkedLegatusTarget(text(args.project))) refuseLinkedLegatus();
   const message = requiredMessageText(args);
   const caller = recoveryCaller(dependencies);
   const attribution = attributionOf(dependencies);
   const legatus = attribution.via ? null : currentLegatusSeat(attribution.conversationId);
+  if (text(args.machine) && isLinkedLegatusTarget(text(args.project))) {
+    if (!legatus || !namesLegatus(text(args.project)) || !mainLegatusSeat(attribution.conversationId)) refuseLinkedLegatus();
+    if (args.urgent === true) throw new McpToolRefusal("Urgent delivery is available only for local project seats.", { code: "orchestrator_relay_refused", outcome: "not-executed" });
+    assertLinkedSeatRecipient(args);
+    const link = forRecovery ? null : resolveRemoteSeatMachine(text(args.machine), "legatus", dependencies);
+    const downstreamKey = orchestratorSendDownstreamKey(requestId(args));
+    return { caller, target: { project: "legatus", identity: link ? `machine:${link.install}` : null }, downstreamKey,
+      ...(link ? { seatMessageFence: seatMessageRetryFence(link.install, downstreamKey) } : {}),
+      sendPayload: { text: message, origin: { kind: "agent", role: "legatus", project: legatus.project, conversationId: attribution.conversationId! } } };
+  }
   if (legatus) {
     if (text(args.machine)) refuseLegatusRemoteSeat();
     const named = required(args, "project");
@@ -9770,11 +9817,32 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   // An original claim already froze its project, including a default from the relay target.
   if (forRecovery && (args.project !== undefined || !ownerConversationId)) required(args, "project");
   const forward = ownerConversationId ? handoff?.forward : undefined;
-  const named = forRecovery ? null : args.project === undefined && forward
-    ? forward.project : orchestratorSendProject(args, ownerConversationId);
+  const localOwner = !forRecovery && ownerConversationId && !forward && !text(args.machine)
+    ? liveOwnerHandoffTurn(ownerConversationId, true) : undefined;
+  const localProject = localOwner && localLegatusProject();
+  const destination = localProject && orchestratorSeatFor(localProject).active;
+  const legatusTarget = destination && destination.state === "active" ? destination : null;
   let project: string | null = null;
-  // The agent chose the project from the seat list; an unknown name goes back to it as a refusal.
-  if (named !== null) project = seat ? resolveSeatRelayProject(named, dependencies) : resolveOrchestratorToolProject(named, dependencies);
+  if (!forRecovery) {
+    try {
+      const named = args.project === undefined && forward ? forward.project : orchestratorSendProject(args, ownerConversationId);
+      if (ownerConversationId && namesLegatus(named)) {
+        if (!localOwner) throw new McpToolRefusal("This owner request cannot be passed to Legatus.", { code: "owner_legatus_refused" });
+        if (!legatusTarget) throw new McpToolRefusal("No local Legatus is designated. Use the project key for a project named Legatus.", {
+          code: "unknown_project", outcome: "not-executed", evidence: "project-resolution", retryable: false,
+        });
+        project = legatusTarget.project;
+      } else project = seat ? resolveSeatRelayProject(named, dependencies) : resolveOrchestratorToolProject(named, dependencies);
+    } catch (error) {
+      if (!legatusTarget || !(error instanceof McpToolRefusal) || !PROJECT_QUESTION_CODES.has(String(error.details.code))) throw error;
+      project = legatusTarget.project;
+    }
+  }
+  if (localOwner?.started()) throw new McpToolRefusal("This request already has a handoff.", { code: "owner_handoff_already_attempted" });
+  if (localOwner && legatusTarget && project === legatusTarget.project && legatusTarget.conversationId) {
+    return { caller, target: { project, identity: legatusTarget.conversationId }, downstreamKey: localOwner.key,
+      sendPayload: localOwner.payload() };
+  }
   if (forward && project && (canonicalOrchestratorProject(forward.project) !== project || !forward.messages.length))
     throw new McpToolRefusal("The forward needs message text and the project named by the owner.", { code: "owner_forward_unresolved" });
   // Admission over a link precedes the local report-seat check: only a seat
@@ -9808,6 +9876,11 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   };
 }
 
+function linkedMessageBody(payload: { text: string; origin?: { role?: string } }) {
+  // A direct Legatus binding preserves every word, including a quoted prelude.
+  return payload.origin?.role === "legatus" ? payload.text : splitRelayMessageText(payload.text)?.body ?? payload.text;
+}
+
 function refuseLinkedLegatus(): never {
   throw new McpToolRefusal(LINKED_LEGATUS_REFUSAL.message, { code: LINKED_LEGATUS_REFUSAL.code, outcome: "not-executed" });
 }
@@ -9826,14 +9899,24 @@ function assertLinkedSeatRecipient(args: McpToolArgs): void {
  * another project keeps seat authorship and stays refused. Requester tier,
  * guests, stages and workers are refused before any link is read. */
 function resolveRemoteSeatMachine(machine: string, project: string, dependencies: ViewerMcpDomainDependencies, exactInstallOnly = false) {
-  if (isLinkedLegatusTarget(project)) refuseLinkedLegatus();
   const caller = attributionOf(dependencies);
+  if (isLinkedLegatusTarget(project)) {
+    if (project !== "legatus" || caller.via || !caller.conversationId || hasRequesterRelayCustody(caller.conversationId)
+      || !mainLegatusSeat(caller.conversationId)) refuseLinkedLegatus();
+    const link = resolveLinkedMachine(machine, project, exactInstallOnly);
+    if (!link) throw new McpToolRefusal("Choose a linked machine for Legatus.", { code: "machine_required", outcome: "not-executed" });
+    return link;
+  }
   const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources());
   const seat = seats.find(seat => seat.conversationId === caller.conversationId && seat.project && canonicalOrchestratorProject(seat.project) === project);
   const owner = !seat && caller.kind === "agent" && !caller.via && !!caller.conversationId
     && !seats.some(seat => seat.conversationId === caller.conversationId) && linkedOwnerRelayAllowed(caller.conversationId, project);
   if ((!seat && !owner) || caller.via || !caller.conversationId || hasRequesterRelayCustody(caller.conversationId))
     throw new McpToolRefusal("only this project's designated seat or a live owner relay for this project may relay over a link", { code: "orchestrator_relay_refused", retryable: false });
+  return resolveLinkedMachine(machine, project, exactInstallOnly);
+}
+
+function resolveLinkedMachine(machine: string, project: string, exactInstallOnly: boolean) {
   try { return resolveSeatMessageMachine(machine, project, { exactInstallOnly }); }
   catch (error) {
     if (error instanceof SeatMessageRefusal) throw new McpToolRefusal(error.message, { code: error.code, outcome: "not-executed", nextAction: "new-request-permitted" });
@@ -10125,7 +10208,7 @@ async function recoverSend(
     const found = recoverSeatMessage(binding.target.identity.slice(8), binding.downstreamKey,
       binding.sendPayload && binding.target.project && binding.caller.conversationId ? {
         project: binding.target.project, caller: binding.caller.conversationId,
-        text: splitRelayMessageText(binding.sendPayload.text)?.body ?? binding.sendPayload.text,
+        text: linkedMessageBody(binding.sendPayload),
         claimedAt: binding.claimedAt, admissionFence: binding.seatMessageFence, fence: fenceAdmission,
       } : undefined);
     if (found?.state === "history-expired") return {
@@ -10133,7 +10216,7 @@ async function recoverSend(
       reason: "The 35-day seat-message history has expired. Check delivery manually on the destination before sending again; automatic resend is unsafe.",
       ids: {}, facts: found,
     };
-    if (found?.state === "not-delivered") return {
+    if (found?.state === "not-delivered" && !("operationId" in found)) return {
       outcome: "not-executed", evidence: "seat-message-admission-fence",
       reason: "The MCP-to-outbox hop did not admit this message. The old attempt is fenced; resend safely with the same clientRequestId.",
       ids: {}, facts: { ...found, nextAction: "retry-same-key" }, seatMessageFenced: true,
@@ -10568,6 +10651,12 @@ export function viewerMcpRecoverableTools(
       currentCaller: () => recoveryCaller(domainDependencies, true),
       bind: (args) => bindOrchestratorSend(args, domainDependencies),
       bindForRecovery: (args) => bindOrchestratorSend(args, domainDependencies, true),
+      mayRecoverSend: recorded => {
+        if (!isLegatusHandoffKey(recorded.downstreamKey)) return true;
+        const sender = recorded.caller.conversationId;
+        const turn = sender && ownerRelayCaller(domainDependencies) ? liveOwnerHandoffTurn(sender, true) : null;
+        return turn?.key === recorded.downstreamKey && turn.canRecover();
+      },
       recover: (binding, options) => recoverSend(binding, options.legacy, domainDependencies, options.args, options.fenceAdmission, options.context),
     },
     send_message: {

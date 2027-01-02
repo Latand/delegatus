@@ -1,4 +1,4 @@
-import { beforeEach, afterEach, afterAll, expect, test } from "bun:test";
+import { beforeEach, afterEach, afterAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +10,8 @@ import {
 } from "./ephemeral";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
+import { setCodexCliVersionForTest } from "@/lib/accounts/codexCliPersistent";
+import { resolveBinary } from "./cli";
 import { answerSchema } from "@/lib/externalRelay/protocol";
 import { parseCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
 import { claudeKeychainService, readClaudeCredentials } from "@/lib/accounts/claudeCredentials";
@@ -457,4 +459,31 @@ for (const action of ["search", "open_page", "incomplete"] as const) test(`nativ
   expect(result.status).toBe("done"); expect(notes).toEqual(["Before search"]);
   if (action === "search") expect(result.providerOpens).toEqual([]);
   else expect(result.providerOpens).toHaveLength(1);
+});
+
+test.skipIf(process.platform === "win32")("every relay launch in persistent mode asks the executable behind the path again", async () => {
+  const home = path.join(root, "mode-home"), binary = path.join(home, ".local", "bin", "codex"), started = path.join(root, "mode-started");
+  const install = (version: string) => {
+    fs.mkdirSync(path.dirname(binary), { recursive: true });
+    fs.writeFileSync(binary, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli ${version}"; exit 0; fi\necho "$@" >> "${started}"\ncat > /dev/null\nexit 1\n`, { mode: 0o700 });
+  };
+  const previousHome = process.env.HOME, restoreCli = setCodexCliVersionForTest(null);
+  const homedir = spyOn(os, "homedir").mockReturnValue(home);
+  const launch = async () => {
+    const request = { ...fixture("codex"), model: "gpt-6.3-astra", effort: "persistent" };
+    fs.writeFileSync(path.join(request.account.home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "persistent" }] }] }));
+    return await (await runEphemeralAgent(request)).done;
+  };
+  try {
+    process.env.HOME = home;
+    install("0.180.0");
+    expect(resolveBinary("codex")).toBe(binary);
+    await launch();
+    expect(fs.readFileSync(started, "utf8")).toContain("model_reasoning_effort=persistent");
+    fs.rmSync(started);
+    // The same path runs an older build now, seconds after the answer was kept.
+    install("0.170.0");
+    await expect(launch()).rejects.toThrow(/gpt-6\.3-astra.*0\.170\.0/);
+    expect(fs.existsSync(started)).toBe(false);
+  } finally { process.env.HOME = previousHome; homedir.mockRestore(); restoreCli(); }
 });

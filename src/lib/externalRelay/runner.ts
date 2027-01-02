@@ -1,6 +1,6 @@
 import { requesterCodeMatch, redactRequesterCodes } from "./requesterEnrolment";
 import { answerDmTask, dmTaskTrigger } from "./dmTask";
-import { answerOwnerLegatus, type OwnerLegatusPorts } from "./ownerLegatus";
+import { answerOwnerLegatus, ownerLegatusTurn, recoverProjectHandoff, type OwnerLegatusTurn, type OwnerLegatusPorts } from "./ownerLegatus";
 import { answerProjectFollowUp, openProjectQuestion } from "./ownerProjectQuestion";
 import { safeRelayHttpReason } from "./httpDiagnostics";
 import { checkProviderOpens } from "./providerOpens";
@@ -34,7 +34,7 @@ import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
 import { resolveOwnerPublications } from "./ownerPublications";
 import { ownerReplyChain } from "./replyChain";
-import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, ownerFailureHandoffStatus, type OwnerRunPorts } from "./ownerRun";
+import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerHandoffCorrection, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, ownerFailureHandoffStatus, type OwnerRunPorts } from "./ownerRun";
 import { ownerTurnDiagnostic, type OwnerTurnDiagnostic } from "./diagnostic";
 import { readRelaySwitches } from "./switches";
 import { compactRequestSchema, type ExternalRelayRequest } from "./protocol";
@@ -45,7 +45,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { accountManager } from "@/lib/accounts/manager";
+import { accountManager, accountsWithoutMode } from "@/lib/accounts/manager";
 import { procBackend } from "@/lib/proc";
 import {
   runEphemeralAgent,
@@ -255,6 +255,9 @@ export async function runClaimedRequest(
 ): Promise<ExternalRelayCompletion | null> {
   const serviceDeadline = relayRequestDeadline(raw);
   const recovery = runtime?.ownerRecovery;
+  // The local restart budget cannot extend the original dispatch window.
+  const handoffDeadline = recovery?.ownerTurn?.handoffDeadlineAt ?? (serviceDeadline.fallback === "past" ? 0
+    : recovery ? relayRequestDeadline(raw, Date.parse(recovery.startedAt)).at : serviceDeadline.at);
   const priorHandoffStatus = ownerFailureHandoffStatus(recovery?.ownerTurn);
   // Recovery has a fresh local admission window, but never reopens the service request.
   const deadline = recovery ? relayRequestDeadline(null) : serviceDeadline;
@@ -417,6 +420,7 @@ export async function runClaimedRequest(
   let ownerTools: ReturnType<typeof openOwnerServiceTools> | null = null;
   let localOwnerConversationId: string | null = null;
   let ownerFailureBinding: RunRecord | undefined;
+  let legatusTurn: OwnerLegatusTurn;
   const failureHandoffStatus = () => {
     if (!ownerFailureBinding || owner?.entry?.tier !== "owner") return undefined;
     const evidence = ownerHandoffEvidence({ ...ownerFailureBinding, conversationId: localOwnerConversationId ?? ownerFailureBinding.conversationId });
@@ -489,7 +493,25 @@ export async function runClaimedRequest(
     if (finishing) return finishing;
     finishing = (async () => {
     leaveRelayHold(requestId);
-    const actionAnswer = !ownerStatusReply && request && actionOutcomeAnswer(request, loop?.results ?? ownerTools?.loop.results ?? []);
+    // A verified send owns the chat answer, including refusals and uncertainty.
+    const handoff = legatusTurn?.result();
+    if (handoff && !ownerStatusReply) {
+      stagedAttachments = [];
+      answerRoute = "owner-legatus";
+      body = { lease_id: leaseId, outcome: "answered", answer: handoff.answer, duration_ms: Date.now() - deadline.receivedAt };
+      receiptOperationId = handoff.receiptOperationId;
+      authorizeFixedHandoff = handoff.authorized;
+    }
+    if (!handoff && !ownerStatusReply && ownerExecution && owner && request && body.outcome === "answered" && answerRoute !== "owner-legatus") {
+      const evidence = ownerFailureBinding && ownerHandoffEvidence({ ...ownerFailureBinding,
+        conversationId: localOwnerConversationId ?? ownerFailureBinding.conversationId });
+      const correction = ownerHandoffCorrection(request, owner, relay.id, evidence, body.answer, legatusTurn);
+      if (correction?.action === "reply") {
+        stagedAttachments = [];
+        body = { ...body, answer: correction };
+      }
+    }
+    const actionAnswer = !handoff && !ownerStatusReply && request && actionOutcomeAnswer(request, loop?.results ?? ownerTools?.loop.results ?? []);
     // The service already announced every outcome in the chat, so an owner
     // turn settles this ignore quietly: past the window it has nothing to
     // deliver late and must not become a late answer.
@@ -519,6 +541,7 @@ export async function runClaimedRequest(
         expiredHandoff && !turn.diagnostic ? { ...turn, diagnostic: expiredHandoff.cause } : turn;
       const savedLateAnswer = (row: RunRecord) => ({
         ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments,
+        ...(receiptOperationId ? { legatusReceipt: receiptOperationId } : {}),
         ...(expiredHandoff ? { failureNotice: expiredHandoff.cause } : {}),
       });
       if (recovery && ownerExecution && owner && (body.outcome === "declined" || body.outcome === "failed")) {
@@ -673,7 +696,7 @@ export async function runClaimedRequest(
       if (!finishQuietly && !initiallyLate && body.outcome === "answered" && sent.delivery === "refused"
         && sent.refusalCode !== "malformed"
         && !sent.formatRepaired && ownerPastWindow()
-        && ownerExecution && allowOwnerReply?.()) {
+        && ownerExecution && allowOwnerReply?.() && (!authorizeFixedHandoff || authorizeFixedHandoff())) {
         await changeRunAsync(requestId, row => ({ ...row,
           ownerTurn: { ...withHandoffCause(row.ownerTurn!), completionAttempt: undefined, lateAnswer: savedLateAnswer(row) } }), ownerRelayStoreDeadline());
         if (expiredHandoff) recordDiagnostic(expiredHandoff.cause);
@@ -1012,9 +1035,19 @@ export async function runClaimedRequest(
         answer: { action: "reply", text: "Відповіді на форми приймаються лише в приватному чаті з ботом. Відкрийте форму там або в Delegatus.",
           reply_to: guestFormMessage.messageId, ...(caps?.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } });
     }
+    const recoverLegatus = requestClaim.legatusOperationId ? { recover: requestClaim.legatusOperationId } : undefined;
+    if (!recovery && !prototype && requestClaim.projectHandoff) {
+      const prior = requestClaim.projectHandoff;
+      const answer = recoverProjectHandoff(relay, request, prior, caps!);
+      answerRoute = "owner-project";
+      if (!answer) return await finish(failed(leaseId, "cancelled"));
+      return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt, answer },
+        () => !leaseUnavailable && !!recoverProjectHandoff(relay, request, prior, caps!));
+    }
     if (!recovery && !prototype) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
-      const legatus = await answerOwnerLegatus(relay, request, caps!, leaseHeld, deadline.at, runtime?.ownerLegatusPorts);
+      const legatus = await answerOwnerLegatus(relay, request, caps!, leaseHeld, deadline.at, runtime?.ownerLegatusPorts, recoverLegatus);
+      if (recoverLegatus && !legatus) return await finish(failed(leaseId, "cancelled"));
       if (legatus) {
         answerRoute = "owner-legatus";
         if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
@@ -1124,6 +1157,12 @@ export async function runClaimedRequest(
         candidate.publications = await resolveOwnerPublications(request, candidate, relay);
       }
     }
+    // Keep the original redacted chat window before the guest prompt is narrowed.
+    if (!prototype && !recoverLegatus && !requestClaim.projectHandoff && (guestOwner ?? owner)?.entry?.tier === "owner") {
+      const canReport = () => acked && !confirmedLeaseLost && !releaseRequested && !activeDrain() && !callAbort.signal.aborted;
+      legatusTurn = ownerLegatusTurn(relay, { ...request, input: { ...request.input } }, caps!,
+        () => canReport() && !leaseUnavailable, handoffDeadline, runtime?.ownerLegatusPorts, owner?.localContext, canReport);
+    }
     // Keep guest conversation rows and media within the explicit reply chain.
     // A named forward carries only its selected chat text separately.
     if (owner && request.delivery === "guest") retainOwnerReplyChain(request, owner.messageId);
@@ -1148,7 +1187,7 @@ export async function runClaimedRequest(
     if (!requesterLeaseAllowsAdmission()) { loseLease(); return null; }
     const selectAccount = () => intentPending || prototype || usingCloud || owner && (conversation ?? preResolvedConversation)?.conversationId ? null : accountManager.resolveHeadlessSpawn(target.engine!,
       conversation?.accountId ?? preResolvedConversation?.accountId ?? null,
-      [], target.project, target.model);
+      [], target.project, target.model, accountsWithoutMode(target.engine!, target.model, target.effort, { launchRefuses: true }));
     let selection = selectAccount();
     const selectedAccount = () => {
       if (!selection || selection.kind !== "available") throw new Error("relay account unavailable");
@@ -1179,7 +1218,7 @@ export async function runClaimedRequest(
       // re-derives the same redacted request the run used.
       rawRequest: redactRequesterCodes(raw), context: instruction, ...(!prototype && instruction.entry?.tier === "owner" ? { delivery: request.owner_delivery } : {}),
       ...(instruction.entry ? { entry: instruction.entry } : {}),
-      ...(requesterTier ? { leaseDeadlineAt: serviceDeadline.at } : {}),
+      ...(requesterTier ? { leaseDeadlineAt: serviceDeadline.at } : { handoffDeadlineAt: handoffDeadline }),
       request: { text: instruction.text, requestText: instruction.requestText },
       ...(instruction.bridgeReport ? { bridgeReport: instruction.bridgeReport } : {}),
       ...(instruction.publications?.length ? { publications: instruction.publications } : {}),
@@ -1288,6 +1327,21 @@ export async function runClaimedRequest(
     if (Date.now() >= deadline.at || (admissionHeld && Date.now() >= deadline.declineAt)) {
       await releaseAdmission();
       return await finish(declined(leaseId, "busy"));
+    }
+    if (recovery && requestClaim.projectHandoff) {
+      const answer = recoverProjectHandoff(relay, request, requestClaim.projectHandoff, caps!);
+      answerRoute = "owner-project";
+      return await finish(answer ? { lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt, answer }
+        : failed(leaseId, "cancelled"));
+    }
+    if (recovery && recoverLegatus) {
+      // Resume an unstarted reservation or read the original receipt.
+      const current = () => !releaseRequested && !callAbort.signal.aborted && !!allowOwnerReply?.();
+      const prior = await answerOwnerLegatus(relay, request, caps!, current, deadline.at, runtime?.ownerLegatusPorts, recoverLegatus);
+      if (!prior) return await finish(failed(leaseId, "cancelled"));
+      answerRoute = "owner-legatus";
+      return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
+        answer: prior.answer }, prior.authorized, prior.receiptOperationId);
     }
     const lease = {
       deadlineAt: serviceDeadline.at,
@@ -1523,7 +1577,7 @@ export async function runClaimedRequest(
           // A remote environment cannot read request-local context files.
           // No Cloud turn has started for this prompt; use the native fallback.
           cloudOwnerDirectory(target.project);
-          selection = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model);
+          selection = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model, accountsWithoutMode(target.engine!, target.model, target.effort, { launchRefuses: true }));
           const unavailable = capacityDecline();
           if (unavailable) return await finish(unavailable);
           cloudFailed = true;
@@ -1583,7 +1637,7 @@ export async function runClaimedRequest(
             ...(conversation?.conversationId ? { continuation: { conversationId: conversation.conversationId, prompt: preparedOwner!.prompt } } : {}),
             authorize: () => { if ((cloud || requesterTier) && Date.now() >= executionDeadline || leaseUnavailable && !ownerExecution || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked or execution deadline expired"); },
             credentials: ownerCredentials,
-            priorHandoffStatus,
+            priorHandoffStatus, legatus: legatusTurn,
             onDiagnostic: recordDiagnostic,
             rawDeadlineAt: rawRequest.deadline_at,
             preparedPrompt: preparedOwner!,
@@ -1685,7 +1739,7 @@ export async function runClaimedRequest(
               if (Date.now() >= executionDeadline) throw new Error("Owner execution deadline expired before local fallback");
               cloudOwnerDirectory(target.project);
             }
-            selection = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model);
+            selection = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model, accountsWithoutMode(target.engine!, target.model, target.effort, { launchRefuses: true }));
             const local = await localRun();
             await changeRunAsync(requestId, current => ({ ...current, childPid: local.pid, childIdentity: local.identity }), ownerRelayStoreDeadline());
             return local;
@@ -1709,8 +1763,14 @@ export async function runClaimedRequest(
         };
         void run.done.then(settledRun, settledRun);
       } catch (error) {
-        if (error instanceof EphemeralProfileError)
+        if (error instanceof EphemeralProfileError) {
+          if (error.explained && !diagnostic) {
+            const value = ownerTurnDiagnostic("launch", error, ownerCredentials);
+            recordDiagnostic(value);
+            logDiagnostic("External relay agent was not launched", value);
+          }
           return await finish(declined(leaseId, "profile_error"));
+        }
         if (!diagnostic) {
           const value = ownerTurnDiagnostic("launch", error, ownerCredentials);
           recordDiagnostic(value);

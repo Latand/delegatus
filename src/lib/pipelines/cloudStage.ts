@@ -1,3 +1,4 @@
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import type { CloudSessionUsage } from "@/lib/activity/tokenUsage";
 import type { EffectivePipelineRole, PipelineStage, PipelineStageRuntime, PipelineStageAttempt } from "./types";
@@ -388,6 +389,7 @@ export function cloudServiceTierError(role: Pick<EffectivePipelineRole, "service
 
 export function cloudTransportError(client: CloudStageClient | undefined, model: string, reasoningEffort: string | null, label = "Codex Cloud"): string | null {
   if (!client) return `${label} transport is not configured; a verified current-cloud transport is required`;
+  if (reasoningEffort === PERSISTENT_EFFORT) return `${label} does not offer persistent mode for ${model}; run the stage locally or choose another reasoning effort`;
   if (!client.supportsModel(model, reasoningEffort)) return `${label} transport cannot honour the explicit stage model and reasoning effort`;
   return null;
 }

@@ -39,6 +39,8 @@ const { resetProjectAliasesForTests } = await import("@/lib/projects/aliases");
 const { BINDINGS_SOURCE, resetAccountCollectionsForTests } = await import("./accountsStore");
 const { clearAccountFixture, seedAccountSource } = await import("./accountsStoreFixture");
 
+const codexCli = await import("./codexCliPersistent");
+
 const ATLAS = "project-atlas";
 const NOW = Date.now();
 
@@ -948,4 +950,23 @@ test("an aged live reading permits a project launch while the paid guard still r
   registryWith(reserved, [guarded]);
   expect((await resolveProjectSpawnAfterLiveRead("codex", request, { probe: failed.port })).kind).toBe("exhausted");
   expect(failed.reads).toBe(1);
+});
+
+test("an automatic pick for a conversation in persistent mode never answers with an account that lacks it", () => {
+  const { setCodexCliVersionForTest } = codexCli;
+  const catalog = (id: string, ...efforts: string[]) => fs.writeFileSync(path.join(listCodexAccounts().find(account => account.id === id)!.home, "models_cache.json"),
+    JSON.stringify({ models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: efforts.map(effort => ({ effort })) }] }));
+  registryWith(reserved, [observation(reserved, 5), observation(spare, 60)]);
+  bind([reserved, spare]);
+  catalog(reserved, "high"); catalog(spare, "high", "persistent");
+  setCodexCliVersionForTest("0.180.0");
+  const pick = (effort: string, rest = {}) => accountManager.resolveProjectSpawn("codex", { project: ATLAS, model: "gpt-6.3-astra", effort, requireCapacity: true, ...rest });
+  try {
+    expect(pick("high")).toMatchObject({ kind: "available", account: { accountId: reserved } });
+    expect(pick("persistent")).toMatchObject({ kind: "available", account: { accountId: spare } });
+    expect(pick("persistent", { requestedId: reserved }).kind).not.toBe("available");
+    expect(pick("persistent", { unavailableIds: [spare] }).kind).not.toBe("available");
+    setCodexCliVersionForTest("0.176.0");
+    expect(pick("persistent").kind).not.toBe("available");
+  } finally { setCodexCliVersionForTest(null); }
 });

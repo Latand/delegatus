@@ -294,3 +294,20 @@ test("an account whose catalog lacks ultrafast offers it disabled, naming the ac
   /* A stored choice the account cannot take shows the reason as the select's own text. */
   expect(ultra.textContent).toBe("ultrafast — codex-a doesn't offer Ultrafast for GPT\u20116.1\u2011Sol (offers: Fast)");
 });
+
+test("a launch draft in persistent mode keeps the effort it replaced across a reload", async () => {
+  store.clear();
+  store.set("engine", "codex"); store.set("model", "gpt-6.3-astra"); store.set("effort", "low");
+  const first = mount();
+  await settle();
+  flushSync(() => first.draft().setEffort("persistent"));
+  const reloaded = mount();
+  await settle();
+  expect(reloaded.draft()).toMatchObject({ effort: "persistent", effortBeforePersistent: "low" });
+  flushSync(() => reloaded.draft().setEffort(reloaded.draft().effortBeforePersistent));
+  expect(reloaded.draft()).toMatchObject({ effort: "low", effortBeforePersistent: "" });
+  expect(store.get("effortBeforePersistent")).toBeUndefined();
+  // What an ordinary draft left behind is not a memory of the mode.
+  store.set("effortBeforePersistent", "max");
+  expect(mount().draft().effortBeforePersistent).toBe("");
+});

@@ -1,5 +1,5 @@
 import { conversationIdentity } from "@/lib/accounts/identity";
-import { clampEffortToScale, effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, clampEffortToScale, effortAfterPersistent, effortScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, claudeCatalogModelId, modelDisplayName } from "@/lib/agent/models";
 import type { TFunction } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
@@ -8,12 +8,35 @@ import type { FileEntry } from "@/lib/types";
     the pill face, the live-tmux draft and the resume/stage pickers. `serviceTier`
     names a Codex catalog tier the fast flag cannot say (ultrafast); absent or
     null, `fast` alone is the speed. */
-export type RuntimeDraft = { model: string; effort: string; fast: boolean; serviceTier?: string | null };
+export type RuntimeDraft = { model: string; effort: string; fast: boolean; serviceTier?: string | null;
+  /** With persistent mode chosen, the effort it replaced. It belongs to that one choice and travels with it. */
+  effortBeforePersistent?: string };
 
 /** The tier as a draft field: present only when one is named, so a draft that has
     none keeps the shape every earlier reader and stored record has. */
 function tierField(tier: string | null | undefined): { serviceTier?: string } {
   return tier ? { serviceTier: tier } : {};
+}
+
+/** The remembered effort as a draft field: only a draft in persistent mode carries one. */
+function modeField(effort: string, before: string | null | undefined): { effortBeforePersistent?: string } {
+  return effort === PERSISTENT_EFFORT && before ? { effortBeforePersistent: before } : {};
+}
+
+/** A draft with another effort. Entering persistent mode remembers the effort it replaces. */
+export function draftWithEffort<T extends Pick<RuntimeDraft, "effort" | "effortBeforePersistent">>(draft: T, effort: string): T {
+  const { effortBeforePersistent: held, ...rest } = draft;
+  return { ...rest, effort, ...modeField(effort, draft.effort === PERSISTENT_EFFORT ? held : draft.effort) } as T;
+}
+
+/** The effort of a stored draft and what it replaced. A stored value that does not name a
+    valid pair falls back to the conversation's own level, fitted to the final model, and
+    never to persistent mode: that is chosen by a value that names it. */
+function storedEffort(engine: RuntimeProfileEngine, model: string, value: Partial<RuntimeDraft>, file: FileEntry, fallback: RuntimeDraft): Pick<RuntimeDraft, "effort" | "effortBeforePersistent"> {
+  if (value.effort && acceptsEffort(engine, model, value.effort)) return { effort: value.effort, ...modeField(value.effort, value.effortBeforePersistent) };
+  const scale = effortScale(engine, model) ?? [];
+  const own = fallback.effort === PERSISTENT_EFFORT && scale.length ? effortAfterPersistent(scale, file.effortBeforePersistent) : fallback.effort;
+  return { effort: clampEffortToScale(engine, model, own) ?? own };
 }
 
 /** The tiers that are `fast` itself: a named tier beyond them only `serviceTier` can carry. */
@@ -156,7 +179,10 @@ export function defaults(file: FileEntry): RuntimeDraft {
   const engine = file.engine as RuntimeProfileEngine;
   const model = listedModelId(file);
   const efforts = effortScale(engine, model) ?? [];
-  return { model, effort: efforts.includes(file.effort ?? "") ? file.effort! : efforts[0]!, fast: file.serviceTier ? !["default", "standard"].includes(file.serviceTier) : file.fast ?? false, ...tierField(file.serviceTier) };
+  /* The transcript shows a mode nobody chose here: the choice this draft starts from is an ordinary level. */
+  const effort = acceptsEffort(engine, model, file.effort ?? "") ? file.effort!
+    : !file.effort && file.turnEffort === PERSISTENT_EFFORT && efforts.length ? effortAfterPersistent(efforts) : efforts[0]!;
+  return { model, effort, ...modeField(effort, file.effortBeforePersistent), fast: file.serviceTier ? !["default", "standard"].includes(file.serviceTier) : file.fast ?? false, ...tierField(file.serviceTier) };
 }
 
 /** The live-tmux persisted draft (full), or the conversation's defaults. */
@@ -164,13 +190,13 @@ export function readDraft(file: FileEntry): RuntimeDraft {
   const fallback = defaults(file);
   try {
     const value = JSON.parse(localStorage.getItem(storageKey(file)) ?? "null") as Partial<RuntimeDraft> | null;
+    if (!value) return fallback;
     const engine = file.engine as RuntimeProfileEngine;
-    const model = isSelectableDraftModel(engine, value?.model) ? value!.model : fallback.model;
-    const efforts = effortScale(engine, model) ?? [];
+    const model = isSelectableDraftModel(engine, value.model) ? value.model : fallback.model;
     return {
       model,
-      effort: efforts.includes(value?.effort ?? "") ? value!.effort! : fallback.effort,
-      fast: engine === "codex" && typeof value?.fast === "boolean" ? value.fast : fallback.fast,
+      ...storedEffort(engine, model, value, file, fallback),
+      fast: engine === "codex" && typeof value.fast === "boolean" ? value.fast : fallback.fast,
       ...tierField(storedServiceTier(engine, value, fallback)),
     };
   } catch {
@@ -209,10 +235,9 @@ function readConcreteProfile(file: FileEntry, key: string): RuntimeDraft | null 
     if (!value) return null;
     const engine = file.engine as RuntimeProfileEngine;
     const model = isSelectableDraftModel(engine, value.model) ? value.model : fallback.model;
-    const efforts = effortScale(engine, model) ?? [];
     return {
       model,
-      effort: efforts.includes(value.effort ?? "") ? value.effort! : fallback.effort,
+      ...storedEffort(engine, model, value, file, fallback),
       fast: engine === "codex" && typeof value.fast === "boolean" ? value.fast : fallback.fast,
       ...tierField(storedServiceTier(engine, value, fallback)),
     };
@@ -229,8 +254,7 @@ export function readProfile(file: FileEntry): RuntimeProfile | null {
     const engine = file.engine as RuntimeProfileEngine;
     const profile: RuntimeProfile = {};
     if (isSelectableDraftModel(engine, value.model)) profile.model = value.model;
-    const scale = effortScale(engine, profile.model ?? readModelFor(file, value)) ?? [];
-    if (typeof value.effort === "string" && scale.includes(value.effort)) profile.effort = value.effort;
+    if (typeof value.effort === "string" && acceptsEffort(engine, profile.model ?? readModelFor(file, value), value.effort)) profile.effort = value.effort;
     if (engine === "codex" && typeof value.fast === "boolean") profile.fast = value.fast;
     return Object.keys(profile).length ? profile : null;
   } catch {
@@ -268,10 +292,9 @@ export function writeProfile(file: FileEntry, patch: RuntimeProfile): RuntimePro
 export function writeResumeProfile(file: FileEntry, patch: RuntimeProfile): RuntimeDraft {
   const engine = file.engine as RuntimeProfileEngine;
   const current = savedResumeProfile(file) ?? defaults(file);
-  const next: RuntimeDraft = { ...current, ...patch };
-  if (patch.model !== undefined) {
-    next.effort = clampEffortToScale(engine, next.model, next.effort) ?? next.effort;
-  }
+  let next: RuntimeDraft = { ...current, ...patch, effort: current.effort };
+  next = draftWithEffort(next, patch.effort ?? current.effort);
+  if (patch.model !== undefined) next = draftWithEffort(next, clampEffortToScale(engine, next.model, next.effort) ?? next.effort);
   if (engine !== "codex") next.fast = false;
   /* A speed choice replaces the tier along with `fast`; the tier names only what `fast` cannot. */
   if (patch.fast !== undefined) next.serviceTier = (patch as Partial<RuntimeDraft>).serviceTier ?? null;
@@ -280,6 +303,20 @@ export function writeResumeProfile(file: FileEntry, patch: RuntimeProfile): Runt
     localStorage.setItem(resumeKey(file), JSON.stringify(next));
   } catch { /* quota/opaque-origin: the in-memory selection still rides the send */ }
   return next;
+}
+
+/** Forget the choice saved for the next resume: a conversation that runs on it, or on a
+    choice made after it, must not be put back on it when it is resumed again. */
+export function dropResumeSelection(file: FileEntry): void {
+  try { localStorage.removeItem(resumeKey(file)); } catch { /* opaque origin: nothing was stored */ }
+}
+
+/** Whether a live conversation already runs on the choice saved for its resume. */
+export function resumeSelectionApplied(file: FileEntry): boolean {
+  const saved = savedResumeProfile(file);
+  if (!saved) return false;
+  const own = defaults(file);
+  return saved.model === own.model && saved.effort === file.effort && (file.engine !== "codex" || saved.fast === own.fast);
 }
 
 /** Forget the stored draft and sparse profile: a structured face that shows the
@@ -301,12 +338,11 @@ export function effectiveProfile(file: FileEntry): RuntimeDraft {
   if (!profile) return base;
   const engine = file.engine as RuntimeProfileEngine;
   const model = profile.model ?? base.model;
-  const efforts = effortScale(engine, model) ?? [];
-  const effort = profile.effort && efforts.includes(profile.effort)
+  const effort = profile.effort && acceptsEffort(engine, model, profile.effort)
     ? profile.effort
     : clampEffortToScale(engine, model, profile.effort ?? base.effort) ?? base.effort;
   const fast = engine === "codex" ? profile.fast ?? base.fast : false;
-  return { model, effort, fast, ...tierField(fast === base.fast ? base.serviceTier : null) };
+  return { model, effort, ...modeField(effort, base.effort === PERSISTENT_EFFORT ? base.effortBeforePersistent : base.effort), fast, ...tierField(fast === base.fast ? base.serviceTier : null) };
 }
 
 /** The subset of a concrete draft to ride a structured send as `runtime`: only

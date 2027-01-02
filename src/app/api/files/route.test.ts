@@ -2804,6 +2804,27 @@ function file(path: string): FileEntry {
   };
 }
 
+test("a card shows the mode of the running turn beside the effort chosen for the next", async () => {
+  const registry = agentRegistry();
+  const cases = [["high", "persistent", true], ["persistent", "high", true], ["persistent", "persistent", true], ["high", "persistent", false]] as const;
+  const paths = cases.map(([chosen, accepted, running]) => {
+    const sessionId = randomUUID(), pathname = path.join(stateDir, `${sessionId}.jsonl`);
+    fs.writeFileSync(pathname, "");
+    const conversation = registry.ensureConversation("codex", pathname, null);
+    registry.updateConversationLaunchProfile(conversation.id, { model: "gpt-6.3-astra", effort: chosen, fast: false });
+    const generation = registry.conversation(conversation.id)!.generations.at(-1)!;
+    registry.upsert({ key: { engine: "codex", sessionId: generation.id }, artifactPath: pathname, cwd: "/repo", accountId: null, launchProfile: generation.launchProfile,
+      status: "live", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null,
+      structuredHost: { kind: "codex-app-server", endpoint: `stdio:${process.pid}`, process: captureProcessIdentity(process.pid), eventCursor: 0, protocolVersion: "test",
+        writerClaimEpoch: 1, activeTurnRef: running ? "turn" : null, activeTurnEffort: accepted, pendingAttention: [], activeFlags: [] } });
+    return pathname;
+  });
+  scannedFiles = paths.map(file);
+  const body = await (await GET(new Request("http://127.0.0.1/api/files"))).json() as { files: FileEntry[] };
+  const shown = paths.map(pathname => { const card = body.files.find(entry => entry.path === pathname)!; return [card.effort, card.turnEffort]; });
+  expect(shown).toEqual([["high", "persistent"], ["persistent", "high"], ["persistent", undefined], ["high", undefined]]);
+});
+
 test("a no-transcript structured reservation projects its card from canonical cwd truth", async () => {
   const registry = agentRegistry();
   const cwd = process.cwd();
@@ -3992,12 +4013,18 @@ test("crowned and manually created projects flow through the files payload", asy
     };
     expect(body.projectCatalog.find((entry) => entry.project === created.entry.project)).toMatchObject({
       displayName: "Fresh Board",
+      registered: true,
       projectRoot: created.entry.root,
       conversations: 0,
     });
     expect(body.crownedProjects).toEqual([created.entry.project]);
     expect(body.projectDisplayNames[created.entry.project]).toBe("Fresh Board");
     expect(body.projectCwds?.[created.entry.project]).toBe(created.entry.root);
+    const { projectRemoval } = await import("@/lib/projects/curation");
+    expect(projectRemoval([created.entry.project]).commit()).toBe(true);
+    const refreshed = await (await GET(new Request("http://127.0.0.1/api/files"))).json() as typeof body;
+    expect(refreshed.projectCatalog.some(entry => entry.project === created.entry.project)).toBe(false);
+    expect(refreshed.crownedProjects ?? []).not.toContain(created.entry.project);
   } finally {
     fs.rmSync(manualRoot, { recursive: true, force: true });
   }
@@ -5684,4 +5711,17 @@ setInterval(() => undefined, 1000);`);
     deadlineWorker();
     await expect(prepareBoardSummary(true)).rejects.toMatchObject({ name: "DeadlineExceededError" });
   });
+});
+
+test("tasks keep their project reachable even without a manual entry or conversations", async () => {
+  const project = "garden";
+  boardTasksStore = () => [{ id: "garden-task", project, status: "inbox", placement: "unplaced",
+    text: "Plant flowers", assignments: [], sources: [], createdAt: "2026-02-01T09:00:00Z", updatedAt: "2026-02-01T09:00:00Z" }];
+  try {
+    for (const view of ["", "?view=summary"]) {
+      const response = await GET(new Request(`http://127.0.0.1/api/files${view}`));
+      const body = await response.json() as { projectCatalog: ProjectCatalogEntry[] };
+      expect(body.projectCatalog.find(entry => entry.project === project)).toMatchObject({ conversations: 0, hasTasks: true });
+    }
+  } finally { boardTasksStore = () => []; }
 });

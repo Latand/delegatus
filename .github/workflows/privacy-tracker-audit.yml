@@ -41,6 +41,17 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.repository.default_branch }}
 
+      # GitHub can keep an old base commit on the pull request, so read the branch
+      # tip. Before the candidate checkout, whose full fetch then contains it.
+      - name: Resolve current protected base
+        if: github.event.pull_request != null
+        env:
+          PRIVACY_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git fetch --no-tags --force origin "+refs/heads/${PRIVACY_BASE_REF}:refs/remotes/origin/${PRIVACY_BASE_REF}"
+          PRIVACY_BASE_SHA="$(git rev-parse --verify "refs/remotes/origin/${PRIVACY_BASE_REF}^{commit}")"
+          printf 'PRIVACY_BASE_SHA=%s\n' "$PRIVACY_BASE_SHA" >> "$GITHUB_ENV"
+
       - name: Check out candidate as inspection input
         if: github.event.pull_request != null
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -78,19 +89,26 @@ jobs:
 
       - name: Refuse mixed privacy repairs
         if: github.event.pull_request != null
-        env:
-          PRIVACY_GUARD_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           bun -e '
             const { execFileSync } = require("node:child_process");
-            let diff;
+            const base = process.env.PRIVACY_BASE_SHA ?? "";
+            const git = (...args) => execFileSync("git", args, { cwd: "candidate", encoding: "utf8" });
+            const differing = from => git("diff", "--name-only", "--no-renames", "-z", from, "HEAD").split("\0").filter(Boolean);
+            let changed;
             try {
-              diff = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `${process.env.PRIVACY_GUARD_BASE}...HEAD`], { cwd: "candidate", encoding: "utf8" });
+              // Git reads an empty base as HEAD and reports no changes.
+              if (!/^[0-9a-f]{40}$/.test(base)) throw new Error("base unavailable");
+              // The three-dot diff reads one merge base even when the branches share several.
+              const mergeBases = git("merge-base", "--all", base, "HEAD").split("\n").filter(Boolean);
+              if (mergeBases.length === 0) throw new Error("no merge base");
+              const own = new Set(mergeBases.flatMap(differing));
+              // A file equal to the base branch came from there and is not a change.
+              changed = differing(base).filter(p => own.has(p));
             } catch {
               console.error("::error::Unable to compare the candidate with the pull request base; refusing the privacy workflow.");
               process.exit(1);
             }
-            const changed = diff.split("\0").filter(Boolean);
             const privacy = p => [".github/workflows/privacy-publication.yml", ".github/workflows/privacy-tracker-audit.yml", ".github/workflows/dependabot-lockfile.yml", "src/lib/environmentIsolation.ts"].includes(p)
               || p.startsWith("scripts/privacy-") || p.startsWith("scripts/generate-privacy-") || p.startsWith("src/lib/privacy/");
             if (changed.some(privacy) && changed.some(p => !privacy(p))) {

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { AgentLaunchDraft, LaunchDraftStorage } from "@/components/draft/AgentLaunchControls";
+import { endModeChoice, type AgentLaunchDraft, type LaunchDraftStorage } from "@/components/draft/AgentLaunchControls";
 import { applySpawnedConversationSnapshot } from "@/hooks/useFiles";
 import { requestFilesRefresh } from "@/lib/filesEvents";
 import { useLocale } from "@/lib/i18n";
@@ -20,6 +20,7 @@ import {
 import {
   classifySeatFailure,
   newSeatRequestId,
+  seatRequestLanded,
   seatRequestSettled,
   type OrchestratorSeatStatus,
   type SeatSubmitFailure,
@@ -85,6 +86,7 @@ export function seatProvisionalFile(input: {
       model: draft.model,
       cwd,
       effort: draft.effort,
+      ...(draft.effortBeforePersistent ? { effortBeforePersistent: draft.effortBeforePersistent } : {}),
       fast: null,
       ...speedBody(draft.engine, draft.speed),
       accountId: draft.launchAccountId,
@@ -145,7 +147,9 @@ export function useSeatConfirm(options: {
   useEffect(() => {
     if (inFlight.current) return;
     const stored = storage.read(field);
-    if (stored && seatRequestSettled(status, stored)) storage.write(field, "");
+    if (!stored || !seatRequestSettled(status, stored)) return;
+    storage.write(field, "");
+    if (seatRequestLanded(status, stored)) endModeChoice(storage);
   }, [storage, field, status]);
 
   const submit = useCallback(async (

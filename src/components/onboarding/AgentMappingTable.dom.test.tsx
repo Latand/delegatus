@@ -608,3 +608,25 @@ test("a project's own row says so, names what all projects run, keeps its last d
   expect(own()).toBeNull();
   expect(segment(host, "builder", "claude").getAttribute("aria-checked")).toBe("true");
 });
+
+test("a row stored in persistent mode shows its ordinary effort, offers no mode and takes another effort", async () => {
+  const astra = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent" };
+  const roles = catalog("claude").map((role) => role.id === "builder" ? { ...role, config: astra, variants: { ...role.variants, frontend: astra } } : role);
+  dom.setRoute((url) => url.includes("/api/roles") ? jsonResponse({ schemaVersion: 2, roles }) : undefined);
+  try {
+    for (const layout of ["table", "card"] as const) {
+      const host = await mount({ claude: ready, codex: ready }, layout);
+      for (const row of ["builder", "builder:frontend"]) {
+        const effort = [...host.querySelectorAll<HTMLSelectElement>(`[data-mapping-row='${row}'] select`)].at(-1)!;
+        expect(effort.value).toBe("high");
+        expect([...effort.options].map((option) => option.value)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+      }
+      expect(host.textContent).not.toContain("persistent");
+      const effort = [...host.querySelectorAll<HTMLSelectElement>("[data-mapping-row='builder'] select")].at(-1)!;
+      const sent = dom.calls.length;
+      await act(async () => { effort.value = "medium"; effort.dispatchEvent(new window.Event("change", { bubbles: true })); await settle(); });
+      expect(dom.calls.slice(sent).find((call) => call.method === "PUT")!.body).toMatchObject({ overrides: { builder: { config: { ...astra, effort: "medium" } } } });
+      expect(dom.calls.slice(sent).some((call) => call.url.includes("/codex/models"))).toBeFalse();
+    }
+  } finally { routeRoles(); }
+});

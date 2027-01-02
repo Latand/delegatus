@@ -283,3 +283,30 @@ test("the face and every stored draft carry the conversation's named tier, and a
   expect(writeResumeProfile(ultraFile, { fast: true })).toEqual({ model: "gpt-6.1-sol", effort: "low", fast: true });
   expect(JSON.parse(localStorage.getItem(key + ":resume")!)).toEqual({ model: "gpt-6.1-sol", effort: "low", fast: true });
 });
+
+test("a stored choice never pairs persistent mode with a model that lacks it, in what is shown and in what is sent", () => {
+  const astra = { ...file, model: "gpt-6.3-astra", effort: "xhigh" }, sol = { ...file, model: "gpt-6.2-sol", effort: "xhigh" };
+  const draft = { ":resume": savedResumeProfile, "": readDraft };
+  const store = (suffix: string, value: unknown) => { localStorage.clear(); localStorage.setItem(key + suffix, JSON.stringify(value)); };
+  for (const [suffix, read] of Object.entries(draft)) {
+    // A full record of a model without the mode, one that names no model, and one of a model no longer listed.
+    store(suffix, { model: "gpt-6.2-sol", effort: "persistent", fast: false });
+    expect(read(astra)).toMatchObject({ model: "gpt-6.2-sol", effort: "xhigh" });
+    store(suffix, { effort: "persistent", fast: false });
+    expect(read(sol)).toMatchObject({ model: "gpt-6.2-sol", effort: "xhigh" });
+    store(suffix, { model: "gpt-retired", effort: "persistent", fast: false });
+    expect(read(sol)).toMatchObject({ model: "gpt-6.2-sol", effort: "xhigh" });
+    // The conversation is in the mode, and the stored record moves it to a model without it.
+    store(suffix, { model: "gpt-6.2-sol", fast: false });
+    expect(read({ ...astra, effort: "persistent", effortBeforePersistent: "max" })).toMatchObject({ model: "gpt-6.2-sol", effort: "max" });
+    // A record written before the mode remembered anything still reads, and a whole one is kept.
+    store(suffix, { model: "gpt-6.3-astra", effort: "persistent", fast: false });
+    expect(read(astra)).toMatchObject({ model: "gpt-6.3-astra", effort: "persistent" });
+    store(suffix, { model: "gpt-6.3-astra", effort: "persistent", effortBeforePersistent: "low", fast: false });
+    expect(read(astra)).toMatchObject({ effort: "persistent", effortBeforePersistent: "low" });
+  }
+  store(":profile", { effort: "persistent" });
+  expect(effectiveProfile(astra)).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+  expect(effectiveProfile(sol).effort).toBe("xhigh");
+  expect(sendRuntimeFrom(sol)?.effort).not.toBe("persistent");
+});

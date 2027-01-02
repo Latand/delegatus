@@ -1,3 +1,4 @@
+import { launchPersistentRefusal, PersistentModeUnavailableError } from "@/lib/accounts/codexPersistent";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { describeProcesses } from "./agentScopeLeftovers";
 import { agentScopeCommand, differentKernelBoot, normalizeAgentScope, recordedAgentScope } from "./agentScope";
@@ -2874,6 +2875,10 @@ export async function defaultStartHost(
   const env = access.env;
   if (mcpInitializeDeadline !== undefined) env[MCP_INITIALIZE_DEADLINE_ENV] = String(mcpInitializeDeadline);
   if (input.engine === "codex") {
+    /* The last look before a process starts. Admission may be hours old, and a replay,
+       a queued launch, a recovery and an account move all arrive here. */
+    const refusal = await launchPersistentRefusal([{ id: input.account.accountId, home: input.account.home }], "codex", profile.model, profile.effort);
+    if (refusal) { access.cleanup(); throw new PersistentModeUnavailableError(refusal); }
     const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.account.home, profile.allowSubagents, profile.cleanMemory === true);
     const options: CodexAppServerHostOptions = {
       cwd: input.spec.cwd,

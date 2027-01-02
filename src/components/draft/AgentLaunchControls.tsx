@@ -9,7 +9,7 @@ import { engineTintOf } from "@/components/utils";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { requestAccountPanel } from "@/lib/accounts/openPanel";
-import { effortScale, registerCopilotEffortScales } from "@/lib/agent/efforts";
+import { effortScale, PERSISTENT_EFFORT, registerCopilotEffortScales } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, defaultModelFor } from "@/lib/agent/models";
 import { useLocale } from "@/lib/i18n";
 import type { CopilotModelEntry } from "@/lib/agent/copilotModels";
@@ -204,10 +204,24 @@ export interface LaunchDraftStorage {
   write(name: string, value: string): void;
 }
 
+const MODE_CHOICE_ENDED_EVENT = "llv:launch-mode-ended";
+
+/** A launch took the stored draft's persistent mode, and the choice ends with it: the
+    next launch from the same fields starts at the effort the mode replaced. A launch
+    whose fate is unknown keeps the choice, so its retry asks for the same thing. */
+export function endModeChoice(storage: LaunchDraftStorage): void {
+  if (storage.read("effort") !== PERSISTENT_EFFORT) return;
+  storage.write("effort", storage.read("effortBeforePersistent"));
+  storage.write("effortBeforePersistent", "");
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(MODE_CHOICE_ENDED_EVENT));
+}
+
 export interface AgentLaunchDraft {
   engine: LaunchEngine;
   model: string;
   effort: string;
+  /** With persistent mode chosen, the effort it replaced, kept with the choice. */
+  effortBeforePersistent: string;
   speed: SpeedChoice;
   /** The operator's explicit pick, "" while they have made none. */
   accountId: string;
@@ -258,17 +272,37 @@ export function useAgentLaunchDraft(options: {
   });
   const [model, setModelState] = useState(() => read("model") || options.initialModel || defaultModelFor(engine));
   const [effort, setEffortState] = useState(() => read("effort") || options.initialEffort || "");
+  const [effortBeforePersistent, setEffortBefore] = useState(() => read("effort") === PERSISTENT_EFFORT ? read("effortBeforePersistent") : "");
   const [speed, setSpeedState] = useState<SpeedChoice>(() => {
     const stored = read("speed");
     return stored === "fast" || stored === "standard" || stored === "ultrafast" ? stored : "";
   });
   const [accountId, setAccountIdState] = useState(() => read("accountId"));
+  /* A draft still mounted when its launch lands lets go of the mode with the stored fields. */
+  const initialEffort = options.initialEffort || "";
+  const latest = useRef({ storage, effort, initialEffort });
+  useEffect(() => { latest.current = { storage, effort, initialEffort }; });
+  useEffect(() => {
+    const ended = () => {
+      const held = latest.current;
+      if (!held.storage || held.effort !== PERSISTENT_EFFORT || held.storage.read("effort") === PERSISTENT_EFFORT) return;
+      setEffortState(held.storage.read("effort") || held.initialEffort);
+      setEffortBefore("");
+    };
+    window.addEventListener(MODE_CHOICE_ENDED_EVENT, ended);
+    return () => window.removeEventListener(MODE_CHOICE_ENDED_EVENT, ended);
+  }, []);
 
   const setModel = (value: string) => {
     setModelState(value);
     write("model", value);
   };
   const setEffort = (value: string) => {
+    if (value !== effort) {
+      const before = value === PERSISTENT_EFFORT ? effort : "";
+      setEffortBefore(before);
+      if (before !== effortBeforePersistent) write("effortBeforePersistent", before);
+    }
     setEffortState(value);
     write("effort", value);
   };
@@ -296,6 +330,7 @@ export function useAgentLaunchDraft(options: {
     engine,
     model,
     effort,
+    effortBeforePersistent,
     speed,
     accountId,
     launchAccountId: resolveLaunchAccountId(catalog, engine, accountId),
@@ -631,6 +666,7 @@ export function AgentLaunchControls({
           copilotModels={draft.engine === "copilot" ? copilotModels : undefined}
           ultra={ultra}
           inheritSpeed={inheritSpeed}
+          account={draft.launchAccountId}
         />
       </div>
     );
@@ -660,6 +696,7 @@ export function AgentLaunchControls({
             copilotModels={draft.engine === "copilot" ? copilotModels : undefined}
             ultra={ultra}
             inheritSpeed={inheritSpeed}
+            account={draft.launchAccountId}
           />
         </div>
       </Field>

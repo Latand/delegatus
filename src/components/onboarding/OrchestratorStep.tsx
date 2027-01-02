@@ -12,6 +12,7 @@ import { LegatusRow } from "@/components/settings/LegatusRow";
 import { SettingsDensity } from "@/components/settings/settingsRows";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { tokenRate } from "@/lib/activity/tokenPrices";
+import { effortWithoutMode } from "@/lib/agent/efforts";
 import { CLAUDE_ALIAS_RELEASES, CODEX_GPT61_SOL_MODEL, defaultModelFor, ENGINE_MODELS, modelDisplayName } from "@/lib/agent/models";
 import { useLocale } from "@/lib/i18n";
 import type { RoleConfig } from "@/lib/roles/types";
@@ -64,9 +65,9 @@ function useOrchestratorRole(): { config: RoleConfig | null; settled: boolean } 
  */
 export function orchestratorRuntime(role: RoleConfig | null, connected: Record<Engine, boolean>): { engine: Engine; model: string; effort: string } {
   const roleEngine = role?.engine === "codex" ? "codex" : role?.engine === "claude" ? "claude" : null;
-  if (role && roleEngine && connected[roleEngine]) return { engine: roleEngine, model: role.model, effort: role.effort || "high" };
+  if (role && roleEngine && connected[roleEngine]) return { engine: roleEngine, model: role.model, effort: effortWithoutMode(role.effort) || "high" };
   const engine: Engine = connected.claude || !connected.codex ? "claude" : "codex";
-  if (role && roleEngine === engine) return { engine, model: role.model, effort: role.effort || "high" };
+  if (role && roleEngine === engine) return { engine, model: role.model, effort: effortWithoutMode(role.effort) || "high" };
   return { engine, model: defaultModelFor(engine), effort: "high" };
 }
 

@@ -26,6 +26,14 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
+      - name: Fetch historical linked peers
+        shell: bash
+        run: |
+          # oldSource archives these trees in both the checkout and shared sample clones.
+          git fetch --no-tags --depth=1 origin \
+            c18ab3551f756a9b5cc521b099a3433553217c87:refs/heads/pipeline-test-legacy-board \
+            a9d5ad5988db89d41a0120665160c561373c438c:refs/heads/pipeline-test-v1-seat \
+            d4f39325767cecfec28e0029cc2c89d606e841c3:refs/heads/pipeline-test-legacy-legatus
       - name: Resolve the image's Bun pin
         id: pin
         shell: bash

@@ -6,6 +6,7 @@ import { UserMessageRow } from "@/components/feed/UserMessageRow";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { Trash2 } from "@/components/icons";
 import { operatorMessageCopy } from "./operatorMessageCopy";
+import type { OperatorMessageState } from "@/lib/runtime/operatorMessageState";
 import { MessageDeliveryPresentation, useOperatorMessage } from "@/hooks/useDeliveryProgress";
 import { useFullDeliveryText } from "@/hooks/useFullDeliveryText";
 import { useLocale } from "@/lib/i18n";
@@ -39,23 +40,32 @@ export function UnconfirmedMessageRows({ conversation }: { conversation: string 
 }
 
 export function UnconfirmedMessage({ conversation, item }: { conversation: string; item: UnconfirmedDelivery }) {
+  const { delivery } = useOperatorMessage(item.recovered || item.retryLost ? conversation : undefined, item.key, item.status, item.operationId);
   return (
-    <div data-feed-kind="user" data-own-message="" data-feed-key={`unconfirmed:${item.key}`} data-unconfirmed-message={item.operationId}>
-      <UnconfirmedMessageRow conversation={conversation} item={item} />
+    <div data-feed-kind="user" data-own-message="" data-feed-key={`unconfirmed:${item.key}`} data-unconfirmed-message={delivery.state === "confirmed" ? undefined : item.operationId}>
+      <UnconfirmedMessageRow conversation={conversation} item={item} delivery={delivery} />
     </div>
   );
 }
 
-function UnconfirmedMessageRow({ conversation, item }: { conversation: string; item: UnconfirmedDelivery }) {
+function UnconfirmedMessageRow({ conversation, item, delivery }: { conversation: string; item: UnconfirmedDelivery; delivery: OperatorMessageState }) {
   const { t, locale } = useLocale();
-  const { delivery } = useOperatorMessage(item.retryLost ? conversation : undefined, item.key, item.status, item.operationId);
   const lost = delivery.state === "lost" && delivery.proof !== "reservation-fence";
   const copy = operatorMessageCopy(locale, delivery);
   // A team member's send is drawn under their name, as `OperatorMessageRow` draws it.
   const sender = useMessageProvenance().senderForSubmission(item.key);
   const at = Date.parse(item.at);
   const { text, whole } = useFullDeliveryText(item.operationId, item.text);
-  useReportDeliveryIssue(conversation, item.key, Number.isFinite(at) ? at : 0, lost);
+  const confirmed = delivery.state === "confirmed";
+  useReportDeliveryIssue(conversation, item.key, confirmed ? null : Number.isFinite(at) ? at : 0, lost);
+  if (confirmed) return (
+    <MessageDeliveryPresentation.Provider value={{
+      state: "confirmed", local: false, sender, redirect: copy.redirect,
+      controls: () => <span data-operator-delivery="confirmed" role="status" className="sr-only">{copy.label}</span>,
+    }}>
+      <UserMessageRow text={whole ? text : `${text.trimEnd()}…`} copyText={text} at={at} unfolded />
+    </MessageDeliveryPresentation.Provider>
+  );
   const actions: MessageMenuAction[] = lost && item.retryLost ? [
     { id: "retry", label: t("outbox.action.retry"), icon: RotateCcw, disabled: item.retry?.disabled, onSelect: item.retryLost },
   ] : [
@@ -77,7 +87,7 @@ function UnconfirmedMessageRow({ conversation, item }: { conversation: string; i
         <MessageDeliveryMenu scope={conversation} messageKey={item.key} text={text}
           at={Number.isFinite(at) ? at : null} tone={lost || item.failure ? "danger" : "warning"}
           dot={lost ? undefined : <UnconfirmedDot failed={Boolean(item.failure)} />}
-          inlineRetry={lost} state={lost ? "lost" : "unknown"} label={lost ? copy.label : item.status}
+          inlineRetry={lost} state={lost ? "lost" : "unknown"} label={lost || item.recovered ? copy.label : item.status}
           detail={lost ? copy.detail : item.failure ?? undefined} actions={actions}
           indicatorAttrs={{ "data-unconfirmed-indicator": item.operationId }} />
       ),
