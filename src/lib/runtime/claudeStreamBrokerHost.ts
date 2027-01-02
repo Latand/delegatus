@@ -1,5 +1,5 @@
 import { claudeSettingSourceArgs } from "@/lib/agent/spawnPolicy";
-import { StructuredAnswerError } from "./engineHost";
+import { authorizeRelease, type ReleaseGuard, StructuredAnswerError, StructuredReleaseRefusedError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
 import { CLAUDE_NATIVE_RESULT_LIMIT, supportsClaudeNativeDelivery, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeTranscriptMembers, sameNativeWriter,
@@ -637,7 +637,6 @@ const DEFAULT_TERMINATION_CAPTURE_RETRY_MS = 1_000;
 
 /** Records the tree a stop read, and true only once it is durable (#2790). */
 export type TerminationCaptureListener = (root: number, tree: readonly ProcessIdentity[]) => boolean | Promise<boolean>;
-type ReleaseGuard = () => Promise<{ status: 403 | 409 | 500; error: string } | null>;
 
 export { claudeHostEndText };
 
@@ -2750,7 +2749,6 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   async release(): Promise<void> {
-    this.turnSilence.stop();
     if (this.released) { await this.joinNativePersistence(); return this.eventSync.through(); }
     if (!this.releasePromise) {
       const attempt = this.releaseAndReap();
@@ -4170,10 +4168,14 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     /* Pending work hears "released" only from `finishRelease`, once the child
        is reaped. A stop that cannot prove the child ended says so instead, so
        no receipt reads "released" beside a process still writing (#2790). */
-    if (!await this.startTermination() && this.releaseFence) {
+    try {
+      if (!await this.startTermination() && this.releaseFence) {
+        throw new StructuredReleaseRefusedError("Claude child identity changed before signalling");
+      }
+    } catch (error) {
       this.releasing = false;
       this.unpinHeldStream();
-      throw new Error("Claude child identity changed before signalling");
+      throw error;
     }
     /* A tree that could not be recorded whole was not signalled at all: the
        child still runs, its stream intact, and the release is refused rather
@@ -4313,6 +4315,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private releaseFenceHolds(): boolean {
+    if (this.releaseGuard?.signal?.aborted) return false;
     const expected = this.releaseFence;
     if (!expected) return true;
     const pid = nativeProcessId(this.child);
@@ -4415,8 +4418,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     // Capture admission can await a durable registry writer. Recheck the
     // caller's retirement authority after that boundary, immediately before
     // closing stdin or signalling the native process.
-    if (this.releaseGuard && await this.releaseGuard()) return false;
+    if (this.releaseGuard) await authorizeRelease(this.releaseGuard);
     if (!this.releaseFenceHolds()) return false;
+    this.turnSilence.stop();
     this.clearCaptureRetry();
     let withdrawEof: (() => void) | undefined;
     if (!this.reaped && this.childStartIdentity !== null && this.processIdentity(nativeProcessId(this.child)!) === this.childStartIdentity

@@ -18,7 +18,7 @@ import { normalizeNativeQueueObservation } from "./nativeQueueContent";
 import { agentCodexPublicationPolicy } from "@/lib/git/agentPublicationIdentity";
 import { CodexRealtimeTranscript } from "./codexRealtimeTranscript";
 import type { NativeQueueInput } from "./nativeCodexQueue";
-import { StructuredAnswerError, StructuredSendRefusedError } from "./engineHost";
+import { authorizeRelease, type ReleaseGuard, StructuredAnswerError, StructuredReleaseRefusedError, StructuredSendRefusedError } from "./engineHost";
 import type { DeliveryTimingMark, DeliveryTimingObserver, FirstDispatchEvidence } from "./engineHost";
 import { basename } from "node:path";
 import os from "node:os";
@@ -1514,6 +1514,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private resolveTermination: (() => void) | null = null;
   private failureCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   private releasePromise: Promise<void> | null = null;
+  private releaseSignal?: AbortSignal;
   private releaseFenceExit?: () => Promise<void> | undefined;
   private cleanHome?: CleanCodexHome;
   private releaseCleanup: (() => void) | null;
@@ -3882,37 +3883,39 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   async release(): Promise<void> {
-    this.turnSilence.stop();
     await this.releaseTransport();
     await this.eventSync.through();
     await this.persistenceFlush?.();
   }
 
-  private async releaseTransport(): Promise<void> {
+  private async releaseTransport(guard?: ReleaseGuard): Promise<void> {
     const owner = this.exitProcess;
-    if (!owner) return this.releaseTransportFenced();
+    if (!owner) return this.releaseTransportFenced(guard);
     return withRecordedHostFence(owner, async () => {
       if (!this.released && !this.reconnecting && recordedOwnerHeld(owner))
         throw new Error("recorded check custody still requires this native host");
-      return this.releaseTransportFenced();
+      return this.releaseTransportFenced(guard);
     });
   }
 
-  private async releaseTransportFenced(): Promise<void> {
+  private async releaseTransportFenced(guard?: ReleaseGuard): Promise<void> {
     if (this.released) return;
-    this.gateCheckAbort.abort();
-    this.settleArmedTierCut("host-gone");
+    if (guard) {
+      await authorizeRelease(guard);
+      if (this.released || this.releasing || this.releasePromise || this.childProcessOwnership() !== "owned"
+        || guard.signal?.aborted) throw new StructuredReleaseRefusedError("Codex host changed during release");
+    }
     if (this.reconnecting) {
+      this.beginRelease();
       this.disconnectSocketConnection();
       const cleanup = this.releaseCleanup;
       this.releaseCleanup = null;
       cleanup?.();
       return;
     }
-    this.nativeQueue?.queue.dispose();
     if (!this.releasePromise) {
       this.releaseFenceExit = this.exitProcess ? currentRecordedHostFenceExit() : undefined;
-      const attempt = this.releaseAndReap();
+      const attempt = this.releaseAndReap(guard);
       this.releasePromise = attempt;
       void attempt.catch(() => {
         if (this.releasePromise === attempt) {
@@ -3926,19 +3929,26 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   /** Ends this host only while its child still has the exact kernel identity
       carried by the operator's resource row. */
-  async releaseIfOwned(expected: Readonly<ProcessIdentity>): Promise<boolean> {
+  async releaseIfOwned(expected: Readonly<ProcessIdentity>, guard?: ReleaseGuard): Promise<boolean> {
     const pid = nativeProcessId(this.child);
     if (this.released || this.releasing || this.releasePromise !== null
       || !pid || expected.startIdentity === null
       || pid !== expected.pid
       || this.childStartIdentity !== expected.startIdentity
       || this.childProcessOwnership() !== "owned") return false;
-    await this.release();
+    await this.releaseTransport(guard);
+    await this.eventSync.through();
+    await this.persistenceFlush?.();
     return true;
   }
 
-  private async releaseAndReap(): Promise<void> {
-    this.realtimeDeliveryEpoch += 1;
+  private beginRelease(): void {
+    this.turnSilence.stop();
+    this.gateCheckAbort.abort();
+    this.settleArmedTierCut("host-gone");
+  }
+
+  private async releaseAndReap(guard?: ReleaseGuard): Promise<void> {
     /* Hang up before the process goes away. A realtime call the backend still
        believes is open holds the account's concurrent slot, and every later
        call is refused with "You have reached your usage limit." — the same
@@ -3949,10 +3959,20 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (this.realtimeSessionId) {
       const hangup = this.rpc("thread/realtime/stop", { threadId: this.identity.threadId }, REALTIME_HANGUP_TIMEOUT_MS);
       await hangup.catch(() => undefined);
+      if (guard) {
+        await authorizeRelease(guard);
+        if (guard.signal?.aborted || this.childProcessOwnership() !== "owned") {
+          throw new StructuredReleaseRefusedError("Codex host changed during hangup");
+        }
+      }
       this.realtimeSessionId = null;
-    this.realtimeTranscript.end();
+      this.realtimeTranscript.end();
     }
+    this.releaseSignal = guard?.signal;
     this.releasing = true;
+    this.beginRelease();
+    this.nativeQueue?.queue.dispose();
+    this.realtimeDeliveryEpoch += 1;
     this.rejectRealtimeStart(new Error("Codex app-server host released"));
     this.rejectPendingAnswers(new Error("Codex app-server host released"));
     this.rejectPendingDeliveries(new Error("Codex app-server host released"));
@@ -4112,6 +4132,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   private signalTermination(signal: NodeJS.Signals): TerminationSignalResult {
+    if (this.releaseSignal?.aborted) return "unsafe";
     // Fatal OOM cleanup is owned by the cell, without legacy group signals.
     if (this.memoryCell?.fatalMemoryExit) return "attempted";
     const protectedSignal = signalAgentDomain(this.child, signal, () => this.recordTerminationIntent(signal));

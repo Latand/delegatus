@@ -7,6 +7,7 @@ import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { determined } from "@/lib/runtime/determinable";
 import { runStructuredHostRetirementSweep } from "@/lib/runtime/structuredHostRetirement";
+import { RuntimeHostUnavailableError } from "@/lib/runtime/client";
 import { AgentStateService } from "./service";
 import { AGENT_STATE_POLICY } from "./model";
 import { readAgentStateMetrics, readAgentProjection, subjectId } from "./store";
@@ -19,7 +20,46 @@ const [role, root, engineValue, pidValue, portValue] = process.argv.slice(2);
 const engine = engineValue as FixtureEngine;
 const output = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const input = readline.createInterface({ input: process.stdin });
-if (role === "native") {
+if (role === "budget" || role === "outage") {
+  const registry = new AgentRegistry(path.join(root!, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  if (!registry.agentStateProcessEntries().length) {
+    const initial = fixtureRegistry(root!, "codex", captureProcessIdentity(process.ppid), null);
+    const records = fixtureRecords("codex");
+    fs.writeFileSync(path.join(root!, "native.jsonl"), records.open.map(row => JSON.stringify(row)).join("\n") + "\n");
+    const seed = initial.entries[`codex:${FIXTURE_SESSION}`]!;
+    const conversation = initial.conversations[FIXTURE_CONVERSATION]!;
+    await registry.deliveryWriteOrBusy({ label: "fixture.budget" }, () => registry.agentStateWrite(file => {
+      const ids = role === "outage" ? "LKJIHGFEDCBA" : Array.from({ length: 89 }, (_, i) => String(89 - i).padStart(2, "0"));
+      for (const id of ids) {
+        const entry = structuredClone(seed);
+        entry.key.sessionId = id;
+        file.entries[`codex:${id}`] = entry;
+        const copy = structuredClone(conversation);
+        copy.id = `conversation_budget-${id}`;
+        copy.generations[0]!.id = id;
+        file.conversations[copy.id] = copy;
+      }
+    }));
+  }
+  let elapsed = 0;
+  const visited: string[] = [];
+  const service = new AgentStateService({ registry, now: () => FIXTURE_NOW + 2000, monotonic: () => elapsed,
+    owns: () => true, process: processIdentityStatus, memory: () => null, release: "fixture",
+    publish: async (row, current, step) => {
+      visited.push(row.entryKey);
+      if (role === "outage" && row.entryKey === "codex:A") {
+        step!.mark("session-read");
+        throw new RuntimeHostUnavailableError("runtime host request timed out");
+      }
+      elapsed += role === "outage" ? 3000 : 1000;
+      return current();
+    } });
+  await service.request();
+  output({ visited, metrics: readAgentStateMetrics(registry) });
+  service.stop();
+  registry.close();
+  input.close();
+} else if (role === "native") {
   const records = engine === "claude" ? currentClaudeRecords(40) : fixtureRecords(engine);
   const append = (rows: unknown[]) => fs.appendFileSync(path.join(root!, "native.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
   let starts = 0;

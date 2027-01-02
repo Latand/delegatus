@@ -45,3 +45,24 @@ test("the runtime host serves files revision without constructing a snapshot", a
     expect(await host.handle({ id: "synthetic-request", method: "files-revision" })).toEqual({ id: "synthetic-request", ok: true, result: 17 });
   } finally { journal.close(); }
 });
+
+test("expired reconciliation cannot bump files after waiting on another writer or a late scalar read", async () => {
+  const started = Promise.withResolvers<void>();
+  const scalar = Promise.withResolvers<number>();
+  const controller = new AbortController();
+  let reads = 0, writes = 0;
+  const client = {
+    filesRevision: async () => { reads++; started.resolve(); return scalar.promise; },
+    append: async () => { writes++; },
+  } as unknown as RuntimeHostClient;
+  const pending = publishFilesRevision(client, controller.signal);
+  await started.promise;
+  const queued = publishFilesRevision(client, controller.signal);
+  controller.abort(new Error("expired"));
+  scalar.resolve(7);
+  const results = await Promise.allSettled([pending, queued]);
+  expect(results.map(row => row.status)).toEqual(["rejected", "rejected"]);
+  expect([reads, writes]).toEqual([1, 0]);
+  await publishFilesRevision(client);
+  expect([reads, writes]).toEqual([2, 1]);
+});

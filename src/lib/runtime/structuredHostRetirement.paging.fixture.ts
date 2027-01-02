@@ -38,12 +38,13 @@ const reused = scenario === "gone-reused";
 const unknown = scenario === "identity-unknown";
 const liveLag = scenario === "live-lag" || unknown;
 const batchScenario = scenario.startsWith("batch-");
-const paging = scenario === "paging" || batchScenario;
+const stall = scenario === "stall";
+const paging = scenario === "paging" || batchScenario || stall;
 const refuses = (index: number) => scenario === "batch-wrap" || index <= 8 || index >= 513 && index <= 520;
 if (!fs.existsSync(filename)) {
   const entries: Record<string, unknown> = {};
   const conversations: Record<string, unknown> = {};
-  const count = scopeRelease ? 1 : scenario === "batch-progress" ? 1024 : scenario === "batch-wrap" ? 32 : scenario === "paging" ? 524 : 6;
+  const count = stall ? 2 : scopeRelease ? 1 : scenario === "batch-progress" ? 1024 : scenario === "batch-wrap" ? 32 : scenario === "paging" ? 524 : 6;
   const indices = Array.from({ length: count }, (_, index) => index + 1);
   // Registration order must not hide a sorted-page starvation regression.
   if (batchScenario) indices.sort((a, b) => Number(refuses(a)) - Number(refuses(b)) || a - b);
@@ -310,7 +311,19 @@ if (curator && !fs.existsSync(curatorIdFile)) {
   settle(running, { sources: { ...defaultSeatTickAdmissionSources(), now: () => NOW }, archive: () => {} }, null, "Curation completed");
 }
 const before = registry.readOnlySnapshot();
-const report = await runStructuredHostRetirementSweep(dependencies);
+if (stall) {
+  const expiry = new AbortController();
+  dependencies.signal = expiry.signal;
+  dependencies.treePss = pids => {
+    if (pids.includes(2_000_000_001)) expiry.abort(new Error("measurement expired"));
+    return { bytes: null, measuredProcesses: 0 };
+  };
+}
+const report = await runStructuredHostRetirementSweep(dependencies).catch(error => {
+  if (!stall || error !== dependencies.signal?.reason) throw error;
+  console.log(JSON.stringify({ terminated, attempted, expired: true }));
+  process.exit(0);
+});
 const status = projectRetirementStatus({ project: "fixture-project" }, {
   readReport: () => fs.readFileSync(statePath("host-retirement-report.json")), now: () => NOW,
   subject: (id, key) => {

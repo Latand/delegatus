@@ -1,9 +1,8 @@
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
 import { observeAgentProcess } from "@/lib/agentState/process";
 import { AGENT_STATE_POLICY } from "@/lib/agentState/model";
-import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
+import { conversationRevision, entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { fileSignature, NATIVE_SIZE_REFUSALS } from "@/lib/agentState/transcript";
-import { servingAgentStateService } from "@/lib/agentState/service";
 import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { agentScopeTaskCount, classifyAgentScopes, describeAgentScope, forgetReleasedAgentScope, releasedAgentScopes, scanAgentScopes, type AgentScopeLeftover, type AgentScopeObservation, type RecordedAgentScope, type ReleasedAgentScope } from "./agentScopeLeftovers";
 import { agentScopeProcesses } from "./backgroundCommandSpare";
@@ -956,6 +955,8 @@ type GoneHostReconciliation =
   | { status: "failed"; reason: string };
 
 export interface StructuredHostRetirementDependencies {
+  signal?: AbortSignal;
+  onStep?: (step: string) => void;
   requireAgentState?: boolean;
   publicationState?: () => "ready" | "rebinding" | "unbound";
   snapshot?: () => RegistryFile;
@@ -1580,6 +1581,15 @@ function retirementSubject(
             && !facts.obligations.value.some(obligation => obligation.startsWith("background:"))
             && (!memory || memory.activeTurnRef === null);
           currentAttention = memory?.pendingAttention ?? facts.attention.value;
+          // Between passes the conversation can reopen without changing
+          // the entry or the transcript. A terminal observation cannot
+          // overrule newer work or a host still flushing its turn.
+          if (conversation?.generations.at(-1)?.id === key.sessionId
+            && conversation.turn.state === "busy" && turnOpen === false
+            && central.busyConversationRevision !== conversationRevision(inputs.file, entry)) {
+            centralSettled = false;
+          }
+          if (memory?.terminalPending) { centralSettled = null; centralWhy = "turn settlement pending"; }
           if (memory?.attentionUnverified) { centralSettled = null; centralWhy = "current attention cannot be verified"; }
           if (centralSettled === false && turnOpen !== false && !oversizedIdle && facts.owner.value === "absent"
             && facts.obligations.value.length === 0 && currentAttention.length === 0
@@ -1730,9 +1740,10 @@ function refuse(
 export async function runStructuredHostRetirementSweep(
   dependencies: StructuredHostRetirementDependencies = {},
 ): Promise<StructuredHostRetirementReport> {
-  // The serving owner joins the same bounded reconciliation before selecting
-  // unowned actions. Isolated callers can supply their own recorded snapshot.
-  if (!dependencies.snapshot) await servingAgentStateService()?.request();
+  // A census can be between two subjects. Missing or changed evidence
+  // refuses that subject alone. Never join the serving reconciler here.
+  const { signal, onStep } = dependencies;
+  signal?.throwIfAborted();
   const now = dependencies.now ?? Date.now;
   const startedAtMs = now();
   /* An off switch must never read as "retire anything idle at all": a direct
@@ -1762,6 +1773,8 @@ export async function runStructuredHostRetirementSweep(
   // Refresh after waits. The synchronous authorizers still validate the current
   // projection when they read the target and check process and registry custody.
   const refreshPipelineEvidence = async () => {
+    signal?.throwIfAborted();
+    onStep?.("pipeline-evidence");
     try { pipelineReader = await pipelineRetirementReader({ now: now(), idleMs }); }
     catch { pipelineReader = null; }
   };
@@ -1907,12 +1920,16 @@ export async function runStructuredHostRetirementSweep(
       });
     };
     return terminateStructuredHostTree(ref, {
+      releaseSignal: signal,
       authorize: () => captureRefusal ?? authorize(),
       ...(preservePipelineWaiver ? { authorizeAsync: async () => { await refreshPipelineEvidence(); return null; } } : {}),
       stopOrigin: { path: "idle-retirement-sweep", operationId: `${startedAtMs}:${ref.sessionId}` },
       orphanAlarmRegistry: agentRegistry(),
       keepReleasedScopes: true,
       graceMs,
+      // Registration and explicit stops share this reservation. A busy
+      // host can wait for the next sweep without occupying the whole batch.
+      fenceWaitMs: 750,
       deadlineMs: graceMs + TERMINATION_DEADLINE_MARGIN_MS,
       persistCapturedTree: preservePipelineWaiver ? async identities => {
         await refreshPipelineEvidence();
@@ -1920,8 +1937,11 @@ export async function runStructuredHostRetirementSweep(
       } : persistCapturedTree,
     });
   });
-  const record = dependencies.record ?? recordRetirementReport;
-  const publicationState = dependencies.publicationState ?? structuredDeliveryPublicationState;
+  const record = (report: StructuredHostRetirementReport) => {
+    signal?.throwIfAborted();
+    (dependencies.record ?? recordRetirementReport)(report);
+  };
+  const publicationState = () => signal?.aborted ? "unbound" : (dependencies.publicationState ?? structuredDeliveryPublicationState)();
   const pidAlive = dependencies.pidAlive ?? observedPidAlive;
   const measurePss = dependencies.treePss ?? treePss;
   const processStatus = (process: ProcessIdentity, alive = pidAlive(process.pid)) => {
@@ -2050,6 +2070,7 @@ export async function runStructuredHostRetirementSweep(
           } });
           leftoverScopesStopped.push({ key, conversationId: registryConversationsForEntryKey(snapshot(), key).at(-1)?.id ?? null, unit: scope.unit, tasks });
         }
+        signal?.throwIfAborted();
         await forgetReleasedAgentScope(registryFile, scope.unit);
       } catch (error) {
         remaining.push({ key, unit: scope.unit, root });
@@ -2173,8 +2194,10 @@ export async function runStructuredHostRetirementSweep(
   const planned = retirementInputs({ ...sources, snapshot: () => file }, startedAtMs, candidates.map(entry => sessionKeyId(entry.key)));
   report.evaluated = candidates.length;
 
-  const qualified: Array<{ subject: StructuredHostRetirementSubject; transcriptSignature: string | null }> = [];
-  const goneCandidates: typeof candidates = [];
+  const attempts: Array<{ index: number } & (
+    { gone: typeof candidates[number] } | { subject: StructuredHostRetirementSubject; transcriptSignature: string | null }
+  )> = [];
+  let qualified = 0;
   let continuationCount = candidates.length;
   for (const [index, entry] of candidates.entries()) {
     const publication = publicationState();
@@ -2190,7 +2213,7 @@ export async function runStructuredHostRetirementSweep(
       // Gone identities reconcile before live-work clauses. This path never
       // enters runtime release, native release or a signal ladder; a scope
       // still loaded is stopped only when the full verdict passes for its row.
-      goneCandidates.push(entry);
+      attempts.push({ index, gone: entry });
       continue;
     }
     const subject = retirementSubject(entry, planned, readers);
@@ -2203,7 +2226,7 @@ export async function runStructuredHostRetirementSweep(
       refuse(report, subject, verdict, false, identity === "alive");
       continue;
     }
-    if (qualified.length >= batch) {
+    if (qualified >= batch) {
       report.deferred += 1;
       // These hosts qualified but were never admitted to an attempt. Keep the
       // checkpoint before the first one, even if the admitted batch all refuses.
@@ -2215,27 +2238,18 @@ export async function runStructuredHostRetirementSweep(
     let transcriptSignature: string | null = null;
     try { transcriptSignature = fileSignature(fs.statSync(entry.artifactPath!, { bigint: true })); }
     catch { /* The default authorizer refuses before capture or any effect. */ }
-    qualified.push({ subject, transcriptSignature });
+    qualified++;
+    attempts.push({ index, subject, transcriptSignature });
   }
 
-  const visited = new Set(candidates.slice(0, continuationCount).map(entry => sessionKeyId(entry.key)));
-  const unvisited = all.filter(entry => !visited.has(sessionKeyId(entry.key)));
-  const oldest = unvisited.reduce<typeof unvisited[number] | null>((oldest, entry) =>
-    oldest === null || entry.updatedAt < oldest.updatedAt ? entry : oldest, null);
-  const afterKey = continuationCount ? sessionKeyId(candidates[continuationCount - 1]!.key) : all.length ? beforeKey : null;
-  report.progress = { beforeKey, afterKey, wrapped: beforeKey !== null && (next < 0 || start + continuationCount > all.length),
-    candidates: all.length, unvisited: unvisited.length,
-    oldestUnvisited: oldest ? { key: sessionKeyId(oldest.key), updatedAt: oldest.updatedAt } : null };
-
-  // Persist the attempted-work boundary before the first admission/termination
-  // await. A failed write aborts visibly; restart resumes before deferred work.
-  (dependencies.writeCursor ?? writeRetirementCursor)(afterKey);
-
+  const persist = dependencies.writeCursor ?? writeRetirementCursor;
+  let attempted = 0;
   const reconcileGoneAndReport = async (entry: RegistryFile["entries"][string], conversationId: string | null,
     unflushed: StructuredHostUnflushedEvents | null, stoppedBySweep = false): Promise<boolean> => {
     const process = recordedScopeProcess(entry.structuredHost)!;
     const key = sessionKeyId(entry.key);
     try {
+      onStep?.("gone");
       const outcome = await reconcileGone(entry);
       if (outcome.status === "gone") {
         if (!stoppedBySweep) report.gone!.push({ key, conversationId, process, ...(unflushed ? { unflushedEvents: unflushed } : {}) });
@@ -2249,23 +2263,29 @@ export async function runStructuredHostRetirementSweep(
     }
     return false;
   };
-  for (const entry of goneCandidates) {
-    const publication = publicationState();
-    if (publication !== "ready") { report.standDown = publication; break; }
-    const key = sessionKeyId(entry.key);
-    const subject = retirementSubject(entry, planned, readers);
-    await reconcileGoneAndReport(entry, planned.conversationsBySession.get(key)?.id ?? null, unflushedEvents(subject));
-  }
-
+  // Keep gone and live attempts in cursor order. A stalled await consumes
+  // its own turn, never the turns of peers still waiting in this batch.
   let parents: Map<number, number> | null = null;
-  for (const { subject: planning, transcriptSignature } of qualified) {
+  for (const attempt of attempts) {
+    if (attempt.index >= continuationCount) break;
     const publication = publicationState();
     if (publication !== "ready") { report.standDown = publication; break; }
+    attempted = attempt.index + 1;
+    persist(sessionKeyId(candidates[attempt.index]!.key));
+    if ("gone" in attempt) {
+      const entry = attempt.gone;
+      const key = sessionKeyId(entry.key);
+      const subject = retirementSubject(entry, planned, readers);
+      await reconcileGoneAndReport(entry, planned.conversationsBySession.get(key)?.id ?? null, unflushedEvents(subject));
+      continue;
+    }
+    const { subject: planning, transcriptSignature } = attempt;
     // Kernel PSS accounting may be slow. Do it off the event loop and re-prove
     // every live fact after the await, before handing any authority to a stop.
     parents ??= ppids();
     const tree = descendantPids(planning.process.pid, parents);
     const measured = memoryOf(tree);
+    onStep?.("measure-pss");
     const pss = await withViewerOperation("hosts.retirement", () => measurePss(tree));
     await refreshPipelineEvidence();
     const afterMeasurement = publicationState();
@@ -2348,6 +2368,7 @@ export async function runStructuredHostRetirementSweep(
 
     let outcome: StructuredHostTerminationOutcome;
     try {
+      onStep?.("terminate");
       outcome = await terminate(ref, planned, transcriptSignature, subject,
         plannedWithWaiver || needsPipelineWaiver(subject, checkedAt, idleMs));
     } catch (error) {
@@ -2453,7 +2474,21 @@ export async function runStructuredHostRetirementSweep(
     parents = null;
   }
 
+  signal?.throwIfAborted();
+  if (report.standDown) continuationCount = attempted;
+  const visited = new Set(candidates.slice(0, continuationCount).map(entry => sessionKeyId(entry.key)));
+  const unvisited = all.filter(entry => !visited.has(sessionKeyId(entry.key)));
+  const oldest = unvisited.reduce<typeof unvisited[number] | null>((oldest, entry) =>
+    oldest === null || entry.updatedAt < oldest.updatedAt ? entry : oldest, null);
+  const afterKey = continuationCount ? sessionKeyId(candidates[continuationCount - 1]!.key) : all.length ? beforeKey : null;
+  report.progress = { beforeKey, afterKey, wrapped: beforeKey !== null && (next < 0 || start + continuationCount > all.length),
+    candidates: all.length, unvisited: unvisited.length,
+    oldestUnvisited: oldest ? { key: sessionKeyId(oldest.key), updatedAt: oldest.updatedAt } : null };
+
+  if (!report.standDown && (!attempted || attempted < continuationCount)) persist(afterKey);
+
   if (client && publicationState() === "ready") {
+    onStep?.("unregistered");
     report.unregisteredAgents = await reconcileUnregisteredAgentProcesses({
       registry: agentRegistry(), client, now, idleMs, treeIdle: treeHasOnlyMcpChildren,
       ready: () => publicationState() === "ready",
@@ -2478,6 +2513,7 @@ export async function runStructuredHostRetirementSweep(
   const releasedScopesOf = dependencies.releasedScopesOf ?? (dependencies.snapshot ? null : agentRegistry().filename);
   let released: RecordedAgentScope[] = [];
   if (releasedScopesOf && publicationState() === "ready") {
+    onStep?.("released-scopes");
     try { released = await settleReleasedScopes(releasedScopesOf); }
     catch (error) { console.error("[host retirement] released scopes deferred", safeReason(error)); }
   }
@@ -2522,12 +2558,14 @@ let unrecordedScopesBefore: ReadonlySet<string> = new Set();
 export async function reconcileStructuredHostRetirement(dependencies: {
   env?: Readonly<Record<string, string | undefined>>;
   sweep?: (idleMs: number) => Promise<StructuredHostRetirementReport>;
+  signal?: AbortSignal;
+  onStep?: (step: string) => void;
 } = {}): Promise<StructuredHostRetirementReport | null> {
   const idleMs = structuredHostRetirementIdleMs(dependencies.env ?? process.env);
   if (idleMs === null) return null;
   const sweep = dependencies.sweep
     ?? ((value: number) => runStructuredHostRetirementSweep({
-      idleMs: value,
+      idleMs: value, signal: dependencies.signal, onStep: dependencies.onStep,
       orphanIdleMs: structuredHostRetirementIdleMs(dependencies.env ?? process.env, DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS) ?? undefined,
     }));
   try {
@@ -2540,6 +2578,7 @@ export async function reconcileStructuredHostRetirement(dependencies: {
 
 const retirementHost = globalThis as typeof globalThis & {
   __llvStructuredHostRetirementTimer?: ReturnType<typeof setInterval>;
+  __llvRetirementAbort?: AbortController;
 };
 
 /**
@@ -2558,28 +2597,50 @@ const retirementHost = globalThis as typeof globalThis & {
  */
 export function startStructuredHostRetirement(ports: {
   scheduleInterval?: (callback: () => void, delayMs: number) => ReturnType<typeof setInterval>;
-  sweep?: () => Promise<unknown>;
+  sweep?: (signal: AbortSignal) => Promise<unknown>;
+  deadlineMs?: number;
   intervalMs?: number;
 } = {}): void {
   if (retirementHost.__llvStructuredHostRetirementTimer) return;
   const schedule = ports.scheduleInterval ?? ((callback, delayMs) => setInterval(callback, delayMs));
-  const sweep = ports.sweep ?? (async () => {
-    // The inventory reaper runs in a sidecar. Settle historical launch
-    // markers here, where the serving release owns structured hosts.
+  const sweep = async (signal: AbortSignal, onStep: (step: string) => void) => {
+    await reconcileStructuredHostRetirement({ signal, onStep });
+    signal.throwIfAborted();
+    // Auxiliary maintenance has its own potentially slow runtime calls.
+    // Always give qualified hosts the first chance at the interval.
     if (process.env.LLV_STATE_OWNER === "viewer" && process.env.NODE_ENV !== "test") {
+      onStep("spawn-markers");
       const { settleStaleSpawnMarkerBatch } = await import("./structuredSpawn");
-      await settleStaleSpawnMarkerBatch(agentRegistry(), runtimeHostClient());
+      signal.throwIfAborted();
+      await settleStaleSpawnMarkerBatch(agentRegistry(), runtimeHostClient(), { assertActive: () => signal.throwIfAborted() });
     }
-    await releaseIdleStructuredHostEventWindows();
-    return reconcileStructuredHostRetirement();
-  });
-  let running = false;
+    signal.throwIfAborted();
+    onStep("event-windows");
+    await releaseIdleStructuredHostEventWindows(signal);
+  };
   const timer = schedule(() => {
-    if (running) return;
-    running = true;
+    if (retirementHost.__llvRetirementAbort) return;
+    const controller = retirementHost.__llvRetirementAbort = new AbortController();
+    const { signal } = controller;
+    let step = "sweep";
+    const deadlineMs = ports.deadlineMs ?? STRUCTURED_HOST_RETIREMENT_INTERVAL_MS * 0.9;
+    const deadline = setTimeout(() => controller.abort(new Error(`deadline during ${step} after ${deadlineMs}ms`)), deadlineMs);
+    deadline.unref?.();
+    const release = () => {
+      clearTimeout(deadline);
+      if (retirementHost.__llvRetirementAbort === controller) delete retirementHost.__llvRetirementAbort;
+    };
     void withViewerOperation("hosts.retirement", async () => {
-      try { await sweep(); }
-      finally { running = false; }
+      const cancelled = Promise.withResolvers<never>();
+      const abort = () => cancelled.reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        const work = ports.sweep ? ports.sweep(signal) : sweep(signal, name => { step = name; });
+        await Promise.race([work.finally(release), cancelled.promise]);
+      } finally {
+        signal.removeEventListener("abort", abort);
+        release();
+      }
     }).catch(error => console.error("[host retirement] sweep failed", error));
   }, ports.intervalMs ?? STRUCTURED_HOST_RETIREMENT_INTERVAL_MS);
   timer.unref?.();
@@ -2592,4 +2653,5 @@ export function stopStructuredHostRetirement(): void {
   const timer = retirementHost.__llvStructuredHostRetirementTimer;
   if (timer) clearInterval(timer);
   retirementHost.__llvStructuredHostRetirementTimer = undefined;
+  retirementHost.__llvRetirementAbort?.abort();
 }

@@ -40,7 +40,7 @@ import type {
   RuntimeEvent,
   SessionMaterializationEvidence,
 } from "./engineHost";
-import { normalizeQueueEntry, StructuredHostAdoptionCleanupError } from "./engineHost";
+import { authorizeRelease, normalizeQueueEntry, type ReleaseGuard, StructuredHostAdoptionCleanupError, StructuredReleaseRefusedError } from "./engineHost";
 import { attachRuntimeEvents, boundMap, HostEventSync, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
 import {
   FileRuntimeEventStore,
@@ -402,6 +402,7 @@ export class CopilotAcpHost implements EngineHost {
   private releaseCleanup: (() => void) | null;
   private terminationTimer: ReturnType<typeof setTimeout> | null = null;
   private terminationStarted = false;
+  private releaseGuard?: ReleaseGuard;
   private releaseFence: Readonly<ProcessIdentity> | null = null;
   private readonly reapedPromise: Promise<void>;
   private resolveReaped!: () => void;
@@ -776,7 +777,6 @@ export class CopilotAcpHost implements EngineHost {
   }
 
   async release(): Promise<void> {
-    this.turnSilence.stop();
     if (this.released) return this.eventSync.through();
     if (!this.releasePromise) {
       const attempt = this.releaseAndReap();
@@ -790,7 +790,7 @@ export class CopilotAcpHost implements EngineHost {
   }
 
   /** Resource cleanup may release only the exact child the row authorized. */
-  async releaseIfOwned(expected: Readonly<ProcessIdentity>): Promise<boolean> {
+  async releaseIfOwned(expected: Readonly<ProcessIdentity>, guard?: ReleaseGuard): Promise<boolean> {
     const pid = nativeProcessId(this.child);
     if (this.released || this.releasing || this.releasePromise !== null
       || !pid || expected.startIdentity === null
@@ -798,10 +798,12 @@ export class CopilotAcpHost implements EngineHost {
       || this.childStartIdentity !== expected.startIdentity
       || this.processIdentity(pid) !== expected.startIdentity) return false;
     this.releaseFence = expected;
+    this.releaseGuard = guard;
     try {
       await this.release();
       return true;
     } finally {
+      this.releaseGuard = undefined;
       if (this.releaseFence === expected) this.releaseFence = null;
     }
   }
@@ -1079,6 +1081,16 @@ export class CopilotAcpHost implements EngineHost {
   }
 
   private async releaseAndReap(): Promise<void> {
+    const turn = this.turnCounter;
+    const guard = this.releaseGuard;
+    const check = () => {
+      const expected = this.releaseFence;
+      if (guard?.signal?.aborted || turn !== this.turnCounter || expected &&
+        (nativeProcessId(this.child) !== expected.pid || this.processIdentity(expected.pid) !== expected.startIdentity)) {
+        throw new StructuredReleaseRefusedError("ACP host changed during release");
+      }
+    };
+    if (guard) { await authorizeRelease(guard); check(); }
     if (!this.dead && !this.reaped && this.identity.sessionId !== "pending") {
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
@@ -1086,6 +1098,11 @@ export class CopilotAcpHost implements EngineHost {
         new Promise<void>((resolve) => { timer = setTimeout(resolve, SESSION_CLOSE_TIMEOUT_MS); }),
       ]).finally(() => { if (timer) clearTimeout(timer); });
     }
+    // A close request can still be outstanding when a new prompt starts.
+    // Refuse before rejecting any RPC, ending stdin or signalling the child.
+    if (guard) await authorizeRelease(guard);
+    if (this.releaseFence) check();
+    this.turnSilence.stop();
     this.releasing = true;
     this.rejectPending(new Error("Copilot ACP host released"));
     if (!this.startTermination() && this.releaseFence) {
@@ -1157,6 +1174,7 @@ export class CopilotAcpHost implements EngineHost {
   }
 
   private signalReleaseGroup(signal: NodeJS.Signals): boolean {
+    if (this.releaseGuard?.signal?.aborted) return false;
     // The memory cell owns fatal OOM cleanup through its unit or verified tree.
     if (this.memoryCell?.fatalMemoryExit) return true;
     const expected = this.releaseFence;

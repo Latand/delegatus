@@ -1,3 +1,4 @@
+import { ReconciliationPass, type SubjectStep } from "./pass";
 import { cacheAgentObservation, clearAgentObservations } from "./projectionCache";
 import { listenForAgentStateInvalidation } from "./invalidation";
 import { statePath } from "@/lib/configDir";
@@ -16,13 +17,19 @@ import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { AGENT_STATE_POLICY, evaluateAgentState, fact, hostMemoryTurn, unknown, type AgentFacts, type AgentProjection, type Evidence, type NativeTurn } from "./model";
+import { AGENT_STATE_POLICY, evaluateAgentState, fact, hostMemoryTurn, unknown, type AgentFacts, type AgentProjection, type AgentStateMetrics, type Evidence, type NativeTurn } from "./model";
 import { recoverClaudeTurnEnd, type TurnJournalClient } from "./recoveredTurnEnd";
 import { AgentTranscriptCache, fileSignature, transcriptVersionMatches } from "./transcript";
 import { acknowledgeAgentProjection, artifactRevision, commitAgentObservation, conversationRevision, entryRevision,
-  readAgentProjection, readAgentStateMetrics, readAgentStatesPage, subjectId, copyAgentStateRow, recordAgentProcessEnded, pruneTerminalAgentProjection } from "./store";
+  readAgentProjection, readAgentStateMetrics, recordPassTiming, readAgentStatesPage, subjectId, copyAgentStateRow, recordAgentProcessEnded, pruneTerminalAgentProjection } from "./store";
 
 const digest = (v: unknown) => crypto.createHash("sha256").update(JSON.stringify(v)).digest("hex");
+// Metrics accept 128 characters. An engine prefix plus a maximum-length
+// Antigravity session id can exceed that even though each part is valid.
+function scanKey(entry: AgentRegistryEntry): string {
+  const key = sessionKeyId(entry.key);
+  return key.length <= 128 ? key : "~" + digest(key);
+}
 export const AGENT_STATE_INTERVAL_MS = AGENT_STATE_POLICY.reconcileMs;
 type Memory = { terminalPending?: boolean; activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; attentionUnverified?: boolean };
 export interface AgentStatePorts {
@@ -31,7 +38,9 @@ export interface AgentStatePorts {
   owns: () => boolean;
   process: (identity: ProcessIdentity) => "alive" | "dead" | "unverified";
   memory: (entry: AgentRegistryEntry, conversationId: string | null) => Memory | null;
-  publish: (projection: AgentProjection, current: () => boolean) => Promise<boolean>;
+  publish: (projection: AgentProjection, current: () => boolean, step?: SubjectStep) => Promise<boolean>;
+  monotonic?: () => number;
+  subjectMs?: number;
   release: string;
   backgroundWork?: typeof verifiedBackgroundWork;
   settleMemory?: (entry: AgentRegistryEntry, conversationId: string | null, turn: NativeTurn) => boolean;
@@ -73,6 +82,7 @@ function snapshotFacts(file: RegistryFile, entry: AgentRegistryEntry) {
 export class AgentStateService {
   readonly cache = new AgentTranscriptCache();
   private running: Promise<void> | null = null;
+  private refreshing = false;
   private readonly rssSamples = new Map<string, { bytes: number; at: number }>();
   private generation = 0;
   private readonly invalidated = new Set<string>();
@@ -114,18 +124,21 @@ export class AgentStateService {
       const generation = this.generation;
       const allowed = () => !this.stopped && this.generation === generation && this.ports.owns();
       const keys = [...this.invalidated].slice(0, 32);
-      for (const key of keys) this.invalidated.delete(key);
+      this.refreshing = true;
       const pending = withViewerOperation("agents.reconcile", async () => {
-        for (let offset = 0; offset < keys.length && allowed(); offset += 4) {
-          const entries = this.ports.registry.agentStateRead(file => keys.slice(offset, offset + 4)
-            .flatMap(key => file.entries[key]?.structuredHost?.process ? [copyAgentStateRow(file.entries[key]!)] : []));
-          const results = await Promise.allSettled(entries.map(entry => this.reconcile(entry, allowed)));
-          for (const result of results) if (result.status === "rejected") console.error("[agent state] changed subject deferred", result.reason);
+        const pass = this.newPass();
+        for (const key of keys) {
+          if (!allowed() || pass.expired) break;
+          this.invalidated.delete(key);
+          const entry = this.ports.registry.agentStateRead(file =>
+            file.entries[key]?.structuredHost?.process ? copyAgentStateRow(file.entries[key]!) : null);
+          if (entry) await this.observe(entry, allowed, pass, true);
           await yieldToRuntime();
         }
       });
       this.running = pending;
       void pending.finally(() => {
+        this.refreshing = false;
         if (this.running === pending) this.running = null;
         this.armDueWake();
         const next = this.invalidated.values().next().value;
@@ -144,79 +157,167 @@ export class AgentStateService {
     while (this.rssSamples.size > 4096) this.rssSamples.delete(this.rssSamples.keys().next().value!);
   }
   request(): Promise<void> {
-    if (this.running) return this.running;
+    // A continuous stream of keyed changes must still let the census run.
+    if (this.running) return this.refreshing ? this.running.then(() => this.request()) : this.running;
     const pending = new Promise<void>(resolve => setImmediate(resolve)).then(() => withViewerOperation("agents.reconcile", () => this.cycle()));
     this.running = pending;
     void pending.finally(() => { if (this.running === pending) { this.running = null; this.armDueWake(); } }).catch(() => undefined);
     return pending;
   }
+  private newPass() {
+    return new ReconciliationPass(this.ports.monotonic ?? (() => performance.now()), this.ports.subjectMs);
+  }
+
+  // A closed generation needs no more transcript parsing or journal writes.
+  // Check for new work even across a restart. Invalidation always forces a
+  // fresh observation, as does a change to any volatile source below.
+  private settled(entry: AgentRegistryEntry): AgentProjection | null {
+    const { registry, now } = this.ports;
+    const row = readAgentProjection(registry, subjectId(entry));
+    if (!row || row.facts.revision !== entryRevision(entry) || row.divergence || row.verdict.missing.length) return null;
+    const facts = row.facts;
+    if (!facts.turn.determined || facts.turn.value.state !== "closed"
+      || !facts.obligations.determined || facts.obligations.value.length
+      || !facts.attention.determined || facts.attention.value.length
+      || !facts.transcript.determined || !facts.owner.determined || !facts.process.determined) return null;
+    const at = now();
+    const rss = this.rssSamples.get(row.subject);
+    if ((rss && at >= rss.at && at - rss.at < AGENT_STATE_INTERVAL_MS ? rss.bytes : null) !== row.rssBytes) return null;
+    const source = registry.agentStateRead(file => {
+      const current = file.entries[row.entryKey];
+      return current && entryRevision(current) === facts.revision ? snapshotFacts(file, current) : null;
+    });
+    if (!source?.artifactBound || source.conversationId !== row.conversationId
+      || !source.obligationsComplete || source.obligations.length
+      || source.conversationCurrent && source.conversationTurnState === "busy" && row.busyConversationRevision !== source.conversationRevision
+      || source.conversationCurrent !== row.publishable) return null;
+    const memory = source.conversationCurrent ? this.ports.memory(entry, row.conversationId) : null;
+    const owner = entry.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
+    if (facts.owner.value === "held") {
+      if (!owner || this.ports.process(owner) !== "alive" || !memory || memory.terminalPending
+        || memory.activeTurnRef !== null || memory.attentionUnverified || memory.pendingAttention.length
+        || memory.eventCursor !== row.observedEventCursor
+        || memory.nativeTurnId != null && memory.nativeTurnId !== facts.turn.value.nativeId) return null;
+    } else if (memory || facts.owner.value !== "absent"
+      || entry.claimOwner !== null && (!owner || this.ports.process(owner) !== "dead")) return null;
+    if (this.ports.process(facts.process.value.identity) !== facts.process.value.status) return null;
+    if (facts.turn.evidence.source === "operation-ledger"
+      && hostTurnRecordIdentity(entry.key.sessionId) !== facts.turn.evidence.ref) return null;
+    try {
+      if (fileSignature(fs.statSync(entry.artifactPath!, { bigint: true })) !== facts.transcript.value.signature) return null;
+    } catch { return null; }
+    // Refresh only the evidence just verified, on the detached copy.
+    for (const { evidence } of [facts.process, facts.owner, facts.attention]) {
+      if (evidence.validUntil !== undefined) {
+        evidence.observedAt = at;
+        evidence.validUntil = at + AGENT_STATE_POLICY.observationMs;
+      }
+    }
+    cacheAgentObservation(row);
+    this.due.delete(row.subject);
+    return row;
+  }
+
+  private async observe(entry: AgentRegistryEntry, allowed: () => boolean, pass: ReconciliationPass, changed = false) {
+    try {
+      return await pass.run(scanKey(entry), "registry", async step => {
+        const current = () => allowed() && step.current();
+        if (!changed && entry.structuredHost?.activeTurnRef === null) {
+          const settled = this.settled(entry);
+          if (settled) {
+            if (settled.pendingPublication && current() && step.canPublish()) await this.publish(entry, settled, current, step);
+            return settled;
+          }
+        }
+        return this.reconcile(entry, current, step);
+      });
+    } catch (error) {
+      console.error("[agent state] subject deferred", error);
+      return null;
+    }
+  }
+
   private async cycle(): Promise<void> {
     const generation = this.generation;
     const allowed = () => !this.stopped && this.generation === generation && this.ports.owns();
     if (!allowed()) return;
     const { registry, now } = this.ports;
-    const started = performance.now();
+    const pass = this.newPass();
     const cursor = readAgentStateMetrics(registry).afterKey;
+    // After an outage, give the next session the first transport probe.
+    // Freeze the rotation for a partial census, even if another probe fails.
+    const pivot = registry.agentStateRead(file =>
+      file.agentStateMetrics[cursor === null ? "publication" : "scanPivot"]?.afterKey ?? null);
+    const compare = (a: string, b: string) =>
+      (pivot === null ? 0 : Number(a <= pivot) - Number(b <= pivot)) || (a < b ? -1 : a > b ? 1 : 0);
     const entries = registry.agentStateProcessEntries()
-      .sort((a, b) => sessionKeyId(a.key).localeCompare(sessionKeyId(b.key)));
-    const after = cursor === null ? 0 : entries.findIndex(row => sessionKeyId(row.key) > cursor);
-    const start = after < 0 ? 0 : after;
-    const ordered = entries.slice(start);
-    let examined = 0;
-    // A completed suffix cannot erase failures from the earlier pages of a
-    // scan interrupted by its budget or a serving-process restart.
+      .map(entry => ({ entry, key: scanKey(entry) }))
+      .sort((a, b) => compare(a.key, b.key));
+    if (entries.length) pass.note("discovery");
+    const start = cursor === null ? 0 : entries.findIndex(row => compare(row.key, cursor) > 0);
+    let next = start < 0 ? entries.length : start;
     let failures = cursor === null ? 0 : registry.agentStateRead(file => file.agentStateMetrics.scanProgress?.subjectsDeferred ?? 1);
-    for (let page = 0; page < ordered.length && allowed() && performance.now() - started < 30_000; page += 32) {
-      const batch = ordered.slice(page, page + 32);
-      for (let offset = 0; offset < batch.length && allowed(); offset += 4) {
-        const results = await Promise.allSettled(batch.slice(offset, offset + 4).map(entry => this.reconcile(entry, allowed)));
-        for (const result of results) if (result.status === "rejected" || result.value === null || result.value.verdict.missing.length > 0) {
-          failures++; if (result.status === "rejected") console.error("[agent state] subject deferred", result.reason);
-        }
-        examined += Math.min(4, batch.length - offset);
-        await yieldToRuntime();
-      }
-      if (!allowed()) return;
-      await registry.deliveryWriteOrBusy({ label: "agent-state.cursor" }, () => {
-        if (!allowed()) return;
-        registry.agentStateWrite(file => {
-          const metrics = file.agentStateMetrics.current ?? readAgentStateMetrics(registry);
-          metrics.afterKey = sessionKeyId(batch.at(-1)!.key);
-          metrics.subjectsDeferred = Math.max(0, ordered.length - examined) + failures;
-          file.agentStateMetrics.current = metrics;
-          file.agentStateMetrics.scanProgress = { ...metrics, subjectsDeferred: failures };
+    const checkpoint = (file: RegistryFile, readMetrics: () => AgentStateMetrics) => {
+      const metrics = readMetrics();
+      metrics.afterKey = entries[next - 1]?.key ?? cursor;
+      metrics.subjectsDeferred = entries.length - next + failures;
+      file.agentStateMetrics.current = metrics;
+      file.agentStateMetrics.scanProgress = { ...metrics, subjectsDeferred: failures };
+      if (pass.publicationFailure) file.agentStateMetrics.publication = { ...metrics, afterKey: pass.publicationFailure };
+      if (pivot && next < entries.length) file.agentStateMetrics.scanPivot = { ...metrics, afterKey: pivot };
+      else if (pivot && file.agentStateMetrics.scanPivot) delete file.agentStateMetrics.scanPivot;
+      return metrics;
+    };
+    while (next < entries.length && allowed() && (next === start || !pass.expired)) {
+      const row = await this.observe(entries[next]!.entry, allowed, pass);
+      if (!row || row.verdict.missing.length) failures++;
+      next++;
+      if (pass.expired) break;
+      if ((next - start) % 32 === 0 && next < entries.length) {
+        const since = pass.clock();
+        await registry.deliveryWriteOrBusy({ label: "agent-state.cursor", waitDeadlineAt: pass.writeDeadlineAt }, () => {
+          if (allowed()) registry.agentStateWrite(checkpoint);
         });
-      });
+        pass.note("checkpoint", since);
+      }
+      await yieldToRuntime();
     }
     if (!allowed()) return;
     const maintenanceAfter = registry.agentStateRead(file => file.agentStateMetrics.maintenance?.afterKey ?? "");
-    const maintenance = readAgentStatesPage(registry, maintenanceAfter, 32);
+    const maintenance = pass.expired ? [] : readAgentStatesPage(registry, maintenanceAfter, 32);
+    let maintenanceCursor: string | null = maintenanceAfter || null;
     for (const row of maintenance) {
+      if (pass.expired) break;
       if (!allowed()) return;
+      const since = pass.clock();
       const identity = row.facts.process.determined ? row.facts.process.value.identity : null;
       if (identity && row.verdict.state !== "dead" && this.ports.process(identity) === "dead") {
-        await registry.deliveryWriteOrBusy({ label: "agent-state.ended" }, () => recordAgentProcessEnded(registry, row, {
+        await registry.deliveryWriteOrBusy({ label: "agent-state.ended", waitDeadlineAt: pass.writeDeadlineAt }, () => recordAgentProcessEnded(registry, row, {
           version: 1, id: `${String(now()).padStart(14, "0")}:${digest([row.subject, "process-ended"]).slice(0, 40)}`,
           subject: row.subject, at: now(), from: row.verdict.state, to: "dead", reason: "recorded process ended; retained obligations preserved",
           divergence: null, writer: this.writer, release: this.ports.release, evidence: [row.facts.process.evidence],
         }, () => allowed() && this.ports.process(identity) === "dead"));
       }
-      if (row.verdict.state === "dead") await registry.deliveryWriteOrBusy({ label: "agent-state.prune" }, () => {
+      if (row.verdict.state === "dead") await registry.deliveryWriteOrBusy({ label: "agent-state.prune", waitDeadlineAt: pass.writeDeadlineAt }, () => {
         if (allowed()) pruneTerminalAgentProjection(registry, row.subject, now(), allowed);
       });
+      pass.note("maintenance", since);
+      maintenanceCursor = row.subject;
       await yieldToRuntime();
     }
     if (!allowed()) return;
-    const complete = examined === ordered.length;
-    await registry.deliveryWriteOrBusy({ label: "agent-state.cycle" }, () => {
+    if (!pass.expired && maintenance.length < 32) maintenanceCursor = null;
+    const complete = next === entries.length;
+    const checkpointStarted = pass.clock();
+    await registry.deliveryWriteOrBusy({ label: "agent-state.cycle", waitDeadlineAt: pass.writeDeadlineAt }, () => {
       if (!allowed()) return;
-      registry.agentStateWrite(file => {
-        const metrics = file.agentStateMetrics.current ?? readAgentStateMetrics(registry);
+      registry.agentStateWrite((file, readMetrics) => {
+        const metrics = checkpoint(file, readMetrics);
         metrics.at = now();
         if (complete) { metrics.afterKey = null; if (!failures) metrics.lastCompleteReconciliationAt = now(); metrics.subjectsDeferred = failures; }
         file.agentStateMetrics.current = metrics;
         file.agentStateMetrics.scanProgress = { ...metrics, subjectsDeferred: complete ? 0 : failures };
-        file.agentStateMetrics.maintenance = { ...metrics, afterKey: maintenance.length === 32 ? maintenance.at(-1)!.subject : null };
+        file.agentStateMetrics.maintenance = { ...metrics, afterKey: maintenanceCursor };
         const sampleKey = `series:${String(Math.floor(now() / 60_000)).padStart(14, "0")}`;
         file.agentStateMetrics[sampleKey] = { ...metrics };
         // Prune a bounded page per cycle. Totals outlive journal/series rows.
@@ -228,8 +329,13 @@ export class AgentStateService {
         }
         file.agentStateMetrics.journalMaintenance = { ...metrics, afterKey: journalPage.length === 256 ? journalPage.at(-1)! : null };
         for (const key of registryCollectionPage(file, "agentStateMetrics", "series:", 256)) {
-          if (key.startsWith("series:") && file.agentStateMetrics[key]!.at < now() - 86400_000) delete file.agentStateMetrics[key];
+          if (key.startsWith("series:") && file.agentStateMetrics[key]!.at < now() - 86400_000) {
+            delete file.agentStateMetrics[key];
+            delete file.agentStateMetrics[`latency:${key}`];
+          }
         }
+        pass.note("checkpoint", checkpointStarted);
+        recordPassTiming(file, sampleKey, metrics, pass.slowestStep);
       });
     });
   }
@@ -241,7 +347,7 @@ export class AgentStateService {
     this.dueTimer = setTimeout(() => { this.dueTimer = null; void this.request().catch(error => console.error("[agent state] due refresh failed", error)); }, Math.max(1, next - this.ports.now()));
     this.dueTimer.unref?.();
   }
-  async reconcile(entry: AgentRegistryEntry, allowed = () => !this.stopped && this.ports.owns()): Promise<AgentProjection | null> {
+  async reconcile(entry: AgentRegistryEntry, allowed = () => !this.stopped && this.ports.owns(), step?: SubjectStep): Promise<AgentProjection | null> {
     const { registry, now } = this.ports;
     const process = entry.structuredHost?.process;
     if (!process || !allowed()) return null;
@@ -255,9 +361,11 @@ export class AgentStateService {
     const legacyConflictSignature = previous?.divergence === "native-open-memory-idle" && previous.nativeConflicts === undefined
       && previous.facts.transcript.determined ? previous.facts.transcript.value.signature : undefined;
     const legacyOpen = legacyConflictSignature ? this.cache.cachedOpen(input, legacyConflictSignature) : null;
+    step?.mark("transcript");
     const native = await this.cache.acquire(input);
     if (!allowed()) return null;
     const tailTerminal = native.tailTerminal;
+    step?.mark("codex-ledger");
     const codexLedger = entry.key.engine === "codex" && entry.status === "idle" && entry.structuredHost!.activeTurnRef === null
       && source.conversationCurrent && source.artifactBound && tailTerminal?.id
       ? await readCodexRetirementTurnLedger(entry.key.sessionId, tailTerminal.id, entry.structuredHost!.eventCursor) : null;
@@ -265,6 +373,7 @@ export class AgentStateService {
     const codexTranscriptCurrent = Boolean(codexLedger && native.transcript.determined
       && await transcriptVersionMatches(entry.artifactPath!, native.transcript.value.signature));
     if (!allowed()) return null;
+    step?.mark("background");
     const priorBackground = previous?.retainedBackground === null ? null : previous?.retainedBackground
       ?? (previous?.facts.obligations.determined ? previous.facts.obligations.value.filter(value => value.startsWith("background:"))
         .map(value => value.slice("background:".length)) : []);
@@ -277,11 +386,13 @@ export class AgentStateService {
         if (fileSignature(fs.statSync(entry.artifactPath!, { bigint: true })) !== native.transcript.value.signature) return null;
       } catch { return null; }
     }
+    step?.mark("claude-ledger");
     const ledgerPath = entry.key.engine === "claude" && entry.structuredHost!.activeTurnRef && (!native.turn.determined || native.turn.value.nativeId !== entry.structuredHost!.agentStateNativeTurnId)
       ? statePath("structured-host-events", `${encodeURIComponent(entry.key.sessionId)}.jsonl`) : null;
     const ledger = ledgerPath ? await this.cache.acquire({ engine: "claude-ledger", path: ledgerPath, revision: artifactRevision(entry),
       localRef: entry.structuredHost!.activeTurnRef, observedAt: now() }) : null;
     if (!allowed()) return null;
+    step?.mark("facts");
     const current = registry.hostEntry(entry.key);
     if (!current || entryRevision(current) !== revision) return null;
     const observedAt = now();
@@ -399,6 +510,8 @@ export class AgentStateService {
     const rss = this.rssSamples.get(facts.subject);
     const measuredRss = rss && observedAt >= rss.at && observedAt - rss.at < AGENT_STATE_INTERVAL_MS ? rss : null;
     const projection: AgentProjection = { version: 1, subject: facts.subject, entryKey: sessionKeyId(entry.key), conversationId: source.conversationId,
+      ...(!repair && !repairConversation && source.conversationCurrent && source.conversationTurnState === "busy"
+        && facts.turn.determined && facts.turn.value.state === "closed" && { busyConversationRevision: source.conversationRevision }),
       ...(memory && { observedEventCursor: memory.eventCursor }),
       facts, verdict: evaluateAgentState(facts, observedAt), revision: 0, pendingPublication: false, publishable: source.conversationCurrent && facts.process.determined && facts.owner.determined && facts.turn.determined, divergence,
       divergenceKey: divergence ? digest([facts.subject, revision, source.conversationRevision, native.transcript.determined ? native.transcript.value.signature : "unknown"]) : previous?.divergenceKey ?? null, rssBytes: measuredRss?.bytes ?? null, ...(measuredRss ? { rssCapturedAt: measuredRss.at } : {}) };
@@ -455,11 +568,13 @@ export class AgentStateService {
       && native.turn.value.outcome === "completed" && native.turn.value.at !== null
       && (native.turn.value.closing === "assistant" || native.turn.value.closing === "result")
       && this.ports.runtimeClient) {
+      step?.mark("recover-turn");
       const recovered = await recoverClaudeTurnEnd(registry, entry, source.conversationId, localRef, native.turn.value.at,
         this.writer, this.ports.runtimeClient(), guard);
       if (!recovered) return null;
       commitCurrent = recovered;
     }
+    step?.mark("commit");
     const committed = await registry.deliveryWriteOrBusy({ label: "agent-state.reconcile" }, () => {
       const committed = commitAgentObservation(registry,
       { entry, conversationRevision: source.conversationRevision, previousRevision: previous?.revision, projection, repair, repairConversation,
@@ -489,45 +604,56 @@ export class AgentStateService {
       if (due !== null && due > now()) this.due.set(committed.subject, due);
       while (this.due.size > 4096) this.due.delete(this.due.keys().next().value!);
     }
-    if (committed && allowed() && committed.pendingPublication) {
-      const publicationEntry = registry.hostEntry(entry.key);
-      const publicationSource = publicationEntry ? registry.agentStateRead(file => snapshotFacts(file, publicationEntry)) : null;
-      const publicationMemory = digest(publicationEntry ? this.ports.memory(publicationEntry, committed.conversationId) : null);
-      const stillCurrent = () => {
-        if (!allowed() || !publicationSource) return false;
-        // Check all registry facts against a single read transaction. A second
-        // connection can write between publication checks and must be seen.
-        const row = registry.agentStateRead((file, antigravityStates) => {
-          const current = file.entries[committed.entryKey];
-          const stored = file.agentStates[committed.subject] ?? antigravityStates.get(committed.subject);
-          if (stored?.revision !== committed.revision || !current
-            || entryRevision(current) !== committed.facts.revision || this.ports.process(process) !== processStatus) return null;
-          if (claimIdentity && this.ports.process(claimIdentity) !== claimStatus) return null;
-          const source = snapshotFacts(file, current);
-          if (!source.conversationCurrent || source.conversationId !== committed.conversationId
-            || source.conversationRevision !== publicationSource.conversationRevision
-            || source.obligationsRevision !== publicationSource.obligationsRevision) return null;
-          return copyAgentStateRow(current);
-        });
-        if (!row) return false;
-        const held = this.ports.memory(row, committed.conversationId);
-        if (digest(held) !== publicationMemory) return false;
-        if (held && committed.facts.turn.determined && held.activeTurnRef !== committed.facts.turn.value.localRef) return false;
-        const turnEvidence = committed.facts.turn.evidence;
-        if (turnEvidence.source === "operation-ledger" && hostTurnRecordIdentity(row.key.sessionId) !== turnEvidence.ref) return false;
-        if (committed.facts.transcript.determined) {
-          try { return fileSignature(fs.statSync(row.artifactPath!, { bigint: true })) === committed.facts.transcript.value.signature; }
-          catch { return false; }
-        }
-        return true;
-      };
-      if (await this.ports.publish(committed, stillCurrent) && stillCurrent()) {
-        await registry.deliveryWriteOrBusy({ label: "agent-state.publish-ack" }, () => {
-          if (stillCurrent()) acknowledgeAgentProjection(registry, committed.subject, committed.revision, now());
-        });
-      }
+    if (committed && allowed() && committed.pendingPublication && step?.canPublish() !== false) {
+      await this.publish(entry, committed, allowed, step);
     }
     return committed;
+  }
+
+  private async publish(entry: AgentRegistryEntry, committed: AgentProjection, allowed: () => boolean, step?: SubjectStep) {
+    step?.mark("publish");
+    const { registry, now } = this.ports;
+    const process = entry.structuredHost!.process!;
+    const processStatus = committed.facts.process.determined ? committed.facts.process.value.status : "unverified";
+    const claimIdentity = entry.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
+    const claimStatus = committed.facts.owner.determined && committed.facts.owner.value === "held" ? "alive" : "dead";
+    const publicationEntry = registry.hostEntry(entry.key);
+    const publicationSource = publicationEntry ? registry.agentStateRead(file => snapshotFacts(file, publicationEntry)) : null;
+    const publicationMemory = digest(publicationEntry ? this.ports.memory(publicationEntry, committed.conversationId) : null);
+    const stillCurrent = () => {
+      if (!allowed() || !publicationSource) return false;
+      // Check all registry facts against a single read transaction. A second
+      // connection can write between publication checks and must be seen.
+      const row = registry.agentStateRead((file, antigravityStates) => {
+        const current = file.entries[committed.entryKey];
+        const stored = file.agentStates[committed.subject] ?? antigravityStates.get(committed.subject);
+        if (stored?.revision !== committed.revision || !current
+          || entryRevision(current) !== committed.facts.revision || this.ports.process(process) !== processStatus) return null;
+        if (claimIdentity && this.ports.process(claimIdentity) !== claimStatus) return null;
+        const source = snapshotFacts(file, current);
+        if (!source.conversationCurrent || source.conversationId !== committed.conversationId
+          || source.conversationRevision !== publicationSource.conversationRevision
+          || source.obligationsRevision !== publicationSource.obligationsRevision) return null;
+        return copyAgentStateRow(current);
+      });
+      if (!row) return false;
+      const held = this.ports.memory(row, committed.conversationId);
+      if (digest(held) !== publicationMemory) return false;
+      if (held && committed.facts.turn.determined && held.activeTurnRef !== committed.facts.turn.value.localRef) return false;
+      const turnEvidence = committed.facts.turn.evidence;
+      if (turnEvidence.source === "operation-ledger" && hostTurnRecordIdentity(row.key.sessionId) !== turnEvidence.ref) return false;
+      if (committed.facts.transcript.determined) {
+        try { return fileSignature(fs.statSync(row.artifactPath!, { bigint: true })) === committed.facts.transcript.value.signature; }
+        catch { return false; }
+      }
+      return true;
+    };
+    if (await this.ports.publish(committed, stillCurrent, step) && stillCurrent()) {
+      step?.mark("publish-ack");
+      await registry.deliveryWriteOrBusy({ label: "agent-state.publish-ack" }, () => {
+        if (stillCurrent()) acknowledgeAgentProjection(registry, committed.subject, committed.revision, now());
+      });
+    }
   }
 }
 
@@ -556,7 +682,7 @@ export async function startAgentStateService(): Promise<void> {
       const held = controller.structuredDeliveryHostForConversation(conversationId, registry);
       return held?.reconcileAgentStateTerminal?.(turn.localRef, turn.nativeId, turn.at, turn.outcome) ?? false;
     },
-    publish: (projection, current) => publishAgentProjection(registry, runtimeHostClient(), projection, current),
+    publish: (projection, current, step) => publishAgentProjection(registry, runtimeHostClient(), projection, current, step),
   });
   // Publication may still be rebinding when startup installs controllers.
   // Keep the scheduler armed; each cycle refuses work until serving custody

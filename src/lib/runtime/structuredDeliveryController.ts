@@ -87,7 +87,7 @@ import { applyStructuredReconfigure, type StructuredReconfigureDependencies } fr
 import { coalesceReadyEngineDeltas, createEngineHostLedgerProjection, projectEngineHostEvent } from "./engineHostEvents";
 import { observeCodexSubagentEvent } from "./codexSubagentDetection";
 import { PermissionRequestGuard } from "./permissionGuard";
-import type { RuntimeEvent } from "./engineHost";
+import type { ReleaseGuard, RuntimeEvent } from "./engineHost";
 import { permissionDenialRecorder, resolvePermissionAttendance } from "./permissionDenials";
 import { backgroundWorkAwaitedAtCut, engineRecordSince, hostTurnReading, readTranscriptCutEvidence, transcriptCutEvidenceFromRecords } from "./liveness";
 import { hostTurnRecordIdentity, readHostTurnRecord } from "./eventStore";
@@ -115,7 +115,7 @@ import {
 
 type ObservableEngineHost = EngineHost & { onStateChange(listener: (state: HostState) => void): () => void };
 type IdentityBoundEngineHost = ObservableEngineHost & {
-  releaseIfOwned?(expected: Readonly<ProcessIdentity>, authorizeAsync?: () => Promise<{ status: 403 | 409 | 500; error: string } | null>): Promise<boolean>;
+  releaseIfOwned?(expected: Readonly<ProcessIdentity>, authorizeAsync?: ReleaseGuard): Promise<boolean>;
   detachAfterStartupCustodyLoss?(): void;
 };
 type StructuredConversationRecovery = typeof import("./structuredRecovery")["recoverDeadStructuredConversation"];
@@ -210,7 +210,7 @@ interface ControllerState {
   activeRegistration?: ((key: SessionKey) => StructuredDeliveryHost | undefined) | null;
   republishActiveHost: ((key: SessionKey) => Promise<boolean>) | null;
   releaseActiveHost: ((key: SessionKey) => Promise<boolean>) | null;
-  terminateActiveHost: ((key: SessionKey, expected?: Readonly<ProcessIdentity>, authorizeAsync?: () => Promise<{ status: 403 | 409 | 500; error: string } | null>, onAccepted?: () => void) => Promise<boolean>) | null;
+  terminateActiveHost: ((key: SessionKey, expected?: Readonly<ProcessIdentity>, authorizeAsync?: ReleaseGuard, onAccepted?: () => void) => Promise<boolean>) | null;
   detachRetiredActiveHost: ((key: SessionKey) => Promise<boolean>) | null;
   /* Optional: a controller published by a bundle realm built before #2515
      shares this object and has no such hook. */
@@ -2873,7 +2873,13 @@ export async function bindStructuredDeliveryQueue(
       /* A health read can go stale before a later release signal. Real
          structured hosts expose an operation that rechecks the kernel
          identity inside that signal boundary. */
-      if (!releaseIfOwned || !await releaseIfOwned.call(current.host, expected, authorizeAsync)) return false;
+      const guard: ReleaseGuard | undefined = authorizeAsync && Object.assign(async () => {
+        const denied = await authorizeAsync();
+        if (denied) return denied;
+        return state.activeHosts === hosts && registrations.get(id) === current && !current.cancelled
+          ? null : { status: 409 as const, error: "structured host registration changed" };
+      }, { signal: authorizeAsync.signal });
+      if (!releaseIfOwned || !await releaseIfOwned.call(current.host, expected, guard)) return false;
       onAccepted?.();
       const registered = takeRegistration(id, current.host);
       announceHostReleased(current.host);
@@ -3327,12 +3333,13 @@ export function structuredDeliveryHeapCounts() {
 
 /** Only the published controller clears its own hosts. Identity and voice
  * bindings are read again after each host's asynchronous transcript read. */
-export async function releaseIdleStructuredHostEventWindows(): Promise<number> {
+export async function releaseIdleStructuredHostEventWindows(signal?: AbortSignal): Promise<number> {
   const registry = state.activeRegistry;
   const hosts = state.activeHosts;
   if (!registry || !hosts || structuredDeliveryPublicationState() !== "ready") return 0;
   let released = 0;
   for (const item of state.activeRegistrations?.() ?? []) {
+    signal?.throwIfAborted();
     if (!item.host.releaseIdleEventWindow) continue;
     const key = sessionKeyId(item.key);
     const entry = registry.hostEntry(item.key);
@@ -3343,7 +3350,7 @@ export async function releaseIdleStructuredHostEventWindows(): Promise<number> {
     const canRelease = () => {
       const current = registry.hostEntry(item.key);
       const currentProcess = recordedScopeProcess(current?.structuredHost);
-      return state.activeRegistry === registry && state.activeHosts === hosts
+      return !signal?.aborted && state.activeRegistry === registry && state.activeHosts === hosts
         && structuredDeliveryPublicationState() === "ready" && hosts.get(key) === item.host
         && current !== null && current.claimEpoch === entry.claimEpoch && current.claimOwner === entry.claimOwner
         && current.structuredHost?.writerClaimEpoch === entry.structuredHost?.writerClaimEpoch
@@ -4130,7 +4137,7 @@ export async function releaseStructuredDeliveryHostsForDemotion(
 export async function terminateStructuredDeliveryHost(
   key: SessionKey,
   expected?: Readonly<ProcessIdentity>,
-  authorizeAsync?: () => Promise<{ status: 403 | 409 | 500; error: string } | null>,
+  authorizeAsync?: ReleaseGuard,
   onAccepted?: () => void,
 ): Promise<boolean> {
   const process = expected ?? (state.activeRegistry ? startupHostSnapshot(state.activeRegistry, key).entries[sessionKeyId(key)]?.structuredHost?.process : undefined);

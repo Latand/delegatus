@@ -6,7 +6,7 @@ import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type Incoming
 import { invalidateAgentState } from "@/lib/agentState/invalidation";
 import type { AgentProjection, AgentStateJournal, AgentStateMetrics, AgentStateMetricsRow } from "@/lib/agentState/model";
 import { agentStateMetricsForStorage, emptyAgentStateMetrics, validNativePromptAnchor } from "@/lib/agentState/model";
-import { copyAgentStateRow, normalizeAgentStateMetrics, normalizeAgentStateRows } from "@/lib/agentState/store";
+import { copyAgentStateRow, normalizeAgentStateMetrics, normalizeAgentStateRows, withPassTiming } from "@/lib/agentState/store";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "@/lib/runtime/engineHost";
 import { differentKernelBoot, recordedAgentScope, recordedScopeProcess, normalizeAgentScope, sameAgentScope, type AgentScopeIdentity } from "@/lib/runtime/agentScope";
 import { registryWriterDetail } from "./registryWriter";
@@ -9651,8 +9651,8 @@ export class AgentRegistry {
       .filter(entry => entry.structuredHost?.process).map(entry => copyAgentStateRow(entry)));
   }
 
-  agentStateMetricsRead(): AgentStateMetrics {
-    return this.readKeyed(file => this.currentAgentStateMetrics(file));
+  agentStateMetricsRead() {
+    return this.readKeyed(file => withPassTiming(this.currentAgentStateMetrics(file), file.agentStateMetrics.latency));
   }
 
   private currentAgentStateMetrics(file: RegistryFile): AgentStateMetrics {

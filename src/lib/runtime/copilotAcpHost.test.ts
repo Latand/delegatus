@@ -1,3 +1,4 @@
+import { terminateStructuredHostTree } from "./structuredHostControl";
 import { idleWindowFixture } from "./fixtures/idleEventWindow";
 import { readHostExit, withHostStopOrigin } from "./hostExit";
 import { fakeAgentMemory, fakeHostMemory } from "./fixtures/agentMemory";
@@ -66,6 +67,7 @@ class FakeCopilot extends EventEmitter {
   sessionId: string = crypto.randomUUID();
   sessionNewResult: Record<string, unknown> = { sessionId: this.sessionId };
   answerCancel = true;
+  holdClose = false;
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
 
@@ -94,7 +96,7 @@ class FakeCopilot extends EventEmitter {
       this.update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "replayed reasoning" } });
       return this.reply(message.id!, {});
     }
-    if (message.method === "session/close") return this.reply(message.id!, {});
+    if (message.method === "session/close" && !this.holdClose) return this.reply(message.id!, {});
     if (message.method === "session/prompt") { this.prompts.push(message); return; }
     if (message.method === "session/cancel" && this.answerCancel) {
       const open = this.prompts.at(-1);
@@ -695,6 +697,46 @@ describe("CopilotAcpHost", () => {
     expect(events.map((event) => event.seq)).toEqual([1, 2, 3, 4]);
     expect(host.identity.sessionId).toBe(child.sessionId);
     await host.release();
+  });
+
+  test.each(["expiry", "delivery", "prompt"] as const)("a held close loses stop authority on %s", async change => {
+    signalled.length = 0;
+    const child = new FakeCopilot();
+    child.holdClose = true;
+    const host = await CopilotAcpHost.start(options(child));
+    const deadline = new AbortController();
+    const fallback: string[] = [];
+    let delivery = false;
+    const stop = terminateStructuredHostTree({ kind: "structured", pid: child.pid, startIdentity: "fixture-start",
+      bootEpoch: "fixture-boot", engine: "copilot", sessionId: child.sessionId, conversationId: null,
+      seat: false, turnBusy: false, owned: true, lastActiveAt: null }, {
+      releaseSignal: deadline.signal, pidAlive: () => !child.signalCode, processIdentity: () => "fixture-start",
+      bootEpoch: () => "fixture-boot", ppidMap: () => new Map(), processGroupId: () => null, protectedPids: () => new Set(),
+      keepReleasedScopes: true, retireRegistryEntry: () => false, deadlineMs: 1,
+      authorize: () => delivery ? { status: 409, error: "delivery assigned" } : null,
+      terminateOwnedHost: (_key, expected, authorize) => host.releaseIfOwned(expected, authorize),
+      signal: (_pid, signal) => { fallback.push(signal); },
+    });
+    try {
+      await until(() => child.inputs.some(message => message.method === "session/close"), "held close");
+      const close = child.inputs.find(message => message.method === "session/close")!;
+      if (change === "expiry") deadline.abort();
+      if (change === "delivery") delivery = true;
+      else expect(await host.send({ id: "after-close", text: "new work" })).toMatchObject({ outcome: "turn-started" });
+      child.reply(close.id!, {});
+      expect(await stop).toMatchObject({ ok: false, status: 409 });
+      expect(child.stdin.writableEnded).toBe(false);
+      expect([child.signals, signalled, fallback]).toEqual([[], [], []]);
+      if (!delivery) {
+        expect((await host.health()).activeTurnRef).toBeTruthy();
+        child.finishPrompt();
+        await until(async () => (await host.health()).activeTurnRef === null, "normal prompt completion");
+      }
+    } finally {
+      child.holdClose = false;
+      await host.release();
+    }
+    expect(child.signals).toEqual(["SIGTERM"]);
   });
 
   test("release closes the session, then signals the recorded process group", async () => {

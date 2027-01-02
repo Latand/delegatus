@@ -139,6 +139,8 @@ export interface AgentProjection {
   verdict: AgentVerdict;
   revision: number;
   pendingPublication: boolean;
+  /** A closed turn can coexist with an older busy conversation checkpoint. */
+  busyConversationRevision?: string;
   /** Highest native sequence observed for this physical subject across reconciliations. */
   observedEventCursor?: number;
   /** A prior held observation lost its native position before the upgrade. */
@@ -164,6 +166,7 @@ export function validHandoffObservation(row: AgentProjection): boolean {
   const names = (value: unknown) => value == null || (Array.isArray(value)
     && value.every(name => typeof name === "string" && name.length > 0 && name.length <= 256));
   return (row.observedEventCursor === undefined || (Number.isSafeInteger(row.observedEventCursor) && row.observedEventCursor >= 0))
+    && (row.busyConversationRevision === undefined || /^[a-f0-9]{64}$/.test(row.busyConversationRevision))
     && (row.handoffCoverageUnknown === undefined || row.handoffCoverageUnknown === true)
     && (row.turnPublished === undefined || row.turnPublished === true)
     && names(row.retainedBackground) && names(row.nativeConflicts)
