@@ -4013,12 +4013,18 @@ test("crowned and manually created projects flow through the files payload", asy
     };
     expect(body.projectCatalog.find((entry) => entry.project === created.entry.project)).toMatchObject({
       displayName: "Fresh Board",
+      registered: true,
       projectRoot: created.entry.root,
       conversations: 0,
     });
     expect(body.crownedProjects).toEqual([created.entry.project]);
     expect(body.projectDisplayNames[created.entry.project]).toBe("Fresh Board");
     expect(body.projectCwds?.[created.entry.project]).toBe(created.entry.root);
+    const { projectRemoval } = await import("@/lib/projects/curation");
+    expect(projectRemoval([created.entry.project]).commit()).toBe(true);
+    const refreshed = await (await GET(new Request("http://127.0.0.1/api/files"))).json() as typeof body;
+    expect(refreshed.projectCatalog.some(entry => entry.project === created.entry.project)).toBe(false);
+    expect(refreshed.crownedProjects ?? []).not.toContain(created.entry.project);
   } finally {
     fs.rmSync(manualRoot, { recursive: true, force: true });
   }
@@ -5705,4 +5711,17 @@ setInterval(() => undefined, 1000);`);
     deadlineWorker();
     await expect(prepareBoardSummary(true)).rejects.toMatchObject({ name: "DeadlineExceededError" });
   });
+});
+
+test("tasks keep their project reachable even without a manual entry or conversations", async () => {
+  const project = "garden";
+  boardTasksStore = () => [{ id: "garden-task", project, status: "inbox", placement: "unplaced",
+    text: "Plant flowers", assignments: [], sources: [], createdAt: "2026-02-01T09:00:00Z", updatedAt: "2026-02-01T09:00:00Z" }];
+  try {
+    for (const view of ["", "?view=summary"]) {
+      const response = await GET(new Request(`http://127.0.0.1/api/files${view}`));
+      const body = await response.json() as { projectCatalog: ProjectCatalogEntry[] };
+      expect(body.projectCatalog.find(entry => entry.project === project)).toMatchObject({ conversations: 0, hasTasks: true });
+    }
+  } finally { boardTasksStore = () => []; }
 });

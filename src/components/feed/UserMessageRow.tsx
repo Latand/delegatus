@@ -183,6 +183,7 @@ export function UserMessageRow({
               </span>
             ) : pictures?.length ? null : bubbleFooter}
             {inline || oneParagraph ? null : clock ? <div className="tl-own-under">{clock}</div> : null}
+            {delivery?.redirect && <div role="status" className="text-caption text-secondary">{delivery.redirect}</div>}
           </div>
           {side}
         </div>

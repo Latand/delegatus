@@ -447,6 +447,10 @@ export interface ConversationMigration {
 }
 
 export interface ProjectCatalogEntry {
+  /** A manual registration can be removed even when the scanner finds no transcripts. */
+  registered?: true;
+  /** A task keeps the project reachable after its last conversation is erased. */
+  hasTasks?: true;
   project: string;
   /** Human repository label; grouping and routing continue to use `project`. */
   displayName?: string;

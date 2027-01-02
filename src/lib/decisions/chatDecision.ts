@@ -13,7 +13,7 @@ import type { DeliveryOperationOwner } from "@/lib/agent/registry";
 import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isOperatorMessage } from "./operatorMessage";
-import { copyCandidates, holdsCopy, messageParts, type MessagePart } from "./operatorWords";
+import { copyCandidates, copyWindows, holdsCopy, messageParts, type MessagePart } from "./operatorWords";
 
 export class ChatDecisionRefusal extends Error {
   constructor(readonly code: string, message: string, readonly details: Record<string, unknown> = {}) { super(message); }
@@ -45,9 +45,18 @@ export function findQuotedMessage(deliveries: readonly DeliveryOperationOwner[],
   const find = quoteFinder(quote);
   const considered = deliveries.filter(owner => !messageRef || owner.command.operationId === messageRef);
   let agentTexts: AgentText[] | null = null;
-  const copied = (part: MessagePart, found: { at: number; quote: string }, writtenAt: string) => {
+  const copied = (part: MessagePart, found: { at: number; quote: string }, owner: DeliveryOperationOwner) => {
     const candidates = copyCandidates(part.text, found.at, found.quote);
     if (!candidates.length) return false;
+    const writtenAt = owner.createdAt;
+    // A partial overlap leaves the operator's longer answer usable. If
+    // every window was also in earlier relays, attribution is unsafe.
+    const retired = owner.retiredAgentWords;
+    if (retired === null) return true;
+    if (retired?.length) {
+      const earlier = new Set(retired);
+      if (candidates.some(candidate => [...copyWindows(candidate)].every(words => earlier.has(words)))) return true;
+    }
     agentTexts ??= [...deliveries.filter(owner => owner.command.origin?.kind !== "operator").map(owner => ({ text: owner.evidenceText ?? "", at: owner.createdAt })), ...agentMessages()];
     // What an agent wrote later repeats the operator, not the other way round.
     return agentTexts.some(agent => (agent.at === null || Date.parse(agent.at) <= Date.parse(writtenAt)) && holdsCopy(agent.text, candidates));
@@ -60,7 +69,7 @@ export function findQuotedMessage(deliveries: readonly DeliveryOperationOwner[],
     for (const part of messageParts(owner.evidenceText)) {
       const places = find(part.text);
       if (part.kind !== "typed") { if (places.length) elsewhere.add(part.kind); continue; }
-      const own = places.find(place => !copied(part, place, owner.createdAt));
+      const own = places.find(place => !copied(part, place, owner));
       if (!own) { if (places.length) elsewhere.add("copied"); continue; }
       messages.set(owner.deliveryId, { messageRef: owner.command.operationId, clientMessageId: owner.clientMessageId!,
         at: owner.settledAt, quote: own.quote, voice: owner.command.origin?.channel === "voice-delegatus" });

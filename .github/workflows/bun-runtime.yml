@@ -583,6 +583,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
+      merge_base: ${{ steps.base.outputs.merge_base }}
     steps:
       - &pr-checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -590,27 +591,46 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
-      - &pr-base
-        name: Fetch the pull request's merge base
+      # The base commit in the event can stay at an old commit of the base
+      # branch, so a branch that merged a newer main was compared with it. Ask
+      # for the branch's current tip once; every shard takes this one answer,
+      # also when main moves during the run. This runs before any code of the
+      # pull request, and the trigger admits only main as the base branch.
+      - name: Resolve the merge base with the current base branch
+        id: base
         env:
           GH_TOKEN: ${{ github.token }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"
-          merge_base="$(gh api "repos/$GITHUB_REPOSITORY/compare/$PR_BASE_SHA...${PR_HEAD_SHA}?per_page=1" --jq .merge_base_commit.sha)"
+          [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ && -n "$PR_BASE_REF" ]]
+          base_tip="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$PR_BASE_REF" --jq .object.sha)"
+          [[ "$base_tip" =~ ^[0-9a-f]{40}$ ]]
+          merge_base="$(gh api "repos/$GITHUB_REPOSITORY/compare/$base_tip...${PR_HEAD_SHA}?per_page=1" --jq .merge_base_commit.sha)"
           [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$merge_base" != "$PR_HEAD_SHA" ]]; then
-            git fetch --no-tags --depth=1 origin "$merge_base"
+          if [[ "$merge_base" == "$PR_HEAD_SHA" ]]; then
+            echo "The head is already in $PR_BASE_REF; an empty comparison is no verdict." >&2
+            exit 1
           fi
-          # Shared sample clones copy reachable refs, not FETCH_HEAD. Keep the
-          # exact event merge base reachable before the comparator makes them.
-          git update-ref refs/heads/pipeline-test-base "$merge_base"
+          printf 'merge_base=%s\n' "$merge_base" >> "$GITHUB_OUTPUT"
           printf 'PR_MERGE_BASE=%s\n' "$merge_base" >> "$GITHUB_ENV"
-          printf 'PR head %s, event base %s, merge base %s\n' "$PR_HEAD_SHA" "$PR_BASE_SHA" "$merge_base"
+          printf 'PR head %s, %s tip %s, merge base %s\n' "$PR_HEAD_SHA" "$PR_BASE_REF" "$base_tip" "$merge_base"
+
+      - &pr-base
+        name: Fetch the pull request's merge base
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PR_MERGE_BASE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"
+          git fetch --no-tags --depth=1 origin "$PR_MERGE_BASE"
+          # Shared sample clones copy reachable refs, not FETCH_HEAD. Keep the
+          # exact merge base reachable before the comparator makes them.
+          git update-ref refs/heads/pipeline-test-base "$PR_MERGE_BASE"
 
       - &pr-pin
         name: Resolve the image's Bun pin
@@ -630,8 +650,12 @@ jobs:
         id: plan
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
-        run: bun --no-install scripts/ci-pr-tests.ts "$PR_HEAD_SHA" "$PR_MERGE_BASE" --plan "$CHANGED_FILES"
+        shell: bash
+        # The event's changed_files counts from its recorded base too.
+        run: |
+          set -euo pipefail
+          changed_files="$(git --no-replace-objects diff --no-renames --name-only -z "$PR_MERGE_BASE" "$PR_HEAD_SHA" -- | tr -cd '\0' | wc -c | tr -d ' ')"
+          bun --no-install scripts/ci-pr-tests.ts "$PR_HEAD_SHA" "$PR_MERGE_BASE" --plan "$changed_files"
 
   pull-request-tests:
     name: pull-request-tests (shard ${{ matrix.shard }})
@@ -639,6 +663,8 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name == 'pull_request' && needs.pull-request-plan.outputs.shards != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 140
+    env:
+      PR_MERGE_BASE: ${{ needs.pull-request-plan.outputs.merge_base }}
     strategy:
       fail-fast: false
       max-parallel: 26
@@ -648,6 +674,14 @@ jobs:
       - *pr-checkout
       - *pr-base
       - *pr-pin
+      - name: Fetch historical linked peers
+        shell: bash
+        run: |
+          # oldSource archives these trees in both the checkout and shared sample clones.
+          git fetch --no-tags --depth=1 origin \
+            c18ab3551f756a9b5cc521b099a3433553217c87:refs/heads/pipeline-test-legacy-board \
+            a9d5ad5988db89d41a0120665160c561373c438c:refs/heads/pipeline-test-v1-seat \
+            d4f39325767cecfec28e0029cc2c89d606e841c3:refs/heads/pipeline-test-legacy-legatus
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.3

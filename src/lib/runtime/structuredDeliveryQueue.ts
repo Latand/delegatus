@@ -1776,7 +1776,9 @@ export class StructuredDeliveryQueue {
 
   private settleProgress(operationId: string, status: string, reason: string | null | undefined): void {
     const progress = this.port.progress;
-    if (!progress || !TERMINAL_DELIVERY_STATUSES.has(status)) return;
+    // A native add is "applied" while Codex can still edit or remove it.
+    // Only the subsequent proof or removal ends the message.
+    if (!progress || status === "applied" || !TERMINAL_DELIVERY_STATUSES.has(status)) return;
     try { progress.settle(operationId, progressTerminalState(status), reason ?? null); }
     catch (error) { this.diagnosticError("[structured delivery] progress record failed", { error: failureReason(error) }); }
   }

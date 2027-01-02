@@ -159,7 +159,7 @@ export function catalogHoldsWithoutPin(file: FileEntry, unpinnedPaths: ReadonlyS
     hash and a task card (`#task=`). Pipeline and account screens are specific
     to the phone layout (#2105). The shell identifies unrecognized links. */
 export function recognizedFragment(hash: string, { phone = false }: { phone?: boolean } = {}): boolean {
-  if (hash === "" || /^#(?:c|f|p|a|task)=./.test(hash)) return true;
+  if (hash === "" || /^#(?:c|f|p|a|task|link)=./.test(hash)) return true;
   return phone && /^#(?:pipeline=.|(?:pipelines|accounts)$)/.test(hash);
 }
 
@@ -348,7 +348,7 @@ function ViewerApp() {
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
   /* Crown/create curation (server-durable): the optimistic client seam plus
      the overlay entries for projects created before the next catalog poll. */
-  const { crownedProjects, toggleCrown, createProject, createdCatalog } = useProjectCuration(serverCrownedProjects, polledProjectCatalog);
+  const { crownedProjects, toggleCrown, createProject, createdCatalog } = useProjectCuration(serverCrownedProjects, polledProjectCatalog, projectAliases);
   const projectCatalog = useMemo(
     () => (createdCatalog.length ? [...polledProjectCatalog, ...createdCatalog] : polledProjectCatalog),
     [polledProjectCatalog, createdCatalog],
@@ -2293,7 +2293,7 @@ function ViewerApp() {
       <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />
       {/* #2007: the Update surface, opened from the menus' "Update" row. */}
       <SelfUpdateHost />
-      <LinkedSettingsHost />
+      <LinkedSettingsHost files={allFiles} />
       <TelemetrySettingsHost />
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
       <LateSettingsWindow project={project === OVERVIEW ? null : project} />

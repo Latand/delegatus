@@ -7,7 +7,7 @@ import { authenticatedOwner, teamActor } from "@/lib/team/actor";
 import { ExternalRelayError } from "./errors";
 import { revokeOwnerRuns } from "./ownerRun";
 import { withRelayStoreLock, type RelayStore, type PairedRelay, type RelayTargetSettings } from "./store";
-import { canonicalRelayProject, earlierSwitchEntry, requesterEntries, requesterSettingsSchema, type TrustedRequesterEntry } from "./trustedRequesters";
+import { canonicalRelayProject, earlierSwitchEntry, requesterEntries, requesterSettingsSchema, storedRequesterEntry, type TrustedRequesterEntry } from "./trustedRequesters";
 
 export type EntryActor = { surface: "board" | "mcp"; approvedBy: string; proposingConversation?: string };
 export type RequesterAuditRow = EntryActor & {
@@ -98,7 +98,7 @@ export async function writeRequesterEntries(store: RelayStore, replace: (next: R
   entry: TrustedRequesterEntry, action: "confirm" | "remove", actor: EntryActor, authorize: () => void,
 ) {
   const revision = target.requesters?.revision ?? 0;
-  const requesters = requesterSettingsSchema.safeParse({ revision: revision + 1, entries });
+  const requesters = requesterSettingsSchema.safeParse({ revision: revision + 1, entries: entries.map(storedRequesterEntry) });
   if (!requesters.success) throw new ExternalRelayError("invalid_requesters", 400);
   const materialized = await materializeEarlierSwitch(relay, target, actor);
   authorize();
@@ -131,7 +131,6 @@ export function addTrustedRequester(relayId: string, targetId: string, revision:
   input: { key: string; label: string }, actor: EntryActor): Promise<void> {
   return writeEntries(relayId, targetId, revision, "confirm", (_relay, target, entries) => {
     const project = canonicalRelayProject(target.project);
-    if (!project) throw new ExternalRelayError("project_required", 400);
     const entry = { id: randomUUID(), kind: "requester" as const, key: input.key, project,
       label: input.label, addedAt: new Date().toISOString(), source: actor.surface };
     return { actor, entry, entries: [...entries, entry] };

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
+import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import type { BoardTask } from "@/lib/tasks/types";
 
 export type Captured = { request: string; response: string };
@@ -19,7 +20,9 @@ export function createLinkTestInstalls() {
   const installProcesses = new Map<string, ChildProcessWithoutNullStreams>();
   const installPorts = new Map<string, number>();
   const children = new Set<ChildProcessWithoutNullStreams>();
-  async function install(name: string, extraRemotes: Record<string, string> = {}, source = process.cwd()): Promise<string> {
+  const cookies = new Map<string, string>();
+  const ownerCookie = (base: string) => cookies.get(base) ?? "llv_auth=key"; // Older test servers predate the signed fixture.
+  async function install(name: string, extraRemotes: Record<string, string> = {}, source = process.cwd(), site?: { origin: string; ca: string }): Promise<string> {
     const state = path.join(root, name);
     fs.mkdirSync(state, { recursive: true });
     fs.writeFileSync(path.join(state, "project-remotes.json"), JSON.stringify({ schemaVersion: 1, remotes: { [key]: remote, ...extraRemotes } }));
@@ -32,11 +35,12 @@ export function createLinkTestInstalls() {
     // A runner stopped at its deadline never reaches afterEach. Each server,
     // including one from a historical source tree, exits once its recorded
     // test runner is gone, so no install outlives the run that started it.
-    const child = spawn(process.execPath, ["--preload", FIXTURE_LIFETIME, "src/lib/links/testServer.ts", state, ...(preferredPort ? [`--port=${preferredPort}`] : [])], {
+    const child = spawn(process.execPath, ["--preload", FIXTURE_LIFETIME, "src/lib/links/testServer.ts", state, ...(site ? ["--no-address", "--fixture-site"] : []), ...(preferredPort ? [`--port=${preferredPort}`] : [])], {
       cwd: source,
       env: {
         ...process.env,
         HOME: home,
+        ...(site ? { NODE_EXTRA_CA_CERTS: site.ca, DELEGATUS_PUBLIC_ORIGIN: site.origin } : {}),
         XDG_CONFIG_HOME: path.join(state, "config"),
         TMPDIR: path.join(state, "tmp"),
         LLV_STATE_DIR: state,
@@ -66,6 +70,8 @@ export function createLinkTestInstalls() {
       setTimeout(() => reject(new Error(`test server did not start: ${errors}`)), 15_000).unref();
     });
     const url = `http://127.0.0.1:${port}`;
+    const session = path.join(state, "test-owner");
+    if (source === process.cwd() || fs.existsSync(session)) cookies.set(url, "llv_auth=key; llv_link_owner=" + fs.readFileSync(session, "utf8"));
     installPorts.set(name, port);
     installProcesses.set(url, child);
     return url;
@@ -83,7 +89,7 @@ export function createLinkTestInstalls() {
   }
 
   async function request(base: string, route: string, method = "GET", body?: object) {
-    const response = await fetch(base + route, { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
+    const response = await fetch(base + route, { method, headers: { ...(body ? { "content-type": "application/json" } : {}), ...(["/api/links/peers", "/api/links/codes"].includes(route) ? { cookie: ownerCookie(base) } : {}) }, body: body ? JSON.stringify(body) : undefined });
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   }
 
@@ -168,6 +174,24 @@ export function createLinkTestInstalls() {
     fs.writeFileSync(path.join(projects, `${sessionId}.jsonl`), records.map((record) => JSON.stringify(record)).join("\n") + "\n");
   }
 
+  function selfIdentity(installName: string): { installId: string; label: string } {
+    return JSON.parse(fs.readFileSync(path.join(root, installName, "links/self.json"), "utf8"));
+  }
+
+  function seedSelfIdentity(name: string, suffix: number, prefix = "11223344"): void {
+    const dir = path.join(root, name, "links");
+    fs.mkdirSync(dir, { recursive: true });
+    const installId = [prefix, "5566", "4777", "8899", String(suffix).padStart(12, "0")].join("-");
+    fs.writeFileSync(path.join(dir, "self.json"), JSON.stringify({ v: 1, installId, label: name, publicUrl: null, check: null }));
+  }
+
+  async function expectScannedClaudeAgents(base: string, count: number): Promise<void> {
+    const scan = await request(base, "/test/scan");
+    expect(scan.status).toBe(200);
+    const files = scan.body.files as { engine: string }[];
+    expect(files.filter(file => file.engine === "claude")).toHaveLength(count);
+  }
+
   async function stopAll(): Promise<void> {
     for (const url of [...installProcesses.keys()]) await stopInstall(url);
     // A startup timeout still owns its recorded child, even without a URL.
@@ -182,6 +206,48 @@ export function createLinkTestInstalls() {
   }
   /** The handles of the servers that still run. */
   const servers = () => [...children];
-  return { root, remote, key, install, stopInstall, stopAll, cleanup, servers, request, link, sync,
-    tasksOf, taskOn, createOn, patchOn, captured, oldSource, seedTranscript };
+  return { root, remote, key, ownerCookie, install, stopInstall, stopAll, cleanup, servers, request, link, sync,
+    tasksOf, taskOn, createOn, patchOn, captured, oldSource, seedTranscript, selfIdentity, seedSelfIdentity, expectScannedClaudeAgents };
+}
+
+export function createLegatusTestInstalls() {
+  const fixtures = createLinkTestInstalls();
+  const { key, install, link, request, sync, oldSource, selfIdentity, seedSelfIdentity } = fixtures;
+  const ownerPage = { cookie: "llv_auth=key", "sec-fetch-site": "same-origin" };
+  async function switchLetters(base: string, side: "peer" | "grant", id: string, legatus: unknown, headers: Record<string, string> = { ...ownerPage, cookie: fixtures.ownerCookie(base) }) {
+    const response = await fetch(base + "/api/links", { method: "PATCH", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ side, id, legatus }) });
+    return response.status;
+  }
+
+  async function legatusPair(name: string, old?: "client" | "server" | "shared" | "off") {
+    const left = name + "-a", right = name + "-b";
+    seedSelfIdentity(left, 31);
+    seedSelfIdentity(right, 32, "22334455");
+    const a = await install(left, {}, old === "client" ? oldSource("d4f39325") : undefined);
+    const b = await install(right, {}, old === "server" ? oldSource("d4f39325") : undefined);
+    const id = await link(a, b, { projects: old ? [key] : [] });
+    const first = selfIdentity(left), second = selfIdentity(right);
+    const grant = ((await request(b, "/api/links/grants")).body.grants as { id: string }[])[0]!.id;
+    if (old !== "off") {
+      if (old !== "client") expect(await switchLetters(a, "peer", id, true)).toBe(200);
+      if (old !== "server") expect(await switchLetters(b, "grant", grant, true)).toBe(200);
+      await sync(a, id);
+    }
+    const designate = (base: string, member = false) => request(base, "/test/seat", "POST", {
+      project: "legatus:" + (base === a ? first : second).installId, member,
+    });
+    const send = (base: string, clientMessageId: string, extra = {}) => request(base, "/test/seat-send", "POST", {
+      project: "legatus", machine: (base === a ? second : first).installId, clientMessageId, text: "Wait.",
+      senderProject: "legatus:" + (base === a ? first : second).installId, ...extra,
+    });
+    return { a, b, id, first, second, designate, send, left, right, grant };
+  }
+
+  const linkedDeliveries = async (base: string) => (await request(base, "/test/seat-deliveries")).body as unknown as
+    { conversationId: string; text: string; command: { origin: MessageOrigin } }[];
+  const receiptFor = async (base: string, sent: { body: Record<string, unknown> }) =>
+    (await request(base, "/test/seat-receipt?operationId=" + sent.body.operationId)).body;
+
+  return { ...fixtures, ownerPage, switchLetters, legatusPair, linkedDeliveries, receiptFor };
 }
