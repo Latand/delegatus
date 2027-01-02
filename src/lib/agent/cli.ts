@@ -375,65 +375,58 @@ function probeOptions(home: string, cwd: string) {
     encoding: "utf8" as const, timeout: 10_000, maxBuffer: 2 * 1024 * 1024 };
 }
 
-type McpEntry = { name: string; http: boolean };
+const listArgs = ["-c", "features.plugins=false", "mcp", "list", "--json"];
 
-function* discoverMcp(binary: string): Generator<[string, string[]], McpEntry[], Probe> {
-  const listed = yield [binary, ["-c", "features.plugins=false", "mcp", "list", "--json"]];
+function listedServers(listed: Probe): string[] | null {
   if (listed.status === 0) {
     try {
       const parsed: unknown = JSON.parse(listed.stdout);
       if (Array.isArray(parsed) && parsed.every(server => typeof server?.name === "string" && server.name)) {
-        return parsed.map(server => ({ name: server.name, http: server.transport?.type === "streamable_http" }));
+        return parsed.map(server => server.name);
       }
-    } catch { /* use the effective native config below */ }
+    } catch { /* unreadable listing */ }
   }
-  const reason = diagnostic(listed, "mcp list");
-  if (reason === "cli-missing") throw new CodexLaunchError(reason);
-  // A table override merges on recent Codex. Ask the same interpreter for
-  // all layers, including trusted project config, without opening a thread.
-  const read = yield [process.execPath, ["--eval", CODEX_POLICY_BRIDGE, binary, "--mcp-inventory"]];
-  if (read.status === 0) {
-    try {
-      const entries: unknown = JSON.parse(read.stdout);
-      if (Array.isArray(entries) && entries.every(entry =>
-        typeof entry?.name === "string" && entry.name && typeof entry.http === "boolean")) return entries;
-    } catch { /* never infer an empty table */ }
-  }
-  const failure = diagnostic(read, "config/read");
-  throw new CodexLaunchError(failure === "unavailable" ? reason : failure);
+  return null;
 }
 
-function configuredCodexMcpServers(home: string, cwd: string): McpEntry[] {
-  const probe = discoverMcp(resolveCodexBinary());
-  let step = probe.next();
-  while (!step.done) {
-    // eslint-disable-next-line no-restricted-syntax -- Synchronous command builder only. Serving callers use codexInventory.
-    const result = spawnSync(...step.value, probeOptions(home, cwd));
-    step = probe.next({ ...result, code: (result.error as NodeJS.ErrnoException)?.code });
-  }
-  return step.value;
+function configuredCodexMcpServers(home: string, cwd: string): string[] {
+  // eslint-disable-next-line no-restricted-syntax -- Offline command builder only. Serving callers await codexInventory.
+  const result = spawnSync(resolveCodexBinary(), listArgs, probeOptions(home, cwd));
+  const servers = listedServers(result);
+  if (servers) return servers;
+  throw new CodexLaunchError(diagnostic({ ...result, code: (result.error as NodeJS.ErrnoException)?.code }, "mcp list"));
 }
 
 interface CodexInventory {
   binary: string;
-  servers: McpEntry[];
+  servers: string[] | null;
   features: CodexFeature[];
 }
 
-async function codexInventory(home: string, cwd: string, binary: string): Promise<CodexInventory> {
+async function codexInventory(home: string, cwd: string, binary: string, structured = false): Promise<CodexInventory> {
   const settings = probeOptions(home, cwd);
   const deadline = Date.now() + 30_000;
-  const probe = discoverMcp(binary);
-  let step = probe.next();
-  while (!step.done) step = probe.next(await runCodexProbe(...step.value, settings, deadline));
-  return { binary, servers: step.value, features: await readCodexFeaturesAsync(binary, process.env, deadline) };
+  const listed = await runCodexProbe(binary, listArgs, settings, deadline);
+  const servers = listedServers(listed);
+  if (!servers) {
+    const reason = diagnostic(listed, "mcp list");
+    if (!structured || reason === "cli-missing") throw new CodexLaunchError(reason);
+    // Check readiness before reservation. The structured host reads the
+    // actual table again at thread open and applies the grants there.
+    const read = await runCodexProbe(process.execPath, ["--eval", CODEX_POLICY_BRIDGE, binary, "--check-mcp"], settings, deadline);
+    if (read.status !== 0 || read.stdout !== "ok") {
+      const failure = diagnostic(read, "config/read");
+      throw new CodexLaunchError(failure === "unavailable" && reason !== "unreadable-list" ? reason : failure);
+    }
+  }
+  return { binary, servers, features: await readCodexFeaturesAsync(binary, process.env, deadline) };
 }
 
 /** Serving spawn requests wait off-loop, before any launch reservation. */
 export async function freshSpawnSpec(engine: AgentEngine, cwd: string, options: FreshSpecOptions): Promise<ResumeSpec> {
   if (engine !== "codex") return freshSpecFor(engine, cwd, options);
   const home = options.codexHome ?? accountForSpawn().home;
-  const inventory = await codexInventory(home, cwd, resolveCodexBinary());
+  const inventory = await codexInventory(home, cwd, resolveCodexBinary(), true);
   return buildFreshSpec(engine, cwd, { ...options, codexHome: home }, inventory);
 }
 
@@ -471,26 +464,23 @@ function codexViewerMcpArgs(transport: "stdio" | "http", source: NodeJS.ProcessE
     .map(override => `-c ${shellQuote(override)}`).join(" ");
 }
 
-function codexMcpRuntimeOverrides(home: string, cwd: string, allowlist: readonly string[], servers?: McpEntry[]): { overrides: string[]; viewerMcpArgs: string } {
+function codexMcpRuntimeOverrides(configured: string[], allowlist: readonly string[]): { overrides: string[]; viewerMcpArgs: string } {
   const enabled = new Set(allowlist);
-  const configured = servers ?? configuredCodexMcpServers(home, cwd);
-  // The terminal reads account settings before it loads the project. During
-  // that read, a disabled project entry still needs a valid transport. Keep
-  // its kind so the later merge cannot mix HTTP and stdio fields.
-  const fields = ({ name, http }: McpEntry) => enabled.has(name) ? ["enabled=true"]
-    : ["enabled=false", http ? 'url="http://127.0.0.1:1"' : 'command="false"'];
-  // Codex splits even quoted dotted paths. Put literal keys together in
-  // one inline table first. A later table would erase earlier CLI leaves.
-  const simple = /^[A-Za-z0-9_-]+$/;
-  const literal = configured.filter(entry => !simple.test(entry.name))
-    .map(entry => `${JSON.stringify(entry.name)}={${fields(entry).join(",")}}`);
   const overrides = [
+    /* Plugin-contributed servers (computer-use, github, …) carry no
+       `[mcp_servers.*]` block in config.toml, so a fabricated
+       `mcp_servers.<name>.enabled` override for them leaves codex a server
+       table with only `enabled` — its config loader fails the whole launch
+       with "invalid transport". Plugins are off for Viewer-spawned sessions,
+       and the enumeration runs under the same flag so the override list can
+       never name a plugin server. */
     "features.plugins=false",
-    ...(literal.length ? [`mcp_servers={${literal.join(",")}}`] : []),
-    ...configured.filter(entry => simple.test(entry.name))
-      .flatMap(entry => fields(entry).map(field => `mcp_servers.${entry.name}.${field}`)),
+    ...configured.map((name) => {
+      const key = /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
+      return `mcp_servers.${key}.enabled=${enabled.has(name)}`;
+    }),
   ];
-  return { overrides, viewerMcpArgs: configured.some(entry => entry.name === "viewer") ? "" : codexViewerMcpArgs("stdio") };
+  return { overrides, viewerMcpArgs: configured.includes("viewer") ? "" : codexViewerMcpArgs("stdio") };
 }
 
 function pushClaudePolicyArgs(
@@ -660,13 +650,15 @@ function buildFreshSpec(engine: AgentEngine, cwd: string, options: FreshSpecOpti
       },
     };
   }
+  const profile = freshCodexProfile(cwd, options, mcpServers);
+  if (inventory?.servers === null) return { ...profile, command: "" };
   const args = [inventory?.binary ?? resolveCodexBinary()];
   if (options.omitSkillsInstructions) args.push("-c", "skills.include_instructions=false");
   if (engineMemoryOff(options)) args.push("-c", "features.memories=false");
   const home = options.codexHome ?? accountForSpawn().home;
   args.push(...agentCodexPublicationArgs({}, process.env));
   if (isManagedCodexHome(home)) args.push("-c", "cli_auth_credentials_store=file");
-  const mcp = codexMcpRuntimeOverrides(home, cwd, mcpServers, inventory?.servers);
+  const mcp = codexMcpRuntimeOverrides(inventory?.servers ?? configuredCodexMcpServers(home, cwd), mcpServers);
   for (const override of mcp.overrides) args.push("-c", override);
   if (options.model) args.push("-m", options.model);
   if (options.effort) args.push("-c", `model_reasoning_effort=${options.effort}`);
@@ -678,8 +670,14 @@ function buildFreshSpec(engine: AgentEngine, cwd: string, options: FreshSpecOpti
   args.push(...codexNativeToolPolicy(options, home)?.args ?? []);
   const command = args.map(shellQuote).join(" ") + (mcp.viewerMcpArgs ? ` ${mcp.viewerMcpArgs}` : "");
   return {
+    ...profile,
     command: telegramScopedCommand(`${codexEnvPrefix(home, mcpServers)} ${command}`, mcpServers),
     codexPublication: { home, command, mcpServers, operatorDecisionForms: options.operatorDecisionForms, launchedWorker: options.launchedWorker, viewerMcpArgs: mcp.viewerMcpArgs },
+  };
+}
+
+function freshCodexProfile(cwd: string, options: FreshSpecOptions, mcpServers: string[]): Omit<ResumeSpec, "command"> {
+  return {
     cwd,
     windowName: "codex-new",
     engine: "codex",
@@ -825,13 +823,13 @@ export async function resumeSpecForSession(
   }
   const codexBinary = resolveCodexBinary(options.hostTerminal);
   const inventory = await codexInventory(home, cwd, codexBinary);
-  let command = shellQuote(codexBinary) + " --cd " + shellQuote(cwd);
+  let command = shellQuote(codexBinary);
   if (options.omitSkillsInstructions) command += " -c skills.include_instructions=false";
   if (engineMemoryOff(options)) command += " -c features.memories=false";
   const publicationArgs = agentCodexPublicationArgs({}, process.env);
   command += ` ${publicationArgs.map(shellQuote).join(" ")}`;
   if (isManagedCodexHome(home)) command += " -c cli_auth_credentials_store=file";
-  const mcp = codexMcpRuntimeOverrides(home, cwd, mcpServers, inventory.servers);
+  const mcp = codexMcpRuntimeOverrides(inventory.servers!, mcpServers);
   for (const override of mcp.overrides) command += ` -c ${shellQuote(override)}`;
   if (mcp.viewerMcpArgs) command += ` ${mcp.viewerMcpArgs}`;
   if (options.model) command += ` -m ${shellQuote(options.model)}`;

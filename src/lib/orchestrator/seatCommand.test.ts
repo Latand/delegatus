@@ -96,12 +96,19 @@ const AT = "2026-07-29T00:00:00.000Z";
 const NEW_ID = "conversation_33333333-3333-4333-8333-333333333333";
 const OLD_ID = "conversation_44444444-4444-4444-8444-444444444444";
 
-test("Legatus switches only after a pre-reservation Codex refusal and replays the Claude seat", async () => {
+test("Legatus keeps the saved engine through a reset during dispatch and switches on the next start", async () => {
+  const config = ROLE_DEFAULTS.find(role => role.id === "legatus")!.config;
+  expect(changeRoleMapping({ legatus: { config } }, {}).state).toBe("written");
   const { deps, recorded } = dependencies({ resolveProject: undefined, engineReadiness: () => "connected", launchSettlement: () => ({ kind: "unreserved" }) });
   const spawn = deps.spawn;
-  deps.spawn = async body => body.engine === "codex"
-    ? { status: 503, body: { code: "codex_launch_check", reason: "config", error: "invalid settings" } }
-    : spawn(body);
+  deps.spawn = async body => {
+    if (body.engine !== "codex") return spawn(body);
+    changeRoleMapping({ legatus: { config: null } }, {});
+    return { status: 503, body: { code: "codex_launch_check", reason: "config", error: "invalid settings" } };
+  };
+  const first = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "before-reset" }, () => true, deps);
+  expect(first.body.offerClaude).toBe(true);
+  expect(recorded.spawns).toHaveLength(0);
   const request = { cwd: sandbox, clientRequestId: "legatus-fallback" };
   const result = await executeLegatusSeatRequest(request, () => true, deps);
   expect(result.body).toMatchObject({ fallback: "claude", seat: { engine: "claude" } });

@@ -2816,6 +2816,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "legatus.claude.cli-missing": "Команду Claude не знайдено. Встановіть Claude Code.",
   "legatus.claude.signed-out": "Ви не ввійшли в Claude. Під’єднайте його в розділі «Облікові записи».",
   "legatus.codex.cli-missing": "Команду Codex не знайдено. Встановіть Codex CLI.",
+  "legatus.codex.unreadable-features": "Codex повернув нечитабельний список функцій. Перевірте вивід команди codex features list.",
   "legatus.codex.too-old": "Версія Codex застаріла. Оновіть Codex CLI.",
   "legatus.codex.config": "Codex не зміг завантажити налаштування. Перевірте config.toml.",
   "legatus.codex.timeout": "Час очікування Codex вичерпано. Спробуйте ще раз.",

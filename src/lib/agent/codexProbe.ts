@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 
-type CodexFailure = "cli-missing" | "too-old" | "config" | "timeout" | "unavailable";
+type CodexFailure = "unreadable-list" | "cli-missing" | "too-old" | "unreadable-features" | "config" | "timeout" | "unavailable";
 
 export class CodexLaunchError extends Error {
   constructor(readonly reason: CodexFailure) {
@@ -28,7 +28,9 @@ export function runCodexProbe(binary: string, args: string[], settings: {
 export function diagnostic(result: Probe, origin: "mcp list" | "config/read" | "features list"): CodexFailure {
   const line = result.stderr?.split(/[\r\n]/, 1)[0] ?? "";
   const prefix = line.match(/^(?:error: )?(?:unexpected argument|unrecognized subcommand|failed to load (?:bootstrap )?config(?:uration)?|error loading config|invalid config|TOML parse error)/i)?.[0];
-  const reason = result.code === "ENOENT" ? "cli-missing"
+  const reason = result.status === 0 && origin === "features list" ? "unreadable-features"
+    : result.status === 0 && origin === "mcp list" ? "unreadable-list"
+    : result.code === "ENOENT" ? "cli-missing"
     : result.code === "ETIMEDOUT" || (origin === "config/read" && result.status === 124) ? "timeout"
     : origin === "config/read" && result.status === 78 ? "config"
     : /unexpected argument|unrecognized subcommand/i.test(prefix ?? "") ? "too-old"

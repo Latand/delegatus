@@ -2855,6 +2855,7 @@ export const en = {
   "legatus.claude.cli-missing": "Claude Code is missing. Install the Claude CLI.",
   "legatus.claude.signed-out": "Claude is signed out. Connect it in Accounts.",
   "legatus.codex.cli-missing": "Codex is missing. Install the Codex CLI.",
+  "legatus.codex.unreadable-features": "Codex returned an unreadable feature list. Check the output of codex features list.",
   "legatus.codex.too-old": "This Codex version is too old. Update the Codex CLI.",
   "legatus.codex.config": "Codex couldn’t load its settings. Check config.toml.",
   "legatus.codex.timeout": "Codex timed out. Try again.",

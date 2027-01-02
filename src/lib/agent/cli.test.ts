@@ -9,7 +9,7 @@ import { setCodexShellPolicyReaderForTest } from "@/lib/git/codexShellPolicy";
 
 import { resolveAttachCommand } from "./attachCommand";
 import { viewerMcpServerEnv } from "./spawnPolicy";
-import { parseCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
+import { parseCodexFeatures, readCodexFeaturesAsync, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
 import type { FileEntry } from "@/lib/types";
 import { sessionOriginFor } from "./pluginAllowlist";
 import { headlessCodexThreadConfig } from "@/lib/codexHeadlessConfig";
@@ -518,161 +518,114 @@ test("finding 1: attach enumerates MCP servers at the RECORDED project cwd even 
   }
 });
 
+function probeTest(title: string, run: (binary: string) => Promise<void>) {
+  test(title, async () => {
+    const binary = path.join(SANDBOX, "probe");
+    const previous = process.env.LLV_CODEX_BINARY;
+    process.env.LLV_CODEX_BINARY = binary;
+    try { await run(binary); }
+    finally {
+      if (previous === undefined) delete process.env.LLV_CODEX_BINARY;
+      else process.env.LLV_CODEX_BINARY = previous;
+    }
+  }, 30000);
+}
+
 function mcpProbe(binary: string, listing: string, table: unknown) {
   fs.writeFileSync(binary, `#!${process.execPath}
 import { createInterface } from "node:readline";
 if (process.argv.includes("list")) { ${listing} }
 if (!process.argv.includes("features.plugins=false") || !process.argv.includes("app-server")) process.exit(2);
+const config = { mcp_servers: ${JSON.stringify(table)} };
+if (!config.mcp_servers) console.error(process.cwd() + " private-setting");
 for await (const line of createInterface({ input: process.stdin })) {
-  const request = JSON.parse(line);
-  if (!request.id) continue;
-  const config = { mcp_servers: ${JSON.stringify(table)} };
-  const result = request.method === "initialize" ? {} :
-    request.method === "config/read" && request.params.cwd === process.cwd() ? { config } : {};
-  console.log(JSON.stringify({ id: request.id, result }));
+  const { id, method, params } = JSON.parse(line);
+  if (!id) continue;
+  const reply = method === "initialize" ? { result: {} } :
+    params.cwd === process.cwd() && config.mcp_servers ? { result: { config } } :
+    { error: { code: -32603, message: "invalid config.toml private-setting" } };
+  console.log(JSON.stringify({ id, ...reply }));
 }
 `, { mode: 0o700 });
 }
 
-test("noisy listing and a rejected native configuration keep only safe diagnostics", async () => {
-  const binary = path.join(SANDBOX, "reject-config");
-  fs.writeFileSync(binary, `#!${process.execPath}
-import { createInterface } from "node:readline";
-if (process.argv.includes("list")) { console.log("noise []"); process.exit(0); }
-console.error(process.cwd() + " private-setting");
-for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method } = JSON.parse(line);
-  if (id) console.log(JSON.stringify(method === "initialize" ? { id, result: {} } :
-    { id, error: { code: -32603, message: "invalid config.toml private-setting" } }));
-}
-`, { mode: 0o700 });
-  const previous = process.env.LLV_CODEX_BINARY;
+probeTest("copied commands refuse failed listings even when native settings are readable", async binary => {
+  mcpProbe(binary, 'console.error("Error: failed to load config private-value"); process.exit(9)', { viewer: {}, project: {} });
   const warnings = spyOn(console, "warn").mockImplementation(() => {});
-  process.env.LLV_CODEX_BINARY = binary;
   try {
+    await expect(resumeSpecForSession("codex", "1".repeat(36), SANDBOX, SANDBOX, { hostTerminal: true }))
+      .rejects.toMatchObject({ reason: "config" });
+    expect(() => freshSpecFor("codex", SANDBOX, { codexHome: SANDBOX })).toThrow("config");
+    mcpProbe(binary, 'console.log("noise []"); process.exit(0)', null);
+    expect(() => freshSpecFor("codex", SANDBOX, { codexHome: SANDBOX })).toThrow("unreadable-list");
     await expect(freshSpawnSpec("codex", SANDBOX, { codexHome: SANDBOX })).rejects.toMatchObject({ reason: "config" });
-    const output = warnings.mock.calls.flat().join(" ");
-    expect(output).toContain("reason=config stderr=[redacted] native exit=");
-    expect(output).not.toContain(SANDBOX);
-    expect(output).not.toContain("private-setting");
-  } finally {
-    warnings.mockRestore();
-    if (previous === undefined) delete process.env.LLV_CODEX_BINARY;
-    else process.env.LLV_CODEX_BINARY = previous;
-  }
-});
-
-test("listing, native recovery and feature timeouts leave concurrent requests responsive", async () => {
-  const binary = path.join(SANDBOX, "slow-probes");
-  const home = process.env.LLV_CODEX_HOME!;
-  const session = ["11111111", "2222", "4333", "8444", "555555555555"].join("-");
-  const transcript = path.join(home, "sessions", "rollout-" + session + ".jsonl");
-  fs.mkdirSync(path.dirname(transcript), { recursive: true });
-  fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd: home } }));
-  for (const dir of ["listing", "bridge", "features"]) fs.mkdirSync(path.join(SANDBOX, dir));
-  fs.writeFileSync(binary, `#!${process.execPath}
-import { createInterface } from "node:readline";
-const slow = process.argv.includes("features") || process.cwd().endsWith("listing") && process.argv.includes("list") ||
-  process.cwd().endsWith("bridge") && process.argv.includes("app-server");
-if (slow) await Bun.sleep(20000);
-if (process.cwd().endsWith("listing")) process.exit(1);
-if (process.argv.includes("list")) { console.log("noise []"); process.exit(0); }
-for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method } = JSON.parse(line);
-  if (id) console.log(JSON.stringify({ id, result: method === "initialize" ? {} : { config: { mcp_servers: {} } } }));
-}
-`, { mode: 0o700 });
-  const previous = process.env.LLV_CODEX_BINARY;
-  const restore = setCodexFeatureReaderForTest(undefined);
-  process.env.LLV_CODEX_BINARY = binary;
-  try {
-    const started = performance.now();
-    let last = started, longest = 0;
-    const tick = () => {
-      const now = performance.now();
-      longest = Math.max(longest, now - last);
-      last = now;
-    };
-    const timer = setInterval(tick, 25);
-    const results = await Promise.allSettled([
-      resumeSpecFor("codex-sessions", transcript, { cwd: path.join(SANDBOX, "bridge") }),
-      resumeSpecForSession("codex", session, path.join(SANDBOX, "listing"), home),
-      freshSpawnSpec("codex", path.join(SANDBOX, "features"), { codexHome: home }),
-    ]);
-    clearInterval(timer);
-    tick();
-    expect(longest).toBeLessThan(2000);
-    for (const result of results) expect(result).toMatchObject({ status: "rejected", reason: { reason: "timeout" } });
-  } finally {
-    restore();
-    if (previous === undefined) delete process.env.LLV_CODEX_BINARY;
-    else process.env.LLV_CODEX_BINARY = previous;
-  }
-}, 30000);
-
-test("fresh and resumed Codex recover project servers through config/read after a listing failure", async () => {
-  const home = process.env.LLV_CODEX_HOME!;
-  const cwd = path.join(SANDBOX, "codex-enumeration-failure");
-  const binary = path.join(SANDBOX, "codex-mcp-list-no-user-failure");
-  const transcript = path.join(home, "sessions", "2026", "07", "23", "rollout-019fa1b2-c3d4-0567-8899-aabbccddee00.jsonl");
-  fs.mkdirSync(cwd, { recursive: true });
-  fs.mkdirSync(path.dirname(transcript), { recursive: true });
-  fs.rmSync(path.join(home, "config.toml"), { force: true });
-  fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd } }) + "\n");
-  mcpProbe(binary, 'console.error("Error: failed to load config private-value"); process.exit(9)', { viewer: {}, project: {}, "other.one": { command: "private-program" }, "other.two": { url: "private-address" } });
-  const warnings = spyOn(console, "warn").mockImplementation(() => {});
-  const previousBinary = process.env.LLV_CODEX_BINARY;
-  process.env.LLV_CODEX_BINARY = binary;
-  try {
-    const options = { codexHome: home, mcpServers: ["project"] };
-    for (const spec of [freshSpecFor("codex", cwd, options), await freshSpawnSpec("codex", cwd, options),
-      await resumeSpecFor("codex-sessions", transcript, options)]) {
-      expect(spec?.command).toContain("mcp_servers.viewer.enabled=true");
-      expect(spec?.command).toContain("mcp_servers.project.enabled=false");
-      expect(spec?.command).toContain('mcp_servers={"other.one"={enabled=false,command="false"},"other.two"={enabled=false,url="http://127.0.0.1:1"}}');
-      expect(spec?.command).not.toContain("private-program");
-      expect(spec?.command).not.toContain("private-address");
-    }
-    for (const directory of [cwd, SANDBOX]) {
-      const resumed = await resumeSpecFor("codex-sessions", transcript, { ...options, cwd: directory });
-      expect(resumed?.command).toContain(" --cd '" + directory + "'");
-      expect(resumed?.command).toContain("mcp_servers.project.enabled=false");
-    }
     const log = warnings.mock.calls.flat().join(" ");
     expect(log).toContain("exit=9");
     expect(log).toContain("failed to load config");
-    expect(log).not.toContain("private-value");
-  } finally {
-    warnings.mockRestore();
-    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
-    else process.env.LLV_CODEX_BINARY = previousBinary;
+    expect(log).toContain("reason=config stderr=[redacted] native exit=");
+    expect(log).not.toContain(SANDBOX);
+    expect(log).not.toContain("private-");
+  } finally { warnings.mockRestore(); }
+});
+
+probeTest("listing, native recovery and feature timeouts leave concurrent requests responsive", async binary => {
+  for (const dir of ["listing", "bridge", "features"]) fs.mkdirSync(path.join(SANDBOX, dir));
+  fs.writeFileSync(binary, `#!${process.execPath}
+if (process.argv.includes("features") || process.cwd().endsWith("listing") ||
+  process.cwd().endsWith("bridge") && process.argv.includes("app-server")) await Bun.sleep(20000);
+console.log("[]");
+if (process.cwd().endsWith("bridge")) process.exit(1);
+`, { mode: 0o700 });
+  const restore = setCodexFeatureReaderForTest(undefined);
+  let last = performance.now(), longest = 0;
+  const tick = () => {
+    const now = performance.now();
+    longest = Math.max(longest, now - last);
+    last = now;
+  };
+  const timer = setInterval(tick, 25);
+  try {
+    const results = await Promise.allSettled([
+      freshSpawnSpec("codex", path.join(SANDBOX, "bridge"), { codexHome: SANDBOX }),
+      resumeSpecForSession("codex", "1".repeat(36), path.join(SANDBOX, "listing"), SANDBOX),
+      freshSpawnSpec("codex", path.join(SANDBOX, "features"), { codexHome: SANDBOX }),
+    ]);
+    tick();
+    expect(longest).toBeLessThan(2000);
+    for (const result of results) expect(result).toMatchObject({ status: "rejected", reason: { reason: "timeout" } });
+  } finally { clearInterval(timer); restore(); }
+});
+
+probeTest("project-only Viewer stays in the structured thread on an unreadable listing", async binary => {
+  const table = { viewer: { command: "project-viewer" }, "other.one": { command: "deny" } };
+  mcpProbe(binary, 'console.log("banner []"); process.exit(0)', table);
+  const spec = await freshSpawnSpec("codex", SANDBOX, { codexHome: SANDBOX, mcpServers: ["other.one"] });
+  expect(spec.command).toBe("");
+  expect(spec.codexPublication).toBeUndefined();
+  const config = headlessCodexThreadConfig({ config: { mcp_servers: table } }, false, spec.launchProfile!.mcpServers);
+  expect(config.mcp_servers).toMatchObject({
+    viewer: { enabled: true, command: "project-viewer" }, "other.one": { enabled: false },
+  });
+});
+
+probeTest("successful listing keeps the original terminal overrides and resume argv", async binary => {
+  mcpProbe(binary, 'console.log(JSON.stringify([{name:"viewer"}, {name:"off",enabled:false}])); process.exit(0)', {});
+  for (const spec of [freshSpecFor("codex", SANDBOX, { codexHome: SANDBOX }),
+    await freshSpawnSpec("codex", SANDBOX, { codexHome: SANDBOX }),
+    await resumeSpecForSession("codex", "1".repeat(36), SANDBOX, SANDBOX)]) {
+    expect(spec!.command.match(/mcp_servers[^']+/g)).toEqual(["mcp_servers.viewer.enabled=true", "mcp_servers.off.enabled=false"]);
+    expect(spec!.command).not.toContain(" --cd ");
   }
 });
 
-test("invalid JSON uses all native layers and an unreadable second source never grants access", () => {
-  const home = path.join(SANDBOX, "codex-mcp-invalid-native-output");
-  const binary = path.join(SANDBOX, "codex-mcp-list-invalid-output");
-  fs.mkdirSync(home, { recursive: true });
-  fs.writeFileSync(path.join(home, "config.toml"), [
-    "[mcp_servers.viewer]",
-    'command = "viewer-mcp"',
-    "[mcp_servers.unrelated]",
-    'command = "unrelated-mcp"',
-    "",
-  ].join("\n"));
-  mcpProbe(binary, 'console.log("banner []"); process.exit(0)', { viewer: {}, unrelated: {}, project: {} });
-  const previousBinary = process.env.LLV_CODEX_BINARY;
-  process.env.LLV_CODEX_BINARY = binary;
+probeTest("feature banners and unsupported commands have distinct causes", async binary => {
+  const restore = setCodexFeatureReaderForTest(undefined);
   try {
-    const command = freshSpecFor("codex", SANDBOX, { codexHome: home }).command;
-    expect(command).toContain("mcp_servers.project.enabled=false");
-    expect(command).toContain("mcp_servers.unrelated.enabled=false");
-    mcpProbe(binary, "process.exit(1)", null);
-    expect(() => freshSpecFor("codex", SANDBOX, { codexHome: home })).toThrow("Codex launch check failed");
-  } finally {
-    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
-    else process.env.LLV_CODEX_BINARY = previousBinary;
-  }
+    fs.writeFileSync(binary, "#!/bin/sh\necho banner\necho multi_agent stable true\n", { mode: 0o700 });
+    await expect(readCodexFeaturesAsync(binary)).rejects.toMatchObject({ reason: "unreadable-features" });
+    fs.writeFileSync(binary, "#!/bin/sh\necho 'error: unrecognized subcommand' >&2\nexit 2\n");
+    await expect(readCodexFeaturesAsync(binary)).rejects.toMatchObject({ reason: "too-old" });
+  } finally { restore(); }
 });
 
 test("fresh tmux Claude uses its exclusive native MCP file", () => {

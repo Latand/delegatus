@@ -256,6 +256,7 @@ export interface SpawnCommandDependencies {
   rotationIncumbent?: string;
   /** Only the seat intent can attest that a file carries the complete role. */
   seatRulesInFile?: boolean;
+  seatRoles?: Parameters<typeof resolveSpawnRole>[1];
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
@@ -501,7 +502,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   if (body.allowSubagents !== undefined && typeof body.allowSubagents !== "boolean") {
     return NextResponse.json({ error: "allowSubagents must be a boolean" }, { status: 400 });
   }
-  const role = resolveSpawnRole(body);
+  const role = resolveSpawnRole(body, dependencies.seatRoles);
   if (!role.ok) return refuse(role.error);
   const reviewsError = mandatoryReviewsError(role.value?.role ?? null, body);
   if (reviewsError) return refuse(reviewsError);

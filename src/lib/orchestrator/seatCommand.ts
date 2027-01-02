@@ -41,7 +41,7 @@ import { pathAllowed } from "@/lib/scanner/roots";
 import { hasUserAuthoredMessage } from "@/lib/session/reader";
 import { resolveSpawnRole } from "@/lib/roles/registry";
 import { mappingRowRefusal, type LaunchRuntime } from "@/lib/roles/sizing";
-import { loadRoleDefinitionsOrDefaults, loadRoleOverrides, loadRoleRegistrySnapshot } from "@/lib/roles/store";
+import { loadRoleDefinitionsOrDefaults, loadLaunchRoles } from "@/lib/roles/store";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 import { derivedSpawnTitle } from "@/lib/title";
 import { telegramSetUp } from "@/lib/telegram/launchReadiness";
@@ -173,6 +173,7 @@ class SeatOwnerRequired extends Error {}
 
 export interface SeatLaunchAdmission {
   claudeFallback?: boolean;
+  legatusRoles?: () => ReturnType<typeof loadLaunchRoles>;
   assertOwner?: () => void;
   /** Trusted serving-Viewer project start authority, never read from the body. */
   assertProjectStart?(): void;
@@ -395,6 +396,7 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
     rotationIncumbent: admission?.seatRecovery && String(body.clientAttemptId).startsWith("seat-autorotate-")
       ? admission.automaticReplacement?.conversationId : undefined,
     seatRulesInFile: admission?.seatRulesInFile,
+    seatRoles: admission?.legatusRoles?.().roles,
     projectStartAdmission: admission?.assertProjectStart,
     assertAccountAdmission: admission?.assertAccount,
     assertLaunchReservation: admission?.assertReservation,
@@ -1388,9 +1390,13 @@ export async function executeLegatusSeatRequest(rawBody: Record<string, unknown>
   if (!ownerCurrent()) return { status: 403, body: { error, admission: "refused" } };
   const assertOwner = () => { if (!ownerCurrent()) throw new SeatOwnerRequired(error); };
   const project = ensureLegatusProject();
-  const request = { ...rawBody, project, mandate: text(rawBody.mandate) || legatusMandate() };
+  const request: Record<string, unknown> = { ...rawBody, project, mandate: text(rawBody.mandate) || legatusMandate() };
+  // Resolve inside the guarded transition and keep the same rows through
+  // readiness, spawn validation and any switch under this request.
+  let snapshot: ReturnType<typeof loadLaunchRoles> | undefined;
+  const legatusRoles = () => snapshot ??= loadLaunchRoles(project);
   const start = (body: Record<string, unknown>, claudeFallback = false) =>
-    executeOrchestratorSeatRequest(body, dependencies, null, { assertOwner, claudeFallback });
+    executeOrchestratorSeatRequest(body, dependencies, null, { assertOwner, claudeFallback, legatusRoles });
   const result = await start(request);
   // Only a fresh intent closed before reservation can switch engines. A
   // pending replay or an uncertain launch must keep its original identity.
@@ -1398,8 +1404,7 @@ export async function executeLegatusSeatRequest(rawBody: Record<string, unknown>
   const connected = await dependencies.engineReadiness?.("claude", project) === "connected";
   if (!connected) return result;
   if (!ownerCurrent()) return { status: 403, body: { error, admission: "refused" } };
-  if (rawBody.engine || rawBody.model || rawBody.accountId || loadRoleOverrides().overrides.legatus?.config?.engine
-    || loadRoleRegistrySnapshot(project).projectRows?.legatus) {
+  if (request.engine || request.model || request.accountId || legatusRoles().legatusPinned) {
     return { ...result, body: { ...result.body, offerClaude: true } };
   }
   return start({ ...request, engine: "claude", model: defaultModelFor("claude"), effort: "high" }, true);
@@ -1673,7 +1678,7 @@ async function runOrchestratorSeatRequest(
     model: rawBody.model,
     effort: rawBody.effort,
     project,
-  });
+  }, admission?.legatusRoles?.().roles);
   if (!resolvedRuntime.ok || !resolvedRuntime.value) {
     return { status: 400, body: { error: resolvedRuntime.ok ? "orchestrator runtime is unavailable" : resolvedRuntime.error, admission: "refused" } };
   }

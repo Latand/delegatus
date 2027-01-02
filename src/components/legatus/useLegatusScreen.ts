@@ -46,7 +46,7 @@ export function useLegatusScreen(active: boolean, initial?: LegatusScreenRead, i
 }
 
 /** «Start Legatus»: one idempotent request, retried with the same key. */
-const causes = ["cli-missing", "too-old", "config", "timeout", "signed-out", "unavailable"] as const;
+const causes = ["cli-missing", "too-old", "unreadable-features", "config", "timeout", "signed-out", "unavailable"] as const;
 type Cause = typeof causes[number];
 
 export async function startLegatus(clientRequestId: string, engine?: "claude"): Promise<

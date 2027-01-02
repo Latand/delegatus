@@ -108,10 +108,7 @@ export async function readCodexFeaturesAsync(binary: string, source: NodeJS.Proc
     const result = await runCodexProbe(binary, ["features", "list"], settings, deadline);
     if (result.status !== 0) throw new CodexLaunchError(diagnostic(result, "features list"));
     try { return parseCodexFeatures(result.stdout); }
-    catch {
-      const reason = diagnostic(result, "features list");
-      throw new CodexLaunchError(reason === "unavailable" ? "too-old" : reason);
-    }
+    catch { throw new CodexLaunchError(diagnostic(result, "features list")); }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 

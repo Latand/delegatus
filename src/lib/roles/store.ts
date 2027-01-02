@@ -647,8 +647,16 @@ export function mergeRoleDefinitions(overrides: Partial<Record<RoleId, RoleOverr
 /** The role table a launch reads. With a project, that project's own rows stand
     over the machine's. */
 export function loadRoleDefinitions(project = ""): RoleDefinition[] {
-  const roles = mergeRoleDefinitions(loadRoleOverrides().overrides);
-  return project ? withProjectRows(roles, readProjectRows(project)) : roles;
+  return loadLaunchRoles(project).roles;
+}
+
+export function loadLaunchRoles(project: string) {
+  const { overrides } = loadRoleOverrides();
+  const rows = project ? readProjectRows(project) : {};
+  return {
+    roles: withProjectRows(mergeRoleDefinitions(overrides), rows),
+    legatusPinned: !!(overrides.legatus?.config || rows.legatus),
+  };
 }
 
 function canonicalJson(value: unknown): string {
