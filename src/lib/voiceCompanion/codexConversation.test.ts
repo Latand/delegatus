@@ -570,10 +570,14 @@ for (const [locale, words] of Object.entries(STEERED) as Array<["en" | "uk", typ
   }, 20_000);
 }
 
-test("Codex hands-free requests distinguish commands from quotes across replies and silent delegations", async () => {
+// Every row is a real replay through the stub process, so each test takes a few of them in a call of its own.
+const ROWS = 16;
+for (let from = 0; from < handsFreeCommands.length; from += ROWS) test(`Codex hands-free requests distinguish commands from quotes across replies and silent delegations, from row ${from + 1}`, async () => {
   const f = await fixture([], undefined, () => Date.UTC(2026, 10, 4, 12));
+  const rows = handsFreeCommands.slice(from, from + ROWS);
   try {
-    for (const [i, { prefix, reply, text, enabled, refused }] of handsFreeCommands.entries()) {
+    await f.admission.setHandsFree(f.session.sessionId, !rows[0].enabled, "tap");
+    for (const [i, { prefix, reply, text, enabled, refused }] of rows.entries()) {
       const id = "mode-" + i;
       if (prefix) {
         f.replay(delta("user", prefix), done("user", prefix));
