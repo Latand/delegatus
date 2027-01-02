@@ -226,14 +226,14 @@ test("a bubble retires only on ITS OWN transcript echo, not on an unrelated mtim
   expect(visibleOutbox([{ ...entry, text: "  my message  " }], echoes("my message"), at + 3_000)).toHaveLength(0);
 });
 
-test("a delivered bubble whose echo never arrives still retires at the hard TTL", () => {
+test("a delivered message still owns its row beyond the launch TTL", () => {
   const at = 1_000_000;
   const entry: OutboxEntry = { id: "k1", text: "done", images: 0, at, state: "delivered", settledAt: at };
   expect(visibleOutbox([entry], echoes(), at + 3_000)).toHaveLength(1);
-  expect(visibleOutbox([entry], echoes(), at + OUTBOX_DELIVERED_TTL_MS + 1)).toHaveLength(0);
+  expect(visibleOutbox([entry], echoes(), at + OUTBOX_DELIVERED_TTL_MS + 1)).toHaveLength(1);
 });
 
-test("a delivered bubble retires once the transcript grew past its delivery, even without its echo", () => {
+test("a newer transcript record cannot replace the delivered message", () => {
   const at = 1_000_000;
   const entry: OutboxEntry = { id: "k1", text: "steer left", images: 0, at, state: "delivered", settledAt: at };
   /* No transcript evidence yet → the delivered bubble renders at the tail. */
@@ -243,9 +243,23 @@ test("a delivered bubble retires once the transcript grew past its delivery, eve
   expect(visibleOutbox([entry], echoes(), at + 3_000, undefined, at + OUTBOX_MTIME_GRACE_MS - 1))
     .toHaveLength(1);
   /* A transcript record newer than the delivery landed (a tool call, the
-     reply) while the echo was missed — the bubble must not trail it. */
+     reply) while the echo was missed. The operator still sees the send. */
   expect(visibleOutbox([entry], echoes(), at + 3_000, undefined, at + OUTBOX_MTIME_GRACE_MS))
-    .toHaveLength(0);
+    .toHaveLength(1);
+  /* An attachment whose record names no delivery leaves on the first user
+     record written after it, or it would stay beside that record for good. */
+  const named = { ...entry, images: 1, operationId: "operation" };
+  const rows = (row: OutboxEntry, records: { named: boolean; newestUserAtMs: number | undefined }) =>
+    visibleOutbox([row], echoes(), at + 3_000, undefined, undefined, undefined, records);
+  expect(rows(named, { named: true, newestUserAtMs: at })).toHaveLength(1);
+  expect(rows(named, { named: false, newestUserAtMs: at - 1 })).toHaveLength(1);
+  expect(rows(named, { named: false, newestUserAtMs: at })).toHaveLength(0);
+  /* And there the words hand a named delivery its record. */
+  enqueueOutbox("conv", { id: "k1", text: "steer left", images: 0, at });
+  updateOutbox("conv", "k1", { state: "delivered", operationId: "operation" });
+  const record = [{ id: "record", text: "steer left" }];
+  expect([...transcriptEchoBindings("conv", record)]).toEqual([]);
+  expect([...transcriptEchoBindings("conv", record, false)]).toEqual([["record", "k1"]]);
 });
 
 test("transcript growth never retires queued, delivering, or failed bubbles", () => {
@@ -268,7 +282,7 @@ test("queued / delivering / launch-owned bubbles stay until their echo lands, ne
   expect(visibleOutbox([queued, delivering, launch], echoes("the launch prompt"), far).map((e) => e.id)).toEqual(["k1", "k2"]);
 });
 
-test("assistant reply evidence settles and retires its delivering outbox bubble", () => {
+test("assistant reply evidence settles the row without hiding it", () => {
   const submittedAt = 1_000_000;
   enqueueOutbox("conv", { id: "key-replied", text: "please inspect this", images: 0, at: submittedAt });
   updateOutbox("conv", "key-replied", { state: "delivering" });
@@ -282,7 +296,7 @@ test("assistant reply evidence settles and retires its delivering outbox bubble"
     settledAt: submittedAt + 2_000,
     responseStartedAt: submittedAt + 2_000,
   });
-  expect(visibleOutbox([responded!], echoes(), submittedAt + 2_001)).toEqual([]);
+  expect(visibleOutbox([responded!], echoes(), submittedAt + 2_001)).toEqual([responded!]);
 });
 
 test("assistant reply evidence leaves an unrelated pending outbox bubble visible", () => {
@@ -294,7 +308,7 @@ test("assistant reply evidence leaves an unrelated pending outbox bubble visible
   markOutboxResponded("conv", "key-replied", submittedAt + 2_000);
 
   expect(visibleOutbox(readOutbox("conv"), echoes(), submittedAt + 2_001).map((entry) => entry.id))
-    .toEqual(["key-pending"]);
+    .toEqual(["key-replied", "key-pending"]);
   expect(readOutbox("conv").find((entry) => entry.id === "key-pending")).toMatchObject({ state: "queued" });
 });
 
@@ -2050,14 +2064,14 @@ describe("authoritative receipt settlement", () => {
     updateOutbox("conv", entry.id, outboxReceiptPatch(restored[0]!, "delivered", receipt, now)!);
     resetOutboxForTests();
     expect(readOutbox("conv")[0]?.settledAt).toBe(terminalAt);
-    expect(visibleOutbox(readOutbox("conv"), echoes(), now, null, origin + 60_000)).toHaveLength(0);
+    expect(visibleOutbox(readOutbox("conv"), echoes(), now, null, origin + 60_000)).toHaveLength(1);
   });
 
-  test("legacy persisted deliveries retain their old retirement contract", () => {
+  test("legacy persisted deliveries wait for a matching record", () => {
     enqueueOutbox("conv", entry);
     updateOutbox("conv", entry.id, { state: "delivered" });
     resetOutboxForTests();
-    expect(visibleOutbox(readOutbox("conv"), echoes(), now, null, now)).toHaveLength(0);
+    expect(visibleOutbox(readOutbox("conv"), echoes(), now, null, now)).toHaveLength(1);
     // A fresh authoritative receipt also repairs a legacy browser-time stamp.
     const old = { ...entry, state: "delivered" as const, settledAt: now };
     expect(outboxReceiptPatch(old, "delivered", receipt, now)?.settledAt).toBe(terminalAt);

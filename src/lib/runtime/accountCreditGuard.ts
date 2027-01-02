@@ -214,12 +214,12 @@ async function runAccountCreditGuard(registry: AgentRegistry,
     const resolve = accountManager.resolveProjectSpawn.bind(accountManager);
     const sourceCanResume = !conversation.migration || ["committed", "rolled-back"].includes(conversation.migration.phase);
     const recoveredSource = !moved && sourceCanResume && generation.accountId && !blockedAccounts.has(generation.accountId)
-      ? resolve("codex", { project, model: generation.launchProfile.model, requireCapacity: true, requestedId: generation.accountId }) : null;
+      ? resolve("codex", { project, model: generation.launchProfile.model, effort: generation.launchProfile.effort, requireCapacity: true, requestedId: generation.accountId }) : null;
     let selection = recoveredSource?.kind === "available" ? recoveredSource
-      : resolve("codex", { project, model: generation.launchProfile.model, requireCapacity: true,
+      : resolve("codex", { project, model: generation.launchProfile.model, effort: generation.launchProfile.effort, requireCapacity: true,
         ...(moved ? { requestedId: generation.accountId } : { unavailableIds: generation.accountId ? [generation.accountId] : [] }) });
     if (moved && selection.kind !== "available") {
-      selection = resolve("codex", { project, model: generation.launchProfile.model, requireCapacity: true,
+      selection = resolve("codex", { project, model: generation.launchProfile.model, effort: generation.launchProfile.effort, requireCapacity: true,
         unavailableIds: generation.accountId ? [generation.accountId] : [] });
     }
     if (selection.kind !== "available" || !selection.account.accountId) continue;
@@ -241,7 +241,7 @@ async function runAccountCreditGuard(registry: AgentRegistry,
       const latestProfile = latest?.generations.at(-1)?.launchProfile;
       const latestProject = pipelineOwner(conversation.id, registry)?.pipeline.project
         ?? conversationProjectKey(latest?.projectOwnership, latestProfile);
-      const selected = resolve("codex", { project: latestProject, model: latestProfile?.model, requestedId: target, requireCapacity: true });
+      const selected = resolve("codex", { project: latestProject, model: latestProfile?.model, effort: latestProfile?.effort, requestedId: target, requireCapacity: true });
       if (selected.kind !== "available" || selected.account.accountId !== target) throw new Error("paid-credit recovery target is no longer admissible");
       // Resolve the target before the final seat check. Seat changes share the
       // account mutation lock held around the eventual registry write.

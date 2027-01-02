@@ -2,12 +2,12 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { ultraRowOf, useCodexTierOffer } from "@/components/codexTierOffer";
+import { ultraRowOf, useCodexTierOffer, usePersistentOffer } from "@/components/codexTierOffer";
 import { RuntimePillFace, RuntimePopover, RuntimeSheet, type AccountChoice, type RuntimePanel, type SpeedTier } from "@/components/RuntimePill";
 import { reasoningTierLabel } from "@/components/reasoningTier";
 import { useAccountName } from "@/hooks/useEngineAccounts";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, effortScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, listedModels } from "@/lib/agent/models";
 import { useLocale } from "@/lib/i18n";
 import type { ProjectAccountsView } from "@/lib/team/contract";
@@ -68,16 +68,18 @@ export function DraftRuntimePill({ launch, disabled = false, projectAccounts }: 
   const ultrafast = engine === "codex" && launch.speed === "ultrafast";
   /* No tier chosen is the engine's own default, and the launch sends none: the face says so in a word
      instead of naming a tier the agent may not run at. */
-  const effort = efforts.includes(launch.effort) ? launch.effort : "";
+  const effort = acceptsEffort(engine, launch.model, launch.effort) ? launch.effort : "";
+  const persistentOn = effort === PERSISTENT_EFFORT;
   const tier = effort ? reasoningTierLabel(t, effort) : t("draft.tierDefault");
   const short = ENGINE_MODELS[engine].find((model) => model.id === launch.model)?.shortLabel ?? launch.model;
   /* Ultrafast by the tier's own name, as a conversation's face says it. */
   const text = [launchEngineLabel(engine), short, tier, ultrafast ? "Ultrafast" : fast ? t("composer.speedFastTier") : ""].filter(Boolean).join(" · ");
   /* The face draws the engine and the reasoning; the words name the rest. */
-  const faceText = [short, effort ? "" : tier, ultrafast ? "Ultrafast" : fast ? t("composer.speedFastTier") : ""].filter(Boolean).join(" · ");
+  const faceText = [short, effort && !persistentOn ? "" : tier, ultrafast ? "Ultrafast" : fast ? t("composer.speedFastTier") : ""].filter(Boolean).join(" · ");
   /* Ultrafast is offered as the launch account's catalog lists it, read while the pill is open. */
   const ultraOffer = useCodexTierOffer({ account: launch.launchAccountId, model: launch.model, enabled: open && engine === "codex" });
   const ultra = engine === "codex" ? ultraRowOf(t, ultraOffer, ENGINE_MODELS.codex.find((model) => model.id === launch.model)?.label ?? launch.model) : null;
+  const persistentOffered = usePersistentOffer({ engine, model: launch.model, account: launch.launchAccountId, enabled: open && !persistentOn });
   /* The account is named once the operator picked one; before that the engine's active account takes the
      launch, which the panels say in their own account line. The phone's chip names no account, as a
      conversation's does not: its sheet leads with the accounts and marks the one the launch goes to. */
@@ -151,13 +153,20 @@ export function DraftRuntimePill({ launch, disabled = false, projectAccounts }: 
       launch.setEffort(value);
       if (!isMobile) close();
     },
+    persistent: persistentOn || persistentOffered ? {
+      on: persistentOn,
+      toggle: () => {
+        launch.setEffort(persistentOn ? launch.effortBeforePersistent : PERSISTENT_EFFORT);
+        if (!isMobile) close();
+      },
+    } : null,
     onSelectModel: (key: string) => {
       const foreign = AGENT_LAUNCH_ENGINES.find((entry) => entry !== engine && key.startsWith(`${entry}/`));
       const model = foreign ? key.slice(foreign.length + 1) : key;
       if (foreign) launch.setEngine(foreign);
       launch.setModel(model);
       /* A level belongs to a model's scale: one the chosen model does not have goes back to its default. */
-      if (launch.effort && !(effortScale(foreign ?? engine, model) ?? []).includes(launch.effort)) launch.setEffort("");
+      if (launch.effort && !acceptsEffort(foreign ?? engine, model, launch.effort)) launch.setEffort(launch.effort === PERSISTENT_EFFORT && !foreign ? launch.effortBeforePersistent : "");
       if (!isMobile) close();
     },
     onSelectSpeed: (value: SpeedTier) => {

@@ -1234,6 +1234,24 @@ for (const [locale, words] of [
   });
 }
 
+test("a maintainer row stored in persistent mode shows its ordinary effort, offers no mode and takes another effort", async () => {
+  const codex = LAUNCH_CHOICES[1]!.models;
+  codex.push({ ...codex[0]!, id: "gpt-6.3-astra", label: "GPT-6.3-Astra", shortLabel: "6.3-Astra" });
+  maintainerConfig = { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" };
+  try {
+    const { root } = await mount();
+    await open(root);
+    await go(root, "maintenance");
+    expect([modelNow(), effortSelect().value]).toEqual(["gpt-6.3-astra", "high"]);
+    expect(optionsOf(effortSelect())).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(save()).toBeNull();
+    choose(effortSelect(), "medium");
+    press(save());
+    await settle(root);
+    expect(rolePuts().map((put) => put.body.overrides)).toEqual([{ maintainer: { config: { engine: "codex", model: "gpt-6.3-astra", effort: "medium" } } }]);
+  } finally { codex.pop(); }
+});
+
 test("choosing a model and an effort writes the maintainer row once, with the revision, and nothing to the tick", async () => {
   const { root } = await mount();
   await open(root);

@@ -2997,7 +2997,8 @@ exec "$LLV_TEST_REAL_GIT" "$@"
     const guardEnd = workflow.indexOf("\n      - name:", guardStart + 1);
     expect(guardEnd).toBeGreaterThan(guardStart);
     const guard = workflow.slice(guardStart, guardEnd);
-    expect(guard).toContain("PRIVACY_GUARD_BASE: ${{ github.event.pull_request.base.sha }}");
+    expect(guard).toContain('process.env.PRIVACY_BASE_SHA ?? ""');
+    expect(guard).not.toContain("github.event.pull_request.base.sha");
     const baseResolution = workflow.slice(baseResolutionStart);
     expect(baseResolution).toMatch(
       /PRIVACY_BASE_REF: \$\{\{[^}]*github\.event\.pull_request\.base\.ref[^}]*\}\}/,
