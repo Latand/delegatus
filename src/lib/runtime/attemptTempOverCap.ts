@@ -162,8 +162,8 @@ export async function reclaimOverCapScratch(store: AttemptTempStore, ports: Over
         },
         cleaner: {
           idleMs: ATTEMPT_TEMP_OVER_CAP_IDLE_MS, allowed: () => true, overCap: true,
-          journal: (phase, directory, bytes, proof) => journal(phase, directory, bytes, proof,
-            { reason: "over-cap", kind: "scratch", scope: "registered", trigger: "over-cap" }),
+          journal: (phase, directory, bytes, proof, freedBytes) => journal(phase, directory, bytes, proof,
+            { ...(freedBytes !== undefined ? { freedBytes } : {}), reason: "over-cap", kind: "scratch", scope: "registered", trigger: "over-cap" }),
         },
       });
       report.checked += result.checked;

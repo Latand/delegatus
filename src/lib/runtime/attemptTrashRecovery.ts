@@ -138,9 +138,10 @@ export class AttemptTrashRecovery {
       outcomes: [] as Array<{ directory: string; disposition: "held" | "deferred"; bytes: number; reason: string }> };
     if (budgetNow() >= deadline) return result;
     const scan = this.db.query<{ cursor: string; turn: number }, []>("SELECT cursor,turn FROM trash_recovery_scan WHERE id=1").get()!;
-    if (discovery !== false) try {
+    if (discovery !== false) discover: try {
       const parent = fs.lstatSync(this.scratch, { throwIfNoEntry: false });
-      if (!parent) { discovery?.complete(); return result; }
+      // The ledger can still hold an intent for a root in a config parent.
+      if (!parent) { discovery?.complete(); break discover; }
       if (!parent.isDirectory() || parent.isSymbolicLink() || fs.realpathSync(this.scratch) !== this.scratch
         || process.getuid && parent.uid !== process.getuid()) throw new Error("owner-unknown: indirect scratch parent");
       const page = discoverAttemptCopies(this.scratch, scan.cursor, budgetNow, deadline, "identity");
@@ -192,7 +193,7 @@ export class AttemptTrashRecovery {
       return result;
     };
     if (!dryRun && this.clearStaleIntent(candidate.directory, candidate.identity)) return result;
-    const journal = readAttemptTempTrash(attemptTempJournalPath(candidate.directory), this.scratch);
+    const journal = readAttemptTempTrash(attemptTempJournalPath(candidate.directory), path.dirname(candidate.directory));
     if (!journal || journal.identity !== candidate.identity) return hold();
     let binding: Binding | null = candidate.binding ? JSON.parse(candidate.binding) : null;
     let conflict = !!candidate.conflict, matches: string[] = JSON.parse(candidate.matches);
@@ -261,7 +262,7 @@ export class AttemptTrashRecovery {
       result.checks = recorded.read;
       if (recorded.overflow) return hold();
       for (const value of recorded.bindings) offer(value);
-      const current = readAttemptTempTrash(attemptTempJournalPath(candidate.directory), this.scratch);
+      const current = readAttemptTempTrash(attemptTempJournalPath(candidate.directory), path.dirname(candidate.directory));
       // No copy or check names this tree, while the ledger row that owns it
       // still records the same inode. A removal cut after it began looks
       // exactly like this.

@@ -237,7 +237,7 @@ test.skipIf(process.platform !== "linux" || process.env.LLV_ATTEMPT_TEMP_DOCKER_
 test.skipIf(process.platform !== "linux" || process.env.LLV_ATTEMPT_TEMP_DOCKER_TEST !== "1")("namespace command failures expose their status before the command", async () => {
   const f = fixture(), bin = path.join(f.parent, "bin"); fs.mkdirSync(bin);
   const command = path.join(bin, "docker");
-  fs.writeFileSync(command, '#!/bin/sh\nif [ "$1" = ps ]; then exit 0; fi\necho "fixture namespace failure" >&2\nexit 73\n', { mode: 0o700 });
+  fs.writeFileSync(command, `#!/bin/sh\nif [ "$1" = ps ]; then exit 0; fi\nif [ "$1" = create ]; then echo ${"b".repeat(64)}; exit 0; fi\necho DELEGATUS_BEGIN\necho "fixture namespace failure" >&2\nexit 73\n`, { mode: 0o700 });
   const previousPath = process.env.PATH, previousImage = process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE;
   process.env.PATH = bin + path.delimiter + previousPath; process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE = "fixture-image";
   try {

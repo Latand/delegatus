@@ -284,6 +284,15 @@ function recordedReport(file: string, mode: TickCondition["mode"]): { condition:
   return { condition: quiet(mode) };
 }
 
+/** Every kept root of the ledger with its own reason, beside the bounded lists
+ * of the report. A pass rewrites it only after it decided about some root. */
+export const attemptTempHoldsFile = () => statePath("attempt-temp-holds.json");
+export function writeAttemptTempHolds(store: AttemptTempStore, now: number) {
+  const holds = store.holds();
+  writeJsonDurably(attemptTempHoldsFile(), { at: new Date(now).toISOString(), roots: holds.length, holds });
+  return holds.length;
+}
+
 /** Every minute tick writes fresh cleanup counters; console output remains
  * limited to removals, holds, failures and changed forecasts. */
 export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "scan" | "references" | "availableBytes" | "totalBytes">, env: NodeJS.ProcessEnv = process.env) {
@@ -553,6 +562,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const report = { ...roots, stageScratch, errors, observationErrors, copies, backfill, status, mode, ledReclaim: leading,
       ...(legacy ? { legacyLock: legacyField(legacy) } : {}), ...(unverified ? { sweepClaim: claimField(unverified) } : {}),
       incomplete: [...incomplete], durationMs: duration(), outcomes: registered, blocked: store.blockedRoots(),
+      ...(mode === "on" && registered.length ? { holds: { roots: writeAttemptTempHolds(store, Date.now()), file: path.basename(attemptTempHoldsFile()) } } : {}),
       held: live.count + evidence.count + operator.count + other.count, otherHeldBytes: other.bytes,
       liveHeld: live.count, liveHeldBytes: live.bytes, operatorHeld: operator.count, operatorHeldBytes: operator.bytes,
       evidenceHeld: evidence.count, evidenceHeldBytes: evidence.bytes, failedBytes: failed.bytes,
@@ -605,7 +615,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
         + `This tick checked ${report.checked} registered roots. Recorded allocation ${gb(report.bytes)}; cap ${gb(report.capBytes)}; ${mode === "dry-run" ? "would reclaim" : "reclaimed"} ${gb(report.removedBytes)} attributed (${pathText}); `
         + `budget deferred ${gb(report.deferredBytes)}; held live ${gb(report.liveHeldBytes)}; held by evidence ${gb(report.evidenceHeldBytes)}; `
         + `held for the operator ${gb(report.operatorHeldBytes)}; other holds ${gb(report.otherHeldBytes)}; failed ${gb(report.failedBytes)}; outside this page ${gb(report.unexaminedBytes)}. `
-        + `${report.blocked.roots} roots in the ledger (${gb(report.blocked.bytes)}) hold directories this user cannot remove; they are listed under "blocked". `
+        + `${report.blocked.roots} roots in the ledger (${gb(report.blocked.bytes)}) hold directories this user cannot remove; the largest are listed under "blocked", and ${path.basename(attemptTempHoldsFile())} has every kept root with its reason. `
         + `automatic copies reclaimed ${gb(copies.removedBytes)}; unattributed copies retained ${gb(copies.unattributed.bytes)}; `
         + `${copies.sourceAttributed} legacy copies matched registered scratch this tick. `
         + "Hold categories describe this page; unexamined allocation still needs classification.";

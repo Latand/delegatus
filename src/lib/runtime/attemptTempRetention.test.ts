@@ -12,6 +12,7 @@ import * as removal from "./attemptTempRemoval";
 import type { ProcessScan } from "@/lib/tempSweep";
 import { AttemptTempStore, BLOCKED_SUBTREE_RETRY_MS, EXPIRED_HOLD_RETRY_MS, sweepAttemptTemps, type AttemptTempState, type AttemptTempOwner } from "./attemptTempRetention";
 import { attemptTempAuthority, attemptTempState } from "./attemptTempProduction";
+import { scriptedEngine } from "./attemptContainerOwned.testSupport";
 import { finishedLane, holdFinishedRoot, nameInReport } from "./attemptTempRetention.testSupport";
 import { recordedRootHeld, RecordedCheckStore } from "@/lib/recordedChecks/store";
 import { Database } from "bun:sqlite";
@@ -883,42 +884,24 @@ async function integratedNamespaceSweep(kind: NamespacePath, change: NamespaceCh
   if (tree.image) { fs.mkdirSync(path.dirname(image), { recursive: true }); fs.writeFileSync(image, "source asset"); }
   if (tree.image === "named") nameInReport(image);
   f.store.measure(directory, 8192); f.store.release(directory);
-  fs.writeFileSync(path.join(bin, "docker"), `#!${process.execPath}
-import fs from "node:fs";
-const args = process.argv.slice(2);
-if (args[0] === "ps" || args[0] === "rm") process.exit(0);
-if (args[0] !== "run") process.exit(61);
-const source = /source=([^,]+)/.exec(args[args.indexOf("--mount") + 1])?.[1];
-if (!source || !source.startsWith(${JSON.stringify(f.root + path.sep)})) process.exit(62);
-const scripts = args.flatMap((arg, index) => arg === "-c" ? [index] : []);
-const commandAt = scripts[scripts.length - 1];
-const script = args[commandAt + 1];
-if (script.includes("sha256sum /tmp/sorted") && !script.includes("-delete")) {
-  process.stdout.write("a".repeat(64) + "\\n"); process.exit(0);
-}
-if (script.includes("exec du -skx /attempt")) {
-  process.stdout.write("8\\t/attempt\\n"); process.exit(0);
-}
-// The namespace holds DAC_OVERRIDE: it lists what this user cannot.
-const grant = file => { if (!fs.lstatSync(file).isDirectory()) return; fs.chmodSync(file, 0o700); for (const entry of fs.readdirSync(file)) grant(file + "/" + entry); };
-// The no-evidence proof: the paths the evidence ledger links, passed after
-// the identity, or, before them, every picture anywhere in the tree.
-const at = commandAt + 2, linked = args.slice(at + 3, at + 3 + Number(args[at + 2]));
-const pictures = file => { try { return fs.lstatSync(file).isDirectory() ? fs.readdirSync(file).some(entry => pictures(file + "/" + entry)) : /\.(png|jpe?g|gif|webp|avif|bmp|svg|pdf|mp4|webm)$/i.test(file); } catch { return false; } };
-if (script.includes("found=$(find") ? pictures(source) : script.includes('test "$linked" = 0') && linked.some(file => fs.existsSync(source + "/" + file))) process.exit(75);
-if (script.includes("-delete")) {
-  if (${JSON.stringify(change)} === "namespace-refused") process.exit(75);
-  process.stdout.write("DELEGATUS_REMOVAL_STARTED\\n");
-  grant(source);
-  for (const entry of fs.readdirSync(source)) fs.rmSync(source + "/" + entry, { recursive: true, force: true });
-  if (${JSON.stringify(change)} === "checkout-unreadable") fs.chmodSync(${JSON.stringify(checkout)}, 0);
-  if (${JSON.stringify(change)} === "root-replaced") {
-    fs.renameSync(source, source + "-original"); fs.mkdirSync(source);
-    fs.writeFileSync(source + "/payload", "replacement");
-  }
-  fs.writeFileSync(${JSON.stringify(completion)}, "done");
-}
-`, { mode: 0o700 });
+  // Idle for longer than the container path asks for.
+  const now = fs.lstatSync(directory).ctimeMs + 86400000;
+  scriptedEngine(path.join(bin, "docker"), {
+    // The no-evidence proof: the paths the evidence ledger links. A refusal of
+    // the handoff's proof comes before anything changed.
+    prove: `if (linked.some(name => fs.existsSync(source + "/" + name))) refuse("linked_evidence_hold");
+      if (op === "remove" && ${change === "namespace-refused"}) refuse("protection_changed");`,
+    // The namespace holds DAC_OVERRIDE: it lists what this user cannot.
+    remove: `const grant = file => { if (!fs.lstatSync(file).isDirectory()) return; fs.chmodSync(file, 0o700); for (const entry of fs.readdirSync(file)) grant(file + "/" + entry); };
+      grant(source);
+      for (const entry of fs.readdirSync(source)) fs.rmSync(source + "/" + entry, { recursive: true, force: true });
+      if (${change === "checkout-unreadable"}) fs.chmodSync(${JSON.stringify(checkout)}, 0);
+      if (${change === "root-replaced"}) {
+        fs.renameSync(source, source + "-original"); fs.mkdirSync(source);
+        fs.writeFileSync(source + "/payload", "replacement");
+      }
+      fs.writeFileSync(${JSON.stringify(completion)}, "done")`,
+  });
   const previousPath = process.env.PATH, previousImage = process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE;
   const previousRmCode = process.env.DELEGATUS_RM_CODE;
   process.env.PATH = bin + path.delimiter + (previousPath ?? "");
@@ -940,7 +923,7 @@ if (script.includes("-delete")) {
     return nativeRm(target, started);
   });
   try {
-    const report = await f.sweep("closed", { maxRoots: 1, references: async () => true,
+    const report = await f.sweep("closed", { maxRoots: 1, now: () => now, references: async () => true,
       state: async (owner: AttemptTempOwner, inventory: filesystem.RepositoryLinkInventory) => {
         await filesystem.repositoryReferencesAttemptTemp(checkout, owner.directory, owner.directory, inventory);
         return expired ? "expired" : "closed";
@@ -949,13 +932,15 @@ if (script.includes("-delete")) {
         isCurrent: () => change !== "producer-changed" || !fs.existsSync(completion) }) });
     if (tree.image === "named") {
       // The evidence ledger links a picture in the tree: the proof refuses.
-      expect(report).toMatchObject({ removed: 0, errors: 1 });
+      expect(report).toMatchObject({ removed: 0, errors: 0 });
+      expect(report.outcomes[0].reasonCode).toBe("linked_evidence_hold");
       expect(fs.existsSync(image)).toBeTrue(); expect(fs.existsSync(completion)).toBeFalse();
       return;
     }
     if (change === "namespace-refused") {
       expect(fs.existsSync(completion)).toBeFalse();
-      expect(report).toMatchObject({ removed: 0, errors: 1 });
+      expect(report).toMatchObject({ removed: 0, errors: 0 });
+      expect(report.outcomes[0].reasonCode).toBe("protection_changed");
       expect(f.store.has(directory)).toBeTrue();
       expect(fs.readFileSync(path.join(directory, "private", "payload"), "utf8")).toBe("reclaim me");
       expect(fs.existsSync(attemptTempJournalPath(directory))).toBeFalse();

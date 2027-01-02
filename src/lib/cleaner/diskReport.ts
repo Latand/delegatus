@@ -186,8 +186,8 @@ async function refreshReport(original: DiskCleanerPass, pending: DiskCleanerPass
     ? Math.max(original.errors ?? 0, finished.errors - journal.journalIssues.length, 0)
     : finished.errors - (finished.journalIssues?.length ?? 0);
   const diagnostics = cleanerJournalDiagnostics(journal, counted, original.errorFallback);
-  const { removed, removedCount, uncertain } = journal;
-  const updated: DiskCleanerPass = { ...original, finished: { ...finished, removed, removedCount, uncertain, ...diagnostics,
+  const { removed, freed, removedCount, uncertain } = journal;
+  const updated: DiskCleanerPass = { ...original, finished: { ...finished, removed, ...(finished.freed || Object.values(freed).some(bytes => bytes) ? { freed } : {}), removedCount, uncertain, ...diagnostics,
     incomplete: !!original.incomplete || !!finished.ownersUnreadable || diagnostics.errors > 0 || uncertain > 0 } };
   if (JSON.stringify(finished) !== JSON.stringify(updated.finished)) publishReport(updated, pending, reports);
   return true;
@@ -239,7 +239,7 @@ export function diskCleanerReport(pass: DiskCleanerPass): string {
   const missing = result.missingErrorDetails ?? result.errors;
   return [
     `Прибирання диска завершено${pass.mode === "dry-run" ? " (пробний прохід)" : ""}. Вільно до → після: ${[...readings].join(", ")}.`,
-    `Видалено: спроби ${space(result.removed["attempt-temp"])}, релізи ${space(result.removed.release)}, докази ${space(result.removed.evidence)}.`,
+    `Видалено: спроби ${space(result.removed["attempt-temp"])}${result.freed && result.removed["attempt-temp"] ? ` (на диску звільнено ${space(result.freed["attempt-temp"])})` : ""}, релізи ${space(result.removed.release)}, докази ${space(result.removed.evidence)}.`,
     kept.length ? `Найбільші збережені: ${kept.join("; ")}.` : "",
     result.incomplete || result.errors || result.uncertain
       ? `Неповний прохід: помилок ${result.errors}, незавершених записів ${result.uncertain}.` : "",

@@ -768,8 +768,11 @@ export type TempSweepOptions = {
   /** Registered disposable roots have their own durable authority and streamed
    * preservation inspection. Legacy/unowned roots always require snapshots. */
   disposable?: boolean;
-  /** Preserve an over-cap idle window across a quarantined attempt replay. */
+  /** Preserve an idle window across a quarantined attempt replay. */
   idleRequiredMs?: number;
+  /** The creation binding of an attempt root, for a replay that finds the
+   * file which carried it already deleted. */
+  attemptBinding?: string;
   /** Recovered roots keep their original journal until expired authority admits replay. */
   keepRefusedTrash?: boolean;
   measure?: (directory: string) => Promise<number>;
@@ -818,9 +821,17 @@ export function inspectTree(directory: string, options: {
    * tree as evidence for retention or deletion. */
   checkpoint?: () => boolean;
   stat?: (file: string) => fs.Stats;
+  /** Told of a directory whose contents this user cannot read, which the walk
+   * then skips. The caller must prove its contents another way. Without this
+   * such a directory holds the tree. */
+  opaque?: () => void;
 } = {}): TreeInspection {
   const result: TreeInspection = { newestMs: 0, entries: 0, hold: null };
   const stat = options.stat ?? (file => fs.lstatSync(file));
+  const skipped = (error: unknown) => {
+    if (!options.opaque || !["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    options.opaque();
+  };
   try {
     const root = stat(directory);
     if (!root.isDirectory() || root.dev !== stat(path.dirname(directory)).dev
@@ -828,7 +839,8 @@ export function inspectTree(directory: string, options: {
     const pending = new PendingTree();
     for (let current: string | undefined = directory; current !== undefined; current = pending.next()) {
       if (options.checkpoint?.()) return { ...result, interrupted: true };
-      const own = stat(current);
+      let own: fs.Stats;
+      try { own = stat(current); } catch (error) { skipped(error); continue; }
       if (++result.entries > (options.limit ?? TREE_INSPECTION_ENTRY_LIMIT)) return { ...result, hold: "entry-limit" };
       if (own.dev !== root.dev) return { ...result, hold: "mount-boundary" };
       if (options.sockets && own.isSocket()) return { ...result, hold: "socket" };
@@ -836,7 +848,8 @@ export function inspectTree(directory: string, options: {
         !(options.ignoreRootCtime && current === directory) && (own.isDirectory() || own.isFile() && own.nlink === 1) ? own.ctimeMs : 0);
       if (result.newestMs > (options.threshold ?? Infinity)) return result;
       if (!own.isDirectory()) continue;
-      const names = fs.readdirSync(current);
+      let names: string[];
+      try { names = fs.readdirSync(current); } catch (error) { skipped(error); continue; }
       if (options.preserveKeep && names.includes(".delegatus-keep")) return { ...result, hold: "evidence" };
       if (options.preserveEvidence && names.some(name => name === ".artifacts" || isPreservedMedia(name)))
         return { ...result, hold: "evidence" };
@@ -875,8 +888,9 @@ export async function removeTreeViaTrash(directory: string, options: {
   /** Marks the intent as a stray's, so an interrupted removal is replayed
       under the stray proof rather than refused for its unowned name. */
   stray?: boolean;
-  /** Carries attempt over-cap freshness authority across ordinary replay. */
+  /** Carries attempt freshness authority across ordinary replay. */
   idleRequiredMs?: number;
+  attemptBinding?: string;
   cleaner?: import("@/lib/cleaner/diskJournal").CleanerAuditBinding;
 }): Promise<boolean> {
   // Shared last fence: no pass deletes what the protected-path list holds.
@@ -890,6 +904,7 @@ export async function removeTreeViaTrash(directory: string, options: {
   const snapshot = options.disposable ? null : snapshotTree(directory);
   const intent = { directory, trash, uid, identity, ...(options.disposable ? { disposable: true } : {}),
     ...(Number.isFinite(options.idleRequiredMs) && options.idleRequiredMs! > 0 ? { idleRequiredMs: options.idleRequiredMs } : {}),
+    ...(options.attemptBinding ? { attemptBinding: options.attemptBinding } : {}),
     ...(options.stray ? { stray: true } : {}), ...(options.context ? { context: options.context } : {}), ...(options.cleaner ? { cleaner: options.cleaner } : {}) };
   if (snapshot) writeTextDurably(options.journal, journalChunks(intent, snapshot));
   else writeJsonDurably(options.journal, { ...intent, snapshot });
@@ -1884,7 +1899,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         if (removalRefused(root, candidate, bytes)) continue;
         if (options.mode !== "dry-run" && !await removeTreeViaTrash(reachable, {
           journal: trashJournal(root, candidate), remove: options.remove, disposable: options.disposable,
-          ...(options.idleRequiredMs ? { idleRequiredMs: options.idleRequiredMs } : {}),
+          ...(options.idleRequiredMs ? { attemptBinding: options.attemptBinding, idleRequiredMs: options.idleRequiredMs } : {}),
           ...(stray ? { stray: true } : {}),
           held: async trash => (options.eligible && !await options.eligible(trash)) || await trashMounted(root, trash, candidate, bytes)
             || (!owner && trashHolds(root, trash, candidate, bytes)),

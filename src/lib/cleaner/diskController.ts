@@ -197,14 +197,14 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       const finish = async (run: DiskCleanerPass, kept: CleanerHold[], incomplete: boolean, fingerprint?: string, ownersUnreadable?: boolean) => {
         const journal = await readCleanerJournal(run.id, !run.journalUnavailable);
         const diagnostics = cleanerJournalDiagnostics(journal, run.errors ?? 0, run.errorFallback);
-        const { removed, removedCount, uncertain } = journal;
+        const { removed, freed, removedCount, uncertain } = journal;
         const at = now();
         const unchanged = !!pass && pass.project === run.project && pass.mode === run.mode && pass.episode === run.episode
           && pass.finished?.retained?.fingerprint === fingerprint;
         const retained = fingerprint && uncertain === 0 && journal.journalIssues.length === 0 && removedCount === 0
           ? { fingerprint, stamp: retainedStamp(kept), retryAt: at + (unchanged ? UNCHANGED_RETRY_MS : DISK_CLEANER_COOLDOWN_MS) }
           : undefined;
-        const result = { ...run, incomplete, finished: { removed, removedCount, uncertain, ...diagnostics, incomplete, kept, at, after: readSpace(true), retained,
+        const result = { ...run, incomplete, finished: { removed, freed, removedCount, uncertain, ...diagnostics, incomplete, kept, at, after: readSpace(true), retained,
           ...(ownersUnreadable ? { ownersUnreadable: true as const } : {}),
           pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) } };
         writeJsonDurably(file, result);

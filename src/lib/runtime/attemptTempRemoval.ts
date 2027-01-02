@@ -5,9 +5,44 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { attemptTempRemaining, checkAttemptTempDeadline } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
+import { ATTEMPT_BINDING } from "./attemptTempPaths";
 
 const execFileAsync = promisify(execFile);
 type RemovalRunner = typeof execFileAsync;
+
+/** The remover works from inside the claimed directory. On Linux it reaches it
+ * through its pinned parent, compares both inodes with the ones its caller
+ * admitted, and then names every entry through its own working directory, so a
+ * name or an ancestor that is rebound meanwhile leads it nowhere else. The
+ * emptied root goes by the same pinned parent, once its inode still answers.
+ * The creation binding goes last, so a removal cut short keeps its proof. */
+const REMOVER = `
+const fs = require('node:fs'), path = require('node:path'), start = process.cpuUsage();
+const [target, identity, parentIdentity] = process.argv.slice(1);
+const same = (stat, expected) => stat.isDirectory() && stat.dev + ':' + stat.ino === expected;
+const changed = () => { throw Object.assign(new Error('attempt removal target changed; replacement retained'), { code: 'DELEGATUS_REBOUND' }); };
+try {
+  let name = target, inside = target;
+  if (process.platform === 'linux') {
+    const parent = fs.openSync(path.dirname(target), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    if (!same(fs.fstatSync(parent), parentIdentity)) changed();
+    name = '/proc/self/fd/' + parent + '/' + path.basename(target);
+    if (!same(fs.lstatSync(name), identity)) changed();
+    process.chdir(name); inside = '/proc/self/cwd';
+  }
+  if (!same(fs.statSync(inside), identity)) changed();
+  let failed;
+  const binding = '${ATTEMPT_BINDING}', entries = fs.readdirSync(inside);
+  for (const entry of entries.filter(entry => entry !== binding)) {
+    try { fs.rmSync(inside + '/' + entry, { recursive: true, force: true }); } catch (error) { failed ??= error; }
+  }
+  if (failed) throw failed;
+  if (!same(fs.lstatSync(name), identity)) changed();
+  if (entries.includes(binding)) fs.rmSync(inside + '/' + binding, { recursive: true, force: true });
+  fs.rmdirSync(name);
+} catch (error) { console.error('DELEGATUS_RM_CODE:' + (error.code || 'unknown') + ' ' + error.message); process.exitCode = 1; }
+finally { const c = process.cpuUsage(start); console.log('DELEGATUS_RM_CPU:' + ((c.user + c.system) / 1e6)); }
+`;
 
 /** Run recursive deletion in an owned process so an expired tick can stop it.
  * The caller keeps its durable trash journal when this process is interrupted. */
@@ -20,7 +55,8 @@ export async function removeTreeWithinAttemptBudget(directory: string, mutationS
   const identity = `${initial.dev}:${initial.ino}`;
   if (!initial.isDirectory() || initial.isSymbolicLink() || expectedIdentity && identity !== expectedIdentity)
     throw new Error("attempt removal identity changed before atomic claim");
-  const parent = path.dirname(directory);
+  const parent = path.dirname(directory), parentStat = fs.statSync(parent);
+  const parentIdentity = `${parentStat.dev}:${parentStat.ino}`;
   const tombstone = path.join(parent, `.delegatus-trash-claim-${identity.replace(":", "-")}-${randomUUID()}`);
   fs.renameSync(directory, tombstone);
   const restoreChangedClaim = () => {
@@ -48,7 +84,7 @@ export async function removeTreeWithinAttemptBudget(directory: string, mutationS
     throw new Error("attempt removal inode changed at final handoff; payload retained");
   }
   try {
-    const result = await run(process.execPath, ["-e", "const fs=require('node:fs'), start=process.cpuUsage(); try { fs.rmSync(process.argv[1], { recursive: true, force: true }); } catch (error) { console.error('DELEGATUS_RM_CODE:' + (error.code || 'unknown')); process.exitCode=1 } finally { const c=process.cpuUsage(start); console.log('DELEGATUS_RM_CPU:' + ((c.user+c.system)/1e6)); }", tombstone], {
+    const result = await run(process.execPath, ["-e", REMOVER, tombstone, identity, parentIdentity], {
       timeout, killSignal: "SIGKILL", maxBuffer: 1024 * 1024,
     });
     const cpu = /DELEGATUS_RM_CPU:([0-9.]+)/.exec(result.stdout)?.[1];
