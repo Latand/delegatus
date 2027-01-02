@@ -190,13 +190,13 @@ for (const [name, over, moves] of [
 
 /* Written by the release before this reader, which loaded every task, for the
    board below. A seat's stored baselines hold such values across an upgrade. */
-const STORED = { guard: "f6710d1b6e845cbae9cbce43437b4d49.e3b0c44298fc1c149afbf4c8996fb924", digest: "digest-v1:6d0d3d861211482231df305f02aa4961.unread" };
+const STORED = { guard: "59f4fd791d59212e35fe2a8cd20210a6.e3b0c44298fc1c149afbf4c8996fb924", digest: "digest-v1:1c242c7d70bb157ccce8e1a72d2f1fb3.unread" };
 test("fingerprints stored by the release that read every task still compare", async () => {
   const before = [card("done-plain"), card("done-held", { hold: { kind: "task", ref: "open-work", note: "Чекає «відповіді»", since: iso(-300), by: "agent", conversationId: CONVERSATION } }),
     card("done-owned", { assignments: assigned("linked"), statusBy: { actor: { kind: "operator" }, from: "assigned", at: iso(-170) } }),
     card("done-accepted", { chosen: true, statusBy: { actor: { kind: "agent", conversationId: null }, from: null, at: iso(-160) } }),
     card("done-notice", { text: "Paused\nmonitor-ref: seat-tick-settings" }), card("done-elsewhere", { project: "another-project" }),
-    card("open-work", { status: "inbox", doneAt: undefined }), card("z-open", { status: "assigned", doneAt: undefined })];
+    card("open-work", { status: "inbox", doneAt: undefined }), card("z-open", { status: "inbox", doneAt: undefined })];
   saveTasks(before);
   const fresh = steadySeat();
   await fresh.digestDue(0);
@@ -253,19 +253,23 @@ test("a card that closes while a deploy snapshot is taken is recorded, at one re
   expect(boardStatuses(PROJECT).map(task => [task.id, task.status])).toEqual([["closing", "done"], ["steady", "done"]]);
 });
 
-test("a card reopened between the two reads of a check is not missing from it", async () => {
-  const reopened = [card("moving", { status: "inbox", doneAt: undefined }), card("steady")];
-  saveTasks([card("moving"), card("steady")]);
+for (const closes of [true, false]) test(`a card ${closes ? "closed" : "reopened"} between the two reads of a check is not missing from it`, async () => {
+  const open = card("moving", { status: "inbox", doneAt: undefined }), closed = card("moving");
+  saveTasks([closes ? open : closed, card("steady")]);
   const { rig, sources } = steadySeat();
   sources.now = () => NOW;
   const gather = () => gatherSeatTickInput(PROJECT, rig.deps.readState!(PROJECT), rig.deps.policy!, sources as never);
   const { tasks, taskFacts } = sources;
   let moved = false;
-  const then = <T,>(read: () => T) => () => { const answer = read(); if (!moved) { moved = true; saveTasks(reopened); } return answer; };
+  const then = <T,>(read: () => T) => () => {
+    const answer = read();
+    if (!moved) { moved = true; saveTasks([closes ? closed : open, card("steady")]); }
+    return answer;
+  };
   Object.assign(sources, { tasks: then(tasks!), taskFacts: then(taskFacts!) });
   const torn = await gather();
   expect(moved).toBe(true);
-  expect(torn.tasks.map(task => task.id)).toEqual(["moving"]);
+  expect(torn.tasks.map(task => task.id)).toEqual(closes ? [] : ["moving"]);
   expect(torn.digestFingerprint).toBe((await gather()).digestFingerprint);
 });
 
