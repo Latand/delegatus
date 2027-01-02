@@ -330,6 +330,7 @@ function weeklyBoundary(a: LimitSample, b: LimitSample): boolean {
 }
 
 /** Keep the last reading per UTC hour and any lower balance it would hide.
+    The first reading of a history opens its first window, so it stays.
     Retain the first poll after a long pause before rounding can lengthen it. */
 function hourly(samples: LimitSample[], previous?: LimitSample): LimitSample[] {
   const keep = new Set<LimitSample>();
@@ -343,11 +344,13 @@ function hourly(samples: LimitSample[], previous?: LimitSample): LimitSample[] {
       keep.add(sample);
       keep.add(low);
       low = undefined;
-      // Two low polls before a refill must not become a one-poll flicker.
-      if (before && after && after.remaining > sample.remaining && resetBetween(sample, after) && resetBetween(before, after)) keep.add(before);
+      // The month tells a stale poll from a refill by the readings on both
+      // sides of the low one. Keep the one before it, also when the day ends
+      // here and the rise may follow in the next.
+      if (before && (!after || (after.remaining > sample.remaining && resetBetween(sample, after)))) keep.add(before);
     }
-    if ((before && (sample.t - before.t > MONTH_GAP_S - HOUR_S || weeklyBoundary(before, sample)))
-      || (sample.remaining === 0 && before?.remaining !== 0)) keep.add(sample);
+    if (!before || sample.t - before.t > MONTH_GAP_S - HOUR_S || weeklyBoundary(before, sample)
+      || (sample.remaining === 0 && before.remaining !== 0)) keep.add(sample);
   }
   // Several small rises or clock adjustments can add up to a false reset.
   // Keep the last intermediate poll before the comparison would cross it.

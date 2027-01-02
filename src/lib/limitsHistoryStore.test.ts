@@ -200,7 +200,7 @@ test("hourly weekly readings keep both sides of resets and the onset of exhausti
     return { t, remaining, resetsAt };
   });
   const now = START + 10 * DAY;
-  const kept = [2, 3, 5, 6, 7, 8, 11, 13].map((i) => raw[i]!);
+  const kept = [0, 1, 2, 3, 5, 6, 7, 8, 11, 12, 13].map((i) => raw[i]!);
   // A read while the poller is offline sees the same points as a compacted day.
   expect(weeklyHistorySamples("claude", "a", now)).toEqual(kept);
   recordLimitSample("claude", "a", limits(20, 10), "live", now * 1000);
@@ -235,7 +235,7 @@ test("Month keeps the measured gap across hourly thinning, before and after SQLi
 
 test("fractional weekly readings preserve a four-point reset but exclude a 3.99-point rise", () => {
   const now = START + 12 * DAY;
-  for (const [id, usedAfter, indices] of [["a", 32.4, [1, 2, 4, 6]], ["b", 32.41, [4, 6]]] as const) {
+  for (const [id, usedAfter, indices] of [["a", 32.4, [0, 1, 2, 4, 5, 6]], ["b", 32.41, [0, 4, 5, 6]]] as const) {
     const raw = [35, 36.4, usedAfter, 33, 100, 100, 100].map((used, i) => {
       const t = START + 300 * i;
       recordLimitSample("claude", id, limits(0, used), "live", t * 1000);
@@ -263,7 +263,7 @@ test("the eight-day cutoff splits an hour without changing any recent reading or
   expect(RETENTION_S).toBe(8 * DAY);
   expect(historySamples("codex", "a", "weekly", now)).toEqual(recent);
   expect(readHistory().series["codex|a|weekly"]).toEqual(recent);
-  expect(weeklyHistorySamples("codex", "a", now)).toEqual([raw[5]!, ...recent]);
+  expect(weeklyHistorySamples("codex", "a", now)).toEqual([raw[0]!, raw[4]!, raw[5]!, ...recent]);
   expect(historySamples("codex", "a", "session", now)).toEqual([
     ...raw.slice(6).map(({ t, remaining }) => ({ t, remaining: remaining + 1 })), { t: now, remaining: 55 },
   ]);
@@ -316,6 +316,46 @@ test("even resets every five minutes cannot crowd out day 100 or grow through re
   record(START, 50);
   expect(weeklyHistorySamples("codex", "a", now + 101 * DAY)).toEqual([{ t: now + 101 * DAY, remaining: 10 }]);
   expect(weeklyHistorySamples("codex", "a", now)).toEqual([]);
+});
+
+test("a stale poll after a refill invents no week when readings without clocks are compacted", () => {
+  const minute = 60;
+  // The refill, then one poll that still reports the spent week: mid-hour, and last before midnight.
+  for (const [id, refill, stale] of [["hour", 605, 630], ["midnight", 1390, 1435]] as const) {
+    const write = (t: number, remaining: number) =>
+      recordLimitSample("claude", id, { ...limits(0, 100 - remaining), session: null }, "live", t * 1000);
+    for (let at = 0; at <= 1800; at += 5) {
+      const polls = (at - refill) / 5;
+      write(START + at * minute, polls < 0 || at === stale ? 0 : polls === 0 ? 100 : polls === 1 ? 98 : 96 - Math.floor(polls / 60));
+    }
+    const end = START + 1800 * minute;
+    const months = (now: number) => buildBurndownMonth(weeklyHistorySamples("claude", id, now, MONTH_HISTORY_DAYS), now)
+      .windows.map(({ start, end, remaining, exhaustedAt }) => ({ start, end, remaining, exhaustedAt }));
+    const expected = [
+      { start: START, end: START + refill * minute, remaining: 0, exhaustedAt: START },
+      { start: START + refill * minute, end, remaining: 96 - Math.floor((1800 - refill) / 300), exhaustedAt: null },
+    ];
+    expect(months(end), id).toEqual(expected);
+    const later = START + 10 * DAY;
+    write(later, 50);
+    resetLimitsHistoryStoreForTests();
+    expect(weeklyHistorySamples("claude", id, later).length, id).toBeLessThan(60);
+    expect(months(later - 1), id).toEqual(expected);
+  }
+});
+
+test("the first reading of a history survives compaction and still opens its first week", () => {
+  const first = START + 10 * 3600 + 300;
+  for (let i = 0; i < 24; i++) recordLimitSample("claude", "a", { ...limits(0, 10 + i), session: null }, "live", (first + 300 * i) * 1000);
+  const starts = (now: number) => buildBurndownMonth(weeklyHistorySamples("claude", "a", now), now).windows.map(w => w.start);
+  expect(starts(first + 7200)).toEqual([first]);
+  const later = START + 10 * DAY;
+  recordLimitSample("claude", "a", { ...limits(0, 50), session: null }, "live", later * 1000);
+  resetLimitsHistoryStoreForTests();
+  const kept = weeklyHistorySamples("claude", "a", later - 1);
+  expect(kept[0]).toEqual({ t: first, remaining: 90 });
+  expect(kept.length).toBeLessThan(8);
+  expect(starts(later - 1)).toEqual([first]);
 });
 
 test("weekly windows keep their resets and lows on raw, dormant and compacted reads", () => {
