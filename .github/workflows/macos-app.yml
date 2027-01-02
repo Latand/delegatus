@@ -153,8 +153,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # First run, twelve reuse, twelve recovery and twelve busy-port launches
     # follow 120 rendered launches; recovery alone waits on the app's
-    # 15-second monitor twice per case.
-    timeout-minutes: 60
+    # 15-second monitor twice per case. An Intel run takes up to 54 minutes;
+    # the rest holds the ten-minute outage allowance and repeated starts.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         with:

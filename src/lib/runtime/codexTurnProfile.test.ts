@@ -58,3 +58,35 @@ for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
     expect(() => codexTurnProfile({ model, effort: "ultra" }, {}, { data: [{ id: model, supportedReasoningEfforts: [] }] })).toThrow("unavailable for this model");
   });
 }
+
+test("a turn runs in persistent mode only while the live catalog lists it, chosen for the turn or at launch", () => {
+  const listed = { data: [{ id: "gpt-6.3-astra", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "persistent" }] }] };
+  const older = { data: [{ id: "gpt-6.3-astra", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }] };
+  const model = "gpt-6.3-astra";
+  expect(codexTurnProfile({ effort: "persistent" }, { model }, listed)).toEqual({ effort: "persistent" });
+  expect(codexTurnProfile(undefined, { model, effort: "persistent" }, listed)).toEqual({ effort: "persistent" });
+  // An explicit effort for the next turn leaves the mode.
+  expect(codexTurnProfile({ effort: "high" }, { model, effort: "persistent" }, listed)).toEqual({ effort: "high" });
+  const sol = { data: [...older.data, { id: "gpt-6.1-sol", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }] };
+  for (const [settings, defaults, catalog, named] of [
+    [undefined, { model, effort: "persistent" }, older, model],
+    [undefined, { model, effort: "persistent" }, null, model],
+    [{ effort: "persistent" }, { model }, older, model],
+    [{ effort: "persistent" }, { model }, null, model],
+    [{ model: "gpt-6.1-sol", effort: "persistent" }, { model }, sol, "gpt-6.1-sol"],
+    // Neither names a model: the account's own default is the one refused.
+    [{ effort: "persistent" }, {}, sol, "gpt-6.1-sol"],
+    [undefined, { effort: "persistent" }, sol, "gpt-6.1-sol"],
+  ] as const) expect(() => codexTurnProfile(settings, defaults, catalog)).toThrow(`persistent mode is not available for ${named}`);
+});
+
+test("a thread's own persistent default is not a choice, and a resumed model applies once", () => {
+  const model = "gpt-6.3-astra";
+  const listed = { data: [{ id: model, supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "persistent" }] }] };
+  expect(codexTurnProfile(undefined, { model, threadEffort: "persistent" }, listed)).toEqual({ effort: "high" });
+  expect(codexTurnProfile({ fast: true }, { model, threadEffort: "persistent" }, listed)).toMatchObject({ effort: "high" });
+  expect(codexTurnProfile(undefined, { model, threadEffort: "xhigh" }, listed)).toEqual({});
+  expect(codexTurnProfile(undefined, { model: "gpt-6.1-sol", replacesThreadModel: model, effort: "persistent" }, listed)).toEqual({ model, effort: "persistent" });
+  // A launch model the live catalog does not know leaves the thread as it is.
+  expect(codexTurnProfile(undefined, { model: "gpt-6.1-sol", replacesThreadModel: "gpt-unlisted", effort: "high" }, listed)).toEqual({ effort: "high" });
+});

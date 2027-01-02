@@ -39,7 +39,7 @@ import { sharedStateReadonlyDatabase, initializeStateCollections, stateCollectio
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
-import { PIPELINES_SCHEMA_VERSION, PIPELINE_ROLE_IDS, isPipeline, needsIntegrationReader, slugify } from "./storedRecord";
+import { PIPELINES_SCHEMA_VERSION, PIPELINE_ROLE_IDS, isPipeline, needsIntegrationReader, pipelineJsonForOlderReaders, restoreStoredModes, slugify } from "./storedRecord";
 export { PIPELINES_SCHEMA_VERSION, isEffectiveRole, pipelineGraphError, isStoredPipeline, isPipelineConversationSource } from "./storedRecord";
 
 
@@ -69,7 +69,7 @@ export class PipelineStoreError extends Error {
 function atomicWriteJson(filePath: string, value: Record<string, unknown>): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const temp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.${crypto.randomUUID()}.tmp`);
-  fs.writeFileSync(temp, stringifyRegistryDocument(value), "utf8");
+  fs.writeFileSync(temp, pipelineJsonForOlderReaders(stringifyRegistryDocument(value)), "utf8");
   fs.renameSync(temp, filePath);
 }
 function readJson(filePath: string): { raw: unknown; source: string } | undefined {
@@ -410,6 +410,7 @@ async function preparePipelineEvidence(mode: "startup" | "health" | "ownership" 
       if (identities.has(key)) throw new PipelineStoreError("pipeline startup records have contradictory identities");
       identities.add(key);
       if (performanceSpans.sync("pipeline.validate", () => isPipeline(record))) {
+        restoreStoredModes(record);
         if (mode === "startup") pipelines.push(performanceSpans.sync("pipeline.revive", () => reviveLoadedPipeline(record as Pipeline, resolveProject)));
         else ownership.push(startupOwnership(record as Pipeline));
       } else issues.push(pipelineRecordIssue(record, collection));
@@ -569,6 +570,7 @@ function parsePipelinesFile(filename: string, strictPresence = false): unknown[]
   }
   const records = file.pipelines.map((pipeline) => {
     const migrated = migratePipelineRecord(pipeline, file.schemaVersion!);
+    restoreStoredModes(migrated);
     // Never normalize a record this release cannot understand.
     return isPipeline(migrated) ? reviveLoadedPipeline(migrated) : pipeline;
   });
@@ -654,6 +656,7 @@ function reviveLoadedPipeline(pipeline: Pipeline, resolveProject: (project: stri
             ...(attempt.suspension ? { suspension: { ...attempt.suspension } } : {}),
             ...(attempt.accountHolds ? { accountHolds: attempt.accountHolds.map((hold) => ({ ...hold })) } : {}),
             ...(attempt.runtimeSwitches ? { runtimeSwitches: copyNested(attempt.runtimeSwitches) } : {}),
+            ...(attempt.turnEndChange ? { turnEndChange: { ...attempt.turnEndChange } } : {}),
             launchId: attempt.launchId ?? null,
             conversationId: attempt.conversationId ?? null,
             sessionId: attempt.sessionId ?? null,
@@ -775,6 +778,7 @@ function decodePipeline(value: unknown, collection = "pipelines"): Pipeline | nu
     pipelineRecordIssue(value, collection);
     return null;
   }
+  restoreStoredModes(value);
   return reviveLoadedPipeline(value);
 }
 
@@ -885,6 +889,7 @@ function stores(): { active: SqliteStateCollection<Pipeline>; archive: SqliteSta
     busyMessage: "pipeline state is busy",
     key: (pipeline: Pipeline) => pipeline.id,
     decode: decodePipeline,
+    encodeJson: pipelineJsonForOlderReaders,
     preserveRejectedRecords: true,
     clone: cloneLoadedPipeline,
     cloneController: cloneControllerPipeline,
@@ -907,7 +912,7 @@ function stores(): { active: SqliteStateCollection<Pipeline>; archive: SqliteSta
   const active = new SqliteStateCollection<Pipeline>(filename, {
     ...common,
     collection: "pipelines",
-    readCacheKey: JSON.stringify(["pipeline-v1", PIPELINE_ROLE_IDS]),
+    readCacheKey: JSON.stringify(["pipeline-v2", PIPELINE_ROLE_IDS]),
     controllerActive: pipelineControllerActive,
     strictDecode: true,
   });

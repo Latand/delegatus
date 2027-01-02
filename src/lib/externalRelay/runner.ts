@@ -45,7 +45,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { accountManager } from "@/lib/accounts/manager";
+import { accountManager, accountsWithoutMode } from "@/lib/accounts/manager";
 import { procBackend } from "@/lib/proc";
 import {
   runEphemeralAgent,
@@ -1187,7 +1187,7 @@ export async function runClaimedRequest(
     if (!requesterLeaseAllowsAdmission()) { loseLease(); return null; }
     const selectAccount = () => intentPending || prototype || usingCloud || owner && (conversation ?? preResolvedConversation)?.conversationId ? null : accountManager.resolveHeadlessSpawn(target.engine!,
       conversation?.accountId ?? preResolvedConversation?.accountId ?? null,
-      [], target.project, target.model);
+      [], target.project, target.model, accountsWithoutMode(target.engine!, target.model, target.effort, { launchRefuses: true }));
     let selection = selectAccount();
     const selectedAccount = () => {
       if (!selection || selection.kind !== "available") throw new Error("relay account unavailable");
@@ -1577,7 +1577,7 @@ export async function runClaimedRequest(
           // A remote environment cannot read request-local context files.
           // No Cloud turn has started for this prompt; use the native fallback.
           cloudOwnerDirectory(target.project);
-          selection = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model);
+          selection = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model, accountsWithoutMode(target.engine!, target.model, target.effort, { launchRefuses: true }));
           const unavailable = capacityDecline();
           if (unavailable) return await finish(unavailable);
           cloudFailed = true;
@@ -1739,7 +1739,7 @@ export async function runClaimedRequest(
               if (Date.now() >= executionDeadline) throw new Error("Owner execution deadline expired before local fallback");
               cloudOwnerDirectory(target.project);
             }
-            selection = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model);
+            selection = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model, accountsWithoutMode(target.engine!, target.model, target.effort, { launchRefuses: true }));
             const local = await localRun();
             await changeRunAsync(requestId, current => ({ ...current, childPid: local.pid, childIdentity: local.identity }), ownerRelayStoreDeadline());
             return local;
@@ -1763,8 +1763,14 @@ export async function runClaimedRequest(
         };
         void run.done.then(settledRun, settledRun);
       } catch (error) {
-        if (error instanceof EphemeralProfileError)
+        if (error instanceof EphemeralProfileError) {
+          if (error.explained && !diagnostic) {
+            const value = ownerTurnDiagnostic("launch", error, ownerCredentials);
+            recordDiagnostic(value);
+            logDiagnostic("External relay agent was not launched", value);
+          }
           return await finish(declined(leaseId, "profile_error"));
+        }
         if (!diagnostic) {
           const value = ownerTurnDiagnostic("launch", error, ownerCredentials);
           recordDiagnostic(value);

@@ -10,6 +10,7 @@ import { getBabelConfigFile } from "next/dist/build/get-babel-config-file";
 import { getSupportedBrowsers } from "next/dist/build/get-supported-browsers";
 import { findConfig } from "next/dist/lib/find-config";
 import { isImageInput, isMultiArchInput } from "./docker-image-scope.cjs";
+import { pullRequestHistory } from "./pull-request-base.fixture";
 import { laneGuarded } from "./workflow-lane-guard.fixture";
 
 const root = path.resolve(import.meta.dir, "..");
@@ -157,11 +158,6 @@ test("workflow gates Docker steps and reserves capacity across different refs", 
     expect(step.if).toBe("github.event.pull_request.state == 'open' && !startsWith(github.head_ref, 'merge-batch/')");
   }
   expect(scope.steps[2].if).toBe("github.event.pull_request.state != 'open' || startsWith(github.head_ref, 'merge-batch/')");
-  expect(scope.steps[1].env).toEqual({
-    BASE_SHA: "${{ github.event.pull_request.base.sha }}",
-    HEAD_SHA: "${{ github.event.pull_request.head.sha }}",
-  });
-  expect(scope.steps[1].run).toBe('node scripts/docker-image-scope.cjs "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"');
   expect(build.needs).toBe("scope");
   expect(build.if).toBe(laneGuarded("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}"));
   expect(build.concurrency).toEqual({
@@ -257,6 +253,36 @@ test("real Git diff excludes main merges and retains deletions, renames and file
     expect(run("0".repeat(40), large).status).not.toBe(0);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 }, 15_000);
+
+test("the scope step compares with the base branch's current tip and ignores the event's old base", () => {
+  const scratch = mkdtempSync(path.join(tmpdir(), "docker-scope-base-"));
+  const cli = "scripts/docker-image-scope.cjs";
+  try {
+    const f = pullRequestHistory(scratch, {
+      recorded: { [cli]: readFileSync(path.join(root, cli), "utf8"), "src/shared.ts": "export {};\n" },
+      main: { "src/shared.ts": "export const main = 1;\n", "Dockerfile": "FROM scratch\n" },
+      branch: { "docs/guide.md": "guide\n" },
+    });
+    const step = workflow.jobs.scope!.steps[1]!;
+    const prose = f.checkout("prose", f.head, true);
+    expect(f.git(prose, "diff", "--name-only", `${f.recorded}...${f.head}`).split("\n")).toContain("Dockerfile");
+    for (const recorded of [f.recorded, f.head, ""]) {
+      const result = f.runStep(step, prose, { event: f.event({ recorded }) });
+      expect(result.exit, result.text).toBe(0);
+      expect(result.output).toEqual({ build: "false", platforms: "linux/amd64" });
+    }
+    // The branch's own image input still builds.
+    const source = f.commit("topic", { "src/own.ts": "export {};\n" });
+    const own = f.runStep(step, f.checkout("source", source, true), { event: f.event({ head: source }) });
+    expect(own.exit, own.text).toBe(0);
+    expect(own.output).toEqual({ build: "true", platforms: "linux/amd64" });
+    // A base branch that cannot be read fails, also with an old copy at hand.
+    f.git(f.origin, "branch", "-D", "main");
+    const unreadable = f.runStep(step, prose, { event: f.event() });
+    expect(unreadable.exit).not.toBe(0);
+    expect(unreadable.output).toEqual({});
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+}, 30_000);
 
 test("real Tailwind compilation uses app sources and ignores prose outside src", async () => {
   const css = readFileSync(path.join(root, "src/app/globals.css"), "utf8");

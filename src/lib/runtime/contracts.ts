@@ -342,6 +342,10 @@ export interface RuntimeOperationReceipt {
   delivery?: RuntimeDeliveryMode | null;
   /** The running turn the delivery interrupted to make room for this one. */
   interruptedTurnId?: string | null;
+  /** When a runtime switch has to have settled: its window from the turn boundary that first
+      took it. Stamped with the first `applying` transition and kept through every later one,
+      so neither the turn it waited for nor a restarted Viewer changes it. */
+  settleBy?: string;
   revision: number;
 }
 export type RuntimeReceipt = RuntimeOperationReceipt;
@@ -372,6 +376,8 @@ export interface RuntimeTransitionDetails {
   /** null withdraws a route recorded by an earlier transition. */
   delivery?: RuntimeDeliveryMode | null;
   interruptedTurnId?: string | null;
+  /** See {@link RuntimeOperationReceipt.settleBy}. */
+  settleBy?: string;
 }
 
 export interface RuntimeTransitionOptions {

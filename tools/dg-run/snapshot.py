@@ -44,8 +44,8 @@ _KEY = re.compile(
 )
 
 
-def _git_paths(root, tracked_only):
-    """Return the selected paths and their ancestors, or None outside Git."""
+def in_git(root):
+    """Whether this folder lies in a Git checkout, by the nearest .git above it."""
     for directory in (root, *root.parents):
         marker = directory / ".git"
         if marker.is_symlink():
@@ -53,8 +53,13 @@ def _git_paths(root, tracked_only):
         if marker.is_dir() and not any(marker.iterdir()):
             continue  # Some parent folders have an empty Git discovery barrier.
         if os.path.lexists(marker):
-            break
-    else:
+            return True
+    return False
+
+
+def _git_paths(root, tracked_only):
+    """Return the selected paths and their ancestors, or None outside Git."""
+    if not in_git(root):
         if tracked_only:
             raise ValueError("--tracked-only requires a Git worktree")
         return None

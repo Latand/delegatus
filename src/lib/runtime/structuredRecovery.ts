@@ -751,6 +751,8 @@ async function recoverCandidate(
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",
                 ...(current.spec.launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
                 cwd: current.spec.cwd, codexHome: account.home,
+                effort: current.spec.launchProfile?.effort ?? undefined,
+                replacesThreadModel: claim.structuredHost.replacesThreadModel,
                 mcpServers: current.spec.launchProfile?.mcpServers ?? ["viewer"],
                 validateTelegramGrant: () => {
                   if (telegramWithheld(id => registry.conversation(id as ViewerConversationId), current!.conversationId)) return "withheld";

@@ -2255,7 +2255,7 @@ test.skipIf(process.platform === "win32")("startup rechecks retained seats after
   });
   const stored = registry.readOnlySnapshot().entries[`codex:${sessionId}`]!;
   const identity = captureProcessIdentity(process.pid)!;
-  registry.upsert({ ...stored, structuredHost: { ...stored.structuredHost!, endpoint: `codex-unix:${socket}`, process: identity, pendingAttention: [] } });
+  registry.upsert({ ...stored, launchProfile: { ...stored.launchProfile!, effort: "persistent" }, structuredHost: { ...stored.structuredHost!, endpoint: `codex-unix:${socket}`, process: identity, pendingAttention: [] } });
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   const client = runtimeJournalClient(journal);
   let seats = [activeSeat("seat-retain", 1, conversation.id, artifactPath)];
@@ -2294,6 +2294,8 @@ test.skipIf(process.platform === "win32")("startup rechecks retained seats after
         opened.push(nativeId);
         expect([sessionId,secondId]).toContain(nativeId);
         expect(options.socketOwner?.endpoint).toBe(`codex-unix:${socket}`);
+        // The reconnected host needs the mode to keep protecting a silent turn.
+        expect(options.effort ?? null).toBe(nativeId === sessionId ? "persistent" : null);
         return (nativeId === sessionId ? host : secondHost) as never;
       },
       adoptClaude: async () => {

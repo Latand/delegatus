@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { isImageInput } from "./docker-image-scope.cjs";
 import { workflowEntries } from "./ci-platform-scope";
+import { pullRequestHistory, type FixtureStep } from "./pull-request-base.fixture";
 import { laneGuarded } from "./workflow-lane-guard.fixture";
 const root = path.resolve(import.meta.dir, "..");
 function read(name: string) {
@@ -33,7 +34,6 @@ test("Docker publishing stays on main and tags; PR scope admits image inputs and
   expect(docker.on).toHaveProperty("pull_request");
   expect(docker.on.pull_request?.paths).toBeUndefined();
   expect(docker.jobs.scope?.if).toBe(laneGuarded("github.event_name == 'pull_request'"));
-  expect(docker.jobs.scope?.steps?.[1]?.run).toBe('node scripts/docker-image-scope.cjs "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"');
   expect(docker.jobs.build?.needs).toBe("scope");
   expect(docker.jobs.build?.if).toBe(laneGuarded("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}"));
   for (const file of ["Dockerfile", ".dockerignore", "package.json", "bun.lock", "patches/dependency.patch", "src/runtime-host/main.ts", "src/app/page.tsx", "public/icon.svg", "bin/cli.mjs", "scripts/published-image-entrypoint.sh", "scripts/build-mcp.ts", "vendor/connector/index.js", "landing/site/demo/taskIcons.json", "scripts/demo-capture-browser.cjs", ".env.production", ".postcssrc.json", ".github/workflows/docker-image.yml", "scripts/local-gate.ts"]) expect(isImageInput(file), file).toBeTrue();
@@ -69,6 +69,35 @@ test("supply-chain CI audits weekly and by dispatch using the shared script", ()
   expect(runs).toContain('bun scripts/supply-chain-check.ts --base "$BASE_SHA" --lockfile-only');
   expect(runs).toContain("bun scripts/supply-chain-check.ts --audit-only");
 });
+
+test("the lockfile rule takes its base from the base branch's current tip", () => {
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "supply-chain-base-"));
+  const step = read("supply-chain.yml").jobs.audit!.steps!.find(step => step.name === "Require a lockfile change with dependency changes")! as FixtureStep;
+  try {
+    const f = pullRequestHistory(scratch, {
+      recorded: { "package.json": "{}\n" }, main: { "package.json": '{"dependencies":{}}\n' }, branch: { "docs/guide.md": "guide\n" },
+    });
+    f.script("bun", '#!/bin/bash\nprintf "args=%s\\n" "$*" >> "$GITHUB_OUTPUT"\n');
+    const checked = (base: string) => ({ args: `scripts/supply-chain-check.ts --base ${base} --lockfile-only` });
+    const topic = f.checkout("topic", f.head, true);
+    const dispatched = { event: { repository: { default_branch: "main" }, pull_request: { base: {} } } };
+    for (const github of [dispatched, { event: f.event() }, { event: f.event({ recorded: f.head }) }]) {
+      const result = f.runStep(step, topic, github);
+      expect(result.exit, result.text).toBe(0);
+      expect(result.output).toEqual(checked(f.merged));
+    }
+    // A run on main itself compares main with its own tip, as before.
+    const main = f.runStep(step, f.checkout("main", f.tip, true), dispatched);
+    expect(main.output, main.text).toEqual(checked(f.tip));
+    f.git(f.origin, "checkout", "-q", "topic");
+    f.git(f.origin, "branch", "-D", "main");
+    for (const github of [dispatched, { event: f.event() }]) {
+      const unreadable = f.runStep(step, topic, github);
+      expect(unreadable.exit).not.toBe(0);
+      expect(unreadable.output).toEqual({});
+    }
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+}, 30_000);
 
 test("Windows caches Bun downloads by the candidate lockfile before install", () => {
   const job = read("platform-tests.yml").jobs["windows-platform"]!;

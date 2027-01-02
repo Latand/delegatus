@@ -2856,3 +2856,63 @@ test("an alarm for another conversation, or none, draws nothing", async () => {
   flushSync(() => undefined);
   expect(host.querySelector("[data-seat-recovery-alarm]")).toBeNull();
 });
+
+/* Persistent mode is one launch's choice: hours of work must not follow from a rotation that is over. */
+const ASTRA = { engine: "codex", model: "gpt-6.3-astra", accountId: "codex-primary" };
+function chooseMode(flow: "Draft" | "Rotate", before: string): void {
+  for (const [name, value] of Object.entries({ ...ASTRA, effort: "persistent", effortBeforePersistent: before })) dom.sessionStorage.setItem(`llvOrchestrator${flow}:atlas:${name}`, value);
+}
+const landed = (conversationId: string, clientRequestId: unknown) => ({
+  seat: activeSeat({ conversationId, intent: { clientRequestId: String(clientRequestId), mode: "spawn", launchId: "launch-b", error: null } }), pending: null, exists: true,
+});
+
+test("persistent mode rides the retry of its own rotation and ends when that rotation lands", async () => {
+  chooseMode("Rotate", "xhigh");
+  rotateResponses = [{ status: 0, body: null, throws: true }, { status: 202, body: { ok: true, conversationId: "conversation_successor", launchId: "launch-b", seat: activeSeat({ conversationId: "conversation_successor" }) } }];
+  const host = await mountLive(incumbent({ ...ASTRA, effort: "high" }));
+  flushSync(() => rotateButton(host).click());
+  await settle();
+  flushSync(() => confirmButton(host).click());
+  await settle();
+  /* The fate of the first post is unknown, so the same intent is asked for again, mode included. */
+  flushSync(() => confirmButton(host).click());
+  await settle();
+  expect(rotatePosts.map((post) => post.effort)).toEqual(["persistent", "persistent"]);
+  expect(rotatePosts[1]!.clientRequestId).toBe(rotatePosts[0]!.clientRequestId);
+
+  seatStatus = landed("conversation_successor", rotatePosts[0]!.clientRequestId);
+  incumbentStatus = incumbent({ ...ASTRA, effort: "high", conversationId: "conversation_successor" });
+  const successor = remount([{ ...orchestratorFile, conversationId: "conversation_successor", proc: "running", pid: 4_243 } as FileEntry]);
+  await settle();
+  flushSync(() => rotateButton(successor).click());
+  await settle();
+  flushSync(() => confirmButton(successor).click());
+  await settle();
+  expect(rotatePosts).toHaveLength(3);
+  expect(rotatePosts[2]!.effort).toBe("xhigh");
+});
+
+test("a create draft that stays mounted lets go of persistent mode once its seat lands", async () => {
+  chooseMode("Draft", "");
+  const host = mount();
+  await settle();
+  let release: () => void = () => undefined;
+  seatReadGate = new Promise<void>((resolve) => { release = resolve; });
+  flushSync(() => confirmButton(host).click());
+  await settle();
+  expect(seatPosts[0]!.effort).toBe("persistent");
+  seatStatus = landed("conversation_orch", seatPosts[0]!.clientRequestId);
+  seatReadGate = null;
+  release();
+  await settle();
+
+  seatStatus = { seat: null, pending: null, exists: false };
+  await new Promise((resolve) => setTimeout(resolve, SEAT_POLL_MS + 5));
+  await settle();
+  flushSync(() => undefined);
+  expect(panelState(host)).toBe("draft");
+  flushSync(() => confirmButton(host).click());
+  await settle();
+  expect(seatPosts).toHaveLength(2);
+  expect(seatPosts[1]!.effort).not.toBe("persistent");
+}, SEAT_POLL_MS + 4_000);

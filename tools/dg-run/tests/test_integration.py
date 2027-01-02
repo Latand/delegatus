@@ -38,6 +38,8 @@ class InstalledAndRepositoryCopiesAgree(unittest.TestCase):
         cls.installed = Path(os.environ.get("DG_RUN_INSTALLED", "~/.local/share/dg-run/current")).expanduser().resolve()
         cls.project = root / "project"
         cls.project.mkdir()
+        # Both copies must accept it: the installed one may not know --outside-git yet.
+        subprocess.run(["git", "init", "-q", str(cls.project)], check=True)
         (cls.project / "selftest.txt").write_text("dg-run self test\n")
         status = cls.dg(cls.installed, "status")
         assert status.returncode == 0, status.stderr
