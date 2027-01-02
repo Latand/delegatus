@@ -18,6 +18,8 @@ async function until(check: () => boolean) {
   const deadline = Date.now() + 5_000;
   while (!check()) { if (Date.now() > deadline) throw new Error("recorded replay deadline"); await Bun.sleep(10); }
 }
+/** Rows the fixture process has finished writing. It may still be appending the last one, which ends with a newline once whole. */
+const finishedRows = (text: string) => text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map(row => JSON.parse(row));
 const threadId = "voice_thread";
 const note = (method: string, params: Record<string, unknown>) => ({ method, params: { threadId, ...params } });
 const delta = (role: string, text: string) => note("thread/realtime/transcript/delta", { role, delta: text });
@@ -50,12 +52,27 @@ async function fixture(credentials: string[] = [], prototype?: import("@/lib/tas
   const reads = fixtureBoardReads({ tasks: () => [prototype ?? { id: "task_fixture", project: "fixture", text: "Review plan", status: "inbox" }], pipelines: () => [], activity: async () => [], messages: async () => [] });
   const service = new CompanionLiveSessions(storage, admission, reads, provider, { timers: false, closeTimeoutMs: 100, ...(now ? { now } : {}) });
   const session = await service.start({ project: "fixture", locale: "en", sdp: "v=0", ...(start.timeZone ? { timeZone: start.timeZone } : {}) });
-  const wire = () => fs.readFileSync(path.join(root, "wire"), "utf8").trim().split("\n").map(row => JSON.parse(row));
+  const wire = () => finishedRows(fs.readFileSync(path.join(root, "wire"), "utf8"));
   const replay = (...rows: unknown[]) => fs.appendFileSync(path.join(root, "replay"), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
   const reply = async (id: string) => { await until(() => wire().some(row => row.id === id && row.result)); await service.drain(session.sessionId); return wire().find(row => row.id === id && row.result).result; };
-  return { root, provider, storage, admission, service, session, deliveries, reports, wire, replay, reply,
+  // The session hands the provider one speech item at a time, and the next only on a poll after that item's receipt.
+  // The browser keeps polling during a call, so a wait for speech polls too.
+  const polled = async (check: () => boolean) => {
+    const deadline = Date.now() + 5_000;
+    while (!check()) { if (Date.now() > deadline) throw new Error("recorded replay deadline"); await service.events(session.sessionId, 0); await Bun.sleep(10); }
+  };
+  return { root, polled, provider, storage, admission, service, session, deliveries, reports, wire, replay, reply,
     close: async () => { await service.close(session.sessionId); await provider.hangup(session.providerId, ""); } };
 }
+
+test("a wire row still being written is left for a later read, and a malformed finished row fails", () => {
+  const whole = `${JSON.stringify({ id: 1 })}\n`, last = JSON.stringify({ id: 2, text: "є" });
+  for (let end = 1; end <= last.length; end += 1) expect(finishedRows(whole + last.slice(0, end))).toEqual([{ id: 1 }]);
+  expect(finishedRows(`${whole}${last}\n`)).toEqual([{ id: 1 }, { id: 2, text: "є" }]);
+  expect(finishedRows("")).toEqual([]);
+  expect(() => finishedRows(`${whole}{"id":\n`)).toThrow(SyntaxError);
+  expect(() => finishedRows(`{"id":\n${whole}`)).toThrow(SyntaxError);
+});
 
 // The last two start before their zone leaves summer time and speak after it: the admission's offset no longer holds.
 for (const [zone, admitted, operatorTime, voiceTime, toolTime, nowText] of [
@@ -151,7 +168,7 @@ test("three orchestrator reports become ordered appendSpeech calls once across c
     await Promise.all([f.service.events(f.session.sessionId, 0), f.service.events(f.session.sessionId, 0)]);
     await f.service.events(f.session.sessionId, 0);
     for (const seq of [1, 2, 3]) {
-      await until(() => f.wire().filter(row => row.method === "thread/realtime/appendSpeech").length === seq);
+      await f.polled(() => f.wire().filter(row => row.method === "thread/realtime/appendSpeech").length === seq);
       f.replay(delta("assistant", `Report number ${seq}.`), done("assistant", `Report number ${seq}.`));
     }
     const speech = f.wire().filter(row => row.method === "thread/realtime/appendSpeech");
@@ -174,7 +191,7 @@ test("reports filed during assistant speech wait for its done, then each report 
     expect(f.wire().filter(row => row.method === "thread/realtime/appendSpeech")).toHaveLength(0);
     for (const seq of [1, 2, 3]) {
       f.replay(done("assistant", seq === 1 ? "The request is queued." : `Report number ${seq - 1}.`));
-      await until(() => f.wire().filter(row => row.method === "thread/realtime/appendSpeech").length === seq);
+      await f.polled(() => f.wire().filter(row => row.method === "thread/realtime/appendSpeech").length === seq);
       await f.service.events(f.session.sessionId, 0);
       const speech = f.wire().filter(row => row.method === "thread/realtime/appendSpeech");
       expect(speech.at(-1).params.text).toContain(`Report number ${seq}.`);
@@ -235,6 +252,8 @@ test("a report filed while the operator dictates waits for the voice's answer, t
     f.replay(delta("assistant", "Nothing is open."), done("assistant", "Nothing is open."));
     await until(() => appended().length === 1);
     expect(appended()[0]!.params.text).toContain("Held report.");
+    // The words are on the wire before the provider's receipt reaches the session.
+    await f.polled(() => !owed().length);
     await f.service.events(f.session.sessionId, 0);
     expect(owed()).toEqual([]);
     // A context write goes through the provider's ordered writer: once it is on the wire, every earlier write is.
@@ -276,6 +295,7 @@ test("an earlier backing turn's answer cannot release a report held for newer in
     f.replay(note("turn/completed", { turn: { id: "B", status: "completed" } }), delta("assistant", "Pipelines answer."), done("assistant", "Pipelines answer."));
     await until(() => appended().length === 1);
     expect(appended()[0]!.params.text).toContain("Held report.");
+    await f.polled(() => !owed().length);
     await settle();
     expect(owed()).toEqual([]);
     await f.service.context(f.session.sessionId, "second");
@@ -403,7 +423,7 @@ for (const [locale, words] of Object.entries(LEAN) as Array<["en" | "uk", typeof
     // Each part waits for the previous one to be voiced.
     const speech = () => f.wire().filter(row => row.method === "thread/realtime/appendSpeech").map(row => row.params.text as string);
     for (const [index, part] of expected.entries()) {
-      await until(() => speech().length === index + 1);
+      await f.polled(() => speech().length === index + 1);
       await Bun.sleep(30);
       expect(speech()).toHaveLength(index + 1);
       f.replay(delta("assistant", part), done("assistant", part));
@@ -471,7 +491,7 @@ for (const [locale, words] of Object.entries(TARGETS) as Array<["en" | "uk", typ
     const expected = speechParts('The orchestrator for project "fixture" reports result.', lines.join("\n"), "", 500);
     expect(expected.length).toBeGreaterThan(1);
     for (const [index, part] of expected.entries()) {
-      await until(() => speech().length === index + 1);
+      await f.polled(() => speech().length === index + 1);
       f.replay(delta("assistant", part), done("assistant", part));
     }
     f.replay(delta("user", words.reread), done("user", words.reread), handoff("reread", words.reread), turn("reread"), tool("reread-call", "reread", "reread_orchestrator_report", { report: null }));
@@ -479,7 +499,7 @@ for (const [locale, words] of Object.entries(TARGETS) as Array<["en" | "uk", typ
     f.replay(...finish("reread", "Here it is again."));
     const again = speechParts('Once more, the orchestrator for project "fixture" reports result.', lines.join("\n"), "", 500);
     for (const [index, part] of again.entries()) {
-      await until(() => speech().length === expected.length + index + 1);
+      await f.polled(() => speech().length === expected.length + index + 1);
       f.replay(delta("assistant", part), done("assistant", part));
     }
     const reread = speech().slice(expected.length);
@@ -498,10 +518,11 @@ test("on the real Codex adapter more reports than the speech queue holds are all
     await f.service.events(f.session.sessionId, 0);
     for (let seq = 1; seq <= 66; seq += 1) {
       await f.service.events(f.session.sessionId, 0);
-      await until(() => speech().length === seq);
+      await f.polled(() => speech().length === seq);
       f.replay(delta("assistant", `Report number ${seq}.`), done("assistant", `Report number ${seq}.`));
     }
     expect(speech().map(text => text.match(/Report number (\d+)/)?.[1])).toEqual(Array.from({ length: 66 }, (_, index) => String(index + 1)));
+    await f.polled(() => !f.admission.reportSpeech(f.session.sessionId).length);
     expect(f.admission.reportSpeech(f.session.sessionId)).toEqual([]);
   } finally { await f.close(); }
 }, 30_000);

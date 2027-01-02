@@ -21,7 +21,9 @@ if (mode === "replay") {
   setInterval(() => {
     const file = `${root}/replay`;
     if (!fs.existsSync(file)) return;
-    const rows = fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean);
+    const text = fs.readFileSync(file, "utf8");
+    // The test may still be appending the last row.
+    const rows = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
     for (const row of rows.slice(consumed)) send(JSON.parse(row));
     consumed = rows.length;
   }, 10);
