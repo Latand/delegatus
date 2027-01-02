@@ -1,14 +1,20 @@
-# Role memory layers: a larger store in levels, role-wide rules for every role, write-quality checks, and selection under one hard maximum
+# Role memory layers and launch selection
 
-Implementation update, 2026-11-03: selected delivery is enabled, the shadow
-switch is retired, and connected keys choose the default Decisions provider.
-See [current behavior and replay](role-memory-selector-observations.md) and
-the [evaluation table](../../evals/role-selection/README.md). The shadow pilot,
-rollbacks and future slices below describe the historical design.
+New memory-enabled agents receive every active rule in their readable
+scopes. The [launch contract](role-memory-selector-observations.md)
+describes eligibility, freezing and the readers that still use a bounded
+selector. The historical design and measurements below explain the earlier
+budgets. Storage targets and curator page limits still apply.
 
-Implementation update, 2026-12-25: slices 3 and 5 are built, and slice 4's
-missing parts with them. Where this section and the design below differ, this
-section is what runs.
+A complete learned block may occupy up to 262,144 UTF-8 bytes. The frozen
+selection applies when a launch supplies a block. Codex resume, boot
+adoption, migration and retained sockets skip that step and create no
+delivery row. Switching memory off leaves earlier instructions in the
+open thread, as on main. The launch notice points to `search_memory` for
+current local rules even when the block has no omissions. See the
+[rehearsal procedure](../verification/role-memory-rollout.md).
+
+## Store and reader behavior
 
 - **Store targets** (§4.2) come from one table by scope kind,
   `ROLE_MEMORY_BOUNDS` in `src/lib/memory/roleTypes.ts`, read through
@@ -24,17 +30,12 @@ section is what runs.
   reader of the rule also reads. Agents leave role lessons in their project. The curator alone
   widens them. An agent can rewrite a machine principle, which loses its
   layer until the next pass. Reverting the wording restores the layer.
-- **Always delivered** (§4.3): the operator's own rules up to 3 000 code points
-  and, separately, the principles up to 3 000, together at most 20 000 bytes.
-  Principles reserve space first so that even four-byte characters in
-  operator-kept rules cannot push the principles out. One that does not fit is
-  selected like any other rule.
-- **One maximum**: every path of `roleLaunch.ts` keeps the block within 24 000
-  bytes, including a start whose selection could not run and the guidance a
-  Legatus start appends. The 120 000-byte guard is gone.
+- **Bounded readers** reserve up to 3,000 code points each for principles
+  and operator-kept rules. Their 24,000-byte ceiling also governs attempts
+  that originally started under the bounded policy.
 - **What was left out is said**: a block that holds fewer rules than its reader
   has names the number and how to read them with `search_memory`. A frozen
-  block keeps its number across resumes.
+  block keeps its number when reused.
 - **Cut order** (§5.1): curated rules leave first, then operator-kept ones,
   then lessons no pass has read, oldest first.
 - A rule is rendered indented under its principle when both are delivered,
@@ -76,12 +77,9 @@ the layer and the parent; rule ids and texts are the same through both.
   its omissions too. Mixed notices keep the local count and search hint,
   since the frozen subjects have no scope labels. Turning receiving back on
   restores the saved notice.
-- `src/lib/memory/roleLaunch.ts` keeps the complete standing orders from
-  main under their own limit. The learned block and any form guidance share
-  the 24 000 bytes. `roleSelect.ts` runs BM25 locally for launches even when
-  a provider is configured. Outside a pipeline, delivery rechecks ranked
-  text and includes any principles promoted during selection. Historical
-  provider selections remain readable.
+- `src/lib/memory/roleLaunch.ts` keeps standing orders separate. New agent
+  starts take the complete set at admission. Bounded readers recheck
+  ranked text after scoring. Historical selections remain readable.
 - `src/lib/memory/curation/read.ts` reserves space for the next rule and
   its cursor before adding parent principles to a 24 000-byte scope page.
 - `src/lib/memory/rolePanel.ts`, `src/components/roleMemory/LearnedRules.tsx`
@@ -114,7 +112,7 @@ customization, C a bot and web-app product, D a dispatching web application,
 E a thesis repository, F a plain folder. No rule text, rule id, conversation
 id, path or person appears here; examples are invented.
 
-## Originating requirement
+## Originating requirement and historical design
 
 Operator, 2026-10-21 20:16 UTC, by voice in Russian, in this repository's
 orchestrator seat conversation, with a screenshot of the learned-rules window
@@ -1002,9 +1000,8 @@ content.
   ids the selector would have delivered, which the first start's ledger row
   also carries for the recall of §5.6; and `removed`, the operator deletions
   below.
-- **Every later start of the attempt** (fresh, resume, boot adoption,
-  account migration: the six builders that call
-  `learnedRulesForLaunchProfile`) delivers the stored string byte for byte.
+- **Later launches that supply rules** reuse the stored block. Codex
+  reconnects and resumes bypass this selection entirely.
   Rewrites, curator passes, moves, merges, splits, budget archives and
   approvals that happen in between do not reach it; each start's ledger row
   carries the frozen ids and hashes and the reason `frozen`.
@@ -1020,8 +1017,8 @@ content.
   curator's apply uses it too, `apply.ts:206`); an entry that no longer
   resolves is dropped the same way with the reason `unresolved`. The block
   only loses lines, so it never grows.
-- **Not frozen.** Seats and maintainers have no attempt; they render at each
-  start as today.
+- **Seats and maintainers** have no attempt and render at each eligible
+  launch that supplies rules.
 - **Retention.** A selection row is removed one day after its attempt
   settles; the ledger keeps the ids, hashes and reason. The stored strings
   are rule texts that already live in `role_memory`, so the stored-lesson

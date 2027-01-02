@@ -35,7 +35,7 @@ fs.writeFileSync(path.join(checkout, "tracked.txt"), "base\n");
 git("add", "tracked.txt");
 git("commit", "-m", "base");
 
-for (const language of ["en", "uk"] as const) test(`a full ${language} stage prompt keeps selected rules in its engine channel and creates no rule file`, async () => {
+for (const language of ["en", "uk"] as const) test(`a full ${language} stage prompt keeps all readable rules in its engine channel and creates no rule file`, async () => {
   const project = `launch-${language}`;
   let attempt = 0;
   for (const scope of ["role", "project", "machine"] as const) {
@@ -73,8 +73,8 @@ for (const language of ["en", "uk"] as const) test(`a full ${language} stage pro
     }
   }
   expect(selected).toBeGreaterThan(0);
-  expect(selected).toBeLessThan(offered);
-  expect(Buffer.byteLength(options.appendSystemPrompt!)).toBeLessThanOrEqual(24_000);
+  expect(selected).toBe(offered);
+  expect(Buffer.byteLength(options.appendSystemPrompt!)).toBeGreaterThan(24_000);
   expect(fs.existsSync(path.join(process.env.LLV_STATE_DIR!, "role-memory", "launch"))).toBe(false);
 }, 60_000);
 

@@ -208,7 +208,7 @@ export function shardRunnerCap(files: readonly string[], configured: string | un
 
 async function runPullRequestTests(root: string, head: string, base: string, shard: { index: number; count: number }) {
   const { touched, linux } = selectPullRequestTests(root, head, base);
-  const { isolatedEnvironment } = await import("./local-gate");
+  const { codexFixture, injectionTestPin, isolatedEnvironment } = await import("./local-gate");
   const { touchedTests } = await import("./local-gate-tests");
   const mine = new Set(packShards([...touched, ...linux], shard.count)[shard.index]!.files);
   const shardTouched = touched.filter(file => mine.has(file));
@@ -231,6 +231,10 @@ async function runPullRequestTests(root: string, head: string, base: string, sha
     // The backend check is one per selection, owned by the first shard.
     if (linux.length && shard.index === 0) await owned(root, env, 60_000, "scripts/verify-platform-backend.ts", "--expect", "linux");
     const files = [...shardTouched, ...shardLinux];
+    // Shards run on separate machines. The native job's install is absent
+    // here, so the comparator needs its own fixture for both revisions.
+    const pin = injectionTestPin(files);
+    if (pin) env.LLV_GATE_INJECTION_CODEX = await codexFixture(root, scratch, pin, Date.now() + 5 * 60_000, env);
     env[TEST_RUNNER_CAP_ENV] = String(shardRunnerCap(files, env[TEST_RUNNER_CAP_ENV]));
     if (files.length && (await touchedTests(root, base, files, { env, requireComplete: true })).introduced.length) return 1;
     return 0;

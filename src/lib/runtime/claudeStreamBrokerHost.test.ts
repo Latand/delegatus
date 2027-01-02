@@ -130,6 +130,60 @@ test("fresh and resumed Claude carry learned rules once in the append channel", 
   }
 });
 
+test.each(["start", "resume", "refuse", "malformed", "array", "missing", "null", "flat", "timeout", "exit", "legacy", "unknown", "invalid-version", "no-config"] as const)(
+  "Claude %s initializes a large role prompt before admitting input", async mode => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "claude-full-"));
+    const words = "Перевір назву й текст. ".repeat(4600);
+    expect(Buffer.byteLength(words)).toBeGreaterThan(131_072);
+    const child = new FakeClaude(new RecordingDeliveryLedger());
+    const captured: { args?: string[]; options?: SpawnOptionsWithoutStdio } = {};
+    const init = Promise.withResolvers<unknown>();
+    const version = mode === "legacy" ? "2.1.100" : mode === "unknown" ? undefined : mode === "invalid-version" ? "3.preview" : "2.1.358";
+    const options = {
+      cwd, claudeConfigDir: mode === "no-config" ? undefined : cwd, appendSystemPrompt: words,
+      eventStore: new MemoryEventStore(), readTranscript: () => [], requestTimeoutMs: mode === "timeout" ? 100 : 2000,
+      signalProcess: (_pid: number, signal: NodeJS.Signals) => { child.kill(signal); },
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version }),
+      spawnProcess: fakeSpawn(child, captured),
+    };
+    child.holdInitialize = input => init.resolve(input.request_id);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      const opening = mode === "resume" ? ClaudeStreamBrokerHost.adopt(crypto.randomUUID(), options)
+        : ClaudeStreamBrokerHost.start(options);
+      if (!version || mode === "legacy" || mode === "invalid-version") {
+        await expect(opening).rejects.toThrow("requires a verified Claude Code version");
+        expect(captured.args).toBeUndefined();
+        return;
+      }
+      const requestId = await Promise.race([init.promise, opening]);
+      expect(requestId).toBeString();
+      expect(captured.args).not.toContain("--append-system-prompt");
+      expect(captured.args).not.toContain("--append-system-prompt-file");
+      expect(JSON.stringify(captured)).not.toContain("Перевір");
+      expect(child.inputs.map(message => message.request)).toEqual([{ subtype: "initialize", appendSystemPrompt: words }]);
+      if (mode === "exit") child.kill("SIGKILL");
+      else if (mode === "flat") child.emitJson({ type: "control_response", request_id: requestId, subtype: "success" });
+      else if (mode !== "timeout") child.emitJson({ type: "control_response", response: { request_id: requestId,
+        ...(mode === "refuse" ? { subtype: "error", error: words } : mode === "malformed" ? {} : { subtype: "success",
+          response: mode === "array" ? [] : mode === "missing" ? undefined : mode === "null" ? null : {} }) } });
+      if (!["start", "resume", "no-config"].includes(mode)) {
+        const error = await opening.then(value => { host = value; return null; }, error => error);
+        expect(child.signals.length).toBeGreaterThan(0);
+        expect(String(error)).toContain("could not initialize full role memory");
+        expect(String(error)).not.toContain("Перевір");
+        expect(child.inputs).toHaveLength(1);
+      } else {
+        host = await opening;
+        expect(child.inputs.slice(1).map(row => row.request)).toEqual(mode === "no-config" ? [] : [{ subtype: "mcp_status" }]);
+      }
+      expect(fs.existsSync(statePath("role-memory", "launch"))).toBe(false);
+    } finally {
+      await host?.release();
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 10_000);
+
 test("Claude host persists a media-free copy while its live event retains the response", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-private-media-ledger-"));
   const sessionId = "claude-private-media-session";
@@ -322,6 +376,7 @@ class FakeClaude extends EventEmitter {
   readonly inputs: Array<Record<string, unknown>> = [];
   readonly userFrameWritten: Promise<Record<string, unknown>>;
   private resolveUserFrameWritten!: (frame: Record<string, unknown>) => void;
+  holdInitialize?: (input: Record<string, unknown>) => void;
   sessionId = "";
   viewerStatus: unknown[] = [{ name: "viewer", status: "connected", tools: [{ name: "stage_report" }] }];
 
@@ -343,7 +398,8 @@ class FakeClaude extends EventEmitter {
           const input = JSON.parse(line) as Record<string, unknown>;
           this.inputs.push(input);
           const control = input.request as { subtype?: string } | undefined;
-          if (input.type === "control_request" && ["initialize", "mcp_status"].includes(control?.subtype ?? "")) {
+          if (control?.subtype === "initialize" && this.holdInitialize) this.holdInitialize(input);
+          else if (input.type === "control_request" && ["initialize", "mcp_status"].includes(control?.subtype ?? "")) {
             this.emitJson({ type: "control_response", response: { subtype: "success", request_id: input.request_id,
               response: control?.subtype === "mcp_status" ? { mcpServers: this.viewerStatus } : {} } });
           }

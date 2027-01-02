@@ -110,21 +110,19 @@ test("parent principles leave room for every maintainer rule through the final c
   expect(seen).toEqual(local.map(row => row.id));
 });
 
-test("a non-pipeline delivery includes a principle promoted after scoring and excludes a withdrawal", async () => {
+test("a non-pipeline delivery reads promotions and withdrawals at admission", async () => {
   const local = Array.from({ length: 36 }, (_, i) => rule(i, HERE, { rule: `Check ledger record ${i} `.padEnd(226, "x") }));
   const promoted = rule(42, "machine", { rule: "Inspect every telescope before opening observatory windows." });
   store([...local, promoted]);
   const now = Date.parse(NOW);
   const pass = claimPass({ project: LAYERED_PROJECT, repoDir: root, now })!;
-  const selector = await import("./roleSelect");
-  const select = selector.selectRoleMemory;
-  const stub = spyOn(selector, "selectRoleMemory").mockImplementation(async (...args) => {
-    const selection = await select(...args);
-    expect(selection.shadowIds).toEqual(local.map(row => row.id));
+  const ledger = await import("./deliveryLedger");
+  const record = ledger.recordMemoryDelivery;
+  const stub = spyOn(ledger, "recordMemoryDelivery").mockImplementation(async (...args) => {
     applyCuration(pass, { scopes: [{ scope: promoted.scope, revision: 1, order: [promoted.id] }],
       layer: [{ id: promoted.id, layer: "principle" }] }, NOW, { refreshKnownValues: false });
     deleteRule(local[0].id, NOW);
-    return selection;
+    return record(...args);
   });
   try {
     const profile = { learnedRules: { project: LAYERED_PROJECT, roleId: "builder" } };
@@ -137,7 +135,7 @@ test("a non-pipeline delivery includes a principle promoted after scoring and ex
     expect(blockLayout(block).omitted).toBe(0);
     expect(bytes(block)).toBeLessThanOrEqual(24_000);
     expect(memoryDeliveries()[0].delivery.rules.map(row => row.id)).toEqual(ids);
-    expect(memoryDeliveries()[0].delivery.shadowIds).toEqual(ids);
+    expect(memoryDeliveries()[0].delivery.reason).toBe("all-active");
   } finally { stub.mockRestore(); }
 });
 
@@ -202,23 +200,47 @@ test("a cut takes curated rules, then rules the operator kept, then unread lesso
   expect(order).toEqual([4, 3, 2, 1, 6, 5, 7, 8, 9].map(ruleId));
 });
 
-test.each(["a", "ж", "界", "😀"])("a full store in %s text starts within the maximum, whole principles included, and says what it left out", async character => {
+test.each(["a", "ж", "界", "😀"])("a first attempt receives the complete %s store and freezes it across engines", async character => {
   const rules = layeredStore(character);
   store(rules);
-  const block = (await learnedRulesForLaunchProfile({ learnedRules: { project: LAYERED_PROJECT, roleId: "builder" } }, attempt()))!;
-  expect(bytes(block)).toBeLessThanOrEqual(24_000);
-  const delivered = ruleLines(block);
-  for (const row of rules.filter(row => row.layer === "principle")) expect(delivered).toContain(row.id);
-  expect(blockLayout(block).omitted).toBe(rules.length - delivered.length);
-  expect(delivered.length).toBeLessThan(rules.length);
-  expect(memoryDeliveries()[0].delivery.rules.map(row => row.id).sort()).toEqual(delivered.slice().sort());
+  const profile = { learnedRules: { project: LAYERED_PROJECT, roleId: "builder" } };
+  const block = (await learnedRulesForLaunchProfile(profile, attempt()))!;
+  expect(bytes(block)).toBeGreaterThan(24_000);
+  expect(blockLayout(block).omitted).toBe(0);
+  expect(ruleLines(block).sort()).toEqual(rules.map(row => row.id).sort());
+  expect(memorySelection(attempt().attempt!)?.block).toBe(block);
+  expect(memoryDeliveries()[0].delivery.rules.map(row => row.id).sort()).toEqual(ruleLines(block).sort());
+  expect(await learnedRulesForLaunchProfile(profile, { ...attempt(), engine: "claude" })).toBe(block);
+  const removed = rules.at(-1)!;
+  deleteRule(removed.id);
+  const resumed = (await learnedRulesForLaunchProfile(profile, attempt()))!;
+  expect(ruleLines(resumed).sort()).toEqual(rules.filter(row => row !== removed).map(row => row.id).sort());
+  expect(blockLayout(resumed).omitted).toBe(0);
 });
 
-test.each(["builder", "orchestrator", "maintainer", "legatus"])("a start outside a pipeline stays within the maximum for %s", async roleId => {
+test.each(["builder", "orchestrator", "maintainer", "legatus", "architect"])("an independent start as %s reads every active rule it may read", async roleId => {
+  const rules = layeredStore("ж", roleId);
+  const other = rule(9950, "role:elsewhere:" + roleId);
+  const retired = rule(9951, "machine", { state: "archived", reason: "stale" });
+  const prior = rule(9952, "machine", { versionOf: rules[0].id });
+  store([...rules, other, retired, prior]);
+  const marker = { project: LAYERED_PROJECT, roleId };
+  const start = { ...attempt(), attempt: undefined };
+  const block = (await learnedRulesForLaunchProfile({ learnedRules: marker, title: "Irrelevant subject" }, start))!;
+  expect(ruleLines(block).sort()).toEqual(rules.map(row => row.id).sort());
+  expect(blockLayout(block).omitted).toBe(0);
+  expect(block).not.toContain(other.id);
+  expect(memoryDeliveries()[0].delivery.reason).toBe("all-active");
+  expect(memoryDeliveries()[0].delivery.rules).toHaveLength(rules.length);
+  expect(await learnedRulesForLaunchProfile({ learnedRules: marker, cleanMemory: true }, start)).toBeUndefined();
+});
+
+test.each(["reviewer", "verifier", "curator", "issue-reporter"])("the full store never opens automatic memory for %s", async roleId => {
   store(layeredStore("ж", roleId));
-  const block = await learnedRulesForLaunchProfile({ learnedRules: { project: LAYERED_PROJECT, roleId }, title: "Check the ledger owner" });
-  expect(bytes(block!)).toBeLessThanOrEqual(24_000);
-  expect(blockLayout(block!).omitted).toBeGreaterThan(0);
+  const marker = { project: LAYERED_PROJECT, roleId };
+  expect(await learnedRulesForLaunchProfile({ learnedRules: marker }, attempt())).toBeUndefined();
+  expect(await learnedRulesForLaunchProfile({ learnedRules: marker }, { ...attempt(), attempt: undefined })).toBeUndefined();
+  expect(memoryDeliveries().every(row => row.delivery.rules.length === 0)).toBe(true);
 });
 
 test("a selection that never ran still delivers within the maximum and reports the rest", async () => {
@@ -234,10 +256,11 @@ test("a selection that never ran still delivers within the maximum and reports t
   expect(blockLayout(projected.block).omitted).toBe(rules.length - projected.rules.length);
 });
 
-test("a rule named in the notice's way of reading is found there after it was left out", async () => {
+test("the bounded renderer still points to searchable rules omitted by a limited reader", async () => {
   const rules = layeredStore("a");
   store(rules);
-  const block = (await learnedRulesForLaunchProfile({ learnedRules: { project: LAYERED_PROJECT, roleId: "builder" } }, attempt()))!;
+  const snapshot = learnedRulesSnapshot(LAYERED_PROJECT, "builder");
+  const block = selectedSnapshot(snapshot, { selector: "whole", shadowIds: [], scores: [] }).block;
   const delivered = new Set(ruleLines(block));
   const left = rules.find(row => !delivered.has(row.id) && row.scope === HERE)!;
   const project = /with search_memory: project (\S+), kind instruction/.exec(block)![1];
@@ -287,7 +310,7 @@ test("resizing a frozen fallback keeps prior omissions and counts the extra cut 
   // Leave two bytes free. Removing the short line introduces a longer placeholder
   // because the remaining project rule is nested in the machine section.
   const filler = Array.from({ length: 32 }, (_, i) => rule(i + 4, EVERYWHERE, { rule: i < 4
-    ? `Check the ledger for record ${i} `.padEnd(i === 0 ? 244 : 242, "x")
+    ? `Check the ledger for record ${i} `.padEnd(i === 0 ? 250 : 242, "x")
     : `Check the ledger for record ${i} ${"界".repeat(262)}` }));
   const all = [principle, child, short, ...filler];
   store(all);
@@ -351,7 +374,7 @@ test("an agent's new wording of a principle leaves the always-on set until a pas
   expect(revertRule(practiceEdit.versions![0], NOW).parent).toBe(principle.id);
 });
 
-test("a full version 1 store reopens with every line and membership unchanged after a limited start", async () => {
+test("a full version 1 store reopens with every line and membership unchanged after a full start", async () => {
   const scopes = [HERE, EVERYWHERE, PROJECT_SCOPE, "machine"];
   const rules = scopes.flatMap((scope, i) => Array.from({ length: 46 }, (_, j) =>
     rule(i * 100 + j, scope, { rule: `Condition ${j} ${"界".repeat(280)}` })));
@@ -364,7 +387,7 @@ test("a full version 1 store reopens with every line and membership unchanged af
     import { learnedRulesSnapshot } from ${JSON.stringify(path.join(import.meta.dir, "roleStore.ts"))};
     const project = ${JSON.stringify(LAYERED_PROJECT)};
     const block = await learnedRulesForLaunchProfile({ learnedRules: { project, roleId: "builder" } });
-    if (!block || Buffer.byteLength(block) > 24000 || !block.includes("search_memory")) throw Error("unbounded delivery");
+    if (!block || block !== learnedRulesSnapshot(project, "builder").block || block.includes("Left out of this block:")) throw Error("incomplete delivery");
     console.log(JSON.stringify(learnedRulesSnapshot(project, "builder").candidates.flatMap(scope => scope.rules)));
   `], { stdout: "pipe", stderr: "pipe" });
   const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);

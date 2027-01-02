@@ -671,6 +671,51 @@ test("a routed step's copy holds the scanned tree and leaves the checkout's file
 });
 
 // remote-gate-runner.md §8.16: the runtime and native steps.
+test("the PR test shard resolves its Codex pin for selected injection tests only", async () => {
+  const { injectionTestPin } = await import("./local-gate");
+  const { SUPPORTED_CODEX_VERSIONS } = await import("../src/lib/accounts/codexVersions");
+  const { engineInjectionFiles } = await import("./verify-native-codex-runtime");
+  for (const file of engineInjectionFiles) {
+    expect(injectionTestPin([file])).toBe(SUPPORTED_CODEX_VERSIONS[0]!);
+    expect(injectionTestPin(["./" + file])).toBe(SUPPORTED_CODEX_VERSIONS[0]!);
+  }
+  expect(injectionTestPin(["src/lib/runtime/codexAppServerHost.inject.test.ts"])).toBeUndefined();
+  expect(injectionTestPin([])).toBeUndefined();
+});
+
+test("the remote comparator supplies the pinned Codex program only for native injection fixtures", async () => {
+  const { SUPPORTED_CODEX_VERSIONS } = await import("../src/lib/accounts/codexVersions");
+  const route = { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: "/bin/dg-run", report: "/sandbox/report.json" };
+  const remote = (file: string) => dgRunRoute("touched tests", ["bun", "scripts/local-gate-tests.ts", file],
+    { LLV_CODEX_BINARY: "/private/local-program" }, {}, route, "/wrapper.ts", "/bun")!.command;
+  for (const file of ["./src/lib/runtime/codexAppServerHost.injectResponses.test.ts", "src/lib/runtime/codexAppServerHost.injectCli.test.ts"]) {
+    const args = remote(file);
+    expect(args).toContain("--codex");
+    expect(args[args.indexOf("--codex") + 1]).toBe(SUPPORTED_CODEX_VERSIONS[0]!);
+    expect(args.slice(args.indexOf("--") + 1)).toEqual(["env", `LLV_GATE_INJECTION_CODEX=${REMOTE_CODEX}`, "bun", "scripts/local-gate-tests.ts", file]);
+    expect(args.join(" ")).not.toContain("/private/local-program");
+  }
+  const fake = remote("./src/lib/runtime/codexAppServerHost.inject.test.ts");
+  expect(fake).not.toContain("--codex");
+  expect(fake.join(" ")).not.toContain("LLV_CODEX_BINARY");
+});
+
+test("mixed comparison files receive the injection fixture only for the two native suites", async () => {
+  const { comparisonFileEnvironment } = await import("./local-gate-tests");
+  const scratch = mkdtempSync(path.join(tmpdir(), "comparison-files-"));
+  try {
+    const env: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_GATE_INJECTION_CODEX: "/fixture/codex" };
+    for (const arm of ["head", "baseline"]) {
+      for (const name of ["injectCli", "integration", "injectResponses", "inject"]) {
+        const file = "src/lib/runtime/codexAppServerHost." + name + ".test.ts";
+        const child = comparisonFileEnvironment(path.join(scratch, arm, name), env, file);
+        expect(child.LLV_GATE_INJECTION_CODEX).toBeUndefined();
+        expect(child.LLV_CODEX_BINARY).toBe(["injectCli", "injectResponses"].includes(name) ? "/fixture/codex" : undefined);
+      }
+    }
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+});
+
 test("runtime and native steps take their tools, slots, projects and build hand-off to the test machine", () => {
   const stepEnv: Record<string, string> = { NODE_ENV: "test", TMPDIR: "/sandbox/tmp", LLV_CPU_WAIT_ROOTS: '["/sandbox/wait"]', NODE_OPTIONS: "--max-old-space-size=11264" };
   const callerEnv: Record<string, string> = { HOME: "/caller/home" };
@@ -894,4 +939,26 @@ test.if(process.platform === "linux")("the held scan slot expires at the finite 
     await expect(pending).rejects.toThrow("privacy publication slot unavailable");
   } finally { held.release(); clock.mockRestore(); }
   (await acquirePrivacyPublicationSlot(env)).release();
+});
+
+test("head and baseline comparison inputs follow the native fixture, including its first appearance", async () => {
+  const { environmentFingerprint } = await import("./gate-cache");
+  const { comparisonFileEnvironment } = await import("./local-gate-tests");
+  const root = mkdtempSync(path.join(tmpdir(), "comparison-pin-"));
+  try {
+    const file = path.join(root, "codex");
+    const pin = { NODE_ENV: "test" as const, LLV_GATE_INJECTION_CODEX: file };
+    for (const suite of ["injectCli", "injectResponses"]) {
+      const name = "src/lib/runtime/codexAppServerHost." + suite + ".test.ts";
+      expect(comparisonFileEnvironment(path.join(root, suite), pin, name).LLV_CODEX_BINARY).toBe(file);
+    }
+    const before = environmentFingerprint({ NODE_ENV: "test" });
+    const missing = environmentFingerprint(pin);
+    writeFileSync(file, "fixture A");
+    const first = environmentFingerprint(pin);
+    expect(environmentFingerprint(pin)).toBe(first);
+    writeFileSync(file, "fixture B");
+    expect(new Set([before, missing, first, environmentFingerprint(pin),
+      environmentFingerprint({ ...pin, LLV_GATE_INJECTION_CODEX: file + "-other" })]).size).toBe(5);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

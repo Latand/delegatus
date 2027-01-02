@@ -77,6 +77,90 @@ test("an upgrade builds delivery indexes off-loop before the first writer", asyn
     expect(progressed).toBe(true);
   } finally { check.close(); }
 });
+test("starting a Claude process alone cannot certify the learned rules it was offered", async () => {
+  const held = lesson("Check the owner and target scope before resubmitting a delayed delivery.");
+  const input = { ...start("claude"), nativeMemoryEnabled: false, captureContext: true };
+  let receipt: MemoryDeliveryReceipt | undefined;
+  const block = await learnedRulesForLaunchProfile(profile, input, r => { receipt = r; });
+  expect(block).toContain(held.id);
+  expect(receipt).toBeDefined();
+  await confirmMemoryDelivery(receipt);
+  const delivered = memoryDeliveries().at(-1)!.delivery;
+  expect(delivered).toMatchObject({ confirmed: false, pendingObservation: "claude-input" });
+  await confirmMemoryDelivery({ sequence: receipt!.sequence, token: receipt!.token });
+  expect(receipt?.contextDelivery).toBeUndefined();
+  expect(deliveredRuleIds(input.attempt!, input.conversationId)).toEqual(new Set());
+  const offered = delivered.rules.find(rule => rule.id === held.id)!;
+  expect(deliveredRuleToConversation(input.conversationId, offered.id, offered.hash)).toBe(false);
+});
+
+test("resuming Claude cannot confirm a changed rule set or a withdrawal by acknowledging startup", async () => {
+  const input = { ...start("claude"), resume: true, attempt: undefined, captureContext: true, nativeMemoryEnabled: false };
+  const previous = process.env.LLV_ROLE_MEMORY;
+  const resume = async (selector: typeof profile | null = profile) => {
+    let receipt: MemoryDeliveryReceipt | undefined;
+    const prompt = await learnedRulesForLaunchProfile(selector, input, value => { receipt = value; });
+    expect(receipt).toBeDefined();
+    await confirmMemoryDelivery(receipt);
+    await confirmMemoryDelivery({ sequence: receipt!.sequence, token: receipt!.token });
+    expect(receipt?.contextDelivery).toBeUndefined();
+    return prompt;
+  };
+  try {
+    delete process.env.LLV_ROLE_MEMORY;
+    const a = lesson("Verify the receipt before resuming pending work.");
+    expect(await resume()).toContain(a.id);
+    const b = lesson("Check each dependency before resuming pending work.", 2);
+    expect(await resume()).toContain(b.id);
+    expect(await resume(null)).toBeUndefined();
+    process.env.LLV_ROLE_MEMORY = "off";
+    expect(await resume()).toBeUndefined();
+    const rows = memoryDeliveries().map(row => row.delivery);
+    expect(rows.map(row => row.rules.length)).toEqual([1, 2, 0, 0]);
+    for (const row of rows) {
+      expect(row).toMatchObject({ confirmed: false, pendingObservation: "claude-input" });
+      for (const rule of row.rules) expect(deliveredRuleToConversation(input.conversationId, rule.id, rule.hash)).toBe(false);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+  }
+});
+
+test("both engines prepare and reopen all 2600 rules before a project alias joins and only the fresh Codex launch confirms", async () => {
+  const project = profile.learnedRules.project, old = "earlier-ledger-project";
+  const at = new Date().toISOString();
+  const source = { project, pipelineId: "earlier", stageId: "run", attempt: 1, roleId: "builder", fixRound: false, conversationId: "prior-writer" };
+  const all = new Set<string>();
+  roleMemoryCollection(true)!.boundedPatch(3000, tx => {
+    for (const [scope, count] of [[`role:${project}:builder`, 450], [`role:${old}:builder`, 450],
+      [`project:${project}`, 340], [`project:${old}`, 340], ["role:*:builder", 680], ["machine", 340]] as const) {
+      const active: string[] = [];
+      for (let i = 0; i < count; i++) {
+        const id = "r_" + (all.size + 1).toString(16).padStart(16, "0");
+        active.push(id); all.add(id);
+        tx.put({ kind: "rule", id, rule: "Check condition " + String(all.size).padStart(4, "0"), scope, source, state: "active",
+          why: "Verify each condition in the fixture.", hints: [], createdAt: at, changedAt: at });
+      }
+      tx.put({ kind: "scope", scope, active, revision: 1, history: [] });
+    }
+  });
+  write(path.join(process.env.LLV_STATE_DIR!, "project-aliases.json"), JSON.stringify({ schemaVersion: 1, aliases: { [old]: project }, displayNames: {} }));
+  expect(learnedRulesSnapshot(project, "builder").rules).toHaveLength(2600);
+  for (const engine of ["codex", "claude"] as const) {
+    const identity = { ...start(engine), conversationId: "large-memory-" + engine, nativeMemoryEnabled: false };
+    let receipt: MemoryDeliveryReceipt | undefined;
+    const launch = () => learnedRulesForLaunchProfile(profile, identity, value => { receipt = value; });
+    const first = await launch();
+    expect(first?.match(/^- \[r_/gm)).toHaveLength(2600);
+    await confirmMemoryDelivery(receipt);
+    expect(deliveredRuleIds(identity.attempt!, identity.conversationId)).toEqual(engine === "codex" ? all : new Set<string>());
+    expect(await launch()).toBe(first);
+    await confirmMemoryDelivery(receipt);
+    expect(memoryDeliveries().at(-1)?.delivery.rules).toHaveLength(2600);
+    expect(memoryDeliveries().at(-1)?.delivery.confirmed).toBe(engine === "codex");
+  }
+}, 30_000);
+
 function lesson(rule: string, attempt = 1, rewrite?: string) {
   const source = { project: "ledger-project", pipelineId: "ledger-pipeline", stageId: "build", attempt, roleId: "builder", fixRound: false, conversationId: "conversation_ledger" };
   recordLessonRequest({ ...source, at: "2026-10-16T00:00:00.000Z" });
@@ -385,3 +469,54 @@ test.each(["symlink", "hardlink"] as const)("an existing %s cannot redirect priv
   await expect(learnedRulesForLaunchProfile({ cleanMemory: true }, start())).rejects.toThrow("unlinked regular file");
   expect(fs.readFileSync(target)).toEqual(before);
 });
+
+test.each(["on", "off"])("Codex resume bypasses the locked ledger with memory %s", async mode => {
+  const prior = process.env.LLV_ROLE_MEMORY;
+  await prepareDeliveryLedgerIndexes();
+  const writer = new Database(path.join(process.env.LLV_STATE_DIR!, "role-memory", "delivery.sqlite"));
+  try {
+    writer.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+    process.env.LLV_ROLE_MEMORY = mode;
+    const input = { ...start(), resume: true };
+    const receipts: MemoryDeliveryReceipt[] = [];
+    expect(await learnedRulesForLaunchProfile(profile, input, value => receipts.push(value))).toBeUndefined();
+    expect(receipts).toHaveLength(0);
+  } finally {
+    writer.close();
+    if (prior === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = prior;
+  }
+});
+
+test.each(["codex", "claude"] as const)("%s accepts a 256 KiB learned block and refuses the next UTF-8 byte before freezing", async engine => {
+  const at = "2026-10-16T00:00:00.000Z";
+  const { project, roleId } = profile.learnedRules;
+  const scope = "role:" + project + ":" + roleId;
+  const source = { project, roleId, pipelineId: "earlier", stageId: "build", attempt: 1, fixRound: false, conversationId: "earlier" };
+  const seed = (extra: number) => roleMemoryCollection(true)!.boundedPatch(400, tx => {
+    const active: string[] = [];
+    for (let i = 0; i < 320; i++) {
+      const id = "r_" + i.toString(16).padStart(16, "0");
+      active.push(id);
+      const bytes = 740 + Math.floor(extra / 320) + Number(i < extra % 320);
+      const prefix = String(i).padStart(3, "0");
+      const rule = prefix + "語".repeat(Math.floor((bytes - 3) / 3)) + "x".repeat(bytes % 3);
+      tx.put({ kind: "rule", id, rule, scope, source, state: "active", why: "Check each record.", hints: [], createdAt: at, changedAt: at });
+    }
+    tx.put({ kind: "scope", scope, active, revision: extra + 1, history: [] });
+  });
+  const size = () => Buffer.byteLength(learnedRulesSnapshot(project, roleId).block);
+  seed(0);
+  const extra = 262_144 - size();
+  seed(extra);
+  const input = start(engine);
+  const block = await learnedRulesForLaunchProfile(profile, input);
+  expect(Buffer.byteLength(block!)).toBe(262_144);
+  expect(await learnedRulesForLaunchProfile(profile, input)).toBe(block);
+  seed(extra + 1);
+  expect(size()).toBe(262_145);
+  const attempt = { ...input.attempt!, attempt: 3 };
+  await expect(learnedRulesForLaunchProfile(profile, { ...input, attempt })).rejects.toThrow("262144");
+  await expect(learnedRulesForLaunchProfile(profile, { ...input, attempt: undefined })).rejects.toThrow("262144");
+  expect((await import("./roleSelection")).memorySelection(attempt)).toBeNull();
+  expect(memoryDeliveries()).toHaveLength(2);
+}, 20_000);

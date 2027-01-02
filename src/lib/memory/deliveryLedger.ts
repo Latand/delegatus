@@ -15,6 +15,10 @@ import type { learnedRulesSnapshot } from "./roleStore";
 export const DELIVERY_LEDGER_STARTS = 10_000;
 export const DELIVERY_LEDGER_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_FILE_BYTES = 1024 * 1024;
+// The complete id/hash list can span both the current and predecessor
+// scope rows before an alias joins. Keep a separate ceiling for other data.
+const METADATA_BYTES = 256 * 1024;
+const MAX_DELIVERY_BYTES = 1024 * 1024;
 
 function sqliteDatabase(): typeof import("bun:sqlite").Database {
   /* Resolve Bun's builtin only when the ledger is used. Route modules that
@@ -32,6 +36,8 @@ export interface MemoryEngineStart {
   home?: string;
   env?: NodeJS.ProcessEnv;
   captureContext?: boolean;
+  /** Resuming an engine can preserve a previous prompt even after its selector disappears. */
+  resume?: boolean;
   /** Effective native-memory decision resolved by the launch policy. */
   nativeMemoryEnabled?: boolean;
   /** Fallback used by the native Claude spawn policy when home settings are absent. */
@@ -43,6 +49,8 @@ type Selection = Pick<ReturnType<typeof learnedRulesSnapshot>, "block" | "scopes
 export interface MemoryDelivery {
   schemaVersion: 1;
   confirmed?: boolean;
+  /** A prepared Claude prompt is not an observation of the model input. */
+  pendingObservation?: "claude-input";
   receiptToken?: string;
   conversationId: string;
   attempt?: MemoryEngineStart["attempt"];
@@ -60,6 +68,7 @@ export interface MemoryDelivery {
 export type MemoryDeliveryReceipt = {
   sequence: number;
   token: string;
+  pendingObservation?: "claude-input";
   contextDelivery?: import("@/lib/agent/startContext").ContextDelivery;
 };
 const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
@@ -238,8 +247,18 @@ export async function recordMemoryDelivery(start: MemoryEngineStart, clean: bool
             const token = randomUUID();
             const row: MemoryDelivery = { schemaVersion: 1, confirmed: false, receiptToken: token, conversationId: start.conversationId, ...(start.attempt ? { attempt: start.attempt } : {}), engine: start.engine, at: new Date().toISOString(), scopes: selection?.scopes ?? [], rules: selection?.rules ?? [], bytes: Buffer.byteLength(selection?.block ?? ""), ...(selection?.reason ? { reason: selection.reason, shadowIds: selection.shadowIds, removed: selection.removed } : {}), engineMemory: files.map(({ kind, hash, bytes, loadedBytes }) => ({ kind, hash, bytes, loadedBytes })) };
             if (selection?.evidence) row.evidence = selection.evidence;
+            // Claude may reuse its original prompt even after the current
+            // set becomes empty. Startup cannot confirm either a new block
+            // or withdrawal of the previous one.
+            if (start.engine === "claude" && (start.resume || selection || (!clean && start.resume === undefined))) {
+              row.pendingObservation = "claude-input";
+            }
             const body = JSON.stringify(row);
-            if (Buffer.byteLength(body) > 256 * 1024) throw Error("memory delivery metadata exceeds ledger limit");
+            const bodyBytes = Buffer.byteLength(body);
+            if (bodyBytes > MAX_DELIVERY_BYTES || (bodyBytes > METADATA_BYTES
+              && Buffer.byteLength(JSON.stringify({ ...row, rules: [], removed: [], shadowIds: [] })) > METADATA_BYTES)) {
+              throw Error("memory delivery metadata exceeds ledger limit");
+            }
             const sequence = Number(db.query("INSERT INTO deliveries(body) VALUES (?)").run(body).lastInsertRowid);
             for (const file of files) {
               db.query("INSERT OR IGNORE INTO versions(hash,content) VALUES (?,?)").run(file.hash, file.data);
@@ -258,7 +277,8 @@ export async function recordMemoryDelivery(start: MemoryEngineStart, clean: bool
             if (cutoff) { db.query("DELETE FROM deliveries WHERE sequence<=?").run(cutoff); collect(); }
             db.exec("COMMIT");
             return { block: selection?.block, receipt: { sequence, token,
-              ...(start.captureContext ? { contextDelivery: { rules: row.rules,
+              ...(row.pendingObservation ? { pendingObservation: row.pendingObservation } :
+                start.captureContext ? { contextDelivery: { rules: row.rules,
                 engineMemory: start.engine !== "antigravity" && !engineMemoryOff({ cleanMemory: clean }) && start.nativeMemoryEnabled !== false } } : {}) } };
           } catch (error) { db.exec("ROLLBACK"); throw error; }
         } finally { db.close(); }
@@ -267,9 +287,10 @@ export async function recordMemoryDelivery(start: MemoryEngineStart, clean: bool
   });
 }
 
-/** Prepared memory is not delivery proof until the host start call succeeds. */
+/** A successful fresh start confirms the launch instructions. Claude may
+ * reuse a cached prompt, so also check the durable pending flag. */
 export async function confirmMemoryDelivery(receipt: MemoryDeliveryReceipt | undefined): Promise<void> {
-  if (!receipt) return;
+  if (!receipt || receipt.pendingObservation) return;
   const filename = statePath("role-memory", "delivery.sqlite");
   if (!fs.existsSync(filename)) return;
   await waitForStateLock("memory.delivery-confirm", () => stateLockAttempt("memory.delivery-confirm", () => {
@@ -278,7 +299,8 @@ export async function confirmMemoryDelivery(receipt: MemoryDeliveryReceipt | und
     try {
       db.exec("PRAGMA busy_timeout=0");
       db.query(`UPDATE deliveries SET body=json_set(body,'$.confirmed',json('true'))
-        WHERE sequence=? AND json_extract(body,'$.receiptToken')=? AND json_extract(body,'$.confirmed')=0`)
+        WHERE sequence=? AND json_extract(body,'$.receiptToken')=? AND json_extract(body,'$.confirmed')=0
+          AND json_extract(body,'$.pendingObservation') IS NULL`)
         .run(receipt.sequence, receipt.token);
     } finally { db.close(); }
   }));

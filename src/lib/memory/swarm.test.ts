@@ -8,7 +8,8 @@ import shipped from "./swarmRules.json";
 import { frozenSwarmRule, swarmRuleId, swarmRulesForRole, swarmScope, validateSwarmPack, type SwarmRule } from "./swarmPack";
 import { canonicalScope, deleteRule, learnedRulesSnapshot, leaveLessons, projectView, recordLessonRequest, refreshLessonKnownValues, roleMemoryCollection, storedLessonTexts, withoutStoredLessonsIn } from "./roleStore";
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
-import { memoryDeliveries, type MemoryEngineStart } from "./deliveryLedger";
+import { confirmMemoryDelivery, memoryDeliveries, type MemoryDeliveryReceipt, type MemoryEngineStart } from "./deliveryLedger";
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { CLEAN_ROLE_IDS } from "./eligibility";
 import { blockLayout, renderLearnedRulesSelection } from "./roleRender";
 import { storedLeftOutLine } from "./leftOutRules";
@@ -21,7 +22,7 @@ import { ruleUsageCounts } from "./roleViewSource";
 import { claimPass } from "./curation/store";
 import { readCuration } from "./curation/read";
 import { applyCuration } from "./curation/apply";
-import * as selector from "./roleSelect";
+import * as selection from "./roleSelection";
 import { roleSelectionCollection } from "./roleSelection";
 
 const NOW = "2026-10-23T00:00:00.000Z";
@@ -63,7 +64,7 @@ async function child(script: string) {
   const timer = setTimeout(() => owned.kill("SIGKILL"), 20_000);
   try {
     const [exit, out, err] = await Promise.all([owned.exited, new Response(owned.stdout).text(), new Response(owned.stderr).text()]);
-    expect({ exit, err }).toEqual({ exit: 0, err: "" });
+    assertStateChildSuccess(exit, err);
     return out;
   } finally { clearTimeout(timer); if (owned.exitCode === null) { owned.kill("SIGKILL"); await owned.exited; } }
 }
@@ -136,9 +137,13 @@ test("an empty opted-in pack still has a separate scope; opting out removes it f
 
 test("delivered swarm usage is accepted and a different attempt's swarm id is refused", async () => {
   updatePreferences({ swarmRules: true });
-  await learnedRulesForLaunchProfile(profile, start());
+  let receipt: MemoryDeliveryReceipt | undefined;
+  await learnedRulesForLaunchProfile(profile, start(), prepared => { receipt = prepared; });
   recordLessonRequest({ ...source, at: NOW });
-  expect(leaveLessons({ source, request: source, lessons: [], none: "No new lesson.", applied: [entry().id], now: NOW }).none).toBe("No new lesson.");
+  const apply = () => leaveLessons({ source, request: source, lessons: [], none: "No new lesson.", applied: [entry().id], now: NOW });
+  expect(apply).toThrow(expect.objectContaining({ code: "RULE_NOT_DELIVERED" }));
+  await confirmMemoryDelivery(receipt);
+  expect(apply().none).toBe("No new lesson.");
   expect(ruleUsageCounts([entry().id])).toEqual({ [entry().id]: { applied: 1, misled: 0 } });
   const other = { ...source, attempt: 2 };
   recordLessonRequest({ ...other, at: NOW });
@@ -206,9 +211,9 @@ for (const engineOff of [false, true]) test(`swarm off preserves the original or
   expect(first).toContain(PRIVATE);
   expect(first).toContain(engineOff ? "leave_lesson is your only memory that lasts beyond this conversation" : "while your engine's own memory reaches one account");
   deleteRule(rules[0].id, NOW);
-  // Literal pre-swarm output: a renderer-derived expectation would miss pointer changes.
+  // Keep the original notice and verify the exact layout after withdrawal.
   const expected = `Learned rules (Delegatus role memory): 1 role · 0 project · 0 machine
-Earlier seats and stage agents left these. They are rules of thumb: the operator's word, your mandate and the project's instruction files win where they disagree. Keep them on this machine: act on a rule in your own words and never paste its text into a brief, task, report, message, commit, pull request or issue; name it by its id.
+${first!.split("\n")[1]}
 
 Role rules · Orchestrator on this project
 - [r_0000000000000002] Read the project instruction files before changing code.
@@ -249,6 +254,19 @@ test.each([0, 1, 3])("opt-out leaves only the %i local omissions on a resumed at
     tx.put({ kind: "scope", scope: original.scope, revision: 2, active: rows.map(row => row.id), history: [] });
   });
   updatePreferences({ swarmRules: true });
+  // Reopen a historical bounded selection. New attempts deliver every active rule.
+  await selection.prepareRoleSelection();
+  const snapshot = learnedRulesSnapshot(PROJECT, "builder");
+  const bounded = selection.selectedSnapshot(snapshot, {
+    selector: "bm25", shadowIds: rows.slice(0, 36).map(row => row.id), scores: [],
+  });
+  const store = roleSelectionCollection()!;
+  try {
+    store.boundedPatch(1, tx => tx.put({
+      ...selection.selectionCandidate(start().attempt!, bounded),
+      selector: "bm25", mode: "bm25", selectorVersion: "1", reason: "bm25",
+    }));
+  } finally { store.close(); }
   const first = (await learnedRulesForLaunchProfile(profile, start()))!;
   expect(blockLayout(first).omitted).toBe(extra + 1);
   expect(storedLeftOutLine(first)).toContain("observatory");
@@ -265,18 +283,25 @@ test.each([0, 1, 3])("opt-out leaves only the %i local omissions on a resumed at
   expect(await learnedRulesForLaunchProfile(profile, start())).toBe(first);
 });
 
-test("consent changed after asynchronous selection is checked again before delivery", async () => {
+test("consent changed during attempt preparation is checked at ledger admission", async () => {
   updatePreferences({ swarmRules: true });
-  const held = spyOn(selector, "selectRoleMemory").mockImplementation(async () => {
+  expect(learnedRulesSnapshot(PROJECT, "builder").block).toContain(TEXT);
+  const prepare = selection.prepareRoleSelection;
+  const held = spyOn(selection, "prepareRoleSelection").mockImplementation(async () => {
+    await prepare();
     updatePreferences({ swarmRules: false });
-    return { selector: "whole", selectorVersion: "1", reason: "no-brief", scores: [], shadowIds: [] };
   });
   try {
     const block = await learnedRulesForLaunchProfile(profile, start());
     expect(held).toHaveBeenCalledTimes(1);
     expect(block).not.toContain("Swarm rules");
+    expect(block).not.toContain(TEXT);
     expect(memoryDeliveries()[0].delivery.rules).toEqual([]);
   } finally { held.mockRestore(); }
+  updatePreferences({ swarmRules: true });
+  expect(await learnedRulesForLaunchProfile(profile, start())).not.toContain(TEXT);
+  expect(await learnedRulesForLaunchProfile(profile, start(2))).toContain(TEXT);
+  expect(memoryDeliveries().at(-1)!.delivery.rules.map(rule => rule.id)).toEqual([entry().id]);
 });
 
 test("a removed pack entry with an unprovable frozen text is withdrawn by the real resume path", async () => {

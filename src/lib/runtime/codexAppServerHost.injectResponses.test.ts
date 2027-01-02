@@ -35,7 +35,7 @@ async function until(predicate: () => boolean, timeout = 10_000) {
 function sse(type: string, data: object) {
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 }
-async function fixture() {
+async function fixture(launch: Pick<CodexAppServerHostOptions, "developerInstructions" | "startContext"> = {}) {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "inj-real-"));
   const model = "fixture-model";
   const requests: Array<{ body: { input?: unknown[] } }> = [];
@@ -88,6 +88,7 @@ plugins = false
   const env: NodeJS.ProcessEnv = { NODE_ENV: "test", PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TMPDIR: path.join(root, "t"), LANG: "C.UTF-8" };
 
   const hostOptions: CodexAppServerHostOptions = {
+    ...launch,
     cwd,
     binary: codexBinary,
     codexHome,
@@ -99,6 +100,9 @@ plugins = false
     injectObservationTimeoutMs: 30_000,
     eventStore: new FileRuntimeEventStore(path.join(root, "events")),
     spawnProcess: (command, args, options) => {
+      if (launch.startContext?.clean) {
+        fs.copyFileSync(path.join(codexHome, "config.toml"), path.join(options.env!.CODEX_HOME!, "config.toml"));
+      }
       const child = spawn(command, args, options);
       processChild = child;
       const write = child.stdin.write.bind(child.stdin);
@@ -294,3 +298,74 @@ test("real Codex: a resumed thread's next model request carries the Telegram not
     await f.stop();
   }
 }, 60_000 + 2 * STARTUP_ALLOWANCE_MS);
+
+test("real Codex keeps prior history and sends a normal message after memory is switched off", async () => {
+  const { learnedRulesForLaunchProfile } = await import("@/lib/memory/roleLaunch");
+  const { leaveSeatLessons } = await import("@/lib/memory/roleStore");
+  const { memoryDeliveries } = await import("@/lib/memory/deliveryLedger");
+  const project = "native-delivery";
+  const conversationId = "conversation_native_delivery";
+  const roleId = "orchestrator";
+  const rule = "Check each record before using it.";
+  leaveSeatLessons({
+    source: { origin: "seat", project, roleId, fixRound: false, conversationId },
+    lessons: [{ scope: "role", rule, why: "A stale record was used." }],
+    now: "2026-10-16T00:00:00.000Z",
+  });
+  const start = { engine: "codex" as const, conversationId, cwd: process.cwd(), nativeMemoryEnabled: false };
+  const profile = { learnedRules: { project, roleId } };
+  const previous = process.env.LLV_ROLE_MEMORY;
+  const f = await fixture({ developerInstructions: await learnedRulesForLaunchProfile(profile, start) });
+  let resumed: CodexAppServerHost | undefined;
+  try {
+    f.releaseFirst();
+    await f.host.send({ id: "first", text: "initial turn" });
+    await until(() => f.requests.length === 1 && f.notes.some(note => note.method === "turn/completed"));
+    expect(JSON.stringify(f.requests[0]!.body)).toContain(rule);
+    await f.host.release();
+    process.env.LLV_ROLE_MEMORY = "off";
+    resumed = await f.resume({ developerInstructions: await learnedRulesForLaunchProfile(profile, { ...start, resume: true }) });
+    await resumed.send({ id: "next", text: "ordinary message" });
+    await until(() => f.requests.length === 2);
+    const input = JSON.stringify(f.requests[1]!.body);
+    expect(input).toContain("ordinary message");
+    expect(input.split(rule)).toHaveLength(2);
+    expect(f.rpcOut.filter(row => row.method === "thread/inject_items")).toEqual([]);
+    expect(memoryDeliveries().filter(row => row.delivery.conversationId === conversationId)).toHaveLength(1);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+    await resumed?.release().catch(() => {});
+    await f.stop();
+  }
+}, 60_000 + 2 * STARTUP_ALLOWANCE_MS);
+
+test.each([true, false])("real Codex observes raw clean role input only for an explicit selection (%s)", async selected => {
+  const { learnedRulesForLaunchProfile } = await import("@/lib/memory/roleLaunch");
+  const { roleMemoryCollection } = await import("@/lib/memory/roleStore");
+  const project = "native-clean-" + String(selected);
+  const conversationId = "conversation_" + project;
+  const startContext = { clean: true, repository: false, role: selected ? "builder" as const : null,
+    rules: selected ? ["Extra launch instructions."] : [] };
+  const raw = "Keep the fixture record.";
+  const id = selected ? "r_00000000000000b1" : "r_00000000000000b2";
+  const scope = "role:" + project + ":builder";
+  const at = "2026-10-12T00:00:00.000Z";
+  roleMemoryCollection(true)!.boundedPatch(2, tx => {
+    tx.put({ kind: "rule", id, scope, rule: raw, state: "active", hints: [], why: "A fixture lost its input.",
+      source: { project, roleId: "builder", pipelineId: "fixture", stageId: "build", attempt: 1, conversationId, fixRound: false },
+      createdAt: at, changedAt: at });
+    tx.put({ kind: "scope", scope, revision: 1, active: [id], history: [] });
+  });
+  const developerInstructions = await learnedRulesForLaunchProfile({ cleanMemory: true, startContext,
+    ...(selected ? { learnedRules: { project, roleId: "builder" } } : {}) },
+    { engine: "codex", conversationId, cwd: process.cwd(), nativeMemoryEnabled: false });
+  const f = await fixture({ developerInstructions, startContext });
+  try {
+    f.releaseFirst();
+    await f.host.send({ id: "clean-role", text: "clean conversation" });
+    await until(() => f.requests.length === 1 && f.notes.some(note => note.method === "turn/completed"));
+    const input = JSON.stringify(f.requests[0]!.body);
+    expect(input.split(JSON.stringify(raw).slice(1, -1))).toHaveLength(selected ? 2 : 1);
+    expect(input).not.toContain("Delegatus role memory");
+  } finally { await f.stop(); }
+}, 60_000 + STARTUP_ALLOWANCE_MS);

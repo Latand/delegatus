@@ -103,6 +103,7 @@ import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { roleMemoryDeferralReason, RoleMemoryChanged, RoleMemoryPreparationDeferred, withCurrentRoleMemory, withoutStoredLessonsAsync } from "@/lib/memory/privacy";
 import { AttemptTempStore, type AttemptTempOwner } from "./attemptTempRetention";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
+import { roleMemoryEnabled } from "@/lib/memory/settings";
 import { roleMemoryRevisionToken, ROLE_MEMORY_CHANGED_MESSAGE } from "@/lib/memory/roleStore";
 import { cleanerAttemptMayStart } from "@/lib/cleaner/store";
 
@@ -2772,6 +2773,7 @@ export async function claudeStructuredHostOptions(
   validateTelegramGrant?: TelegramGrantCheck,
   agentRole?: string | null,
   onMemoryPrepared?: (receipt: MemoryDeliveryReceipt) => void,
+  resume = false,
 ) {
   const profile = input.spec.launchProfile ?? {} as LaunchProfile;
   const launchPaths = claudeHostLaunchPaths(input.account);
@@ -2784,7 +2786,7 @@ export async function claudeStructuredHostOptions(
     operatorDecisionForms: operatorDecisionFormsRequired(agentRole, input.spec.transcript),
     startContext: profile.startContext,
     cleanMemory: profile.cleanMemory === true,
-    appendSystemPrompt: await learnedRulesForLaunchProfile(profile, input.receipt && input.registry ? { engine: "claude", ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.account.claudeProvider) } : undefined, onMemoryPrepared),
+    appendSystemPrompt: await learnedRulesForLaunchProfile(profile, input.receipt && input.registry ? { engine: "claude", resume, ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.account.claudeProvider) } : undefined, onMemoryPrepared),
     mcpServers: profile.mcpServers,
     validateTelegramGrant,
     ...(profile.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
@@ -2875,6 +2877,7 @@ export async function defaultStartHost(
   if (mcpInitializeDeadline !== undefined) env[MCP_INITIALIZE_DEADLINE_ENV] = String(mcpInitializeDeadline);
   if (input.engine === "codex") {
     const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.account.home, profile.allowSubagents, profile.cleanMemory === true);
+    let hasLearnedRules = false;
     const options: CodexAppServerHostOptions = {
       cwd: input.spec.cwd,
       codexHome: input.account.home,
@@ -2890,7 +2893,8 @@ export async function defaultStartHost(
       nativeMemoryEnabled,
       ...(profile.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
       omitSkillsInstructions: profile.omitSkillsInstructions === true || sessionOriginFor(input.receipt) === "delegated",
-      developerInstructions: await learnedRulesForLaunchProfile(profile, { engine: "codex", ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env, nativeMemoryEnabled }, onMemoryPrepared),
+      developerInstructions: await learnedRulesForLaunchProfile(profile, { engine: "codex", resume: !!resumeSessionId, ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env, nativeMemoryEnabled },
+        (receipt, hasBlock) => { hasLearnedRules = hasBlock; onMemoryPrepared?.(receipt); }),
       mcpServers: profile.mcpServers,
       validateTelegramGrant,
       /* Plugin grant from the durable profile (issue #687): present only for
@@ -2902,7 +2906,10 @@ export async function defaultStartHost(
       initialEventCursor,
       env,
       ...engineProcess.codex,
-      assertCurrent: () => assertMemoryPreparedStartCurrent(input),
+      assertCurrent: () => {
+        assertMemoryPreparedStartCurrent(input);
+        if (hasLearnedRules && !roleMemoryEnabled()) throw Error("Role memory was disabled during Codex startup. Retry the launch.");
+      },
       ...(memoryCell ? { memoryCell } : {}),
     };
     try {
@@ -2918,7 +2925,7 @@ export async function defaultStartHost(
   }
   const form = structuredClaudeLaunchForm(input);
   const options = {
-    ...await claudeStructuredHostOptions(input, { env, host: access.host }, initialEventCursor, validateTelegramGrant, input.receipt.agentRole, onMemoryPrepared),
+    ...await claudeStructuredHostOptions(input, { env, host: access.host }, initialEventCursor, validateTelegramGrant, input.receipt.agentRole, onMemoryPrepared, form.kind === "resume"),
     ...engineProcess.claude,
     assertCurrent: () => assertMemoryPreparedStartCurrent(input),
     ...(memoryCell ? { memoryCell } : {}),

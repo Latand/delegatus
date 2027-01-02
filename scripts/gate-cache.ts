@@ -217,6 +217,9 @@ export function hostEpoch(env: Partial<NodeJS.ProcessEnv>): string {
   return randomUUID();
 }
 
+// The same native executable can be checked after each file in a comparison.
+const fixtureDigest = createFileHasher(true);
+
 /** Key everything that reaches a check from `env`, which is either a
  * checkEnvironment result or a test comparison's own inherited environment:
  * values for inputs, presence for a commit identity, the host epoch for the
@@ -241,6 +244,18 @@ export function environmentFingerprint(source: Partial<NodeJS.ProcessEnv>, diges
     try { return file ? digestFile(file) : "default"; }
     catch { return randomUUID(); } // Unreadable explicit configuration cannot certify reuse.
   });
+  // The comparator consumes this private selector for the two native suites.
+  // Both checkpoint and baseline identities must follow the selected program.
+  const fixture = env.LLV_GATE_INJECTION_CODEX;
+  if (fixture) {
+    try {
+      const file = realpathSync(fixture);
+      const stat = statSync(file, { bigint: true });
+      configuration.push(fingerprint([fixture, file, Number(stat.mode), fixtureDigest(file, stat)]));
+    } catch (error) {
+      configuration.push((error as NodeJS.ErrnoException).code === "ENOENT" ? fingerprint([fixture, "missing"]) : randomUUID());
+    }
+  }
   return fingerprint([inputs, identity, configuration, hostEpoch(env)]);
 }
 

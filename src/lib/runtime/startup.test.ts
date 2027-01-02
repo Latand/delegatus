@@ -131,7 +131,7 @@ test.each(["full", "restricted"] as const)(`startup replays durable Codex sandbo
   }
 });
 
-test.each([false, true])("startup socket adoption preserves skills policy (delegated=%s)", async (delegated) => {
+test.each([false, true])("startup socket adoption skips learned rules and preserves skills policy (delegated=%s)", async (delegated) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-skills-"));
   const socket = path.join(directory, "rpc.sock");
   const server = net.createServer(connection => connection.end());
@@ -139,8 +139,16 @@ test.each([false, true])("startup socket adoption preserves skills policy (deleg
   fs.chmodSync(directory, 0o700); fs.chmodSync(socket, 0o600);
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const key = { engine: "codex" as const, sessionId: "skills-socket" };
+  const project = "socket-" + String(delegated);
+  const { leaveSeatLessons } = await import("@/lib/memory/roleStore");
+  const rule = "Verify retained work before continuing.";
+  leaveSeatLessons({
+    source: { origin: "seat", project, roleId: "orchestrator", fixRound: false, conversationId: "conversation_socket" },
+    lessons: [{ scope: "role", rule, why: "A previous connection was interrupted." }],
+    now: "2026-10-16T00:00:00.000Z",
+  });
   registry.upsert({ key, artifactPath: path.join(directory, "rollout.jsonl"), cwd: directory, accountId: null,
-    launchProfile: emptyLaunchProfile({ cwd: directory, omitSkillsInstructions: delegated, mcpServers: ["viewer"], plugins: [] }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, learnedRules: { project, roleId: "orchestrator" }, omitSkillsInstructions: delegated, mcpServers: ["viewer"], plugins: [] }),
     status: "idle", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null,
     structuredHost: { kind: "codex-app-server", endpoint: `codex-unix:${socket}`, process: captureProcessIdentity(process.pid)!,
       eventCursor: 0, protocolVersion: "fixture", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
@@ -152,6 +160,7 @@ test.each([false, true])("startup socket adoption preserves skills policy (deleg
       adopt: async (store, optionsFor) => {
         const options = await optionsFor(store.readOnlySnapshot().entries["codex:skills-socket"]!);
         expect(options.omitSkillsInstructions).toBe(delegated);
+        expect(options.developerInstructions).toBeUndefined();
         expect(options.mcpServers).toEqual(["viewer"]);
         expect(options.plugins).toEqual([]);
         observed = true;
@@ -167,7 +176,7 @@ test.each([false, true])("startup socket adoption preserves skills policy (deleg
   }
 });
 
-test.each(["codex", "claude"] as const)("legacy %s seat profiles receive the current orchestrator rules on boot", async (engine) => {
+test.each(["codex", "claude"] as const)("legacy %s seat profiles preserve orders and follow the engine resume policy", async (engine) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), `llv-startup-seat-memory-${engine}-`));
   const previousState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(directory, "state");
@@ -218,10 +227,12 @@ test.each(["codex", "claude"] as const)("legacy %s seat profiles receive the cur
     else process.env.LLV_STATE_DIR = previousState;
     fs.rmSync(directory, { recursive: true, force: true });
   }
-  expect(instructions).toContain(rule);
+  expect(instructions).toContain("Orders in force");
+  if (engine === "claude") expect(instructions).toContain(rule);
+  else expect(instructions).not.toContain(rule);
 });
 
-test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the rule from its new instructions", async engine => {
+test.each(["codex", "claude"] as const)("a replacement %s boot host earns no rule credit", async engine => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-legatus-"));
   const savedState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(directory, "state");
@@ -251,8 +262,13 @@ test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the
   });
   const opened: string[] = [];
   const open = async (text: string | undefined) => {
-    expect(text).toContain(instruction);
-    expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ conversationId: conversation.id, confirmed: false });
+    if (engine === "codex") {
+      expect(text ?? "").not.toContain(instruction);
+      expect(memoryDeliveries()).toEqual([]);
+    } else {
+      expect(text).toContain(instruction);
+      expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ conversationId: conversation.id, confirmed: false });
+    }
     expect(() => legatusDecisionRule(project, conversation.id, left.id)).toThrow("received or opened");
     opened.push(left.id);
     return host as never;
@@ -273,7 +289,9 @@ test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the
     });
     expect(adopted.map(item => item.key)).toEqual([key]);
     expect(opened).toEqual([left.id]);
-    expect(legatusDecisionRule(project, conversation.id, left.id)?.ruleId).toBe(left.id);
+    if (engine === "codex") expect(memoryDeliveries()).toEqual([]);
+    else expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ confirmed: false, pendingObservation: "claude-input" });
+    expect(() => legatusDecisionRule(project, conversation.id, left.id)).toThrow("received or opened");
   } finally {
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close(); registry.close();
@@ -599,7 +617,7 @@ test.each([
   const codexCleanup = (codexOptions as { releaseCleanup?: () => void }).releaseCleanup;
   const claudeCleanup = (claudeOptions as { releaseCleanup?: () => void }).releaseCleanup;
   expect((codexOptions as { serviceTier?: string }).serviceTier).toBe(expectedTier);
-  expect((codexOptions as { developerInstructions?: string }).developerInstructions).toContain(rule);
+  expect((codexOptions as { developerInstructions?: string }).developerInstructions).toBeUndefined();
   expect((claudeOptions as { appendSystemPrompt?: string }).appendSystemPrompt).toContain(rule);
   expect(codexOptions).toMatchObject({
     cwd: "/repo",

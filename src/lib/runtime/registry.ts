@@ -1654,7 +1654,7 @@ export function codexBootAdoptionRetired(entry: AgentRegistryEntry): boolean {
 /** Boot seam: resume selected durable Codex rows when structured hosting is enabled. */
 export async function adoptCodexRegistryHosts(
   registry: AgentRegistry,
-  optionsFor: (entry: AgentRegistryEntry) => AdoptionOptions<CodexAppServerHostOptions> | Promise<AdoptionOptions<CodexAppServerHostOptions>>,
+  optionsFor: (entry: AgentRegistryEntry) => CodexAppServerHostOptions | Promise<CodexAppServerHostOptions>,
   env: NodeJS.ProcessEnv = process.env,
   shouldAdopt: StructuredHostAdoptionFilter = () => true,
   processed?: StructuredHostAdoptionProgress,
@@ -1749,7 +1749,7 @@ export async function adoptCodexRegistryHosts(
           const memberCurrent = memberAdoptionGuard(registry, claimed);
           memberCurrent?.();
           const retainedProtocolVersion = claimed.structuredHost.protocolVersion;
-          const { memoryDelivery, ...preparedOptions } = await optionsFor(claimed);
+          const preparedOptions = await optionsFor(claimed);
           const options = {
             ...preparedOptions,
             initialEventCursor: claimed.structuredHost.eventCursor,
@@ -1776,10 +1776,6 @@ export async function adoptCodexRegistryHosts(
           memberCurrent?.();
           const binding = await bindCodexHostPersistence(registry, entry.key, host, claimed.claimOwner!, claimed.claimEpoch,
             "unhosted", { onCheckpoint: custody?.checkpoint });
-          if (!socketOwner) {
-            try { await confirmMemoryDelivery(memoryDelivery); }
-            catch (error) { await host.release(); await binding(); throw error; }
-          }
           const item = { key: entry.key, host, custody: binding.custody };
           adopted.push(item);
           dependencies.onAdopted?.(item);
