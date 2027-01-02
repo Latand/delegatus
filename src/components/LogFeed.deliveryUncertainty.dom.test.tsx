@@ -486,15 +486,15 @@ test.each([captured.text, "", undefined].flatMap(text => ["delivered", "discarde
     expect(calls).toEqual([]);
     expect(lookups).toHaveLength(5);
     if (text) {
-      /* And the transcript's own record of the message belongs to the
-         submission that owns it — by watermark, in submission order — even
-         when that submission's acknowledgement was lost (round-4 P1). Exactly
-         one of the two identical texts is answered for: identical text alone
-         never merges two submissions, and the one that is answered for keeps
-         its payload and its own local record of an unknown fate. */
+      // Matching words cannot decide which of two operations wrote the record.
+      const visible = () => visibleOutbox(readOutbox(file.conversationId!), new Map([[text, 1]]), Date.parse(original.at))
+        .map(entry => entry.id);
       await settle(() => publishTranscriptEchoes(file.conversationId!, [{ id: "independent-native-echo", text }]));
-      const visible = visibleOutbox(readOutbox(file.conversationId!), new Map([[text, 1]]), Date.now()).map(entry => entry.id);
-      expect(visible).not.toContain(original.idempotencyKey);
+      expect(visible()).toContain(original.idempotencyKey);
+      await settle(() => publishTranscriptEchoes(file.conversationId!, [
+        { id: "independent-native-echo", text, submissionId: original.idempotencyKey },
+      ]));
+      expect(visible()).not.toContain(original.idempotencyKey);
       expect(readOutbox(file.conversationId!).find(entry => entry.id === original.idempotencyKey)).toMatchObject({ text });
       expect(readOutbox(file.conversationId!).find(entry => entry.id === sibling.idempotencyKey)?.retiredEchoId).toBeUndefined();
     }
@@ -622,7 +622,7 @@ test.each([
     expect(readOutbox(file.conversationId!)[0]?.deliveryUncertain).toBeUndefined();
     if (expected === "delivered") {
       expect(readOutbox(file.conversationId!)[0]?.settledAt).toBe(Date.parse(captured.at));
-      expect(Boolean(mounted.host.querySelector("[data-outbox-entry]"))).toBe(false);
+      expect(mounted.host.querySelectorAll('[data-outbox-entry][data-outbox-state="delivered"]')).toHaveLength(1);
     } else if (resend === "safe") {
       await openRowEvidence(mounted.host);
       expect(Boolean(mounted.host.querySelector(status === "rejected" ? "[data-outbox-retry]" : "[data-outbox-operation-retry]"))).toBe(true);
@@ -660,7 +660,7 @@ test("real runtime bus ingestion refuses an older receipt after authoritative de
     expect(readOutbox(file.conversationId!)[0]?.state).toBe("delivered");
     await ingest(3, { ...captured, status: "queued", revision: 4 });
     expect(bus.getState().store.operations[captured.operationId]?.status).toBe("delivered");
-    expect(Boolean(mounted.host.querySelector("[data-outbox-entry]"))).toBe(false);
+    expect(mounted.host.querySelectorAll('[data-outbox-entry][data-outbox-state="delivered"]')).toHaveLength(1);
   } finally { bus.stop(); await act(async () => mounted.root.unmount()); }
 });
 
@@ -1296,7 +1296,7 @@ const pasteImage = async (host: HTMLElement, tag: string) => {
   expect(await settleUntil(() => !host.querySelector('[data-testid="attachment-tile"]:not([data-status="ready"])'))).toBe(true);
 };
 
-test("issue 1538: delivered history compacts first; an unknown original survives the boundary, remount and recovery, then admission closes", async () => {
+test("issue 1538: confirmed messages await their records while unknown sends keep their own capacity across remount and recovery", async () => {
   const sends: SendBody[] = [];
   const calls: { url: string; method?: string }[] = [];
   const journaled = () => runtimeReceiptForSend({ operationId: captured.operationId, clientMessageId: sends[5]!.idempotencyKey,
@@ -1318,7 +1318,7 @@ test("issue 1538: delivered history compacts first; an unknown original survives
     const original = sends[5]!.idempotencyKey;
     const originalEntry = () => queue().find((entry) => entry.id === original);
     expect(originalEntry()).toMatchObject({ deliveryUncertain: true, state: "delivering" });
-    // 26 later rows fill the queue to 32; each of the next 5 evicts one delivered row, oldest first, never the original.
+    // Five confirmed messages await their records. Thirty-two unresolved sends still fit.
     for (let index = 0; index < 26; index += 1) await submit(index % 2 ? captured.text! : `later message ${index}`);
     expect(queue()).toHaveLength(32);
     /* The oldest rows are exactly the submissions that reached the wire. The
@@ -1329,11 +1329,11 @@ test("issue 1538: delivered history compacts first; an unknown original survives
     for (let index = 0; index < 5; index += 1) {
       await submit(`boundary message ${index}`);
       expect(mounted.host.querySelector("textarea")?.value).toBe("");
-      expect(queue()).toHaveLength(32);
-      expect(queue().some((entry) => entry.id === sends[index]!.idempotencyKey)).toBe(false);
+      expect(queue()).toHaveLength(33 + index);
+      expect(queue()[index]).toMatchObject({ id: sends[index]!.idempotencyKey, state: "delivered" });
       expect(queue().some((entry) => entry.id === sends[index + 1]!.idempotencyKey)).toBe(true);
     }
-    expect(queue()[0]?.id).toBe(original);
+    expect(queue()[5]?.id).toBe(original);
     /* One row behind the unknown original is on the wire (held), so 30 wait
         rather than 31. Capacity itself is unchanged. */
     expect(queue().filter((entry) => entry.state === "queued")).toHaveLength(30);
@@ -1345,7 +1345,7 @@ test("issue 1538: delivered history compacts first; an unknown original survives
     await submit("one past capacity");
     expect(mounted.host.querySelector("textarea")?.value).toBe("one past capacity");
     expect(mounted.host.querySelector('[data-testid="composer-status"]')?.textContent).toBe(translate("en", "composer.outboxFull"));
-    expect(queue()).toHaveLength(32);
+    expect(queue()).toHaveLength(37);
     expect(queue().some((entry) => entry.text === "one past capacity")).toBe(false);
     const ids = queue().map((entry) => entry.id);
 
@@ -1375,9 +1375,9 @@ test("issue 1538: delivered history compacts first; an unknown original survives
     expect(originalEntry()?.deliveryReceipt?.operationId).toBe(captured.operationId);
     await submit("admitted after the unknown settled");
     expect(mounted.host.querySelector("textarea")?.value).toBe("");
-    expect(queue()).toHaveLength(32);
+    expect(queue()).toHaveLength(38);
     expect(queue().at(-1)?.text).toBe("admitted after the unknown settled");
-    expect(originalEntry()).toBeUndefined();
+    expect(originalEntry()?.state).toBe("delivered");
   } finally { await act(async () => mounted.root.unmount()); }
 });
 
