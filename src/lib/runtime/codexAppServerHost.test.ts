@@ -7408,6 +7408,23 @@ test("releasing the host hangs up a live call so the account's slot is freed", a
   expect(server.requests.some((request) => request.method === "thread/realtime/stop")).toBe(true);
 });
 
+test("a Codex hangup cannot authorize release after delivery custody changes", async () => {
+  const server = new FakeAppServer("voice-thread");
+  const host = await CodexAppServerHost.start({
+    cwd: "/repo", eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server),
+    ...ownedFakeProcess, signalProcess: (_pid, signal) => server.kill(signal),
+  });
+  try {
+    await host.startRealtimeWebRtc("v=0\r\noffer");
+    await expect(host.releaseIfOwned({ pid: server.pid, startIdentity: "4242:owned" }, async () =>
+      server.requests.some(request => request.method === "thread/realtime/stop")
+        ? { status: 409, error: "delivery assigned" } : null)).rejects.toThrow("delivery assigned");
+    expect(server.signals).toEqual([]);
+    expect(server.stdin.writableEnded).toBe(false);
+  } finally { await host.release(); }
+  expect(server.signals).toContain("SIGTERM");
+});
+
 test("a host with no live call releases without a stray hangup", async () => {
   const server = new FakeAppServer("voice-thread");
   const host = await CodexAppServerHost.start({

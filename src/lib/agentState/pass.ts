@@ -6,7 +6,7 @@ export type SlowestStep = { name: string; durationMs: number };
 export class ReconciliationPass {
   private readonly start: number;
   slowestStep?: SlowestStep;
-  private publicationUnavailable = false;
+  publicationFailure: string | null = null;
 
   constructor(readonly clock: () => number, readonly subjectMs = 5000) {
     this.start = clock();
@@ -17,7 +17,7 @@ export class ReconciliationPass {
   // Include checkpoint admission in the same overrun allowance as the
   // final subject. Writer admission uses wall time, elapsed work does not.
   get writeDeadlineAt() {
-    return Date.now() + Math.max(250, Math.min(this.subjectMs, 30_000 + this.subjectMs - (this.clock() - this.start)));
+    return Date.now() + Math.max(0, Math.min(this.subjectMs, 30_000 + this.subjectMs - (this.clock() - this.start)));
   }
 
   note(name: string, since = this.start) {
@@ -25,7 +25,7 @@ export class ReconciliationPass {
     if (!this.slowestStep || durationMs > this.slowestStep.durationMs) this.slowestStep = { name, durationMs };
   }
 
-  async run<T>(name: string, operation: (step: SubjectStep) => Promise<T>): Promise<T> {
+  async run<T>(key: string, name: string, operation: (step: SubjectStep) => Promise<T>): Promise<T> {
     const controller = new AbortController();
     let since = this.clock();
     const deadline = since + this.subjectMs;
@@ -38,7 +38,7 @@ export class ReconciliationPass {
     const step: SubjectStep = {
       signal: controller.signal, mark,
       current: () => !controller.signal.aborted && this.clock() < deadline,
-      canPublish: () => !this.publicationUnavailable,
+      canPublish: () => this.publicationFailure === null,
     };
     const timeout = Promise.withResolvers<never>();
     const timer = setTimeout(() => {
@@ -54,7 +54,7 @@ export class ReconciliationPass {
       // refusal or missing session is local to this one projection.
       if (["session-read", "session-append", "files-revision", "publish"].includes(name)
         && (controller.signal.aborted || isRuntimeHostTransportFailure(error))) {
-        this.publicationUnavailable = true;
+        this.publicationFailure = key;
       }
       throw error;
     } finally {

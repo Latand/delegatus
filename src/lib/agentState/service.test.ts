@@ -779,7 +779,8 @@ test("a publisher that never answers loses authority and releases the next pass"
   const f = fixture();
   const reply = Promise.withResolvers<boolean>();
   let guard: (() => boolean) | undefined;
-  f.service.ports.subjectMs = 100;
+  f.service.ports.subjectMs = 250;
+  f.service.ports.monotonic = () => guard ? 250 : 0;
   f.service.ports.publish = async (_row, current) => { guard = current; return reply.promise; };
   const pass = f.service.request();
   expect(f.service.request()).toBe(pass);
@@ -797,8 +798,10 @@ test("a publisher that never answers loses authority and releases the next pass"
 
 test("a stalled background check cannot write after the subject deadline", async () => {
   const reply = Promise.withResolvers<VerifiedBackgroundWork>();
-  const f = fixture("claude", () => reply.promise);
-  f.service.ports.subjectMs = 100;
+  let elapsed = 0;
+  const f = fixture("claude", () => { elapsed = 250; return reply.promise; });
+  f.service.ports.subjectMs = 250;
+  f.service.ports.monotonic = () => elapsed;
   await f.service.request();
   expect(readAgentStateMetrics(f.registry)).toMatchObject({ subjectsDeferred: 1, slowestStep: { name: "background" } });
   reply.resolve({ state: "read", names: [] });
@@ -840,3 +843,94 @@ test.each(["finished", "working", "held", "reopened", "unseen"] as const)(
       if (kind === "held") expect(report.refused[0]?.clause).toBe("handoff-queue-drained");
     } finally { stopAgentStateService(); setAgentRegistryForTests(null); }
   });
+
+test("a recovery sync outliving the pass frees admission and replay proves the same end", async () => {
+  const f = fixture("claude");
+  const key = f.entry().key;
+  const turnId = f.entry().structuredHost!.activeTurnRef!;
+  const events = new FileRuntimeEventStore(path.join(f.root, "structured-host-events"));
+  events.append(key.sessionId, { kind: "turn-started", seq: 1, turnId });
+  await events.pendingSync(key.sessionId);
+  const journal = new RuntimeJournal(path.join(f.root, "runtime.sqlite"), { structuredHosts: true, now: () => FIXTURE_NOW + 3000 });
+  journal.append({ scope: { type: "session", id: FIXTURE_CONVERSATION }, kind: "session-status",
+    payload: { sessionKey: key, host: "unhosted", turn: "running", activeTurnId: turnId } });
+  let reads = 0;
+  f.service.ports.runtimeClient = () => ({
+    readSession: async identity => { reads++; return journal.readSession(identity); },
+    producerCursor: async (kind, prefix) => journal.producerCursor(kind, prefix),
+    appendSessionFenced: async input => journal.append(input),
+  });
+  let elapsed = 0;
+  f.service.ports.monotonic = () => elapsed;
+  const inode = fs.statSync(events.ledgerPath(key.sessionId)).ino;
+  let finish: (() => void) | undefined;
+  const realSync = fs.fsync.bind(fs);
+  const hold = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
+    if (fs.fstatSync(fd).ino !== inode) return realSync(fd, done);
+    // The append schedules fsync synchronously. Advance only after recovery
+    // has reached the await, so the real timer must release the pass.
+    setImmediate(() => { elapsed = 500; });
+    finish = () => done(null);
+  }) as typeof fs.fsync);
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    f.service.ports.subjectMs = 500;
+    await f.service.request();
+    expect(errors).toHaveBeenCalledWith("[agent state] subject deferred", expect.objectContaining({ message: "agent state deadline during recover-turn" }));
+    expect(readAgentStateMetrics(f.registry).slowestStep).toEqual({ name: "recover-turn", durationMs: 500 });
+    expect(finish).toBeDefined();
+    await expect(f.registry.withOperationLock(key, captureProcessIdentity(process.pid), async () => true, { waitMs: 0 })).resolves.toBe(true);
+    hold.mockRestore();
+    finish!();
+    finish = undefined;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(reads).toBe(0);
+    expect(f.entry().structuredHost!.activeTurnRef).toBe(turnId);
+    await f.service.request();
+    expect(f.entry().structuredHost!.activeTurnRef).toBeNull();
+    expect(events.load(key.sessionId).map(event => event.kind)).toEqual(["turn-started", "turn-ended"]);
+    expect(journal.replay(0).events.filter(event => event.kind === "turn-ended")).toHaveLength(1);
+  } finally { errors.mockRestore(); hold.mockRestore(); finish?.(); journal.close(); }
+});
+
+test.each([0, 4999])("final checkpoint shares the pass budget and records admission (%i ms per subject)", async cost => {
+  const f = fixture();
+  await f.registry.deliveryWriteOrBusy({ label: "fixture.peers" }, () => f.registry.agentStateWrite(file => {
+    for (const id of "abcdefg") {
+      const entry = JSON.parse(JSON.stringify(file.entries[`codex:${FIXTURE_SESSION}`]));
+      entry.key.sessionId = id;
+      file.entries[`codex:${id}`] = entry;
+      const conversation = JSON.parse(JSON.stringify(file.conversations[FIXTURE_CONVERSATION]));
+      conversation.id = `conversation_${id}`;
+      conversation.generations[0].id = id;
+      file.conversations[conversation.id] = conversation;
+    }
+  }));
+  let elapsed = 0;
+  const visited: string[] = [];
+  f.service.ports.monotonic = () => elapsed;
+  f.service.ports.publish = async row => { visited.push(row.entryKey); elapsed += cost; return true; };
+  const write = f.registry.deliveryWriteOrBusy.bind(f.registry);
+  f.registry.deliveryWriteOrBusy = (options, operation) => {
+    if (options.label === "agent-state.cycle") {
+      const remaining = options.waitDeadlineAt! - Date.now();
+      elapsed += Math.min(cost ? 245 : 1250, Math.max(0, remaining - 2));
+      return write({ label: options.label }, operation);
+    }
+    return write(options, operation);
+  };
+  await f.service.request();
+  const metrics = readAgentStateMetrics(f.registry);
+  expect(elapsed).toBeLessThanOrEqual(35_000);
+  if (cost) {
+    expect(visited).toHaveLength(7);
+    expect(metrics.afterKey).toBe(visited[6]!);
+    await f.service.request();
+    expect(new Set(visited).size).toBe(8);
+    expect(readAgentStateMetrics(f.registry).afterKey).toBeNull();
+  } else {
+    const slowestStep = { name: "checkpoint", durationMs: 1250 };
+    expect(metrics.slowestStep).toEqual(slowestStep);
+    expect(readAgentStatePage(f.registry, "agentStateMetrics", "series:").rows).toMatchObject([{ slowestStep }]);
+  }
+});

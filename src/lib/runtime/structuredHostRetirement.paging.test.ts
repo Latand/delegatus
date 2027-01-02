@@ -449,3 +449,9 @@ for (const [scenario, reason] of [
       label: expect.stringContaining("delegatus-agent-fixture-1.scope 5 tasks, agent exited") },
   ]);
 });
+
+test("a measurement that expires every sweep cannot starve the next host across restart", async () => {
+  const directory = root();
+  expect(await sweep(directory, "stall")).toEqual({ terminated: [], attempted: [], expired: true });
+  expect(await sweep(directory, "stall")).toEqual({ terminated: [session(2)], attempted: [session(2)], expired: true });
+}, 30_000);

@@ -1920,6 +1920,7 @@ export async function runStructuredHostRetirementSweep(
       });
     };
     return terminateStructuredHostTree(ref, {
+      releaseSignal: signal,
       authorize: () => captureRefusal ?? authorize(),
       ...(preservePipelineWaiver ? { authorizeAsync: async () => { await refreshPipelineEvidence(); return null; } } : {}),
       stopOrigin: { path: "idle-retirement-sweep", operationId: `${startedAtMs}:${ref.sessionId}` },
@@ -2193,8 +2194,10 @@ export async function runStructuredHostRetirementSweep(
   const planned = retirementInputs({ ...sources, snapshot: () => file }, startedAtMs, candidates.map(entry => sessionKeyId(entry.key)));
   report.evaluated = candidates.length;
 
-  const qualified: Array<{ subject: StructuredHostRetirementSubject; transcriptSignature: string | null }> = [];
-  const goneCandidates: typeof candidates = [];
+  const attempts: Array<{ index: number } & (
+    { gone: typeof candidates[number] } | { subject: StructuredHostRetirementSubject; transcriptSignature: string | null }
+  )> = [];
+  let qualified = 0;
   let continuationCount = candidates.length;
   for (const [index, entry] of candidates.entries()) {
     const publication = publicationState();
@@ -2210,7 +2213,7 @@ export async function runStructuredHostRetirementSweep(
       // Gone identities reconcile before live-work clauses. This path never
       // enters runtime release, native release or a signal ladder; a scope
       // still loaded is stopped only when the full verdict passes for its row.
-      goneCandidates.push(entry);
+      attempts.push({ index, gone: entry });
       continue;
     }
     const subject = retirementSubject(entry, planned, readers);
@@ -2223,7 +2226,7 @@ export async function runStructuredHostRetirementSweep(
       refuse(report, subject, verdict, false, identity === "alive");
       continue;
     }
-    if (qualified.length >= batch) {
+    if (qualified >= batch) {
       report.deferred += 1;
       // These hosts qualified but were never admitted to an attempt. Keep the
       // checkpoint before the first one, even if the admitted batch all refuses.
@@ -2235,22 +2238,12 @@ export async function runStructuredHostRetirementSweep(
     let transcriptSignature: string | null = null;
     try { transcriptSignature = fileSignature(fs.statSync(entry.artifactPath!, { bigint: true })); }
     catch { /* The default authorizer refuses before capture or any effect. */ }
-    qualified.push({ subject, transcriptSignature });
+    qualified++;
+    attempts.push({ index, subject, transcriptSignature });
   }
 
-  const visited = new Set(candidates.slice(0, continuationCount).map(entry => sessionKeyId(entry.key)));
-  const unvisited = all.filter(entry => !visited.has(sessionKeyId(entry.key)));
-  const oldest = unvisited.reduce<typeof unvisited[number] | null>((oldest, entry) =>
-    oldest === null || entry.updatedAt < oldest.updatedAt ? entry : oldest, null);
-  const afterKey = continuationCount ? sessionKeyId(candidates[continuationCount - 1]!.key) : all.length ? beforeKey : null;
-  report.progress = { beforeKey, afterKey, wrapped: beforeKey !== null && (next < 0 || start + continuationCount > all.length),
-    candidates: all.length, unvisited: unvisited.length,
-    oldestUnvisited: oldest ? { key: sessionKeyId(oldest.key), updatedAt: oldest.updatedAt } : null };
-
-  // Persist the attempted-work boundary before the first admission/termination
-  // await. A failed write aborts visibly; restart resumes before deferred work.
-  (dependencies.writeCursor ?? writeRetirementCursor)(afterKey);
-
+  const persist = dependencies.writeCursor ?? writeRetirementCursor;
+  let attempted = 0;
   const reconcileGoneAndReport = async (entry: RegistryFile["entries"][string], conversationId: string | null,
     unflushed: StructuredHostUnflushedEvents | null, stoppedBySweep = false): Promise<boolean> => {
     const process = recordedScopeProcess(entry.structuredHost)!;
@@ -2270,18 +2263,23 @@ export async function runStructuredHostRetirementSweep(
     }
     return false;
   };
-  for (const entry of goneCandidates) {
-    const publication = publicationState();
-    if (publication !== "ready") { report.standDown = publication; break; }
-    const key = sessionKeyId(entry.key);
-    const subject = retirementSubject(entry, planned, readers);
-    await reconcileGoneAndReport(entry, planned.conversationsBySession.get(key)?.id ?? null, unflushedEvents(subject));
-  }
-
+  // Keep gone and live attempts in cursor order. A stalled await consumes
+  // its own turn, never the turns of peers still waiting in this batch.
   let parents: Map<number, number> | null = null;
-  for (const { subject: planning, transcriptSignature } of qualified) {
+  for (const attempt of attempts) {
+    if (attempt.index >= continuationCount) break;
     const publication = publicationState();
     if (publication !== "ready") { report.standDown = publication; break; }
+    attempted = attempt.index + 1;
+    persist(sessionKeyId(candidates[attempt.index]!.key));
+    if ("gone" in attempt) {
+      const entry = attempt.gone;
+      const key = sessionKeyId(entry.key);
+      const subject = retirementSubject(entry, planned, readers);
+      await reconcileGoneAndReport(entry, planned.conversationsBySession.get(key)?.id ?? null, unflushedEvents(subject));
+      continue;
+    }
+    const { subject: planning, transcriptSignature } = attempt;
     // Kernel PSS accounting may be slow. Do it off the event loop and re-prove
     // every live fact after the await, before handing any authority to a stop.
     parents ??= ppids();
@@ -2475,6 +2473,19 @@ export async function runStructuredHostRetirementSweep(
     /* The next candidate's tree is re-derived: this kill changed the table. */
     parents = null;
   }
+
+  signal?.throwIfAborted();
+  if (report.standDown) continuationCount = attempted;
+  const visited = new Set(candidates.slice(0, continuationCount).map(entry => sessionKeyId(entry.key)));
+  const unvisited = all.filter(entry => !visited.has(sessionKeyId(entry.key)));
+  const oldest = unvisited.reduce<typeof unvisited[number] | null>((oldest, entry) =>
+    oldest === null || entry.updatedAt < oldest.updatedAt ? entry : oldest, null);
+  const afterKey = continuationCount ? sessionKeyId(candidates[continuationCount - 1]!.key) : all.length ? beforeKey : null;
+  report.progress = { beforeKey, afterKey, wrapped: beforeKey !== null && (next < 0 || start + continuationCount > all.length),
+    candidates: all.length, unvisited: unvisited.length,
+    oldestUnvisited: oldest ? { key: sessionKeyId(oldest.key), updatedAt: oldest.updatedAt } : null };
+
+  if (!report.standDown && (!attempted || attempted < continuationCount)) persist(afterKey);
 
   if (client && publicationState() === "ready") {
     onStep?.("unregistered");

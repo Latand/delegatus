@@ -16,6 +16,24 @@ import {
   type StructuredMessageContent,
 } from "./structuredContent";
 
+/** An owned release can wait for a protocol reply or durable custody.
+ * Refusal must also stop the caller's process-group fallback. */
+export type ReleaseGuard = (() => Promise<{ status: 403 | 409 | 500; error: string } | null>) & {
+  signal?: AbortSignal;
+};
+export class StructuredReleaseRefusedError extends Error {}
+
+export async function authorizeRelease(guard: ReleaseGuard): Promise<void> {
+  try {
+    guard.signal?.throwIfAborted();
+    const denied = await guard();
+    if (denied) throw new Error(denied.error);
+    guard.signal?.throwIfAborted();
+  } catch (error) {
+    throw new StructuredReleaseRefusedError(error instanceof Error ? error.message : "host release authority unavailable");
+  }
+}
+
 /** A callback result that must survive control-executor retries. */
 export class StructuredAnswerError extends Error {
   constructor(message: string, readonly outcome: "uncertain" | "unavailable") { super(message); }

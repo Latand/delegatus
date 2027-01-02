@@ -1,3 +1,4 @@
+import { StructuredReleaseRefusedError } from "./engineHost";
 import { invalidateAgentState } from "@/lib/agentState/invalidation";
 import { projectAgentStateDisplay } from "@/lib/agentState/model";
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
@@ -430,6 +431,7 @@ export interface StructuredHostTerminationDependencies {
       follows. Returning a refusal ends the termination with nothing further
       sent. */
   authorize?(): { status: 403 | 409; error: string } | null;
+  releaseSignal?: AbortSignal;
   /** Durable authority, read before the synchronous signal/identity fences. */
   authorizeAsync?(): Promise<{ status: 403 | 409; error: string } | null>;
   sleep?(ms: number): Promise<void>;
@@ -909,6 +911,9 @@ async function terminateStructuredHostTreeFenced(
      still end it. Both are asked at the same points, and either refusal stops
      the ladder before the next signal. */
   const authorityRefusal = (): Extract<StructuredHostTerminationOutcome, { ok: false }> | null => {
+    if (dependencies.releaseSignal?.aborted) return {
+      ok: false, status: 409, error: "host release expired", remaining: survivors(), ...partialEvidence(),
+    };
     if (recordedOwnerHeld({ pid: ref.pid, startIdentity: ref.startIdentity, bootEpoch: ref.bootEpoch ?? null })) return {
       ok: false, status: 409, error: "recorded check still owns this native host", remaining: survivors(), ...partialEvidence(),
     };
@@ -934,7 +939,8 @@ async function terminateStructuredHostTreeFenced(
     if (key && rootAlive && (dependencies.retainedSurvivors?.length ?? 0) === 0) {
       try {
         if (await withHostStopOrigin(dependencies.stopOrigin ?? { path: "structured-host-kill", operationId: key.sessionId },
-          () => terminateOwned(key, expected, async () => await readAuthority() ?? authorityRefusal(), () => {
+          () => terminateOwned(key, expected, Object.assign(async () => await readAuthority() ?? authorityRefusal(),
+            { signal: dependencies.releaseSignal }), () => {
             stoppedVia = "runtime";
             markStarted();
           }))) {
@@ -942,6 +948,9 @@ async function terminateStructuredHostTreeFenced(
           markStarted();
         }
       } catch (error) {
+        if (error instanceof StructuredReleaseRefusedError) {
+          return { ok: false, status: 409, error: error.message, remaining: survivors(), ...partialEvidence() };
+        }
         /* A release that threw may have ended the host before it failed. */
         markStarted();
         runtimeFailure = true;

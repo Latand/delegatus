@@ -760,6 +760,27 @@ describe("AntigravityAcpHost", () => {
     expect(movedContent).toContain("\"session.shutdown\"");
   });
 
+  it("checks delivery custody after the close reply before ending stdin", async () => {
+    let delivery = false;
+    const fake = makeFakeAcpChild((message, api) => {
+      if (message.method === "session/close") delivery = true;
+      api.sendToHost({ jsonrpc: "2.0", id: message.id, result: message.method === "initialize"
+        ? { protocolVersion: 1 } : { sessionId: "close-custody" } });
+    });
+    const host = await AntigravityAcpHost.start({
+      cwd, antigravityHome, eventStore: new FileRuntimeEventStore(path.join(root, "events")),
+      allowAll: true, viewerMcpServer: null, spawnProcess: () => fake.child, shutdownGraceMs: 50,
+      processIdentity: () => "fixture-start", signalProcess: (_pid, signal) => { fake.child.kill(signal); },
+    });
+    try {
+      await expect(host.releaseIfOwned({ pid: fake.child.pid!, startIdentity: "fixture-start" },
+        async () => delivery ? { status: 409, error: "delivery assigned" } : null)).rejects.toThrow("delivery assigned");
+      expect(fake.child.stdin.writableEnded).toBe(false);
+      expect(fake.signals).toEqual([]);
+    } finally { await host.release(); }
+    expect(fake.signals).toEqual(["SIGTERM"]);
+  });
+
   it("keeps dispatch, delivery, turn end and release behind their synced prefix across power loss", async () => {
     const sessionId = "power-cut";
     const store = new FileRuntimeEventStore(path.join(root, "events"));

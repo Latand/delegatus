@@ -240,7 +240,7 @@ for (const mode of ["off", "sqlite"] as const) {
       const rows = mode === "off" ? jsonMetrics(f.filename)
         : Object.fromEntries(Object.entries(sqliteMetrics(f.sqliteFilename)).map(([key, value]) => [key, JSON.parse(value)]));
       const series = `series:${String(Math.floor((FIXTURE_NOW + 2000) / 60_000)).padStart(14, "0")}`;
-      expect(Object.keys(rows).sort()).toEqual(["current", "journalMaintenance", "maintenance", "scanProgress", series]);
+      expect(Object.keys(rows).sort()).toEqual(["current", "journalMaintenance", "latency", `latency:${series}`, "maintenance", "scanProgress", series]);
       for (const row of Object.values(rows)) {
         expect(row).toMatchObject({ stuckByEngine: { codex: 2, claude: 0, copilot: 0 }, at: FIXTURE_NOW + 2000 });
         expect(validAgentStateMetricsBeforeAntigravity(row)).toBe(true);
@@ -283,7 +283,7 @@ for (const mode of ["off", "sqlite", "dual-write"] as const) {
     for (const rows of stored()) {
       for (const [key, row] of Object.entries(history)) expect(rows[key]).toBe(JSON.stringify(row));
       const updated = Object.entries(rows).filter(([key]) => !Object.hasOwn(history, key));
-      expect(updated).toHaveLength(5);
+      expect(updated).toHaveLength(7);
       for (const [, raw] of updated) expect(validAgentStateMetricsBeforeAntigravity(JSON.parse(raw))).toBe(true);
     }
   });

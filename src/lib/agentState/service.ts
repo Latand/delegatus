@@ -24,6 +24,12 @@ import { acknowledgeAgentProjection, artifactRevision, commitAgentObservation, c
   readAgentProjection, readAgentStateMetrics, recordPassTiming, readAgentStatesPage, subjectId, copyAgentStateRow, recordAgentProcessEnded, pruneTerminalAgentProjection } from "./store";
 
 const digest = (v: unknown) => crypto.createHash("sha256").update(JSON.stringify(v)).digest("hex");
+// Metrics accept 128 characters. An engine prefix plus a maximum-length
+// Antigravity session id can exceed that even though each part is valid.
+function scanKey(entry: AgentRegistryEntry): string {
+  const key = sessionKeyId(entry.key);
+  return key.length <= 128 ? key : "~" + digest(key);
+}
 export const AGENT_STATE_INTERVAL_MS = AGENT_STATE_POLICY.reconcileMs;
 type Memory = { terminalPending?: boolean; activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; attentionUnverified?: boolean };
 export interface AgentStatePorts {
@@ -214,7 +220,7 @@ export class AgentStateService {
 
   private async observe(entry: AgentRegistryEntry, allowed: () => boolean, pass: ReconciliationPass, changed = false) {
     try {
-      return await pass.run("registry", async step => {
+      return await pass.run(scanKey(entry), "registry", async step => {
         const current = () => allowed() && step.current();
         if (!changed && entry.structuredHost?.activeTurnRef === null) {
           const settled = this.settled(entry);
@@ -238,12 +244,17 @@ export class AgentStateService {
     const { registry, now } = this.ports;
     const pass = this.newPass();
     const cursor = readAgentStateMetrics(registry).afterKey;
-    // Use the same binary order for sorting and seeking past a deleted key.
+    // After an outage, give the next session the first transport probe.
+    // Freeze the rotation for a partial census, even if another probe fails.
+    const pivot = registry.agentStateRead(file =>
+      file.agentStateMetrics[cursor === null ? "publication" : "scanPivot"]?.afterKey ?? null);
+    const compare = (a: string, b: string) =>
+      (pivot === null ? 0 : Number(a <= pivot) - Number(b <= pivot)) || (a < b ? -1 : a > b ? 1 : 0);
     const entries = registry.agentStateProcessEntries()
-      .map(entry => ({ entry, key: sessionKeyId(entry.key) }))
-      .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+      .map(entry => ({ entry, key: scanKey(entry) }))
+      .sort((a, b) => compare(a.key, b.key));
     if (entries.length) pass.note("discovery");
-    const start = cursor === null ? 0 : entries.findIndex(row => row.key > cursor);
+    const start = cursor === null ? 0 : entries.findIndex(row => compare(row.key, cursor) > 0);
     let next = start < 0 ? entries.length : start;
     let failures = cursor === null ? 0 : registry.agentStateRead(file => file.agentStateMetrics.scanProgress?.subjectsDeferred ?? 1);
     const checkpoint = (file: RegistryFile, readMetrics: () => AgentStateMetrics) => {
@@ -252,6 +263,9 @@ export class AgentStateService {
       metrics.subjectsDeferred = entries.length - next + failures;
       file.agentStateMetrics.current = metrics;
       file.agentStateMetrics.scanProgress = { ...metrics, subjectsDeferred: failures };
+      if (pass.publicationFailure) file.agentStateMetrics.publication = { ...metrics, afterKey: pass.publicationFailure };
+      if (pivot && next < entries.length) file.agentStateMetrics.scanPivot = { ...metrics, afterKey: pivot };
+      else if (pivot && file.agentStateMetrics.scanPivot) delete file.agentStateMetrics.scanPivot;
       return metrics;
     };
     while (next < entries.length && allowed() && (next === start || !pass.expired)) {
@@ -294,6 +308,7 @@ export class AgentStateService {
     if (!allowed()) return;
     if (!pass.expired && maintenance.length < 32) maintenanceCursor = null;
     const complete = next === entries.length;
+    const checkpointStarted = pass.clock();
     await registry.deliveryWriteOrBusy({ label: "agent-state.cycle", waitDeadlineAt: pass.writeDeadlineAt }, () => {
       if (!allowed()) return;
       registry.agentStateWrite((file, readMetrics) => {
@@ -305,7 +320,6 @@ export class AgentStateService {
         file.agentStateMetrics.maintenance = { ...metrics, afterKey: maintenanceCursor };
         const sampleKey = `series:${String(Math.floor(now() / 60_000)).padStart(14, "0")}`;
         file.agentStateMetrics[sampleKey] = { ...metrics };
-        recordPassTiming(file, sampleKey, metrics, pass.slowestStep);
         // Prune a bounded page per cycle. Totals outlive journal/series rows.
         const journalPage = registryCollectionPage(file, "agentStateJournal", file.agentStateMetrics.journalMaintenance?.afterKey ?? "", 256);
         for (const key of journalPage) {
@@ -320,6 +334,8 @@ export class AgentStateService {
             delete file.agentStateMetrics[`latency:${key}`];
           }
         }
+        pass.note("checkpoint", checkpointStarted);
+        recordPassTiming(file, sampleKey, metrics, pass.slowestStep);
       });
     });
   }

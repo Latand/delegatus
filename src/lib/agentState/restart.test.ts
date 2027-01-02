@@ -165,19 +165,33 @@ for (const engine of ["codex", "claude", "copilot"] as FixtureEngine[]) {
   }, 45_000);
 }
 
-test("the 30 second cut resumes inside a page across real serving process restarts", async () => {
+test("the 30 second cut resumes inside a page of 89 agents across real serving process restarts", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "central-budget-")); roots.push(root);
   for (const dir of ["state", "home", "config"]) fs.mkdirSync(path.join(root, dir));
-  const keys = [..."ABCDEJKLMNOabcdefghijkl"].map(id => `codex:${id}`);
-  for (const offset of [0, 10, 20]) {
+  const keys = Array.from({ length: 89 }, (_, i) => `codex:${String(i + 1).padStart(2, "0")}`);
+  for (const offset of [0, 30, 60]) {
     const observer = start("budget", root, "codex");
     const exit = once(observer.child, "exit");
     const { metrics, visited } = await observer.next();
-    expect(visited).toEqual(keys.slice(offset, offset + 10));
-    expect(metrics).toMatchObject({ afterKey: keys[offset + 9] ?? null,
-      subjectsDeferred: Math.max(0, keys.length - offset - 10),
-      lastCompleteReconciliationAt: offset === 20 ? FIXTURE_NOW + 2000 : null,
-      slowestStep: { name: "publish", durationMs: 3000 } });
+    expect(visited).toEqual(keys.slice(offset, offset + 30));
+    expect(metrics).toMatchObject({ afterKey: keys[offset + 29] ?? null,
+      subjectsDeferred: Math.max(0, keys.length - offset - 30),
+      lastCompleteReconciliationAt: offset === 60 ? FIXTURE_NOW + 2000 : null,
+      slowestStep: { name: "publish", durationMs: 1000 } });
+    expect((await exit)[0]).toBe(0);
+  }
+}, 30_000);
+
+test("a completed census rotates past a persistent session timeout across process restarts", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "central-outage-")); roots.push(root);
+  for (const dir of ["state", "home", "config"]) fs.mkdirSync(path.join(root, dir));
+  for (const [expected, pending, cursor] of [["A", 12, null], ["BCDEFGHIJK", 2, "codex:K"], ["LA", 1, null]] as const) {
+    const observer = start("outage", root, "codex");
+    const exit = once(observer.child, "exit");
+    const { metrics, visited } = await observer.next();
+    expect(visited).toEqual([...expected].map(id => `codex:${id}`));
+    expect(metrics.afterKey).toBe(cursor);
+    expect(metrics.pendingProjectionPublications).toBe(pending);
     expect((await exit)[0]).toBe(0);
   }
 }, 30_000);
