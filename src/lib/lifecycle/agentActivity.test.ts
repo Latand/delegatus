@@ -85,3 +85,23 @@ test("long inline code stays checking until its native result, without counting 
   const result = { type: "response_item", timestamp: stamp(10_000), payload: { type: "custom_tool_call_output", call_id: "code-one", output: "done" } };
   expect(classifyAgentActivity(activityFactsFromRecords([call, result], now), now).state).toBe("working");
 });
+
+test("a turn in persistent mode is working however long it is silent; the same silence of another effort is idle", async () => {
+  const { evaluateActivityLiveness } = await import("./liveness");
+  const HOURS = 20 * 3_600_000;
+  const records = (effort: string) => [
+    { type: "event_msg", timestamp: stamp(HOURS + 2_000), payload: { type: "task_started" } },
+    { type: "turn_context", timestamp: stamp(HOURS + 1_000), payload: { model: "gpt-6.3-astra", effort } },
+    { type: "event_msg", timestamp: stamp(HOURS), payload: { type: "user_message", message: "go" } },
+  ];
+  const verdict = (effort: string, host: "alive" | "gone") => evaluateActivityLiveness({ host: { state: host }, turnState: "busy", silentForMs: HOURS,
+    stallAfterMs: 600_000, now, activityFacts: { ...activityFactsFromRecords(records(effort)), turnBoundaryVerified: true }, workProcesses: [] });
+  expect(classifyAgentActivity(activityFactsFromRecords(records("persistent")), now).state).toBe("working");
+  expect(classifyAgentActivity(activityFactsFromRecords(records("ultra")), now).state).toBe("idle");
+  expect(verdict("persistent", "alive")).toMatchObject({ lifecycle: "running", reason: "host_alive_turn_active" });
+  expect(verdict("ultra", "alive")).toMatchObject({ lifecycle: "stalled", reason: "host_alive_transcript_silent" });
+  expect(verdict("persistent", "gone")).toMatchObject({ lifecycle: "stalled", reason: "host_gone_turn_open" });
+  // The next turn in another effort leaves the mode.
+  const next = [...records("persistent"), ...records("high")];
+  expect(activityFactsFromRecords(next).persistent).toBeUndefined();
+});

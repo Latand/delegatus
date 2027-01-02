@@ -24,6 +24,7 @@ import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import { seatDraftReadiness, useOrchestratorDraftPrefill, usePendingSeatConfirm } from "@/components/orchestrator/draftPrefill";
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SPAWN_CONFIG, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { seatRole } from "@/lib/roleFrames";
@@ -72,7 +73,7 @@ import {
   type SeatCardView,
 } from "./orchestratorRowState";
 import { Z } from "@/components/layers";
-import { speedBody } from "@/components/ReasoningControls";
+import { effortBody, speedBody } from "@/components/ReasoningControls";
 
 const BADGE_TONE: Record<SeatBadgeTone, string> = {
   success: "bg-success-soft text-success",
@@ -141,6 +142,8 @@ export interface SeatConfirmPayload {
   engine: LaunchEngine;
   model: string;
   effort: string;
+  /** With persistent mode, the effort it replaced. */
+  effortBeforePersistent?: string;
   speed: SpeedChoice;
   accountId: string;
   /** Replay an EXISTING durable intent by its own key, for a designation whose
@@ -310,6 +313,7 @@ function SeatStatusSheet({
             engine: launch.engine,
             model: launch.model,
             effort: launch.effort,
+            effortBeforePersistent: launch.effortBeforePersistent,
             speed: launch.speed,
             accountId: launch.launchAccountId,
             mandate: pendingMandate || ORCHESTRATOR_SYSTEM_PROMPT,
@@ -523,6 +527,7 @@ function SeatDraftSheet({
       engine: launch.engine,
       model: launch.model,
       effort: launch.effort,
+      effortBeforePersistent: launch.effortBeforePersistent,
       speed: launch.speed,
       accountId: launch.launchAccountId,
       mandate: text,
@@ -770,7 +775,8 @@ function RotateDraft({
   const inherited: Record<string, string> = {
     engine: incumbent?.engine ?? (file?.engine === "codex" ? "codex" : file?.engine === "claude" ? "claude" : ""),
     model: incumbent?.model ?? file?.model ?? "",
-    effort: incumbent?.effort ?? "",
+    /* Persistent mode is chosen anew each time: a successor never inherits it. */
+    effort: incumbent?.effort === PERSISTENT_EFFORT ? "" : incumbent?.effort ?? "",
     accountId: incumbent?.accountId ?? "",
   };
   const launch = useAgentLaunchDraft({
@@ -804,7 +810,7 @@ function RotateDraft({
         mandate,
         engine: launch.engine,
         ...(launch.model ? { model: launch.model } : {}),
-        ...(launch.effort ? { effort: launch.effort } : {}),
+        ...effortBody(launch.effort, launch.effortBeforePersistent),
         ...speedBody(launch.engine, launch.speed),
         ...(launch.launchAccountId ? { accountId: launch.launchAccountId } : {}),
       },

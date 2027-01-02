@@ -146,3 +146,16 @@ test("the rows follow a project whose key moved", () => {
   expect(row("new-key", "builder")).toEqual(machine);
   expect(JSON.parse(fs.readFileSync(file, "utf8")).projects).toEqual({});
 });
+
+test("a project's row in persistent mode survives the file and reads as an ordinary effort to a release without the mode", () => {
+  const PERSISTENT = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent" };
+  changeProjectRoleMapping("atlas", { builder: { config: PERSISTENT }, reviewer: { config: SOL } }, { writer: SEAT, now: NOW });
+  expect(row("atlas", "builder")).toMatchObject(PERSISTENT);
+  expect(projectRoleRows("atlas", NOW).builder).not.toHaveProperty("persistent");
+  const stored = JSON.parse(fs.readFileSync(file, "utf8")).projects.atlas;
+  expect(stored).toMatchObject({ builder: { effort: "high", persistent: true }, reviewer: { effort: "high" } });
+  expect(stored.reviewer).not.toHaveProperty("persistent");
+  changeProjectRoleMapping("atlas", { reviewer: { config: null } }, { writer: SEAT, now: NOW });
+  expect(row("atlas", "builder")).toMatchObject(PERSISTENT);
+  expect(row("", "builder")).toEqual(machine);
+});

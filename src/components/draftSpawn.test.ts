@@ -367,6 +367,16 @@ describe("durable request recovery", () => {
     });
   });
 
+  test("persistent mode replays after a reload with the effort it replaced, and the launched card carries both", () => {
+    const attempt = JSON.parse(JSON.stringify(createSpawnAttempt("attempt_mode_1", 2_000_000_000_123, {
+      ...baseRequest, engine: "codex", model: "gpt-6.3-astra", effort: "persistent", effortBeforePersistent: "xhigh" }))) as SpawnAttempt;
+    if (!hasRecoverableRequest(attempt)) throw new Error("expected a recoverable request");
+    expect(spawnRequestBody(attempt)).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+    const launched = classifySpawnResponse(202, true, { ok: true, accepted: true, state: "accepted", launchId: "launch-mode", conversationId: "conversation_mode", transport: "structured", initialMessage: "pending" } as never);
+    if (launched.kind !== "launched") throw new Error("expected a launch");
+    expect(provisionalSpawnFile(attempt, launched, "viewer")).toMatchObject({ effort: "persistent", effortBeforePersistent: "xhigh" });
+  });
+
   test("reload during POST retains attempt id, launch timestamp, and exact attachment payload", () => {
     const attempt = createSpawnAttempt("attempt_reload_1", 2_000_000_000_123, {
       ...baseRequest,

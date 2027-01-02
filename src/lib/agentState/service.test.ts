@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { AgentStateService, startAgentStateService, stopAgentStateService, servingAgentStateService } from "./service";
 import { readStructuredHostRecords } from "@/lib/runtime/structuredHostControl";
@@ -718,4 +719,14 @@ test("demotion during production startup imports revokes the pending scheduler i
     await starting;
     expect(servingAgentStateService()).toBeNull();
   } finally { stopAgentStateService(); setAgentRegistryForTests(null); }
+});
+
+test.each([["high", "persistent", true], ["persistent", "high", false], ["persistent", undefined, true]] as const)("the state shows the mode the running turn was accepted in (chosen %s, accepted %s)", async (chosen, accepted, persistent) => {
+  const f = fixture();
+  fs.writeFileSync(f.transcript, fixtureRecords("codex").open.map(row => JSON.stringify(row)).join("\n") + "\n");
+  f.registry.upsert({ ...f.entry(), launchProfile: emptyLaunchProfile({ cwd: f.root, effort: chosen }),
+    structuredHost: { ...f.entry().structuredHost!, ...(accepted ? { activeTurnEffort: accepted } : {}) } });
+  await f.service.reconcile(f.entry());
+  const activity = cachedAgentObservation(subjectId(f.entry()))!.facts.activity;
+  expect(activity.determined && activity.value.flags.includes("persistent")).toBe(persistent);
 });

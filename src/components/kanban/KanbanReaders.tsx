@@ -13,6 +13,8 @@ import { BranchPane } from "@/components/BranchPane";
 import { mobileRowState, rowStateWord } from "@/components/mobile/mobileBoardModel";
 import { latestAttempt, stageAttemptPlace, stageCardLabel, stageCardLabelParts, stageLabelTitle } from "@/components/pipelines/pipelineModel";
 import { EffortScale } from "@/components/EffortPills";
+import { effortToken } from "@/components/reasoningTier";
+import { shownEffort } from "@/lib/agent/efforts";
 import { EngineMark } from "@/components/EngineMark";
 import { CtxChip } from "@/components/PlanChip";
 import { captureReader, restoreReader, type ReaderSnapshot } from "@/components/scheme/NativeConversationPane";
@@ -311,8 +313,8 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
       {conversationModelLabel(file) ? (
         <span className="ch-model" title={t("kanban.readerModelTitle")}>
           <span>{conversationModelLabel(file)}</span>
-          <EffortScale effort={file.effort} />
-          {file.effort ? <span className="ch-effort">{file.effort}</span> : null}
+          <EffortScale effort={shownEffort(file)} />
+          {shownEffort(file) ? <span className="ch-effort">{effortToken(shownEffort(file)!)}</span> : null}
         </span>
       ) : null}
       {cloud

@@ -21,7 +21,7 @@ import { useComposer } from "@/hooks/useComposer";
 import { seedLaunchOutbox } from "@/components/conversation/outbox";
 import { awaitReply } from "@/hooks/useRuntime";
 import { playCue } from "@/lib/audio/app";
-import { effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { codexModelSupportsImages } from "@/lib/agent/models";
 import { useLocale } from "@/lib/i18n";
 import { requestFilesRefresh } from "@/lib/filesEvents";
@@ -270,12 +270,12 @@ function scaffoldPreview(scaffold: string, params: Record<string, string | numbe
 /** Everything a draft keeps in sessionStorage; called when the draft leaves the board. The role fields are
     the ones the form had before it became the composer alone: a tab that still holds them is cleared too. */
 export function clearDraftStorage(id: string) {
-  for (const name of ["engine", "model", "cwd", "cwdSeed", "text", "boot", "src", "parentConversationId", "band", "effort", "speed", "accountId", "role", "roleParams", "reviews", "confirm"]) sessionStorage.removeItem(field(id, name));
+  for (const name of ["engine", "model", "cwd", "cwdSeed", "text", "boot", "src", "parentConversationId", "band", "effort", "effortBeforePersistent", "speed", "accountId", "role", "roleParams", "reviews", "confirm"]) sessionStorage.removeItem(field(id, name));
 }
 
 /** The agent a failed launch asked for, given to the draft that asks again with the same words. */
 export function reopenDraft(from: string, to: string, text: string) {
-  for (const name of ["engine", "model", "effort", "speed", "accountId"]) writeField(to, name, readField(from, name));
+  for (const name of ["engine", "model", "effort", "effortBeforePersistent", "speed", "accountId"]) writeField(to, name, readField(from, name));
   writeField(to, "text", text);
   clearDraftStorage(from);
 }
@@ -819,7 +819,7 @@ export function useDraftLaunch({
     : folder !== undefined ? (project ? folder : home === null ? "" : "~")
     : seededCwd && seededCwd !== "/" ? seededCwd : draftWorkingDirectory(files, project);
   /* The level the launch carries is one the chosen model has; a stored level from another model is not sent. */
-  const launchEffort = effort && (effortScale(engine, model) ?? []).includes(effort) ? effort : "";
+  const launchEffort = effort && acceptsEffort(engine, model, effort) ? effort : "";
 
   const send = async (overrideText?: string) => {
     const payloadText = overrideText ?? textRef.current;
@@ -842,6 +842,7 @@ export function useDraftLaunch({
       model,
       cwd: launchCwd,
       effort: launchEffort,
+      ...(launchEffort === PERSISTENT_EFFORT && launch.effortBeforePersistent ? { effortBeforePersistent: launch.effortBeforePersistent } : {}),
       fast: null,
       ...speedBody(engine, speed),
       accountId: launch.launchAccountId,

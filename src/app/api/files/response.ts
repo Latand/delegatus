@@ -15,6 +15,7 @@ import { NextResponse } from "next/server";
 
 import { listFilesWithProjectCatalog, pinnedPathsFor } from "@/lib/scanner";
 import { ctxFor } from "@/lib/scanner/context";
+import { observedEffortChoice, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { overlayAttentionDismissals } from "@/lib/attention/dismissals";
 import { overlayAttentionRoutes, productionRoutingSources } from "@/lib/attention/routeOverlay";
 import { waitingRoundIds } from "@/lib/attention/routing";
@@ -599,7 +600,12 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
            launch mode before projecting capacity, retaining runtime priority. */
         file.ctx = ctxFor(file);
       }
-      file.effort = profile.effort ?? file.effort;
+      const registryHost = registryEntry?.structuredHost;
+      const running = (registryHost?.activeTurnRef ? registryHost.activeTurnEffort : null)
+        ?? (file.agentActivity?.persistent && file.proc === "running" || profile.effort === null && file.effort === PERSISTENT_EFFORT ? PERSISTENT_EFFORT : null);
+      file.effort = profile.effort ?? observedEffortChoice(file.effort);
+      if (running && running !== file.effort) file.turnEffort = running;
+      if (profile.effortBeforePersistent) file.effortBeforePersistent = profile.effortBeforePersistent;
       file.goal = profile.goal ?? file.goal;
       file.plan = profile.plan ?? file.plan;
       const durableEdge = registrySnapshot.lineageEdges[conversation.id];

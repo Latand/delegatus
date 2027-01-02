@@ -75,6 +75,23 @@ export async function runtimeSwitchReconfigureOutcome(record: PipelineRuntimeSwi
   return record.reconfigureNoop || record.inPlace ? { state: "applied" as const }
     : await ports.runtimeSwitchOutcome?.(record.from.conversationId, switchOperationKey(record, "reconfigure"));
 }
+export interface TurnEndChangeState { state: "pending" | "absent" | "applied" | "failed" | "superseded"; error?: string }
+/** What a turn-end change came to, by the conversation's own claim and then the journal's
+    receipt. `receipt` is null where the journal holds none and undefined where it could not be
+    read, which settles nothing. */
+export function turnEndChangeState(operationId: string, claim: { operationId: string; status: string; error?: string | null } | null | undefined,
+  receipt: { status: string; reason?: string | null } | null | undefined): TurnEndChangeState {
+  const own = claim?.operationId === operationId ? claim : null;
+  if (own?.status === "applied") return { state: "applied" };
+  if (own?.status === "failed") return { state: "failed", ...(own.error ? { error: own.error } : {}) };
+  if (receipt === undefined || own && !receipt) return { state: "pending" };
+  if (!receipt) return { state: "absent" };
+  const error = receipt.reason ? { error: receipt.reason } : {};
+  if (receipt.status === "applied") return { state: "applied" };
+  if (receipt.status === "uncertain") return { state: "failed", ...error };
+  if (receipt.status !== "failed" && receipt.status !== "rejected") return { state: "pending" };
+  return { state: receipt.reason === "superseded" || receipt.reason === "cancelled" ? "superseded" : "failed", ...error };
+}
 export function currentRuntimeSeat(attempt: PipelineStageAttempt): PipelineRuntimeSeat {
   return { engine: attempt.effectiveRole.engine, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort,
     serviceTier: attempt.effectiveRole.serviceTier ?? null, accountId: attempt.accountId ?? null };

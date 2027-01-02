@@ -87,9 +87,24 @@ class ParseArgs(Fixture):
             opts = self.parse("-p", "selftest", word)
             self.assertEqual((opts.action, opts.command, opts.project), (word, [], "selftest"))
 
-    def test_flags_after_status_turn_it_into_a_command(self):
-        opts = self.parse("status", "--json")
-        self.assertEqual((opts.action, opts.command), ("run", ["status", "--json"]))
+    def test_a_maintenance_word_with_anything_after_it_is_refused(self):
+        for word in ("status", "clean", "prune", "runners"):
+            for rest in (["--json"], ["extra"], ["--unknown"], ["--", "true"], ["extra", "--help"]):
+                with self.subTest(word=word, rest=rest):
+                    self.assertIn(f"{word} takes no arguments", self.refused(word, *rest))
+
+    def test_a_program_named_like_a_maintenance_word_is_reachable(self):
+        for prefix in (["--"], ["run"], ["run", "--"]):
+            for command in (["clean"], ["status", "--json"], ["runners", "--help"]):
+                with self.subTest(prefix=prefix, command=command):
+                    opts = self.parse(*prefix, *command)
+                    self.assertEqual((opts.action, opts.command), ("run", command))
+
+    def test_help_after_the_double_dash_belongs_to_the_command(self):
+        for flag in ("--help", "-h"):
+            self.assertEqual(self.parse("--", flag).command, [flag])
+            self.assertEqual(self.parse("--", "bun", flag).command, ["bun", flag])
+            self.assertEqual(self.parse("run", "--", flag).command, [flag])
 
     def test_queue_timeout_defaults_follow_the_slot(self):
         self.assertEqual(self.parse("--", "true").queue_timeout, 10800)
@@ -245,6 +260,7 @@ class FakeTransport(Fixture):
         self.project.mkdir()
         (self.project / "hello.txt").write_text("hello\n")
         (self.project / ".env").write_text("NOT_SENT=1\n")
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.root)})
         self.record = self.root / "record"
         self.record.mkdir()
 
@@ -268,7 +284,7 @@ class FakeTransport(Fixture):
         self.assertEqual(done.stdout, b"command stdout\n")
         err = done.stderr.decode()
         self.assertIn("command stderr\n", err)
-        self.assertIn("dg-run: 1 files, skipped {'private': 1}, tree ", err)
+        self.assertIn("dg-run: 1 files, skipped {'private': 2}, tree ", err)
         self.assertIn("dg-run: running on test-runner-host\n", err)
         self.assertRegex(err, r"dg-run: test-runner-host, job 0{24}, total \d+\.\d\ds\n")
         request = self.recorded("request.json")
@@ -389,6 +405,82 @@ class FakeTransport(Fixture):
         self.assertFalse((self.record / "ssh-argv.json").exists())
         empty = self.run_client("ok", "runners", runner=None)
         self.assertEqual((empty.returncode, empty.stdout), (125, b""))
+
+    def sent_nothing(self):
+        return list(self.record.iterdir()) == []
+
+    def plain(self):
+        folder = self.root / "plain"
+        folder.mkdir()
+        (folder / "letters.txt").write_text("private\n")
+        return folder
+
+    def test_a_maintenance_slip_lists_hashes_and_sends_nothing(self):
+        # Reading this file would fail the snapshot, so a listing could not pass unseen.
+        (self.project / ".dgignore").symlink_to("hello.txt")
+        for origin in ("work", "pc"):
+            for word in ("status", "clean", "prune", "runners"):
+                for prefix in ([], ["--list"]):
+                    for rest in ("extra", "--unknown"):
+                        with self.subTest(origin=origin, word=word, prefix=prefix, rest=rest):
+                            done = self.run_client("ok", *prefix, word, rest, origin=origin)
+                            self.assertEqual((done.returncode, done.stdout), (2, b""))
+                            self.assertIn(f"{word} takes no arguments", done.stderr.decode())
+                            self.assertTrue(self.sent_nothing())
+
+    def test_help_around_a_maintenance_word_sends_nothing(self):
+        calls = [[word, flag] for word in ("status", "clean", "prune", "runners", "run") for flag in ("--help", "-h")]
+        calls += [["--help", "clean"], ["-h", "--", "true"], ["--light", "--help", "true"], ["--list", "clean", "--help"]]
+        for origin in ("work", "pc"):
+            for argv in calls:
+                with self.subTest(origin=origin, argv=argv):
+                    done = self.run_client("ok", *argv, origin=origin)
+                    self.assertEqual((done.returncode, done.stderr), (0, b""))
+                    self.assertTrue(done.stdout.startswith(b"usage: dg-run"))
+                    self.assertTrue(self.sent_nothing())
+
+    def test_help_after_the_double_dash_reaches_the_runner(self):
+        self.run_client("ok", "--", "clean", "--help")
+        request = self.recorded("request.json")
+        self.assertEqual((request["action"], request["argv"]), ("run", ["clean", "--help"]))
+
+    def test_a_folder_outside_git_is_refused_without_the_flag(self):
+        plain = self.plain()
+        for origin in ("work", "pc"):
+            for argv in (["--", "true"], ["--list"], ["--only", "letters.txt", "--", "true"]):
+                with self.subTest(origin=origin, argv=argv):
+                    done = self.run_client("ok", "-C", str(plain), *argv, origin=origin)
+                    self.assertEqual((done.returncode, done.stdout), (125, b""))
+                    self.assertIn("is not in a Git checkout", done.stderr.decode())
+                    self.assertIn("--outside-git", done.stderr.decode())
+                    self.assertTrue(self.sent_nothing())
+
+    def test_the_flag_sends_or_lists_a_folder_outside_git(self):
+        plain = self.plain()
+        for origin in ("work", "pc"):
+            with self.subTest(origin):
+                done = self.run_client("ok", "-C", str(plain), "--outside-git", "--", "true", origin=origin)
+                self.assertEqual(done.returncode, 3, done.stderr)
+                self.assertEqual([row["p"] for row in self.recorded("request.json")["files"]], ["letters.txt"])
+                done = self.run_client("ok", "-C", str(plain), "--outside-git", "--list", origin=origin)
+                self.assertEqual((done.returncode, done.stdout), (0, b"letters.txt\n"))
+
+    def test_maintenance_works_outside_git(self):
+        done = self.run_client("ok", "-C", str(self.plain()), "-p", "selftest", "status")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_linked_worktrees_and_folders_inside_a_checkout_are_sent(self):
+        git = ["git", "-C", str(self.project), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.root)}
+        inner = self.project / "inner"
+        inner.mkdir()
+        (inner / "part.txt").write_text("part\n")
+        linked = self.root / "linked"
+        for args in (["add", "hello.txt", "inner"], ["commit", "-qm", "x"], ["worktree", "add", "-q", "--detach", str(linked)]):
+            subprocess.run([*git, *args], check=True, env=env)
+        for folder, files in ((linked, b"hello.txt\ninner/part.txt\n"), (inner, b"part.txt\n")):
+            done = self.run_client("ok", "-C", str(folder), "--list")
+            self.assertEqual((done.returncode, done.stdout), (0, files), done.stderr)
 
     def test_home_directory_is_refused(self):
         done = self.run_client("ok", "-p", "selftest", "-C", str(self.root), "--", "true")

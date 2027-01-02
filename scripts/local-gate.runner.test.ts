@@ -502,6 +502,32 @@ test("the queue budget grows with the runner's queue depth within a floor and a 
   expect(runnerLoad({ ...record, regular_jobs: "4" }, false)).toBeUndefined();
   expect(runnerLoad(undefined, false)).toBeUndefined();
 
+  // Cores or load hold the host at two regular jobs although slots are free.
+  const full = { ...record, regular_slots: 6, regular_jobs: 2, light_jobs: 0, host_full: { regular: true, light: true } };
+  expect(runnerLoad(full, false)).toEqual({ slots: 6, running: 2, queued: 6, hostFull: true, other: { slots: 6, running: 0, queued: 2 } });
+  expect(queueBudget(runnerLoad(full, false), false)).toEqual({ ms: QUEUE_CEILING_MS, basis: "regular 2/6 running, 6 queued, host cores or load full, 2 light queued ahead" });
+  expect(queueBudget({ slots: 6, running: 0, queued: 0, hostFull: true }, true).ms).toBe(TYPICAL_JOB_MS.regular);
+  expect(runnerLoad({ ...full, host_full: { regular: false, light: "yes" } }, true)).toEqual({ slots: 6, running: 0, queued: 2 });
+
+  // The record a runner really gave (test_burst.py compares it with serve.py's
+  // answer): one light job runs in six slots, and an older regular request
+  // keeps the cores a light one would fit in.
+  const held = JSON.parse(readFileSync(path.join(import.meta.dir, "../tools/dg-run/tests/status-held.json"), "utf8"));
+  const heldBudget = queueBudget(runnerLoad(held, true), true);
+  expect(heldBudget.basis).toBe("light 1/6 running, 0 queued, held back, 1 regular queued ahead");
+  expect(heldBudget.ms).toBeGreaterThanOrEqual(TYPICAL_JOB_MS.regular + TYPICAL_JOB_MS.light);
+  const behind = (regular: number, fields = {}) => queueBudget(runnerLoad({ ...held, ...fields, queue: { regular, light: 0 } }, true), true).ms;
+  expect(behind(3)).toBeGreaterThanOrEqual(heldBudget.ms + TYPICAL_JOB_MS.regular);
+  expect(behind(40)).toBe(QUEUE_CEILING_MS);
+  // The same holds when no light job fits either.
+  const packed = { host_full: { regular: true, light: true }, held_back: { regular: false, light: false } };
+  expect(behind(1, packed)).toBeGreaterThanOrEqual(TYPICAL_JOB_MS.regular + TYPICAL_JOB_MS.light);
+  expect(behind(3, packed)).toBeGreaterThan(behind(1, packed));
+  // A regular queue that holds no light job back costs it nothing, and neither
+  // does one on an older runner, which reports neither field.
+  expect(behind(3, { held_back: { regular: false, light: false } })).toBe(QUEUE_FLOOR_MS);
+  expect(behind(3, { held_back: undefined, host_full: undefined })).toBe(QUEUE_FLOOR_MS);
+
   const deep = queueBudget(load(4, 4, 6), false);
   // Without a deadline dg-run still gets explicit budgets, never its three-hour default.
   expect(launchBudgets({ reserveMs: 0 }, deep, true, 0)).toEqual({ queueSeconds: 4320, timeoutSeconds: 3600, basis: deep.basis, credited: true });

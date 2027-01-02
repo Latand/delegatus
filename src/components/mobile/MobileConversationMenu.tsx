@@ -22,6 +22,8 @@ import { canMessageWithoutPane } from "../agentCapabilities";
 import { useProcessKill } from "../TaskHeader";
 import { showPhoneVoice, usePhoneVoice } from "../voiceCompanion/phoneVoiceStore";
 import { useConversationTalk } from "../voice/conversationTalk";
+import { shownEffort } from "@/lib/agent/efforts";
+import { effortToken } from "../reasoningTier";
 import { conversationModelLabel, effortTitle, engineBadge } from "../utils";
 import { MobileMeter } from "./MobileMeter";
 import { MobileSheet, MobileSheetFold, MobileSheetRow } from "./MobileSheet";
@@ -206,7 +208,7 @@ export function MobileConversationMenu({
           <span data-mobile2-state-phrase={bits.tone} className="shrink-0">{bits.phrase}</span>
           <span aria-hidden className="text-muted">·</span>
           <span className="min-w-0 truncate" title={effortTitle(file)}>
-            {conversationModelLabel(file) ? (file.effort ? t("mobile2.chat.identity", { model: conversationModelLabel(file)!, effort: file.effort }) : conversationModelLabel(file)) : badge.label}
+            {conversationModelLabel(file) ? (shownEffort(file) ? t("mobile2.chat.identity", { model: conversationModelLabel(file)!, effort: effortToken(shownEffort(file)!) }) : conversationModelLabel(file)) : badge.label}
           </span>
           {ctxLeft === null ? null : <MobileMeter left={ctxLeft} label={t("mobile2.meter.left", { left: ctxLeft })} className="ml-auto w-16 shrink-0" />}
         </div>
