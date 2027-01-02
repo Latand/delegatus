@@ -4,6 +4,7 @@ import { requireWorkspaceManager } from "./workspaceAccess";
 import { TeamError } from "./members";
 import type { Member, TeamActor } from "./contract";
 import { projectReportDestinations } from "@/lib/projects/settings";
+import { reportsMayGoTo } from "@/lib/telegram/bot/postingRule";
 import { parseWorkspaceDefaults, readWorkspaceDefaults, type WorkspaceDefaults } from "./workspaceDefaultsRead";
 
 function assertReportDestination(store: TeamStore, actor: Member, id: string, chatId: string | null, resolve: (reference: string) => string | undefined): void {
@@ -45,7 +46,7 @@ export async function setWorkspaceDefaults(store: TeamStore, actor: Member, id: 
       const resolve = (reference: string) => chats.find(chat => chat.chat === reference || chat.chatId === reference || chat.alias?.toLowerCase() === reference.toLowerCase()
         || (reference.startsWith("@") && chat.username?.toLowerCase() === reference.slice(1).toLowerCase()));
       const chosen = resolve(value.reportChat.chat);
-      if (!chosen?.postAllowed) throw new TeamError("chat_not_allowed", "choose a known chat where the bot may post", 409);
+      if (!chosen || !reportsMayGoTo(chosen)) throw new TeamError("chat_not_allowed", "choose a known chat where the bot may post", 409);
       assertReportDestination(store, actor, id, chosen.chatId, reference => resolve(reference)?.chatId);
       value.reportChat = { chat: chosen.alias ?? chosen.chat ?? chosen.chatId, name: value.reportChat.name,
         ...(chosen.isForum && value.reportChat.topicId ? { topicId: value.reportChat.topicId } : {}) };

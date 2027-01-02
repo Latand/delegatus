@@ -3,6 +3,8 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { homedir, tmpdir, userInfo } from "node:os";
 import path from "node:path";
 import { assertLauncherAvailable, portFree } from "./launcher-adoption.mjs";
+import { currentBootEpoch, readStartIdentity } from "./self-update-supervisor.mjs";
+import { managerOutcomeUnknown, restartIntentFile, SERVICE_STOP, withdrawRestartIntent, writeRestartIntent } from "./restart-intent.mjs";
 import { lockPosixFile } from "./launcher-lock.mjs";
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
 import { applyCpuPlacement } from "./install-cpu-placement.mjs";
@@ -62,7 +64,7 @@ export function renderLoginService({ platform, root, bun, port, env, home }) {
 
 const COPY = {
   en: {
-    usage: "Usage: delegatus service install [--port <n>] | delegatus service remove",
+    usage: "Usage: delegatus service install [--port <n>] | delegatus service restart | delegatus service stop | delegatus service remove",
     unsupported: "Start at login is available on Linux and macOS.", root: "Run as the user who uses Delegatus, without sudo.",
     container: "Use the container's restart policy. See docs/docker.md.", bun: "Run this command with Bun.",
     checkout: "A checkout keeps its own service and deploy procedure. See docs/guide/operations.md and docs/deploy-checkout.md.",
@@ -79,6 +81,7 @@ const COPY = {
     busy: "Port is busy; the service was not started:", next: "It starts at the next desktop login.",
     later: "Changes apply at the next start (on macOS, next login). Restart at a quiet moment:",
     check: "Check: delegatus doctor", undo: "Undo: delegatus service remove", removed: "Removed:", stopped: "Delegatus stopped. Run delegatus to start it from a terminal.",
+    agentsLeft: "Could not verify the running launcher, so its agents may keep running. Stop them with delegatus stop --all.",
     dropin: "Your service drop-ins were left in place:",
     wslManager: "WSL needs systemd and a running user service manager. Enable systemd in /etc/wsl.conf, run wsl.exe --shutdown from Windows, and reopen this distribution.",
     wsl1: "Delegatus services require WSL 2. In Windows PowerShell, check the distribution name with wsl.exe --list --verbose, then run wsl.exe --set-version <distro> 2 with that name. Reopen the distribution and enable systemd.",
@@ -97,7 +100,7 @@ const COPY = {
     wslBusy: "Another Delegatus service command is changing WSL settings. Retry when it finishes.",
   },
   uk: {
-    usage: "Використання: delegatus service install [--port <n>] | delegatus service remove",
+    usage: "Використання: delegatus service install [--port <n>] | delegatus service restart | delegatus service stop | delegatus service remove",
     unsupported: "Запуск під час входу доступний у Linux і macOS.", root: "Запустіть від користувача, який працює з Delegatus, без sudo.",
     container: "Скористайтеся політикою перезапуску контейнера. Див. docs/docker.md.", bun: "Запустіть цю команду через Bun.",
     checkout: "Клон репозиторію використовує власну службу й процедуру деплою. Див. docs/guide/operations.md і docs/deploy-checkout.md.",
@@ -114,6 +117,7 @@ const COPY = {
     busy: "Порт зайнятий; службу не запущено:", next: "Запуск відбудеться під час наступного входу в робочий стіл.",
     later: "Зміни діятимуть із наступного запуску (у macOS — входу). Перезапустіть у вільний момент:",
     check: "Перевірка: delegatus doctor", undo: "Скасування: delegatus service remove", removed: "Видалено:", stopped: "Delegatus зупинено. Команда delegatus запустить його з термінала.",
+    agentsLeft: "Не вдалося перевірити запущений процес Delegatus, тому його агенти можуть працювати далі. Зупиніть їх командою delegatus stop --all.",
     dropin: "Ваші додаткові налаштування служби збережено:",
     wslManager: "Для WSL потрібні systemd і запущений менеджер служб користувача. Увімкніть systemd у /etc/wsl.conf, виконайте wsl.exe --shutdown у Windows і знову відкрийте цей дистрибутив.",
     wsl1: "Для служби Delegatus потрібен WSL 2. У Windows PowerShell перевірте назву дистрибутива командою wsl.exe --list --verbose і підставте її в команду wsl.exe --set-version <distro> 2. Знову відкрийте дистрибутив і ввімкніть systemd.",
@@ -180,7 +184,7 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
   const [action, ...options] = args;
   let port = 8898;
   if (action === "install" && options.length === 2 && options[0] === "--port" && /^\d+$/.test(options[1])) port = Number(options[1]);
-  else if (!["install", "remove", "uninstall"].includes(action) || options.length) { log(copy.usage); return 2; }
+  else if (!["install", "restart", "stop", "remove", "uninstall"].includes(action) || options.length) { log(copy.usage); return 2; }
   if (!Number.isInteger(port) || port < 1 || port > 65535) { log(lang === "uk" ? `Некоректний порт: ${options[1]}` : `Invalid port: ${options[1]}`); return 1; }
   let wslLock, recoverWindowsRemoval;
   try {
@@ -211,14 +215,14 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
       return 1;
     };
     // Without the manager's config directory we cannot take the shared lock.
-    if (wsl && action !== "install") recoverWindowsRemoval = () => removeKeepalive(false);
+    if (wsl && action !== "install" && action !== "restart") recoverWindowsRemoval = () => removeKeepalive(false);
     const domain = `gui/${host.uid}`;
     const job = `${domain}/${AGENT_NAME}`;
     const call = (args) => host.run(linux ? "systemctl" : "launchctl", linux ? ["--user", ...args] : args, {
-      env: host.env, timeoutMs: ["disable", "bootout"].includes(args[0]) ? 125_000 : 5000,
+      env: host.env, timeoutMs: ["stop", "disable", "bootout", "restart"].includes(args[0]) ? 125_000 : 5000,
     });
     const requireCall = async args => { const result = await call(args); if (result.code !== 0) throw new Error(copy.failed); return result; };
-    let unit = {}, loaded = false, macRunning = false, disabled = false, config = path.join(host.accountHome, ".config");
+    let unit = {}, loaded = false, macPid = 0, macRunning = false, disabled = false, config = path.join(host.accountHome, ".config");
     if (linux) {
       const manager = await call(["show", "--property=Version"]);
       if (manager.code !== 0) throw new Error(wsl === "wsl1" ? copy.wsl1 : wsl ? copy.wslManager : copy.manager);
@@ -230,9 +234,9 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
         // after process exit can reconcile a partially completed install.
         recoverWindowsRemoval = undefined;
         wslLock = lockPosixFile(path.join(config, "systemd", ".delegatus-wsl-service.lock"), copy.wslBusy);
-        if (action !== "install") recoverWindowsRemoval = removeKeepalive;
+        if (action !== "install" && action !== "restart") recoverWindowsRemoval = removeKeepalive;
       }
-      const shown = await call(["show", SERVICE_NAME, "--property=LoadState,FragmentPath,UnitFileState,ActiveState,NeedDaemonReload"]);
+      const shown = await call(["show", SERVICE_NAME, "--property=LoadState,FragmentPath,UnitFileState,ActiveState,NeedDaemonReload,MainPID"]);
       unit = properties(shown.stdout);
       if (!unit.LoadState || shown.code !== 0 && unit.LoadState !== "not-found") throw new Error(copy.manager);
     } else {
@@ -247,7 +251,8 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
       loaded = graphical && (await call(["print", job])).code === 0;
       if (loaded) {
         const listed = await requireCall(["list", AGENT_NAME]);
-        macRunning = /"PID"\s*=\s*[1-9]\d*\s*;/.test(listed.stdout);
+        macPid = Number(/"PID"\s*=\s*([1-9]\d*)\s*;/.exec(listed.stdout)?.[1] ?? 0);
+        macRunning = macPid > 0;
         if (!macRunning && !/"LastExitStatus"\s*=\s*-?\d+\s*;/.test(listed.stdout)) throw new Error(copy.manager);
       }
     }
@@ -255,6 +260,36 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     if (linux && unit.FragmentPath && unit.FragmentPath !== file) throw new Error(`${copy.foreign} ${unit.FragmentPath}`);
     const previous = ownedFile(file, copy);
     if (previous === null && (linux ? unit.LoadState !== "not-found" : loaded)) throw new Error(`${copy.foreign} ${file}`);
+    // The launcher the manager runs, proven by its own record. An intent names it.
+    const managedLauncher = () => {
+      const pid = linux ? Number(unit.MainPID) : macPid;
+      if (!previous || !Number.isSafeInteger(pid) || pid <= 1 || !existsSync(record)) throw new Error(copy.manager);
+      const { launcher, socket } = JSON.parse(readFileSync(record, "utf8"));
+      if (socket !== manual.socketPath || launcher?.pid !== pid || !launcher.bootEpoch || launcher.bootEpoch !== currentBootEpoch()
+        || !launcher.startIdentity || launcher.startIdentity !== readStartIdentity(pid)) throw new Error(copy.changed);
+      return launcher;
+    };
+    const declared = async (launcher, reason, args) => {
+      const intentFile = restartIntentFile(record);
+      const intent = writeRestartIntent(intentFile, launcher, reason, 150_000);
+      try {
+        await requireCall(args);
+      } catch (error) {
+        if (!managerOutcomeUnknown(error)) withdrawRestartIntent(intentFile, intent.requestId);
+        throw error;
+      }
+    };
+    if (action === "restart") {
+      const launcher = managedLauncher();
+      assertFile(file, previous, copy);
+      await declared(launcher, "configuration", linux ? ["restart", SERVICE_NAME] : ["bootout", job]);
+      if (!linux) {
+        assertFile(file, previous, copy);
+        await requireCall(["bootstrap", domain, file]);
+      }
+      log(copy.check);
+      return 0;
+    }
     if (action !== "install") {
       if (previous === null) {
         const status = await removeKeepalive();
@@ -262,9 +297,16 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
         log(copy.absent); return 0;
       }
       assertFile(file, previous, copy);
-      if (linux) await requireCall(["disable", "--now", SERVICE_NAME]);
-      else if (loaded) await requireCall(["bootout", job]);
+      if (linux) await requireCall(action === "stop" ? ["stop", SERVICE_NAME] : ["disable", "--now", SERVICE_NAME]);
+      // launchd boots a job out alike for a restart and a stop. Without this
+      // declaration the launcher would keep its agents.
+      else if (loaded) {
+        let launcher;
+        if (macRunning) { try { launcher = managedLauncher(); } catch { log(copy.agentsLeft); } }
+        await (launcher ? declared(launcher, SERVICE_STOP, ["bootout", job]) : requireCall(["bootout", job]));
+      }
       assertFile(file, previous, copy);
+      if (action === "stop") { log(copy.stopped); return 0; }
       unlinkSync(file);
       if (linux) {
         await requireCall(["daemon-reload"]);
@@ -297,7 +339,7 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
       if (disabled) await guarded(["enable", job]);
     }
     const active = linux ? ["active", "activating", "deactivating"].includes(unit.ActiveState) : macRunning;
-    if (changed && (active || loaded)) log(`${copy.later} ${linux ? "systemctl --user restart delegatus.service" : `launchctl bootout ${job}; launchctl bootstrap ${domain} ${shellWord(file)}`}`);
+    if (changed && (active || loaded)) log(`${copy.later} delegatus service restart`);
     if (!active || (linux && unit.ActiveState === "failed")) {
       // Recheck the launcher if the port probe awaited.
       const liveBeforeProbe = host.live(record);

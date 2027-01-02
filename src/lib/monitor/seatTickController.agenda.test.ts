@@ -416,6 +416,49 @@ test("the proactive slot delivers a proposal brief built from open issues", asyn
   expect(rig.written.at(-1)!.lastProposalAt).toBe(new Date(NOW).toISOString());
 });
 
+test("daily proposals drain a routine batch once, only after its whole summary lands", async () => {
+  const { recordDiskCleanerReport, diskCleanerSignals } = await import("@/lib/cleaner/diskReport");
+  const previous = process.env.LLV_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(SANDBOX, "proposal-cleaner-"));
+  process.env.LLV_STATE_DIR = root;
+  try {
+    for (let i = 0; i < 10; i++) await recordDiskCleanerReport({
+      id: `routine-${i}`, project: PROJECT, mode: "on", episode: null, startedAt: NOW - MINUTE, before: [],
+      finished: { at: NOW - 1, after: [], pressureLevels: { data: "ok" }, removedCount: 1,
+        removed: { "attempt-temp": 0, release: 4096, evidence: 0 }, errors: 0, uncertain: 0, incomplete: false, kept: [] },
+    });
+    const stateFile = path.join(root, "tick.json");
+    const day = 1500 * MINUTE;
+    const before = new Date(NOW - day).toISOString();
+    writeSeatTickState(PROJECT, { ...emptySeatTickState(), seatEpoch: 7, lastWakeAt: before, lastProposalAt: before }, stateFile);
+    const proposal = async (now: number, crowded = false) => {
+      const rig = harness({ now, stateFile });
+      rig.deps.proposalIssues = async () => crowded ? Array.from({ length: 100 }, (_, i) =>
+        ({ number: i + 1, title: "Long proposal ".repeat(20), labels: [], updatedAt: null })) : [];
+      const record = await runSeatTickCheck(PROJECT, rig.deps);
+      expect(record?.verdict).toBe("proactive");
+      const state = readSeatTickState(PROJECT, stateFile);
+      const pending = await diskCleanerSignals(PROJECT, state.itemsShown, rig.seat);
+      return { text: rig.sent[0]!.text, pending };
+    };
+    const clipped = await proposal(NOW, true);
+    expect(clipped.text).not.toContain("disk-cleaner:summary");
+    expect(clipped.pending).toHaveLength(10);
+    const shown = await proposal(NOW + day);
+    expect(shown.text.match(/disk-cleaner:summary/g)).toHaveLength(1);
+    expect(shown.text).toContain("Проходів із видаленнями: 10");
+    expect(shown.text).toContain("disk-cleaner/reports.json");
+    expect(shown.text).not.toContain(clipped.pending[0]!.label);
+    expect(shown.pending).toEqual([]);
+    const next = await proposal(NOW + 2 * day);
+    expect(next.text).not.toContain("disk-cleaner");
+    expect(next.pending).toEqual([]);
+  } finally {
+    process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 /* An empty log reads exactly like a run that never happened — the ambiguity
    this journal exists to remove — so a check that throws still leaves a line. */
 test("a check that throws still leaves one journal line, naming the failure", async () => {

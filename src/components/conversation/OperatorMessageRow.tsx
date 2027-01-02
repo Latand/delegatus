@@ -15,16 +15,17 @@ import { isWaitingHead, useReportDeliveryIssue, useWaitingHead } from "./unconfi
 /** Keep the same feed renderer from draft through adoption. Only the
  * delivery controls and their evidence change when custody passes to the
  * Viewer. The local queue still owns unsent entries and launch prompts. */
-export function OperatorMessageRow({ conversationId, submissionId, menuScope, ...props }: ComponentProps<typeof FeedMessageRow> & {
+export function OperatorMessageRow({ conversationId, submissionId, menuScope, restoredOperationId, ...props }: ComponentProps<typeof FeedMessageRow> & {
   conversationId?: string;
   submissionId: string;
+  restoredOperationId?: string;
   /** The composer's card the counter files menu requests under. */
   menuScope?: string;
 }) {
   const { entry, canonical, actions, readOnly } = props;
   const { t, locale } = useLocale();
   const provenance = useMessageProvenance();
-  const operationId = entry ? messageRowOperationId(entry) : null;
+  const operationId = entry ? messageRowOperationId(entry) : restoredOperationId;
   const key = entry?.id ?? submissionId;
   // A proven local refusal has no journal operation to look up.
   const localFailure = entry?.state === "failed" && !entry.deliveryUncertain && !operationId && !canonical;
@@ -116,7 +117,7 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
       label={label} detail={detail} technical={technical} actions={actionsList} />
   );
   const presentation = projected || localRetry ? {
-    controls, state: delivery.state, sender: provenance.senderForSubmission(key),
+    controls, state: delivery.state, redirect: copy.redirect, sender: provenance.senderForSubmission(key),
     local: !!entry && !canonical,
   } : null;
   return (

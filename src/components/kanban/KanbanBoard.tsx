@@ -91,7 +91,7 @@ import { StageDraftPanel } from "./StageDraft";
 import { LaneReviewSheet } from "@/components/onDemand/dialogs";
 import { clipTitle, textField, withField } from "./taskText";
 import { BoardHistory, type HistoryEntry } from "./boardHistory";
-import { currentStageId, draftOutcome, pipelineActionOptions, pipelineEnded, shownAttempt, stageDraftable, stageNotStarted, type PipelineActionOption } from "./stagesModel";
+import { currentStageId, draftOutcome, pipelineActionOptions, pipelineEnded, runningPauseTarget, shownAttempt, stageDraftable, stageNotStarted, type PipelineActionOption } from "./stagesModel";
 import { usePipelineActions } from "./usePipelineActions";
 import { useBands } from "./useBands";
 import { BoardTimeline, BoardTimelineToggle } from "./BoardTimeline";
@@ -1800,14 +1800,14 @@ export function KanbanBoard(props: KanbanBoardProps) {
     const title = card.titlePending ? t("kanban.untitled") : card.title;
     const options = new Map(pipelineActionOptions(pipeline).map((option) => [option.action, option] as const));
     const busy = acting.get(pipeline.id);
-    const item = (option: PipelineActionOption, label: string, why: string | null): KanbanMenuItem => {
+    const item = (option: PipelineActionOption, label: string, why: string | null, stopNow = false): KanbanMenuItem => {
       const stageName = option.stageId ? names.get(option.stageId) ?? option.stageId : null;
       return {
         type: "item",
         label,
         why: busy ? t("kanban.pipelineAct.busy", { action: t(`kanban.pipelineAct.pending.${busy}`) }) : refusalWhy(option) ?? why,
         disabled: Boolean(busy) || option.refusal !== null,
-        onSelect: () => startPipelineAction({ pipelineId: pipeline.id, title, action: option.action, stageId: option.stageId, stageName, expectedAttempt: option.attempt, pipeline }),
+        onSelect: () => startPipelineAction({ pipelineId: pipeline.id, title, action: option.action, stageId: option.stageId, stageName, expectedAttempt: option.attempt, pipeline, stopNow }),
       };
     };
     const retry = options.get("retry-stage")!;
@@ -1897,6 +1897,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
         linksItem({ kind: "pipeline", id: pipeline.id }, inCardMenu ? t("workLinks.attachPipeline") : undefined),
         checksItem(pipeline.id),
         item(pauseOrResume, t(`kanban.pipelineAct.label.${pauseOrResume.action}`, { title, stage: "" }), pauseOrResume.action === "pause" ? t("kanban.pipelineAct.pauseWhy") : null),
+        ...(pauseOrResume.action === "pause" && runningPauseTarget(pipeline)
+          ? [item(pauseOrResume, t("kanban.pipelineAct.stopNow"), t("kanban.pipelineAct.stopNowWhy"), true)] : []),
         ...answerItems,
         ...finishItems,
         { type: "sep" },

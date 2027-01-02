@@ -17,6 +17,7 @@ const original = { ...process.env }, root = createGateSandbox();
 Object.assign(process.env, isolatedEnvironment(root, checkEnvironment(original)), { LLV_TOKEN: "key" });
 delete process.env.LLV_SPAWN_CAPABILITY;
 
+const { POST: connect } = await import("@/app/api/links/connect/route");
 const { agentLinksPOST } = await import("./agentLinksHttp");
 const { pollLinkProposals, proposalPorts, readProposals, stopLinkProposalPoller } = await import("./linkProposals");
 const { LINK_QUESTION, linkProposalForm } = await import("./linkProposalSeat");
@@ -41,6 +42,7 @@ beforeEach(() => {
   // This install starts each case with no link record of any address.
   process.env.LLV_STATE_DIR = path.join(root, `consent-${++sequence}`);
   fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true });
+  OPERATOR.cookie = "llv_auth=key; llv_link_owner=" + soloBrowserSession(Date.now(), "link-owner");
   recordProjectRemote(projectIdentityFromRemote(`https://${installs.remote}`, root)!);
 });
 afterEach(async () => { stopLinkProposalPoller(); await installs.stopAll(); });
@@ -54,7 +56,8 @@ afterAll(async () => {
 });
 
 /** The signed-in browser page of an install's operator. */
-const OPERATOR = { cookie: "llv_auth=key", "sec-fetch-site": "same-origin", "content-type": "application/json" };
+const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
+const OPERATOR = { cookie: "", "sec-fetch-site": "same-origin", "content-type": "application/json" };
 const HERE = { host: "127.0.0.1:1" };
 const seatWorld = { ...prototypeWorld, caller: () => ({ conversationId: SEAT, project }), stage: () => null, orchestrator: () => SEAT, root: () => false };
 /** Decisions are recorded for real; nothing is sent to any conversation. */
@@ -67,15 +70,25 @@ let asks = 0;
 async function propose(address: string): Promise<Proposed> {
   const answer = await agentLinksPOST(new NextRequest("http://127.0.0.1:1/api/links/agent", { method: "POST", headers: { ...HERE, "content-type": "application/json" },
     body: JSON.stringify({ action: "propose", clientRequestId: `propose-${++asks}`, address, project }) }), seatWorld);
-  const body = await answer.json() as { proposal: Proposed };
+  let body = await answer.json() as { proposal: Proposed; linkPreview?: string };
+  if (body.linkPreview) {
+    const post = (data: object) => connect(new NextRequest("http://127.0.0.1:1/api/links/connect", { method: "POST", headers: { ...HERE, ...OPERATOR }, body: JSON.stringify(data) }));
+    const preview = await post({ action: "preview", ticket: body.linkPreview, conversation: SEAT });
+    expect(preview.status).toBe(200);
+    const started = await post({ action: "allow", id: (await preview.json()).preview.id });
+    expect(started.status).toBe(200);
+    body = await started.json();
+  }
   expect(answer.status).toBe(200);
   stopLinkProposalPoller();
   return { ...body.proposal, confirmUrl: findSeatRound(body.proposal.reviewId)!.questions![0]!.links![0]!.href };
 }
 /** The operator of the accepting install presses Link on its page. */
 async function confirmThere(there: string, proposal: Proposed): Promise<void> {
-  const answer = await fetch(`${there}/api/links/authorize`, { method: "POST", headers: OPERATOR,
-    body: JSON.stringify({ request: new URL(proposal.confirmUrl).searchParams.get("request"), decision: "link", share: [project] }) });
+  const request = new URL(proposal.confirmUrl).searchParams.get("request");
+  const { review } = await fetch(there + "/api/links/authorize?request=" + request, { headers: { ...OPERATOR, cookie: installs.ownerCookie(there) } }).then(r => r.json());
+  const answer = await fetch(`${there}/api/links/authorize`, { method: "POST", headers: { ...OPERATOR, cookie: installs.ownerCookie(there) },
+    body: JSON.stringify({ request, review, decision: "link", share: [project] }) });
   expect([answer.status, (await answer.json() as { state: string }).state]).toEqual([200, "approved"]);
 }
 /** This install's operator answers the form in the decisions column. */
@@ -195,4 +208,42 @@ test("a solo form in both languages stays within the form limits at its longest,
       expect(questions[0]!.options.findIndex((option) => option.recommended)).toBe(owed === "operator" ? 1 : 0);
     }
   }
+});
+
+test("neither legacy nor preview calls send an unfamiliar request, even with a project and a willing peer", async () => {
+  const work = await installs.install("willing");
+  const post = (input: object) => agentLinksPOST(new NextRequest("http://127.0.0.1:1/api/links/agent", { method: "POST", headers: HERE,
+    body: JSON.stringify({ action: "propose", clientRequestId: "misled", ...input }) }), seatWorld);
+  const stage = await agentLinksPOST(new NextRequest("http://127.0.0.1:1/api/links/agent", { method: "POST", headers: HERE,
+    body: JSON.stringify({ action: "propose", clientRequestId: "stage", address: work, project }) }),
+    { ...seatWorld, stage: () => ({ taskIds: [], project, source: { conversationId: SEAT } }) });
+  expect(stage.status).toBe(403);
+  const answer = await post({ address: work, project });
+  expect(answer.status).toBe(200);
+  const ticket = (await answer.json()).linkPreview;
+  expect(ticket).toBeString();
+  const review = (conversation: string) => connect(new NextRequest("http://127.0.0.1:1/api/links/connect", { method: "POST", headers: { ...HERE, ...OPERATOR },
+    body: JSON.stringify({ action: "preview", ticket, conversation }) }));
+  expect((await review("different")).status).toBe(409);
+  expect((await review(SEAT)).status).toBe(200);
+  expect((await review(SEAT)).status).toBe(409);
+  expect((await post({ preview: true, address: work })).status).toBeGreaterThanOrEqual(400);
+  expect((await post({ preview: true, address: "https://server.example.test", project })).status).toBe(400);
+  await pollLinkProposals();
+  expect(readProposals()).toEqual([]);
+  expect(fs.existsSync(path.join(installs.root, "willing", "links", "requests.json"))).toBe(false);
+  await nothingLinked(work);
+}, 60_000);
+
+test("discovery removes phone sign-in data and leaves the saved address untouched", async () => {
+  const prior = process.env.LLV_TS_URL;
+  process.env.LLV_TS_URL = "https://127.0.0.1:1/path?private=value#fragment";
+  try {
+    const response = await agentLinksPOST(new NextRequest("http://127.0.0.1:1/api/links/agent", { method: "POST", headers: HERE,
+      body: JSON.stringify({ action: "check" }) }), seatWorld);
+    const data = await response.json();
+    expect(data).toMatchObject({ address: null, candidates: [{ origin: "https://127.0.0.1:1" }] });
+    expect(JSON.stringify(data)).not.toMatch(/private=value|fragment/);
+    expect(fs.existsSync(path.join(process.env.LLV_STATE_DIR!, "links", "self.json"))).toBe(false);
+  } finally { if (prior === undefined) delete process.env.LLV_TS_URL; else process.env.LLV_TS_URL = prior; }
 });

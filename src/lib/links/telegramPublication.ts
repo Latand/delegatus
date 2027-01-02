@@ -226,7 +226,9 @@ export async function exchangeTelegramPublications(link: LinkedPeer | null, inpu
   const original = ports;
   ports = { ...original, current: link => { guard(); return original.current(link); } };
   return withViewerOperation("links.telegram-publication", async () => {
-    if (!link || !link.projects.size) return { v: 1 };
+    // v1 Telegram receipts have no project identity. Keep them local when
+    // the owner approved only specific projects on this connection.
+    if (!link || link.limited || !link.projects.size) return { v: 1 };
     authorizeLink(link, ports);
     if (input !== undefined && !validTelegramPublicationPart(input)) throw Error("malformed Telegram publication part");
     const part = input as TelegramPublicationPart | undefined;

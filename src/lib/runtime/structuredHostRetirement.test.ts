@@ -26,8 +26,9 @@ import { FileRuntimeEventStore } from "./eventStore";
 import type { HandoffRow } from "./handoffQueue";
 import { NATIVE_MULTI_AGENT_DENY_FLAG } from "./hostActivityFlags";
 import { STRUCTURED_IMAGE_CAPABILITY } from "./structuredContent";
-import { terminateStructuredHostTree } from "./structuredHostControl";
+import { readStructuredHostRecords, terminateStructuredHostTree } from "./structuredHostControl";
 import {
+  DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS,
   reconcileStructuredHostRetirement,
   RETIREMENT_ABANDONED_RECEIPT_MS,
   STRUCTURED_HOST_RETIREMENT_CLAUSES,
@@ -1944,6 +1945,34 @@ for (const engine of ["codex", "claude", "copilot"] as const) {
     });
   }
 }
+
+test.each(["claude", "codex"] as const)("a %s host left by a dead Viewer appears in inventory and retires once idle for two hours", async engine => {
+  const file = snapshot();
+  const host = file.entries[`claude:${SESSION}`]!;
+  delete file.entries[`claude:${SESSION}`];
+  host.key = { engine, sessionId: SESSION };
+  host.structuredHost!.kind = engine === "codex" ? "codex-app-server" : "claude-broker";
+  host.structuredHost!.activeFlags = [];
+  const owner = { pid: 4200, startIdentity: "4200:7000", bootEpoch: BOOT_EPOCH };
+  host.claimOwner = `structured-host:${JSON.stringify(owner)}`;
+  file.entries[`${engine}:${SESSION}`] = host;
+  file.conversations[CONVERSATION]!.engine = engine;
+  expect(readStructuredHostRecords({ snapshot: () => file, owned: () => false, now: () => NOW })).toMatchObject([
+    { engine, sessionId: SESSION, pid: HOST_PID, conversationId: CONVERSATION, owned: false },
+  ]);
+  const twoHours = 2 * IDLE_MS;
+  expect(structuredHostRetirementIdleMs({}, DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS)).toBe(twoHours);
+  const probe = (age: number) => sweep({
+    snapshot: () => file, owned: () => false,
+    orphanIdleMs: structuredHostRetirementIdleMs({}, DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS)!,
+    ownerProcess: () => "dead",
+    transcriptStat: () => determined({ mtimeMs: NOW - age }),
+  });
+  const early = await probe(twoHours - 1);
+  expect(early.terminated).toEqual([]);
+  expect(early.report.refused).toMatchObject([{ clause: "transcript-idle" }]);
+  expect((await probe(twoHours)).terminated).toMatchObject([{ engine, pid: HOST_PID, owned: false }]);
+});
 
 test("the persisted cursor round-trips Copilot after mixed and protected retirement candidates", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-retirement-copilot-cursor-"));

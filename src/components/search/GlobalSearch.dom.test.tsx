@@ -101,7 +101,7 @@ function stubFetch() {
   });
 }
 
-async function mount(mobile = false) {
+async function mount(mobile = false, projectNames?: Record<string, string>) {
   host = document.createElement("div");
   document.body.append(host);
   const mounted = createRoot(host);
@@ -110,6 +110,7 @@ async function mount(mobile = false) {
     mounted.render(
       <GlobalSearch
         mobile={mobile}
+        projectNames={projectNames}
         onClose={() => { closed += 1; }}
         onOpen={(path) => { opened.push(path); }}
       />,
@@ -215,6 +216,20 @@ test("the first query searches the operator's own messages across every project"
   expect(requests[0]).toContain("speaker=user");
   expect(requests[0]).not.toContain("project=");
   expect(view().querySelector<HTMLElement>('[data-search-scope="mine"]')?.getAttribute("aria-checked")).toBe("true");
+});
+
+test("a result row shows the board's name for its project, and the placeholder when nothing names it", async () => {
+  const named = `repo-${"1".repeat(32)}`, nameless = `repo-${"2".repeat(32)}`;
+  answer = async () => Response.json(page({ items: [row({ project: named }), row({ project: nameless, byteOffset: 40 })], total: 2 }));
+  await mount(false, { [named]: "Harbor Board" });
+
+  type("heliotrope");
+  await settle();
+
+  const texts = [...view().querySelectorAll<HTMLElement>("[data-search-result]")].map((result) => result.textContent);
+  expect(texts[0]).toContain("Harbor Board");
+  expect(texts[1]).toContain("Unnamed project");
+  expect(texts.join(" ")).not.toMatch(/repo-[0-9a-f]/);
 });
 
 test("a result row names the conversation, its project and engine, and marks the matched words", async () => {

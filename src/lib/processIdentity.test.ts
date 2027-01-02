@@ -13,6 +13,7 @@ import {
   processIdentityMayRun,
   processIdentityProvenDead,
   processIdentityStatus,
+  recordedProcessMayRun,
   systemBootEpoch,
   type ProcessIdentityProbe,
 } from "./processIdentity";
@@ -33,6 +34,22 @@ test("a matching pid and start token from an earlier boot is provably dead", () 
     startIdentity: "42:start",
     bootEpoch: "boot-earlier",
   }, probe())).toBe("dead");
+});
+
+test("a local pid proves a recorded exit only in the domain that recorded it", () => {
+  const here = "linux:boot-a:pidns:pid:[4026531836]";
+  const identity = (bootEpoch: string | null) => ({ pid: 42, startIdentity: "42:start", bootEpoch });
+  const missing = probe({ bootEpoch: () => here, pidAlive: () => false });
+  const reused = probe({ bootEpoch: () => here, processIdentity: () => "42:other" });
+  for (const local of [missing, reused]) {
+    expect(recordedProcessMayRun(identity(here), local)).toBe(false);
+    expect(recordedProcessMayRun(identity("linux:boot-a:pidns:pid:[4026532999]"), local)).toBe(true);
+    expect(recordedProcessMayRun(identity("linux:boot-b:pidns:pid:[4026532999]"), local)).toBe(false);
+    expect(recordedProcessMayRun(identity(null), local)).toBe(true);
+  }
+  expect(recordedProcessMayRun(identity(here), probe({ bootEpoch: () => null, pidAlive: () => false }))).toBe(true);
+  expect(recordedProcessMayRun(identity(here), probe({ bootEpoch: () => here }))).toBe(true);
+  expect(recordedProcessMayRun(identity(here), probe({ bootEpoch: () => here, processExited: () => true }))).toBe(false);
 });
 
 test("a PID namespace change on the same Linux boot keeps a live process unverified", () => {

@@ -1756,6 +1756,8 @@ class CheckoutIntegration(unittest.TestCase):
                     result = deploy.run_switch(self.adapter, TARGET, samples=1, interval=0, timeout=2)
                 self.assertEqual(result["relocation"]["stopSubmitted"], stop_may_have_run, result)
                 if stop_may_have_run:
+                    pending = json.loads(deploy.restart_intent_file(self.record_file).read_text())
+                    self.assertEqual(pending, self.intents_at_stop[0])
                     cuts = {row["conversationId"]: row for row in self.read_merger_cuts()}
                     self.assertEqual(cuts[conversation]["admissionProof"], "fresh-cut-v1")
                     self.assertEqual(cuts["conversation_previous_merger"], json.loads(prior)[0])
@@ -2319,6 +2321,9 @@ class CheckoutIntegration(unittest.TestCase):
                 return "Slice=" + self.slice + "\nControlGroup=" + (self.service_group if held else "") + weight
             return "KillMode=process\n" + state if "KillMode" in args else state
         if args[:4] == ["systemctl", "--user", "--no-block", "stop"]:
+            intent = deploy.restart_intent_file(self.record_file)
+            self.intents_at_stop = getattr(self, "intents_at_stop", []) + [
+                json.loads(intent.read_text()) if intent.exists() else None]
             if self.stop_refused:
                 raise RuntimeError("command refused")
             self.active = False
@@ -3157,6 +3162,39 @@ class CheckoutIntegration(unittest.TestCase):
         self.assertEqual(self.service_commands()[-1], "start")
         self.assertTrue(result["relocation"]["started"])
 
+    def test_relocation_declares_its_stop_a_restart_for_the_exact_launcher(self):
+        self.relocating(survivors=[150])
+        self.leave_at = {150: self.adapter.clock.now() + 10}
+        launcher = json.loads(self.record_file.read_text())["launcher"]
+        result = deploy.run_switch(self.adapter, TARGET, samples=3, interval=2, timeout=5)
+        self.assertEqual(result["verdict"], "pass")
+        [intent] = self.intents_at_stop
+        self.assertEqual(intent["kind"], "delegatus-service-restart-v1")
+        self.assertEqual(intent["reason"], "deploy-relocation")
+        self.assertEqual(intent["launcher"], {"pid": launcher["pid"], "startIdentity": launcher["startIdentity"]})
+        self.assertGreater(deploy.parse_time(intent["expiresAt"]), deploy.parse_time(intent["requestedAt"]))
+        self.assertEqual(result["relocation"]["restartIntent"], intent["requestId"])
+        # Withdrawn once the stop settled: a later stop of anything is a full stop.
+        self.assertFalse(deploy.restart_intent_file(self.record_file).exists())
+
+    def test_relocation_without_a_launcher_identity_submits_no_stop(self):
+        self.relocating()
+        arm = self.adapter.arm_merger_recovery
+        def lose_launcher_identity(before_stop=None):
+            arm(before_stop=before_stop)
+            if before_stop is not None:
+                record = json.loads(self.record_file.read_text())
+                deploy.write_json(self.record_file, {**record, "launcher": {**record["launcher"], "startIdentity": None}})
+        self.adapter.arm_merger_recovery = lose_launcher_identity
+        with contextlib.suppress(Exception):
+            deploy.run_switch(self.adapter, TARGET, samples=1, interval=1, timeout=5)
+        relocation = self.adapter.relocation
+        self.assertEqual(relocation["outcome"], "stop-refused")
+        self.assertIn("launcher identity unavailable for the restart intent", relocation["diagnostics"])
+        self.assertFalse(relocation["stopSubmitted"])
+        self.assertNotIn("stop", self.service_commands())
+        self.assertFalse(deploy.restart_intent_file(self.record_file).exists())
+
     def test_old_cgroup_released_in_time_moves_the_service_into_its_slice(self):
         self.relocating(survivors=[150])
         self.leave_at = {150: self.adapter.clock.now() + 10}
@@ -3571,10 +3609,48 @@ except BlockingIOError:
         self.assertEqual(self.surviving, {150})
         self.assertEqual(result["verdict"], "fail")
 
+    def test_a_client_killed_by_a_signal_leaves_its_outcome_unknown(self):
+        with self.assertRaises(TimeoutError):
+            deploy.command([sys.executable, "-c", "import os, signal; print('submitted', flush=True); os.kill(os.getpid(), signal.SIGTERM)"])
+        with self.assertRaises(RuntimeError):
+            deploy.command([sys.executable, "-c", "raise SystemExit(1)"])
+
+    def test_a_stop_whose_client_was_killed_keeps_the_restart_intent(self):
+        self.stop_with_dying_client("import os, signal; os.kill(os.getpid(), signal.SIGTERM)")
+
+    def test_a_stop_whose_client_failed_after_submission_keeps_the_restart_intent(self):
+        self.stop_with_dying_client("raise SystemExit(1)")
+
+    def stop_with_dying_client(self, script):
+        client = [sys.executable, "-c", script]
+        self.relocating()
+        execute, submitted = self.adapter.command, []
+        def client_dies(command, cwd=None):
+            if command[:4] == ["systemctl", "--user", "--no-block", "stop"]:
+                execute(command, cwd)
+                submitted.append(True)
+                # The manager delivers TERM only after the client is gone.
+                self.active = True
+                return deploy.command(client)
+            if self.active and submitted == [True] and "list-jobs" in command:
+                # Seen pending once; then the stop settles.
+                submitted.append(False)
+                self.active = False
+                return "7 " + self.adapter.unit + " stop running"
+            return execute(command, cwd)
+        self.adapter.command = client_dies
+        try:
+            deploy.run_switch(self.adapter, TARGET, samples=1, interval=0, timeout=2)
+        finally:
+            self.adapter.command = execute
+        self.assertEqual(submitted, [True, False])
+        self.assertEqual(json.loads(deploy.restart_intent_file(self.record_file).read_text()), self.intents_at_stop[-1])
+
     def test_a_refused_stop_still_ends_with_a_start(self):
         self.relocating()
         self.stop_refused = True
         result = deploy.run_switch(self.adapter, TARGET, samples=3, interval=2, timeout=5)
+        self.assertFalse(deploy.restart_intent_file(self.record_file).exists())
         self.assertEqual(self.service_commands(), ["stop", "start"])
         self.assertTrue(self.active)
         self.assertEqual(result["relocation"]["outcome"], "stop-incomplete")

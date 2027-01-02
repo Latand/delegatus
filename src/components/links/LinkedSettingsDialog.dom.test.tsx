@@ -364,7 +364,7 @@ test("a failed connect is answered under the form and never as this install's ad
   const fx = serve({ status: 200, body: {} }, { links: view("ok", false, null), connect: { status: 409, body: { error: "something-new" } } });
   await mount();
   await connectWith(fx);
-  expect(panel("connect").querySelector("[data-linked-connect-error]")?.textContent).toBe(en("links.error.other", { reason: "something-new" }));
+  expect(panel("connect").querySelector("[data-linked-connect-error]")?.textContent).toBe(en("links.state.unavailable"));
 });
 
 test("a peer's failing sync reads as a sentence, and an unknown code is named", async () => {
@@ -394,6 +394,23 @@ test("each way a board exchange stops reads as its own sentence, naming the fiel
   setLocale("en");
 });
 
+test("each Legatus switch changes just its own connection and reads the saved value back", async () => {
+  const fx = serve({ status: 200, body: {} }, { peers: [peer()], grants: [grant({ legatus: true })] });
+  await mount();
+  const switches = () => [...document.querySelectorAll<HTMLInputElement>('[data-linked-settings] input[role="switch"]')];
+  expect(switches().map(input => input.checked)).toEqual([false, true]);
+  fx.fixture.peers = [peer({ legatus: true })];
+  await click(switches()[0]!);
+  expect(switches().map(input => input.checked)).toEqual([true, true]);
+  fx.fixture.grants = [grant({ legatus: false })];
+  await click(switches()[1]!);
+  expect(switches().map(input => input.checked)).toEqual([true, false]);
+  expect(fx.requests.filter(item => item.method === "PATCH")).toEqual([
+    { method: "PATCH", url: "/api/links", body: { side: "peer", id: "peer-1", legatus: true } },
+    { method: "PATCH", url: "/api/links", body: { side: "grant", id: "grant-1", legatus: false } },
+  ]);
+});
+
 test("everything that worked before still calls the same routes", async () => {
   const fx = serve({ status: 200, body: { code: "ABCDEF-GHJKM-NPQRS", expiresAt: Date.now() + 600_000 } },
     { links: { ...view("ok"), keyOn: false }, peers: [peer()], grants: [grant()], known: [{ key: "repo-1", name: "Board" }] });
@@ -410,7 +427,7 @@ test("everything that worked before still calls the same routes", async () => {
   expect(posted("POST", "/api/links/peers/peer-1").length).toBe(1);
   expect(posted("DELETE", "/api/links/peers/peer-1").length).toBe(1);
   expect(posted("DELETE", "/api/links/grants?id=grant-1").length).toBe(1);
-  await click(document.querySelector('label input[type="checkbox"]')!);
+  await click(document.querySelector('label input[type="checkbox"]:not([role="switch"])')!);
   expect(posted("PATCH", "/api/links/shared")).toEqual([{ all: true }]);
   await allow();
   await click(byText(en("links.cancelCode"))!);
@@ -626,8 +643,8 @@ test("one press asks the other machine, opens its confirmation, and shows the wa
     if (method === "DELETE") { proposals = [{ ...waiting, status: "cancelled", confirmUrl: undefined }]; return Response.json({ removed: true }); }
     return Response.json({ proposals });
   }) as typeof fetch;
-  const opened: { target: string | null; closed: boolean } = { target: null, closed: false };
-  (dom as unknown as { open: () => unknown }).open = () => ({ opener: dom, location: { replace: (url: string) => { opened.target = url; } }, close: () => { opened.closed = true; } });
+  dom.happyDOM.setURL("https://home.example.test/");
+  (dom as unknown as { open: () => unknown }).open = () => { throw Error("popup"); };
   await mount();
   const form = panel("connect").querySelector("form")!;
   await type(form.querySelector(`[aria-label="${en("links.propose.address")}"]`)!, "https://work.example.test");
@@ -635,7 +652,7 @@ test("one press asks the other machine, opens its confirmation, and shows the wa
   await act(async () => { form.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event); });
   await settle();
   expect(fx.requests.find((sent) => sent.method === "POST" && sent.url === "/api/links/connect")?.body).toEqual({ url: "https://work.example.test" });
-  expect(opened).toEqual({ target: confirmUrl, closed: false });
+  expect(dom.location.href).toBe(confirmUrl);
   const card = document.querySelector('[data-linked-proposal="waiting"]')!;
   expect(card.querySelector("[data-linked-match]")!.textContent).toBe("ABCD-EFGH");
   expect(card.querySelector("a[data-linked-confirm]")!.getAttribute("href")).toBe(confirmUrl);
@@ -645,4 +662,204 @@ test("one press asks the other machine, opens its confirmation, and shows the wa
   await click(card.querySelector("[data-linked-propose-cancel]")!);
   expect(fx.requests.some((sent) => sent.method === "DELETE" && sent.url === "/api/links/connect?id=proposal-1")).toBe(true);
   expect(document.querySelector('[data-linked-proposal="cancelled"]')).not.toBeNull();
+});
+
+test("a prepared link shows two plain names and the whole address, cancels and never submits settings", async () => {
+  const calls: object[] = [];
+  const preview = { origin: "https://work.example.test:8443", here: "Home", name: "<b>Server</b>", match: "ABCD-EFGH", id: "local" };
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    calls.push(JSON.parse(String(init?.body)));
+    return Response.json({ preview });
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  const closed: boolean[] = [];
+  const hint = { ticket: "prepared", conversation: "active" };
+  await act(async () => { root!.render(<LinkedSettingsDialog hint={hint} onClose={() => closed.push(true)} />); });
+  await settle();
+  for (const text of [preview.here, preview.name, preview.origin, preview.match]) expect(host.textContent).toContain(text);
+  expect(host.querySelector('input:not([type="checkbox"]),b')).toBeNull();
+  expect(host.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true);
+  await click(host.querySelector("[data-link-cancel]")!);
+  expect(closed).toEqual([true]);
+  expect(calls).toEqual([{ action: "preview", ...hint }, { action: "cancel", id: "local" }]);
+});
+
+test("only tool results from the focused conversation signal a prepared link", async () => {
+  const { previewTicket } = await import("./openLinkedSettings");
+  const ticket = "a".repeat(32);
+  const text = JSON.stringify({ ok: true, linkPreview: ticket });
+  const mcp = (tool: string) => JSON.stringify({ type: "event_msg", payload: { type: "mcp_tool_call_end",
+    invocation: { server: "viewer", tool }, result: { Ok: { content: [{ type: "text", text }] } } } });
+  expect(previewTicket(mcp("link_propose"))).toBe(ticket);
+  expect(previewTicket(mcp("search_memory"))).toBeNull();
+  expect(previewTicket(JSON.stringify({ type: "user", message: { content: [
+    { type: "tool_result", content: "other" }, { type: "tool_result", content: text },
+  ] } }))).toBe(ticket);
+  expect(previewTicket(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text }] } }))).toBeNull();
+  expect(previewTicket(JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: [{ type: "text", text }] }] } }))).toBe(ticket);
+  expect(previewTicket(JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: text } }))).toBe(ticket);
+  expect(previewTicket(JSON.stringify({ type: "response_item", payload: { type: "message", output: text } }))).toBeNull();
+});
+
+test("the receiving computer labels differing names and displays equal names once", async () => {
+  const { LinkAuthorize } = await import("./LinkAuthorize");
+  const peer = "Home computer", label = "Reported server";
+  for (const requestedName of [label, "<img> & server"]) {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    dom.happyDOM.setURL("https://work.example.test/links/authorize?request=selected");
+    globalThis.fetch = (async (input: unknown) => {
+      expect(input).toBe("/api/links/authorize?request=selected");
+      return Response.json({ id: "selected", here: { label }, peer, requestedName, projects: [],
+        state: "pending", match: "ABCD-EFGH", peerId: "fixture", expiresAt: 600000, refusal: null });
+    }) as typeof fetch;
+    await act(async () => { root!.render(<LinkAuthorize />); });
+    await settle();
+    expect(host.textContent).toContain(peer);
+    expect(host.textContent!.split(label)).toHaveLength(2);
+    expect(host.textContent).toContain(requestedName);
+    expect(host.querySelector("img")).toBeNull();
+    expect(host.querySelectorAll("[data-link-name-comparison] dd").length).toBe(label === requestedName ? 0 : 2);
+    expect(host.querySelector("[data-link-authorize-link]")).not.toBeNull();
+    act(() => root!.unmount());
+    root = null;
+  }
+});
+
+test("a fresh ticket follows focus and a late preview is cancelled after switching conversations", async () => {
+  const { LinkedSettingsHost } = await import("./LinkedSettingsHost");
+  const { LINK_RESULT_EVENT } = await import("./openLinkedSettings");
+  const { viewBus } = await import("@/hooks/viewPresenceBus");
+  const before = viewBus.getSlice();
+  dom.happyDOM.setURL("https://home.example.test/");
+  const path = "/sessions/home.jsonl", conversationId = "active";
+  const files = [{ path, conversationId }] as import("@/lib/types").FileEntry[];
+  const result = () => window.dispatchEvent(new window.CustomEvent(LINK_RESULT_EVENT, { detail: { ticket: "prepared", path } }));
+  const calls: object[] = [];
+  const reply = Promise.withResolvers<Response>();
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    calls.push(JSON.parse(String(init?.body)));
+    return reply.promise;
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  try {
+    await act(async () => { root!.render(<LinkedSettingsHost files={files} />); });
+    await act(async () => { result(); });
+    expect(calls).toEqual([]);
+    viewBus.reportSlice({ ...before, focusedPath: path });
+    await act(async () => { result(); });
+    await settle();
+    expect(calls).toEqual([{ action: "preview", ticket: "prepared", conversation: conversationId }]);
+    await act(async () => { viewBus.reportSlice(before); });
+    reply.resolve(Response.json({ preview: { id: "late" } }));
+    await settle();
+    expect(calls[1]).toEqual({ action: "cancel", id: "late" });
+    expect(host.querySelector("[data-linked-settings]")).toBeNull();
+  } finally { viewBus.reportSlice(before); }
+});
+
+test("a lost Allow response recovers the matching proposal only, without resubmitting", async () => {
+  dom.happyDOM.setURL("https://home.example.test/");
+  const preview = { origin: "https://work.example.test", here: "Home", name: "Server", match: "ABCD-EFGH", id: "local" };
+  const confirmUrl = preview.origin + "/links/authorize?request=" + "a".repeat(32);
+  const calls: string[] = [];
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    const action = init?.body ? JSON.parse(String(init.body)).action : "read";
+    calls.push(action);
+    if (action === "allow") throw Error("offline");
+    const proposal = { url: preview.origin, match: preview.match, confirmUrl, status: "waiting" };
+    return Response.json(action === "preview" ? { preview } : { proposals: [{ ...proposal, match: "other", confirmUrl: confirmUrl + "0" }, proposal], peers: [] });
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  await act(async () => { root!.render(<LinkedSettingsDialog hint={{ origin: preview.origin }} onClose={() => {}} />); });
+  await settle();
+  await click(host.querySelector("[data-link-allow]")!);
+  await settle();
+  expect(dom.location.href).toBe(confirmUrl);
+  expect(calls).toEqual(["preview", "allow", "read"]);
+});
+
+test("an unrecognized proposal failure cannot render a peer diagnostic", async () => {
+  serve({ status: 200, body: {} }, { links: view("ok", false, null) });
+  const fallback = globalThis.fetch;
+  const diagnostic = "echo " + "v".repeat(43);
+  globalThis.fetch = (async (input: string, init?: RequestInit) => input === "/api/links/connect"
+    ? Response.json({ proposals: [{ id: "failed", status: "failed", host: "work.example.test", url: "https://work.example.test", error: diagnostic }] })
+    : fallback(input, init)) as typeof fetch;
+  await mount();
+  const failure = document.querySelector('[data-linked-proposal="failed"]')!;
+  expect(failure.textContent).toContain(en("links.state.unavailable"));
+  expect(failure.textContent?.includes(diagnostic)).toBe(false);
+});
+
+test("terminal sign-in clears the fragment before sending its proof, and cannot approve a link", async () => {
+  const { LinkAuthorize } = await import("./LinkAuthorize");
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  dom.happyDOM.setURL("https://work.example.test/links/authorize#owner=fixture");
+  const calls: string[] = [];
+  globalThis.fetch = (async (input: unknown) => {
+    calls.push(String(input), window.location.hash);
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+  await act(async () => { root!.render(<LinkAuthorize />); });
+  await settle();
+  expect(calls).toEqual(["/api/links/owner", ""]);
+  expect(host.textContent).toBe(en("links.confirm.signedIn"));
+  expect(host.querySelector("button")).toBeNull();
+});
+
+test("Allow reviews a changed list again and keeps the unchecked Legatus choice", async () => {
+  const hint = { origin: "https://work.example.test" };
+  const draft = { ...hint, here: "Home", name: "Server", match: "ABCD-EFGH" };
+  const calls: object[] = [];
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    calls.push(JSON.parse(String(init?.body)));
+    if (calls.length > 2) return Response.json({ error: "expired" });
+    return Response.json({ preview: calls.length === 1 ? { ...draft, id: "first", visible: [] }
+      : { ...draft, id: "second", visible: ["Harbor Web", "Studio Notes"] } });
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  await act(async () => { root!.render(<LinkedSettingsDialog hint={hint} onClose={() => {}} />); });
+  await settle();
+  expect(host.textContent).toContain(en("links.review.none"));
+  await click(host.querySelector("input")!);
+  await click(host.querySelector("[data-link-allow]")!);
+  expect(host.querySelector("input")?.checked).toBe(false);
+  expect(host.textContent).toContain(en("links.review.changed"));
+  expect(host.textContent).toContain("Studio Notes");
+  expect(calls).toHaveLength(2);
+  await click(host.querySelector("[data-link-allow]")!);
+  expect(calls.slice(1)).toEqual(["first", "second"].map(id => ({ action: "allow", id, legatus: false })));
+});
+
+test("per-machine project controls keep new projects off and leave ordinary links alone", async () => {
+  const known = [{ key: "widgets", name: "Widgets" }, { key: "notes", name: "Notes" }];
+  const fx = serve({ status: 200, body: {} }, { known, peers: [peer({ allowedProjects: ["widgets"] }), peer({ id: "ordinary" })],
+    grants: [grant({ allowedProjects: [] })] });
+  const fallback = globalThis.fetch;
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    const response = await fallback(input, init);
+    if (input !== "/api/links/shared") return response;
+    return Response.json({ shared: { v: 1, all: true, projects: [] }, known, effective: known, states: [] });
+  }) as typeof fetch;
+  await mount();
+  const inputs = () => [...document.querySelectorAll<HTMLInputElement>("fieldset input")];
+  expect(inputs().map(box => box.checked)).toEqual([true, false, false, false]);
+  await click(inputs()[1]!);
+  await click(inputs()[3]!);
+  expect(fx.requests.filter(call => call.method === "PATCH").map(call => call.body)).toEqual([
+    { side: "peer", id: "peer-1", project: "notes", enabled: true },
+    { side: "grant", id: "grant-1", project: "notes", enabled: true },
+  ]);
 });

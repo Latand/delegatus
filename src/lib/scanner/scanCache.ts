@@ -18,6 +18,7 @@ import { FileScanIncompleteError, isFileScanIncompleteError } from "@/lib/scanne
 import { coordinatedFileScan, resetFileScanCoordinatorForTests, runFileCatalogScan } from "@/lib/scanner/scanCoordinator";
 import { catalogMembershipMatchesOpenCode } from "@/lib/scanner/catalogMembership";
 import { publishInventoryCatalog } from "@/lib/scanner/inventoryCatalog";
+import { registerRetainedProjectCatalog } from "@/lib/scanner/retainedProjectCatalog";
 import type { Engine, FileEntry, PendingQuestion, TranscriptEngine } from "@/lib/types";
 import type { TurnState } from "@/lib/accounts/migration/contracts";
 
@@ -1265,6 +1266,10 @@ export function fileScanCacheStatus(): { inFlight: boolean; subscribers: number 
 export function lastScannedProjectCatalog(): FileScanSnapshot["projectCatalog"] | null {
   return globalFileScanSlot().snapshot?.projectCatalog ?? null;
 }
+
+/* A name lookup peeks: an empty slot stays empty, so no message loads the
+   stored snapshot. */
+registerRetainedProjectCatalog(() => (fileScanCache().get("") as FileScanCacheSlot | undefined)?.snapshot?.projectCatalog ?? null);
 
 /** The last completed scan's rows, uncloned and never starting a scan, for a
     reader on a clock that only reads them ("Asks you"). Null until a scan has

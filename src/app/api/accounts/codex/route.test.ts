@@ -4,13 +4,14 @@ import os from "node:os";
 import path from "node:path";
 
 import { afterAll, expect, spyOn, test } from "bun:test";
+import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
 import { NextRequest } from "next/server";
 
 const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "llv-codex-app-server-route-test-"));
 const OLD_STATE = process.env.LLV_STATE_DIR;
-const OLD_HOME = process.env.LLV_CODEX_HOME;
 process.env.LLV_STATE_DIR = path.join(SANDBOX, "state");
-process.env.LLV_CODEX_HOME = path.join(SANDBOX, "legacy");
+const codexHome = path.join(SANDBOX, "legacy");
+const restoreHomes = setTestAccountHomes({ codex: codexHome });
 
 const { DELETE: remove, POST } = await import("./route");
 const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
@@ -77,10 +78,9 @@ class FakeChild extends EventEmitter {
 
 afterAll(() => {
   setManagedCodexRuntimeForTests(null);
+  restoreHomes();
   if (OLD_STATE === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = OLD_STATE;
-  if (OLD_HOME === undefined) delete process.env.LLV_CODEX_HOME;
-  else process.env.LLV_CODEX_HOME = OLD_HOME;
   fs.rmSync(SANDBOX, { recursive: true, force: true });
 });
 

@@ -70,7 +70,7 @@ jobs:
   # and dispatch. An ordinary PR gates on the newest reviewed pin, which its
   # own native jobs read at the head without waiting for this job.
   codex-versions:
-    if: github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'batch/'))
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'batch/'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     outputs:
@@ -100,7 +100,7 @@ jobs:
 
   native-queue-campaign:
     needs: [codex-versions]
-    if: github.event_name == 'workflow_dispatch' && inputs.native_queue_campaign
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name == 'workflow_dispatch' && inputs.native_queue_campaign) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -146,7 +146,7 @@ jobs:
   # The window's native contracts, split into three shards per supported pin.
   native-codex-runtime:
     needs: [codex-versions]
-    if: (github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign) && (github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'batch/')))
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && ((github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign) && (github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'batch/')))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -194,7 +194,7 @@ jobs:
   # its shards start with every other job instead of after a resolver job.
   native-codex-latest:
     name: native-codex-latest (shard ${{ matrix.shard }})
-    if: github.event_name == 'pull_request' && !(github.base_ref == 'main' && startsWith(github.head_ref, 'batch/'))
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name == 'pull_request' && !(github.base_ref == 'main' && startsWith(github.head_ref, 'batch/'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -248,7 +248,7 @@ jobs:
   # The runtime checks that need no Viewer build start beside the build
   # instead of ahead of it.
   runtime-controls:
-    if: github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -413,7 +413,7 @@ jobs:
   # The Viewer half: one build and pack, then every check that needs the built
   # Viewer or its package runs at once.
   bun-runtime:
-    if: github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -578,7 +578,7 @@ jobs:
   # Only the test runners need installed packages. Plan from the same
   # event trees and pin, before starting the matrix.
   pull-request-plan:
-    if: github.event_name == 'pull_request'
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name == 'pull_request') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -636,7 +636,7 @@ jobs:
   pull-request-tests:
     name: pull-request-tests (shard ${{ matrix.shard }})
     needs: [pull-request-plan]
-    if: github.event_name == 'pull_request' && needs.pull-request-plan.outputs.shards != ''
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name == 'pull_request' && needs.pull-request-plan.outputs.shards != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 140
     strategy:
@@ -648,6 +648,14 @@ jobs:
       - *pr-checkout
       - *pr-base
       - *pr-pin
+      - name: Fetch historical linked peers
+        shell: bash
+        run: |
+          # oldSource archives these trees in both the checkout and shared sample clones.
+          git fetch --no-tags --depth=1 origin \
+            c18ab3551f756a9b5cc521b099a3433553217c87:refs/heads/pipeline-test-legacy-board \
+            a9d5ad5988db89d41a0120665160c561373c438c:refs/heads/pipeline-test-v1-seat \
+            d4f39325767cecfec28e0029cc2c89d606e841c3:refs/heads/pipeline-test-legacy-legatus
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.3
@@ -682,7 +690,10 @@ jobs:
     needs: [runtime-controls, bun-runtime, native-codex-runtime, native-codex-latest, pull-request-plan, pull-request-tests]
     # The separate manual queue campaign intentionally skips the normal jobs.
     # Every PR still receives this verdict, including failed/cancelled parents.
-    if: always() && (github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign)
+    # A pipeline lane's PR skips it, with every heavy job, while the repository
+    # variable LANE_PR_CHECKS is privacy-only: lanes reach main only inside a
+    # merge-batch PR, which runs it in full (docs/batch-branches.md).
+    if: ${{ always() && (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign) }}
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:

@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { reachLineText, useServerReach } from "@/hooks/serverReach";
 import { cachedProjectName } from "@/lib/client/projectNameCache";
-import { isOpaqueProjectKey, projectDisplayName, projectNamesakePlaces, projectTitle } from "@/lib/displayNames";
+import { projectLabel, projectNamesakePlaces } from "@/lib/displayNames";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { useLocale } from "@/lib/i18n";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
@@ -140,17 +140,15 @@ export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {},
   const names = useMemo(
     () => Object.fromEntries(summaries.map((summary) => [
       summary.project,
-      projectDisplayNames[summary.project] ? projectDisplayName(summary.project, projectDisplayNames[summary.project]) : summary.displayName,
+      projectLabel(t, summary.project, projectDisplayNames[summary.project], summary.displayName, cachedProjectName(summary.project)),
     ] as const)),
-    [summaries, projectDisplayNames],
+    [summaries, projectDisplayNames, t],
   );
 
   /* What the desktop's board, its cards and its search call a project: the sidebar's name for it, never a raw key. */
   const nameOf = useMemo(() => new Map(everySummary.map((summary) => [summary.project, summary.displayName.trim()] as const)), [everySummary]);
   const displayName = useCallback((project: string) => {
-    if (isLegatusProject(project)) return t("legatus.title");
-    const named = nameOf.get(project);
-    return projectTitle(project, named && !isOpaqueProjectKey(named) ? named : undefined, cachedProjectName(project)) ?? t("dash.projectUnnamed");
+    return projectLabel(t, project, nameOf.get(project), cachedProjectName(project));
   }, [nameOf, t]);
   const findable = useMemo(() => everySummary.filter(({ project }) => !isLegatusProject(project)), [everySummary]);
   const places = useMemo(() => projectNamesakePlaces(findable, projectRoots(projectCatalog, projectCwds)), [findable, projectCatalog, projectCwds]);

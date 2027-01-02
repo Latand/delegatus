@@ -704,6 +704,7 @@ test("private fallback re-reads receiving-bot membership after Relay refuses", a
   const id = "700000108";
   store.recordLookedUpChat({ id: Number(id), type: "private" }, "member", new Date(now));
   service.setChat(id, "membership-race", true);
+  store.setReceiving("polling"); // The bot's own updates recorded the block, so it is current.
   answer = () => ({ status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } });
   const send = port.send;
   port.send = async (route, input, options) => {
@@ -711,7 +712,7 @@ test("private fallback re-reads receiving-bot membership after Relay refuses", a
     return send(route, input, options);
   };
   await expect(service.send({ conversationId: null, clientRequestId: "membership-race", chat: "membership-race", text: "Race" }))
-    .rejects.toMatchObject({ code: "chat_not_allowed" });
+    .rejects.toMatchObject({ code: "bot_not_in_chat", message: expect.stringContaining("blocked the bot") });
   expect(bot.callsOf("sendMessage")).toHaveLength(0);
 });
 test("an uncertain later album item retains the confirmed photo for replies", async () => {

@@ -6,7 +6,7 @@ import { createPortal } from "react-dom";
 import { roleNameById } from "@/components/builderCopy";
 import { Z } from "@/components/layers";
 import { useLocale } from "@/lib/i18n";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectLabel } from "@/lib/displayNames";
 import type { PanelRule, PanelVersion } from "@/lib/memory/rolePanel";
 import { ROLE_MEMORY_BOUNDS, type ScopeKind } from "@/lib/memory/roleTypes";
 import { useModalLayer } from "@/components/modalLayer";
@@ -267,6 +267,8 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
     "launch-refused": t("roleMemory.failure.launchRefused"), "launch-failed": t("roleMemory.failure.launchFailed"),
     "turn-error": t("roleMemory.failure.turnError"), "timed-out": t("roleMemory.failure.timedOut"),
   };
+  // A failed launch carries its own reason after the kind.
+  const failureText = (failure: string) => failure.replace(/^[a-z-]+/, kind => failures[kind] ?? kind);
   const { reading: view, served, failed, saveFailed, lists, act, retry, store } = useProjectRules(project);
   /* What is on screen decides what is read: pages of a level's departed rules, and the earlier texts of an opened rule. */
   const [leftPages, setLeftPages] = useState<Readonly<Record<string, number>>>({});
@@ -432,7 +434,7 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
         <header className={`flex min-h-12 shrink-0 items-center gap-2 border-b border-border px-4 ${paged ? "py-0.5" : "py-2"}`}>
           <SparkGlyph />
           <div className="flex min-w-0 flex-1 flex-col">
-            <h2 id="rules-window-title" className="m-0 truncate text-[15px] font-semibold">{t("memoryProfile.title", { project: projectDisplayName(project, projectNames[project] ?? projectNames[view?.project ?? project]) })}</h2>
+            <h2 id="rules-window-title" className="m-0 truncate text-[15px] font-semibold">{t("memoryProfile.title", { project: projectLabel(t, project, projectNames[project], projectNames[view?.project ?? project]) })}</h2>
             {paged ? null : <p data-rules-starts="" className="m-0 text-[11.5px] leading-4 text-muted [overflow-wrap:anywhere]">{t(scopes.some(scope => scope.kind === "swarm") ? "roleMemory.startsWithSwarm" : "roleMemory.startsWith")}</p>}
           </div>
           {paged || mobile ? null : entry}
@@ -453,7 +455,7 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
           <summary className="cursor-pointer"><RoleMark role="curator" />{t("roleMemory.curator")} · {t("roleMemory.lastRun", { at: view.curation.lastAt ? new Date(view.curation.lastAt).toLocaleString(locale === "uk" ? "uk-UA" : "en-US") : t("roleMemory.never") })} · {view.enabled ? t("roleMemory.nextRun", { at: view.curation.nextAt === undefined ? "…" : view.curation.nextAt ? new Date(view.curation.nextAt).toLocaleString(locale === "uk" ? "uk-UA" : "en-US") : t("roleMemory.noActive") }) : t(view.pausedBy === "memorySource" ? "roleMemory.paused" : "roleMemory.off")}</summary>
           <ol className="m-0 max-h-32 list-none overflow-y-auto p-0">{view.curation.passes.items.map(pass => <li key={pass.id} data-curation-pass={pass.id} className="border-t border-border py-1">
             <div className="flex flex-wrap items-center gap-x-2">
-              <span className="min-w-0"><RoleMark role="curator" />{t("roleMemory.curator")} · {new Date(pass.claimedAt).toLocaleString(locale === "uk" ? "uk-UA" : "en-US")} · {t(`roleMemory.pass.${pass.state}`)}{pass.failure ? ` · ${failures[pass.failure] ?? pass.failure}` : ""} · {t("roleMemory.pass.counts", pass.counts)}</span>
+              <span className="min-w-0"><RoleMark role="curator" />{t("roleMemory.curator")} · {new Date(pass.claimedAt).toLocaleString(locale === "uk" ? "uk-UA" : "en-US")} · {t(`roleMemory.pass.${pass.state}`)}{pass.failure ? ` · ${failureText(pass.failure)}` : ""} · {t("roleMemory.pass.counts", pass.counts)}</span>
               {pass.state === "succeeded" || pass.state === "failed" || pass.state === "partial" ? <button type="button" disabled={!!pass.revertedAt} data-curation-undo={pass.id} onClick={() => void act({ action: "revert-pass", id: pass.id })} className="min-h-9 pr-2 font-semibold text-accent disabled:text-muted">{t(pass.revertedAt ? "roleMemory.pass.undone" : "roleMemory.pass.undo")}</button> : null}
             </div>
             {pass.skippedCount ? <p data-curation-skipped="" className="m-0 text-muted">{t("roleMemory.pass.skipped", { count: pass.skippedCount })}</p> : null}

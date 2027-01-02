@@ -1,5 +1,5 @@
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectDisplayName, projectLabel } from "@/lib/displayNames";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { Workflow } from "@/lib/workflows/types";
 
@@ -166,6 +166,8 @@ export function projectDraftWorkingDirectory(
 }
 
 export interface ProjectSummary {
+  registered?: boolean;
+  hasWork?: boolean;
   project: string;
   displayName: string;
   /** Agents working in the project now, by the one rule the board header,
@@ -199,6 +201,9 @@ export function buildProjectSummaries(
       to it: the conversation it starts counts once its turn runs, under the key
       the scanner gave it. */
   working: ReadonlyMap<string, number> = new Map(),
+  /** The reader's words for a project nothing names. A caller with a later name
+      source leaves it out: the English placeholder reads as "no name". */
+  t: (key: "dash.projectUnnamed") => string = () => "Unnamed project",
 ): ProjectSummary[] {
   const map = new Map<string, ProjectSummary>();
   const summaryFor = (key: string, displayName = projectDisplayName(key)): ProjectSummary => {
@@ -223,6 +228,8 @@ export function buildProjectSummaries(
     const summary = summaryFor(entry.project, projectDisplayName(entry.project, entry.displayName));
     summary.conversations = Math.max(summary.conversations, entry.conversations);
     summary.smt = Math.max(summary.smt, entry.smt);
+    if (entry.registered) summary.registered = true;
+    if (entry.hasTasks) summary.hasWork = true;
     if (entry.recent) summary.catalogOnly = false;
   }
   /* Workflows keep their stamped project reachable even before any transcript
@@ -232,6 +239,7 @@ export function buildProjectSummaries(
     if (wf.state === "closed" || !wf.project) continue;
     const summary = summaryFor(wf.project, projectDisplayName(wf.project, projectDisplayNames[wf.project]));
     summary.catalogOnly = false;
+    summary.hasWork = true;
     if (wf.state === "needs_decision" || wf.state === "paused") summary.attentionCount += 1;
     summary.smt = Math.max(summary.smt, (Date.parse(wf.createdAt) || 0) / 1000);
   }
@@ -239,13 +247,17 @@ export function buildProjectSummaries(
     if ((pipeline.state === "closed" && !pipeline.restored) || !pipeline.project) continue;
     const summary = summaryFor(pipeline.project, projectDisplayName(pipeline.project, projectDisplayNames[pipeline.project]));
     summary.catalogOnly = false;
+    summary.hasWork = true;
     if (pipeline.state === "needs_decision" || pipeline.state === "needs_review" || pipeline.state === "paused") summary.attentionCount += 1;
     summary.smt = Math.max(summary.smt, (Date.parse(pipeline.createdAt) || 0) / 1000);
   }
   if (needsYou) {
     for (const summary of map.values()) summary.attentionCount = needsYou.get(summary.project) ?? 0;
   }
-  for (const summary of map.values()) summary.liveCount = working.get(summary.project) ?? 0;
+  for (const summary of map.values()) {
+    summary.liveCount = working.get(summary.project) ?? 0;
+    summary.displayName = projectLabel(t, summary.project, summary.displayName, projectDisplayNames[summary.project]);
+  }
   return [...map.values()].sort((a, b) => {
     const al = a.attentionCount > 0;
     const bl = b.attentionCount > 0;

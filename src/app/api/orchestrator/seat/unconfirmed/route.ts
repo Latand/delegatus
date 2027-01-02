@@ -8,7 +8,8 @@ import { seatUnconfirmedMessages } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { projectTitle } from "@/lib/displayNames";
+import { operatorLocale } from "@/lib/operator/settings";
+import { projectLabelOf } from "@/lib/projects/projectName";
 import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import { parseOperatorState } from "@/lib/runtime/operatorMessageState";
 import { operatorMessageDelivery } from "@/lib/runtime/operatorMessageDelivery";
@@ -37,7 +38,7 @@ async function workspaceGET(req: NextRequest) {
   const active = orchestratorSeatFor(project).active;
   const view = active?.conversationId ? seatUnconfirmedMessages({
     project, state: peekSeatTickState(project), seat: active, registry: agentRegistry(),
-    projectName: projectTitle(project) ?? project, now: Date.now(),
+    projectName: projectLabelOf(project, operatorLocale() ?? "en"), now: Date.now(),
   }) : null;
   /* No standing alarm for the designated seat: nothing to review, and nothing disclosed. */
   if (!view) return NextResponse.json({ error: "no unconfirmed messages are recorded for this seat" }, { status: 404, headers });

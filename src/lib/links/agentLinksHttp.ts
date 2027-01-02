@@ -22,17 +22,19 @@ import { teamMode } from "@/lib/team/sessions";
 import { requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 
 import { LinkError, projectLinkStates, syncPeer } from "./client";
-import { cancelProposal, listProposals, proposalView, startLinkProposal, type ProposalView } from "./linkProposals";
+import { peerLabel } from "./handoff";
+import { linkOrigin, prepareLink } from "./linkPreview";
+import { cancelProposal, listProposals, proposalView, readProposals, startLinkProposal, type ProposalView } from "./linkProposals";
 import { answerOwedHere, publishLinkProposalForm } from "./linkProposalSeat";
 import { grantRows, peerRows, standingRefusal } from "./protocol";
 import { proxyAdvice } from "./proxySnippet";
-import { checkSavedAddress, currentSelf } from "./self";
+import { checkAddress, currentSelf, localLinkOrigins } from "./self";
 import { knownProjects, patchShared, shareable, sharedProjects } from "./state";
 
 const requestKey = z.string().min(1).max(160);
 export const agentLinksInput = z.discriminatedUnion("action", [
   z.object({ action: z.literal("check"), clientRequestId: requestKey.optional() }).strict(),
-  z.object({ action: z.literal("propose"), clientRequestId: requestKey, address: z.string().min(1).max(2048), name: z.string().min(1).max(100).optional(), project: z.string().min(1).max(512).optional() }).strict(),
+  z.object({ action: z.literal("propose"), clientRequestId: requestKey, preview: z.boolean().optional(), acceptHere: z.boolean().optional(), address: z.string().min(1).max(2048).optional(), name: z.string().min(1).max(400).optional(), project: z.string().min(1).max(512).optional() }).strict(),
   z.object({ action: z.literal("share"), clientRequestId: requestKey, project: z.string().min(1).max(512).optional(), machine: z.string().min(1).max(100).optional() }).strict(),
 ]);
 
@@ -72,15 +74,20 @@ const machines = (project: string) => projectLinkStates().map((link) => ({ machi
 
 async function check(project: string) {
   const before = currentSelf();
-  const checked = before.self?.publicUrl ? await checkSavedAddress() : null;
+  const candidates = await Promise.all(localLinkOrigins().map(async origin => ({ origin, check: (await checkAddress(new URL(origin))).code })));
+  const saved = before.self?.publicUrl;
+  const checked = saved ? candidates.find(row => row.origin === saved)?.check ?? (await checkAddress(new URL(saved))).code : null;
   const { self, state, entry } = currentSelf();
-  const refusal = standingRefusal();
-  const ready = !!self?.publicUrl && !refusal && (checked?.code === "ok" || (checked?.code === "unverified" && !entry.localVouches));
-  const advice = !ready && checked && checked.code !== "ok" ? proxyAdvice(checked.code, self?.publicUrl ?? "", entry) : null;
-  return { install: self ? { label: self.label, id: self.installId } : null, address: self?.publicUrl ?? null,
-    check: checked?.code ?? null, state: refusal ?? state, canAcceptLinks: ready,
+  const available = candidates.filter(row => row.check === "ok");
+  const route = !self?.publicUrl && available.length === 1 ? available[0].origin : null;
+  const refusal = standingRefusal(route ?? undefined);
+  const ready = !refusal && (!!route || (!!saved && saved === self?.publicUrl &&
+    (checked === "ok" || (checked === "unverified" && !entry.localVouches))));
+  const advice = !ready && checked && checked !== "ok" ? proxyAdvice(checked, self?.publicUrl ?? "", entry) : null;
+  return { candidates, install: self ? { label: self.label, id: self.installId } : null, address: self?.publicUrl ?? route,
+    check: route ? "ok" : checked, state: refusal ?? (route ? "ok" : state), canAcceptLinks: ready,
     nextStep: ready ? "This install can accept a link: propose it from the other install with this address."
-      : !self?.publicUrl ? "No public address is saved. The operator saves it in Linked installs; an install without one can still link out with link_propose."
+      : !self?.publicUrl ? "Use a single verified HTTPS origin. If none is available, this machine can still call out. Stop on ambiguous matches."
         : advice ? "Fix the reverse proxy as shown, then check again." : "Open Linked installs on this install: the address check explains what to fix.",
     ...(advice ? { proxy: advice } : {}),
     linked: machines(project), proposals: listProposals().map(({ confirmUrl: _confirmUrl, ...row }: ProposalView) => row) };
@@ -133,11 +140,32 @@ export async function agentLinksPOST(request: NextRequest, source: AgentLinksWor
       const states = machines(project).filter((row) => target.some((entry) => entry.id === row.id));
       return respond({ project: { key: project, name: sharedProjects().find((row) => row.key === project)?.name ?? project }, shared: true, machines: states,
         nextStep: !states.length ? "No machine is linked yet: call link_propose with the other install's address."
+          : target.some(row => row.allowedProjects && !row.allowedProjects.includes(project))
+            ? "The owner can enable this project for the selected machine in Linked installs."
           : states.every((row) => row.project === "linked") ? "Linked on both sides: seat messages and the board cross now."
             : "The other machine shares it too before it is linked: turn it on there (link_share_project from its seat, or Linked installs). A machine that accepted this one shows here after its next sync." });
     }
     const project = input.project === undefined ? undefined : named(input.project);
-    const proposal = await startLinkProposal({ url: input.address, name: input.name, projects: project ? [project] : [], source: { kind: "seat", project: own, conversationId: id } });
+    if (input.preview && project) throw new Refusal("invalid_request", 400);
+    const nextStep = "The owner reviews the address here, then presses Link there. Do not open a link, answer for the owner or ask for a code.";
+    if (input.acceptHere) {
+      if (!input.preview || input.address || input.name) throw new Refusal("invalid_request", 400);
+      return respond({ linkPreview: prepareLink(id, null), nextStep: "Continue in the home computer’s browser. If navigation fails, ask in Delegatus on that computer." });
+    }
+    if (!input.address) throw new Refusal("invalid_request", 400);
+    const url = linkOrigin(input.address, !!project);
+    const seatSource = { kind: "seat" as const, project: own, conversationId: id };
+    const name = peerLabel(input.name ?? "") || new URL(url).hostname.slice(0, 100);
+    const waiting = !input.preview && readProposals().find(row => row.status === "waiting" && row.expires > Date.now() && row.url === url &&
+      row.source.kind === "seat" && row.source.conversationId === id && row.projects.length === (project ? 1 : 0) && row.projects[0]?.key === project);
+    if (!waiting && (input.preview || answerOwedHere(url))) {
+      return respond({ linkPreview: prepareLink(id, { origin: url, name, ...(project ? { project, seat: seatSource } : {}) }), nextStep });
+    }
+    const proposal = waiting || await startLinkProposal({ url, name: input.name, projects: project ? [project] : [], source: seatSource,
+      validate() {
+        authorize();
+        if (answerOwedHere(url)) throw new Refusal("not_permitted", 403);
+      } });
     authorize();
     let reviewId = proposal.reviewId;
     if (!reviewId) {

@@ -27,6 +27,7 @@ import {
   outboxStored,
   OUTBOX_DELIVERED_TTL_MS,
   OUTBOX_LIMIT,
+  retiredSubmissionTimes,
   OUTBOX_MTIME_GRACE_MS,
   outboxCanAdmit,
   outboxStateForReceiptStatus,
@@ -745,6 +746,8 @@ test("issue 626: the unresolved-owner cap deterministically preserves the oldest
   ]);
 
   const queue = readOutbox(conversation);
+  expect(retiredSubmissionTimes(conversation).get("active-owner-0")).toBe(1_000);
+  expect(retiredSubmissionTimes(conversation).has("active-owner-512")).toBe(false);
   expect(queue.find((entry) => entry.id === "pending-oldest-active-text")?.retiredEchoId)
     .toBeUndefined();
   expect(queue.find((entry) => entry.id === "pending-newest-active-text")?.retiredEchoId)

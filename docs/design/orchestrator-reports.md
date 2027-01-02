@@ -1077,9 +1077,11 @@ Both answers are tested at the tool; the ask line is tested at the tick.
   a chosen chat that refuses posts says the reports reach the log only.
 - **Header name**, used by both copies and resolved by
   `reportHeaderName(project)` in `src/lib/projects/settings.ts`:
-  `reportTelegram.name` when the operator set one; else the project's GitHub
-  repository name capitalised, when it has a GitHub remote; else the project's
-  display name from the catalog. A project that skipped the step, like
+  `reportTelegram.name` when the operator set one; else the project's name by
+  the one server rule in `src/lib/projects/projectName.ts` (the name the
+  operator gave the project, the stored alias, the manual project, the scanner's
+  name, the recorded remote's repository, the folder), capitalised when it is
+  the GitHub repository's name. A project that skipped the step, like
   projects B–E today, therefore gets its repository or display name in its
   bridge-only reports. The display name can be a local folder name, which only
   the bridge copy carries: choosing a Telegram chat in the step requires a

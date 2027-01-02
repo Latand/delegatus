@@ -1,3 +1,4 @@
+import { progressArrivalAllowed } from "./operatorMessageJournal";
 import { relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
 import { protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
 import { relaySeatRevocation } from "@/lib/orchestrator/seatStore";
@@ -9,7 +10,7 @@ import { structuredDeliveryHostForConversation } from "./structuredDeliveryContr
 import { processIdentityMayOwn, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { SEND_SEAT_REVOKED_REASON, seatChannelRecord } from "@/lib/orchestrator/seatChannel";
+import { SEND_SEAT_REVOKED_REASON, seatChannelRecord, seatRedirectKey } from "@/lib/orchestrator/seatChannel";
 export { SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import {
   agentRegistry,
@@ -28,7 +29,7 @@ import {
 } from "@/lib/agent/registry";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { registryHotKeysMatching } from "@/lib/agent/sqliteRegistryStore";
+import { registryHotKeysMatching, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
 import { readConfirmedSendEvidence, type ConfirmedSendEvidence } from "./confirmedSend";
@@ -455,6 +456,32 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
     evidence: "delivery-record",
     ...acknowledged,
   };
+}
+
+/**
+ * What became of a launch's first message, including every retry admitted for
+ * it. A retry settles on its own row while the original keeps its failed
+ * answer, so the original alone cannot prove the instruction is finished.
+ */
+export function firstMessageReceiptFor(file: RegistryFile, launchId: string): SendReceipt | null {
+  const operationId = `spawn_message_${launchId}`;
+  const original = sendReceiptFor(file, operationId);
+  const source = file.deliveryOperationOwners[operationId];
+  if (!original) return null;
+  const conversations = new Set([original.conversationId, source?.conversationId].filter((id): id is ViewerConversationId => !!id));
+  const owners = [...conversations].flatMap(id => registryRowsMatching(file, "deliveryOperationOwners", "conversationId", id));
+  const chain = new Set([operationId]);
+  for (let size = 0; size !== chain.size;) {
+    size = chain.size;
+    for (const owner of owners) if (owner.retryOfOperationId
+      && (chain.has(owner.retryOfOperationId) || !!source && owner.deliveryId === source.deliveryId)) chain.add(owner.command.operationId);
+  }
+  chain.delete(operationId);
+  if (!chain.size) return original;
+  const receipts = [original, ...[...chain].flatMap(id => sendReceiptFor(file, id) ?? [])];
+  return receipts.find(receipt => receipt.state === "in-flight") ?? receipts.find(receipt => receipt.state === "delivered")
+    ?? (original.duplicateRisk || !receipts.some(receipt => receipt.duplicateRisk) ? original
+      : { ...original, duplicateRisk: true, resend: "verify-first" });
 }
 
 /**
@@ -1315,6 +1342,41 @@ function pendingLegatusHandoff(operationId: string, receipt: SendReceipt | null,
     resend: "verify-first", duplicateRisk: true };
 }
 
+/** A terminal arrival survives registry compaction. No other progress
+ * state can prove failure, authorize replay or stand in for admission. */
+export function deliveredProgressReceipt(operationId: string, record?: DeliveryProgressRecord | null,
+  journal?: import("bun:sqlite").Database | null): SendReceipt | null {
+  if (!record || record.operationId !== operationId || !operationId
+    || typeof record.conversationId !== "string" || !/^conversation_\S+$/.test(record.conversationId)
+    || (record.kind !== "send" && record.kind !== "steer" && record.kind !== "inject")
+    || (record.originalKey !== null && typeof record.originalKey !== "string")
+    || record.terminal?.state !== "delivered" || typeof record.terminal.at !== "string" || parseTime(record.terminal.at) === null
+    || (record.admittedAt !== null && (typeof record.admittedAt !== "string"
+      || !(Date.parse(record.admittedAt) <= Date.parse(record.terminal.at))))
+    || !progressArrivalAllowed(record, journal)) return null;
+  return { operationId, conversationId: record.conversationId, clientMessageId: record.originalKey, kind: record.kind,
+    state: "delivered", reason: null, acceptedAt: record.admittedAt, settledAt: record.terminal.at,
+    resend: "not-needed", duplicateRisk: false, evidence: "delivery-record" };
+}
+
+/** A scrubbed relay identifies the recipient, but tells us nothing about
+ * consumption. Only a pending payload or an explicit refusal has a verdict. */
+function compactedReceipt(id: string, registry: AgentRegistry, ports: SendSettlementPorts): SendReceipt | null {
+  const relay = retainedLegatusReceipt(id, registry);
+  if (relay && (relay.state === "in-flight" || relay.resend === "safe")) return relay;
+  const record = ports.progress?.get ? ports.progress.get(id) : readDeliveryProgress([id]).get(id);
+  const proof = deliveredProgressReceipt(id, record);
+  if (!proof) return null;
+  // Current relays use the operation as the transport key. A migrated
+  // agenda send may still carry the original agenda key.
+  if (relay && (relay.conversationId !== proof.conversationId || proof.kind !== "send"
+    || (id.startsWith("legatus_") && proof.clientMessageId !== id
+      && (!relay.clientMessageId || relay.clientMessageId !== proof.clientMessageId)))) return null;
+  if (id.startsWith("seat_redirect_") && (proof.kind !== "send"
+    || proof.clientMessageId !== id.replace("seat_redirect_", "seat-redirect:"))) return null;
+  return proof;
+}
+
 export async function resolveSendReceipt(
   operationId: string,
   ports: SendSettlementPorts = {},
@@ -1323,6 +1385,8 @@ export async function resolveSendReceipt(
   const seen = new Set<string>();
   let targetOperation = operationId;
   let redirectedTo: SendReceipt["redirectedTo"];
+  let targetKey: string | null = null;
+  let source: Pick<SendReceipt, "conversationId" | "clientMessageId"> | undefined;
   for (let step = 0; step < 32; step++) {
     if (seen.has(targetOperation)) return null;
     seen.add(targetOperation);
@@ -1338,6 +1402,10 @@ export async function resolveSendReceipt(
       const receipt = original ?? retainedLegatusReceipt(operationId, registry);
       return receipt ? { ...receipt, state: "in-flight", reason: "awaiting delivery to the current orchestrator", resend: "verify-first", duplicateRisk: true } : null;
     }
+    if (redirect.fromOperationId !== targetOperation || (redirectedTo && (redirect.fromConversationId !== redirectedTo.conversationId
+      || redirect.clientMessageId !== targetKey))) return null;
+    source ??= { conversationId: redirect.fromConversationId, clientMessageId: redirect.clientMessageId };
+    targetKey = seatRedirectKey(targetOperation);
     targetOperation = redirect.toOperationId;
     redirectedTo = { operationId: targetOperation, conversationId: redirect.toConversationId };
   }
@@ -1349,14 +1417,33 @@ export async function resolveSendReceipt(
     }
   }
   if (redirectedTo) {
-    const original = sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId);
+    const file = registry.deliverySnapshotForOperation(operationId);
+    const original = sendReceiptFor(file, operationId);
     const target = await settleSendReceipt(targetOperation, ports);
-    const receipt = original ?? retainedLegatusReceipt(operationId, registry);
+    ports.assertActive?.();
+    const receipt = original ?? source;
+    if (original && (original.conversationId !== source?.conversationId || original.clientMessageId !== source.clientMessageId)) return null;
     const latest = target?.reason === SEND_SEAT_REVOKED_REASON ? seatChannelRecord(targetOperation) : null;
     const result = latest?.class === "channel" && latest.outcome !== "dropped"
       ? await resolveSendReceipt(targetOperation, ports)
-      : pendingLegatusHandoff(targetOperation, target, registry) ?? target ?? retainedLegatusReceipt(targetOperation, registry);
-    return receipt && result ? { ...result, operationId, conversationId: receipt.conversationId,
+      : pendingLegatusHandoff(targetOperation, target, registry) ?? target ?? compactedReceipt(targetOperation, registry, ports);
+    if (result && (result.conversationId !== redirectedTo.conversationId || result.clientMessageId !== targetKey)) return null;
+    if (result?.state === "delivered") {
+      const owner = file.deliveryOperationOwners[operationId] ?? deliveryForOperation(file, operationId);
+      // A replacement admits a new payload under a derived key. Reuse the
+      // operator read's two snapshots and recipient proof before projecting
+      // that arrival onto the old submission. Only a bound relay can survive
+      // complete retirement of its source.
+      if (!owner && !retainedLegatusReceipt(operationId, registry)) return null;
+      if (owner?.command.origin?.kind === "operator") {
+        const { operatorMessageDelivery } = await import("./operatorMessageDelivery");
+        const [proof] = await operatorMessageDelivery(registry, [{ operationId, conversationId: owner.conversationId,
+          submissionId: owner.clientMessageId ?? undefined }], { expectedRedirect: redirectedTo });
+        ports.assertActive?.();
+        if (proof?.state !== "confirmed" || !proof.redirected) return null;
+      }
+    }
+    return receipt && result ? { ...result, acceptedAt: original?.acceptedAt ?? result.acceptedAt, operationId, conversationId: receipt.conversationId,
       clientMessageId: receipt.clientMessageId, redirectedTo } : null;
   }
   const receipt = await settleSendReceipt(operationId, ports);
@@ -1367,7 +1454,7 @@ export async function resolveSendReceipt(
   // settlement waited on the runtime. Re-read before exposing resend advice.
   const latest = receipt?.reason === SEND_SEAT_REVOKED_REASON ? seatChannelRecord(operationId) : null;
   if (latest?.class === "channel" && latest.outcome !== "dropped") return resolveSendReceipt(operationId, ports);
-  if (!receipt) return retainedLegatusReceipt(operationId, registry);
+  if (!receipt) return compactedReceipt(operationId, registry, ports);
   if (receipt && receipt.state !== "in-flight") {
     try {
       if (receipt.state === "delivered") cancelSendFailureNotice(receipt.operationId);

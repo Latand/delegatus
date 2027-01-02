@@ -1414,3 +1414,28 @@ test.each(["waiting", "single input", "unanswered", "late", "confirmed", "lost r
     } finally { release.resolve(); first.resolve(await delivered()); queue.retire(); progress.close(); }
   },
 );
+
+test("the watchdog leaves an applied native add open for consumption or removal", async () => {
+  const time = clock();
+  const progress = new DeliveryProgressStore(null, time.now);
+  const journal = fakeJournal();
+  const queue = queueFor(journal.port({ progress, effects: async () => [] }), {}, { now: time.now });
+  try {
+    for (const id of ["applied", "delivered"]) {
+      journal.admit(id, "conversation_fixture");
+      journal.ops.get(id)!.status = id;
+      progress.note(id, "conversation_fixture", { kind: "send", waitReason: "awaiting-turn" });
+    }
+    await queue.drain();
+    await queue.tick();
+    await Bun.sleep(0);
+    expect(progress.get("delivered")?.terminal?.state).toBe("delivered");
+    expect(progress.get("applied")?.terminal).toBeNull();
+    journal.ops.get("applied")!.status = "failed";
+    time.advance(60_000);
+    await queue.drain();
+    await queue.tick();
+    await Bun.sleep(0);
+    expect(progress.get("applied")?.terminal?.state).toBe("failed");
+  } finally { queue.retire(); progress.close(); }
+});

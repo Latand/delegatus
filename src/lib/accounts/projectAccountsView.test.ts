@@ -105,11 +105,12 @@ test("carrying counts only busy conversations of the same engine and project", (
 
 test("the accounts side names the projects one account is bound to, with display names", () => {
   const bindings = [binding(SPARE, ATLAS), binding(SPARE, BEACON), binding(RESERVED, ATLAS), binding(SPARE, ATLAS, "codex")];
-  expect(accountProjectRows("claude", SPARE, bindings, { [ATLAS]: "Atlas" })).toEqual([
+  const label = (project: string) => project === ATLAS ? "Atlas" : "Unnamed project";
+  expect(accountProjectRows("claude", SPARE, bindings, label)).toEqual([
     { project: ATLAS, displayName: "Atlas" },
-    { project: BEACON, displayName: BEACON },
+    { project: BEACON, displayName: "Unnamed project" },
   ]);
-  expect(accountProjectRows("claude", "acct-unbound", bindings)).toEqual([]);
+  expect(accountProjectRows("claude", "acct-unbound", bindings, label)).toEqual([]);
 });
 
 /* The carrier projection resolves a conversation's project the same way the

@@ -109,6 +109,8 @@ export function TrustedRequesters({ relay, target, project, projects, grantStatu
   // An open confirmation takes the place of the control that asked for it, so it sits directly under its own entry.
   const action = confirm?.operation.action;
   const entryId = confirm && "entryId" in confirm.operation ? confirm.operation.entryId : undefined;
+  const confirmingWithoutProject = action === "confirm" && confirm?.subjectProject === null
+    && pending?.status === "candidate" && pending.id === entryId;
   const inPlace = action === "remove" ? view.entries.some(entry => entry.id === entryId)
     : action === "start_enrolment" ? !pending : Boolean(pending);
   function ask(operation: RequesterOperation, subject: string, subjectProject = view!.project) {
@@ -153,7 +155,7 @@ export function TrustedRequesters({ relay, target, project, projects, grantStatu
           {action === "remove" && entryId === entry.id && <div className="basis-full">{confirmation}</div>}
         </li>)}
       </ul>}
-    {pending ? <div data-requester-pending={pending.status} className="space-y-2 rounded-control border border-border p-2">
+    {confirmingWithoutProject ? confirmation : pending ? <div data-requester-pending={pending.status} className="space-y-2 rounded-control border border-border p-2">
       <p className="break-words text-ui font-semibold">{pending.label} · {t(`externalRelay.requesters.status.${pending.status}`)}</p>
       {issued && pending.status === "waiting" && <IssuedCode value={issued} />}
       {pending.candidate && <p className="break-words text-ui">{[pending.candidate.name, pending.candidate.chatTitle].filter(Boolean).join(" · ")} · <When time={pending.candidate.at} /></p>}
@@ -166,12 +168,12 @@ export function TrustedRequesters({ relay, target, project, projects, grantStatu
       </div>}
     </div> : action === "start_enrolment" ? confirmation : view.otherSession ? <p data-requester-pending="other-session" className="text-ui text-muted">
       {t("externalRelay.requesters.otherSession", { time: new Date(view.otherSession.expiresAt).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" }) })}
-    </p> : confirm ? null : view.project && view.canStart ? <form className="flex flex-wrap items-center gap-2"
+    </p> : confirm ? null : view.canStart ? <form className="flex flex-wrap items-center gap-2"
       onSubmit={event => { event.preventDefault(); if (label.trim()) ask({ action: "start_enrolment", relay, target, label: label.trim() }, label.trim()); }}>
       <input className={`min-h-9 min-w-0 flex-1 rounded-control border border-border bg-canvas px-2 text-ui max-sm:min-h-11 ${FOCUS}`} aria-label={t("externalRelay.requesters.label")} placeholder={t("externalRelay.requesters.label")}
         maxLength={128} value={label} disabled={busy} onChange={event => setLabel(event.target.value)} />
       <button type="submit" className={PRIMARY} disabled={busy || !label.trim()}>{t("externalRelay.requesters.action.start_enrolment")}</button>
-    </form> : <p className="text-caption text-muted">{t(view.project ? "externalRelay.requesters.signIn" : "externalRelay.requesters.noProject")}</p>}
+    </form> : <p className="text-caption text-muted">{t("externalRelay.requesters.signIn")}</p>}
     {!inPlace ? confirmation : null}
     {error && <p role="alert" className="text-ui text-warning">{t("externalRelay.requesters.error")}</p>}
     {view.history.length > 0 && <details className="text-caption text-muted">

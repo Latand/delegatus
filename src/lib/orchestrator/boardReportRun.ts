@@ -324,7 +324,7 @@ async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number)
     { DEFAULT_SEAT_TICK_POLICY, SEAT_TICK_WAKE_INTERVAL_MS },
     { repositoryRootForPath },
     { recordedProjectRoot },
-    { projectDisplayName },
+    { projectLabelOf },
   ] = await Promise.all([
     import("node:fs"),
     import("@/lib/pipelines/store"),
@@ -338,7 +338,7 @@ async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number)
     import("@/lib/monitor/seatTick"),
     import("@/lib/projects/identity"),
     import("./seatCommand"),
-    import("@/lib/displayNames"),
+    import("@/lib/projects/projectName"),
   ]);
   const now = Date.now();
   const clock = () => Date.now();
@@ -417,13 +417,12 @@ async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number)
   }
   gaps.push(...github.gaps);
 
-  const origin = delegatusMessageOrigin(BOARD_REPORT_ORIGIN_ROLE, project);
   let needsYou: BoardReportFacts["needsYou"] = null;
   if (needsRead && needsRead !== "timed-out") needsYou = needsRead;
   else gaps.push({ source: "needs-you", reason: needsRead === "timed-out" ? "timed out" : "unreadable" });
   return {
     needsYou,
-    projectName: origin.project ?? projectDisplayName(project),
+    projectName: projectLabelOf(project, "en"),
     seatEpoch: seat.seatEpoch,
     seatConversationId: seat.conversationId,
     now,

@@ -123,6 +123,10 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           const parked = fresh?.state === "paused" || fresh?.state === "needs_decision";
           let due = now + (parked ? PARKED_BACKSTOP_MS : fresh?.state === "running" && fresh.cursor?.state === "pending"
             && isCpuPressureDetail(fresh.stateDetail, "stage start") ? CPU_STAGE_POLL_MS : 30_000);
+          // A launch created in this pass was outside the selected window.
+          // Its first timer still belongs to this acknowledgment.
+          const launchDue = Date.parse(attempt?.controllerWait?.retryAfter ?? "");
+          if (attempt?.state === "spawning" && launchDue > now) due = Math.min(due, launchDue);
           const provisionRetry = Date.parse(fresh?.provisioningWait?.retryAfter ?? "");
           if (provisionRetry > now) due = Math.min(due, provisionRetry);
           const jobDue = fresh ? provisioningDueAt(fresh) : undefined;

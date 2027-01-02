@@ -1,5 +1,6 @@
 import { afterAll, expect, test, spyOn } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
+import { initPipelineRepository } from "@/lib/testing/pipelineRepo.fixture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,21 +9,22 @@ import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
 
 const previousStateDir = process.env.LLV_STATE_DIR;
-const previousCodexHome = process.env.LLV_CODEX_HOME;
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-route-"));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
-process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
-const creatorPath = path.join(process.env.LLV_CODEX_HOME, "sessions", "creator.jsonl");
+const repoDir = path.join(sandbox, "repo");
+const CURRENT_HEAD = initPipelineRepository(repoDir);
+const codexHome = path.join(sandbox, "codex");
+const restoreHomes = setTestAccountHomes({ codex: codexHome, codexCommandDir: path.join(sandbox, "bin") });
+const creatorPath = path.join(codexHome, "sessions", "creator.jsonl");
 fs.mkdirSync(path.dirname(creatorPath), { recursive: true });
 fs.writeFileSync(creatorPath, "{}\n");
 /* The sandbox's Codex account is signed in: a stage on an engine with nobody
    signed in is refused at start (#1876), and these cases start pipelines. */
-fs.writeFileSync(path.join(process.env.LLV_CODEX_HOME, "auth.json"), "{}\n");
+fs.writeFileSync(path.join(codexHome, "auth.json"), "{}\n");
 const { GET, POST } = await import("./route");
 const { agentRegistry } = await import("@/lib/agent/registry");
 const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
 const collectionRequest = (query = "") => new NextRequest(`http://127.0.0.1/api/pipelines${query}`);
-const CURRENT_HEAD = execFileSync("git", ["rev-parse", "HEAD"], { cwd: process.cwd(), encoding: "utf8" }).trim();
 agentRegistry().ensureConversation("codex", creatorPath, null);
 
 test("pipeline responses preserve full JSON and serialize only rows requested by the reader", async () => {
@@ -57,10 +59,9 @@ test("pipeline responses preserve full JSON and serialize only rows requested by
 });
 
 afterAll(() => {
+  restoreHomes();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
-  if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
-  else process.env.LLV_CODEX_HOME = previousCodexHome;
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
@@ -74,7 +75,7 @@ test("pipeline collection route mirrors flow GET and POST shapes", async () => {
     body: JSON.stringify({
       task: "ship",
       src: creatorPath,
-      repoDir: process.cwd(),
+      repoDir,
       baseRef: CURRENT_HEAD,
       stages: [
         { id: "build", kind: "run", prompt: "build", next: "verify" },
@@ -122,8 +123,8 @@ test("pipeline collection GET honours the list filters and refuses a parameter i
 });
 
 /* #1799: the HTTP door answers on the same terms the MCP one does — the base
-   is the controller's to resolve, so nothing here waits on a remote. The test
-   would be reaching this repository's real origin if it did. */
+   is the controller's to resolve, so nothing here waits on a remote. The fixture
+   points at an unreachable origin. */
 test("pipeline POST without baseRef answers at once with the base unresolved (#1799)", async () => {
   const unregister = registerPipelineTick(async () => {});
   const request = new NextRequest("http://127.0.0.1/api/pipelines", {
@@ -132,7 +133,7 @@ test("pipeline POST without baseRef answers at once with the base unresolved (#1
     body: JSON.stringify({
       task: "answer before the fetch",
       src: creatorPath,
-      repoDir: process.cwd(),
+      repoDir,
       stages: [{ id: "build", kind: "run", prompt: "build", next: null }],
     }),
   });
@@ -158,7 +159,7 @@ test("pipeline POST returns a persisted draft id for autoStart false", async () 
     body: JSON.stringify({
       task: "review before start",
       src: creatorPath,
-      repoDir: process.cwd(),
+      repoDir,
       autoStart: false,
       stages: [
         { id: "build", kind: "run", prompt: "build", next: "verify" },
@@ -188,7 +189,7 @@ test("same-origin desktop and mobile global actions create an operator draft wit
     },
     body: JSON.stringify({
       task: "global pipeline action",
-      repoDir: process.cwd(),
+      repoDir,
       autoStart: false,
       stages: [{ id: "implement", kind: "run", role: { roleId: "builder" }, prompt: "{{task}}", next: null }],
     }),
