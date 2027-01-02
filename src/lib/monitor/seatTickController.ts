@@ -4,6 +4,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { legatusDecisionsEnabled } from "@/lib/operator/settings";
 import { bindSeatAgendaNotification, seatAgendaAuthorized } from "./seatAgenda";
 import { SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
+import { NO_COMPACTION } from "@/lib/orchestrator/compactionScan";
 import { automaticReplacementHold } from "@/lib/orchestrator/seatTurnFence";
 import { wakeResponseRecoveryKey } from "./seatWakeResponse";
 import { readSeatQuotaObligation, seatRequestControlled } from "./seatQuotaRecovery";
@@ -84,7 +85,8 @@ import { SeatTickPendingJournal } from "./seatTickPendingJournal";
 import { redactBounded, redactMonitorText } from "./redact";
 import { seatMcpHealth, type SeatMcpHealth } from "./seatMcpHealth";
 import { withChildFinalMessages } from "./childFinalMessage";
-import { renderedSeatTickBullet, seatTickNoteRevision, seatTickProposalMessage, seatTickWakePayload } from "./report";
+import { renderSeatTickNote } from "./seatTickNote";
+import { renderedSeatTickBullet, seatTickCompactionSection, seatTickNoteRevision, seatTickProposalMessage, seatTickWakePayload } from "./report";
 import { SEAT_TICK_WAKE_INTERVAL_MS, seatTickCatchUpItemCursor, seatTickDecision, seatTickPolicy, seatTickReportRequest, seatTickWakeCommit, seatTickWakeCommitPlan, seatTurnProgressing } from "./seatTick";
 import { seatTickFenceBoundMs, seatTickFenceLapsesAt, seatTickFenceRetirableOnAge, seatTickFenceSentence, seatTickReportedFence, seatTickWakeFence } from "./seatTickFence";
 import { effectiveSeatTickSettings, seatTickDefaultInterval, readSeatTickSettingsFile, readTurboSettings, seatTickSettingsAfterLapse, writeSeatTickSettings } from "./seatTickSettings";
@@ -728,7 +730,7 @@ function wakeClientMessageId(
   project: string,
   seatEpoch: number,
   verdict: SeatTickVerdict,
-  context: { fingerprint: string; lastWakeAt: string | null; monitorPrompt: string | null; operatorInstructions: string | null; instructionLines?: SeatTickInstructionLine[]; instructionReview?: string; orders?: readonly string[]; releasedWake?: SeatTickProjectState["releasedWake"] },
+  context: { fingerprint: string; lastWakeAt: string | null; monitorPrompt: string | null; compaction?: string | null; operatorInstructions: string | null; instructionLines?: SeatTickInstructionLine[]; instructionReview?: string; orders?: readonly string[]; releasedWake?: SeatTickProjectState["releasedWake"] },
 ): string {
   const shape = verdict.kind === "wake"
     ? verdict.reasons.map((reason) => reason.kind).sort().join(",")
@@ -744,6 +746,8 @@ function wakeClientMessageId(
   const agendaSignature = agenda.length ? ":" + crypto.createHash("sha256").update(JSON.stringify(agenda)).digest("hex").slice(0, 16) : "";
   return boundedWakeIdentity(`${seatMessageKeys.tick}${project}:${seatEpoch}:${context.lastWakeAt ?? "first"}:${shape}:${fingerprint}`
     + agendaSignature + wakePromptIdentity(context.monitorPrompt)
+    /* A wake answering a compaction carries more text than the same wake without one. */
+    + (context.compaction ? `:compacted-${crypto.createHash("sha256").update(context.compaction).digest("hex").slice(0, 16)}` : "")
     + releasedWakeIdentity(context.releasedWake ?? null), project, seatEpoch);
 }
 
@@ -823,6 +827,7 @@ function wakePromptIdentity(monitorPrompt: string | null): string {
   return `:prompt-${crypto.createHash("sha256").update(monitorPrompt).digest("hex").slice(0, 16)}`;
 }
 
+const SEAT_COMPACTION_MS = 5_000;
 const REVOKED_WAKE_REASON = "the seat tick revoked a wake raised for a seat that has since been replaced";
 /** The same revocation for the other retirement (#1746): the attempt was
     retired unresolved on its age, a later wake carries everything it named, and
@@ -1864,10 +1869,33 @@ function wakeDeliveryPolicy(project: string, commit: import("./types").SeatTickW
     : { origin: delegatusMessageOrigin("seat-tick", project), policy: "context-or-queue" as const };
 }
 
+/** The compaction this wake has to answer (#5055): one no landed wake of this
+    seat has answered yet. */
+function unansweredCompaction(state: SeatTickProjectState, compaction: string | null | undefined): string | null {
+  return compaction && compaction !== NO_COMPACTION && compaction !== state.compactionShown ? compaction : null;
+}
+
+/** Read only for a check that is about to wake the seat: the first read of a
+    long transcript costs file time a quiet check should not spend. */
+async function seatCompactionFor(sources: SeatTickSources, input: SeatTickCheckInput, verdict: SeatTickVerdict): Promise<string | null> {
+  if (!input.seat || !sources.seatCompaction || (verdict.kind !== "wake" && verdict.kind !== "proactive")) return null;
+  const { conversationId } = input.seat;
+  try {
+    return await seatTickBoundedSource("seat-compaction", () => sources.seatCompaction!(conversationId), null, SEAT_COMPACTION_MS);
+  } catch { return null; }
+}
+
 function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdict, { kind: "wake" | "proactive" }>, issues: readonly ProposalIssue[] = [], snapshotAt = new Date(input.now).toISOString(), orders?: SeatTickOrders) {
+  /* After a compaction the seat holds nothing earlier wakes showed it, so the
+     record of what they showed is not consulted. */
+  const compaction = unansweredCompaction(input.state, input.seatCompaction);
+  if (compaction) input = { ...input, state: { ...input.state, noteShown: undefined, autonomyShown: undefined, turboShown: undefined } };
+  /* The note as the seat reads it: every line under its recorded origin (#5047). */
+  const note = renderSeatTickNote(input.settings);
+  const compactionSection = compaction ? seatTickCompactionSection(note) : undefined;
   const autonomyShown = autonomyActive(input.settings.autonomy, input.now) ? `${input.settings.autonomy!.startedAt}:${input.settings.autonomy!.updatedAt}` : undefined;
   const turboShown = turboShownRevision(input.settings.turbo, input.now);
-  const noteShown = seatTickNoteRevision(input.settings.monitorPrompt);
+  const noteShown = seatTickNoteRevision(note);
   const monitorPromptUnchanged = noteShown !== null && input.state.noteShown === noteShown;
   const terminalChildren = input.children.filter((child) => child.status === "terminal").map((child) => child.outcomeId ?? child.conversationId);
   const renderedVerdict = verdict.kind === "wake" ? { ...verdict, items: withChildFinalMessages(verdict.items) } : verdict;
@@ -1875,7 +1903,8 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
   const payload = urgent && renderedVerdict.kind === "wake"
     ? { items: renderedVerdict.items, text: [`A queued message from Legatus.\n\nItems:\n${renderedVerdict.items.map(renderedSeatTickBullet).join("\n")}`,
       // What stands for every wake stands for this one: the seat acts on the message under the same orders.
-      ...seatTickInstructionSections({ reason: input.settings.reason, instructionLines: input.settings.instructionLines, orders: orders?.lines }).map(line => redactMonitorText(line))].join("\n") }
+      ...seatTickInstructionSections({ reason: input.settings.reason, instructionLines: input.settings.instructionLines, orders: orders?.lines }).map(line => redactMonitorText(line)),
+      ...(compactionSection ? ["", redactMonitorText(compactionSection)] : [])].join("\n") }
     : verdict.kind === "wake" ? seatTickWakePayload({
       autonomy: input.settings.autonomy,
       autonomyUnchanged: !!autonomyShown && input.state.autonomyShown === autonomyShown,
@@ -1913,7 +1942,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
       orders: orders?.lines,
-      monitorPrompt: input.settings.monitorPrompt,
+      ...(compactionSection ? { compactionSection } : { monitorPrompt: note }),
       monitorPromptUnchanged,
       mandateCarriesContract: input.seat?.mandateCarriesTickContract === true,
       reportLines: verdict.reportLines,
@@ -1932,7 +1961,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
       orders: orders?.lines,
-      monitorPrompt: input.settings.monitorPrompt,
+      ...(compactionSection ? { compactionSection } : { monitorPrompt: note }),
       monitorPromptUnchanged,
       mandateCarriesContract: input.seat?.mandateCarriesTickContract === true,
     }) };
@@ -1953,7 +1982,8 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     fingerprint: input.changeFingerprint,
     eventsThrough: urgent ? input.state.eventsThrough ?? 0 : input.events.at(-1)?.seq ?? input.state.eventsThrough ?? 0,
     terminalChildren,
-    ...(urgent ? {} : { noteShown }),
+    ...(urgent && !compaction ? {} : { noteShown }),
+    ...(compaction ? { compactionShown: compaction } : {}),
     ...(orders?.shown ? { ordersShown: orders.shown } : {}),
     ...(!urgent && autonomyShown ? { autonomyShown } : {}),
     ...(!urgent && turboShown ? { turboShown } : {}),
@@ -2929,7 +2959,8 @@ async function check(
       const verdict = seatTickDecision(input).verdict;
       if (!input.seat || input.seat.seatEpoch !== wake.seatEpoch || input.seat.conversationId !== wake.conversationId
         || (verdict.kind !== "wake" && verdict.kind !== "proactive")) return null;
-      const { text, commit } = alarmPayload(input, verdict, issues, undefined, seatTickOrders(sources, input.project, input.seat.conversationId, input.state.ordersShown));
+      const seatCompaction = await seatCompactionFor(sources, input, verdict);
+      const { text, commit } = alarmPayload({ ...input, seatCompaction }, verdict, issues, undefined, seatTickOrders(sources, input.project, seatCompaction, input.state.ordersShown));
       return { text, commit };
     },
     mayDispatch: async wake => {
@@ -3123,6 +3154,7 @@ async function check(
     await askRetired();
     appendRecord(record); return record;
   }
+  const seatCompaction = await seatCompactionFor(sources, input, agendaDecision.verdict);
   let proposalIssues: readonly ProposalIssue[] = [];
   if (needsWorkSources(seatTickDecision(input).verdict)) {
     proposalIssues = await (dependencies.proposalIssues ?? defaultProposalIssues)(input.project, sources);
@@ -3222,7 +3254,7 @@ async function check(
     /* The note is shown in full only when this seat's last landed wake did not
        already carry this exact text (#2030). The row is the epoch-scoped one,
        so a successor's first wake still carries it. */
-    const orders = seatTickOrders(sources, input.project, input.seat.conversationId, state.ordersShown);
+    const orders = seatTickOrders(sources, input.project, seatCompaction, state.ordersShown);
     const clientMessageId = wakeClientMessageId(input.project, input.seat.seatEpoch, verdict, {
       fingerprint: state.autoRotation?.wakeRefusal
         ? crypto.createHash("sha256").update(JSON.stringify([input.changeFingerprint, state.autoRotation.wakeRefusal])).digest("hex")
@@ -3236,11 +3268,12 @@ async function check(
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
       orders: orders?.lines,
-      monitorPrompt: input.settings.monitorPrompt,
+      monitorPrompt: renderSeatTickNote(input.settings),
+      compaction: unansweredCompaction(state, seatCompaction),
     });
     state = { ...state, wakeDecidedSince: state.wakeDecidedSince ?? state.outstandingWake?.preparedAt ?? at };
     const payloadVerdict = verdict;
-    const { text, commit, renderedVerdict } = withViewerOperation("seat-tick.payload", () => alarmPayload({ ...input, state }, payloadVerdict, proposalIssues, new Date(gathered.now).toISOString(), orders));
+    const { text, commit, renderedVerdict } = withViewerOperation("seat-tick.payload", () => alarmPayload({ ...input, state, seatCompaction }, payloadVerdict, proposalIssues, new Date(gathered.now).toISOString(), orders));
     verdict = renderedVerdict;
 
     /* The prompt above came off the settings row this check read, not out of
