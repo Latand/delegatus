@@ -48,7 +48,7 @@ export function selectPullRequestTests(root: string, head: string, base: string)
     throw new Error("PR test checkout must be clean at the event head");
   }
   // Both trees are fetched by SHA. The hosted checkout can be shallow because
-  // GitHub resolved their merge base against the base SHA from this event.
+  // the plan job asked GitHub for the merge base with the base branch's tip.
   const changed = git(root, "diff", "--no-renames", "--name-only", "-z", base, head, "--").split("\0").filter(Boolean);
   const scope = discover(root, base, changed);
   const local = plan("pre-push", changed, scope);
