@@ -77,7 +77,6 @@ export function orchestratorRelayPayload(text: string, seat: AuthorizedManagerSe
   // Bound presentation before constructing either copy of the payload. The
   // registry must retain exactly the label MCP bound before HTTP dispatch.
   const sourceProject = messageOriginProject(source.project?.slice(0, 120).trim())
-    ?? messageOriginProject(seat.project?.slice(0, 120).trim())
     ?? "Unnamed project";
   return {
     text: relayMessageText(text, sourceProject),
@@ -256,7 +255,7 @@ export function resolveOrchestratorRelay(
         // name and prelude while verifying the same authenticated sender.
         const origin = originalRows[0].command.origin;
         if (!origin || (seat && !origin.project)) return refused("idempotency_conflict", "the original relay has no source project", 409);
-        const originalText = origin.kind === "agent" && origin.role === "orchestrator" && origin.project
+        const originalText = origin.kind === "agent" && (origin.role === "orchestrator" || origin.linkedSeat) && origin.project
           ? origin.linkedSeat ? linkedSeatRelayMessageText(text, origin.project, origin.linkedSeat) : relayMessageText(text, origin.project)
           : origin.kind === "agent" && origin.role === "owner-relay" ? payload.text : text;
         payload = { text: originalText, origin };

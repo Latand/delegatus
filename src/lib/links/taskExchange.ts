@@ -12,7 +12,7 @@ import { installPrefix } from "./stamp";
 import { applyTaskRows } from "./taskApply";
 import { isPosition, PAGE_ROWS, type Position } from "./taskFeed";
 import { readLogPageInWorker as readLogPage, readScanPageInWorker as readScanPage } from "./taskPageWorker";
-import { decodeWireRow, MalformedRow, TASK_BOARD_WIRE_VERSION, TASK_OPERATOR_WAIT_WIRE_VERSION, TASK_PROTOTYPE_WIRE_VERSION, type WireRow } from "./taskWire";
+import { decodeWireRow, MalformedRow, LEGATUS_WIRE_VERSION, TASK_BOARD_WIRE_VERSION, TASK_OPERATOR_WAIT_WIRE_VERSION, TASK_PROTOTYPE_WIRE_VERSION, type WireRow } from "./taskWire";
 import { linkStoreStep } from "./syncFailure";
 
 /** `detail` names the check a malformed answer failed. */
@@ -168,7 +168,8 @@ export class TaskExchange {
       `still` throws when the link this answer came over no longer stands; it
       is asked after every wait for the store. */
   async accept(body: Record<string, unknown>, linked: ReadonlySet<string>, still: () => void = () => {}): Promise<void> {
-    const advertised = body.taskWireVersion;
+    // A v9 peer changed only the seat address vocabulary.
+    const advertised = body.taskWireVersion === LEGATUS_WIRE_VERSION ? TASK_OPERATOR_WAIT_WIRE_VERSION : body.taskWireVersion;
     const peerVersion = typeof advertised === "number" && Number.isSafeInteger(advertised) && advertised > 0 ? advertised : 0;
     this.waitConfirmed = peerVersion >= TASK_OPERATOR_WAIT_WIRE_VERSION;
     if (!this.waitConfirmed && this.peerTaskWireVersion >= TASK_OPERATOR_WAIT_WIRE_VERSION) {

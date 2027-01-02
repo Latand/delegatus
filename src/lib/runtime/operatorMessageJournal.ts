@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import type { DeliveryProgressRecord } from "./deliveryProgress";
 import type { Database } from "bun:sqlite";
 import type { HeldDelivery } from "@/lib/accounts/migration/contracts";
 import { deliveryRequestDigest, type DeliveryOperationOwner } from "@/lib/agent/registry";
@@ -33,15 +35,48 @@ function nativeArrival(db: Database, owner: DeliveryOperationOwner, digest: stri
   ).get(id, owner.runtimeConversationId);
   if (!row) return undefined;
   const entry: NativeQueueRecord = JSON.parse(row.state_json);
+  return exactNativeInput(entry, id, owner.runtimeConversationId, owner.targetGenerationId, digest)
+    && sameMessageOrigin(entry.versions.find(v => v.operationId === id)?.origin, owner.command.origin);
+}
+
+function exactNativeInput(entry: NativeQueueRecord, id: string, conversation: string, thread: string | null | undefined, digest: string) {
   const proof = canonicalNativeQueueProof(entry.proof);
   const version = entry.versions.find(v => v.revision === proof?.revision);
-  return !!proof && entry.state === "delivered" && entry.entryId === id && entry.conversationId === owner.runtimeConversationId
-    && proof.threadId === owner.targetGenerationId && entry.binding.threadId === proof.threadId
+  return !!proof && entry.state === "delivered" && entry.entryId === id && entry.conversationId === conversation
+    && proof.threadId === thread && entry.binding.threadId === proof.threadId
     && entry.clientUserMessageId === id && proof.clientUserMessageId === id
     && entry.dispatchedRevision === proof.revision && entry.dispatchedTurnId === proof.turnId
     && version?.operationId === id && version.contentDigest === digest
-    && structuredContentDigest(version) === digest && sameMessageOrigin(version.origin, owner.command.origin)
-    && JSON.stringify(version.input) === JSON.stringify(proof.input);
+    && structuredContentDigest(version) === digest && JSON.stringify(version.input) === JSON.stringify(proof.input);
+}
+
+/** Older watchdogs called a native add delivered at queue acceptance. The
+ * entry survives operation compaction and identifies exactly which version
+ * Codex consumed. A busy or malformed journal cannot clear this check. */
+export function progressArrivalAllowed(record: DeliveryProgressRecord, db?: Database | null): boolean {
+  if (db === null) return !fs.existsSync(runtimeJournalPath());
+  if (!db) return withJournal(journal => progressArrivalAllowed(record, journal));
+  try {
+    const row = db.query<{ conversation_id: string; state_json: string }, [string]>(
+      "SELECT conversation_id, state_json FROM native_queue_entries WHERE entry_id = ?"
+    ).get(record.operationId);
+    const operation = db.query<{ receipt_json: string }, [string]>(
+      "SELECT receipt_json FROM operations WHERE operation_id = ?"
+    ).get(record.operationId);
+    if (operation) {
+      const receipt: RuntimeOperationReceipt = JSON.parse(operation.receipt_json);
+      if (receipt.operationId !== record.operationId || receipt.conversationId !== record.conversationId
+        || (record.originalKey && receipt.idempotencyKey !== record.originalKey)
+        || (receipt.kind !== record.kind && !(row && receipt.kind === "native-queue" && record.kind === "send"))
+        || (!row && receipt.nativeQueue) || ["applied", "rejected", "failed"].includes(receipt.status)) return false;
+    }
+    if (!row) return true;
+    if (row.conversation_id !== record.conversationId) return false;
+    const entry: NativeQueueRecord = JSON.parse(row.state_json);
+    const original = entry.versions.find(v => v.revision === 1 && v.operationId === record.operationId);
+    return record.kind === "send" && !!original && entry.dispatchedRevision === original.revision
+      && exactNativeInput(entry, record.operationId, record.conversationId, entry.binding.threadId, original.contentDigest);
+  } catch { return false; }
 }
 
 // The compatibility reader supplies zero for a missing counter. Only an explicit
@@ -69,16 +104,22 @@ interface JournalRow {
   initial: string | null;
 }
 
-/** One read transaction per batch. Only the runtime's actual admission event
- * and closed effect can establish a pristine journal fence. */
-export function withOperatorJournal<T>(filename: string, read: (facts: (owner: DeliveryOperationOwner, held?: HeldDelivery) => JournalFacts) => T): T {
+function withJournal<T>(read: (db: Database | null) => T): T {
   let db: Database | undefined;
   try {
     try {
       db = readOnly(runtimeJournalPath());
       db.exec("BEGIN");
-    } catch { return read(() => ({})); }
-    const journal = db;
+    } catch { return read(null); }
+    return read(db);
+  } finally { db?.close(); }
+}
+
+/** One read transaction per batch. Only the runtime's actual admission event
+ * and closed effect can establish a pristine journal fence. */
+export function withOperatorJournal<T>(filename: string, read: (facts: (owner: DeliveryOperationOwner, held?: HeldDelivery) => JournalFacts, db: Database | null) => T): T {
+  return withJournal(journal => {
+    if (!journal) return read(() => ({}), null);
     return read((owner, held) => {
       try {
         const id = owner.command.operationId;
@@ -161,6 +202,6 @@ export function withOperatorJournal<T>(filename: string, read: (facts: (owner: D
         }
         return { closed: true };
       } catch { return {}; }
-    });
-  } finally { db?.close(); }
+    }, journal);
+  });
 }

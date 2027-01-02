@@ -91,8 +91,9 @@ import { validateMigrationTargetRoot } from "@/lib/accounts/migration/targetRoot
 import { sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
 import type { AccountContext, ProjectSpawnResolution } from "@/lib/accounts/contracts";
 import { accountQuotaVerdict, selectHeadlessAccount } from "@/lib/accounts/headlessSelection";
-import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, fallbackAccountIdsForProject, memberAccountChoice, MemberAccountRefusedError, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
+import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, capacityRefusalOf, fallbackAccountIdsForProject, memberAccountChoice, MemberAccountRefusedError, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
 import { selectionInactiveIds } from "@/lib/accounts/projectSelection";
+import { projectReference } from "@/lib/projects/projectName";
 import {
   ENGINE_NOT_CONNECTED,
   engineNotConnectedDetails,
@@ -857,7 +858,7 @@ function stageAccountRefusal(
       if (read.pool === null && requested) {
         violations.push({
           field: `stages[${index}].account`,
-          message: `stage ${stage.id} names ${engine} account ${requested}, and project ${project} has no ${engine} account list; a member's lane runs on an automatically chosen account`,
+          message: `stage ${stage.id} names ${engine} account ${requested}, and project ${projectReference(project)} has no ${engine} account list; a member's lane runs on an automatically chosen account`,
           expected: STAGE_ACCOUNT_SHAPE,
         });
         continue;
@@ -880,8 +881,8 @@ function stageAccountRefusal(
     violations.push({
       field: `stages[${index}].account`,
       message: allowed.length
-        ? `stage ${stage.id} names ${engine} account ${requested}, which project ${project} does not allow (allowed: ${allowed.join(", ")})`
-        : `stage ${stage.id} names ${engine} account ${requested}, and project ${project} allows no ${engine} account`,
+        ? `stage ${stage.id} names ${engine} account ${requested}, which project ${projectReference(project)} does not allow (allowed: ${allowed.join(", ")})`
+        : `stage ${stage.id} names ${engine} account ${requested}, and project ${projectReference(project)} allows no ${engine} account`,
       expected: STAGE_ACCOUNT_SHAPE,
     });
   }
@@ -15930,11 +15931,11 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
     const engine = attempt.effectiveRole.engine;
     const role = attempt.effectiveRole.roleId;
     const authRefusal = attempt.error === `${engine} account requires authentication`;
-    const capacityRefusal = attempt.error.startsWith(`no allowed ${engine} account has capacity for project ${pipeline.project} (`);
+    const capacityRefusal = capacityRefusalOf(attempt.error, "exhausted", engine, pipeline.project);
     const priorPool = capacityRefusal ? attempt.error.split(`(allowed ${engine} accounts: `)[1]?.split(")")[0]?.split(", ") ?? [] : [];
     const accountRefusal = authRefusal
       || capacityRefusal
-      || attempt.error.startsWith(`no allowed ${engine} account is available for project ${pipeline.project} (`)
+      || capacityRefusalOf(attempt.error, "unavailable", engine, pipeline.project)
       || attempt.error === engineNotConnectedMessage({ stageId: stage.id, role, engine, reason: "signed-out" });
     const controlledAt = Math.max(unixMs(pipeline.pausedAt ?? ""), unixMs(pipeline.resumedAt ?? ""));
     if (accountRefusal && controlledAt < unixMs(attempt.startedAt ?? pipeline.createdAt)
@@ -23514,8 +23515,8 @@ async function applyPipelinePatch(
           if (allowed !== null && !allowed.includes(requested)) {
             return {
               error: allowed.length
-                ? `${engine} account ${requested} is not allowed on project ${pipeline.project} (allowed: ${allowed.join(", ")})`
-                : `project ${pipeline.project} allows no ${engine} account`,
+                ? `${engine} account ${requested} is not allowed on project ${projectReference(pipeline.project)} (allowed: ${allowed.join(", ")})`
+                : `project ${projectReference(pipeline.project)} allows no ${engine} account`,
               status: 409,
             };
           }

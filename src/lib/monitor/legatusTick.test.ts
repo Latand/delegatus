@@ -1224,7 +1224,7 @@ test("a member-bound Legatus gains no reach from having published an agenda form
   expect((await formReadPOST(request("/api/prototype-reviews/read", "POST", { reviewId: own.id }))).status).toBe(403);
 }));
 
-test("a Legatus send to another machine is refused with the local-seat route at the tool, the fence and the HTTP route", () => isolated(async project => {
+test("a Legatus send to a remote project seat is refused with the local-seat route at the tool, the fence and the HTTP route", () => isolated(async project => {
   designate(DESTINATION, destinationWorker);
   const posts: string[] = [];
   const dependencies = { ...productionDomainDependencies,
@@ -1242,6 +1242,8 @@ test("a Legatus send to another machine is refused with the local-seat route at 
   LEGATUS = `conversation_legatus_member_bound_${fixtureSequence}`;
   memberSeat(project);
   for (const urgent of [false, true]) expect(await send(urgent, `member-${urgent}`)).toMatchObject({ ok: false, ...refusal });
+  expect(await service.callTool("send_message_to_orchestrator", { ...body, project: "legatus", clientRequestId: "member-direct" }))
+    .toMatchObject({ ok: false, code: "linked_legatus_unreachable" });
   const direct = await messagePOST(request("/api/orchestrator/message", "POST", { ...body, clientMessageId: "remote-direct" }));
   expect(direct.status).toBe(400);
   expect(await direct.json()).toMatchObject({ ...refusal, admission: "refused" });

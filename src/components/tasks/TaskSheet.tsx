@@ -9,7 +9,7 @@ import { useOlderFinished, useOlderFinishedPages, useWhenVisible, type OlderFini
 import { fmtAge } from "@/components/utils";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useTaskDraft } from "@/hooks/useTaskDraft";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -246,7 +246,7 @@ export function TaskSheet({
         <span className="shrink-0 pl-1 text-[13px] font-bold">
           {view === "new" ? t("tasks.sheetNew") : t("tasks.panelTitle")}
         </span>
-        <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted" title={projectName ?? project}>{projectDisplayName(project, projectName)}</span>
+        <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted" title={projectName ?? project}>{projectLabel(t, project, projectName)}</span>
         <button
           type="button"
           className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[8px] border border-border bg-canvas text-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"

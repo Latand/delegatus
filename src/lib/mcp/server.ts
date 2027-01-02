@@ -1,6 +1,6 @@
 import { relayImages, relayImageGuard, relayImageNote, withRelayImages, MAX_RELAY_IMAGE_CONTENT_BYTES, RELAY_IMAGE_LIMIT_NOTE } from "@/lib/externalRelay/ownerToolContent";
 import { declaredClassSchema, repeatReasonSchema } from "@/lib/pipelines/accounting";
-import { LEGATUS_ROUTE, LINKED_SEAT_RECEIPT_SCOPE } from "@/lib/links/seatMessageContract";
+import { LEGATUS_ROUTE, LINKED_LEGATUS_RECEIPT_SCOPE, LINKED_SEAT_RECEIPT_SCOPE } from "@/lib/links/seatMessageContract";
 import { taskDeclarationSchema, acceptTaskSchema } from "@/lib/tasks/accounting";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { FLOW_RETIREMENT } from "@/lib/flows/retirement";
@@ -3089,6 +3089,8 @@ export interface McpRecoverableTool {
   currentCaller?(): McpRequestCaller;
   canonicalSpawnProject?(project: string): string;
   mayRecoverSpawn?(recorded: McpRequestBinding, caller: McpRequestCaller): boolean;
+  /** A conversation can serve successive relay turns with different grants. */
+  mayRecoverSend?(recorded: McpRequestBinding): boolean;
   /** Read downstream evidence, optionally fencing an unadmitted attempt.
       Must never dispatch, enqueue, retry, withdraw or spawn. */
   recover(binding: McpRequestBinding, options: { legacy: boolean; context?: McpToolCallContext; args?: McpToolArgs; fenceAdmission?: boolean; inheritedSpawn?: boolean; spawnClaim?: "held" | "abandoned" }): Promise<McpRecoveryEvidence>;
@@ -3378,7 +3380,7 @@ export function createMcpToolService(
         // Retained answers may predate the linked seat's destination fields.
         if (result.ok && (typedTool === "send_message_to_orchestrator" || typedTool === "message_receipt")
           && typeof result.operationId === "string" && result.operationId.startsWith("seatmsg_")) {
-          result = { ...result, ...LINKED_SEAT_RECEIPT_SCOPE };
+          result = { ...result, ...(result.recipient === "remote-legatus" ? LINKED_LEGATUS_RECEIPT_SCOPE : LINKED_SEAT_RECEIPT_SCOPE) };
         }
         if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
         if (result.ok && result.replayed && context.refreshPrototypeFormReceipt) result = context.refreshPrototypeFormReceipt(result);
@@ -3845,6 +3847,11 @@ export function createMcpToolService(
           // Older relay bindings omitted gateway authorship. Their cached
           // results may name another author's send and cannot license replay.
           if (typedTool === "send_message_to_orchestrator" && !recorded.sendPayload) return notPermitted();
+          if (tool.mayRecoverSend) {
+            const allowed = tool.mayRecoverSend;
+            if (!allowed(recorded)) return notPermitted();
+            revalidateNative = () => sessionRefusal() ?? (allowed(recorded) ? null : notPermitted());
+          }
           if (record.recoveryResult && (record.stage === "not-executed"
             || (!record.recoveryResult.ok && record.recoveryResult.details?.outcome === "history-expired"))) {
             outcome = "replay";
@@ -4676,8 +4683,8 @@ export const RECOVERY_CONTRACT_DESCRIPTION = [
 const telegramPlainFormat = 'Plain renders [name](tg://user?id=123) and [label](URL) for HTTP(S), other Markdown stays literal, and HTML mentions use <a href="tg://user?id=123">name</a>.';
 
 const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
-  link_check_address: "Check this install's public address, the one another Delegatus install links to. Only the designated seat itself or the operator's own session may ask. Runs the same check as Linked installs and answers the saved address, the result, whether this install can accept a link now, the corrected Caddy and nginx configuration when a proxy fails the check, the linked machines with this project's sharing state, and link proposals. It saves no address and changes no setting; the operator saves an address in Linked installs.",
-  link_propose: "Propose linking this install to another one at its https address. Only the designated seat itself or the operator's own session may ask. Pass address, optionally name for the other machine, and project (this project) to share it on both machines with the same confirmation. Delegatus asks the other install for a request and publishes one decision form whose link opens the confirmation there; after the operator presses Link on that page (and, for an address this install has no link record of, the operator allows it on the form here; on a team install an owner chooses the link on the form), this install collects the code and links by itself and tells the project's seat. No code is ever shown, typed or returned, and you do not open the link. The same address while a proposal waits answers with that proposal and its form. A proposal expires after 10 minutes. No wait parameter.",
+  link_check_address: "Check this install’s configured public, saved and phone origins without saving. Only the designated seat or operator session may ask. Use one verified HTTPS origin. Stop on ambiguity. Also reports proxy advice, linked machines, sharing and proposals.",
+  link_propose: "Prepare a link for the owner in this conversation. Only the designated seat or operator session may ask. Home calls the HTTPS server. Use preview:true, address (HTTPS origin from deployment notes or prior owner instructions), and name (the computer name in the request). Never guess, scan or read browser history. If unknown, ask the server agent in the home computer’s browser with preview:true and acceptHere:true instead of address. The owner checks the address here and presses Link there in the same tab. Never ask for a code or address. Preview keeps sharing unchanged. For explicit project sharing omit preview and name the project. Its decision form still applies.",
   link_share_project: "Share a project with the linked machines. Only the designated seat itself or the operator's own session may ask; a seat shares only its own project. Pass project as a repository key or name, default this project, and machine to report one linked machine. Sharing is per project and reaches every linked machine; the other side shares it too before boards and seat messages cross. On a team install sharing is the owner's and this tool refuses. Answers each machine's state: linked, only-here or only-there.",
   github_app_connect: "Ask once to connect a GitHub repository or grant missing App permissions. Only the designated seat itself or the operator's own session may ask. Pass repository as owner/name or a GitHub URL, optionally owner for a bare name, and permissions as a map of GitHub permission keys to read or write (default contents/write, pull_requests/write, metadata/read). Delegatus sends one decision form with the required GitHub links, then checks for up to 24 hours, proves the credential and declares the repository. It never changes App settings or installs the App itself. When the repository belongs to the calling project, follow the GitHub steps; Delegatus verifies the grant and completes without another answer. For a different project's repository, follow the links and choose Connect in the form. The same clientRequestId replays its first answer; a fresh id reads an open request's current state without a second form. Completion goes to the project's current seat. Running agents retain their launch environment. No wait parameter.",
   pipeline_checks: "Choose Cloud or local checks for a pipeline stage, lane or its project default. Stage scope requires stageId. Cloud is the default. A null execution restores inheritance. The voice companion can ask its project orchestrator to change this setting.",
@@ -4698,7 +4705,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   ].join(" "),
   message_receipt: [
     "Answer what became of one accepted send by the exact `operationId` from the send acknowledgement. OPERATION_UNKNOWN is a non-retryable lookup refusal. Check the original acknowledgement and recover under its original key.",
-    "For a linked `seatmsg_` operation, the destination is the remote project seat. State `queued` means it is waiting in the link outbox. State `accepted` confirms remote admission for delivery to that seat. To reach Legatus, " + LEGATUS_ROUTE + ".",
+    "For a linked `seatmsg_` operation, recipient identifies the remote project seat or main Legatus. State `queued` means it is waiting in the link outbox. State `accepted` confirms remote admission for delivery to that seat. A disabled link can return `not-delivered`. For `unknown`, verify the destination before sending again. For a project seat to reach local Legatus, " + LEGATUS_ROUTE + ".",
     "For a direct conversation send, `state` is `delivered`, `failed` or `in-flight`, reconciled against the durable delivery journal. A later receipt can resolve an in-flight send to delivered or failed.",
     "`resend` says what is safe to do next: `not-needed` (it arrived), `safe` (the record proves it never executed and it is fenced, so the same instruction may be sent again), or `verify-first` (`duplicateRisk` is true — delivery began, or nothing proves it did not, so check the recipient before sending again).",
     "A resend is a NEW `send_message` under a NEW `clientRequestId`: the settled operation is fenced, so repeating the original `clientRequestId` replays that settled answer instead of delivering anything.",
@@ -4840,9 +4847,9 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   start_project: "From the current designated orchestrator, start an explicitly new or existing local project and convey its initial task. Returns a durable operation ID and observed progress. Use the identical clientRequestId and inputs with recoveryOnly to look up that operation.",
   send_message_to_orchestrator: [
     "Legatus sends a message to a local project seat as an agenda item for its next wake. Set urgent to send directly. A busy seat receives it at its next turn boundary. Messages over 1200 UTF-16 units or 1400 JSON-encoded units arrive as a preview with a full text file path. To reach a seat on another machine, Legatus asks the shared project's local seat to relay.",
-    "A designated orchestrator seat may relay to another project's designated seat, or to Legatus on this machine with project \"legatus\" in any letter case. That name always resolves to the currently designated Legatus conversation and is refused with legatus_not_designated when there is none. The recipient sees the sending project and agent authorship, never operator authority. A live owner-tier relay verified by the paired service may also hand the owner's request to a designated seat with operator authority; the server quotes the original owner request and retains agent authorship. A resolved Telegram report reply includes the stored report and is bound to its project and source seat; forward the approval verbatim. Ask one short question for an unresolved ambiguous approval before creating work. Other workers, non-owner relays, pipeline stages, deputies and unidentified callers are refused. If a handoff fails, carry on with your available tools or explain the failure and the owner's concrete next action. Owner relay board tasks default to assigned so the seat tick can wake on unstarted-task; report the task and project, checking that a seat and its tick are enabled. Seat relays must omit Delegatus authority markers and bridge trailers; a seat cannot create a missing recipient. The operator's voice gateway keeps its existing path.",
-    "Only a live owner-tier relay may omit project. The Viewer uses the project configured for the relay target and requires its designated seat. For explicit cross-project requests or report replies, pass the intended project. When the project cannot be resolved, ask the owner which project should receive the request.",
-    "For a shared project, its designated seat can pass machine as a linked machine label, installation id or prefix from get_orchestrator.linkedSeats. The link ends at the remote project seat. A seatmsg_ receipt in state accepted confirms remote admission for delivery to that seat. The receiver treats quoted Legatus decisions as foreign and labels missing source evidence as unverified. To reach Legatus, " + LEGATUS_ROUTE + ". A linked Legatus target is refused with linked_legatus_unreachable.",
+    "A designated orchestrator seat may relay to another project's designated seat, or to Legatus on this machine with project \"legatus\" in any letter case. For a seat, a namesake project can make this ambiguous. The recipient sees the sending project and agent authorship, never operator authority. A live owner-tier relay verified by the paired service may also hand the owner's request to a designated seat with operator authority; the server quotes the original owner request and retains agent authorship. A resolved Telegram report reply includes the stored report and is bound to its project and source seat; forward the approval verbatim. For unclear work or approval targets, hand the owner’s words verbatim to local Legatus with project \"legatus\". Other workers, non-owner relays, pipeline stages, deputies and unidentified callers are refused. If a handoff fails, carry on with your available tools or explain the failure and the owner's concrete next action. Owner relay board tasks default to assigned so the seat tick can wake on unstarted-task; report the task and project, checking that a seat and its tick are enabled. Seat relays must omit Delegatus authority markers and bridge trailers; a seat cannot create a missing recipient. The operator's voice gateway keeps its existing path.",
+    "Only a live owner-tier relay may omit project. The Viewer uses the project configured for the relay target and requires its designated seat. For explicit cross-project requests or report replies, pass the intended project. For verified owners, missing, unknown or ambiguous local projects go to Legatus once. For owners, the name legatus is reserved. If no local Legatus is designated, the request stays open as a project question. Use the project key to select a namesake. Confirm delivery only from a delivered receipt.",
+    "For a shared project, its designated seat can pass machine as a linked machine label, installation id or prefix from get_orchestrator.linkedSeats. The link ends at the remote project seat. A seatmsg_ receipt in state accepted confirms remote admission for delivery to that seat. The receiver treats quoted Legatus decisions as foreign and labels missing source evidence as unverified. For a project seat to reach local Legatus, " + LEGATUS_ROUTE + ". Only the main Legatus can pass project \"legatus\" and machine to message the other main Legatus. No shared project is needed. For legatus_messages_disabled, ask the owner to enable Legatus messages on both machines in Linked installs. Omit urgent and conversationId. The message carries agent authority only. Check message_receipt for legatus_not_designated. Update Delegatus there if the link lacks support.",
     "Both installations must support seat messages. The link can refuse with project_not_linked, link_revoked, peer_unreachable or peer_cannot_relay. Project seats can reply over the same link.",
     "For local delivery, the server resolves the project's selected orchestrator. A dead selected conversation is resumed. Auto-creation of a missing seat requires operator authority. A message still queued when the seat rotates is carried to the new seat. Recovery under the same key does not resend. Use message_receipt with the returned operationId to check the outcome.",
     RECOVERY_CONTRACT_DESCRIPTION,
@@ -4904,24 +4911,24 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   ].join(" "),
   telegram_bot_chats: [
     "List the chats the connected Telegram bots know: per chat `chat` (the alias, else the chat id — the value the other telegram_bot_* tools take), `title`, `type`, `isForum`, `member`, `postAllowed` with `postRefusal` in words when false, `seesAllMessages` with `visibilityNote`, `lastMessageAt` and `storedMessages`; plus the receiving bot's `receiving` state and note. Top-level `bots` lists connected bots; each chat carries `bots` with per-bot membership, posting and topic rights, reason and checkedAt. Membership is checked directly with Telegram, cached and refreshed after refusals.",
-    "A chat appears once the bot has been added to it or has received a message there. Only chats the operator allowlisted with an alias accept posts. Left or removed chats are hidden unless includeInactive is true.",
+    "A chat appears once the bot has been added to it or has received a message there. Private chats of people who opened the bot accept posts unless the operator turned posting off there. Groups, supergroups and channels accept them only after the operator allowed posting. Left or removed chats are hidden unless includeInactive is true.",
     "With no bot connected the answer is still ok, with `connected: false` and a note. Every answer carries `limits`: " + TELEGRAM_BOT_LIMITS.join(" "),
   ].join(" "),
   telegram_bot_send: [
-    "Post through the operator's Telegram bot into an allowlisted chat. `chat` accepts its alias, chat id, @username or t.me chat/topic link. A topic link supplies `topicId` unless one is given explicitly.",
+    "Post through the operator's Telegram bot into a private chat of a person who opened the bot, with no permission to ask for, or into a group or channel the operator allowed. `chat` accepts its alias, chat id, @username or t.me chat/topic link. A person may be named by numeric chat id even when telegram_bot_chats does not list them: Delegatus checks the id with Telegram, accepts only a private chat, sends, and lists the person once Telegram accepts the post. A @username works only for a chat already listed. A topic link supplies `topicId` unless one is given explicitly.",
     "`format` is plain (default) or html (Telegram's HTML subset: b, i, u, s, code, pre, a, blockquote, tg-spoiler). Plain text over 4096 characters is split into up to 4 messages; html over 4096 characters after entity parsing is refused. `replyToMessageId` replies to a message in that chat, `topicId` posts into a forum topic, `silent` sends without a notification.",
-    "The post is attributed in Delegatus to your conversation, resolved server-side. A chat outside the allowlist is refused before anything is sent (chat_not_allowed, bot_not_in_chat, chat_unknown, bot_not_connected). The chat's assigned bot is tried first, then the receiving bot and sending bots that may post. Private chats use the receiving bot alone. Explicit membership or rights refusals allow fallback; ambiguous failures never resend through another bot. Success carries sentBy and refusals; failures carry per-bot refusals with codes including not_enough_rights. Telegram's own refusals come back as forbidden (blocked, removed, or a user who never wrote to the bot), format_invalid, or rate_limited with retryAfterSeconds.",
+    "The post is attributed in Delegatus to your conversation, resolved server-side. A group the operator has not allowed, or a private chat they turned off, is refused before anything is sent (chat_not_allowed); other refusals before sending are bot_not_in_chat, chat_unknown and bot_not_connected. The chat's assigned bot is tried first, then the receiving bot and sending bots that may post. Private chats use the receiving bot alone. Explicit membership or rights refusals allow fallback; ambiguous failures never resend through another bot. Success carries sentBy and refusals; failures carry per-bot refusals with codes including not_enough_rights. When a person never opened the bot or blocked it (bot_not_in_chat or forbidden), the message says so, and only that person can fix it: they open the bot and press Start. Telegram's own refusals come back as forbidden (blocked, removed or not permitted), format_invalid, or rate_limited with retryAfterSeconds.",
     "A refusal answers ok:false with the bot's code as `code` and `retryable` saying whether a retry under a NEW clientRequestId may help (true only for rate_limited, network_failed, timed_out, telegram_failed); send_partial adds `details.sentMessageIds`.",
     "Reusing clientRequestId returns the posted message ids or send_uncertain (not retryable) for an unconfirmed send.",
     telegramPlainFormat,
   ].join(" "),
   telegram_bot_send_media: [
-    "Post a JPEG or PNG photo or a 2–10 photo album to an allowlisted chat. `images` is an array of {path, caption}; each path is absolute on the Viewer host and must resolve, symlinks followed, under the same document roots as telegram_bot_send_document (by default `handoff/` in the Viewer host's home). Hidden paths and the Delegatus state directory are refused. Every file is checked and loaded before Telegram is called; photos are limited to 10 MB and captions to 1024 characters. Captions, requested paths and resolved aliases are screened for credentials before upload; document_secret gives the class and safe field location.",
+    "Post a JPEG or PNG photo or a 2–10 photo album to a chat telegram_bot_send may post in. `images` is an array of {path, caption}; each path is absolute on the Viewer host and must resolve, symlinks followed, under the same document roots as telegram_bot_send_document (by default `handoff/` in the Viewer host's home). Hidden paths and the Delegatus state directory are refused. Every file is checked and loaded before Telegram is called; photos are limited to 10 MB and captions to 1024 characters. Captions, requested paths and resolved aliases are screened for credentials before upload; document_secret gives the class and safe field location.",
     "`format` is plain (default) or html for captions. `replyToMessageId`, `topicId`, `silent`, chat links, attribution and clientRequestId work like telegram_bot_send. Success returns ordered messageIds, sentBy and refusals. Replay returns the receipt or send_uncertain for an unconfirmed send. Sent images appear in telegram_bot_messages with direction out and the kind Telegram gave each one: normally photo, or document when Telegram returned a document. When its answer names no media, as is always so for a clone, the kind is photo after the method used.",
     telegramPlainFormat,
   ].join(" "),
   telegram_bot_send_document: [
-    "Post a file or long report to an allowlisted Telegram chat. MP4 files are delivered as streaming videos (sendVideo). Other files use sendDocument.",
+    "Post a file or long report to a Telegram chat telegram_bot_send may post in. MP4 files are delivered as streaming videos (sendVideo). Other files use sendDocument.",
     "The file is sent directly after the server checks it; an owner confirmation is never requested. Office formulas and computed content do not require approval.",
     "`document.path` is absolute on the Viewer host and must resolve, symlinks followed, under a document root the operator set in the Telegram panel (by default `handoff/` in the Viewer host's home), so write reports there first. Hidden paths and the Delegatus state directory are refused.",
     "Types are .md .markdown .txt .log .json .csv .pdf .png .jpg .jpeg .html .xlsx .docx .pptx .mp4, non-empty, at most 20 MB. Text and Office files, captions, paths and send metadata are screened for private keys, tokens and credentials (including `password: word` assignments). A match returns document_secret with its class, line and safe field or Office package-member location. Remove the credential before sending. Excel formulas, calculated text, conditional formatting, defined names, number formats and recalculation settings are supported. Office inspection includes expanded ZIP members, decoded XML and embedded Office packages up to two levels deep, with a 20 MB total expanded limit and at most 4096 entries across all levels. An Office package that cannot be fully inspected, including one that embeds an OLE object or nests packages deeper, returns document_invalid. Other refusals include document_outside_roots, document_forbidden_path, document_type and document_too_large.",
@@ -4942,17 +4949,17 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "Use history only to answer the operator in this conversation. Never copy message text, names, usernames, chat titles or chat ids into bridge reports, requests or messages to other agents or seats, spawn prompts, task text or details, files, commits, pull requests, issues or lessons. A report may say the answer is in this conversation.",
   ].join(" "),
   telegram_bot_reactions: [
-    "Read the reactions available in an allowlisted Telegram chat using a connected Bot API bot. Use the chat alias or ID from telegram_bot_chats.",
+    "Read the reactions available in a Telegram chat agents may post in, using a connected Bot API bot. Use the chat alias or ID from telegram_bot_chats.",
     "The result's catalog is {kind: 'explicit', reactions: [...]} when the chat sets a list, including an empty list when no reactions are allowed. {kind: 'standard'} means Telegram's standard emoji reactions are available. Paid entries in an explicit catalog are visible but cannot be set by bots.",
   ].join(" "),
   telegram_bot_set_reaction: [
-    "Set one reaction on a specific message in an allowlisted Telegram chat using a connected Bot API bot. Supply the chat alias or ID and the message ID within that chat.",
+    "Set one reaction on a specific message in a Telegram chat telegram_bot_send may post in, using a connected Bot API bot. Supply the chat alias or ID and the message ID within that chat.",
     "Use {type: 'emoji', emoji: '👍'} or an explicitly allowed {type: 'custom_emoji', custom_emoji_id: '…'} from telegram_bot_reactions. The bot's reaction replaces its prior reaction on that message. Paid reactions return reaction_paid_unsupported. Unavailable reactions return reaction_not_allowed. Telegram's per-message limit returns reaction_limit_reached. If delivery is uncertain, reaction_uncertain means Telegram may have applied the change.",
     "Telegram applies an album reaction to the first surviving message in the album.",
   ].join(" "),
   telegram_bot_messages: [
     "Read recent messages the operator's Telegram bot received in one chat, newest first, from Delegatus's local store — a bot has no history API, so only what arrived while it was connected exists.",
-    "`chat` is the alias or chat id from telegram_bot_chats; reading is not limited to allowlisted chats. Page with `limit` and the answer's `nextCursor`; `since` (ISO time, inclusive) bounds how far back; `maxChars` truncates each text (`truncated: true`). Messages the bot posted appear with direction out and `sentBy` naming the posting conversation.",
+    "`chat` is the alias or chat id from telegram_bot_chats; reading is not limited to chats agents may post in. Page with `limit` and the answer's `nextCursor`; `since` (ISO time, inclusive) bounds how far back; `maxChars` truncates each text (`truncated: true`). Messages the bot posted appear with direction out and `sentBy` naming the posting conversation.",
     "`storedSince` is the oldest stored message; nothing older exists locally. Every answer carries `limits` and the chat's `visibilityNote`, which says whether the bot sees every message there.",
   ].join(" "),
   rotate_orchestrator: "Explicitly hand a project's orchestrator seat to a fresh successor: bounded handoff (predecessor transcript reference, open tasks, optional notes), atomic designation switch, manager-authority-only revocation of the predecessor, bidirectional lineage. Callable from any session, including the seat rotating itself; the answer and the durable record both name who triggered it. Never triggered automatically. With closeStuckIntent it rotates nothing and closes the stuck pending intent instead.",
@@ -5160,8 +5167,8 @@ const curatorArchiveSchema = z.array(z.object({ id: z.string(), reason: z.enum([
 
 export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   link_check_address: z.object({ clientRequestId: clientRequestIdSchema.optional() }).strict(),
-  link_propose: z.object({ clientRequestId: clientRequestIdSchema, address: z.string().min(1).max(2048).describe("The other install's https address, with no path."),
-    name: z.string().min(1).max(100).optional().describe("What to call the other machine here."),
+  link_propose: z.object({ clientRequestId: clientRequestIdSchema, preview: z.boolean().optional(), acceptHere: z.boolean().optional(), address: z.string().min(1).max(2048).optional().describe("The other install's https address, with no path."),
+    name: z.string().min(1).max(400).optional().describe("Name from the request. Both screens show up to 100 characters."),
     project: z.string().min(1).max(512).optional().describe("A repository key or name to share on both machines with this link; a seat names its own project.") }).strict(),
   link_share_project: z.object({ clientRequestId: clientRequestIdSchema, project: z.string().min(1).max(512).optional(),
     machine: z.string().min(1).max(100).optional().describe("A linked machine's name or install id.") }).strict(),
@@ -5299,7 +5306,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   message_receipt: z.object({
     clientRequestId: clientRequestIdSchema.optional(),
-    operationId: z.string().min(1).describe("The exact operationId returned by the send. Linked seatmsg_ operations end at the remote project seat."),
+    operationId: z.string().min(1).describe("The exact operationId returned by the send. Linked seatmsg_ operations name a remote seat or main Legatus."),
   }).passthrough(),
   create_task: z.object({
     accounting: taskDeclarationSchema.optional().describe("Freeze acceptance criteria, task class, original-task membership and defect correction link at creation. Unknown fields stay null."),
@@ -5938,10 +5945,10 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   send_message_to_orchestrator: z.object({
     clientRequestId: clientRequestIdSchema,
     recoveryOnly: recoveryOnlySchema,
-    project: z.string().min(1).optional().describe("Project key, display name or repository name. Required except on a verified owner relay using its configured project. A designated seat passes \"legatus\" to reach this machine's Legatus. Ambiguous or unknown projects are refused."),
-    machine: z.string().min(1).optional().describe("Linked machine label, installation id or 8-hex prefix. Delivery ends at that machine's shared project seat. Omit machine for local delivery, including every message to Legatus."),
+    project: z.string().min(1).optional().describe("Project key, display name or repository name. A seat or verified owner relay can pass \"legatus\" for local Legatus. An owner relay may omit project for its paired project. Unresolved local owner requests go to Legatus when designated."),
+    machine: z.string().min(1).optional().describe("Linked machine label, installation id or 8-hex prefix. Selects the shared project seat, or the remote main Legatus when the main Legatus sends with project \"legatus\". Omit machine for local delivery."),
     urgent: z.boolean().optional().describe("Legatus only. Send directly to the seat at its next turn boundary. Omit to include it in the ordinary wake agenda."),
-    text: z.string().min(1).describe("The message. The recipient is resolved server-side as described for this tool: a local send reaches the project's selected seat, and a machine send ends at the remote project seat without resuming or creating it."),
+    text: z.string().min(1).describe("The message. The recipient is resolved server-side as described for this tool: a local send reaches the project's selected seat, and a machine send reaches the remote project seat or main Legatus without creating a seat."),
   }).passthrough(),
   ask_orchestrator_in_parallel: z.object({
     clientRequestId: clientRequestIdSchema,
@@ -6109,7 +6116,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   telegram_bot_send_media: z.object({
     clientRequestId: clientRequestIdSchema,
-    chat: z.string().trim().min(1).describe("The allowlisted chat's alias, id, @username or t.me chat/topic link."),
+    chat: z.string().trim().min(1).describe("The chat's alias, id, @username or t.me chat/topic link; a person's numeric chat id works even when it is not listed."),
     images: z.array(z.object({
       path: z.string().min(1).describe("Absolute JPEG or PNG path on the Viewer host, under a document root (by default handoff/ in the Viewer host's home)."),
       caption: z.string().max(1024).describe("Caption for this image, up to 1024 characters."),
@@ -6121,7 +6128,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   telegram_bot_send_document: z.object({
     clientRequestId: clientRequestIdSchema,
-    chat: z.string().trim().min(1).describe("The allowlisted chat's alias, id, @username or t.me chat/topic link."),
+    chat: z.string().trim().min(1).describe("The chat's alias, id, @username or t.me chat/topic link; a person's numeric chat id works even when it is not listed."),
     document: z.object({
       path: z.string().min(1).describe("Absolute path on the Viewer host, under a document root (by default handoff/ in the Viewer host's home)."),
       filename: z.string().min(1).max(255).optional().describe("The name the chat shows; defaults to the file's own name. Must keep an allowed extension."),
@@ -6138,11 +6145,11 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   telegram_bot_reactions: z.object({
     clientRequestId: clientRequestIdSchema,
-    chat: z.string().trim().min(1).describe("The allowlisted chat's alias or ID."),
+    chat: z.string().trim().min(1).describe("The chat's alias or ID."),
   }).passthrough(),
   telegram_bot_set_reaction: z.object({
     clientRequestId: clientRequestIdSchema,
-    chat: z.string().trim().min(1).describe("The allowlisted chat's alias or ID."),
+    chat: z.string().trim().min(1).describe("The chat's alias or ID."),
     messageId: telegramReactionMessageIdSchema.describe("ID of the message within the specified chat."),
     reaction: telegramReactionSchema.describe("One reaction. Telegram bots can set standard or explicitly allowed custom emoji."),
   }).passthrough(),

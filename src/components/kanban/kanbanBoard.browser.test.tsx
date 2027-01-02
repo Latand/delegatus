@@ -8997,6 +8997,37 @@ describe("linked boards M1 settings", () => {
     } finally { await browser.close(); server.stop(); }
   }, 20_000);
 
+  browserTest("Legatus link switches show independent permissions in both languages and themes", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-scratch", "legatus-link-frames");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links": { self: { label: "Machine A", publicUrl: "https://board.example.test", check: { code: "ok", at: "2026-09-28T00:00:00Z" } }, state: "ok", entry: { port: 8897, publishable: true }, keyOn: true },
+      "/api/links/shared": { shared: { v: 1, all: false, projects: [] }, known: [], states: [] },
+      "/api/links/peers": { peers: [{ id: "fixture-peer", label: "Machine B", url: "https://peer.example.test", state: "active", legatus: true }] },
+      "/api/links/grants": { grants: [{ id: "fixture-grant", label: "Machine C", requests: 12, today: 3, sevenDays: 12, lastUsed: null }] },
+      "/api/links/connect": { proposals: [] },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1280, 390]) {
+        const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 900 }, theme, lang, "reduce", width === 390);
+        try {
+          await openEventDialog(page, "delegatus:open-linked-settings");
+          const dialog = page.locator("[data-linked-settings]");
+          const switches = dialog.getByRole("switch");
+          await switches.nth(1).waitFor();
+          expect(await switches.count()).toBe(2);
+          expect(await switches.first().isChecked()).toBe(true);
+          expect(await switches.last().isChecked()).toBe(false);
+          expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+          await switches.last().scrollIntoViewIfNeeded();
+          if (width === 1280) await page.screenshot({ path: path.join(out, `${lang}-${theme}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 120_000);
+
   browserTest("pairing and shared projects fit at desktop and 390 px", async () => {
     const out = path.resolve(".artifacts/linked-boards-m1");
     fs.mkdirSync(out, { recursive: true });
@@ -9072,6 +9103,122 @@ describe("one-click linking", () => {
     return [...range.getClientRects()].filter((box) => box.width > 0 && (box.left < -0.5 || box.right > innerWidth + 0.5 || box.top < bounds.top - 0.5 || box.bottom > Math.min(bounds.bottom, innerHeight) + 0.5))
       .map((box) => `${Math.round(box.left)},${Math.round(box.top)},${Math.round(box.right)},${Math.round(box.bottom)}`);
   }, selector);
+
+  for (const reverse of [false, true]) browserTest(reverse ? "custom home port keeps guidance on the server" : "automatic review contains keyboard focus and returns it to the composer", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links/connect": (req: Request) => Response.json(reverse ? { acceptHere: new URL(req.url).origin }
+        : { preview: { id: "local", here: "Home", name: "Work", origin: waiting.url, match: waiting.match, known: true, visible: Array.from({ length: 240 }, (_, n) => "Studio project " + n) } }),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const { context, page } = await openFixture(browser, server.base + "?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview",
+        { width: 1440, height: 844 }, "dark", "en", "reduce");
+      try {
+        await page.click('[data-rail-project="harbor"]');
+        await page.locator('[data-id="task:fleet-webhook"] [data-stage="reviewer"]').first().click();
+        const field = page.locator("[data-kanban-reader] textarea:visible").first();
+        await field.waitFor({ timeout: 8000 });
+        await field.focus();
+        const original = page.url();
+        const draft = await field.inputValue();
+        const missing = Promise.withResolvers<void>();
+        await page.route("http://127.0.0.1:8898/**", async route => { await route.abort("connectionrefused"); missing.resolve(); });
+        await page.waitForFunction(() => (window as unknown as { evidence: { presence: { focusedPath?: string }[] } }).evidence.presence.at(-1)?.focusedPath, undefined, { timeout: 8000 });
+        await page.evaluate(() => {
+          const path = (window as unknown as { evidence: { presence: { focusedPath?: string }[] } }).evidence.presence.at(-1)?.focusedPath;
+          window.dispatchEvent(new CustomEvent("delegatus:link-result", { detail: { ticket: "prepared", path } }));
+        });
+        if (reverse) {
+          await missing.promise;
+          await page.locator('[data-linked-settings] [role="alert"]').waitFor({ timeout: 5000 });
+          expect(page.url()).toBe(original);
+          expect(await page.locator("[data-linked-settings]").innerText()).toContain("Ask in Delegatus on the home computer");
+          await page.screenshot({ path: path.join(out, "custom-port-1440-dark-en.png") });
+        } else {
+          await page.locator("[data-link-allow]").waitFor({ timeout: 5000 });
+          const inside = () => page.evaluate(() => !!document.activeElement?.closest("[data-linked-settings]"));
+          expect(await inside()).toBe(true);
+          const list = page.locator("[data-link-visible] li");
+          expect(await list.count()).toBe(240);
+          await list.last().scrollIntoViewIfNeeded();
+          expect(await cut(page, "[data-link-visible] li:last-child")).toEqual([]);
+          await page.keyboard.type("review");
+          await field.evaluate(node => node.focus());
+          for (const key of ["Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
+            await page.keyboard.press(key);
+            expect(await inside()).toBe(true);
+          }
+          expect(await field.inputValue()).toBe(draft);
+          await page.keyboard.press("Escape");
+          await page.locator("[data-linked-settings]").waitFor({ state: "detached", timeout: 5000 });
+          expect(await field.evaluate(node => node === document.activeElement)).toBe(true);
+        }
+      } finally { await context.close(); }
+    } finally { await browser.close(); server.stop(); }
+  }, 60_000);
+
+  browserTest("two owner presses cross origins in the same tab without fields", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const keyFile = path.join(os.tmpdir(), "fixture.key"), cert = path.join(os.tmpdir(), "fixture.crt");
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", keyFile, "-out", cert, "-subj", "/CN=localhost"], { stdio: "ignore" });
+    const here = "Home workstation · Design studio · Main editing desk upstairs · Personal computer";
+    const hereProjects = ["Harbor Web", "Studio Notes", "Design System", "Release Tools"];
+    const thereProjects = ["Harbor Web", "Release Tools", "Analytics"];
+    const name = "Build server · Research group · Shared projects and automated checks · Europe";
+    const peer = "Project server · Engineering workspace · Release builds and integration tests";
+    const calls: string[] = [];
+    const other = await serveEvidenceFixture(out, undefined, {
+      "/api/links/authorize": async (req: Request) => {
+        const post = req.method === "POST";
+        calls.push(post ? (await req.json()).decision : new URL(req.url).searchParams.get("request")!);
+        return Response.json({ id: request, state: post ? "approved" : "pending", peer: here, requestedName: name, peerId: "5f0c2a91",
+          match: waiting.match, expiresAt: waiting.expiresAt, here: { label: peer, url: null }, projects: [], visible: thereProjects, legatus: true, refusal: null });
+      },
+    }, { tls: { site: "projects.example.test", key: fs.readFileSync(keyFile, "utf8"), cert: fs.readFileSync(cert, "utf8") } });
+    const origin = new URL(other.base).origin, confirmUrl = other.base + "links/authorize?request=" + request;
+    const home = await serveEvidenceFixture(out, undefined, {
+      "/api/links/connect": async (req: Request) => {
+        const body = await req.json();
+        calls.push(body.action === "allow" && body.legatus !== true ? "missing-choice" : body.action);
+        return Response.json(body.action === "preview" ? { preview: { id: "local", here, name, origin, match: waiting.match, visible: hereProjects, known: false } }
+          : { proposal: { ...waiting, projects: [], url: origin, confirmUrl } });
+      },
+    });
+    const browser = await chromium.launch({ ...LAUNCH, args: [...LAUNCH.args!, "--ignore-certificate-errors", "--host-resolver-rules=MAP projects.example.test 127.0.0.1"] });
+    try {
+      for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        calls.length = 0;
+        const { context, page, pageErrors } = await openFixture(browser, home.base + "#link=" + encodeURIComponent(origin), { width, height: 844 }, theme, lang, "reduce", width === 390);
+        try {
+          const snap = async (side: string, button: string, labels: string[]) => {
+            await page.locator(button).waitFor({ timeout: 10000 });
+            const selector = side === "home" ? "[data-linked-settings]" : "[data-link-authorize]";
+            const content = page.locator(selector);
+            for (const label of labels) expect(await content.innerText()).toContain(label);
+            expect(await content.locator('input:not([type="checkbox"])').count()).toBe(0);
+            expect(await content.locator("[data-link-visible] li").allTextContents()).toEqual(side === "home" ? hereProjects : thereProjects);
+            if (side === "home") expect(await content.locator('input[type="checkbox"]').isChecked()).toBe(true);
+            expect(await cut(page, selector)).toEqual([]);
+            expect(context.pages()).toHaveLength(1);
+            await page.screenshot({ path: path.join(out, `${side}-${width}-${theme}-${lang}.png`) });
+            await page.locator(button).click();
+          };
+          await snap("home", "[data-link-allow]", [here, name, origin, waiting.match]);
+          await page.waitForURL(confirmUrl);
+          const compared = page.locator("[data-link-name-comparison] dd");
+          await compared.first().waitFor({ timeout: 5000 });
+          const [left, right] = await compared.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+          expect(left.right).toBeLessThanOrEqual(right.left);
+          expect(left.top).toBe(right.top);
+          await snap("server", "[data-link-authorize-link]", [peer, here, name, waiting.match]);
+          await page.locator('[data-link-authorize-state="approved"]').waitFor();
+          expect(calls).toEqual(["preview", "allow", request, "link"]);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); home.stop(); other.stop(); }
+  }, 180_000);
 
   browserTest("the dialog, its proxy fix, the wait and the confirmation read whole at three widths in both languages and themes", async () => {
     fs.mkdirSync(out, { recursive: true });
@@ -28394,7 +28541,7 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
     const until = new Date(Math.min(dayStart + 86_400_000 - 1_000, now + 2 * 3_600_000)).toISOString();
     const updatedAt = new Date(Math.max(dayStart, now - 45 * 60_000)).toISOString();
     const notice = seatTickSettingsCardText({
-      project: "atlas", detail: "wakes for this project are set to one every 30 minute(s)", reason: "a release afternoon, so the seat is woken on a schedule of its own", until,
+      project: "atlas", nameOf: () => "Atlas", detail: "wakes for this project are set to one every 30 minute(s)", reason: "a release afternoon, so the seat is woken on a schedule of its own", until,
       setBy: { kind: "gateway", conversationId: null, project: null }, updatedAt, schedule: { enabled: true, wakeIntervalMinutes: 30 }, locale, timeZone: "UTC",
     });
     return { notice, failed: maintenanceCardText(locale, failed, "UTC"), live: maintenanceCardText(locale, live, "UTC") };
@@ -39525,6 +39672,348 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     expect(failures).toEqual([]);
   };
 
+  /* Scroll anchoring and scroll snapping exist only in a real browser: each of them follows the row that stood first when
+     the projects change places. 14 projects in a window too short for them; Paper Kite is the lowest. */
+  const LIST = "aside[data-project-rail] nav [data-whole-rows]";
+  const LOWEST = "paper-kite";
+  interface AskList { page: Page; ask: (...projects: string[]) => Promise<void>; at: () => Promise<number>; scroll: () => Promise<number>; away: () => Promise<void>; over: () => Promise<void>; glide: () => Promise<void>; whole: (project: string) => Promise<boolean> }
+  const askCases: ReadonlyArray<[name: string, run: (list: AskList) => Promise<void>, motion?: "no-preference" | "reduce", touch?: true]> = [
+    ...(["no-preference", "reduce"] as const).map((motion): (typeof askCases)[number] => [`at the top, ${motion}`, async ({ ask, at, glide, whole, page }) => {
+      await ask(LOWEST);
+      await glide();
+      expect({ scrollTop: await at(), whole: await whole(LOWEST), first: (await rows(page))[0] }).toEqual({ scrollTop: 0, whole: true, first: LOWEST });
+      /* A second one, the first answered, all answered, new work. */
+      for (const asks of [[LOWEST, "slate-board"], ["slate-board"], []]) { await ask(...asks); await glide(); expect(await at(), `asks: ${asks}`).toBe(0); }
+      await page.evaluate((project) => (window as unknown as { railWork(project: string): void }).railWork(project), LOWEST);
+      await glide();
+      expect(await at(), "new work").toBe(0);
+    }, motion]),
+    ["at the top, a pin and a row put away", async ({ at, glide, page }) => {
+      for (const steps of [["crown"], ["archive"]]) {
+        const before = await rows(page);
+        const project = steps[0] === "crown" ? "tidal-forecast" : "harbor-docs";
+        await page.hover(`[data-rail-project='${project}']`);
+        await page.click(`[data-rail-row-menu='${project}']`);
+        for (const step of steps) await page.click(`[data-row-menu-item='${step}']`);
+        if (steps[0] === "archive") await page.click("[data-row-menu-confirm='archive']");
+        await glide();
+        expect(await rows(page), steps[0]).not.toEqual(before);
+        expect(await at(), steps[0]).toBe(0);
+      }
+    }],
+    ["at the top, a second question during the glide", async ({ ask, at, over, glide, whole, page }) => {
+      await ask(LOWEST);
+      await page.waitForFunction((list) => document.querySelector(list)!.getAnimations({ subtree: true }).length > 0, LIST);
+      await ask(LOWEST, "slate-board", "juniper-mail");
+      await glide();
+      expect({ scrollTop: await at(), whole: await whole("slate-board") }).toEqual({ scrollTop: 0, whole: true });
+      /* Once the operator scrolls it, the list snaps to whole rows again. */
+      await over();
+      await page.mouse.wheel(0, 40);
+      await glide();
+      expect(await page.locator(LIST).evaluate((list) => getComputedStyle(list).scrollSnapType)).toStartWith("y");
+    }],
+    /* A render during the glide starts the rows' animations anew: one more question of the same project, or another project selected.
+       The time is that of the update; its render follows some 20 ms later. */
+    ...([["count", 0, 0], ["count", 40, 0], ["count", 80, 0], ["selection", 30, 0], ["count", 0, 69], ["count", 40, 69], ["count", 80, 69]] as const).map(([change, after, kept]): (typeof askCases)[number] => [`${kept ? "scrolled, the pointer over the list" : "at the top"}, a new ${change} ${after} ms into the glide`, async ({ ask, at, over, glide, whole, page }) => {
+      if (kept) {
+        await page.locator(LIST).evaluate((list, kept) => { list.scrollTop = kept; }, kept);
+        await page.waitForTimeout(150);
+        await over();
+      }
+      expect(await at()).toBe(kept);
+      const changed = page.evaluate(({ list, change, after, project }) => new Promise<void>((resolve) => {
+        const watch = () => {
+          if (!document.querySelector(list)!.getAnimations({ subtree: true }).some((glide) => Number(glide.currentTime) >= after)) return void requestAnimationFrame(watch);
+          if (change === "count") (window as unknown as { railAsk(asks: string[]): void }).railAsk([project, project]);
+          else location.hash = "p=harbor-docs";
+          resolve();
+        };
+        watch();
+      }), { list: LIST, change, after, project: LOWEST });
+      await ask(LOWEST);
+      await changed;
+      await glide();
+      expect(await at()).toBe(kept);
+      if (!kept) expect(await whole(LOWEST)).toBe(true);
+    }]),
+    /* Its name takes two lines, so the rows that change places are not of one height. */
+    ...[28, 69, 97].map((from): (typeof askCases)[number] => [`scrolled to ${from}, the pointer over the list, a question on a tall row`, async ({ ask, at, over, glide, page }) => {
+      const tall = "northwind-customer-data-platform-migration";
+      await page.locator(LIST).evaluate((list, from) => { list.scrollTop = from; }, from);
+      await page.waitForTimeout(150);
+      await over();
+      expect(await at()).toBe(from);
+      for (const asks of [[tall], [], [tall]]) { await ask(...asks); await glide(); expect(await at(), `asks: ${asks}`).toBe(from); }
+      /* The operator's own scroll ends on a whole row again. */
+      await page.mouse.wheel(0, 40);
+      await glide();
+      const end = await page.locator(LIST).evaluate((list) => ({ top: list.scrollTop, snap: getComputedStyle(list).scrollSnapType, starts: [...list.querySelectorAll<HTMLElement>("[data-snap]")].map((row) => row.offsetTop) }));
+      expect(end.top).toBeGreaterThan(from);
+      expect(end.snap).toStartWith("y");
+      expect(end.starts).toContain(end.top);
+    }]),
+    ...(["opened from elsewhere", "reached by the keyboard"] as const).map((how): (typeof askCases)[number] => [`the lowest project ${how} after a question`, async ({ ask, at, glide, whole, page }) => {
+      await ask("northwind-customer-data-platform-migration");
+      await glide();
+      expect(await at()).toBe(0);
+      const last = (await rows(page)).at(-1)!;
+      if (how === "opened from elsewhere") await page.evaluate((project) => { location.hash = `p=${project}`; }, last);
+      else {
+        await page.locator("[data-rail-project][tabindex='0']").focus();
+        for (let step = 0; step < 14; step++) {
+          await page.keyboard.press("ArrowDown");
+          await page.waitForTimeout(60);
+          expect(await whole(await page.evaluate(() => document.activeElement!.getAttribute("data-rail-project")!)), `step ${step}`).toBe(true);
+        }
+      }
+      await glide();
+      expect(await whole(last)).toBe(true);
+    }]),
+    ...(["still", "dragging", "flicking"] as const).map((finger): (typeof askCases)[number] => [`scrolled, a finger on the list, ${finger}`, async ({ ask, at, scroll, glide, whole, page }) => {
+      await scroll();
+      const cdp = await page.context().newCDPSession(page);
+      const box = (await page.locator(LIST).boundingBox())!;
+      const touch = (type: "touchStart" | "touchMove" | "touchEnd", up = 0) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: box.x + 80, y: box.y + 150 - up }] });
+      const drag = async (from: number, to: number) => { for (let up = from; up <= to; up += 5) { await touch("touchMove", up); await page.waitForTimeout(16); } };
+      await touch("touchStart");
+      if (finger !== "still") { await drag(5, 30); await page.waitForTimeout(150); }
+      const kept = await at();
+      if (finger !== "still") expect(kept, "the finger scrolls the list").toBeGreaterThan(97);
+      await ask(LOWEST);
+      /* A finger that has not moved opens the row's menu after half a second. */
+      if (finger === "still") await page.waitForTimeout(400);
+      else await glide();
+      expect(await at(), "the finger down").toBe(kept);
+      if (finger === "flicking") await drag(35, 90);
+      await touch("touchEnd");
+      if (finger === "flicking") await page.waitForTimeout(600);
+      await glide();
+      expect({ scrollTop: await at(), whole: await whole(LOWEST) }).toEqual({ scrollTop: 0, whole: true });
+      /* Once: the next visit ends where the finger left it. */
+      const next = await scroll();
+      await touch("touchStart"); await touch("touchEnd");
+      await ask(LOWEST);
+      await glide();
+      expect(await at(), "the next visit").toBe(next);
+    }, "no-preference", true]),
+    ["scrolled, the pointer elsewhere", async ({ ask, at, scroll, glide, whole }) => {
+      await scroll();
+      await ask(LOWEST);
+      await glide();
+      expect({ scrollTop: await at(), whole: await whole(LOWEST) }).toEqual({ scrollTop: 0, whole: true });
+      /* The same question again, one more of it, and its answer leave the list where it is put next. */
+      const kept = await scroll();
+      for (const asks of [[LOWEST], [LOWEST, LOWEST], [LOWEST], []]) { await ask(...asks); await glide(); expect(await at(), `asks: ${asks}`).toBe(kept); }
+    }],
+    ["scrolled, reduced motion returns at once", async ({ ask, scroll, glide, page }) => {
+      await scroll();
+      await page.evaluate((selector) => {
+        const seen = new Set<number>();
+        (window as unknown as { seen: Set<number> }).seen = seen;
+        const list = document.querySelector(selector)!;
+        const read = () => { seen.add(list.scrollTop); requestAnimationFrame(read); };
+        read();
+      }, LIST);
+      await ask(LOWEST);
+      await glide();
+      expect(await page.evaluate(() => [...(window as unknown as { seen: Set<number> }).seen].length)).toBe(2);
+      expect(await page.locator(LIST).evaluate((list) => list.scrollTop)).toBe(0);
+    }, "reduce"],
+    ["scrolled, the pointer over the list", async ({ ask, at, scroll, away, over, glide, whole }) => {
+      const kept = await scroll();
+      await over();
+      await ask(LOWEST);
+      await glide();
+      expect(await at()).toBe(kept);
+      await away();
+      await glide();
+      expect({ scrollTop: await at(), whole: await whole(LOWEST) }).toEqual({ scrollTop: 0, whole: true });
+      /* Once: the question is still open, and the next visit ends where it was left. */
+      const next = await scroll();
+      await over(); await ask(LOWEST); await away(); await glide();
+      expect(await at()).toBe(next);
+    }],
+    ["scrolled, the focus in the list", async ({ ask, at, scroll, glide, page }) => {
+      await page.locator("[data-rail-project='slate-board']").focus();
+      const kept = await scroll();
+      await ask(LOWEST);
+      await glide();
+      expect(await at()).toBe(kept);
+      expect(await page.evaluate(() => document.activeElement?.getAttribute("data-rail-project"))).toBe("slate-board");
+      await page.locator("[data-rail-overview]").focus();
+      await glide();
+      expect(await at()).toBe(0);
+    }],
+    ...(["menu", "rename"] as const).map((opened): (typeof askCases)[number] => [`scrolled, a row's ${opened} open`, async ({ ask, at, scroll, away, glide, page }) => {
+      await scroll();
+      await page.hover("[data-rail-project='ember-cli']");
+      await page.click("[data-rail-row-menu='ember-cli']");
+      if (opened === "rename") await page.click("[data-row-menu-item='rename']");
+      await away();
+      const shown = page.locator(opened === "menu" ? "[data-row-menu]" : "[data-project-rename]");
+      const kept = await at();
+      await ask(LOWEST);
+      await glide();
+      expect(await shown.count()).toBe(1);
+      expect(await at()).toBe(kept);
+      await page.keyboard.press("Escape");
+      await shown.waitFor({ state: "detached" });
+      await page.locator("[data-rail-overview]").focus();
+      await glide();
+      expect(await at()).toBe(0);
+    }]),
+    ["scrolled, the question answered before the pointer leaves", async ({ ask, at, scroll, away, over, glide }) => {
+      const kept = await scroll();
+      await over();
+      await ask(LOWEST);
+      await glide();
+      await ask();
+      await glide();
+      await away();
+      await glide();
+      expect(await at()).toBe(kept);
+    }],
+    ["a project opened from elsewhere comes into view", async ({ glide, whole, page }) => {
+      expect(await whole(LOWEST)).toBe(false);
+      await page.evaluate((project) => { location.hash = `p=${project}`; }, LOWEST);
+      await page.waitForSelector(`[data-rail-project='${LOWEST}'][aria-current='page']`);
+      await glide();
+      expect(await whole(LOWEST)).toBe(true);
+    }],
+  ];
+  browserTest("a project that gets a question is seen at the top of the list", async () => {
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-asks-")));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      /* Eight pages at a time: each is a whole board. */
+      const waiting = [...askCases];
+      const one = async ([name, run, motion, touch]: (typeof askCases)[number]) => {
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fourteen&load=calm`, { width: 1440, height: 620 }, "light", "en", motion, touch);
+        try {
+          page.setDefaultTimeout(20_000);
+          await page.waitForSelector(`[data-rail-project='${LOWEST}']`);
+          await page.waitForSelector("[data-system-readings]");
+          await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+          const away = () => page.mouse.move(900, 300);
+          await away();
+          await page.waitForTimeout(500);
+          expect(await rows(page)).toHaveLength(14);
+          const at = () => page.locator(LIST).evaluate((list) => list.scrollTop);
+          await run({
+            page, at, away,
+            /* Resolves once the answered read is drawn: every row that asks, and no other, has the dot of a question. */
+            ask: async (...projects) => {
+              await page.evaluate((asks) => (window as unknown as { railAsk(asks: string[]): void }).railAsk(asks), projects);
+              await page.waitForFunction((asks) => JSON.stringify([...document.querySelectorAll<HTMLElement>("nav [data-rail-row]:has([data-state-dot='form'])")].map((row) => row.dataset.railRow).sort()) === asks, JSON.stringify([...new Set(projects)].sort()));
+            },
+            scroll: async () => {
+              await page.locator(LIST).evaluate((list) => { list.scrollTop = 97; });
+              await page.waitForTimeout(150);
+              expect(await at()).toBeGreaterThan(50);
+              return at();
+            },
+            over: () => page.locator(LIST).hover(),
+            /* Past the 280 ms glide and the way back to the top. */
+            glide: () => page.waitForTimeout(1_100),
+            whole: (project) => page.locator(LIST).evaluate((list, project) => {
+              const [row, box] = [list.querySelector(`[data-rail-row="${project}"]`)!.getBoundingClientRect(), list.getBoundingClientRect()];
+              return row.top >= box.top - 0.5 && row.bottom <= box.bottom + 0.5;
+            }, project),
+          });
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          failures.push(`${name}: ${(error as Error).message}`);
+        } finally { await context.close(); }
+      };
+      await Promise.all(Array.from({ length: 8 }, async () => { for (let next = waiting.shift(); next; next = waiting.shift()) await one(next); }));
+    } finally { await browser.close(); server.stop(); }
+    expect(failures.sort()).toEqual([]);
+  }, 120_000);
+
+  /* The tint of a row that asks: the whole sidebar with none, one and three of 14 projects asking, and with one of the
+     three selected, hovered and focused. Every word on such a row is read against the pixels drawn behind it. */
+  browserTest("a project with a question is tinted, and its words stay readable", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-tint-")));
+    const browser = await chromium.launch(LAUNCH);
+    const THREE = ["lantern-api", "slate-board", "paper-kite"];
+    const PLAIN = "copper-relay";
+    const ACTED = "slate-board";
+    const scenes: ReadonlyArray<{ name: string; asks: string[]; twins?: true; hash?: string; act?: (page: Page) => Promise<void> }> = [
+      { name: "none", asks: [] },
+      { name: "one", asks: ["paper-kite"] },
+      { name: "three", asks: THREE },
+      { name: "selected", asks: THREE, hash: `#p=${ACTED}` },
+      { name: "hovered", asks: THREE, act: (page) => page.hover(`[data-rail-project='${ACTED}']`) },
+      { name: "namesake-selected", asks: THREE, twins: true, hash: `#p=${ACTED}` },
+      { name: "namesake-hovered", asks: THREE, twins: true, act: (page) => page.hover(`[data-rail-project='${ACTED}']`) },
+      { name: "focused", asks: THREE, act: async (page) => { await page.keyboard.press("Shift"); await page.locator(`[data-rail-project='${ACTED}']`).focus(); } },
+    ];
+    const failures: string[] = [];
+    const fills: Record<string, string> = {};
+    const linear = (value: number) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    const luminance = (rgb: ArrayLike<number>) => 0.2126 * linear(rgb[0]! / 255) + 0.7152 * linear(rgb[1]! / 255) + 0.0722 * linear(rgb[2]! / 255);
+    try {
+      await Promise.all((["light", "dark"] as const).flatMap((scheme) => scenes.map(async ({ name, asks, twins, hash = "", act }) => {
+        const frame = `asks-${name}-${scheme}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fourteen&load=calm${twins ? "&railtwins" : ""}${hash}`, { width: 1440, height: 900 }, scheme, "en", "reduce");
+        try {
+          page.setDefaultTimeout(20_000);
+          await page.waitForSelector("[data-rail-project='paper-kite']");
+          await page.waitForSelector("[data-system-readings]");
+          await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+          await page.mouse.move(900, 300);
+          await page.evaluate((asks) => (window as unknown as { railAsk(asks: string[]): void }).railAsk(asks), asks);
+          await page.waitForFunction((count) => document.querySelectorAll("nav [data-rail-row]:has([data-state-dot='form'])").length === count, asks.length);
+          await act?.(page);
+          await page.waitForTimeout(400);
+          await page.locator(RAIL).screenshot({ path: path.join(OUT, `${frame}.png`) });
+          const words = await page.evaluate(() => {
+            const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+            const edge = document.querySelector("nav [data-whole-rows]")!.getBoundingClientRect().bottom;
+            return [...document.querySelectorAll<HTMLElement>("nav [data-rail-row]")].filter((row) => row.getBoundingClientRect().bottom <= edge + 0.5).flatMap((row) => [...row.querySelectorAll<HTMLElement>("[data-rail-name], [data-rail-place], [data-rail-live]")].filter((word) => word.checkVisibility({ opacityProperty: true })).map((word) => {
+              paint.fillStyle = getComputedStyle(word).color; paint.fillRect(0, 0, 1, 1);
+              const box = word.getBoundingClientRect();
+              return { project: row.dataset.railRow!, text: word.textContent!, ink: [...paint.getImageData(0, 0, 1, 1).data], left: Math.ceil(box.left) + 1, top: Math.ceil(box.top), width: Math.floor(box.width) - 2, height: Math.floor(box.height) - 1 };
+            }));
+          });
+          if (twins) expect(await page.locator(`[data-rail-row='${ACTED}'] [data-rail-place]`).count()).toBe(1);
+          /* The same rows without their words: what is left is the ground each word stands on. */
+          await page.addStyleTag({ content: "nav [data-rail-row] * { color: transparent !important; fill: transparent !important; }" });
+          const { data, info } = await sharp(await page.screenshot()).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+          const pixel = (x: number, y: number) => data.subarray((y * info.width + x) * info.channels, (y * info.width + x) * info.channels + 3);
+          for (const { project, text, ink, left, top, width, height } of words) {
+            let least = Infinity;
+            for (let y = top; y < top + height; y++) for (let x = left; x < left + width; x++) {
+              const [one, two] = [luminance(ink), luminance(pixel(x, y))];
+              least = Math.min(least, (Math.max(one, two) + 0.05) / (Math.min(one, two) + 0.05));
+            }
+            if (least < 4.5) failures.push(`${frame}: «${text}» of ${project} has a contrast of ${least.toFixed(2)}`);
+          }
+          const fill = async (project: string) => {
+            const box = (await page.locator(`[data-rail-row="${project}"]`).boundingBox())!;
+            return [0.1, 0.5, 0.95].map((at) => `#${Buffer.from(pixel(Math.round(box.x + box.width * at), Math.round(box.y + 3))).toString("hex")}`).join(" ");
+          };
+          fills[`${frame} asks`] = asks.length ? await fill(ACTED === asks[1] ? ACTED : asks[0]!) : "";
+          fills[`${frame} plain`] = await fill(PLAIN);
+          if (pageErrors.length) failures.push(`${frame}: ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          failures.push(`${frame}: ${(error as Error).message}`);
+        } finally { await context.close(); }
+      })));
+    } finally { await browser.close(); server.stop(); }
+    console.log(`asks-fills ${JSON.stringify(fills, null, 1)}`);
+    for (const scheme of ["light", "dark"]) {
+      const of = (name: string) => fills[`asks-${name}-${scheme} asks`]!;
+      const plain = fills[`asks-three-${scheme} plain`]!;
+      if (of("three") === plain || of("one") === plain) failures.push(`${scheme}: a row that asks looks like any other`);
+      for (const name of ["selected", "hovered"]) if (of(name) === of("three")) failures.push(`${scheme}: a ${name} row that asks looks like one at rest`);
+    }
+    expect(failures.sort()).toEqual([]);
+  }, 120_000);
+
   browserTest("deferred panels keep the close target, focus, file menu, queue and live drag", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-panels-")));
@@ -42176,7 +42665,7 @@ describe("idle seat interval eligibility", () => {
     const readings: unknown[] = [];
     try {
       for (const lang of ["en", "uk"] as const) for (const width of [1440, 390]) {
-        const notice = seatTickSettingsCardText({ project: "atlas", detail: "wakes every five minutes",
+        const notice = seatTickSettingsCardText({ project: "atlas", nameOf: () => "Atlas", detail: "wakes every five minutes",
           reason: "check open work", until: null, updatedAt: "2026-10-09T00:00:00Z", setBy: null,
           schedule: { enabled: true, wakeIntervalMinutes: 5 }, locale: lang, timeZone: "UTC" });
         const texts = { notice, failed: "Maintenance finished", live: "Maintenance running" };
@@ -49509,6 +49998,44 @@ describe("a project row's menu in the rail, variant 2", () => {
   }, 900_000);
 });
 
+/* Projects whose keys are hashes, in every list of the Workspaces pages: each row reads its name, two unnamed ones
+   stay apart, and no key is drawn. Frames go to `$LLV_EVIDENCE_DIR/project-names` (`.artifacts` without it). */
+describe("project names in the workspace lists", () => {
+  browserTest("a hash-keyed project reads its name on the page, in the tab and in the checklist", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "project-names");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.join(out, "bundle-root"));
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const readings: unknown[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 390]) {
+        const unnamed = translate(lang, "dash.projectUnnamed");
+        for (const [state, query, rows, expected] of [
+          ["page", "workspaces-page&page=client", "[data-workspace-project] span.truncate", ["Harbor Board", unnamed]],
+          ["tab", "workspaces-team", "[data-workspace-unassigned]", [`${unnamed} (2)`]],
+          ["checklist", "workspaces-team&create=1", "[data-workspace-check-name]", ["Harbor Board", unnamed, `${unnamed} (2)`]],
+        ] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=${query}&rail=1&keyed=1`, { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390);
+          try {
+            const last = page.locator(rows).filter({ hasText: expected.at(-1)! }).last();
+            await last.waitFor();
+            const texts = await page.locator(rows).allInnerTexts();
+            for (const name of expected) expect(texts.some((text) => text.split("\n").some((line) => line.trim() === name)), `${lang} ${width} ${state}: ${name} in ${JSON.stringify(texts)}`).toBe(true);
+            expect(await page.evaluate(() => document.body.innerText)).not.toMatch(/(?:repo|dir)-[0-9a-f]{8}|legatus:/);
+            if (state === "tab") await page.getByText(expected[0], { exact: true }).last().scrollIntoViewIfNeeded();
+            else await last.scrollIntoViewIfNeeded();
+            const file = `${lang}-${theme}-${width}-${state}.png`;
+            await page.screenshot({ path: path.join(out, file) });
+            readings.push({ lang, theme, width, state, file, texts });
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2));
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
+});
+
 // Slice (b): reach placement, role changes and scoped invitations through Team's controls.
 describe("team workspaces slice (b)", () => {
   browserTest("membership and invitations in both languages, themes and widths", async () => {
@@ -55892,7 +56419,7 @@ describe("relay requester enrolment on the board", () => {
               },
             });
           }, lang);
-          const project = "Workshop";
+          const project = width === 1000 ? "Workshop" : null;
           const label = lang === "uk" ? "Рецензент збірки" : "Build reviewer";
           const scope = { relay: "fixture-relay", target: "fixture-clone" };
           const target = { id: scope.target, name: "Workshop clone", answered_by: "install", fallback: "none",
@@ -55915,7 +56442,8 @@ describe("relay requester enrolment on the board", () => {
               operation: { action: "confirm", ...scope, entryId: "fixture-proposed" }, targetName: target.name, project, label,
               status: "candidate", candidate: { name: "Demo participant", chatTitle: "Workshop group", at } });
             if (req.method() === "POST") {
-              const { confirmed, operation } = req.postDataJSON();
+              const { confirmed, operation, project: submitted } = req.postDataJSON();
+              expect(submitted).toBe(project);
               expect(confirmed).toBe(true);
               if (operation.action === "start_enrolment") {
                 expect(operation.label).toBe(label);
@@ -55995,10 +56523,22 @@ describe("relay requester enrolment on the board", () => {
           await frame("2-code");
           status = "candidate";
           await panel.getByText("Demo participant", { exact: false }).waitFor();
+          const pending = panel.locator('[data-requester-pending="candidate"]');
+          const pendingText = await pending.innerText();
           await frame("3-candidate");
           await panel.getByRole("button", { name: action("confirm") }).click();
           await panel.getByText(translate(lang, "externalRelay.requesters.reach"), { exact: true }).waitFor();
           expect(await panel.getByRole("alertdialog").locator("[data-requester-candidate]").textContent()).toContain("Demo participant · Workshop group");
+          if (project === null) {
+            const confirmation = panel.getByRole("alertdialog");
+            await confirmation.getByText(translate(lang, "externalRelay.requesters.unassigned"), { exact: false }).waitFor();
+            expect(await panel.locator("[data-requester-time]").count()).toBe(1);
+            expect(await panel.getByText(translate(lang, "externalRelay.requesters.verify"), { exact: true }).count()).toBe(1);
+            await frame("confirm-without-project");
+            await confirmation.getByRole("button", { name: translate(lang, "common.cancel") }).click();
+            expect(await pending.innerText()).toBe(pendingText);
+            await panel.getByRole("button", { name: action("confirm") }).click();
+          }
           await panel.getByRole("alertdialog").getByRole("button", { name: action("confirm") }).click();
           await panel.getByText(label, { exact: true }).waitFor();
           await frame("4-entries");
@@ -56031,7 +56571,7 @@ describe("relay requester enrolment on the board", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
-      expect(readings).toHaveLength(84);
+      expect(readings).toHaveLength(84 + 8);
     } finally {
       await browser.close();
       server.stop();
@@ -58839,4 +59379,110 @@ describe("agent attention while writing", () => {
       }
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
+});
+
+describe("project removal", () => {
+  browserTest("a created project without conversations, two conversations and a failed catalog request", async () => {
+    const { createManualProject, projectCurationSnapshot } = await import("@/lib/projects/curation");
+    const { GET } = await import("@/app/api/conversations/route");
+    const { POST } = await import("@/app/api/log/project-delete/route");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "garden-"));
+    const created = createManualProject("Garden", root);
+    if (!created.ok) throw new Error(created.code);
+    const { project, displayName } = created.entry;
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "project-removal");
+    fs.mkdirSync(out, { recursive: true });
+    const files = [1, 2].map(n => ({
+      project, projectName: displayName, path: `/sessions/garden-${n}.jsonl`, title: `Garden ${n}`,
+      root: "claude-projects", engine: "claude", kind: "session", fmt: "claude", parent: null,
+      activity: "idle", proc: null, mtime: 1_780_000_000, size: 128,
+    }));
+    const listed = () => projectCurationSnapshot().manualProjects.some(row => row.project === project);
+    const longName = "W".repeat(80);
+    let name = displayName;
+    let fail = false;
+    let items = files;
+    const server = await serveEvidenceFixture(path.join(root, "assets"), undefined, {
+      "/api/files": () => Response.json({ files: items, pipelines: [], tasks: [], flows: [], workflows: [],
+        projectCatalog: listed() ? [{ project, displayName: name, registered: true, projectRoot: "/work/garden", conversations: items.length, smt: 1_780_000_000 }] : [],
+        projectCwds: { [project]: "/work/garden" }, systemHealth: {} }),
+      "/api/log/project-delete": (request: Request) => POST(new NextRequest(request)),
+      "/api/tasks": { tasks: [] },
+      "/api/orchestrator/seat": { seat: null, previous: [], pending: null, all: { conversationIds: [], paths: [] } },
+      "/api/conversations": (request: Request) => fail ? new Response(null, { status: 503 })
+        : items.length ? Response.json({ revision: "fixture", items, nextCursor: null, total: items.length })
+        : GET(new NextRequest(request)),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const width of [1280, 835, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        for (const state of ["empty", "conversations", "unavailable", "long", ...(width === 390 ? [] : ["header"])]) {
+          if (!listed()) expect(createManualProject("Garden", root).ok).toBe(true);
+          fail = state === "unavailable";
+          const header = state === "header";
+          name = state === "long" || header ? longName : displayName;
+          items = state === "empty" || name === longName ? [] : files;
+          const phone = width === 390;
+          const tag = `${width}-${theme}-${lang}-${state}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=project-names#p=${project}`,
+            { width, height: 844 }, theme, lang, "reduce", phone, 1, new Date("2026-10-01T00:00:00Z"));
+          try {
+            if (header) {
+              await openBoardMenu(page, "project");
+              await page.locator("[data-project-delete]").click();
+            } else if (phone) {
+              await page.locator("[data-mobile2-open='projects']").first().click();
+              await page.locator(`[data-mobile2-project-menu='${project}']`).click();
+            } else {
+              await page.locator(`[data-rail-row='${project}']`).hover();
+              await page.locator(`[data-rail-row-menu='${project}']`).click();
+            }
+            if (!header) await page.locator("[data-row-menu-item='delete']").click();
+            const panel = header ? page.locator("[data-bar-more-menu]") : page.locator("[data-row-menu-page='delete']");
+            const ready = panel.locator("[data-row-menu-confirm='delete']:enabled");
+            const error = panel.locator("[data-row-menu-error]");
+            await ready.or(error).first().waitFor();
+            await page.evaluate(() => document.fonts.ready);
+            if (name === longName) {
+              const question = panel.locator(header ? "strong" : "[data-row-menu-question]");
+              expect(await question.textContent()).toContain(longName);
+              const bounds = await panel.boundingBox();
+              const text = await question.evaluate(element => {
+                const range = document.createRange();
+                range.selectNodeContents(element);
+                return range.getBoundingClientRect().toJSON();
+              });
+              if (!bounds || text.left < bounds.x || text.right > bounds.x + bounds.width ||
+                  text.top < bounds.y || text.bottom > bounds.y + bounds.height) failures.push(tag + " question overflows");
+            }
+            const frame = header ? panel : phone ? page.locator("[data-mobile2-sheet='projects']") : page.locator("[data-row-menu]");
+            await frame.screenshot({ path: path.join(out, tag + ".png"), animations: "disabled" });
+            if (fail) {
+              expect(await error.innerText()).toContain(translate(lang, "trash.projectLoadFailed"));
+              const retry = panel.locator("[data-project-retry]");
+              if (await retry.count()) {
+                fail = false;
+                await retry.click();
+                await ready.waitFor();
+              } else failures.push(tag + " missing retry");
+            } else if (!(await ready.count())) failures.push(tag + " " + await panel.innerText());
+            else {
+              expect(await panel.innerText()).toContain(translate(lang, "trash.folderStays"));
+              if (state === "empty") {
+                const done = page.waitForResponse(response => response.url().endsWith("/api/log/project-delete"));
+                await ready.click();
+                expect((await done).status()).toBe(200);
+                expect(listed()).toBe(false);
+                await page.waitForFunction(() => location.hash === "");
+                if (!phone) await page.locator(`[data-rail-row='${project}']`).waitFor({ state: "detached" });
+              }
+            }
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(root, { recursive: true, force: true }); }
+  }, 240_000);
 });

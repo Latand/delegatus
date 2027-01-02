@@ -23,7 +23,7 @@ import { nativeConversationId, publishConversationAvailability } from "@/lib/mcp
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useViewPresence } from "@/hooks/useViewPresence";
 import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceBus";
-import { projectDisplayName, projectTitle } from "@/lib/displayNames";
+import { projectLabel, projectTitle } from "@/lib/displayNames";
 import { cachedProjectName, rememberProjectNames } from "@/lib/client/projectNameCache";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
 import { syncOperatorLocale, useLanguage, useLocale } from "@/lib/i18n";
@@ -159,7 +159,7 @@ export function catalogHoldsWithoutPin(file: FileEntry, unpinnedPaths: ReadonlyS
     hash and a task card (`#task=`). Pipeline and account screens are specific
     to the phone layout (#2105). The shell identifies unrecognized links. */
 export function recognizedFragment(hash: string, { phone = false }: { phone?: boolean } = {}): boolean {
-  if (hash === "" || /^#(?:c|f|p|a|task)=./.test(hash)) return true;
+  if (hash === "" || /^#(?:c|f|p|a|task|link)=./.test(hash)) return true;
   return phone && /^#(?:pipeline=.|(?:pipelines|accounts)$)/.test(hash);
 }
 
@@ -348,7 +348,7 @@ function ViewerApp() {
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
   /* Crown/create curation (server-durable): the optimistic client seam plus
      the overlay entries for projects created before the next catalog poll. */
-  const { crownedProjects, toggleCrown, createProject, createdCatalog } = useProjectCuration(serverCrownedProjects, polledProjectCatalog);
+  const { crownedProjects, toggleCrown, createProject, createdCatalog } = useProjectCuration(serverCrownedProjects, polledProjectCatalog, projectAliases);
   const projectCatalog = useMemo(
     () => (createdCatalog.length ? [...polledProjectCatalog, ...createdCatalog] : polledProjectCatalog),
     [polledProjectCatalog, createdCatalog],
@@ -544,11 +544,11 @@ function ViewerApp() {
     .sort((a, b) => b.smt - a.smt)
     .map((entry) => ({
       project: entry.project,
-      name: projectDisplayName(entry.project, projectDisplayNames[entry.project] ?? entry.displayName),
+      name: projectLabel(t, entry.project, projectDisplayNames[entry.project], entry.displayName),
       cwd: projectCwds[entry.project] ?? entry.projectRoot ?? null,
       conversations: entry.conversations,
     })),
-  [projectCatalog, archivedProjects, projectDisplayNames, projectCwds]);
+  [projectCatalog, archivedProjects, projectDisplayNames, projectCwds, t]);
   const catalogConversationCounts = useMemo(
     () => new Map(projectCatalog.map((entry) => [entry.project, entry.conversations])),
     [projectCatalog],
@@ -2280,7 +2280,7 @@ function ViewerApp() {
           until the header button or `/` opens it, and a selected row leaves
           through the app's own `#f=` deep link so the conversation opens in the
           standard surface with its composer. */}
-      {(isMobile ? phoneSheet === "search" : searchOpen) ? <GlobalSearch mobile={isMobile} asked={isMobile ? undefined : searchAsked} onClose={closeSearch} onOpen={openSearchResult} /> : null}
+      {(isMobile ? phoneSheet === "search" : searchOpen) ? <GlobalSearch mobile={isMobile} asked={isMobile ? undefined : searchAsked} projectNames={projectDisplayNames} onClose={closeSearch} onOpen={openSearchResult} /> : null}
       {/* #875: the ONE document preview surface. Transcript artifact links
           publish to its bus from anywhere in the feed; it renders nothing until
           one opens, and its state is pure same-document React state — no hash,
@@ -2293,7 +2293,7 @@ function ViewerApp() {
       <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />
       {/* #2007: the Update surface, opened from the menus' "Update" row. */}
       <SelfUpdateHost />
-      <LinkedSettingsHost />
+      <LinkedSettingsHost files={allFiles} />
       <TelemetrySettingsHost />
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
       <LateSettingsWindow project={project === OVERVIEW ? null : project} />

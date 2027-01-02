@@ -217,6 +217,7 @@ const { buildFilesResponse, consolidateProjectCatalogByRepository } = await impo
 const { GET: attentionGET } = await import("@/app/api/attention/route");
 const { raiseAttentionRequest } = await import("@/lib/attention/service");
 const { NextRequest } = await import("next/server");
+const { recordProjectRemote } = await import("@/lib/projects/aliases");
 
 test.each([
   { launchModel: "sonnet-4-5[1m]", runtimeWindow: null, beta: null, tokens: 120_000, window: 1_000_000, percent: 12, source: "registry", advice: "none" },
@@ -495,6 +496,22 @@ test("distinct readable legacy projects do not share the unresolved label", () =
     .toBe("readable-project");
   expect(result.projectCatalog.find((entry) => entry.project === "project_unresolved")?.displayName)
     .toBe("Unresolved project");
+});
+
+test("the board names a project the scanner could not, and leaves a nameless one to the reader's words", async () => {
+  const [remote, folder, nameless] = ["1", "2", "3"].map(digit => `repo-${digit.repeat(32)}`) as [string, string, string];
+  recordProjectRemote({ project: remote, canonicalRemote: "github.com/example/lantern-shop" });
+  scannedProjectCatalog = [remote, folder, nameless].map((project, index) => ({
+    project, displayName: project, smt: 30 - index, conversations: 1, ...(project === folder ? { projectRoot: "/srv/drafts/tide-tables" } : {}),
+  }));
+  const body = await (await GET(new Request("http://127.0.0.1/api/files"))).json();
+  expect(body.projectDisplayNames[remote]).toBe("lantern-shop");
+  expect(body.projectDisplayNames[folder]).toBe("tide-tables");
+  expect(body.projectDisplayNames).not.toHaveProperty(nameless);
+  const rows = new Map(body.projectCatalog.map((row: { project: string; displayName?: string }) => [row.project, row.displayName]));
+  expect([rows.get(remote), rows.get(folder)]).toEqual(["lantern-shop", "tide-tables"]);
+  // Routing keeps the keys.
+  expect([...rows.keys()].sort()).toEqual([remote, folder, nameless]);
 });
 
 test("repeated files reads reuse the pure read snapshot and retain ETag behavior", async () => {
@@ -3975,12 +3992,18 @@ test("crowned and manually created projects flow through the files payload", asy
     };
     expect(body.projectCatalog.find((entry) => entry.project === created.entry.project)).toMatchObject({
       displayName: "Fresh Board",
+      registered: true,
       projectRoot: created.entry.root,
       conversations: 0,
     });
     expect(body.crownedProjects).toEqual([created.entry.project]);
     expect(body.projectDisplayNames[created.entry.project]).toBe("Fresh Board");
     expect(body.projectCwds?.[created.entry.project]).toBe(created.entry.root);
+    const { projectRemoval } = await import("@/lib/projects/curation");
+    expect(projectRemoval([created.entry.project]).commit()).toBe(true);
+    const refreshed = await (await GET(new Request("http://127.0.0.1/api/files"))).json() as typeof body;
+    expect(refreshed.projectCatalog.some(entry => entry.project === created.entry.project)).toBe(false);
+    expect(refreshed.crownedProjects ?? []).not.toContain(created.entry.project);
   } finally {
     fs.rmSync(manualRoot, { recursive: true, force: true });
   }
@@ -5667,4 +5690,17 @@ setInterval(() => undefined, 1000);`);
     deadlineWorker();
     await expect(prepareBoardSummary(true)).rejects.toMatchObject({ name: "DeadlineExceededError" });
   });
+});
+
+test("tasks keep their project reachable even without a manual entry or conversations", async () => {
+  const project = "garden";
+  boardTasksStore = () => [{ id: "garden-task", project, status: "inbox", placement: "unplaced",
+    text: "Plant flowers", assignments: [], sources: [], createdAt: "2026-02-01T09:00:00Z", updatedAt: "2026-02-01T09:00:00Z" }];
+  try {
+    for (const view of ["", "?view=summary"]) {
+      const response = await GET(new Request(`http://127.0.0.1/api/files${view}`));
+      const body = await response.json() as { projectCatalog: ProjectCatalogEntry[] };
+      expect(body.projectCatalog.find(entry => entry.project === project)).toMatchObject({ conversations: 0, hasTasks: true });
+    }
+  } finally { boardTasksStore = () => []; }
 });

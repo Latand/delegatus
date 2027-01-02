@@ -39,7 +39,8 @@ import { conversationCatalogSnapshot } from "@/lib/scanner/conversationCatalog";
 import { pidAlive, readPpid } from "@/lib/scanner/process";
 import { repositoryForProjectRoot } from "@/lib/projects/git";
 import { reviewOutcomeFor } from "@/lib/review/reviewOutcome";
-import { overlayPromptDisplayTitles, projectDisplayName } from "@/lib/displayNames";
+import { overlayPromptDisplayTitles, projectDisplayName, projectTitle, readableProjectName } from "@/lib/displayNames";
+import { projectNamer, type ProjectNamer } from "@/lib/projects/projectName";
 import { presentationName, projectPresentationSnapshot } from "@/lib/projects/presentation";
 import { projectAliasSnapshot } from "@/lib/projects/aliases";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
@@ -934,6 +935,19 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   pipelines = pipelines.map((pipeline) => ({ ...pipeline, project: remapProject(pipeline.project) }));
   workflows = workflows.map((workflow) => ({ ...workflow, project: remapProject(workflow.project) }));
   let boardTasks = tasks.tasks.map((task) => ({ ...task, project: remapProject(task.project) }));
+  // A task without a transcript still needs a board. Account for tasks
+  // before the board summary leaves out older completed rows.
+  const byProject = new Map(effectiveProjectCatalog.map(entry => [entry.project, entry]));
+  for (const task of boardTasks) {
+    if (!task.project) continue;
+    const entry = byProject.get(task.project);
+    if (entry) entry.hasTasks = true;
+    else {
+      const row: ProjectCatalogEntry = { project: task.project, smt: Date.parse(task.createdAt) / 1000 || 0, conversations: 0, hasTasks: true };
+      byProject.set(task.project, row);
+      effectiveProjectCatalog.push(row);
+    }
+  }
   const projectNames = new Map(effectiveProjectCatalog.map((entry) => [entry.project, entry.displayName] as const));
   for (const file of projected.files) {
     file.projectName = projectNames.get(file.project) ?? file.projectName;
@@ -1034,7 +1048,13 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   /* The operator's chosen name outlives every derived label, including the
      repository-derived one once sessions exist in the created project. */
   for (const manual of curation.manualProjects) {
-    projectDisplayNames[remapProject(resolveCatalogAlias(manual.project, projectAliases.aliases))] = manual.displayName;
+    const project = remapProject(resolveCatalogAlias(manual.project, projectAliases.aliases));
+    projectDisplayNames[project] = manual.displayName;
+    const entry = byProject.get(project);
+    if (entry) {
+      entry.registered = true;
+      entry.displayName = manual.displayName;
+    }
   }
   const presentation = projectPresentationSnapshot();
   const presentedCatalogProjects = new Set<string>();
@@ -1051,6 +1071,20 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   for (const file of projected.files) {
     if (presentation[file.project]?.name) file.projectName = projectDisplayNames[file.project] ?? file.projectName;
   }
+  /* What the board's own sources left unnamed takes the one server rule: the
+     recorded remote, then the folder. A project nothing names keeps no entry,
+     so the client says "Unnamed project" in its reader's language. */
+  let namer: ProjectNamer | null = null;
+  const named = new Map<string, string>();
+  for (const project of new Set([...visibleProjects, ...Object.keys(projectDisplayNames)])) {
+    if (!project || projectTitle(project, projectDisplayNames[project])) continue;
+    const folder = projectCwds[project];
+    const name = (namer ??= projectNamer()).name(project) ?? readableProjectName(folder && path.basename(folder));
+    if (name) named.set(project, projectDisplayNames[project] = name);
+    else delete projectDisplayNames[project];
+  }
+  for (const entry of effectiveProjectCatalog) entry.displayName = named.get(entry.project) ?? entry.displayName;
+  for (const file of projected.files) if (named.has(file.project)) file.projectName = named.get(file.project);
   const archivedProjects = Object.keys(presentation).filter(project => presentation[project]?.archived?.value);
   const crownedProjects = [...new Set(
     curation.crowned.map((project) => remapProject(resolveCatalogAlias(project, projectAliases.aliases))),

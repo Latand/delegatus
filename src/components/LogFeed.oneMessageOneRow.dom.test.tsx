@@ -669,9 +669,7 @@ test("two identical submissions, one of them unacknowledged, keep two rows and t
   await settle(() => root.render(surface()));
   const half = messageRows(host);
   expect(half).toHaveLength(2);
-  /* Both rows are the nodes they were painted on. The one that arrived moved
-     into the transcript's own order — that is where its record is — and the
-     one still waiting stays in the tail below it. */
+  /* Both rows keep their nodes and the order in which they were sent. */
   const halfFirst = half.find((entry) => entry.row === before[0]!.row);
   const halfSecond = half.find((entry) => entry.row === before[1]!.row);
   expect(halfFirst).toBeDefined();
@@ -704,10 +702,8 @@ test("two identical submissions, one of them unacknowledged, keep two rows and t
   expect(bothSecond).toBeDefined();
   expect(bothFirst!.bubble).toBe(before[0]!.bubble);
   expect(bothSecond!.bubble).toBe(before[1]!.bubble);
-  /* Each record kept its own submission: the one whose acknowledgement was
-     lost sits at ITS record, after the agent's answer, and the other at its
-     own — never merged, never swapped. */
-  expect(bothSecond!.position).toBeLessThan(bothFirst!.position);
+  /* The late acknowledgement does not move the first send below the second. */
+  expect(bothFirst!.position).toBeLessThan(bothSecond!.position);
   /* Two messages, two bubbles — never one merged into the other. */
   expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(2);
   await act(async () => root.unmount());
@@ -1197,8 +1193,8 @@ test("two admitted equal-text sends: the second's record leaves the first pendin
   expect(bothSecond!.adopted).toBe(true);
   expect(bothFirst!.bubble).toBe(before[0]!.bubble);
   expect(bothSecond!.bubble).toBe(before[1]!.bubble);
-  /* Now each sits at its own record. */
-  expect(bothSecond!.position).toBeLessThan(bothFirst!.position);
+  /* The records arrived in reverse order. The messages keep send order. */
+  expect(bothFirst!.position).toBeLessThan(bothSecond!.position);
   expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(2);
   await act(async () => root.unmount());
   host.remove();
