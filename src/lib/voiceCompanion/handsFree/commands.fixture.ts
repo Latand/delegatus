@@ -24,6 +24,10 @@ function mentions(enabled: boolean): Command[] {
     { text: uk + ". Тільки коли попрошу." },
     { text: en + ". Don't." },
     { text: uk + ". Зачекай." },
+    { text: "Assuming I'm driving, " + en },
+    { text: "У разі чого, " + uk },
+    { text: en + ", he said." },
+    { text: uk + ", сказав він." },
   ].map(row => ({ ...row, enabled, refused: true }));
 }
 

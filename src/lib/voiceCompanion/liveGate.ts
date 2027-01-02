@@ -109,6 +109,15 @@ const MODE_NAME = /(?:\bhands[-‑ ]?free\b|(?<!\p{L})без рук(?!\p{L}))/u;
 const MODE_POLITE = /^(?:(?:can|could|will|would) you|можеш|можете|могли б ви) /u;
 const ATTRIBUTION = /^(?:(?:that|this|it)(?:'s| is| was) (?:what .+ (?:says|said|reads)|how .+ (?:reads|written)|the (?:phrase|label|name|text))|(?:the )?(?:button|label|sign) (?:says|reads)|(?:так|це) (?:написано|сказано|називається|фраза|назва|те,? що))(?!\p{L})/u;
 
+/* A mode change also needs the looser conditions people speak in a clause of its own ("Assuming I'm driving, …"). */
+const MODE_CONDITION = new RegExp([END_CONDITION.source,
+  String.raw`\b(?:assuming|provided|providing|suppose|supposing|as long as)\b|\bwhile (?:i|we)\b|^should (?:i|we)\b`,
+  String.raw`(?:^|[\s,])(?:раптом|припустимо|допустимо|[ув] разі|за умови|вдруг|в случае)(?=[\s,]|$)`,
+  String.raw`(?:^|[\s,])як(?: я| ми)? (?:буду|будемо|сяду|сядемо|поїду|поїдемо|скажу|попрошу)(?=[\s,]|$)`].join("|"), "u");
+const REPORTS = String.raw`(?:say|says|said|told me|goes|call it|calls it|called it|write|writes|wrote|каже|кажуть|сказав|сказала|сказали|говорить|говорять|пише|пишуть|написав|написала|написали|говорит|говорят|сказал|пишет)`;
+/* A clause that only names who said the words beside it, or marks them as an example. */
+const REPORTED = new RegExp(String.raw`^(?:(?:(?:as|як|как) )?(?:\p{L}+ ){0,2}${REPORTS}(?: (?:he|she|they|він|вона|вони|он|она|они))?|(?:in )?quotes?|unquote|(?:for )?example|цитую|цитата|наприклад|скажімо)$`, "u");
+
 /** A missing object or label still belongs to the operator, however long
  * the voice acknowledged it. A completed mention has its object already. */
 function openIntroduction(sentence: string, answered = false): boolean {
@@ -116,8 +125,9 @@ function openIntroduction(sentence: string, answered = false): boolean {
   if (sentence.endsWith(":")) return true;
   const stem = sentence.replace(/[.,:;!?…]+$/u, "");
   if (/(?:^|\s)(?:say|says|said|saying|repeat|quote|phrase|called|reads|скажу|сказав|сказала|каже|кажу|повтори|фраза|називається|написано|не|don't|do not|['‘])$/u.test(stem)) return true;
+  if (REPORTED.test(stem)) return true;
   if (/(?:^|\s)(?:(?:phrase|label|button|name|word|text|title) is|(?:the|these) words|(?:фраза|назва|команда) така)$/u.test(stem)) return true;
-  return !answered && !/[.!?]$/u.test(sentence) && (QUOTES.test(stem) || END_CONDITION.test(stem) || END_NEGATION.test(stem));
+  return !answered && !/[.!?]$/u.test(sentence) && (QUOTES.test(stem) || MODE_CONDITION.test(stem) || END_NEGATION.test(stem));
 }
 
 /** A full answer can close an otherwise ambiguous condition ("If I'm driving").
@@ -142,7 +152,7 @@ function answeredBefore(events: readonly Payload[], itemId: string): boolean {
 /** A follow-up can attribute, withdraw or limit the command. Negation or
  * timing inside a separate explanation or request belongs to that sentence. */
 function qualifiesCommand(text: string): boolean {
-  return ATTRIBUTION.test(text) || retractsRequest(text)
+  return ATTRIBUTION.test(text) || REPORTED.test(text.replace(/[.,:;!?…]+$/u, "")) || retractsRequest(text)
     || /^(?:but |але )?(?:only|if|unless|when|once|after|until|before|not|don't|dont|do not|never|тільки|лише|якщо|коли|після|доки|поки|не|ніколи)(?!\p{L})/u.test(text);
 }
 
@@ -167,7 +177,7 @@ function modeCommand(sentence: string): boolean | null {
 /** Keep commas inside a polite command ("вимкни, будь ласка, режим без рук")
  * before looking for a standalone command among other clauses. */
 function modeInSentence(sentence: string): boolean | null {
-  if (END_CONDITION.test(sentence) || END_NEGATION.test(sentence)) return null;
+  if (MODE_CONDITION.test(sentence) || END_NEGATION.test(sentence)) return null;
   const whole = modeCommand(sentence);
   if (whole !== null) return whole;
   const clauses = sentence.replace(/, ?(?:please|будь ласка), ?/gu, " ").split(/[,;]\s*/u);

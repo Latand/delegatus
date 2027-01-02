@@ -110,3 +110,20 @@ test("hands-free keeps an unfinished condition, quote or negation across a backc
   expect(handsFreeRequest([said("I am driving", 1), command], 2)).toBe(true);
   expect(ask("I don't need help.", "I'm here.")).toBe(true);
 });
+
+test("hands-free rejects looser conditions and reported or example clauses, and keeps plain speech beside the command", () => {
+  for (const text of ["Assuming I'm driving, hands-free.", "Provided I'm driving, hands-free.", "As long as I'm driving, hands-free.",
+    "Should I drive, hands-free.", "Hands-free, while I'm driving.", "У разі чого, без рук.", "Раптом що, без рук.", "Як буду за кермом, без рук.",
+    "Без рук, у разі потреби.", "Без рук, за умови що я за кермом.", "Hands-free, he said.", "Hands-free, as they say.", "She wrote, hands-free.",
+    "Без рук, сказав він.", "Без рук, як кажуть.", "Він говорить, без рук.", "Цитую, без рук.", "For example, hands-free.", "Наприклад, без рук.",
+    "Hands-free off, he said.", "У разі чого, досить без рук."]) {
+    expect(handsFreeRequest([said(text, 1)], 1), text).toBeNull();
+  }
+  for (const text of ["Without looking at the screen, hands-free.", "Hands-free, he said the build is red.", "Hands-free. He said the build is done.",
+    "I have been driving for a while, hands-free.", "Без рук, як справи?", "Без рук, що він сказав?", "Я поїхав, без рук."]) {
+    expect(handsFreeRequest([said(text, 1)], 1), text).toBe(true);
+  }
+  for (const [before, text] of [["Assuming I drive", "hands-free"], ["У разі чого", "без рук"], ["Він говорить", "без рук"]]) {
+    expect(handsFreeRequest([said(before, 1), said(text, 2)], 2), before).toBeNull();
+  }
+});
