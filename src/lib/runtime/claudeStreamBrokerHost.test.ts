@@ -9926,6 +9926,59 @@ describe("native evidence with admission contained", () => {
     expect(users(child)).toHaveLength(2);
   }));
 
+  /** Claims `second` under the running turn and refuses it before stdin. */
+  async function refusedClaim({ host, child }: Awaited<ReturnType<typeof openNative>>, frame: Record<string, unknown>,
+    first: Promise<unknown>, by: "turn end" | "authorization") {
+    child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+    expect(await first).toMatchObject({ turnId: "first" });
+    const entry = { id: "second", text: "second input", expectedTurnId: "first" };
+    const result = { type: "result", subtype: "success", is_error: false, session_id: sessionId, uuid: resultUuid(14), result: "done" };
+    if (by === "turn end") {
+      const refused = host.send(entry);
+      child.emitJson(result);
+      expect(await refused).toMatchObject({ outcome: "rejected", reason: "stale-turn" });
+    } else {
+      let checks = 0;
+      const refuse = () => { if (++checks === 2) throw new Error("fixture withdrew authority"); };
+      expect(String(await host.send(entry, undefined, refuse).catch(error => error))).toContain("withdrew authority");
+      child.emitJson(result);
+    }
+    while ((await host.health()).activeTurnRef !== null) await Bun.sleep(1);
+    expect(users(child)).toHaveLength(1);
+    return { ...entry, expectedTurnId: null };
+  }
+
+  test.each(["turn end", "authorization"] as const)("a claim refused by %s before stdin moves to the retry's turn fence once", by =>
+    legacyTurn(async (broker, frame, first, competitor) => {
+      const { host, child } = broker;
+      const retry = await refusedClaim(broker, frame, first, by);
+      // Another message under this id refuses itself. It costs the host and the proof nothing.
+      expect(String(await host.send({ ...retry, text: "other" }).catch(error => error))).toContain("different payload");
+      // A writer without the proof cannot move the fence.
+      expect(String(await competitor.queueDurable(sessionId, retry, "turn-started").catch(error => error))).toContain("different payload");
+      const retries = [host.send(retry), host.send(retry)].map(receipt => receipt.catch(error => String(error)));
+      await until(() => users(child).length >= 2);
+      const stored = (await competitor.loadDurable(sessionId)).find(row => row.entry.id === retry.id);
+      expect(stored).toMatchObject({ entry: { expectedTurnId: null }, disposition: "turn-started", legacyDispatch: true });
+      child.emitJson({ ...users(child)[1]!, uuid: resultUuid(15), isReplay: true });
+      for (const receipt of retries) expect(await receipt).toMatchObject({ outcome: "turn-started", turnId: retry.id });
+      expect(await host.send(retry)).toMatchObject({ turnId: retry.id });
+      expect(users(child)).toHaveLength(2);
+      expect((await host.health()).status).not.toBe("dead");
+    }));
+
+  test("a claim another broker stored under an older turn fence refuses the send and keeps the host", () =>
+    legacyTurn(async ({ host, child }, frame, first, competitor) => {
+      child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+      await first;
+      await competitor.queueDurable(sessionId, { id: "second", text: "second input", expectedTurnId: "elsewhere" }, "queued-next-turn");
+      expect(String(await host.send({ id: "second", text: "second input", expectedTurnId: "first" }).catch(error => error)))
+        .toContain("different payload");
+      expect(users(child)).toHaveLength(1);
+      expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: "first" });
+      expect((await competitor.loadDurable(sessionId)).find(row => row.entry.id === "second")?.entry.expectedTurnId).toBe("elsewhere");
+    }));
+
   test("a legacy CLI receives one input across a SQLite broker restart", async () => {
     const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-delivery-"));

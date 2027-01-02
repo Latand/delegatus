@@ -195,11 +195,15 @@ export function nativeTranscriptMembers(states: readonly ClaudeDeliveryState[], 
   return ordered.every((state, index) => state === members[index]) ? ordered : null;
 }
 
-export function sameNormalizedEntry(left: NormalizedQueueEntry, right: NormalizedQueueEntry): boolean {
+/** The same message under the same id, whatever turn fence it carries. */
+export function sameEntryPayload(left: NormalizedQueueEntry, right: NormalizedQueueEntry): boolean {
   return left.id === right.id
     && left.contentDigest === right.contentDigest
-    && left.expectedTurnId === right.expectedTurnId
     && JSON.stringify(left.parts) === JSON.stringify(right.parts);
+}
+
+export function sameNormalizedEntry(left: NormalizedQueueEntry, right: NormalizedQueueEntry): boolean {
+  return sameEntryPayload(left, right) && left.expectedTurnId === right.expectedTurnId;
 }
 
 export function deliveryRecord(value: unknown): ClaudeDeliveryRecord | null {
@@ -269,7 +273,15 @@ export function replayClaudeDeliveries(records: ClaudeDeliveryRecord[], sessionI
       const input = nativeInput(row.native);
       const prior = states.find(state => state.entry.id === row.entry.id);
       if (prior) {
-        if (row.legacyDispatch === true) prior.legacyDispatch = true;
+        if (row.legacyDispatch === true) {
+          prior.legacyDispatch = true;
+          // The writer renews a claim only with proof that stdin never got the
+          // input, so the newest claim holds the fence that was actually sent.
+          if (row.native === undefined && !prior.delivered && !prior.native && !prior.nativeUnverified
+            && sameEntryPayload(prior.entry, row.entry)) {
+            prior.entry = row.entry; prior.disposition = row.disposition;
+          }
+        }
         if (prior.nativeNoWrite && input && input.sessionId === sessionId && prior.native?.inputUuid === input.inputUuid
           && sameNormalizedEntry(prior.entry, row.entry)) {
           prior.native = input; prior.nativeNoWrite = false; prior.disposition = row.disposition;

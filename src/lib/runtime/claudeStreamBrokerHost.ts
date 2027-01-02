@@ -4,7 +4,7 @@ import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
 import { CLAUDE_NATIVE_RESULT_LIMIT, supportsClaudeNativeDelivery, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeTranscriptMembers, sameNativeWriter,
-  deliveryRecord, parseDeliveryRecords, replayClaudeDeliveries, sameNormalizedEntry, type ClaudeNativeTurnBoundary, type ClaudeNativeConsumed, type ClaudeNativeInput, type ClaudeNativeResult, type ClaudeNativeTerminal, type ClaudeNativeWriter } from "./claudeNativeDelivery";
+  deliveryRecord, parseDeliveryRecords, replayClaudeDeliveries, sameEntryPayload, sameNormalizedEntry, type ClaudeNativeTurnBoundary, type ClaudeNativeConsumed, type ClaudeNativeInput, type ClaudeNativeResult, type ClaudeNativeTerminal, type ClaudeNativeWriter } from "./claudeNativeDelivery";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
 import { heapAttribution } from "@/lib/heapAttribution";
@@ -558,20 +558,27 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
     claim = false, unwritten = false): ClaudeDeliveryRecord | undefined {
     const normalized = normalizeQueueEntry(entry);
     const existing = states.find(state => state.entry.id === normalized.id);
+    // A retry after the turn changed carries another fence. Only proof that
+    // stdin never got the input lets it replace the stored one.
+    let renews = false;
     if (existing) {
-      if (!sameQueueEntry(existing.entry, normalized)) throw new Error("Claude delivery ledger entry id belongs to a different payload");
-      if (!claim) return;
+      const same = sameNormalizedEntry(existing.entry, normalized);
+      if (!same && !(unwritten && sameEntryPayload(existing.entry, normalized))) {
+        throw new ClaudeLegacyDispatchConflict("Claude delivery ledger entry id belongs to a different payload");
+      }
+      renews = unwritten && (!same || existing.disposition !== disposition);
+      if (!claim && !renews) return;
       if (existing.delivered || existing.native || existing.nativeUnverified) throw new ClaudeLegacyDispatchConflict("Claude delivery outcome changed before dispatch");
-      if (existing.legacyDispatch && unwritten) return;
-      if (existing.legacyDispatch) throw new ClaudeLegacyDispatchConflict("Claude delivery outcome is uncertain; input remains fenced");
+      if (existing.legacyDispatch && !unwritten) throw new ClaudeLegacyDispatchConflict("Claude delivery outcome is uncertain; input remains fenced");
+      if (existing.legacyDispatch && !renews) return;
     }
     return { kind: "queued", entry: normalized, disposition, queuedAt: existing?.queuedAt ?? new Date().toISOString(),
-      ...(claim ? { legacyDispatch: true } : {}) };
+      ...(claim || renews ? { legacyDispatch: true } : {}) };
   }
 
-  recordQueued(sessionId: string, entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"]): void {
+  recordQueued(sessionId: string, entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"], unwritten = false): void {
     const { states, revision } = this.checkedSession(sessionId);
-    const record = this.queueRecord(states, entry, disposition);
+    const record = this.queueRecord(states, entry, disposition, false, unwritten);
     if (record) this.append(sessionId, record, revision);
   }
 
@@ -584,7 +591,7 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
         // Stay on the file path for this attempt. If activation overtook the
         // read, the path fence must refuse it rather than queue without a claim.
         this.forgetNative(sessionId);
-        return new FileClaudeDeliveryLedger(this.directory, false, "").recordQueued(sessionId, entry, disposition);
+        return new FileClaudeDeliveryLedger(this.directory, false, "").recordQueued(sessionId, entry, disposition, unwritten);
       }
       const states = replayClaudeDeliveries(parseDeliveryRecords(snapshot.contents), sessionId);
       // Claim even a queued file-era retry with the replay revision before stdin.
@@ -880,7 +887,6 @@ function stringField(value: unknown, key: string): string | null {
   return object && typeof object[key] === "string" ? object[key] as string : null;
 }
 
-/** Two normalized entries carry the same payload: what a resend is compared by. */
 /** A delivery the engine has confirmed keeps only what a resend is compared
     by and what its echo reports. Its message stays in the delivery ledger on
     disk; the host kept every message body it had ever sent. */
@@ -897,15 +903,6 @@ function settledDeliveryEntry(entry: NormalizedQueueEntry): NormalizedQueueEntry
 function nativeReplayShape(entry: NormalizedQueueEntry): ClaudeDeliveryState["nativeReplayShape"] {
   return entry.content.images.length ? { imageCount: entry.content.images.length,
     textDigest: crypto.createHash("sha256").update(entry.content.text).digest("hex") } : undefined;
-}
-
-function sameQueueEntry(left: QueueEntry, right: QueueEntry): boolean {
-  const normalizedLeft = normalizeQueueEntry(left);
-  const normalizedRight = normalizeQueueEntry(right);
-  return normalizedLeft.id === normalizedRight.id
-    && normalizedLeft.contentDigest === normalizedRight.contentDigest
-    && normalizedLeft.expectedTurnId === normalizedRight.expectedTurnId
-    && JSON.stringify(normalizedLeft.parts) === JSON.stringify(normalizedRight.parts);
 }
 
 function repairJsonlTail<T>(fd: number, filename: string, validate: (value: unknown) => T | null): void {
@@ -1425,6 +1422,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
    * Only this memory proves the absence of a write. An entry it forgets, or
    * one a successor broker replays, stays fenced. */
   private readonly unwrittenClaims = new Set<string>();
+  /** One call at a time claims an entry, so one alone can use that proof. */
+  private readonly claiming = new Map<string, Promise<void>>();
   private nativeQueuedBytes = 0;
   /** Frames accepted from stdout whose reducer has not yet run, and their bytes: a held sequence will receive them. */
   private unreducedFrames = 0;
@@ -2028,10 +2027,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const keepsLegacyIdleFence = this.nativeWriter !== null && duplicate?.entry.expectedTurnId === null
       && normalized.expectedTurnId === undefined;
     if (keepsLegacyIdleFence) normalized.expectedTurnId = null;
-    if (duplicate && !sameNormalizedEntry(duplicate.entry, normalized)) {
+    const unwritten = this.unwrittenClaims.has(entry.id);
+    const renewed = duplicate !== undefined && !sameNormalizedEntry(duplicate.entry, normalized);
+    if (renewed && !(unwritten && !duplicate.delivered && sameEntryPayload(duplicate.entry, normalized))) {
       throw new Error("Claude queue entry id belongs to a different payload");
     }
-    if (!duplicate && normalized.expectedTurnId !== undefined && normalized.expectedTurnId !== this.activeTurnId) {
+    if ((!duplicate || renewed) && normalized.expectedTurnId !== undefined && normalized.expectedTurnId !== this.activeTurnId) {
       return { outcome: "rejected", reason: "stale-turn" };
     }
     if (duplicate?.delivered) {
@@ -2042,6 +2043,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     const existingPending = this.pendingDeliveries.get(entry.id);
     if (existingPending) return existingPending.promise;
+    const claiming = this.claiming.get(entry.id);
+    if (claiming) {
+      // The other call either writes the input or proves it did not. Decide after it.
+      await claiming.catch(() => {});
+      return this.sendInput(entry, authorizeDispatch, observeTiming);
+    }
     if (this.streamHoldsTurn()) return { outcome: "rejected", reason: "stale-turn" };
     if (keepsLegacyIdleFence && this.activeTurnId !== null
       || entry.attemptTurnId !== undefined && entry.attemptTurnId !== this.activeTurnId) {
@@ -2054,7 +2061,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     /* A turn the CLI began on its own carries no input of ours to tell its
        result from the next one's, so a write aimed into it waits for its end. */
-    if (!duplicate && typeof normalized.expectedTurnId === "string" && this.backgroundTurn(this.activeTurnId)) {
+    if ((!duplicate || renewed) && typeof normalized.expectedTurnId === "string" && this.backgroundTurn(this.activeTurnId)) {
       return { outcome: "rejected", reason: "stale-turn" };
     }
     const markTiming = (mark: DeliveryTimingMark) => {
@@ -2069,31 +2076,25 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       || this.nativeWriter && (this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused)) {
       return { outcome: "rejected", reason: "stale-turn" };
     }
-    const disposition: ClaudeDeliveryState["disposition"] = duplicate?.disposition
-      ?? (this.activeTurnId ? "queued-next-turn" : "turn-started");
+    const disposition: ClaudeDeliveryState["disposition"] = duplicate && !renewed ? duplicate.disposition
+      : this.activeTurnId ? "queued-next-turn" : "turn-started";
     try {
       if (this.deliveryLedger instanceof FileClaudeDeliveryLedger && this.deliveryLedger.checksJournal) {
         const turn = this.activeTurnId;
-        await this.deliveryLedger.queueDurable(this.identity.sessionId, normalized, disposition,
-          // Spend the proof before awaiting, so one call alone can reuse a claim.
-          this.unwrittenClaims.delete(entry.id));
+        const claim = this.deliveryLedger.queueDurable(this.identity.sessionId, normalized, disposition, unwritten);
+        this.claiming.set(entry.id, claim);
+        try { await claim; } finally { this.claiming.delete(entry.id); }
         if (this.unavailable()) return { outcome: "rejected", reason: "dead-host" };
-        const pending = this.pendingDeliveries.get(entry.id);
-        if (pending) return pending.promise;
         // Nothing below awaits before the write takes this back.
-        if (this.unwrittenClaims.size >= 64) this.unwrittenClaims.delete(this.unwrittenClaims.values().next().value!);
+        if (!unwritten && this.unwrittenClaims.size >= 64) this.unwrittenClaims.delete(this.unwrittenClaims.values().next().value!);
         this.unwrittenClaims.add(entry.id);
         if (turn !== this.activeTurnId || this.streamHoldsTurn() || this.deliveries.find(row => row.entry.id === entry.id) !== duplicate
           || duplicate?.delivered || this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused
           || turn && this.turnQueue.some(id => id !== turn && id !== entry.id)) return { outcome: "rejected", reason: "stale-turn" };
       } else this.deliveryLedger.recordQueued(this.identity.sessionId, normalized, disposition);
     } catch (error) {
-      if (error instanceof ClaudeLegacyDispatchConflict) {
-        // A concurrent call for this entry claimed it first and owns the write.
-        const pending = this.pendingDeliveries.get(entry.id);
-        if (pending) return pending.promise;
-        throw error;
-      }
+      // The ledger refused this one send and stored nothing. It still works.
+      if (error instanceof ClaudeLegacyDispatchConflict) throw error;
       this.failWithoutLedger(new Error(`Claude delivery ledger failed: ${safeError(error)}`));
       throw new Error(`Claude delivery ledger failed: ${safeError(error)}`);
     }
@@ -2104,6 +2105,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const delivery: ClaudeDeliveryState = duplicate
       ?? { entry: structuredClone(normalized), disposition, delivered: false };
     if (!duplicate) this.deliveries.push(delivery);
+    else if (renewed) Object.assign(duplicate, { entry: structuredClone(normalized), disposition });
     let resolveDelivery!: PendingDelivery["resolve"];
     let rejectDelivery!: PendingDelivery["reject"];
     const promise = new Promise<DeliveryReceipt>((resolve, reject) => {
