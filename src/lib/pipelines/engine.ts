@@ -20774,58 +20774,74 @@ function settledHostRefusal(reason: string, next: string): PipelinePatchResult {
   return { status: 409, error: `the failed attempt still has a live stage host: ${reason}. ${next}` };
 }
 
+/** A settled failed attempt whose evidence does not allow a retry yet, whether or not its host still runs. */
+function settledRetryRefusal(reason: string, next: string): PipelinePatchResult {
+  return { status: 409, error: `the failed attempt cannot be retried yet: ${reason}. ${next}` };
+}
+
 /** Why background work of a settled attempt holds its retry. */
 function settledHostWorkRefusal(tasks: readonly RunningBackgroundTask[]): PipelinePatchResult {
   return settledHostRefusal(`its agent waits for ${tasks.map(backgroundTaskName).join(", ")}, so nothing was stopped`,
     "Use retry-stage once that work ends, or stop the agent first");
 }
 
+function settledHostTarget(stage: PipelineStage, attempt: PipelineStageAttempt): PipelineStageHostRef {
+  return { stageId: stage.id, attempt: attempt.n, launchId: attempt.launchId, conversationId: attempt.conversationId,
+    agentPath: attempt.agentPath, paneId: null };
+}
+
+function settledHostUnreadable(what: string): PipelinePatchResult {
+  return settledHostRefusal(`${what}, so nothing was stopped`,
+    "Read the conversation's current activity, then use retry-stage again, or stop the agent first");
+}
+
+/** Why the live host of a settled failed attempt may not be stopped, or null. Reads only. */
+async function settledHostHold(stage: PipelineStage, attempt: PipelineStageAttempt,
+  pipelines: readonly Pipeline[], ports: PipelinePorts): Promise<PipelinePatchResult | null> {
+  const conversationId = attempt.conversationId!, agentPath = attempt.agentPath!;
+  const turnOpen = () => settledHostRefusal("its agent runs a turn, so nothing was stopped",
+    "Use retry-stage once the turn ends, or interrupt it first");
+  const sharing = pipelines.flatMap(lane => lane.runs.flatMap(run => run.attempts)).filter(other => other !== attempt
+    && (other.conversationId === conversationId || other.agentPath === agentPath));
+  const launched = (launchId: string | null) => !!launchId && ports.spawnReceipt(launchId)?.generationMatches === true;
+  if (recordedHostHeld(conversationId)) return settledHostRefusal("a recorded check of its agent is still open, so nothing was stopped",
+    "Use retry-stage once that check settles");
+  // A settled attempt whose launch started this generation still names the host as its own.
+  if (pipelineHostHasLiveWork(pipelines, settledHostTarget(stage, attempt)) || !launched(attempt.launchId) && sharing.some(other => launched(other.launchId))) {
+    return settledHostRefusal("another attempt, pipeline or publication holds that host, so nothing was stopped",
+      "Use retry-stage once that owner has settled, or stop the agent first");
+  }
+  const outstanding = ports.conversationDeliveryOutstanding?.(conversationId);
+  if (outstanding !== false) return outstanding
+    ? settledHostRefusal("a message to its agent is not settled, so nothing was stopped", "Use retry-stage once that delivery settles")
+    : settledHostUnreadable("its pending deliveries could not be read");
+  if (await ports.conversationAgentActive(conversationId) === true) return turnOpen();
+  const evidence = ports.sourcePathAllowed(agentPath) ? await ports.durableTurnEvidence(attempt.effectiveRole.engine, agentPath,
+    attempt.report?.at, attemptEvidenceFloor(attempt)) : null;
+  if (evidence?.turn === "busy") return turnOpen();
+  if (evidence?.turn !== "terminal" || stageTurnEvidenceCurrent(evidence) !== true) return settledHostUnreadable("its transcript does not show a finished turn");
+  const { live } = await stageBackgroundWork(attempt, evidence.backgroundTasks, ports);
+  return live.length ? settledHostWorkRefusal(live) : null;
+}
+
 /**
  * Ends the idle host a settled failed attempt left behind, so its retry needs
- * no manual stop. Recorded 2027-01-01: the launch receipt read `completed`,
- * only a `path-pending` one reached a stop, and three retries were refused
- * until the seat killed the conversation.
+ * no manual stop, whatever state its launch receipt is in. Recorded
+ * 2027-01-01: the receipt read `completed`, only a `path-pending` one reached
+ * a stop, and three retries were refused until the seat killed the conversation.
  *
  * The stop is the terminal reap's own operation under the same key: whichever
  * of the two comes first is the one the other confirms, across a restart too.
  * It needs the runtime's positive idle proof. A turn, live background work,
  * another owner or evidence that cannot be read refuses before any signal.
  */
-async function retireSettledAttemptHost(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+async function retireSettledAttemptHost(stage: PipelineStage, attempt: PipelineStageAttempt,
   pipelines: readonly Pipeline[], ports: PipelinePorts, persist: () => Promise<void>): Promise<PipelinePatchResult | null> {
-  const conversationId = attempt.conversationId!, agentPath = attempt.agentPath!;
-  const target: PipelineStageHostRef = { stageId: stage.id, attempt: attempt.n, launchId: attempt.launchId, conversationId, agentPath, paneId: null };
-  const unreadable = (what: string) => settledHostRefusal(`${what}, so nothing was stopped`,
-    "Read the conversation's current activity, then use retry-stage again, or stop the agent first");
-  const turnOpen = () => settledHostRefusal("its agent runs a turn, so nothing was stopped",
-    "Use retry-stage once the turn ends, or interrupt it first");
-  const held = async (): Promise<PipelinePatchResult | null> => {
-    const sharing = pipelines.flatMap(lane => lane.runs.flatMap(run => run.attempts)).filter(other => other !== attempt
-      && (other.conversationId === conversationId || other.agentPath === agentPath));
-    const launched = (launchId: string | null) => !!launchId && ports.spawnReceipt(launchId)?.generationMatches === true;
-    if (recordedHostHeld(conversationId)) return settledHostRefusal("a recorded check of its agent is still open, so nothing was stopped",
-      "Use retry-stage once that check settles");
-    // A settled attempt whose launch started this generation still names the host as its own.
-    if (pipelineHostHasLiveWork(pipelines, target) || !launched(attempt.launchId) && sharing.some(other => launched(other.launchId))) {
-      return settledHostRefusal("another attempt, pipeline or publication holds that host, so nothing was stopped",
-        "Use retry-stage once that owner has settled, or stop the agent first");
-    }
-    const outstanding = ports.conversationDeliveryOutstanding?.(conversationId);
-    if (outstanding !== false) return outstanding
-      ? settledHostRefusal("a message to its agent is not settled, so nothing was stopped", "Use retry-stage once that delivery settles")
-      : unreadable("its pending deliveries could not be read");
-    if (await ports.conversationAgentActive(conversationId) === true) return turnOpen();
-    const evidence = ports.sourcePathAllowed(agentPath) ? await ports.durableTurnEvidence(attempt.effectiveRole.engine, agentPath,
-      attempt.report?.at, attemptEvidenceFloor(attempt)) : null;
-    if (evidence?.turn === "busy") return turnOpen();
-    if (evidence?.turn !== "terminal" || stageTurnEvidenceCurrent(evidence) !== true) return unreadable("its transcript does not show a finished turn");
-    const { live } = await stageBackgroundWork(attempt, evidence.backgroundTasks, ports);
-    return live.length ? settledHostWorkRefusal(live) : null;
-  };
+  const target = settledHostTarget(stage, attempt);
   const deadline = ports.monotonicNow() + RETRY_HOST_STOP_BUDGET_MS;
   let recheck = true;
   for (let tries = 1; ; tries += 1) {
-    const refusal = recheck ? await held() : null;
+    const refusal = recheck ? await settledHostHold(stage, attempt, pipelines, ports) : null;
     if (refusal) return refusal;
     const stopped = await ports.stopStageAgent(target, { onlyIfIdle: true, requireIdleEvidence: true, operationId: terminalIdleStopKey(target) });
     if (stopped.outcome === "stopped" || stopped.outcome === "not-running") return null;
@@ -20841,7 +20857,7 @@ async function retireSettledAttemptHost(pipeline: Pipeline, stage: PipelineStage
        again; a refusal before dispatch is the answer. */
     const withdrawn = stopped.outcome === "deferred";
     if (withdrawn && !stopped.operationId || tries * RETRY_HOST_STOP_INTERVAL_MS >= RETRY_HOST_STOP_BUDGET_MS || ports.monotonicNow() >= deadline) {
-      return withdrawn ? unreadable(`its agent was not proven idle (${redactBounded(stopped.detail ?? "the runtime withdrew the stop", 300)})`)
+      return withdrawn ? settledHostUnreadable(`its agent was not proven idle (${redactBounded(stopped.detail ?? "the runtime withdrew the stop", 300)})`)
         : settledHostRefusal(`its stop was sent and the exit is not confirmed yet (${redactBounded(stopped.detail ?? "no receipt", 300)})`,
           "Use retry-stage again, which confirms the same stop");
     }
@@ -23118,23 +23134,36 @@ async function applyPipelinePatch(
         const parsed = parsePipelineStageVerdict(evidence.message.text);
         return !!parsed && "verdict" in parsed && parsed.verdict.status === "fail";
       };
-      const completedRetryRefusal = (checkTranscript = true): PipelinePatchResult | null => {
+      const unfinishedTranscript = () => settledRetryRefusal("its transcript does not show a finished turn",
+        "Read the conversation's current activity, then use retry-stage again once its turn has ended");
+      const completedRetryRefusal = (): PipelinePatchResult | null => {
         if (!completedRetry) return null;
         assertAuthority?.();
         const ownerError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
-        if (remoteActionFence(pipeline) !== completedRetryFence || ownerError
-          || !ports.sourcePathAllowed(attempt!.agentPath!) || pipelineSurvivorRefusal(pipeline)
-          || ports.conversationDeliveryOutstanding?.(attempt!.conversationId!) !== false) {
-          return { error: ownerError || "the completed attempt's retry ownership or delivery evidence changed; retry was cancelled", status: 409 };
+        if (ownerError) return { error: ownerError, status: 409 };
+        if (remoteActionFence(pipeline) !== completedRetryFence) {
+          return settledRetryRefusal("the pipeline changed during the retry", "Read the pipeline, then use retry-stage again");
         }
-        if (checkTranscript && completedEvidence && (!completedTurnFinished(completedEvidence)
+        const survivors = pipelineSurvivorRefusal(pipeline);
+        if (survivors) return survivors;
+        const outstanding = ports.conversationDeliveryOutstanding?.(attempt!.conversationId!);
+        if (outstanding !== false) return outstanding
+          ? settledRetryRefusal("a message to its agent is not settled", "Use retry-stage once that delivery settles")
+          : settledRetryRefusal("its pending deliveries could not be read", "Read the conversation's current activity, then use retry-stage again");
+        if (!ports.sourcePathAllowed(attempt!.agentPath!)) return unfinishedTranscript();
+        if (completedEvidence && (!completedTurnFinished(completedEvidence)
           || stageTurnEvidenceCurrent(completedEvidence) !== true
           || liveBackgroundTasks(completedEvidence.backgroundTasks ?? [], unixMs(ports.now())).length > 0)) {
-          return { error: "the failed attempt's completed transcript is no longer verified; retry was cancelled", status: 409 };
+          return unfinishedTranscript();
         }
         return null;
       };
       if (completedRetry) {
+        // A live host names what holds it before anything is prepared.
+        if ((await ports.conversationHostProcess?.(attempt!.conversationId!))?.state === "alive") {
+          const held = await settledHostHold(stage!, attempt!, pipelines, ports);
+          if (held) return held;
+        }
         const before = completedRetryRefusal();
         if (before) return before;
         completedEvidence = await ports.durableTurnEvidence(attempt!.effectiveRole.engine, attempt!.agentPath!, attempt!.report?.at, attemptEvidenceFloor(attempt!));
@@ -23148,7 +23177,7 @@ async function applyPipelinePatch(
           completedEvidence = { ...completedEvidence, backgroundTasks: work.awaited };
         }
         if (!completedEvidence || !completedTurnFinished(completedEvidence)) {
-          return { error: "the failed attempt has no verified completed transcript; retry was cancelled", status: 409 };
+          return unfinishedTranscript();
         }
       }
       const validateRetryReceipt = (settlementWasPending = false): { conflict: { error: string; status: number } | null; claimRequired: boolean } => {
@@ -23289,60 +23318,41 @@ async function applyPipelinePatch(
       if (attempt && !completedRetry && !providerError) await cancelProviderStageRetry(pipeline, attempt, "automatic provider retry cancelled by operator retry");
       const beforeStop = completedRetryRefusal();
       if (beforeStop) return beforeStop;
-      if (completedRetry && stage && attempt) {
-        // This stop's runtime conditional kill and recorded-identity fallback
-        // both withdraw on newer work. An unknown stop grants no retry.
-        const stopped = await ports.stopSettledStageWriter?.({ stageId: stage.id, attempt: attempt.n,
-          launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: null },
-        `pipeline_retry_${pipeline.id}_${stage.id}_${attempt.n}`);
-        const changed = completedRetryRefusal(false);
-        if (changed) return changed;
-        if (stopped?.outcome === "unresolved") {
-          rememberUnresolvedTermination(attempt, stopped, ports.now());
-          await persist();
-        }
-        if (stopped?.outcome === "deferred") return settledHostRefusal("its agent runs a turn or has work queued, so nothing was stopped",
-          "Use retry-stage once it is idle, or interrupt it first");
-        if (stopped?.outcome !== "stopped" && stopped?.outcome !== "not-running") {
-          return { error: "the host of the completed attempt has not confirmed termination; retry once it has stopped", status: 409 };
-        }
-        if (stopped.outcome === "stopped" && stageTurnEvidenceCurrent(completedEvidence) !== true) {
-          // Owned shutdown bookkeeping may append bytes. New work or a prompt
-          // never qualifies as that cleanup, even if its turn also ended.
-          const progress = (evidence: StageTurnEvidence | null) => JSON.stringify(evidence && [evidence.turnStartedAt,
-            evidence.promptCount, evidence.lastAgentEventAt, evidence.lastAgentOutputAt, evidence.message]);
-          const latest = await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath!, attempt.report?.at, attemptEvidenceFloor(attempt));
-          if (!latest || progress(latest) !== progress(completedEvidence)) {
-            return { error: "the completed attempt made progress while its host was stopping; retry was cancelled", status: 409 };
-          }
-          completedEvidence = latest;
-        }
-        const afterStop = completedRetryRefusal();
-        if (afterStop) return afterStop;
-      }
-      /* A fresh failed settlement, or a retry parked while reading its receipt,
-         may have no completed transcript receipt to enter completedRetry above.
-         The conversation can still have a live successor that owns the writer;
-         inspect it after every awaited retry preparation and immediately before
-         the synchronous reset. */
+      /* A settled failure, whatever its receipt state, or a retry parked while
+         reading its receipt: the conversation can still have a live successor
+         that owns the writer; inspect it after every awaited retry preparation
+         and immediately before the synchronous reset. */
       if (providerError && stage && attempt) {
         const hostRefusal = await releaseParkedProviderHost(pipeline, stage, attempt, "retry-stage", ports, persist);
         if (hostRefusal) return hostRefusal;
         delete attempt.providerWait?.stageRetry;
-      } else if (!restoreRetry && !completedRetry && (attempt?.state === "failed" || attempt?.state === "needs_decision")
+      } else if (!restoreRetry && (attempt?.state === "failed" || attempt?.state === "needs_decision")
         && attempt.conversationId) {
         const host = await ports.conversationHostProcess?.(attempt.conversationId);
         const settledFailure = settledFailedAttempt(stage!, attempt);
         if (host?.state === "alive") {
           const refusal = await liveStageHostRetryRefusal(attempt.conversationId, ports,
             liveHostRetryRefusal({ pipeline, stageId: stage!.id, attempt }, ports),
-            settledFailure ? () => retireSettledAttemptHost(pipeline, stage!, attempt, pipelines, ports, persist) : undefined);
+            settledFailure ? () => retireSettledAttemptHost(stage!, attempt, pipelines, ports, persist) : undefined);
           if (refusal) return refusal;
-        } else if (host?.state === "unknown" && settledFailure && await ports.stageHostResident({ stageId: stage!.id, attempt: attempt.n,
-          launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: null })) {
-          return settledHostRefusal("its process may still run and its identity could not be read, so nothing was stopped",
-            "Read the conversation's current activity, then use retry-stage again, or stop the agent first");
+        } else if (host?.state === "unknown" && settledFailure && await ports.stageHostResident(settledHostTarget(stage!, attempt))) {
+          return settledHostUnreadable("its process may still run and its identity could not be read");
         }
+      }
+      if (completedRetry && attempt) {
+        if (stageTurnEvidenceCurrent(completedEvidence) !== true) {
+          // Owned shutdown bookkeeping may append bytes. New work or a prompt
+          // never qualifies as that cleanup, even if its turn also ended.
+          const progress = (evidence: StageTurnEvidence | null) => JSON.stringify(evidence && [evidence.turnStartedAt,
+            evidence.promptCount, evidence.lastAgentEventAt, evidence.lastAgentOutputAt, evidence.message]);
+          const latest = await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath!, attempt.report?.at, attemptEvidenceFloor(attempt));
+          if (!latest || progress(latest) !== progress(completedEvidence)) {
+            return settledRetryRefusal("its agent made progress while its host was stopping", "Read what it did, then use retry-stage again");
+          }
+          completedEvidence = { ...latest, backgroundTasks: completedEvidence!.backgroundTasks };
+        }
+        const afterStop = completedRetryRefusal();
+        if (afterStop) return afterStop;
       }
       if (attempt?.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId)) {
         return { error: "the attempt has a pending delivery; retry once that delivery settles", status: 409 };

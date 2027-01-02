@@ -135,8 +135,8 @@ async function failedStageWithIdleHost(receiptState: "completed" | "path-pending
 }
 type Seated = Awaited<ReturnType<typeof failedStageWithIdleHost>>;
 
-/* On the base only the `path-pending` row passes: the same idle host with the
-   `completed` receipt every healthy launch ends with is refused as live. */
+/* Which receipt the launch left behind decides nothing here: a healthy launch
+   ends `completed`, and one whose transcript bound first stays `path-pending`. */
 for (const receiptState of ["completed", "path-pending"] as const) {
   test(`retry-stage ends the idle host of a settled failed attempt and starts one fresh attempt (${receiptState} receipt)`, async () => {
     const f = await failedStageWithIdleHost(receiptState);
@@ -157,8 +157,8 @@ for (const receiptState of ["completed", "path-pending"] as const) {
   }, 30_000);
 }
 
-test("a follow-up turn that ended after the settlement does not hold the retry", async () => {
-  const f = await failedStageWithIdleHost();
+for (const receiptState of ["completed", "path-pending"] as const) test(`a follow-up turn that ended after the settlement does not hold the retry (${receiptState} receipt)`, async () => {
+  const f = await failedStageWithIdleHost(receiptState);
   try {
     f.write(prompted("2027-01-01T22:24:00.000Z", "Which key did you use?"),
       assistant("2027-01-01T22:24:02.000Z", [{ type: "text", text: "The prepared one." }], "end_turn"));
@@ -208,8 +208,8 @@ const refusals: Array<{ name: string; records?: unknown[]; arrange?: (f: Seated)
     return { conversationHostProcess };
   }, reason: "identity could not be read", next: "use retry-stage again", settle: () => {} },
 ];
-for (const refusal of refusals) test(`retry-stage stops nothing while ${refusal.name}`, async () => {
-  const f = await failedStageWithIdleHost("completed", refusal.records);
+for (const receiptState of ["completed", "path-pending"] as const) for (const refusal of refusals) test(`retry-stage stops nothing while ${refusal.name} (${receiptState} receipt)`, async () => {
+  const f = await failedStageWithIdleHost(receiptState, refusal.records);
   try {
     const overrides = refusal.arrange?.(f) ?? {};
     const before = structuredClone(loadPipelines()[0]!);
@@ -230,8 +230,8 @@ for (const refusal of refusals) test(`retry-stage stops nothing while ${refusal.
   } finally { await f.close(); }
 }, 30_000);
 
-test("a conversation that moved to another transcript keeps its host", async () => {
-  const f = await failedStageWithIdleHost();
+for (const receiptState of ["completed", "path-pending"] as const) test(`a conversation that moved to another transcript keeps its host (${receiptState} receipt)`, async () => {
+  const f = await failedStageWithIdleHost(receiptState);
   try {
     const lane = loadPipelines()[0]!;
     const earlier = path.join(path.dirname(f.transcript), "earlier.jsonl");
@@ -245,8 +245,8 @@ test("a conversation that moved to another transcript keeps its host", async () 
   } finally { await f.close(); }
 }, 30_000);
 
-test("a process that dies between the stop and the fresh attempt leaves a lane the next retry-stage carries on", async () => {
-  const f = await failedStageWithIdleHost();
+for (const receiptState of ["completed", "path-pending"] as const) test(`a process that dies between the stop and the fresh attempt leaves a lane the next retry-stage carries on (${receiptState} receipt)`, async () => {
+  const f = await failedStageWithIdleHost(receiptState);
   try {
     // A separate controller process stops the host and dies before its commit.
     const script = `
