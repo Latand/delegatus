@@ -246,7 +246,7 @@ export interface SpawnCommandDependencies {
       account lock. Direct operator requests omit this callback. */
   autonomousAdmissionHeld?(): boolean;
   /** Trusted caller authorization, including replays and first-prompt delivery. */
-  authorizeAutonomousLaunch?(): void;
+  authorizeAutonomousLaunch?: import("./autonomousConversation").AutonomousLaunchGuard;
   /** Trusted autonomous custody requires the interruptible structured host. */
   autonomousStructured?: boolean;
   /** Trusted automatic target restriction, checked under the account lock
@@ -1378,6 +1378,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     );
     const operatorLaunchProject = spawnProject && !isLegatusProject(spawnProject)
       && !body.src && !body.parent && !body.parentConversationId && !parentConversationId ? spawnProject : null;
+    // Account selection and protocol checks can outlive the caller's approval.
+    // Wait outside the writer. authorizeLaunch still fences the reservation.
+    if (dependencies.authorizeAutonomousLaunch?.refresh) await dependencies.authorizeAutonomousLaunch.refresh();
     const begun = await beginAccountSpawnRequest(launchRequest, () => {
       authorizeLaunch();
       if (operatorLaunchProject) {

@@ -1307,7 +1307,8 @@ export interface SeatTickProjectState {
   telegramFailuresShown?: SeatTickTelegramFailureShown[];
   /** Problem versions whose delivered credit awaits the asynchronous memory read. */
   memoryProblemCreditOwed?: { shown: string[]; recipient: { conversationId: string; seatEpoch: number } | null };
-  accounting?: { filename: string; revision: number; gap: string | null };
+  /** A gather may seal eventsThrough in memory before publishing this revision. */
+  accounting?: { filename: string; revision: number; gap: string | null; durableEventsThrough?: number | null };
   seatEpoch: number | null;
   lastCheckAt: string | null;
   /** Last finished lane examined for local ancestry, persisted across checks. */
@@ -1546,10 +1547,17 @@ export interface SeatTickWorkerAskInput {
   seatOwnedLane?: SeatTickSeatOwnedLane;
 }
 
+/** Refresh off the writer lock, then check the live release under the lock.
+ * A new reservation starts without the preceding preparation's approval. */
+export type SeatTrafficGuard = (() => boolean) & {
+  refresh?: () => Promise<boolean>;
+  forReservation?: () => SeatTrafficGuard;
+};
+
 export interface SeatTickCheckInput {
   seatAgenda?: readonly import("./seatAgenda").SeatAgendaEntry[];
   /** Process-local fence attached by the owning seat sweep. */
-  sweepIsCurrent?: () => boolean;
+  sweepIsCurrent?: SeatTrafficGuard;
   releaseAlerts?: { kind: "release-settled" | "release-blocked"; id: string; label: string }[];
   project: string;
   workers?: { limit: number; source: string; machine: number; running: number };

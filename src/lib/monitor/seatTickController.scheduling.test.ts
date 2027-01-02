@@ -597,12 +597,13 @@ test("a deploy settling during an overlong pass is checked at the next poll afte
     log: line => logs.push(line), appendRecord: () => {} });
   try {
     await entered.promise;
-    settled = true;
     clock.advance(DEFAULT_SEAT_TICK_POLICY.checkIntervalMs / 4);
     sourceNow = NOW + clock.now();
     rig.deps.writeState!(PROJECT, { ...rig.deps.readState!(PROJECT), lastWakeAt: new Date(NOW + 60_000).toISOString() });
-    // Let the expired project unwind; the first pass stays open independently.
-    await new Promise<void>(resolve => setImmediate(resolve));
+    // Finish this pass, including its retry, before the deployment settles.
+    preparation.resolve();
+    await latestCheck;
+    settled = true;
     clock.advance(DEFAULT_SEAT_TICK_POLICY.checkIntervalMs / 4);
     sourceNow = NOW + clock.now();
     const settledAt = NOW + 61_000;
@@ -628,10 +629,16 @@ test("one project's deadline and late preparation cannot starve or overwrite ano
   const rig = deployRig();
   const clock = virtualClock();
   const entered = deferred(), preparation = deferred();
-  rig.deps.sources!.prepareRead = async () => { entered.resolve(); await preparation.promise; };
-  const seatFor = rig.deps.sources!.seatFor;
+  let attempts = 0;
+  rig.deps.sources!.prepareRead = async () => {
+    if (++attempts > 1) clock.advance(100);
+    entered.resolve(); await preparation.promise;
+  };
+  const deployments = rig.deps.sources!.seatDeployments!;
+  let current = "";
+  rig.deps.workStarted = work => { current = work.project; };
+  rig.deps.sources!.seatDeployments = id => current === PROJECT ? deployments(id) : [];
   rig.deps.sources!.activeSeats = () => ["a-slow", PROJECT];
-  rig.deps.sources!.seatFor = project => project === PROJECT ? seatFor(project) : { active: null, pending: null, history: [] };
   Object.assign(rig.deps, { ownsTraffic: () => true, recordSuccessions: () => [],
     workClock: clock.now, workScheduler: clock.scheduler, workBudgetMs: 100,
     curation: null, release: null, maintenance: null });

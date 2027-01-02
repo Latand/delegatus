@@ -222,6 +222,8 @@ export interface ConversationMessage {
   reservedDeliveryId?: string | null;
   /** In-process fence checked after waits before a fresh local reservation. */
   admissionGuard?: DeliveryAdmissionGuard;
+  /** Await before recovery and again before a fresh structured reservation. */
+  admissionGuardAsync?: () => Promise<void>;
   /** Recheck autonomous seat authority while its replacement host is publishing. */
   recoveryAuthorityGuard?: () => void;
   text: string;
@@ -335,9 +337,10 @@ export async function deliverConversationMessage(message: ConversationMessage, o
   catch { return { ...failure("conversation authority could not be recorded", 503), admission: "refused" }; }
   if (conversation) {
     try {
+      if (message.admissionGuardAsync) await message.admissionGuardAsync();
       admissionGuard();
       const recovered = await (overrides.recover ?? recoverDeadStructuredConversation)(
-        { path: message.path, conversationId: conversation.id, admissionGuard,
+        { path: message.path, conversationId: conversation.id, admissionGuard, admissionGuardAsync: message.admissionGuardAsync,
           authorityGuard: recoveryAuthorityGuard, origin: message.origin },
         { registry },
       );
@@ -358,6 +361,7 @@ export async function deliverConversationMessage(message: ConversationMessage, o
           // authority still applies when reserving its original-key message.
           admissionGuard: recovered.admissionGuard ?? (recovered.spawned ? recoveryAuthorityGuard : admissionGuard),
           recoveryAuthorityGuard,
+          admissionGuardAsync: message.admissionGuardAsync,
           text,
           hasImages: images.length > 0,
           ...(message.origin ? { origin: message.origin } : {}),

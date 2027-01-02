@@ -1,3 +1,4 @@
+import { viewerReleaseOwnsTraffic as releaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { LEGATUS_ACCESS_CHANGED, refuseTickLegatusAgenda, resumeAfterLegatusTick } from "./legatusRelay";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -12,9 +13,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { bindResumedSeatTick } from "./resumedSeatTick";
 import { seatTickCheckErrorAlarm, seatTickDeliveryAlarm } from "./seatTickWatchdog";
 import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkDetail, seatTickSkippedSources, seatTickIntervalNote, noteSeatTickInterval, seatTickOwedSources, settleSeatTickOwedSources, clearSeatTickOwedSources, assertSeatTickWork, guardedSeatTickPort, seatTickBoundedSource, seatTickYield as yieldToRuntime } from "./seatTickWork";
+import { forEachCooperatively } from "@/lib/cooperative";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
-import type { DeadlineScheduler } from "@/lib/deadline";
+import { DeadlineExceededError, type DeadlineScheduler } from "@/lib/deadline";
 import { seatTickInstructionSections, type SeatTickInstructionLine } from "./seatTickInstructions";
 import { seatTickOrders, type SeatTickOrders } from "./seatTickOrders";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -88,10 +90,12 @@ import { renderedSeatTickBullet, seatTickNoteRevision, seatTickProposalMessage, 
 import { SEAT_TICK_WAKE_INTERVAL_MS, seatTickCatchUpItemCursor, seatTickDecision, seatTickPolicy, seatTickReportRequest, seatTickWakeCommit, seatTickWakeCommitPlan, seatTurnProgressing } from "./seatTick";
 import { seatTickFenceBoundMs, seatTickFenceLapsesAt, seatTickFenceRetirableOnAge, seatTickFenceSentence, seatTickReportedFence, seatTickWakeFence } from "./seatTickFence";
 import { effectiveSeatTickSettings, seatTickDefaultInterval, readSeatTickSettingsFile, readTurboSettings, seatTickSettingsAfterLapse, writeSeatTickSettings } from "./seatTickSettings";
-import { readSeatTickState, readSeatTickStateFile, seatTickStateForEpoch, writeSeatTickState } from "./seatTickState";
+import { peekSeatTickState, readSeatTickState, readSeatTickStateFile, seatTickStateAtRevision, seatTickStateForEpoch, writeSeatTickState } from "./seatTickState";
 import {
   defaultSeatTickSources,
   gatherSeatTickInput,
+  inactiveSeatTickInput,
+  assertSeatTickInputCurrent,
   gatherSeatTickDeployInput,
   seatTickDeployPending,
   refreshSeatTickEvidence,
@@ -119,6 +123,7 @@ import type {
   SeatQuotaWaitReason,
   SeatTickCard,
   SeatTickCheckInput,
+  SeatTrafficGuard,
   SeatTickOutstandingWake,
   SeatTickPolicy,
   SeatTickProjectState,
@@ -212,7 +217,7 @@ export interface SeatTickControllerDependencies {
   /** Whether the board now carries the card. See {@link ensureSeatTickCard}. */
   ensureCard?: (project: string, card: SeatTickCard, at: string) => boolean;
   proposalIssues?: (project: string, sources: SeatTickSources) => Promise<ProposalIssue[]>;
-  /** Whether this release still owns viewer traffic, re-asked per sweep. */
+  /** Whether this release still owns viewer traffic, re-asked at admission and before upkeep. */
   ownsTraffic?: () => boolean | Promise<boolean>;
   /** Reconcile this project's ACTIVE seat against the launch it was activated
       on, before the check reads a seat (#1757). See
@@ -481,6 +486,11 @@ function instanceRef(ref: string, instance: string): string {
  * very outage was carded by an earlier check.
  */
 export function ensureSeatTickCard(project: string, card: SeatTickCard, at: string): boolean {
+  return prepareSeatTickCard(project, card, at)?.() ?? true;
+}
+
+// The write repeats the decision under the task store's own transaction.
+function prepareSeatTickCard(project: string, card: SeatTickCard, at: string): (() => boolean) | null {
   // Authentication and automatic rotation notices are separate occurrences. An older owed card can
   // finish beside a newer incident without rewriting or closing its notice.
   if ((card.kind === "auth-failed" || card.kind === "auto-rotation" || card.kind === "host-recovery" || card.kind === "disk-pressure" || card.kind === "memory-pressure") && card.instance) card = { ...card, ref: instanceRef(card.ref, card.instance) };
@@ -501,8 +511,8 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
      between this read and a later check is simply seen by that check. */
   const tasks = loadTasksForList(file);
   // Only the read preflight shares aliases; the writer takes fresh authority.
-  if (withProjectAliasSnapshot(projectAliasSnapshot(), (): boolean => seatTickCardIsCurrent(project, card, at, tasks))) return true;
-  return mutateTasksFile<boolean>((loaded) => {
+  if (withProjectAliasSnapshot(projectAliasSnapshot(), (): boolean => seatTickCardIsCurrent(project, card, at, tasks))) return null;
+  return () => mutateTasksFile<boolean>((loaded) => {
     const absorbed = closeAttemptCards(loaded.tasks, project, card);
     const state = { ...loaded, tasks: absorbed ?? loaded.tasks };
     /* The per-attempt cards this write closed are a change of their own, kept
@@ -1636,10 +1646,50 @@ export async function runSeatTickCheck(project: string, dependencies: SeatTickCo
   return runSeatTickCheckWithJournal(project, { ...dependencies, policy }, journal);
 }
 
+// A synchronous caller cannot wait for an authority read. Only an explicit
+// refresh at this admission can supply a delayed answer. The release target
+// is still checked synchronously when the caller takes the reservation.
+function trafficGuard(work: SeatTickWork, read: NonNullable<SeatTickControllerDependencies["ownsTraffic"]>) {
+  let approval: Promise<boolean> | undefined;
+  const guard = work.ports({
+    async refresh() {
+      const answer = read();
+      // Keep the actual promise so a pending refresh supersedes any earlier
+      // answer immediately. Synchronous readers run again at reservation.
+      approval = typeof answer === "boolean" ? undefined : answer;
+      return Promise.resolve(answer).catch(() => false);
+    },
+    current() {
+      if (read !== releaseOwnsTraffic && !releaseOwnsTraffic()) return false;
+      const answer = approval ?? read();
+      if (typeof answer === "boolean") return answer;
+      if (Bun.peek.status(answer) === "fulfilled") return Bun.peek(answer) === true;
+      void answer.catch(() => {});
+      return false;
+    },
+  }, "check.traffic");
+  return Object.assign(guard.current, {
+    refresh: guard.refresh,
+    forReservation: (): SeatTrafficGuard => trafficGuard(work, read),
+  });
+}
+
+type SeatTickCheckDependencies = SeatTickControllerDependencies & { trafficGuard: () => ReturnType<typeof trafficGuard> };
+
+type SweepPreparation = { recovered?: SeatTickSources["prepareRead"] };
+type SweepAttempt = {
+  preparation: SweepPreparation;
+  retry: boolean;
+  inactive: () => boolean;
+  cut: () => void;
+  assertCurrent: () => Promise<void>;
+};
+
 async function runSeatTickCheckWithJournal(
   project: string,
   dependencies: SeatTickControllerDependencies,
   journal: SeatTickPendingJournal | null,
+  sweep?: SweepAttempt,
 ): Promise<SeatTickRunRecord | null> {
   const policy = dependencies.policy === undefined ? seatTickPolicy() : dependencies.policy;
   if (!policy) return null;
@@ -1681,9 +1731,18 @@ async function runSeatTickCheckWithJournal(
       work.source("recordRuleReports", () => target.recordRuleReports!(project, at), undefined);
     if (key === "prepareRead" && target.prepareRead) return async () => {
       for (;;) {
-        try { await target.prepareRead!(); return; }
+        try {
+          // A successful retry warmed the sweep's global lists. Followers
+          // still read every source and rewarm if either revision moved.
+          const prepare = target.prepareRead!;
+          if (sweep && !sweep.retry && sweep.preparation.recovered === prepare && !target.needsPreparation?.()) return;
+          await prepare.call(target);
+          work.assert();
+          if (sweep?.retry) sweep.preparation.recovered = prepare;
+          return;
+        }
         catch (error) {
-          if (snapshotRetried || !(error instanceof StateSnapshotChangedError)) throw error;
+          if (sweep || snapshotRetried || !(error instanceof StateSnapshotChangedError)) throw error;
           snapshotRetried = true;
           console.error(`[seat tick] preparation snapshot changed; retrying: ${work.detail()}`);
           await yieldToRuntime();
@@ -1694,6 +1753,7 @@ async function runSeatTickCheckWithJournal(
   } });
   const scoped = work.ports({ ...dependencies, policy,
     sources,
+    trafficGuard: () => trafficGuard(work, dependencies.ownsTraffic ?? releaseOwnsTraffic),
     readState: dependencies.readState ?? readSeatTickState,
     writeState: dependencies.writeState ?? writeSeatTickState,
     ensureCard: dependencies.ensureCard ?? ensureSeatTickCard,
@@ -1721,13 +1781,14 @@ async function runSeatTickCheckWithJournal(
   try {
     record = await work.run(() => work.wait("check", (async () => {
       for (let attempt = 0; ; attempt++) {
-        const record = await runSeatTickAttempt(project, scoped);
-        if (attempt || !record?.detail?.includes("Seat alarm sources changed")) return record;
+        const record = await runSeatTickAttempt(project, scoped, sweep);
+        if (sweep || attempt || !record?.detail?.includes("Seat alarm sources changed")) return record;
         console.error(`[seat tick] evidence retry: ${work.detail()}`);
         await yieldToRuntime();
       }
     })()));
   } catch (error) {
+    if (!work.remainingMs || work.signal.reason instanceof DeadlineExceededError) sweep?.cut();
     record = { schemaVersion: 1, at: new Date().toISOString(), project,
       seatEpoch: null, verdict: "error", reasons: [], items: 0, deferred: 0, eventsThrough: 0, delivery: null,
       detail: `the check overflowed or was canceled: ${work.detail()}; ${redactMonitorText(error instanceof Error ? error.message : "unknown error")}; retry within one interval${work.intervalNote ? `; ${work.intervalNote}` : ""}` };
@@ -1752,6 +1813,7 @@ async function runSeatTickCheckWithJournal(
         // Alarms survive the expired check. The shared cooperative queue gives
         // timers and requests a turn between projects' synchronous board writes.
         await outsideSeatTickWork(() => yieldToRuntime());
+        if (sweep) await sweep.assertCurrent();
         const mark = (pending: boolean) => {
           const state = read(project);
           const episodeActive = alarm !== null;
@@ -1763,11 +1825,22 @@ async function runSeatTickCheckWithJournal(
         // Persist debt before touching the board. An interrupted/refused close
         // is retried by the successor even after errors leave journal retention.
         await waitForStateLock("seat-tick.check-alarm.pending", () => mark(true), { waitMs: 1_000 });
-        const written = await waitForStateLock("seat-tick.check-alarm", () =>
-          (dependencies.ensureCard ?? ensureSeatTickCard)(project, {
+        const written = await waitForStateLock("seat-tick.check-alarm", async () => {
+          const card: SeatTickCard = {
             ref: "seat-tick-check-errors", kind: "check-errors", state: alarm ? "open" : "resolved", detail: alarm?.detail ?? "",
             instance: String(read(project).checkErrorAlarmVersion ?? 0),
-          }, record.at), { waitMs: 1_000 });
+          };
+          if (dependencies.ensureCard) return dependencies.ensureCard(project, card, record.at);
+          const write = prepareSeatTickCard(project, card, record.at);
+          if (!write) return true;
+          // Opening a cold board and publishing the alarm can each take a
+          // full turn. Yield between them, before taking the write lock.
+          await outsideSeatTickWork(() => yieldToRuntime());
+          if (sweep) await sweep.assertCurrent();
+          const fresh = read(project);
+          if (String(fresh.checkErrorAlarmVersion ?? 0) !== card.instance || fresh.checkErrorAlarmEpisodeActive !== !!alarm) return false;
+          return write();
+        }, { waitMs: 1_000 });
         if (written && !alarm) await waitForStateLock("seat-tick.check-alarm.closed", () => mark(false), { waitMs: 1_000 });
       }
     } catch (error) {
@@ -1786,7 +1859,8 @@ async function runSeatTickCheckWithJournal(
  */
 async function runSeatTickAttempt(
   project: string,
-  dependencies: SeatTickControllerDependencies = {},
+  dependencies: SeatTickCheckDependencies,
+  sweep?: SweepAttempt,
 ): Promise<SeatTickRunRecord | null> {
   const policy = dependencies.policy === undefined ? seatTickPolicy() : dependencies.policy;
   if (!policy) return null;
@@ -1802,9 +1876,11 @@ async function runSeatTickAttempt(
     /* The roster runs one project at a time; when it outgrows the interval a
        project's checks drift apart. Say so on the check's own line. */
     noteSeatTickInterval(opened?.lastCheckAt, policy.checkIntervalMs, dependencies.sources?.now() ?? Date.now());
-    try { return await withViewerOperation("seat-tick.check", () => check(canonical, policy, dependencies, appendRecord)); }
+    try { return await withViewerOperation("seat-tick.check", () => check(canonical, policy, dependencies, appendRecord, sweep)); }
     finally { resumeAfterLegatusTick(canonical); }
   } catch (error) {
+    if (error instanceof StateSnapshotChangedError || error instanceof SeatTickEvidenceRefreshCanceledError
+      || (error instanceof Error && error.message === "stale seat tick state")) sweep?.cut();
     let detail = `the check failed: ${redactMonitorText(error instanceof Error ? error.message : "unknown error")}`;
     const progress = seatTickWorkDetail();
     if (progress) detail += `; ${progress}`;
@@ -1969,20 +2045,34 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
   return { text, commit: commit!, renderedVerdict };
 }
 
+function enabledSeat(project: string, sources: SeatTickSources): boolean {
+  return effectiveSeatTickSettings(sources.settings(project), sources.now(), SEAT_TICK_WAKE_INTERVAL_MS).enabled
+    && !!sources.seatFor(project).active?.conversationId;
+}
+
 async function check(
   canonical: string,
   policy: SeatTickPolicy,
-  dependencies: SeatTickControllerDependencies,
+  dependencies: SeatTickCheckDependencies,
   appendRecord: typeof appendSeatTickRecord,
-): Promise<SeatTickRunRecord> {
+  sweep?: SweepAttempt,
+): Promise<SeatTickRunRecord | null> {
   const sourcePorts = dependencies.sources ?? defaultSeatTickSources();
   let memoryProblemsReady = !sourcePorts.prepareRead && !sourcePorts.prepareMemoryProblems;
   const memoryProblems: NonNullable<SeatTickSources["memoryProblems"]> = (...args) =>
     memoryProblemsReady ? sourcePorts.memoryProblems?.(...args) ?? [] : [];
+  // Reconciliation can turn wakes on after the opening preparation was skipped.
+  // The full gather (including a refreshed outstanding wake) prepares it too.
+  const prepareRead = async () => {
+    if (sourcePorts.prepareRead) await sourcePorts.prepareRead();
+    else await sourcePorts.prepareMemoryProblems?.();
+    memoryProblemsReady = true;
+  };
   // Keep every other port live across awaits: refreshed settings and a seat
   // replacement must be visible to the same check's final dispatch guards.
   const sources = new Proxy(sourcePorts, {
-    get: (target, key, receiver) => key === "memoryProblems" ? memoryProblems : Reflect.get(target, key, receiver),
+    get: (target, key, receiver) => key === "memoryProblems" ? memoryProblems
+      : key === "prepareRead" ? prepareRead : Reflect.get(target, key, receiver),
   });
   const readState = dependencies.readState ?? readSeatTickState;
   const writeState = dependencies.writeState ?? writeSeatTickState;
@@ -2515,17 +2605,14 @@ async function check(
     };
     const admissionGuard = message.admissionGuard;
     const recoveryAuthorityGuard = message.recoveryAuthorityGuard;
-    message = { ...message,
-      admissionGuard: reconciled => { assertDispatch(); admissionGuard?.(reconciled); },
-      recoveryAuthorityGuard: () => { assertDispatch(); recoveryAuthorityGuard?.(); } };
     const activeSeat = sources.seatFor(canonical).active;
     const seat = activeSeat?.conversationId ? { ...activeSeat, conversationId: activeSeat.conversationId } : null;
     try {
-      message.admissionGuard?.();
-      if (dependencies.ownsTraffic) {
-        if (!await dependencies.ownsTraffic()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
-        message.admissionGuard?.();
-      }
+      assertDispatch();
+      admissionGuard?.();
+      if (!await dependencies.trafficGuard().refresh()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+      assertDispatch();
+      admissionGuard?.();
     }
     catch (error) {
       if (!(error instanceof DeliveryAdmissionRefusedError)) throw error;
@@ -2535,7 +2622,19 @@ async function check(
         dispatchStore.returnedDispatch(caller.clientMessageId, caller.token, true, undefined, error.code));
       return { ok: false, outcome: "failed", status: 409, error: error.message, code: error.code, admission: "refused" };
     }
-    const outcome = await deliver(message);
+    const trafficCurrent = dependencies.trafficGuard();
+    const assertCurrentDispatch = () => {
+      assertDispatch();
+      if (!trafficCurrent()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+    };
+    const outcome = await deliver({ ...message,
+      admissionGuardAsync: async () => {
+        assertDispatch();
+        if (!await trafficCurrent.refresh()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+        assertDispatch();
+      },
+      admissionGuard: reconciled => { assertCurrentDispatch(); admissionGuard?.(reconciled); },
+      recoveryAuthorityGuard: () => { assertCurrentDispatch(); recoveryAuthorityGuard?.(); } });
     if (!seat || seat.conversationId !== message.conversationId) return outcome;
     const at = new Date(sources.now()).toISOString();
     if (outcome.ok && outcome.spawned) {
@@ -2583,6 +2682,7 @@ async function check(
      launch it was activated on, so this check opens on the seat the operator
      can actually reach rather than on a provisional one whose launch died. */
   const rollbackDetail = await reconcileProvisionalSeat(canonical, dependencies);
+  if (sweep) await sweep.assertCurrent();
   const launch = successorLaunch();
   // Persist the obligation before touching the board. A refused write or
   // close retries on the next tick, including after a change of seat.
@@ -2601,7 +2701,12 @@ async function check(
       console.error("[seat tick] successor notice deferred", error instanceof Error ? error.name : "unknown");
     }
   }
-  const deployPending = await seatTickDeployPending(canonical, launch?.late || launchState.lateLaunchAlarm ? readState(canonical) : launchState, policy, sources);
+  const enabled = enabledSeat(canonical, sources);
+  // A selected seat may have switched off during asynchronous admission.
+  // Charge the slot where the check actually chooses its evidence path.
+  let inactiveAdmitted = !enabled;
+  if (inactiveAdmitted && sweep && !sweep.inactive()) return null;
+  const deployPending = enabled && await seatTickDeployPending(canonical, launch?.late || launchState.lateLaunchAlarm ? readState(canonical) : launchState, policy, sources);
   // Deploy settlement cannot wait for the global memory collection. Keep its
   // preparation alive and carry opening credit durably until it is ready.
   if (deployPending && sources.prepareMemoryProblems) {
@@ -2611,14 +2716,14 @@ async function check(
     };
     try { void Promise.resolve(sources.prepareMemoryProblems()).then(() => { memoryProblemsReady = true; }, deferred); }
     catch (error) { deferred(error); }
-  } else if (!deployPending) {
-    await sources.prepareRead?.();
-    memoryProblemsReady = true;
+  } else if (enabled && !deployPending) {
+    await prepareRead();
   }
   /* Each phase rebuilds the whole task state at least once; the event loop
      runs between them so one check is never one long block (#1987). The
      phases already read fresh state, as they do after any real I/O. */
   await yieldToRuntime();
+  if (sweep) await sweep.assertCurrent();
 
   // A delivered input still owes a response. Evaluate before quota recovery
   // and before ordinary busy-seat suppression; receipt accounting is separate.
@@ -2626,6 +2731,16 @@ async function check(
   let responseHeld = false;
   let responseDetail: string | undefined;
   const responseGuard = (wake: SeatTickOutstandingWake) => {
+    if (!wake.commit.urgentLegatus) {
+      const now = sources.now();
+      const settings = effectiveSeatTickSettings(sources.settings(canonical), now, SEAT_TICK_WAKE_INTERVAL_MS);
+      if (!settings.enabled) {
+        const { reasons, autonomySummaryFor } = wake.commit;
+        const owedReport = reasons.length === 1 && reasons[0] === "autonomy-ended" && autonomySummaryFor
+          && pendingAutonomyReports(settings, now)[0]?.startedAt === autonomySummaryFor;
+        if (!owedReport) throw new DeliveryAdmissionRefusedError("seat-tick-paused");
+      }
+    }
     const state = readState(canonical);
     if (sources.wakeResponse && state.wakeResponse && !wake.commit.urgentLegatus)
       throw new DeliveryAdmissionRefusedError("wake-response-pending");
@@ -2780,6 +2895,7 @@ async function check(
     };
   };
   await reconcileResponse("opening");
+  if (sweep) await sweep.assertCurrent();
   // Quota retains the original send, while accounting for earlier deliveries
   // still proceeds below. An incremental verification is a visible hold.
   let quotaHeld = false;
@@ -2792,8 +2908,11 @@ async function check(
     (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }, undefined, reconcileQuotaPendingRotation,
     evidence => { if (evidence.kind === "refused") quotaRefusal = evidence.refusal; else quotaTurn = evidence; }); }
   catch { quotaHeld = true; quotaReason = "evidence"; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
-  if (!quotaHeld) await responseRecovery?.();
-
+  if (sweep) await sweep.assertCurrent();
+  if (!quotaHeld && responseRecovery) {
+    await responseRecovery();
+    if (sweep) await sweep.assertCurrent();
+  }
 
   /* Then, before anything else is READ, let alone decided: settle the wake
      this project left outstanding. It comes before the rest because both of
@@ -2808,7 +2927,9 @@ async function check(
       assertSeatTickWork();
       console.error("[seat tick] capacity governor deferred", redactMonitorText(error instanceof Error ? error.message : "unknown error"));
     }
+    if (sweep) await sweep.assertCurrent();
     await sources.reconcileOperatorLaunchAgenda?.(Math.min(policy.itemsPerWake, 32));
+    if (sweep) await sweep.assertCurrent();
   }
   const opening = sources.now();
   const openingSeat = sources.seatFor(canonical).active ?? null;
@@ -2822,7 +2943,7 @@ async function check(
   if (memoryProblemsReady) {
     if (creditOwed) sources.memoryProblems?.(canonical, creditOwed.shown, creditOwed.recipient);
     sources.memoryProblems?.(canonical, openingRow.itemsShown ?? [], openingRecipient);
-  } else {
+  } else if (enabled) {
     const shown = [...new Set([...(creditOwed?.shown ?? []), ...(openingRow.itemsShown ?? [])])].slice(-2_000);
     if (shown.length) {
       const owed = { shown, recipient: creditOwed?.recipient ?? openingRecipient };
@@ -2835,9 +2956,12 @@ async function check(
     opened = { ...opened, memoryProblemCreditOwed: undefined };
     await seatTickMutation("writeState", () => writeState(canonical, opened));
   }
-  if (openingSeat?.conversationId) {
+  const checkHost = enabled || !!opened.hostRecovery || !!opened.hostRecoveryAlarm || !!opened.outstandingWake;
+  if (openingSeat?.conversationId && checkHost) {
     await reconcilePendingHostRotation();
+    if (sweep) await sweep.assertCurrent();
     const reachability = await hostReachabilityFor({ ...openingSeat, conversationId: openingSeat.conversationId });
+    if (sweep) await sweep.assertCurrent();
     openingReachability = { conversationId: openingSeat.conversationId, seatEpoch: openingSeat.seatEpoch, observation: reachability };
     if (!opened.unreachableSince && reachability.deadHost && reachability.current()) {
       const observedAt = new Date(sources.now()).toISOString();
@@ -2854,7 +2978,8 @@ async function check(
     }
     // Later writes start from this row, so it carries what settlement stored.
     if (await settleHostLoss(openingSeat, reachability)) opened = seatTickStateForEpoch(readState(canonical), openingSeat.seatEpoch);
-  } else if (await settleHostLoss(null, null)) opened = seatTickStateForEpoch(readState(canonical), null);
+  } else if (!openingSeat?.conversationId && await settleHostLoss(null, null)) opened = seatTickStateForEpoch(readState(canonical), null);
+  // Receipt settlement belongs to the original send even when host work is paused.
   if (openingSeat?.conversationId) {
     const current = () => {
       assertSeatTickWork();
@@ -2882,7 +3007,7 @@ async function check(
       } catch { /* A busy writer or unreadable seat store retries at the next check. */ }
     }
   }
-  await reconcileHostRecoveryAlarm(openingSeat, openingReachability?.observation ?? null);
+  if (checkHost) await reconcileHostRecoveryAlarm(openingSeat, openingReachability?.observation ?? null);
   opened = seatTickStateForEpoch(readState(canonical), openingSeat?.seatEpoch ?? null);
   /* Whether the project came into this check with anything its card could be
      describing — so a check that finds it all gone closes the card, and a
@@ -2918,8 +3043,9 @@ async function check(
         return seatAgendaAuthorized(canonical, wake.conversationId, wake.commit.itemsShown ?? [])
           ? { text: wake.text, commit: wake.commit } : null;
       }
-      const deployment = await gatherSeatTickDeployInput(canonical, state, policy, sources);
-      let input = deployment ?? await refreshSeatTickEvidence(await gatherSeatTickInput(canonical, state, policy, sources), sources);
+      const limited = await inactiveSeatTickInput(canonical, state, policy, sources)
+        ?? await gatherSeatTickDeployInput(canonical, state, policy, sources);
+      let input = limited ?? await refreshSeatTickEvidence(await gatherSeatTickInput(canonical, state, policy, sources), sources);
       let issues: readonly ProposalIssue[] = [];
       input = withAgenda(input);
       if (needsWorkSources(seatTickDecision(input).verdict)) {
@@ -2962,6 +3088,7 @@ async function check(
   });
 
   await sources.acknowledgeAgenda?.(canonical, settled.itemsShown ?? []);
+  if (sweep) await sweep.assertCurrent();
 
   const quotaCard = (open: boolean, detail: string, at: string) => {
     if (legatus) return;
@@ -3055,7 +3182,7 @@ async function check(
   const missingRetirement = openingReachability?.observation.retirementUnverified
     && openingReachability.conversationId === activeForRecovery?.conversationId
     && openingReachability.seatEpoch === activeForRecovery?.seatEpoch ? openingReachability.observation.detail : null;
-  const failedDeliveryRecovery = missingRetirement ?? (orphanRevivalOwnsTick && openingReachability && recoveryDetail
+  const failedDeliveryRecovery = !checkHost ? null : missingRetirement ?? (orphanRevivalOwnsTick && openingReachability && recoveryDetail
     ? recoveryDetail : await recoverFailedSeatDeliveries({ project: canonical, sources,
     read: () => readState(canonical), persist: async record => {
       await persistRecovery(record); incomingRecoveryRecord = record;
@@ -3075,25 +3202,51 @@ async function check(
   if (incomingRecoveryRecord) settled = { ...settled, hostRecovery: incomingRecoveryRecord };
 
   await yieldToRuntime();
-  const priorityInput = await gatherSeatTickDeployInput(canonical, settled, policy, sources);
+  const priorityInput = enabledSeat(canonical, sources) ? await gatherSeatTickDeployInput(canonical, settled, policy, sources) : null;
   const maintenanceDetails: string[] = [];
-  try { const detail = !priorityInput && await dependencies.curation?.reconcile(canonical); if (detail) maintenanceDetails.push(detail); }
-  catch (error) { maintenanceDetails.push(`curation reconcile: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
-  try { const detail = !priorityInput && await dependencies.release?.reconcile(canonical); if (detail) maintenanceDetails.push(detail); }
-  catch (error) { maintenanceDetails.push(`release reconcile: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
-  try { const detail = !priorityInput && await dependencies.maintenance?.reconcile(canonical); if (detail) maintenanceDetails.push(detail); }
-  catch (error) { maintenanceDetails.push(`maintenance reconcile: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
-  const gathered = priorityInput ?? await gatherSeatTickInput(canonical, settled, policy, sources);
+  const upkeep = ["curation", "release", "maintenance"] as const;
+  if (!priorityInput) for (const name of upkeep) {
+    const controller = dependencies[name];
+    if (!controller) continue;
+    if (sweep) {
+      await sweep.assertCurrent();
+      // Preparation or an earlier controller may have outlived the switch.
+      // Take the inactive slot before doing any more upkeep.
+      if (!inactiveAdmitted && !enabledSeat(canonical, sources)) {
+        if (!sweep.inactive()) return null;
+        inactiveAdmitted = true;
+      }
+    }
+    try {
+      const detail = await controller.reconcile(canonical, name === "maintenance" ? dependencies.trafficGuard() : undefined);
+      if (detail) maintenanceDetails.push(detail);
+    } catch (error) { maintenanceDetails.push(`${name} reconcile: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
+  }
+  if (sweep) await sweep.assertCurrent();
+  // Notices and upkeep above write this row too. The inactive path gathers
+  // nothing that would carry their revision, and its own write needs it.
+  if (!priorityInput && !enabledSeat(canonical, sources)) settled = seatTickStateAtRevision(settled, readState(canonical));
+  const inactive = priorityInput ? null : await inactiveSeatTickInput(canonical, settled, policy, sources);
+  if (inactive && !inactiveAdmitted && sweep && !sweep.inactive()) return null;
+  const gathered = priorityInput ?? inactive ?? await gatherSeatTickInput(canonical, settled, policy, sources);
   await yieldToRuntime();
+  if (sweep) await sweep.assertCurrent();
+  if (inactive) assertSeatTickInputCurrent(inactive, sources);
   /* The gather's own row, not the one it was handed: a first check seals the
      event cursor at the journal head while reading it, and re-deriving the row
      from `settled` here would drop the seal and read the whole journal as
      unread again at the next check. */
-  let input = priorityInput ?? await refreshSeatTickEvidence(gathered, sources);
+  let input = priorityInput ?? inactive ?? await refreshSeatTickEvidence(gathered, sources);
   input = { ...input, state: seatTickStateForEpoch(input.state, input.seat?.seatEpoch ?? null) };
+  if (sweep && !inactive && !priorityInput) await sweep.assertCurrent();
   // Outcomes are visible even when the seat needs no wake or operator answer.
-  if (!legatus && !priorityInput) await sources.recordRuleReports?.(input.project, new Date(input.now).toISOString());
-  const authDetail = await recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, dependencies.seatAuth ?? {});
+  if (!legatus && !priorityInput && !inactive) await sources.recordRuleReports?.(input.project, new Date(input.now).toISOString());
+  if (sweep) {
+    await sweep.assertCurrent();
+    assertSeatTickInputCurrent(input, sources);
+  }
+  const authDetail = inactive && !input.state.authIncident && !input.state.authNoticesOwed?.length
+    && !input.state.authTelegramOwed?.length && !input.state.authCardsOwed?.length ? null : await recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, dependencies.seatAuth ?? {});
   /* The operator has the sign-in notice; Legatus learns here that the incident
      stopped the wakes, and that it ended. */
   const authRefusal = seatAuthRefusal(input.state.authIncident);
@@ -3104,7 +3257,7 @@ async function check(
           input = { ...input, state: { ...input.state, authWakeStop: stop } };
           await seatTickMutation("seat sign-in stop", () => writeState(canonical, input.state));
           // The write advanced the row's revision; later writes start from it.
-          input = { ...input, state: { ...input.state, accounting: readState(canonical).accounting } };
+          input = { ...input, state: readState(canonical) };
         } });
     } catch (error) {
       assertSeatTickWork();
@@ -3133,16 +3286,18 @@ async function check(
     if (!refreshed) throw new SeatTickEvidenceRefreshCanceledError(input.state.pullRequestGap);
     input = withAgenda(refreshed);
   }
+  if (sweep) await sweep.assertCurrent();
+  if (sweep || inactive) assertSeatTickInputCurrent(input, sources);
   const at = new Date(input.now).toISOString();
-  const mcpHealth = input.seat ? mcpHealthFor(input.seat, input.now) : null;
-  if (input.seat && (mcpHealth?.status !== "untracked" || mcpHealth.transport === "http")) {
+  const mcpHealth = input.seat && (!inactive || agendaDecision.verdict.kind === "wake") ? mcpHealthFor(input.seat, input.now) : null;
+  if (input.seat && mcpHealth && (mcpHealth.status !== "untracked" || mcpHealth.transport === "http")) {
     try {
       ensureCard(input.project, {
         ref: "seat-viewer-mcp-unavailable", kind: "mcp-unavailable",
-        detail: mcpHealth!.status === "dead"
-          ? `${mcpHealth!.detail}; ${admissionDetail ?? "host recovery will be checked"}; next check ${new Date(input.now + policy.checkIntervalMs).toISOString()}. Check the seat conversation; rotate the seat if recovery remains unavailable.`
-          : mcpHealth!.detail,
-        state: mcpHealth!.status === "dead" ? "open" : "resolved",
+        detail: mcpHealth.status === "dead"
+          ? `${mcpHealth.detail}; ${admissionDetail ?? "host recovery will be checked"}; next check ${new Date(input.now + policy.checkIntervalMs).toISOString()}. Check the seat conversation; rotate the seat if recovery remains unavailable.`
+          : mcpHealth.detail,
+        state: mcpHealth.status === "dead" ? "open" : "resolved",
         instance: String(input.seat.seatEpoch),
       }, new Date(input.now).toISOString());
     } catch (error) {
@@ -3156,7 +3311,7 @@ async function check(
      deploys and one started before a rotation get one too. A failure costs
      the task list of one report, never the check. */
   try {
-    if (!legatus) sources.recordDeploySnapshots?.(input.project);
+    if (!legatus && !inactive) sources.recordDeploySnapshots?.(input.project);
   } catch (error) {
     console.error("[seat tick] deploy snapshot failed", error instanceof Error ? error.name : "unknown");
   }
@@ -3181,7 +3336,8 @@ async function check(
     }
   }
 
-  let state = decision.state;
+  // An unobserved board cannot clear an earlier stall observation.
+  let state = inactive ? { ...decision.state, stalledSeen: input.state.stalledSeen } : decision.state;
   if (priorityInput && decision.verdict.kind === "wake") {
     // A deploy-only observation has not established that older stalls cleared.
     delete decision.verdict.activeStallTokens;
@@ -3284,6 +3440,7 @@ async function check(
     // A gone seat starts its replacement host and MCP through delivery.
     // The prepared wake keeps its key until the holder proves its outcome.
     if (rotated) {
+      if (sweep) throw new StateSnapshotChangedError();
       delivery = { clientMessageId, outcome: "seat-rotated" };
     } else if (successorLaunching()) {
       // The same check may have launched it: auto-rotation runs above.
@@ -3312,6 +3469,7 @@ async function check(
       const sender = urgent && currentLegatusSeat(urgent.conversationId);
       if (urgent && sender) urgent.senderEpoch = sender.seatEpoch;
       const responseStart = await sources.wakeResponseStart?.(input.seat.conversationId);
+      if (sweep) assertSeatTickInputCurrent(input, sources);
       const wake = {
         clientMessageId, conversationId: input.seat.conversationId, seatEpoch: input.seat.seatEpoch,
         operationId: null, commit, text, preparedAt: at, ...(responseStart ? { responseStart } : {}),
@@ -3333,7 +3491,10 @@ async function check(
            carries the same condition to the board, and the journal must not
            read as a wake merely waiting behind another. */
         const fresh = accounting ? accounting.readState() : state;
-        if (fresh.accounting?.revision !== state.accounting?.revision) state = fresh;
+        if (fresh.accounting?.revision !== state.accounting?.revision) {
+          state = fresh;
+          sweep?.cut();
+        }
         delivery = { clientMessageId, outcome: fresh.accounting?.gap ? "accounting-blocked" : "deferred-outstanding" };
         /* A prepare refused for want of an attempt slot is the fence too, and
            it is named the same way rather than left as a bare deferral: either
@@ -3358,6 +3519,7 @@ async function check(
             await seatTickMutation("cancelUndispatched", () => accounting.cancelUndispatched(wake));
             state = accounting.readState();
           } else state = { ...state, outstandingWake: null };
+          if (!launching) sweep?.cut();
         } else {
           const token = accounting ? await seatTickMutation("dispatch.begin", () => accounting.beginDispatch(wake, new Date(sources.now() + (seatTickWorkRemainingMs() ?? policy.checkIntervalMs / 4)).toISOString())) : null;
           if (accounting) state = accounting.readState();
@@ -3443,12 +3605,16 @@ async function check(
       console.error("[seat tick] card write failed", error instanceof Error ? error.name : "unknown");
     }
   }
-  try { const detail = !activeDrain() && await dependencies.curation?.launchIfDue(input); if (detail) maintenanceDetails.push(detail); }
-  catch (error) { maintenanceDetails.push(`curation launch: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
-  try { const detail = await dependencies.release?.launchIfDue(input); if (detail) maintenanceDetails.push(detail); }
-  catch (error) { maintenanceDetails.push(`release launch: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
-  try { const detail = !activeDrain() && await dependencies.maintenance?.launchIfDue(input); if (detail) maintenanceDetails.push(detail); }
-  catch (error) { maintenanceDetails.push(`maintenance launch: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
+  for (const name of upkeep) {
+    const controller = dependencies[name];
+    if (!controller) continue;
+    if (sweep) await sweep.assertCurrent();
+    try {
+      const detail = (name === "release" || !activeDrain())
+        && await controller.launchIfDue(name === "maintenance" ? { ...input, sweepIsCurrent: dependencies.trafficGuard() } : input);
+      if (detail) maintenanceDetails.push(detail);
+    } catch (error) { maintenanceDetails.push(`${name} launch: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
+  }
   const record: SeatTickRunRecord = {
     schemaVersion: 1,
     at,
@@ -3485,9 +3651,7 @@ async function check(
  * A reconciliation that throws is logged and the check goes on — a repair that
  * could not run must not cost the project its check.
  *
- * Imported lazily, for the reason {@link releaseOwnsTraffic} is: the seat
- * command's graph reaches the spawn route, and the tick has no business pulling
- * that into its static imports.
+ * Import the seat command lazily to keep the spawn route out of the tick's static imports.
  */
 async function reconcileProvisionalSeat(
   project: string,
@@ -3576,26 +3740,6 @@ async function defaultProposalIssues(project: string): Promise<ProposalIssue[]> 
 }
 
 /**
- * Whether this release still owns viewer traffic.
- *
- * Imported lazily: the module that answers this is the Viewer's node-side
- * startup runtime, and pulling its dependency graph into the tick's static
- * imports would put node: builtins on a path that has no business carrying
- * them. An answer that cannot be read at all is read as "yes", the same way the
- * authority check itself treats a missing target — a tick that silently stopped
- * because an import hiccuped is a worse failure than the one being guarded.
- */
-async function releaseOwnsTraffic(): Promise<boolean> {
-  try {
-    const { viewerReleaseOwnsTraffic } = await import("@/lib/viewerInstrumentation");
-    return viewerReleaseOwnsTraffic();
-  } catch (error) {
-    console.error("[seat tick] traffic authority is unreadable", error instanceof Error ? error.name : "unknown");
-    return true;
-  }
-}
-
-/**
  * Every project the tick has an opinion about, checked once.
  *
  * The sweep opens by re-asking whether this release still owns traffic, and
@@ -3663,14 +3807,16 @@ export async function reconcileResumedSeatTick(conversationId: string, dependenc
   if (project) await reconcileSeatTick({ ...dependencies, sources }, [project]);
 }
 
-export async function reconcileSeatTick(dependencies: SeatTickControllerDependencies = {}, requestedProjects?: readonly string[]): Promise<SeatTickRunRecord[]> {
-  const sources = dependencies.sources ?? defaultSeatTickSources();
+async function admitSeatSweep(dependencies: SeatTickControllerDependencies, generation: number | undefined): Promise<boolean> {
+  if (generation !== tickHost.__llvSeatTickGeneration) return false;
+  return acceptTraffic(dependencies, generation, await (dependencies.ownsTraffic ?? releaseOwnsTraffic)());
+}
+
+function acceptTraffic(dependencies: SeatTickControllerDependencies, generation: number | undefined, ownsTraffic: boolean) {
   const appendRecord = dependencies.appendRecord ?? appendSeatTickRecord;
-  const generation = tickHost.__llvSeatTickGeneration;
-  const ownsTraffic = await (dependencies.ownsTraffic ?? releaseOwnsTraffic)();
   // Admission may outlive this clock. Its continuation may neither start work
   // after stop nor withdraw a replacement clock on a stale refusal.
-  if (generation !== tickHost.__llvSeatTickGeneration) return [];
+  if (generation !== tickHost.__llvSeatTickGeneration) return false;
   if (!ownsTraffic) {
     const refusal = "this release no longer owns viewer traffic, so the seats belong to the promoted one";
     console.error(`[seat tick] refused: ${refusal}`);
@@ -3693,14 +3839,24 @@ export async function reconcileSeatTick(dependencies: SeatTickControllerDependen
          must not turn a refusal into a crash. */
     }
     stopSeatTick();
-    return [];
+    return false;
   }
+  return true;
+}
+
+export async function reconcileSeatTick(dependencies: SeatTickControllerDependencies = {}, requestedProjects?: readonly string[]): Promise<SeatTickRunRecord[]> {
+  const sources = dependencies.sources ?? defaultSeatTickSources();
+  const generation = tickHost.__llvSeatTickGeneration;
+  if (!await admitSeatSweep(dependencies, generation) || generation !== tickHost.__llvSeatTickGeneration) return [];
   // A foreground resume uses the same handoff/drain fence as the clock.
   if (requestedProjects && (activeRestartGate(statePath("self-update", "auto-admission.json")) || activeDrain())) return [];
   // The audit backlog can outlive the last seat in the roster. Give it the
   // first attempt before the sweep opens other stores or starts new checks.
   const journal = dependencies.appendRecord ? null : new SeatTickPendingJournal();
-  if (journal) await journal.ready();
+  if (journal) {
+    await journal.ready();
+    if (!await admitSeatSweep(dependencies, generation)) return [];
+  }
   if (generation !== tickHost.__llvSeatTickGeneration) return [];
   followProjectSuccessions(dependencies.recordSuccessions);
   const records: SeatTickRunRecord[] = [];
@@ -3745,21 +3901,34 @@ export async function reconcileSeatTick(dependencies: SeatTickControllerDependen
   if (incumbent && !requestedProjects) projects.add(canonicalOrchestratorProject(incumbent.project));
   const curator = dependencies.curation === undefined ? productionCurationController(sources) : dependencies.curation;
   let curationAllowed = true;
-  const curation = curator ? curationForSweep(curator, [...projects].sort(),
-    () => curationAllowed && generation === tickHost.__llvSeatTickGeneration, true) : null;
+  // Curation asks synchronously. A reader that answers late is judged by its
+  // last settled answer: this sweep was admitted on one, and every refusal
+  // stops the generation. A launch also waits for a fresh answer.
+  const ownsTraffic = dependencies.ownsTraffic ?? releaseOwnsTraffic;
+  let owned = true;
+  const curationIsCurrent = Object.assign(() => {
+    if (!curationAllowed || generation !== tickHost.__llvSeatTickGeneration) return false;
+    if (ownsTraffic !== releaseOwnsTraffic && !releaseOwnsTraffic()) return false;
+    const answer = ownsTraffic();
+    if (typeof answer === "boolean") return acceptTraffic(dependencies, generation, answer);
+    void answer.then(owns => { owned = acceptTraffic(dependencies, generation, owns); }, () => { owned = false; });
+    return owned;
+  }, { refresh: async () => owned = await admitSeatSweep(dependencies, generation).catch(() => false) });
+  const curation = curator ? curationForSweep(curator, [...projects].sort(), curationIsCurrent, true) : null;
   // Enqueue the whole roster before any owed callbacks. A waiting project has
   // no SeatTickWork and spends no budget; every project gets a turn this pass.
+  const preparation: SweepPreparation = {};
   const checked = await Promise.all([...projects].sort().map(project => checkSeatTickProject(project, {
     ...dependencies, sources, ownsTraffic: dependencies.ownsTraffic ?? releaseOwnsTraffic,
     release: isLegatusProject(project) ? null : dependencies.release === undefined ? releaseControllerForSources(sources) : dependencies.release,
     curation,
     maintenance: isLegatusProject(project) ? null : dependencies.maintenance === undefined ? productionBoardMaintenanceController(sources) : dependencies.maintenance,
-  }, journal)));
+  }, journal, preparation)));
   records.push(...checked.filter((record): record is SeatTickRunRecord => record !== null));
   // Curation chooses from refreshed wake stamps after the roster. Waiting for
   // that barrier inside a queued check would expire every earlier project.
   const policy = dependencies.policy === undefined ? seatTickPolicy() : dependencies.policy;
-  if (curation && policy && generation === tickHost.__llvSeatTickGeneration) {
+  if (curation && policy && await admitSeatSweep(dependencies, generation) && generation === tickHost.__llvSeatTickGeneration) {
     const work = new SeatTickWork("sweep.curation", Math.min(dependencies.workBudgetMs ?? policy.checkIntervalMs / 4, policy.checkIntervalMs / 4),
       dependencies.workClock, dependencies.workScheduler);
     const sweeps = tickHost.__llvSeatTickSweepWork ??= new Set();
@@ -3781,11 +3950,95 @@ export async function reconcileSeatTick(dependencies: SeatTickControllerDependen
  * serve requests. Foreground resumes and coalesced retries share these slots. */
 export const SEAT_TICK_CHECK_CONCURRENCY = 1;
 
+const MAX_SEAT_CHECK_RETRIES = 2;
 type ActiveProjectCheck = { promise: Promise<SeatTickRunRecord | null>; work?: SeatTickWork; owed: boolean };
+type WaitingCheck = {
+  enabled: (rosters: Map<SeatTickSources, Set<string>>) => boolean;
+  round?: { turns: number };
+  waitedBehindInactive?: boolean;
+  lastCheck?: number;
+  readLastCheck: () => number;
+  retries: number;
+  run: (admit: (phase: "start" | "inactive") => boolean) => Promise<void>;
+};
+
+/** Pick at admission, including callbacks arriving mid-sweep. A newly
+ * enabled seat can wait for the current inactive check only. Give other
+ * seats time for a first attempt, then admit first retries by age after
+ * four turns (one interval of check budgets), even for a single cut. */
+function enqueueSeatCheck(check: WaitingCheck) {
+  const waiting = tickHost.__llvSeatTickWaiting ??= [];
+  check.round = undefined;
+  waiting.push(check);
+  const queue = tickHost.__llvSeatTickQueue ??= Array.from({ length: SEAT_TICK_CHECK_CONCURRENCY }, () => Promise.resolve());
+  const slot = (tickHost.__llvSeatTickQueueNext ?? 0) % SEAT_TICK_CHECK_CONCURRENCY;
+  tickHost.__llvSeatTickQueueNext = slot + 1;
+  queue[slot] = outsideSeatTickWork(() => queue[slot]!.then(async () => {
+    await yieldToRuntime();
+    await forEachCooperatively(waiting, candidate => {
+      candidate.lastCheck ??= candidate.readLastCheck();
+    }, { timeBudgetMs: 4 });
+    // Check the enabled members of a fixed group, then its oldest inactive
+    // member. Callbacks join the next group, so an enabled seat
+    // waits behind at most one inactive check even under continuous callbacks.
+    const round = waiting.filter(candidate => candidate.round);
+    const group = round[0]?.round ?? { turns: 0 };
+    if (!round.length) {
+      for (const candidate of waiting) {
+        candidate.round = group;
+        round.push(candidate);
+      }
+    }
+    const oldest = round[0]!;
+    // Give a first retry a turn to refresh the sweep's shared lists. A
+    // second cut still waits for the next group, as do new callbacks.
+    const catchUp = group.turns++ >= 4;
+    if (catchUp) for (const candidate of waiting) {
+      if (candidate.round || candidate.retries !== 1 || !candidate.lastCheck) continue;
+      candidate.round = group;
+      round.push(candidate);
+    }
+    const priority = (candidate: WaitingCheck) => catchUp && candidate.retries === 1 && candidate.lastCheck ? 0 : candidate.retries;
+    round.sort((a, b) => priority(a) - priority(b) || a.lastCheck! - b.lastCheck!);
+    // Resolve moved seats once per admission. A seatFor miss would otherwise
+    // walk every seat's launch directory for each unseated project.
+    const rosters = new Map<SeatTickSources, Set<string>>();
+    let next: WaitingCheck | undefined, slice = performance.now();
+    for (const candidate of round) {
+      if (waiting.length === 1 || candidate.enabled(rosters)) { next = candidate; break; }
+      if (performance.now() - slice >= 4) {
+        await yieldToRuntime();
+        slice = performance.now();
+      }
+    }
+    const selected = next ?? oldest;
+    waiting.splice(waiting.indexOf(selected), 1);
+    let ranInactive = false;
+    await selected.run(phase => {
+      // Recheck a selection that may have switched off during admission.
+      // Charge only the actual inactive path, after provisional seat recovery.
+      const current = new Map<SeatTickSources, Set<string>>();
+      if (phase === "start" && (!next || !selected.waitedBehindInactive || selected.enabled(current))) return true;
+      const blocked = waiting.some(candidate => candidate.waitedBehindInactive && candidate.enabled(current));
+      if (blocked || phase === "inactive") for (const candidate of round) candidate.round = undefined;
+      if (blocked) return false;
+      if (phase === "inactive") ranInactive = true;
+      return true;
+    }).finally(() => {
+      // The slot is serial. Count arrivals during the check too, before
+      // the next selection, but exclude the check's own retry.
+      if (ranInactive) for (const candidate of waiting) {
+        if (candidate !== selected) candidate.waitedBehindInactive = true;
+      }
+    });
+  })).catch(error => console.error("[seat tick] queue failed", error instanceof Error ? error.name : "unknown"));
+}
+
 function checkSeatTickProject(
   project: string,
   dependencies: SeatTickControllerDependencies,
   journal: SeatTickPendingJournal | null,
+  preparation: SweepPreparation = {},
 ): Promise<SeatTickRunRecord | null> {
   const checks = tickHost.__llvSeatTickProjects ??= new Map();
   const active = checks.get(project);
@@ -3802,36 +4055,78 @@ function checkSeatTickProject(
     console.error(`[seat tick] project held: ${active.work?.detail() ?? `project=${project}; queued`}; retryOwed=${active.owed}`);
     return active.promise;
   }
-  const entry: ActiveProjectCheck = { promise: Promise.resolve(null), owed: false };
+  const { promise, resolve } = Promise.withResolvers<SeatTickRunRecord | null>();
+  const entry: ActiveProjectCheck = { promise, owed: false };
   checks.set(project, entry);
   const generation = tickHost.__llvSeatTickGeneration;
-  const queue = tickHost.__llvSeatTickQueue ??= Array.from({ length: SEAT_TICK_CHECK_CONCURRENCY }, () => Promise.resolve());
-  const slot = (tickHost.__llvSeatTickQueueNext ?? 0) % SEAT_TICK_CHECK_CONCURRENCY;
-  tickHost.__llvSeatTickQueueNext = slot + 1;
-  entry.promise = queue[slot]!.then(async () => {
-    try {
-      await yieldToRuntime();
-      if (generation !== tickHost.__llvSeatTickGeneration) return null;
-      kickTurboWork(project, dependencies.turbo);
-      return await runSeatTickCheckWithJournal(project, { ...dependencies, workStarted: work => {
-        entry.work = work;
-        dependencies.workStarted?.(work);
-      } }, journal);
-    } catch (error) {
-      console.error("[seat tick] check could not be journaled", error instanceof Error ? error.name : "unknown");
-      return null;
-    } finally {
-      if (checks.get(project) === entry) checks.delete(project);
-      dependencies.curation?.finishProject?.(project);
-      if (entry.owed && generation === tickHost.__llvSeatTickGeneration) {
-        // A callback which arrived during this check is a fresh obligation.
-        // Coalesce it once; the new check re-reads all durable state.
-        const fresh = dependencies.curation?.fresh?.(project);
-        void checkSeatTickProject(project, fresh ? { ...dependencies, curation: fresh } : dependencies, journal);
+  const waiting: WaitingCheck = {
+    retries: 0,
+    readLastCheck: () => {
+      if (generation !== tickHost.__llvSeatTickGeneration) return 0;
+      try { return Date.parse((dependencies.readState ?? peekSeatTickState)(project).lastCheckAt ?? "") || 0; }
+      catch { return 0; } // The check owns reporting a failed read.
+    },
+    enabled: rosters => {
+      if (generation !== tickHost.__llvSeatTickGeneration) return false;
+      const sources = dependencies.sources!;
+      try {
+        let roster = rosters.get(sources);
+        if (!roster) {
+          roster = new Set(sources.activeSeats().map(canonicalOrchestratorProject));
+          rosters.set(sources, roster);
+        }
+        return roster.has(project) && enabledSeat(project, sources);
+      } catch { return false; }
+    },
+    run: async admit => {
+      let record: SeatTickRunRecord | null = null;
+      let retry = false, reselect = false;
+      try {
+        if (!await admitSeatSweep(dependencies, generation) || generation !== tickHost.__llvSeatTickGeneration
+          || activeRestartGate(statePath("self-update", "auto-admission.json")) || activeDrain()) return;
+        if (!admit("start")) { reselect = true; return; }
+        if (!waiting.retries) kickTurboWork(project, dependencies.turbo);
+        let cut = false;
+        record = await runSeatTickCheckWithJournal(project, { ...dependencies, workStarted: work => {
+          entry.work = work;
+          dependencies.workStarted?.(work);
+        } }, journal, {
+          preparation, retry: waiting.retries > 0,
+          inactive: () => {
+            reselect = !admit("inactive");
+            return !reselect;
+          },
+          cut: () => { cut = true; },
+          assertCurrent: async () => {
+            assertSeatTickWork();
+            if (!await admitSeatSweep(dependencies, generation)
+              || generation !== tickHost.__llvSeatTickGeneration) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+            assertSeatTickWork();
+          },
+        });
+        retry = cut && waiting.retries < MAX_SEAT_CHECK_RETRIES && generation === tickHost.__llvSeatTickGeneration;
+      } catch (error) {
+        console.error("[seat tick] check could not be journaled", error instanceof Error ? error.name : "unknown");
+      } finally {
+        if (retry || reselect) {
+          // Re-selection keeps this attempt and its original retry allowance.
+          entry.work = undefined;
+          entry.owed = false;
+          if (retry) waiting.retries++;
+          enqueueSeatCheck(waiting);
+        } else {
+          if (checks.get(project) === entry) checks.delete(project);
+          resolve(record);
+          dependencies.curation?.finishProject?.(project);
+          if (entry.owed && generation === tickHost.__llvSeatTickGeneration) {
+            const fresh = dependencies.curation?.fresh?.(project);
+            void checkSeatTickProject(project, fresh ? { ...dependencies, curation: fresh } : dependencies, journal);
+          }
+        }
       }
-    }
-  });
-  queue[slot] = entry.promise.then(() => {}, () => {});
+    },
+  };
+  enqueueSeatCheck(waiting);
   return entry.promise;
 }
 
@@ -3841,6 +4136,7 @@ const tickHost = globalThis as typeof globalThis & {
   __llvSeatTickGeneration?: number;
   __llvSeatTickProjects?: Map<string, ActiveProjectCheck>;
   __llvSeatTickPasses?: Map<symbol, number>;
+  __llvSeatTickWaiting?: WaitingCheck[];
   __llvSeatTickQueue?: Promise<void>[];
   __llvSeatTickQueueNext?: number;
   __llvSeatTickSweepWork?: Set<SeatTickWork>;
@@ -3936,20 +4232,33 @@ export function startSeatTick(ports: {
       return;
     }
     const pass = Symbol();
-    passes.set(pass, clock());
+    const started = clock();
+    passes.set(pass, started);
     tickHost.__llvSeatTickRunning = true;
     void (async () => { await sweep(); })()
       .catch((error) => console.error("[seat tick] sweep failed", error instanceof Error ? error.name : "unknown"))
       .finally(() => {
         passes.delete(pass);
         tickHost.__llvSeatTickRunning = passes.size > 0;
+        // A sweep that missed a poll gets a short rest before catching up.
+        // Leave the normal half-interval poll in place for light rosters.
+        if (generation === tickHost.__llvSeatTickGeneration && clock() - started >= pollMs) {
+          arm(Math.min(10_000, pollMs));
+        }
       });
   };
-  // Poll at half the interval. A long roster finishes before another pass is
-  // admitted; skipped polls allocate no work and create no backlog.
-  const timer = schedule(run, policy.checkIntervalMs / 2);
-  timer.unref?.();
-  tickHost.__llvSeatTickTimer = timer;
+  const pollMs = policy.checkIntervalMs / 2;
+  const arm = (delay: number) => {
+    clearInterval(tickHost.__llvSeatTickTimer);
+    const timer = schedule(delay === pollMs ? run : () => {
+      if (generation !== tickHost.__llvSeatTickGeneration) return;
+      arm(pollMs);
+      run();
+    }, delay);
+    timer.unref?.();
+    tickHost.__llvSeatTickTimer = timer;
+  };
+  arm(pollMs);
   bindResumedSeatTick(async conversationId => {
     if (generation !== tickHost.__llvSeatTickGeneration || handoffHeld() || drainHeld()) return;
     await reconcileResumedSeatTick(conversationId, { policy });
@@ -3980,6 +4289,7 @@ export function stopSeatTick(): void {
   for (const entry of tickHost.__llvSeatTickProjects?.values() ?? []) entry.work?.close();
   for (const work of tickHost.__llvSeatTickSweepWork ?? []) work.close();
   tickHost.__llvSeatTickSweepWork?.clear();
+  tickHost.__llvSeatTickWaiting = undefined;
   tickHost.__llvSeatTickQueue = undefined;
   tickHost.__llvSeatTickQueueNext = 0;
   tickHost.__llvSeatTickProjects?.clear();

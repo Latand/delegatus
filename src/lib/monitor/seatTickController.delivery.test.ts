@@ -438,7 +438,7 @@ test.each([
     if (reason === "unverified-delivery") {
       expect(first.title).toBe(`${subject}: для частини повідомлень немає підтвердження доставки.`);
       expect(first.lines).toEqual(["1 повідомлення без підтвердження доставки. Повторно воно не надсилається.", "Помічено о 12:05."]);
-      expect(first.action).toMatchObject({ kind: "review", label: "Переглянути повідомлення" });
+      expect(first.action).toBeNull();
       expect(h.view()).toMatchObject({ kind: "unconfirmed-messages", recovered: false, unconfirmed: 1 });
     } else {
       expect(first.title).toBe(`${subject} не відповідає з ${firstLoss}.`);
@@ -454,7 +454,7 @@ test.each([
     else {
       expect(h.boardAlerts()).toHaveLength(1);
       expect(h.boardAlerts()[0]!.status).toBe("inbox");
-      expect(h.boardAlerts()[0]!.text).toContain(reason === "unverified-delivery" ? "Переглянути повідомлення" : "Замінити оркестратора");
+      expect(h.boardAlerts()[0]!.text).toContain(reason === "unverified-delivery" ? UK("seatAlarm.card.messages") : "Замінити оркестратора");
     }
     // A repeat check keeps the first-loss time, the card and the receipts.
     await h.tick(NOW + 5 * MINUTE + 1);
@@ -494,7 +494,7 @@ test.each(["legatus", "project"] as const)("%s: a confirmed recovery with unconf
     const subject = kind === "legatus" ? "Легат" : "Оркестратор проєкту «Fixture Atlas»";
     expect(copy.title).toBe(`${subject} знову відповідає.`);
     expect(copy.lines).toEqual(["2 повідомлення без підтвердження доставки. Повторно вони не надсилаються.", "Востаннє сеанс не відповідав о 12:10."]);
-    expect(copy.action).toMatchObject({ kind: "review", label: "Переглянути повідомлення" });
+    expect(copy.action).toBeNull();
     expect(h.view()).toMatchObject({ recovered: true, unconfirmed: 2, lastUnresponsiveAt: new Date(NOW + 10 * MINUTE).toISOString() });
     // A repeat check keeps the recovery and its last-silent time.
     await h.tick(NOW + 20 * MINUTE);

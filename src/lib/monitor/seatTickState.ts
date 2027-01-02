@@ -7,9 +7,11 @@ import { normalizeSeatAuthCredentialBaseline } from "@/lib/accounts/seatAuthCred
 import { normalizeSeatAuthIncident, normalizeSeatAuthTelegramNotice, normalizeSeatAuthCardNotice } from "./seatAuthIncident";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { SeatTickAccounting } from "./seatTickAccounting";
 
 import { statePath } from "@/lib/configDir";
+import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { isReminderVersion } from "./seatTickReminders";
 import { maintenanceAnnouncements } from "./seatMaintenanceDelivery";
 
@@ -539,6 +541,36 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
     ...(row.checkFingerprint !== undefined ? { checkFingerprint: row.checkFingerprint } : {}),
     accounting: row.accounting,
   };
+}
+
+/** The stored event cursor behind a row that may carry an unpublished seal. */
+export function seatTickDurableCursor(row: SeatTickProjectState): number | null {
+  return row.accounting?.durableEventsThrough === undefined ? row.eventsThrough : row.accounting.durableEventsThrough;
+}
+
+/**
+ * Move a check's row onto the stored revision it will be written over.
+ *
+ * Child accounting, upkeep and the check's own notices all advance the
+ * project's revision. `opening` is the row as it was stored at the revision
+ * `state` carries; without it, `state` itself stands for that row. A field
+ * another writer moved since comes from storage and every other field keeps
+ * what this check decided. Moved wake custody means the settlement this check
+ * made is out of date, so the check has to start again.
+ */
+export function seatTickStateAtRevision(state: SeatTickProjectState, stored: SeatTickProjectState,
+  opening: SeatTickProjectState = state): SeatTickProjectState {
+  if (!state.accounting || stored.accounting?.revision === state.accounting.revision) return state;
+  if (!isDeepStrictEqual(stored.outstandingWake, opening.outstandingWake)
+    || !isDeepStrictEqual(stored.retiredWakes, opening.retiredWakes)
+    || stored.lastWakeAt !== opening.lastWakeAt || stored.eventsThrough !== seatTickDurableCursor(opening)) {
+    throw new StateSnapshotChangedError();
+  }
+  const before = seatTickStateForEpoch(opening, state.seatEpoch) as unknown as Record<string, unknown>;
+  const after = seatTickStateForEpoch(stored, state.seatEpoch) as unknown as Record<string, unknown>;
+  const moved = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter(field => !isDeepStrictEqual(before[field], after[field]));
+  return { ...state, ...Object.fromEntries(moved.map(field => [field, after[field]])) };
 }
 
 function accountingFilename(filePath: string): string {

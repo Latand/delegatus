@@ -35,6 +35,15 @@ const gatherSeatTickInput: typeof gatherProduction = (project, state, policy, po
   accounting.initialize(state, null);
   return gatherProduction(project, accounting.readState(), policy, ports);
 };
+/* A landed wake is stored by its settlement, and every later check opens from
+   storage: no check holds a landing that the stored row lacks or an older row
+   than the one a settlement wrote. */
+const openedRow = (state: SeatTickProjectState, project = PROJECT) =>
+  new SeatTickAccounting(state.accounting!.filename, project).readState();
+const landedRow = (state: SeatTickProjectState, project = PROJECT) => {
+  new SeatTickAccounting(state.accounting!.filename, project).writeState(state);
+  return openedRow(state, project);
+};
 const { AgentRegistry, normalizeRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { SqliteAgentRegistryStore } = await import("@/lib/agent/sqliteRegistryStore");
 const { FileClaudeDeliveryLedger } = await import("@/lib/runtime/claudeStreamBrokerHost");
@@ -682,9 +691,9 @@ test("a Telegram failure a landed wake carried is not raised again, also not to 
     expect(decision.verdict.kind).toBe("wake");
     expect(JSON.stringify(decision.verdict)).toContain("UnknownError[unavailable]: Telegram post failed unexpectedly");
     // The wake lands on the seat: its shown items are committed as production does.
-    const landed = seatTickWakeCommit({ ...decision.state, outstandingWake: { clientMessageId: "wake-7", conversationId: CONVERSATION, seatEpoch: 7,
+    const landed = landedRow(seatTickWakeCommit({ ...decision.state, outstandingWake: { clientMessageId: "wake-7", conversationId: CONVERSATION, seatEpoch: 7,
       operationId: null, commit: { proposal: false, reasons: [], fingerprint: "f", eventsThrough: 0, children: [] } } },
-    seatTickWakeCommitPlan(decision.verdict, { fingerprint: first.changeFingerprint, eventsThrough: 0 })!, NOW);
+    seatTickWakeCommitPlan(decision.verdict, { fingerprint: first.changeFingerprint, eventsThrough: 0 })!, NOW));
     insertSeatRound(later);
     expect(findSeatRound(carried.id)!.telegramPost!.seatNotified).toBeUndefined();
 
@@ -697,7 +706,7 @@ test("a Telegram failure a landed wake carried is not raised again, also not to 
     expect(findSeatRound(carried.id)!.telegramPost!.seatNotified).toMatchObject({ conversationId: CONVERSATION, seatEpoch: 7 });
 
     // The same seat's next check does not raise it again either.
-    const second = await gather({ seatConversationId: CONVERSATION, seatEpoch: 7 }, landed);
+    const second = await gather({ seatConversationId: CONVERSATION, seatEpoch: 7 }, openedRow(landed));
     expect(raised(second)).toEqual([id(later)]);
 
     // A resend that fails again writes a new receipt, which is a new failure.
@@ -705,7 +714,7 @@ test("a Telegram failure a landed wake carried is not raised again, also not to 
       held.telegramPost = { key: `${carried.id}:resend:again`, state: "failed", reason: "unavailable",
         failureId: "resend", at: new Date(NOW).toISOString() };
     });
-    const resent = await gather({ seatConversationId: successor, seatEpoch: 8 }, seatTickStateForEpoch(landed, 8));
+    const resent = await gather({ seatConversationId: successor, seatEpoch: 8 }, seatTickStateForEpoch(openedRow(landed), 8));
     expect(raised(resent)).toEqual([`prototype-telegram:failure:${carried.id}:resend`, id(later)].sort());
   } finally {
     clearSeatRoundsForTests();
@@ -2946,16 +2955,16 @@ test("a missing curator account reaches the seat once across retries and is repo
   if (decision.verdict.kind !== "wake") throw new Error("expected an account warning in the seat wake");
   expect(decision.verdict.items).toEqual([expect.objectContaining({ id: "curator-no-account", label: expect.stringContaining("no account was available") })]);
   const commit = seatTickWakeCommitPlan(decision.verdict, { fingerprint: gathered.changeFingerprint, eventsThrough: 0 })!;
-  const landed = seatTickWakeCommit(decision.state, commit, f.now);
+  const landed = landedRow(seatTickWakeCommit(decision.state, commit, f.now), f.project);
   const next = f.now + CURATION_INTERVAL_MS;
   expect(finish(next, "no-account").noAccountEpisode).toBe(first.id);
   expect((await childGather(f, { now: next }, landed)).signals.some(signal => signal.id === "curator-no-account")).toBe(false);
 
   finish(next + CURATION_INTERVAL_MS, null);
-  expect((await childGather(f, { now: next + CURATION_INTERVAL_MS }, landed)).signals).toEqual([]);
+  expect((await childGather(f, { now: next + CURATION_INTERVAL_MS }, openedRow(landed, f.project))).signals).toEqual([]);
   const recurrence = next + 2 * CURATION_INTERVAL_MS;
   finish(recurrence, "no-account");
-  expect(seatTickDecision(await childGather(f, { now: recurrence }, landed)).verdict).toMatchObject({
+  expect(seatTickDecision(await childGather(f, { now: recurrence }, openedRow(landed, f.project))).verdict).toMatchObject({
     kind: "wake", items: [expect.objectContaining({ id: "curator-no-account" })],
   });
 });
@@ -3233,7 +3242,7 @@ test("a proven latest-generation completion stays placed through historical poll
   expect(accounting.prepare(accounting.readState(), wake)).toBe(true);
   expect(accounting.settle(wake.clientMessageId, { ...accounting.readState(), lastWakeAt: new Date(fixture.now).toISOString() }, "landed")).toBe(true);
   for (let tick = 0; tick < 4; tick += 1) {
-    input = await childGather(fixture, {}, input.state);
+    input = await childGather(fixture, {}, accounting.readState());
     expect(input.childrenUnavailable).toBeNull();
     expect(input.children.some(child => child.status === "unknown")).toBe(false);
   }
@@ -3566,14 +3575,15 @@ test("each new decision attempt wakes the seat and an unlanded park stays eligib
       const retry = await decisionParkWake(await gather({ pipelines, now: now + MINUTE_MS }, wake.decision.state));
       expect(retry.commit.announcedLanes).toEqual([key]);
       expect(retry.commit.itemsShown).toEqual(versionsShown);
-      state = retry.land();
+      state = landedRow(retry.land());
     } else {
-      state = wake.land();
+      state = landedRow(wake.land());
     }
     expect(state.announcedLanes).toEqual([key]);
     const unchanged = await gather({ pipelines, now: now + 2 * MINUTE_MS }, state);
     expect(unchanged.ownLanes).toEqual([]);
     expect(reasonsOf(seatTickDecision(unchanged))).toEqual([]);
+    state = openedRow(state);
   }
   expect(versions.size).toBe(3);
 });

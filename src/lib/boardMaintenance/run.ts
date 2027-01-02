@@ -1,7 +1,7 @@
 import { maintenanceWindowOpen } from "./window";
 import { statePath } from "@/lib/configDir";
 import { activeDrain } from "@/lib/selfUpdate/drain";
-import { launchAutonomousConversation as launchMaintenanceConversation, observeSpawnedTurn } from "@/lib/agent/autonomousConversation";
+import { launchAutonomousConversation as launchMaintenanceConversation, observeSpawnedTurn, type AutonomousLaunchGuard } from "@/lib/agent/autonomousConversation";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createTask, patchTask } from "@/lib/tasks/commands";
@@ -25,7 +25,6 @@ import { SEAT_TICK_WAKE_INTERVAL_MS } from "@/lib/monitor/seatTick";
 import type { SeatTickCheckInput } from "@/lib/monitor/types";
 import { redactMonitorText } from "@/lib/monitor/redact";
 import { spawnNoticeFinalMessage } from "@/lib/spawnNotice/production";
-import type { ReportSpawnResult } from "@/lib/telegram/reportSpawn";
 import { claimMaintenanceRun, readMaintenanceProject, readMaintenanceRun, maintenanceRuns, previousMaintenanceRun, patchMaintenanceRun, recordMaintenanceTriage } from "./store";
 import { triageStuckLanes, type StuckLaneTriagePorts } from "./triage";
 import { maintenanceRunIsLive, MAINTENANCE_LAUNCH_TIMEOUT_MS, MAINTENANCE_LAUNCH_GRACE_MS, MAINTENANCE_RUN_TIMEOUT_MS, type MaintenanceRun } from "./types";
@@ -33,7 +32,7 @@ import { maintenanceBrief, maintenanceCardText, maintenanceCardDetails, parseMai
 import { newestWorkAt, taskWorkEvidence, type TaskWorkEvidence, type WorkerEvidence } from "./evidence";
 
 export interface BoardMaintenanceController {
-  reconcile(project: string): Promise<string | null>;
+  reconcile(project: string, sweepIsCurrent?: SeatTickCheckInput["sweepIsCurrent"]): Promise<string | null>;
   launchIfDue(input: SeatTickCheckInput): Promise<string | null>;
 }
 export interface MaintenanceObservation {
@@ -47,7 +46,7 @@ export interface MaintenanceObservation {
 }
 export interface BoardMaintenancePorts {
   sources: SeatTickSources;
-  launch?: (body: Record<string, unknown>) => Promise<ReportSpawnResult>;
+  launch?: typeof launchMaintenanceConversation;
   observe?: (run: MaintenanceRun) => Promise<MaintenanceObservation>;
   evidence?: (project: string, now: number, repoDir: string | null) => Promise<TaskWorkEvidence[]>;
   /** Replaces what the stuck-lane triage reads and does (`triage.ts`). */
@@ -206,7 +205,7 @@ async function triageRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Pro
   }
 }
 
-async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Promise<string> {
+async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, sweepIsCurrent?: SeatTickCheckInput["sweepIsCurrent"]): Promise<string> {
   if (deferMaintenanceAdmission(run, ports)) return "maintenance: held for the automatic update";
   // Recovered claims and launch replays obey the current switch too.
   const wakesEnabled = () => effectiveSeatTickSettings(ports.sources.settings(run.project), ports.sources.now(), SEAT_TICK_WAKE_INTERVAL_MS).enabled;
@@ -237,23 +236,70 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Pro
     // Persist the exact spawn payload before dispatch; restart replays the same digest.
     run = patchMaintenanceRun(run.runId, { state: "launching", launchBody: body })!;
   }
+  // Refresh after evidence, before the final synchronous settings and release checks.
+  if (sweepIsCurrent?.refresh) {
+    if (!await sweepIsCurrent.refresh()) return "maintenance: viewer release replaced";
+    const current = readMaintenanceRun(run.runId);
+    if (!current || current.state !== run.state || current.launchedAt !== run.launchedAt) return "maintenance: launch changed";
+    run = current;
+  }
   if (!maintenanceRunIsLive(run)) return "maintenance: already settled";
   if (!wakesEnabled()) return "maintenance: paused while wakes are off";
   scheduleHold = maintenanceScheduleHold(run, ports);
   if (scheduleHold) return scheduleHold;
   if (deferMaintenanceAdmission(run, ports)) return "maintenance: held for the automatic update";
-  if (!run.launchedAt || run.admissionDeferred) {
-    run = patchMaintenanceRun(run.runId, { launchedAt: new Date(ports.sources.now()).toISOString(), admissionDeferred: false })!;
-  }
+  // Keep the prepared claim for the successor. A submitted launch still
+  // records its receipt below, even if traffic moves while it is in flight.
+  if (sweepIsCurrent && !sweepIsCurrent()) return "maintenance: viewer release replaced";
+  // Spawn calls this again under the reservation lock. A receipt already
+  // bound to this attempt keeps its launch and settlement across succession.
+  let replaced = false;
+  const reservation = sweepIsCurrent?.forReservation?.() ?? sweepIsCurrent;
+  const admitted = () => ports.sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId);
+  const refuse = () => {
+    replaced = true;
+    throw new Error("maintenance: viewer release replaced");
+  };
+  const authorize: AutonomousLaunchGuard = () => {
+    if (admitted()) return;
+    // A timed-out spawn may resume after its slot has been reclaimed.
+    if (readMaintenanceProject(run.project)?.currentRunId !== run.runId) refuse();
+    if (!reservation) return;
+    try { if (reservation()) return; }
+    catch { /* The check deadline can throw before the guard returns. */ }
+    refuse();
+  };
+  const refresh = reservation?.refresh;
+  if (refresh) authorize.refresh = async () => {
+    if (admitted()) return;
+    try { if (await refresh()) return; }
+    catch { /* A receipt can still have won while the read was pending. */ }
+    if (!admitted()) refuse();
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const attemptedAt = ports.sources.now();
   const response = await Promise.race([
-    (ports.launch ?? launchMaintenanceConversation)(run.launchBody!),
+    (ports.launch ?? launchMaintenanceConversation)(run.launchBody!, authorize),
     new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ports.launchTimeoutMs ?? MAINTENANCE_LAUNCH_TIMEOUT_MS); }),
-  ]).finally(() => { if (timer) clearTimeout(timer); });
-  if (!response) return "maintenance: launch pending";
+  ]).catch(error => {
+    if (!replaced) throw error;
+    return null;
+  }).finally(() => { if (timer) clearTimeout(timer); });
+  // The spawn handler can translate authorization errors to HTTP failures.
+  if (replaced) return "maintenance: viewer release replaced";
+  if (!response) {
+    if (run.launchPendingSince === undefined) patchMaintenanceRun(run.runId, { launchPendingSince: attemptedAt });
+    return "maintenance: launch pending";
+  }
   if (response.body.code === "AUTO_UPDATE_DRAIN") {
     patchMaintenanceRun(run.runId, { admissionDeferred: true });
     return "maintenance: held for the automatic update";
+  }
+  // Until spawn answers, the deadline can still fence the reservation.
+  // Leave the payload replayable under its original key without a cooldown.
+  if (!run.launchedAt || run.admissionDeferred) {
+    const launchedAt = admitted()?.createdAt ?? new Date(ports.sources.now()).toISOString();
+    run = patchMaintenanceRun(run.runId, { launchedAt, admissionDeferred: false })!;
   }
   if (response.status < 200 || response.status >= 300) {
     const kind = ["project_account_refused", "ENGINE_NOT_CONNECTED", "service_tier_unavailable"].includes(String(response.body.code)) ? "no-account" : "launch-refused";
@@ -263,7 +309,7 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Pro
   patchMaintenanceRun(run.runId, { state: response.body.state === "starting" ? "launching" : "running", launchId: typeof response.body.launchId === "string" ? response.body.launchId : null, conversationId: typeof response.body.conversationId === "string" ? response.body.conversationId : null, transcriptPath: typeof response.body.path === "string" ? response.body.path : null });
   return `maintenance: launched ${run.runId}`;
 }
-export async function reconcileBoardMaintenance(project: string, ports: BoardMaintenancePorts): Promise<string | null> {
+export async function reconcileBoardMaintenance(project: string, ports: BoardMaintenancePorts, sweepIsCurrent?: SeatTickCheckInput["sweepIsCurrent"]): Promise<string | null> {
   const id = readMaintenanceProject(project)?.currentRunId;
   let run = id ? readMaintenanceRun(id) : null;
   if (!run || !maintenanceRunIsLive(run)) return null;
@@ -271,9 +317,25 @@ export async function reconcileBoardMaintenance(project: string, ports: BoardMai
   if (run.state === "claimed") {
     if (!run.admissionDeferred && ports.sources.now() - Date.parse(run.claimedAt) > MAINTENANCE_LAUNCH_GRACE_MS) { settle(run, { state: "failed", failure: { kind: "launch-failed", detail: "claimed launch expired before dispatch" } }, ports); return "maintenance: launch expired"; }
     // A restarted controller never spends the same slot twice.
-    return launchRun(run, ports);
+    return launchRun(run, ports, sweepIsCurrent);
   }
-  if (run.state === "launching" && (!run.launchedAt || run.admissionDeferred)) return launchRun(run, ports);
+  if (run.state === "launching" && (!run.launchedAt || run.admissionDeferred)) {
+    // The receipt can outlive a lost reply or an expired check. Observe that
+    // launch even under a hold, before considering another reservation.
+    const receipt = ports.sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId);
+    if (!receipt) {
+      // Older pending rows have only the claim clock. Preserve an enabled
+      // successor's retry of a prepared payload that never reached spawn.
+      const now = ports.sources.now();
+      if (!run.admissionDeferred && now - (run.launchPendingSince ?? Date.parse(run.claimedAt)) >= MAINTENANCE_LAUNCH_GRACE_MS
+        && (run.launchPendingSince !== undefined || !effectiveSeatTickSettings(ports.sources.settings(project), now, SEAT_TICK_WAKE_INTERVAL_MS).enabled)) {
+        settle(run, { state: "failed", failure: { kind: "launch-failed", detail: "launch expired without a reservation" } }, ports);
+        return "maintenance: launch expired";
+      }
+      return launchRun(run, ports, sweepIsCurrent);
+    }
+    run = patchMaintenanceRun(run.runId, { launchedAt: receipt.createdAt, admissionDeferred: false })!;
+  }
   const observed = await (ports.observe ?? (r => observeMaintenanceRun(r, ports.sources)))(run);
   if (observed.conversationId) run = patchMaintenanceRun(run.runId, { conversationId: observed.conversationId, launchId: observed.launchId ?? run.launchId, transcriptPath: observed.path ?? run.transcriptPath })!;
   if (observed.state === "failed") settle(run, { state: "failed", failure: observed.failure ?? { kind: "launch-failed", detail: "launch failed" } }, ports);
@@ -285,7 +347,7 @@ export async function reconcileBoardMaintenance(project: string, ports: BoardMai
       settle(run, { state: failureKind ? "failed" : "succeeded", log: { ...run.log, ...parsed }, failure: failureKind ? { kind: failureKind, detail: (observed.finalText ?? "").slice(-300) || "The run cannot continue without an operator decision." } : null }, ports);
     }
   } else if (ports.sources.now() - Date.parse(run.launchedAt ?? run.claimedAt) > MAINTENANCE_RUN_TIMEOUT_MS) settle(run, { state: "failed", failure: { kind: "timed-out", detail: "maintenance turn exceeded 90 minutes" } }, ports);
-  else if (run.state === "launching" && !observed.conversationId && !run.conversationId) return launchRun(run, ports);
+  else if (run.state === "launching" && !observed.conversationId && !run.conversationId) return launchRun(run, ports, sweepIsCurrent);
   else return null;
   return `maintenance: settled ${run.runId}`;
 }
@@ -303,9 +365,9 @@ export async function launchBoardMaintenanceIfDue(input: SeatTickCheckInput, por
   const conversation = registry.conversation(input.seat.conversationId as `conversation_${string}`);
   const repoDir = repoDirForProject(input.project, ports.sources) ?? conversation?.generations.at(-1)?.launchProfile.cwd ?? null;
   const claim = claimMaintenanceRun({ project: input.project, now: ports.sources.now(), intervalHours: setting.intervalHours, seat: { seatEpoch: input.seat.seatEpoch, conversationId: input.seat.conversationId }, repoDir });
-  return claim.claimed ? launchRun(claim.run, ports) : null;
+  return claim.claimed ? launchRun(claim.run, ports, input.sweepIsCurrent) : null;
 }
 export function productionBoardMaintenanceController(sources: SeatTickSources, overrides: Omit<BoardMaintenancePorts, "sources"> = {}): BoardMaintenanceController {
   const ports = { sources, ...overrides };
-  return { reconcile: project => reconcileBoardMaintenance(project, ports), launchIfDue: input => launchBoardMaintenanceIfDue(input, ports) };
+  return { reconcile: (project, sweepIsCurrent) => reconcileBoardMaintenance(project, ports, sweepIsCurrent), launchIfDue: input => launchBoardMaintenanceIfDue(input, ports) };
 }

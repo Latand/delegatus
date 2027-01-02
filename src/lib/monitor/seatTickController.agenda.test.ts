@@ -611,6 +611,15 @@ test("a wake drops a lane closed during gathering and carries the current monito
   expect(rig.sent[0]!.text).not.toContain(MONITOR_PROMPT);
 });
 
+// A disabled check can become eligible while maintenance reconciles. It
+// never reaches project liveness until the operator enables it.
+function enableDuringMaintenance(rig: ReturnType<typeof harness>) {
+  rig.deps.maintenance = {
+    reconcile: async () => { rig.deps.sources!.settings = () => defaultSeatTickSettings(PROJECT); return null; },
+    launchIfDue: async () => null,
+  };
+}
+
 for (const change of ["enabled", "interval"] as const) {
   test(`a ${change} change during gathering refreshes gated pull-request evidence`, async () => {
     const rig = harness({
@@ -620,6 +629,7 @@ for (const change of ["enabled", "interval"] as const) {
       openPullRequests: [{ number: 1289, title: "Existing work", headRefName: "topic-pr",
         createdAt: new Date(NOW - 90 * MINUTE).toISOString(), updatedAt: new Date(NOW - MINUTE).toISOString() }],
     });
+    if (change === "enabled") enableDuringMaintenance(rig);
     const liveness = rig.deps.sources!.liveness;
     const pipelines = rig.deps.sources!.pipelines;
     rig.deps.sources!.liveness = async (request) => {
@@ -641,6 +651,7 @@ for (const change of ["enabled", "interval"] as const) {
 test("a newly eligible failed PR read preserves its outage accounting", async () => {
   const rig = harness({ pipelines: OPEN_LANE, state: OVERDUE,
     settings: { ...defaultSeatTickSettings(PROJECT), enabled: false } });
+  enableDuringMaintenance(rig);
   const liveness = rig.deps.sources!.liveness;
   const pipelines = rig.deps.sources!.pipelines;
   rig.deps.sources!.liveness = async request => {
@@ -659,6 +670,7 @@ test("a newly eligible failed PR read preserves its outage accounting", async ()
 test("a second state change during PR refresh leaves the alarm unsent", async () => {
   const rig = harness({ pipelines: [{ ...OPEN_LANE[0]!, branch: "topic-pr" }], state: OVERDUE,
     settings: { ...defaultSeatTickSettings(PROJECT), enabled: false } });
+  enableDuringMaintenance(rig);
   const liveness = rig.deps.sources!.liveness;
   const pipelines = rig.deps.sources!.pipelines;
   rig.deps.sources!.liveness = async request => {
@@ -2531,3 +2543,24 @@ function wakeLimitWithReviews(text: string): number {
   const newLines = text.split("\n").filter(line => line.startsWith("Instructions to review:") || line.startsWith("Open decision forms: not read"));
   return 4_000 + newLines.reduce((size, line) => size + line.length + 2, 0);
 }
+
+test("a carried journal seal survives child accounting but a concurrent durable advance cancels collection", async () => {
+  const { gatherSeatTickInput } = await import("./seatTickSources");
+  const { StateSnapshotChangedError } = await import("@/lib/state/sqliteStateStore");
+  const rig = harness({ state: { ...OVERDUE, eventsThrough: null } });
+  const sources = rig.deps.sources!;
+  const journal = sources.lifecycleJournal;
+  sources.lifecycleJournal = () => ({ ...journal(), lastSeq: 13 });
+  const read = () => rig.deps.readState!(PROJECT);
+  const gather = (state: ReturnType<typeof read>) => gatherSeatTickInput(PROJECT, state, DEFAULT_SEAT_TICK_POLICY, sources);
+  const first = await gather(read());
+  expect(first.state.eventsThrough).toBe(13);
+  expect(read().eventsThrough).toBeNull();
+  const second = await gather(first.state);
+  expect(second.state.eventsThrough).toBe(13);
+  expect(second.state.accounting!.revision).toBeGreaterThan(first.state.accounting!.revision);
+  sources.prepareRead = async () => {
+    rig.deps.writeState!(PROJECT, { ...read(), eventsThrough: 13 });
+  };
+  await expect(gather(second.state)).rejects.toBeInstanceOf(StateSnapshotChangedError);
+});

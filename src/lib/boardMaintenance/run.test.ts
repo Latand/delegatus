@@ -10,6 +10,7 @@ import { AgentRegistry } from "@/lib/agent/registry";
 import { defaultSeatTickSources, type SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { productionBoardMaintenanceController, type BoardMaintenancePorts, type MaintenanceObservation } from "./run";
 import { saveRoleMapping } from "@/lib/roles/store";
+import { MAINTENANCE_LAUNCH_GRACE_MS } from "./types";
 import { claim, sandbox, input, PROJECT, NOW } from "./testFixture";
 import { maintenanceRuns, readMaintenanceProject, readMaintenanceRun, recordMaintenanceChange } from "./store";
 import type { TaskWorkEvidence } from "./evidence";
@@ -84,6 +85,55 @@ test("wakes off spends no maintenance slot, and resuming wakes launches once", a
   expect(readMaintenanceProject(PROJECT)).toBeNull(); expect(tasks()).toHaveLength(0);
   await h.controller.launchIfDue(input()); await h.controller.launchIfDue(input());
   expect(h.bodies).toHaveLength(1);
+});
+for (const outcome of ["expired", "expired while paused", "legacy pause", "retry", "receipt"] as const) test(`timed-out maintenance launch: ${outcome}`, async () => {
+  const attempts: unknown[] = [];
+  let originalGuard: (() => void) | undefined;
+  const h = harness(true, { launchTimeoutMs: 0, launch: async (body, authorize) => {
+    attempts.push(body.clientAttemptId);
+    originalGuard ??= authorize;
+    if (attempts.length === 1) return new Promise<never>(() => {});
+    return { status: 202, body: { state: "starting" } };
+  } });
+  expect(await h.controller.launchIfDue(input())).toContain("launch pending");
+  const { runId } = h.run();
+  if (outcome === "retry") {
+    await h.controller.reconcile(PROJECT);
+    expect(attempts).toEqual([runId, runId]);
+    return;
+  }
+  if (outcome === "legacy pause") {
+    const { patchMaintenanceRun } = await import("./store");
+    patchMaintenanceRun(runId, { launchPendingSince: undefined });
+  }
+  const settings = h.sources.settings;
+  if (outcome !== "expired") h.sources.settings = project => ({ ...settings(project), enabled: false });
+  h.now(NOW + MAINTENANCE_LAUNCH_GRACE_MS);
+  if (outcome === "receipt") {
+    const createdAt = new Date(NOW).toISOString();
+    h.registry.spawnReceiptForClientAttempt = key => key === runId ? { createdAt } as never : null;
+    h.observe({ state: "ended", finalText: "Verdict: pass" });
+    await h.controller.reconcile(PROJECT);
+    expect(readMaintenanceRun(runId)).toMatchObject({ state: "succeeded", launchedAt: createdAt });
+    h.sources.settings = settings;
+    expect(await h.controller.launchIfDue(input())).toBeNull();
+    expect(originalGuard!).not.toThrow();
+  } else {
+    await h.controller.reconcile(PROJECT);
+    expect(readMaintenanceRun(runId)).toMatchObject({ state: "failed", failure: { kind: "launch-failed" }, launchedAt: null, endedAt: new Date(h.sources.now()).toISOString() });
+    expect(readMaintenanceProject(PROJECT)?.lastLaunchAt).toBeNull();
+    expect(attempts).toEqual([runId]);
+    h.now(NOW + 20 * 60_000);
+    h.sources.settings = settings;
+    expect(await h.controller.launchIfDue(input())).toContain("launched");
+    expect(await h.controller.launchIfDue(input())).toBeNull();
+    expect(originalGuard!).toThrow();
+    expect(readMaintenanceRun(runId)?.state).toBe("failed");
+    expect(h.run().runId).not.toBe(runId);
+    expect(attempts).toEqual([runId, h.run().runId]);
+    return;
+  }
+  expect(attempts).toEqual([runId]);
 });
 test("a recovered claim waits while wakes are off without dispatching or losing its key", async () => {
   const h = harness(); const run = claim();
@@ -455,15 +505,18 @@ test("admission deferred by the production spawn lane retries its payload after 
   await h.controller.reconcile(PROJECT);
   expect(h.bodies).toEqual([run.launchBody!]); expect(h.run().admissionDeferred).toBe(false);
 });
-test("a maintenance receipt arriving before its binding checkpoint remains recoverable under hold", async () => {
+test.each(["recorded", "pending"])("a maintenance receipt before binding settles under hold with dispatch %s", async dispatch => {
   const h = harness(); const run = claim();
   const { patchMaintenanceRun } = await import("./store");
-  patchMaintenanceRun(run.runId, { state: "launching", launchedAt: new Date(NOW).toISOString() });
-  const receipt = { state: "completed", conversationId: "conversation_fixture_submitted", launchId: "submitted-launch" };
+  const createdAt = new Date(NOW).toISOString();
+  patchMaintenanceRun(run.runId, { state: "launching", launchedAt: dispatch === "recorded" ? createdAt : null, launchBody: { clientAttemptId: run.runId } });
+  const receipt = { state: "completed", createdAt, conversationId: "conversation_fixture_submitted", launchId: "submitted-launch" };
+  h.now(NOW + 60_000);
   const original = h.registry.spawnReceiptForClientAttempt.bind(h.registry);
   h.registry.spawnReceiptForClientAttempt = id => id === run.clientAttemptId ? receipt as never : original(id);
   h.observe({ state: "ended", conversationId: receipt.conversationId, launchId: receipt.launchId, finalText: "Verdict: pass" });
   holdUpdate(); await h.controller.reconcile(PROJECT);
+  expect(readMaintenanceProject(PROJECT)?.lastLaunchAt).toBe(createdAt);
   expect(maintenanceRuns(PROJECT)[0].state).toBe("succeeded"); expect(h.bodies).toHaveLength(0);
 });
 
@@ -597,4 +650,77 @@ test("a submitted receipt reconciles outside the window before its binding check
   await h.controller.reconcile(PROJECT);
   expect(readMaintenanceRun(run.runId)!.state).toBe("succeeded");
   expect(h.bodies).toHaveLength(0);
+});
+
+test("maintenance fences new and recovered spawn admission and settles an admitted receipt after demotion", async () => {
+  let owns = true, admit = false;
+  const attempts: unknown[] = [], admitted: unknown[] = [];
+  const current = () => owns;
+  const h = harness(true, { launch: async (body, authorize) => {
+    attempts.push(body.clientAttemptId);
+    await Promise.resolve();
+    owns = admit;
+    try { authorize?.(); }
+    catch (error) {
+      if (attempts.length === 1) throw error;
+      return { status: 500, body: { error: "authorization refused" } };
+    }
+    admitted.push(body.clientAttemptId);
+    const receipt = { launchId: "fixture-launch", conversationId: "conversation_fixture_worker" };
+    h.registry.spawnReceiptForClientAttempt = key => key === body.clientAttemptId ? receipt as never : null;
+    owns = false;
+    authorize?.();
+    return { status: 202, body: receipt };
+  } });
+  await h.controller.launchIfDue({ ...input(), sweepIsCurrent: current });
+  const id = h.run().runId;
+  expect(admitted).toEqual([]);
+  owns = true;
+  await h.controller.reconcile(PROJECT, current);
+  expect(admitted).toEqual([]);
+  owns = admit = true;
+  await h.controller.reconcile(PROJECT, current);
+  expect(attempts).toEqual([id, id, id]);
+  expect(admitted).toEqual([id]);
+  expect(h.run()).toMatchObject({ state: "running", launchId: "fixture-launch" });
+  h.observe({ state: "ended", finalText: "Verdict: pass" });
+  await h.controller.reconcile(PROJECT, current);
+  expect(readMaintenanceRun(id)?.state).toBe("succeeded");
+  expect(admitted).toEqual([id]);
+});
+
+test("maintenance keeps a launch admitted while the traffic check was waiting", async () => {
+  const { patchMaintenanceRun } = await import("./store");
+  const h = harness();
+  const current = Object.assign(() => true, { refresh: async () => {
+    await Promise.resolve();
+    patchMaintenanceRun(h.run().runId, { state: "running", launchId: "fixture-admitted" });
+    return true;
+  } });
+  await h.controller.launchIfDue({ ...input(), sweepIsCurrent: current });
+  expect(h.bodies).toHaveLength(0);
+  expect(h.run()).toMatchObject({ state: "running", launchId: "fixture-admitted" });
+});
+
+test("a receipt admitted during a delayed reservation refusal still settles", async () => {
+  const receipt = { launchId: "fixture-admitted", conversationId: "conversation_fixture_worker" };
+  let refreshed = false;
+  const h = harness(true, { launch: async (body, authorize) => {
+    await authorize?.refresh?.();
+    authorize?.();
+    expect(h.registry.spawnReceiptForClientAttempt(String(body.clientAttemptId))).not.toBeNull();
+    return { status: 202, body: receipt };
+  } });
+  const current = Object.assign(() => true, {
+    forReservation: () => Object.assign(() => false, { refresh: async () => {
+      const attempt = h.run().clientAttemptId;
+      await Promise.resolve();
+      h.registry.spawnReceiptForClientAttempt = key => key === attempt ? receipt as never : null;
+      refreshed = true;
+      return false;
+    } }),
+  });
+  await h.controller.launchIfDue({ ...input(), sweepIsCurrent: current });
+  expect(refreshed).toBe(true);
+  expect(h.run()).toMatchObject({ state: "running", ...receipt });
 });

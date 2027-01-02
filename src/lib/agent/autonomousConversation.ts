@@ -6,11 +6,14 @@ import { reportSpawnHeaders, startDeferredSpawnWork, type ReportSpawnResult } fr
 import { withSystemRunTask } from "@/lib/tasks/systemRun";
 import { prepareAgentRegistry } from "./registry";
 
+export type AutonomousLaunchGuard = (() => void) & { refresh?: () => Promise<void> };
+
 /** The normal spawn lane, outside Next's request-scoped after(). */
-export async function launchAutonomousConversation(body: Record<string, unknown>, authorize?: () => void, options: { structured?: boolean } = {}): Promise<ReportSpawnResult> {
+export async function launchAutonomousConversation(body: Record<string, unknown>, authorize?: AutonomousLaunchGuard, options: { structured?: boolean } = {}): Promise<ReportSpawnResult> {
   const [{ executeSpawnRequest, productionSpawnCommandDependencies }, { ensureOperatorSpawnCapability }, { VIEWER_SPAWN_CAPABILITY_HEADER }] = await Promise.all([
     import("@/lib/agent/spawnCommand"), import("@/lib/agent/operatorCapability"), import("@/lib/agent/spawnPolicy"),
   ]);
+  if (authorize?.refresh) await authorize.refresh();
   authorize?.();
   body = await withSystemRunTask(body);
   authorize?.();

@@ -286,9 +286,9 @@ test.each(["settled", "unsettled", "retained host", "authority refusal"] as cons
   registry.close();
 });
 
-test.each(["account resolution", "spawn reservation"] as const)("a seat admission revoked during %s spawns no recovery host", async phase => {
-  const sessionId = crypto.randomUUID();
-  const cwd = path.join(sandbox, `seat-admission-${sessionId}`);
+test.each(["account resolution", "delayed denial", "spawn reservation"] as const)("a seat admission revoked during %s spawns no recovery host", async phase => {
+  const sessionId = `seat-admission-${phase.replace(" ", "-")}`;
+  const cwd = path.join(sandbox, sessionId);
   const artifactPath = path.join(cwd, `${sessionId}.jsonl`);
   fs.mkdirSync(cwd, { recursive: true }); fs.writeFileSync(artifactPath, "");
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -307,6 +307,10 @@ test.each(["account resolution", "spawn reservation"] as const)("a seat admissio
   const guard = () => { if (!admitted) throw new DeliveryAdmissionRefusedError("seat-rotated"); };
   const recovery = recoverDeadStructuredConversation({ path: artifactPath, conversationId: conversation.id,
     admissionGuard: guard, authorityGuard: guard,
+    admissionGuardAsync: async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (phase === "delayed denial") throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+    },
   }, { registry, client: {} as RuntimeHostClient, transportAvailable: () => true, park: () => null,
     resolveAccount: () => { if (phase === "account resolution") admitted = false;
       return { engine: "codex", accountId: "default", kind: "legacy", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }; },
@@ -317,7 +321,7 @@ test.each(["account resolution", "spawn reservation"] as const)("a seat admissio
   await expect(recovery).rejects.toBeInstanceOf(DeliveryAdmissionRefusedError);
   expect(spawns).toBe(0);
   const receipts = Object.values(registry.readOnlySnapshot().receipts);
-  expect(receipts).toHaveLength(phase === "account resolution" ? 0 : 1);
+  expect(receipts).toHaveLength(phase === "spawn reservation" ? 1 : 0);
   if (phase === "spawn reservation") expect(receipts[0]?.state).toBe("failed");
 });
 
