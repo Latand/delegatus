@@ -57,7 +57,6 @@ export function claimMaintenanceRun(input: { project: string; now: number; inter
   const intervalMs = input.intervalHours * 3_600_000;
   const slot = Math.floor(input.now / intervalMs);
   const slotKey = `${input.intervalHours}:${slot}`;
-  const runId = `maint_${createHash("sha256").update(`${input.project}:${slotKey}`).digest("hex").slice(0, 24)}`;
   return collection(true)!.boundedPatch(128, tx => {
     const held = tx.get(`p:${input.project}`) as MaintenanceProject | null;
     const current = held?.currentRunId ? tx.get(`r:${held.currentRunId}`) as MaintenanceRun | null : null;
@@ -72,6 +71,18 @@ export function claimMaintenanceRun(input: { project: string; now: number; inter
     }
     const cooldownStart = recordedLaunchAt;
     if (cooldownStart && input.now - Date.parse(cooldownStart) < intervalMs) return { claimed: false as const, reason: "interval" as const };
+    // Chain a fresh key only after a prepared launch expired without a reservation.
+    // Keep the ended row fenced even across repeated expiries in the same slot.
+    let attemptKey = slotKey;
+    for (const id of [...(held?.runIds ?? [])].reverse()) {
+      const prior = tx.get(`r:${id}`) as MaintenanceRun | null;
+      if (prior?.slot !== slot || prior.intervalHours !== input.intervalHours) continue;
+      if (prior.state !== "failed" || prior.failure?.kind !== "launch-failed" || !prior.launchBody || prior.launchedAt)
+        return { claimed: false as const, reason: "slot-taken" as const };
+      attemptKey = `${slotKey}:${id}`;
+      break;
+    }
+    const runId = `maint_${createHash("sha256").update(`${input.project}:${attemptKey}`).digest("hex").slice(0, 24)}`;
     if (tx.get(`r:${runId}`)) return { claimed: false as const, reason: "slot-taken" as const };
     const run: MaintenanceRun = {
       kind: "run", runId, project: input.project, slot, intervalHours: input.intervalHours, claimedAt: new Date(input.now).toISOString(), seat: input.seat, repoDir: input.repoDir,

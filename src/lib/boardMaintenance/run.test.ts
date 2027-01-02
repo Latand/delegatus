@@ -88,8 +88,10 @@ test("wakes off spends no maintenance slot, and resuming wakes launches once", a
 });
 for (const outcome of ["expired", "expired while paused", "legacy pause", "retry", "receipt"] as const) test(`timed-out maintenance launch: ${outcome}`, async () => {
   const attempts: unknown[] = [];
-  const h = harness(true, { launchTimeoutMs: 0, launch: async body => {
+  let originalGuard: (() => void) | undefined;
+  const h = harness(true, { launchTimeoutMs: 0, launch: async (body, authorize) => {
     attempts.push(body.clientAttemptId);
+    originalGuard ??= authorize;
     if (attempts.length === 1) return new Promise<never>(() => {});
     return { status: 202, body: { state: "starting" } };
   } });
@@ -113,13 +115,20 @@ for (const outcome of ["expired", "expired while paused", "legacy pause", "retry
     h.observe({ state: "ended", finalText: "Verdict: pass" });
     await h.controller.reconcile(PROJECT);
     expect(readMaintenanceRun(runId)).toMatchObject({ state: "succeeded", launchedAt: createdAt });
+    h.sources.settings = settings;
+    expect(await h.controller.launchIfDue(input())).toBeNull();
+    expect(originalGuard!).not.toThrow();
   } else {
     await h.controller.reconcile(PROJECT);
     expect(readMaintenanceRun(runId)).toMatchObject({ state: "failed", failure: { kind: "launch-failed" }, launchedAt: null, endedAt: new Date(h.sources.now()).toISOString() });
     expect(readMaintenanceProject(PROJECT)?.lastLaunchAt).toBeNull();
-    h.now(NOW + 3 * 3_600_000);
+    expect(attempts).toEqual([runId]);
+    h.now(NOW + 20 * 60_000);
     h.sources.settings = settings;
-    await h.controller.launchIfDue(input());
+    expect(await h.controller.launchIfDue(input())).toContain("launched");
+    expect(await h.controller.launchIfDue(input())).toBeNull();
+    expect(originalGuard!).toThrow();
+    expect(readMaintenanceRun(runId)?.state).toBe("failed");
     expect(h.run().runId).not.toBe(runId);
     expect(attempts).toEqual([runId, h.run().runId]);
     return;

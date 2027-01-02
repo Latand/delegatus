@@ -261,7 +261,10 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, swee
     throw new Error("maintenance: viewer release replaced");
   };
   const authorize: AutonomousLaunchGuard = () => {
-    if (!reservation || admitted()) return;
+    if (admitted()) return;
+    // A timed-out spawn may resume after its slot has been reclaimed.
+    if (readMaintenanceProject(run.project)?.currentRunId !== run.runId) refuse();
+    if (!reservation) return;
     try { if (reservation()) return; }
     catch { /* The check deadline can throw before the guard returns. */ }
     refuse();
