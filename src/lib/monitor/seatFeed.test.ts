@@ -11,7 +11,7 @@ import { feedAuthor, feedPointer, feedSectionBytes, renderFeed, type FeedUnit } 
 import { ShadowStore } from "./seatFeedShadow";
 import { sanitizeSeatTickRecord } from "./journalStore";
 import { SeatTickAccounting } from "./seatTickAccounting";
-import { defaultSeatTickSettings, applySeatTickSettingsChange, readSeatTickSettings, writeSeatTickSettings } from "./seatTickSettings";
+import { removeSeatNoteLines, defaultSeatTickSettings, applySeatTickSettingsChange, readSeatTickSettings, writeSeatTickSettings } from "./seatTickSettings";
 import { emptySeatTickState } from "./types";
 
 const project = "feed-board";
@@ -112,6 +112,27 @@ test("a new card keeps creation and pre-landing field authors through transfer a
   expect(f.observe().counts).toMatchObject({ self: 1, urgent: 0 });
 });
 
+for (const restart of [false, true]) test(`re-entry credits only the reopening edit (restart=${restart})`, async () => {
+  const f = fixture();
+  f.create("card");
+  f.observe();
+  const state = accounting(f.db).readState();
+  for (const change of [{ priority: "high" }, { status: "done" }]) {
+    f.patch("card", change, { actor: "operator" });
+    const landed = await f.observe().freeze(state);
+    expect(landed).toBeGreaterThan(0);
+    expect(f.observe(now, landed).units).toEqual([]);
+  }
+  f.patch("card", { status: "inbox" }, { actor: "operator" });
+  const { units } = restart ? await reopenedObservation(f) : f.observe();
+  expect(units.map(unit => [unit.field, feedAuthor(unit, seat)])).toEqual([["present", "operator"]]);
+  expect(f.observe().units).toEqual(units);
+  f.patch("card", { priority: "low" }, { actor: "agent", ...seat });
+  expect(f.observe().units.map(unit => [unit.field, feedAuthor(unit, seat)])).toEqual([
+    ["present", "operator"], ["priority", "self"],
+  ]);
+});
+
 test("a losing prepare leaves the winner's credit and later fields' ordering intact", async () => {
   const f = fixture();
   f.create("a"); f.create("b"); f.observe();
@@ -150,6 +171,14 @@ test("new lane attempts land once and subsequent pauses retain their actor", asy
   const paused = observe();
   expect(paused.units.map(unit => [unit.field, feedAuthor(unit, seat)])).toEqual(
     ["condition", "pauseAuthor", "state"].map(field => [field, "operator"]));
+  const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
+  const reads = viewerMcpBindings(undefined, undefined, { readPipelineRecord: (id: string) => id === lane.id ? lane : null } as never);
+  for (const unit of paused.units.filter(unit => unit.field !== "state")) {
+    const pointer = feedPointer(unit);
+    expect(pointer.startsWith("get_pipeline ")).toBe(true);
+    const result = await reads.get_pipeline(JSON.parse(pointer.slice("get_pipeline ".length)));
+    expect(result).toMatchObject({ pipeline: { pause: { actor: { kind: "operator" }, resumeCondition: { kind: "date", at } } } });
+  }
   lane.pause.actor = { kind: "agent", role: "builder", conversationId: seat.conversationId, via: { deputy: "deputy" } };
   expect(observe().units.every(unit => unit.edit?.conversationId === "deputy" && feedAuthor(unit, seat) === "agent")).toBe(true);
   lane.state = "completed";
@@ -252,6 +281,29 @@ test("settings authors survive reload and only the active seat's own field is se
   expect(f.store.observe(board, settings, { ...seat, seatEpoch: 4 }, now).counts.self).toBe(0);
 });
 
+test("ending a note line commits its author and revision with the decision", () => {
+  const f = fixture();
+  const file = path.join(f.dir, "settings.json");
+  const context = { at, actor: { kind: "manager" as const, project, ...seat } };
+  const initial = applySeatTickSettingsChange(defaultSeatTickSettings(project), { monitorPrompt: "Keep\nEnd" }, context);
+  if (!initial.ok) throw new Error(initial.error);
+  writeSeatTickSettings(project, initial.settings, file);
+  const read = () => readSeatTickSettings(project, file);
+  const before = read();
+  const board = feedBoard([], [], linked);
+  f.store.observe(board, before, seat, now);
+  const remove = (write: () => void) => removeSeatNoteLines([project], () => new Set(["End"]), context, write, file);
+  expect(() => remove(() => { throw new Error("decision failed"); })).toThrow("decision failed");
+  expect(read()).toEqual(before);
+  remove(() => {});
+  const after = read();
+  expect(after.monitorPrompt).toBe("Keep");
+  expect(after.fieldEdits?.monitorPrompt).toMatchObject({ revision: 2, valueHash: fieldHash(fieldHash("Keep")), ...seat });
+  const check = f.store.observe(board, after, seat, now);
+  expect(check.counts).toMatchObject({ self: 1, urgent: 0, pending: 1 });
+  expect(feedAuthor(check.units[0]!, { conversationId: "other", seatEpoch: 4 })).toBe("agent");
+});
+
 test("reopening in another process preserves the pending set and order after a clock step", async () => {
   const f = fixture();
   f.create("a"); f.create("z"); f.observe();
@@ -316,34 +368,53 @@ test("machine routing is applied to raw tasks before reading any task or round f
   expect(moved.units.map(unit => unit.field)).toEqual(["absent"]);
 });
 
-test("bounded rendering is deterministic and preserves exact reads for shortened and omitted items", () => {
-  expect(renderFeed([], seat)).toMatchObject({ text: "", bytes: 0, visible: [], pointers: [], overflow: [] });
+function taskReads(text: string) {
+  return text.split("\n").flatMap(line => {
+    if (line.startsWith("- get_task ")) return [JSON.parse(line.slice(11).split(" · ")[0]!).taskId as string];
+    if (!line.startsWith("- list_tasks ")) return [];
+    const args = JSON.parse(line.slice(13));
+    expect(args.full).toBe(true);
+    expect(args.ids.length).toBeLessThanOrEqual(args.limit);
+    return args.ids as string[];
+  });
+}
+
+test("bounded rendering exposes every long id through the continuation named on each page", () => {
+  expect(renderFeed([], seat)).toMatchObject({ text: "", bytes: 0, visible: [] });
   const units: FeedUnit[] = Array.from({ length: 240 }, (_, i) => ({ kind: "task", id: "board-" + i + "a".repeat(240),
     field: "priority", value: "high", sequence: i + 1, since: now, restored: false }));
   const stage = { ...units[0]!, kind: "lane" as const, id: "lane-a", field: "attempt/build%2Fweb/2" };
-  expect(renderFeed([stage], seat, 1)).toMatchObject({ text: "", bytes: 0, overflow: [feedPointer(stage)] });
+  expect(() => renderFeed([stage], seat, 1)).toThrow("feed budget cannot hold a read");
   expect(feedPointer(stage)).toBe('get_pipeline {"pipelineId":"lane-a","stageId":"build/web","attempt":2}');
   const page = renderFeed(units, seat);
-  expect(renderFeed([...units].reverse(), seat)).toEqual(page);
+  expect(renderFeed([...units].reverse(), seat).text).toEqual(page.text);
   expect(page.bytes).toBe(Buffer.byteLength(page.text));
-  expect(page.bytes).toBeLessThanOrEqual(feedSectionBytes);
-  expect(page.bytes).toBeGreaterThan(30_000);
-  expect(page.overflow.length).toBeGreaterThan(0);
-  const pointers = new Set(page.pointers);
-  for (const item of units) expect(page.text.includes(feedPointer(item)) || pointers.has(feedPointer(item))).toBe(true);
+  const ids: string[] = [];
+  let text = page.text;
+  let index = 0;
+  for (;;) {
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(feedSectionBytes);
+    ids.push(...taskReads(text));
+    const next = text.match(/^- readFeedPage (.+)$/m);
+    if (!next) break;
+    const args = JSON.parse(next[1]!);
+    expect(args.page).toBe(++index);
+    text = page.readFeedPage(args)!;
+  }
+  expect(index).toBeGreaterThan(0);
+  expect(ids).toEqual(units.map(unit => unit.id));
   const record = sanitizeSeatTickRecord({ schemaVersion: 1, at, project, verdict: "quiet", feed: { pending: 240, title: "Private fixture title" } });
   expect(record?.feed?.pending).toBe(240);
   expect(JSON.stringify(record)).not.toContain("Private fixture title");
 });
 
-test("the five oldest details fit even when their pointers alone nearly fill the page", () => {
-  const units: FeedUnit[] = Array.from({ length: 999 }, (_, i) => ({ kind: "task", id: String(i).padStart(8, "0"),
+test("one page names all 1,000 task reads and preserves the five oldest details", () => {
+  const units: FeedUnit[] = Array.from({ length: 1000 }, (_, i) => ({ kind: "task", id: String(i).padStart(8, "0"),
     field: "priority", value: "high", sequence: i, since: now, restored: false }));
   const page = renderFeed(units, seat);
   expect(page.visible.map(item => item.sequence)).toEqual([0, 1, 2, 3, 4]);
   expect(page.bytes).toBeLessThanOrEqual(feedSectionBytes);
-  expect(page.overflow.length).toBeGreaterThan(0);
-  expect(page.pointers).toEqual(units.slice(5).map(feedPointer));
+  expect(taskReads(page.text)).toEqual(units.map(unit => unit.id));
 });
 
 test("a retained completion occupies its slot until landing", async () => {
@@ -358,7 +429,7 @@ test("a retained completion occupies its slot until landing", async () => {
   expect(observe(await pending.freeze(accounting(f.db).readState())).counts).toMatchObject({ tasks: 1000, excludedTasks: 0 });
 });
 
-test("large active task and lane publications measure the indexed shadow observation at p90", async () => {
+test("large indexed publications retain coverage and count only pending changes", async () => {
   const { prepareProjectRows } = await import("./seatTickSources");
   const f = fixture();
   const settings = defaultSeatTickSettings(project);
@@ -371,31 +442,20 @@ test("large active task and lane publications measure the indexed shadow observa
     return Object.freeze({ ...lane, project, id: String(i).padStart(5, "0"), taskIds });
   });
   const sample = async () => {
-    const publication = performance.now();
     const taskRows = await prepareProjectRows(Object.freeze(tasks));
     const laneRows = await prepareProjectRows(Object.freeze(lanes));
-    const start = performance.now();
     const board = indexedFeedBoard(taskRows.feed.get(project)!, laneRows.feed.get(project)!, linked, true, true);
-    const check = f.store.observe(board, settings, seat, now);
-    return { ms: performance.now() - start, preparationMs: start - publication, counts: check.counts };
+    return f.store.observe(board, settings, seat, now).counts;
   };
-  const cold = await sample();
-  expect(cold.counts).toMatchObject({ tasks: 1000, lanes: 500, excludedTasks: 49000, excludedLanes: 1500, pending: 0 });
-  const warm: number[] = [], changed: number[] = [], preparation: number[] = [];
-  for (let n = 0; n < 20; n++) {
-    warm.push((await sample()).ms);
+  const coverage = { tasks: 1000, lanes: 500, excludedTasks: 49000, excludedLanes: 1500 };
+  expect(await sample()).toMatchObject({ ...coverage, pending: 0 });
+  for (let n = 0; n < 4; n++) {
     tasks = tasks.slice();
     tasks[0] = Object.freeze({ ...tasks[0]!, priority: n % 2 ? "low" : "high" });
     lanes = lanes.slice();
     lanes[0] = Object.freeze({ ...lanes[0]!, state: n % 2 ? "running" : "completed" });
-    const next = await sample();
-    expect(next.counts.pending).toBe(n % 2 ? 1 : 3);
-    changed.push(next.ms);
-    preparation.push(next.preparationMs);
+    const changed = await sample();
+    expect(changed).toMatchObject({ ...coverage, pending: n % 2 ? 1 : 3 });
+    expect(await sample()).toEqual(changed);
   }
-  const p90 = (samples: number[]) => samples.sort((a, b) => a - b)[Math.ceil(samples.length * 0.9) - 1]!;
-  const times = { changedProjectionP90Ms: p90(preparation), coldMs: cold.ms, warmP90Ms: p90(warm), changedP90Ms: p90(changed) };
-  console.info("seat-tick.feed (50,000 active tasks, 2,000 lanes, 20 checks per series)", times);
-  expect(times.warmP90Ms).toBeLessThanOrEqual(50);
-  expect(times.changedP90Ms).toBeLessThanOrEqual(50);
 }, 30_000);

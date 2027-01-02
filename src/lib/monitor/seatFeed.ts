@@ -94,7 +94,15 @@ export function feedDiff(base: FeedEntity | null, current: FeedEntity | null, pr
       add(field, value, false, edit?.valueHash === fieldHash(value) ? edit : undefined);
     }
   } else {
+    const reopened = current.kind === "task" && base.values.status === "done" && current.values.status !== "done";
+    if (reopened) {
+      const status = current.edits?.status;
+      const valid = status && status.revision > (base.edits?.status?.revision ?? 0)
+        && status.valueHash === fieldHash(current.values.status!);
+      add("present", true, false, valid ? { ...status, valueHash: fieldHash(true) } : undefined);
+    }
     for (const field of Object.keys(current.values).sort(compareKeys)) {
+      if (reopened && field === "status") continue;
       const value = current.values[field]!;
       const entry = current.edits?.[field];
       const prior = base.edits?.[field];
@@ -119,6 +127,7 @@ export function feedPointer(unit: FeedUnit) {
   if (unit.kind === "settings") return `seat_tick_settings ${JSON.stringify({ project: unit.id, verbose: true })}`;
   const parts = unit.field.startsWith("attempt/") ? unit.field.split("/") : undefined;
   return `get_pipeline ${JSON.stringify({ pipelineId: unit.id,
+    ...(unit.field === "pauseAuthor" || unit.field === "condition" ? { full: true } : {}),
     ...(parts ? { stageId: decodeURIComponent(parts[1]!), attempt: Number(parts[2]) } : {}) })}`;
 }
 
@@ -126,13 +135,11 @@ export function orderUnits(units: FeedUnit[]) {
   return units.sort((a, b) => a.sequence - b.sequence || compareKeys(feedKey(a), feedKey(b)) || compareKeys(a.field, b.field));
 }
 
-/** The delivery adapter consumes only the visible units of a page. Omitted
- * details retain their exact read in the pointer list, including overflow. */
+/** The shadow owns its continuation reads. A later delivery adapter can
+ * expose them without crediting a pointer as a displayed change. */
 export function renderFeed(units: readonly FeedUnit[], seat: FeedSeat, budget = feedSectionBytes, title?: (id: string) => string | undefined) {
   const ordered = orderUnits([...units]);
   const visible: { sequence: number; lineHash: string }[] = [];
-  const pointers: string[] = [];
-  const overflow: string[] = [];
   const heading = "\nChanges since your last wake\n";
   let text = units.length && Buffer.byteLength(heading) <= budget ? heading : "";
   let bytes = Buffer.byteLength(text);
@@ -143,11 +150,21 @@ export function renderFeed(units: readonly FeedUnit[], seat: FeedSeat, budget = 
   const urgent = (unit: FeedUnit) => ["operator", "unknown", "linked"].includes(feedAuthor(unit, seat));
   const rows = [...first, ...rest.filter(urgent), ...rest.filter(unit => !urgent(unit))].map(unit => {
     const pointer = feedPointer(unit);
-    return { unit, pointer, short: "- " + pointer + "\n" };
+    return { unit, pointer, size: Buffer.byteLength("- " + pointer + "\n") };
   });
-  let reserved = rows.reduce((total, row) => total + Buffer.byteLength(row.short), 0);
-  for (const { unit, pointer, short } of rows) {
-    reserved -= Buffer.byteLength(short);
+  const omitted = ordered.filter(unit => feedAuthor(unit, seat) === "self");
+  const selfLine = self ? `(${self} changes you made.)\n` : "";
+  // Reserve one read per unit until the details are chosen. Grouping
+  // afterward can recover space even when the individual reads cannot fit.
+  let reserved = Buffer.byteLength(selfLine) + rows.reduce((total, row) => total + row.size, 0)
+    + omitted.reduce((total, unit) => total + Buffer.byteLength(feedPointer(unit)) + 3, 0);
+  const continuation = (page: number) => `- readFeedPage ${JSON.stringify({ page })}\n`;
+  const linkBytes = Buffer.byteLength(continuation(units.length + 1));
+  for (const { unit, pointer, size: short } of rows) {
+    if (!first.includes(unit) && bytes + reserved > budget) {
+      omitted.push(unit);
+      continue;
+    }
     const author = feedAuthor(unit, seat);
     const name = unit.kind === "task" ? title?.(unit.id) : undefined;
     const caption = name ? " " + feedText(name.split("\n", 1)[0]!, 80) : "";
@@ -157,19 +174,52 @@ export function renderFeed(units: readonly FeedUnit[], seat: FeedSeat, budget = 
       : unit.field === "hold" ? unit.value === null ? "cleared" : "changed" : JSON.stringify(unit.value);
     const line = `- ${pointer}${caption} · ${unit.field} ${unit.restored ? "edited and restored" : value} (${label})\n`;
     const size = Buffer.byteLength(line);
-    if (bytes + size + reserved <= budget || first.includes(unit) && bytes + size <= budget) {
+    if (bytes + size + reserved - short <= budget || first.includes(unit) && bytes + size + linkBytes <= budget) {
+      reserved -= short;
       text += line;
       bytes += size;
       visible.push({ sequence: unit.sequence, lineHash: createHash("sha256").update(line).digest("hex") });
     } else {
-      pointers.push(pointer);
-      if (bytes + Buffer.byteLength(short) <= budget) { text += short; bytes += Buffer.byteLength(short); }
-      else overflow.push(pointer);
+      omitted.push(unit);
     }
   }
-  if (self) {
-    const line = `(${self} changes you made.)\n`;
-    if (bytes + Buffer.byteLength(line) <= budget) { text += line; bytes += Buffer.byteLength(line); }
+  const lines: string[] = [];
+  // A full board read includes all fields and attempts for the selected ids.
+  // Keep the argument lists small enough for a single list page.
+  for (const kind of ["settings", "task", "lane"] as const) {
+    const group = omitted.filter(unit => unit.kind === kind);
+    const ids = [...new Set(group.map(unit => unit.id))];
+    if (kind === "settings" || group.length === 1) {
+      for (const unit of group) lines.push("- " + feedPointer(unit) + "\n");
+    } else {
+      const tool = kind === "task" ? "list_tasks" : "list_pipelines";
+      for (let i = 0; i < ids.length;) {
+        const batch = ids.slice(i, i + 50);
+        const line = () => `- ${tool} ${JSON.stringify({ ids: batch, full: true, limit: 50 })}\n`;
+        while (batch.length > 1 && Buffer.byteLength(line()) + linkBytes > budget) batch.pop();
+        lines.push(line());
+        i += batch.length;
+      }
+    }
   }
-  return { text, bytes, self, visible, pointers, overflow };
+  if (self) lines.push(selfLine);
+  const pages: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const size = Buffer.byteLength(line);
+    const next = continuation(pages.length + 1);
+    if (bytes + size + (i + 1 < lines.length ? Buffer.byteLength(next) : 0) > budget) {
+      if (bytes + Buffer.byteLength(next) > budget || size > budget) throw new RangeError("feed budget cannot hold a read");
+      pages.push(text + next);
+      text = "";
+      bytes = 0;
+    }
+    text += line;
+    bytes += size;
+  }
+  pages.push(text);
+  const readFeedPage = ({ page }: { page: number }) => pages[page];
+  text = pages[0]!;
+  return { text, bytes: Buffer.byteLength(text), self, visible, readFeedPage };
 }

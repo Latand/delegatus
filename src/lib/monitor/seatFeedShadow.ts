@@ -22,7 +22,7 @@ export type FeedCounts = {
   wouldWake?: "urgent" | "routine" | "backlog";
   pendingRows: number; pending: number; bytes: number; self: number; urgent: number; unknown: number;
 };
-export type ShadowObservation = { counts: FeedCounts; units: FeedUnit[]; forecast(lastWake: number, interval: number): Promise<FeedCounts["wouldWake"]>; freeze(reservation: SeatTickProjectState): Promise<number | undefined> };
+export type ShadowObservation = { page: ReturnType<typeof renderFeed>; counts: FeedCounts; units: FeedUnit[]; forecast(lastWake: number, interval: number): Promise<FeedCounts["wouldWake"]>; freeze(reservation: SeatTickProjectState): Promise<number | undefined> };
 const collection = "seat-feed";
 const stores = new Map<string, { identity: string; store: ShadowStore }>();
 
@@ -166,7 +166,20 @@ export class ShadowStore {
       const current = entities.get(id) ?? null;
       const credited = credit?.has(id);
       if (!row || credited || row.current !== current && JSON.stringify(row.current) !== JSON.stringify(current)) {
-        const base = !version ? current : credited ? covered.has(id) ? credit!.get(id)! : null : row?.base ?? null;
+        let base = !version ? current : credited ? credit!.get(id)! : row?.base ?? null;
+        // A landed completion frees its coverage slot. Keep its comparison
+        // point outside the active range and look it up only on re-entry.
+        const doneKey = root + "done/" + id;
+        if (credited && base?.kind === "task" && base.values.status === "done" && !current) {
+          records.push({ key: doneKey, kind: "entity", base, current: null, units: [] });
+          base = null;
+        } else if (!row && current?.kind === "task" && version && !credited) {
+          const done = this.rows.get(doneKey);
+          if (done?.kind === "entity") {
+            if (done.base?.createdAt === current.createdAt) base = done.base;
+            deletes.push(doneKey);
+          }
+        }
         if (!base && !current) {
           if (row) deletes.push(row.key);
           continue;
@@ -228,7 +241,7 @@ export class ShadowStore {
         }), { waitMs: 50, signal: seatTickWorkSignal() });
       } catch { return undefined; }
     };
-    return { counts, units, forecast, freeze: async reservation => {
+    return { page, counts, units, forecast, freeze: async reservation => {
       const revision = reservation.accounting?.revision;
       if (!changes.length || revision === undefined) return undefined;
       try {

@@ -1072,7 +1072,9 @@ export function removeSeatNoteLines<R>(projects: readonly string[], lines: (proj
       const ended = lines(project, note);
       if (!current || !ended.size) continue;
       const kept = note.filter(line => !ended.has(line)).join("\n");
-      next[project] = { ...current, monitorPrompt: kept.trim() ? kept : null, updatedAt: context.at, setBy: context.actor };
+      next[project] = recordSettingEdits(current, {
+        ...current, monitorPrompt: kept.trim() ? kept : null, updatedAt: context.at, setBy: context.actor,
+      }, context.actor, context.at);
     }
     return { next: { ...file, projects: next }, result: undefined };
   }, db => { written = alongside(db); });
