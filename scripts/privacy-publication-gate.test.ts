@@ -5191,15 +5191,16 @@ describe("mergeBoundaryReview", () => {
     const pair = `${approved.name} <${approved.email}>`;
     const different = `${other.name} <${other.email}>`;
     const record = async (author: string, committer: string, options: {
-      parent?: string; message?: string; malformed?: boolean; encoding?: string; stray?: string;
+      parent?: string; message?: string; malformed?: boolean; encoding?: string; stray?: string; decoy?: string;
     } = {}) => {
-      const { parent = base, message = "Fixture", malformed, encoding, stray } = options;
+      const { parent = base, message = "Fixture", malformed, encoding, stray, decoy } = options;
       const body = `tree ${tree}\n` + (parent ? `parent ${parent}\n` : "")
         + `author ${author} 1 +0000\n` + (stray ? `${stray}\n` : "") + `committer ${committer} 1 +0000\n`
-        + (encoding ? `encoding ${encoding}\n` : "") + `\n${message}\n`;
+        + (decoy ? `${decoy}\n` : "") + (encoding ? `encoding ${encoding}\n` : "") + `\n${message}\n`;
       const object = await runPrivacyTestProcess({
         cmd: ["git", "hash-object", "-t", "commit", "-w", "--stdin", ...(malformed ? ["--literally"] : [])], cwd: repo,
-        stdin: Buffer.from(body), stdout: "pipe", stderr: "pipe",
+        // One character is one byte, so a case can record bytes outside UTF-8.
+        stdin: Buffer.from(body, "latin1"), stdout: "pipe", stderr: "pipe",
       });
       expect(object.exitCode).toBe(0);
       return object.stdout.toString().trim();
@@ -5233,6 +5234,52 @@ describe("mergeBoundaryReview", () => {
       const result = await scan(repo, 2, { finding: "inspection_error" });
       expect(result).toContain("commit_message: framed messages unreadable\n");
       expect(result).toContain("merge_boundary: range unreadable\n");
+    }
+  }, 15000);
+
+  // Each decoy reads as its own encoding line once a carriage return ends a
+  // line or the high bit is dropped. Git sees one header or one continuation.
+  const encodingDecoys = [
+    ["a carriage return", (encoding: string) => `note \rencoding ${encoding}`],
+    ["byte 0x8a", (encoding: string) => `note \x8aencoding ${encoding}`],
+    ["byte 0x8d", (encoding: string) => `note \x8dencoding ${encoding}`],
+    ["a high bit in the key", (encoding: string) => `\xe5ncoding ${encoding}`],
+    ["a carriage return in a signature", (encoding: string) => `gpgsig fixture\n \rencoding ${encoding}\n end`],
+    ["byte 0x8a in a signature", (encoding: string) => `gpgsig fixture\n \x8aencoding ${encoding}\n end`],
+  ] as const;
+
+  test.each(encodingDecoys)("%s cannot hide a declared legacy encoding", async (_label, decoy) => {
+    const { repo, base, pair, record, scan } = await rawPairFixture();
+    const mailbox = `<${["noreply", "example.invalid"].join("@")}>`;
+    const quiet = `Fixture Tool ${mailbox}`;
+    const protectedName = "J\xf6rg Nebelf\xfcrst";
+    const hiddenIdentity = `${protectedName} ${mailbox}`;
+    const verdict = async (author: string, committer: string, count: number, options: Parameters<typeof record>[2]) => {
+      const tip = await record(author, committer, options);
+      await runGit(repo, ["update-ref", "HEAD", tip]);
+      for (const [flags, landedBase] of [[[], undefined], [["--added-lines"], undefined], [[], base]] as const) {
+        const output = await scan(repo, count, { extra: [protectedName], finding: "inspection_error", flags: [...flags], landedBase });
+        if (count) expect(output).toContain("commit_message: framed messages unreadable\n");
+      }
+    };
+    const hidden = { decoy: decoy("UTF-8"), encoding: "ISO-8859-1" };
+    await verdict(hiddenIdentity, quiet, 2, hidden);
+    // The case is live: Git applies the encoding behind the decoy.
+    expect(await identityField(repo, "%an")).toBe(protectedName);
+    await verdict(quiet, hiddenIdentity, 2, hidden);
+    expect(await identityField(repo, "%cn")).toBe(protectedName);
+    await verdict(pair, pair, 2, hidden);
+    await verdict(pair, pair, 0, { decoy: decoy("UTF-8"), encoding: "UTF-8" });
+    // The gate refused a decoy naming a legacy encoding before; it still does.
+    await verdict(pair, pair, 2, { decoy: decoy("ISO-8859-1"), encoding: "UTF-8" });
+  }, 30000);
+
+  test("an encoding name is compared by its exact bytes", async () => {
+    const { repo, base, pair, record, scan } = await rawPairFixture();
+    // The C library ignores a carriage return in a name; byte 0xd5 is U with its high bit set.
+    for (const encoding of ["\rISO-8859-1", "UTF-8\r", "UTF-8\x8aISO-8859-1", "\xd5TF-8", " ISO-8859-1"]) {
+      await runGit(repo, ["update-ref", "HEAD", await record(pair, pair, { encoding })]);
+      for (const landedBase of [undefined, base]) await scan(repo, 2, { finding: "inspection_error", landedBase });
     }
   }, 15000);
 

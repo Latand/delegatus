@@ -2857,8 +2857,11 @@ function branchCommits(repository: string, base: string): BranchCommits {
     // git log transcodes declared legacy encodings. Raw object bytes must
     // never silently replace their characters and hide a known value.
     const headers = body.subarray(0, messageStart + 1);
-    const encoding = /^encoding (.+)$/m.exec(headers.toString("ascii"))?.[1];
-    if (encoding && !/^utf-?8$/i.test(encoding)) return "framed messages unreadable";
+    // Git ends a header line only at a newline byte, so the first expression
+    // reads the encoding Git applies. The second also ends lines at a carriage
+    // return and drops high bits. A decoy can satisfy it, so it only adds refusals.
+    const encodings = [/\nencoding ([^\n]*)/.exec(headers.toString("latin1")), /^encoding (.+)$/m.exec(headers.toString("ascii"))];
+    if (encodings.some(match => match?.[1] && !/^utf-?8$/i.test(match[1]))) return "framed messages unreadable";
     // git log --format=%B appended a newline; preserve that inspection input.
     records.push({ commit, headers, message: body.subarray(messageStart + 2).toString("utf8") + "\n" });
     cursor += size + 1;
