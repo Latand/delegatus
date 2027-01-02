@@ -1893,9 +1893,6 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
 
 /* ── The report ledger (docs/design/orchestrator-reports.md §5.1) ─────────── */
 
-/** Names the digest's format. A stored fingerprint of another one is a new baseline. */
-export const DIGEST_FINGERPRINT_PREFIX = "digest-v2:";
-
 /** The board half of a change fingerprint: what the digest compares. */
 function boardFingerprint(fingerprint: string): string {
   return fingerprint.split(".")[0] ?? fingerprint;
@@ -1985,9 +1982,9 @@ function reportLedger(input: SeatTickCheckInput, state: SeatTickProjectState): S
   // Without a prior board observation, establish a baseline. Signal-only
   // wakes cannot turn an unknown baseline into evidence of board movement.
   const observed = digestFingerprint(input);
-  // Old ledger rows compared board hashes of another format. Establish a
+  // Old ledger rows compared timestamp-sensitive board hashes. Establish a
   // material baseline on upgrade without inventing an unreported change.
-  const upgrading = !!input.digestFingerprint && !state.checkFingerprint?.startsWith(DIGEST_FINGERPRINT_PREFIX);
+  const upgrading = !!input.digestFingerprint && !state.checkFingerprint?.startsWith("digest-v1:");
   const priorParts = state.checkFingerprint ? splitFingerprint(state.checkFingerprint) : null;
   const observedParts = splitFingerprint(observed);
   // A gated or failed read is not an empty PR set. Carry forward the last

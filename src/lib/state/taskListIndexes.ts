@@ -12,22 +12,38 @@ const { project, status, time, id } = taskListFields;
 export const taskListIndex = { installation: "state_rows_task_list_v1", project: "state_rows_task_list_project_v1", facts: "state_rows_task_facts_v1" };
 
 /** What a seat check asks of a task it does not load (`./taskFacts.ts`). The
- * marker is the text after a line-leading `monitor-ref:`, cut to one short
- * read; a round counts while its stored text still names a delivery that is
- * neither sent nor acknowledged, which is a superset for the reader to judge. */
+ * marker is the text after the first line-leading `monitor-ref:`, cut to one
+ * short read; with the count of mentions it tells the reader whether that text
+ * settles the card's ref or the parser has to see the whole card. `assigned`
+ * matches keys of the flat assignment rows: a quote inside a stored string is
+ * escaped, so no text can spell one. A round counts while its stored text
+ * names a delivery that is neither sent nor acknowledged, which is a superset
+ * for the reader to judge. */
+export const MARKER_WINDOW = 80;
 const markerAfter = (field: string) => {
   const text = `(char(10)||coalesce(json_extract(value_json,'$.${field}'),''))`;
-  return `CASE WHEN instr(${text},char(10)||'monitor-ref:')>0 THEN substr(${text},instr(${text},char(10)||'monitor-ref:')+13,80) END`;
+  return `CASE WHEN instr(${text},char(10)||'monitor-ref:')>0 THEN substr(${text},instr(${text},char(10)||'monitor-ref:')+13,${MARKER_WINDOW}) END`;
 };
-const rounds = "coalesce(json_extract(value_json,'$.prototypeReviews'),'')";
+const names = (field: string, states: readonly string[]) =>
+  `(${states.map(state => `instr(coalesce(json_extract(value_json,'$.${field}'),''),'"state":"${state}"')>0`).join(" OR ")})`;
+// The provenance a stored task keeps (`isTaskStatusBy`), then its creation.
+const statusAt = `CASE WHEN json_type(value_json,'$.statusBy.at')='text'
+  AND (json_type(value_json,'$.statusBy.from')='null' OR json_extract(value_json,'$.statusBy.from') IN ('inbox','assigned','blocked','done'))
+  AND (json_extract(value_json,'$.statusBy.actor.kind')='operator'
+    OR (json_extract(value_json,'$.statusBy.actor.kind')='agent' AND json_type(value_json,'$.statusBy.actor.conversationId') IN ('null','text')))
+  THEN json_extract(value_json,'$.statusBy.at') END`;
 const taskFactFields = {
   project,
   status,
   updated_at: time,
+  waiting_since: `coalesce(${statusAt},json_extract(value_json,'$.createdAt'),${time})`,
   shown: "(coalesce(json_extract(value_json,'$.board'),'')<>'hidden' AND coalesce(json_type(value_json,'$.groupHidden'),'null')='null')",
-  decision: "(coalesce(json_extract(value_json,'$.chosen'),'')||'|'||coalesce(json_extract(value_json,'$.hold'),''))",
+  chosen: "coalesce(json_type(value_json,'$.chosen')='true',0)",
+  assigned: names("assignments", ["delivered", "spawning", "handoff", "linked"]),
+  hold: "CASE WHEN json_type(value_json,'$.hold')='object' THEN json_extract(value_json,'$.hold') END",
   marker: `coalesce(${markerAfter("text")},${markerAfter("details")})`,
-  unsettled: `(${["failed", "uncertain", "no-orchestrator", "pending"].map(state => `instr(${rounds},'"state":"${state}"')>0`).join(" OR ")})`,
+  mentions: "((length(value_json)-length(replace(value_json,'monitor-ref:','')))/12)",
+  unsettled: names("prototypeReviews", ["failed", "uncertain", "no-orchestrator", "pending"]),
 };
 /** SQLite answers from the index alone only when it holds every term of the
  * query, the filter included: hence the collection and the validity columns,

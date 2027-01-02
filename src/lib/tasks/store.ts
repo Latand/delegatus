@@ -38,7 +38,8 @@ import {
   type LegacyImportOutcome,
   type LegacyReconcileSummary,
 } from "@/lib/state/legacyImport";
-import { readTaskFacts, type TaskFact, type TaskFacts } from "@/lib/state/taskFacts";
+import { readTaskFacts, type TaskFact, type TaskFactsRevision } from "@/lib/state/taskFacts";
+import { TaskFactsIndex } from "./closedTasks";
 import { readStateCollectionRevision, readStateImport, sharedStateReadonlyDatabase, SqliteStateCollection, StateSnapshotChangedError, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
 
 import { TASK_SYNC_GROUPS } from "./types";
@@ -831,60 +832,38 @@ function openTasksFromRows(rows: readonly TaskStateRow[]): readonly BoardTask[] 
   return tasks;
 }
 
-/** The closed tasks as facts from an index, for a reader of the open list to
- * find the few it must load by id. */
-export interface ClosedTasks {
-  /** A project's closed tasks, aliases applied, in no particular order. */
-  inProject(project: string): readonly TaskFact[];
-  /** Closed tasks of any project with a prototype round that may owe a delivery. */
-  readonly unsettledRounds: readonly TaskFact[];
-  /** Stored order of a task, open or closed. */
-  order(id: string): number;
-}
-
 // One store is live at a time; the slot is replaced with its next revision.
 const taskFactsOwner = globalThis as typeof globalThis & { __delegatusTaskFactsV1?: {
-  filename: string; aliases: string; facts: TaskFacts; closed: ClosedTasks } };
+  filename: string; aliases: string; revision: TaskFactsRevision; index: TaskFactsIndex } };
 
-export function loadClosedTasks(filePath = TASKS_FILE): ClosedTasks {
+/** Every stored task as facts from an index, for a reader of the open list to
+ * ask about closed ones. A write costs the tasks it changed, and an unchanged
+ * store answers with the same object. */
+export function loadTaskFacts(filePath = TASKS_FILE): TaskFactsIndex {
   const collection = taskCollection(filePath, "read");
-  if (!collection) return closedTasksOf(legacyTaskList(filePath));
+  if (!collection) return taskFactsOf(legacyTaskList(filePath));
   const aliasSnapshot = projectAliasSnapshot();
   const aliases = JSON.stringify(aliasSnapshot.aliases);
   const held = taskFactsOwner.__delegatusTaskFactsV1;
-  const prior = held?.filename === collection.filename ? held : undefined;
-  const facts = readTaskFacts(collection.filename, prior?.facts);
-  if (prior && prior.facts === facts && prior.aliases === aliases) return prior.closed;
-  const closed = indexClosedTasks(facts.rows, projectAliasResolver(aliasSnapshot));
-  taskFactsOwner.__delegatusTaskFactsV1 = { filename: collection.filename, aliases, facts, closed };
-  return closed;
+  const prior = held?.filename === collection.filename && held.aliases === aliases ? held : undefined;
+  const { whole, changed, ...revision } = readTaskFacts(collection.filename, prior?.revision);
+  if (prior && !whole && prior.revision.revision === revision.revision) return prior.index;
+  const index = prior && !whole ? prior.index.with(changed) : TaskFactsIndex.of([...changed.values()].filter(fact => fact !== null), projectAliasResolver(aliasSnapshot));
+  taskFactsOwner.__delegatusTaskFactsV1 = { filename: collection.filename, aliases, revision, index };
+  return index;
 }
 
-function indexClosedTasks(rows: ReadonlyMap<string, TaskFact>, canonical: (project: string) => string): ClosedTasks {
-  const byProject = new Map<string, TaskFact[]>();
-  const unsettledRounds: TaskFact[] = [];
-  for (const fact of rows.values()) {
-    if (fact.status !== "done") continue;
-    const held = byProject.get(fact.project);
-    if (held) held.push(fact); else byProject.set(fact.project, [fact]);
-    if (fact.unsettledRound) unsettledRounds.push(fact);
-  }
-  const projects = new Map<string, readonly TaskFact[]>();
-  for (const [stored, facts] of byProject) {
-    const project = canonical(stored.trim());
-    projects.set(project, [...(projects.get(project) ?? []), ...facts.map(fact => fact.project === project ? fact : { ...fact, project })]);
-  }
-  return { inProject: project => projects.get(project) ?? [], unsettledRounds, order: id => rows.get(id)?.order ?? Number.MAX_SAFE_INTEGER };
-}
-
-/** The same answer for tasks already in memory: the legacy file and adapters. */
-export function closedTasksOf(tasks: readonly BoardTask[]): ClosedTasks {
-  const rounds = new Set(["failed", "uncertain", "no-orchestrator", "pending"]);
-  return indexClosedTasks(new Map(tasks.map((task, order) => [task.id, {
+/** The same answers for tasks already in memory: the legacy file and adapters. */
+export function taskFactsOf(tasks: readonly BoardTask[]): TaskFactsIndex {
+  const owes = new Set(["failed", "uncertain", "no-orchestrator", "pending"]), holds = new Set(["delivered", "spawning", "handoff", "linked"]);
+  return TaskFactsIndex.of(tasks.map((task, order): TaskFact => ({
     id: task.id, project: task.project, status: task.status, updatedAt: task.updatedAt, order,
-    shown: task.board !== "hidden" && !task.groupHidden, decision: `${task.chosen ? 1 : ""}|${task.hold ? JSON.stringify(task.hold) : ""}`, monitorRef: taskMonitorRef(task),
-    unsettledRound: (task.prototypeReviews ?? []).some(round => rounds.has(round.decision?.delivery.state ?? "") || rounds.has(round.telegramPost?.state ?? "")),
-  }] as const)), canonicalProject);
+    waitingSince: task.statusBy?.at ?? task.createdAt ?? task.updatedAt,
+    shown: task.board !== "hidden" && !task.groupHidden, chosen: task.chosen === true,
+    assigned: (task.assignments ?? []).some(assignment => holds.has(assignment.state)), ...(task.hold ? { hold: task.hold } : {}),
+    monitorRef: task.status === "done" ? taskMonitorRef(task) : null,
+    unsettledRound: (task.prototypeReviews ?? []).some(round => owes.has(round.decision?.delivery.state ?? "") || owes.has(round.telegramPost?.state ?? "")),
+  })), canonicalProject);
 }
 
 const openTaskOwner = globalThis as typeof globalThis & { __delegatusOpenRetentionTasks?: { key: string; tasks: readonly BoardTask[] } };

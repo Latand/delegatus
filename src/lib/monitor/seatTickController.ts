@@ -58,7 +58,7 @@ import { recordSeatProjectSuccessions, resolveSeatProject } from "@/lib/orchestr
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "@/lib/runtime/contracts";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { createTask, patchTask } from "@/lib/tasks/commands";
-import { loadClosedTasks, loadOpenTasksForList, loadTasksByIds, mutateTasksFile } from "@/lib/tasks/store";
+import { loadOpenTasksForList, loadTaskFacts, loadTasksByIds, mutateTasksFile } from "@/lib/tasks/store";
 import { linkedContext, runsHere } from "@/lib/links/linked";
 import type { BoardTask } from "@/lib/tasks/types";
 
@@ -501,7 +501,7 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
      between this read and a later check is simply seen by that check. */
   const open = loadOpenTasksForList(file);
   // A dismissed card is closed: only those under this card's own ref count.
-  const dismissed = card.state === "resolved" ? [] : loadClosedTasks(file).inProject(project).filter(task => task.monitorRef === card.ref);
+  const dismissed = card.state === "resolved" ? [] : loadTaskFacts(file).closedNotices(project, card.ref);
   const tasks = dismissed.length ? [...open, ...loadTasksByIds(new Set(dismissed.map(task => task.id)), file)] : open;
   // Only the read preflight shares aliases; the writer takes fresh authority.
   if (withProjectAliasSnapshot(projectAliasSnapshot(), (): boolean => seatTickCardIsCurrent(project, card, at, tasks))) return true;
