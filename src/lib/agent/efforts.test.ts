@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { clampEffortToScale, effortMeter, effortScale } from "./efforts";
+import { acceptsEffort, clampEffortToScale, effortAfterPersistent, effortMeter, effortScale, reasoningFromBody } from "./efforts";
 
 describe("effortScale", () => {
   test("claude models all share the CLI scale low through max", () => {
@@ -120,3 +120,36 @@ for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
     }
   });
 }
+
+describe("persistent mode", () => {
+  const others = ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.5", null];
+
+  test("is accepted on the model Codex lists it for and refused elsewhere by the model's name", () => {
+    expect(acceptsEffort("codex", "gpt-6.3-astra", "persistent")).toBeTrue();
+    expect(reasoningFromBody("codex", { model: "gpt-6.3-astra", effort: "persistent" })).toEqual({ effort: "persistent", fast: null });
+    for (const model of others) {
+      expect(acceptsEffort("codex", model, "persistent")).toBeFalse();
+      expect(reasoningFromBody("codex", { model, effort: "persistent" })).toMatchObject({ effort: null, error: expect.stringContaining(model ?? "the default codex model") });
+    }
+    expect(acceptsEffort("claude", "opus", "persistent")).toBeFalse();
+    expect(acceptsEffort("claude", "gpt-6.3-astra", "persistent")).toBeFalse();
+  });
+
+  test("is a mode off every ladder: no scale, meter or clamp reaches it", () => {
+    for (const model of ["gpt-6.3-astra", ...others]) {
+      expect(effortScale("codex", model)).not.toContain("persistent");
+      for (const effort of ["none", "low", "ultra", "warp", "", null]) expect(clampEffortToScale("codex", model, effort)).not.toBe("persistent");
+    }
+    expect(effortMeter("codex", "gpt-6.3-astra", "persistent")).toEqual({ level: 0, slots: 0 });
+  });
+
+  test("a move to a model or engine without it lands on an ordinary effort", () => {
+    expect(clampEffortToScale("codex", "gpt-6.3-astra", "persistent")).toBe("persistent");
+    expect(clampEffortToScale("codex", "gpt-6.2-sol", "persistent")).toBe("high");
+    expect(clampEffortToScale("claude", "opus", "persistent")).toBe("high");
+    const scale = effortScale("codex", "gpt-6.3-astra")!;
+    expect(effortAfterPersistent(scale, "xhigh")).toBe("xhigh");
+    expect(effortAfterPersistent(scale, null)).toBe("high");
+    expect(effortAfterPersistent(["medium"], "xhigh")).toBe("medium");
+  });
+});

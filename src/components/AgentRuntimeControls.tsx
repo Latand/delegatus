@@ -4,6 +4,7 @@ import { Check, Loader2 } from "lucide-react";
 import { useMemo } from "react";
 
 import { effortTierLabel } from "@/components/builderCopy";
+import { PersistentNote, PersistentOption } from "@/components/PersistentOption";
 import { Select } from "@/components/ui/Select";
 import { effortScale } from "@/lib/agent/efforts";
 import { listedModels } from "@/lib/agent/models";
@@ -38,6 +39,8 @@ export function RuntimeControlsView({
   showSpeed = true,
   withDefaults = false,
   disabled = false,
+  account,
+  project,
   onEdit,
   onApply,
 }: {
@@ -55,6 +58,9 @@ export function RuntimeControlsView({
   /** Frozen surfaces (a pipeline stage that already ran) disable the pickers;
       live windows never pass this. */
   disabled?: boolean;
+  /** The account the stage names, and its project otherwise: where persistent mode is looked up. */
+  account?: string;
+  project?: string;
   onEdit: (update: (current: RuntimeDraft) => RuntimeDraft) => void;
   onApply: () => void;
 }) {
@@ -93,6 +99,7 @@ export function RuntimeControlsView({
       >
         {withDefaults ? <option value="">{t("draft.effortDefault")}</option> : null}
         {efforts.map((effort) => <option key={effort} value={effort}>{effortTierLabel(t, effort)}</option>)}
+        <PersistentOption engine={engine} model={draft.model} effort={draft.effort} account={account} project={project} />
       </Select>
       {speedShown ? (
         <label className="inline-flex h-7 items-center gap-1 rounded-control border border-border bg-card px-1.5 text-ui font-semibold text-secondary max-md:min-h-11 max-md:px-2.5" title={t("runtimeConfig.speedTitle")}>
@@ -103,6 +110,7 @@ export function RuntimeControlsView({
         {applyBusy ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <Check className="h-3 w-3" aria-hidden />}
         {t("runtimeConfig.apply")}
       </button>
+      <PersistentNote effort={draft.effort} />
     </div>
   );
 }

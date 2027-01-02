@@ -1280,3 +1280,19 @@ test("each select's title carries the value it shows, and a trusted requester na
   expect(confirm.textContent).toContain("Support bot · Atlas");
   expect(confirm.textContent).not.toContain("repo-");
 });
+
+test("a relay target's effort picker offers persistent mode where its project's accounts have it, and a cloud target's does not", async () => {
+  accounts({ codex: [signedIn("work")] });
+  answers.relay = { relays: [relay({ targets: [
+    target({ engine: "codex", model: "gpt-6.3-astra", effort: "high", project: "atlas", answered_by: "install" }),
+  ] })], pending: [], status: [] };
+  route((url, init) => url === "/api/external-relay/relays/relay-1" && init?.method === "PATCH" ? jsonResponse({ relay: relay() })
+    : url.startsWith("/api/accounts/codex/models") ? jsonResponse({ accounts: [{ id: "work", label: "work", models: [{ slug: "gpt-6.3-astra", tiers: [], efforts: ["high", "persistent"] }] }] }) : undefined);
+  const host = await mount(<ExternalRelaySection />);
+  const row = await unfold(host.querySelector("[data-external-relay-target=bot-1]")!);
+  const select = row.querySelector<HTMLSelectElement>(`select[aria-label="Effort · Support bot"]`)!;
+  expect([...select.options].map(option => option.value)).toContain("persistent");
+  expect(harness.calls.find(call => call.url.startsWith("/api/accounts/codex/models"))!.url).toContain("project=atlas");
+  await choose(select, "persistent");
+  expect(harness.calls.filter(call => call.method === "PATCH").map(call => call.body)).toEqual([{ target: { id: "bot-1", effort: "persistent" } }]);
+});

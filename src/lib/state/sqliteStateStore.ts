@@ -212,6 +212,8 @@ export interface SqliteStateCollectionOptions<T> {
   readOnlyOpen?: boolean;
   key(record: T): string;
   decode(value: unknown): T | null;
+  /** Rewrites a row's JSON into the form older releases can read; `decode` takes it back. */
+  encodeJson?(json: string): string;
   clone(record: T): T;
   /** Controllers may cache decoded rows across turns; every mutable nested
       field in a detached controller copy must be independent of that cache. */
@@ -3842,7 +3844,7 @@ export class SqliteStateCollection<T> {
               db.query(`INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
                 VALUES (?,?,?,?,?,?) ON CONFLICT(collection,row_key) DO UPDATE SET
                 value_json=excluded.value_json,row_revision=excluded.row_revision,controller_active=excluded.controller_active`)
-                .run(this.options.collection, key, JSON.stringify(record), order, revision, this.options.controllerActive?.(record) === false ? 0 : 1);
+                .run(this.options.collection, key, this.rowJson(record), order, revision, this.options.controllerActive?.(record) === false ? 0 : 1);
               changed.set(key, "upsert");
             },
             delete: (key) => {
@@ -4120,7 +4122,7 @@ export class SqliteStateCollection<T> {
             "SELECT COALESCE(MAX(row_order),-1) AS last FROM state_rows WHERE collection=?").get(target.options.collection)!.last + 1;
           const targetPrepared = selected.map(({ record }) => {
             const key = target.options.key(record);
-            const valueJson = JSON.stringify(record);
+            const valueJson = target.rowJson(record);
             const controllerActive = target.options.controllerActive?.(record) === false ? 0 : 1;
             target.assertRowWritable(db, key);
             const held = targetRows.get(key);
@@ -4342,6 +4344,11 @@ export class SqliteStateCollection<T> {
       }
       return token;
     };
+  }
+
+  private rowJson(record: T): string {
+    const json = JSON.stringify(record);
+    return this.options.encodeJson?.(json) ?? json;
   }
 
   /** Each row's last-written collection revision, by row key. */
@@ -4820,7 +4827,7 @@ export class SqliteStateCollection<T> {
         `);
         const prepared = records.map((record) => {
           const key = this.options.key(record);
-          const valueJson = JSON.stringify(record);
+          const valueJson = this.rowJson(record);
           const controllerActive = this.options.controllerActive?.(record) === false ? 0 : 1;
           this.assertRowWritable(db, key);
           return { key, valueJson, controllerActive, row: current.get(this.options.collection, key) };
@@ -4917,7 +4924,7 @@ export class SqliteStateCollection<T> {
           : new Set([...current].filter(([, row]) => this.protectedRow(row, db)).map(([key]) => key));
         const encoded = records.map((record, index) => ({
           key: this.options.key(record),
-          valueJson: JSON.stringify(record),
+          valueJson: this.rowJson(record),
           order: index,
           controllerActive: this.options.controllerActive?.(record) === false ? 0 : 1,
         }));
@@ -4989,7 +4996,7 @@ export class SqliteStateCollection<T> {
     );
     const upserts = records.flatMap((record) => {
       const key = this.options.key(record);
-      const valueJson = JSON.stringify(record);
+      const valueJson = this.rowJson(record);
       this.assertRowWritable(db, key);
       const held = current.get(this.options.collection, key);
       return held?.value_json === valueJson ? [] : [{ key, valueJson, held, controllerActive: this.options.controllerActive?.(record) === false ? 0 : 1 }];

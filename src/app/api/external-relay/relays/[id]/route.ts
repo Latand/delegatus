@@ -1,7 +1,10 @@
 import { revokeOwnerRuns } from "@/lib/externalRelay/ownerRun";
 import { NextRequest, NextResponse } from "next/server";
 import { CODEX_CLOUD_MODEL_IDS, validateLaunchModel } from "@/lib/agent/models";
-import { effortScale } from "@/lib/agent/efforts";
+import { effortScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
+import { listCodexAccounts } from "@/lib/accounts/codex";
+import { askCliForModeOffer } from "@/lib/accounts/codexPersistent";
+import { roleModeRefusal } from "@/lib/roles/mcpMapping";
 import {
   guardRelayRoute,
   refusedHere,
@@ -21,6 +24,9 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 type Context = { params: Promise<{ id: string }> };
+/** Why this target may not hold persistent mode, in the words that name its model. */
+class ModeRefusedError extends Error {}
+
 export async function PATCH(req: NextRequest, context: Context) {
   const denied = guardRelayRoute(req);
   if (denied) return denied;
@@ -56,6 +62,7 @@ export async function PATCH(req: NextRequest, context: Context) {
     )
       return refusedHere();
     let updated: ReturnType<typeof publicRelay> | null = null;
+    await askCliForModeOffer(listCodexAccounts());
     await updateRelayStoreAsync(async store => ({
       ...store,
       relays: await Promise.all(store.relays.map(async relay => {
@@ -70,6 +77,14 @@ export async function PATCH(req: NextRequest, context: Context) {
           targets = await Promise.all(targets.map(async target => {
             if (target.id !== patch.id) return target;
             const next = { ...target, ...patch };
+            /* Persistent mode is judged when it is chosen, moved or switched on. A target that
+               has lost it since can still be disabled, edited and taken out of the mode; each
+               launch asks the account and the CLI again. */
+            if (next.effort === PERSISTENT_EFFORT && (patch.enabled === true || ["effort", "engine", "model", "project"].some((key) => key in patch))) {
+              const refusal = roleModeRefusal({ engine: next.engine as "codex", model: typeof next.model === "string" ? next.model : "", effort: next.effort },
+                typeof next.project === "string" && next.project ? next.project : null);
+              if (refusal) throw new ModeRefusedError(refusal);
+            }
             if (
               (next.engine !== null &&
                 next.engine !== "claude" &&
@@ -80,9 +95,8 @@ export async function PATCH(req: NextRequest, context: Context) {
                   (next.engine === "codex-cloud" ? !CODEX_CLOUD_MODEL_IDS.includes(next.model) : "error" in validateLaunchModel(next.engine, next.model)))) ||
               (next.effort !== null &&
                 (!next.engine ||
-                  !effortScale(next.engine === "codex-cloud" ? "codex" : next.engine, next.model)?.includes(
-                    next.effort,
-                  ))) ||
+                  (next.effort !== PERSISTENT_EFFORT &&
+                    !effortScale(next.engine === "codex-cloud" ? "codex" : next.engine, next.model)?.includes(next.effort)))) ||
               (next.project !== null &&
                 (typeof next.project !== "string" ||
                   next.project.length > 256)) ||
@@ -122,6 +136,7 @@ export async function PATCH(req: NextRequest, context: Context) {
     refreshExternalRelayPollers(id);
     return NextResponse.json({ relay: updated });
   } catch (error) {
+    if (error instanceof ModeRefusedError) return NextResponse.json({ error: "refused_here", reason: error.message }, { status: 400 });
     return relayRouteError(error);
   }
 }

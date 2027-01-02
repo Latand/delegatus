@@ -169,3 +169,30 @@ test.each([
     }
   } finally { await runtime?.close(); registry?.close(); f.close(); }
 });
+
+test.each([
+  { producer: "persistent", active: true, waits: true },
+  { producer: "ordinary", active: true, waits: false },
+] as const)("the publication repair window counts no running time of a live persistent producer ($producer)", async ({ producer, active, waits }) => {
+  const f = await fixture();
+  try {
+    let clock = Date.parse(f.h.ports.now());
+    f.h.ports.now = () => new Date(clock).toISOString();
+    let asked = 0;
+    f.h.ports.resumeSeveredTurn = async () => { asked += 1; f.h.setConversationActive(active); return true; };
+    await f.commit("accepted implementation");
+    f.refuse(); await f.finish();
+    await tickPipelines([], f.h.ports);
+    expect(asked).toBe(1);
+    const lane = current(), attempt = lane.runs[0]!.attempts[0]!;
+    if (producer === "persistent") Object.assign(attempt.effectiveRole, { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" });
+    savePipelines([lane]);
+    f.h.setConversationActive(active);
+    f.h.ports.publicationRepairProducerState = async () => active ? "active" : "gone";
+    f.h.durableTurns.set(attempt.agentPath!, { turn: "busy", message: null, lastRecordAt: clock + 1_000 });
+    for (let hour = 0; hour < 3; hour += 1) { clock += 3_600_000; await tickPipelines([], f.h.ports); }
+    expect(current().state).toBe(waits ? "running" : "needs_decision");
+    expect(current().runs[0]!.attempts[0]!.publicationRepair!.settledAt === undefined).toBe(waits);
+    expect(asked).toBe(1);
+  } finally { f.close(); }
+});

@@ -1,4 +1,4 @@
-import { effortScale } from "./efforts";
+import { acceptsEffort, persistentModelRefusal } from "./efforts";
 import { launchModelIds, claudeCatalogModelId, isCodexLaunchModel, validateLaunchModel } from "./models";
 
 export interface AgentReconfiguration {
@@ -26,8 +26,8 @@ export function reconfigurationFromBody(
   if (!validModel || !known) return { error: `model is not supported by ${engine}` };
 
   const effort = typeof body.effort === "string" ? body.effort.trim() : "";
-  if (!effortScale(engine, validModel, (engine === "copilot" || engine === "antigravity") ? catalogModelEfforts : undefined)?.includes(effort)) {
-    return { error: `effort is not supported by ${engine} model ${validModel}` };
+  if (!acceptsEffort(engine, validModel, effort, (engine === "copilot" || engine === "antigravity") ? catalogModelEfforts : undefined)) {
+    return { error: persistentModelRefusal(engine, validModel, effort) ?? `effort is not supported by ${engine} model ${validModel}` };
   }
   if (engine !== "codex" && body.fast !== undefined && body.fast !== null) {
     return { error: "speed is only supported by codex" };

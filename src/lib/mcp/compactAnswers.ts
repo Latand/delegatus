@@ -249,6 +249,7 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
     attempt: selected ? {
       execution: boundedStageExecution(stage, selected, ERROR_CHARS),
       runtimeSwitch: runtimeSwitch ?? null,
+      ...(selected.turnEndChange ? { turnEndChange: selected.turnEndChange } : {}),
       /* Role copying, definition binding and start booking precede dispatch.
          A launch or conversation identity witnesses the persisted runtime,
          including switches; a requested switch target does not. */

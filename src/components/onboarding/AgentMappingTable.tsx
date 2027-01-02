@@ -13,6 +13,7 @@ import { costClass, effortRank, tightestHeadroom, type CostClass } from "@/lib/r
 import { equivalentConfig } from "@/lib/roles/equivalents";
 import { quotaReadingFromAccountLimits, reconcileQuotaReadings } from "@/lib/rateLimit";
 import { lockedEngine } from "@/lib/roles/locks";
+import { shownRow } from "@/lib/roles/paramConfig";
 import { mappingRowRefusal } from "@/lib/roles/sizing";
 import type { RoleConfig, RoleEngine, RoleId, RoleMappingReset, RoleVariantId } from "@/lib/roles/types";
 
@@ -146,13 +147,15 @@ export function rowLabel(row: RowKey, t: TFunction): string {
 export function configOf(roles: readonly MappingCatalogItem[], row: RowKey): RoleConfig | null {
   const role = roles.find((candidate) => candidate.id === row.roleId);
   if (!role) return null;
-  return row.variant ? role.variants?.[row.variant] ?? null : role.config;
+  const config = row.variant ? role.variants?.[row.variant] : role.config;
+  return config ? shownRow(config) : null;
 }
 
 export function shippedOf(roles: readonly MappingCatalogItem[], row: RowKey): RoleConfig | null {
   const role = roles.find((candidate) => candidate.id === row.roleId);
   if (!role?.shipped) return null;
-  return row.variant ? role.shipped.variants?.[row.variant] ?? null : role.shipped.config;
+  const config = row.variant ? role.shipped.variants?.[row.variant] : role.shipped.config;
+  return config ? shownRow(config) : null;
 }
 
 /** A role row whose prompt text this install replaced (docs/design/agent-prompt-contract.md

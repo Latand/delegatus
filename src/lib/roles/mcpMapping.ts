@@ -1,6 +1,8 @@
 import { codexServiceTierRefusal, tierOffers } from "@/lib/accounts/codexServiceTiers";
 import { listCodexAccounts } from "@/lib/accounts/codex";
-import { effortScale } from "@/lib/agent/efforts";
+import { persistentRefusal } from "@/lib/accounts/codexPersistent";
+import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
+import { effortScale, modelHasPersistent, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { launchModelIds } from "@/lib/agent/models";
 
 import { ROLE_VARIANT_DEFAULTS } from "./paramConfig";
@@ -24,9 +26,23 @@ export function roleLaunchChoices(): Record<MappingEngine, Record<string, readon
   return choices;
 }
 
+/** Why a row may not hold persistent mode in this scope: no account its launches could
+    use has it. The machine's own rows ask every account, a project's the accounts it allows. */
+export function roleModeRefusal(config: Pick<RoleConfig, "engine" | "model" | "effort">, project: string | null = null): string | null {
+  if (config.effort !== PERSISTENT_EFFORT) return null;
+  const allowed = project ? allowedAccountIdsForProject(project, "codex") : null;
+  return persistentRefusal(listCodexAccounts().filter((account) => allowed === null || allowed.includes(account.id)), config.engine, config.model, config.effort);
+}
+
+/** The models of an engine that offer a mode beside their effort levels, in this scope. */
+export function roleLaunchModes(project: string | null = null): Record<string, readonly string[]> {
+  return Object.fromEntries(launchModelIds("codex").filter((model) => modelHasPersistent("codex", model)
+    && roleModeRefusal({ engine: "codex", model, effort: PERSISTENT_EFFORT }, project) === null).map((model) => [model, [PERSISTENT_EFFORT]]));
+}
+
 export type RoleMappingViolation = { field: string; message: string; expected: string };
 
-function configViolations(field: string, config: RoleConfig): RoleMappingViolation[] {
+function configViolations(field: string, config: RoleConfig, project: string | null): RoleMappingViolation[] {
   if (config.serviceTier) {
     const accounts = listCodexAccounts();
     const offers = tierOffers(accounts, config.model, config.serviceTier);
@@ -45,6 +61,10 @@ function configViolations(field: string, config: RoleConfig): RoleMappingViolati
     }];
   }
   const scale = effortScale(config.engine, config.model) ?? [];
+  if (config.effort === PERSISTENT_EFFORT) {
+    const refusal = roleModeRefusal(config, project);
+    return refusal ? [{ field: `${field}.effort`, message: refusal, expected: `one of: ${scale.join(", ")}` }] : [];
+  }
   if (!scale.includes(config.effort)) {
     return [{
       field: `${field}.effort`,
@@ -57,12 +77,12 @@ function configViolations(field: string, config: RoleConfig): RoleMappingViolati
 
 /** Every row of a patch that names a runtime outside the launch catalogue,
     collected together so one refusal lists all of them and nothing is written. */
-export function roleMappingViolations(patch: Partial<Record<RoleId, RoleMappingPatch>>): RoleMappingViolation[] {
+export function roleMappingViolations(patch: Partial<Record<RoleId, RoleMappingPatch>>, project: string | null = null): RoleMappingViolation[] {
   const violations: RoleMappingViolation[] = [];
   for (const [id, change] of Object.entries(patch) as [RoleId, RoleMappingPatch][]) {
-    if (change.config) violations.push(...configViolations(`overrides.${id}.config`, change.config));
+    if (change.config) violations.push(...configViolations(`overrides.${id}.config`, change.config, project));
     for (const [key, variant] of Object.entries(change.variants ?? {})) {
-      if (variant) violations.push(...configViolations(`overrides.${id}.variants.${key}`, variant));
+      if (variant) violations.push(...configViolations(`overrides.${id}.variants.${key}`, variant, project));
     }
   }
   return violations;

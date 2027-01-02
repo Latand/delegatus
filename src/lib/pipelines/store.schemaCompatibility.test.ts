@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { initializeStateCollections } from "@/lib/state/sqliteStateStore";
+import { pipelineJsonForOlderReaders, restoreStoredModes } from "./storedRecord";
 import { buildPipeline, loadPipelines, loadArchivedPipelines, pipelineStateCollectionSeeds,
   pipelineDeliveryLookup, savePipelines, withPipelineMutation,
   checkpointPipelineRollbackMirrorsForDemotion } from "./store";
@@ -221,3 +222,67 @@ test("an expired final archive payload rolls back receipt backfill", async () =>
   try { expect(check.query("SELECT name FROM sqlite_master WHERE name='pipeline_request_receipts'").get()).toBeNull(); }
   finally { check.close(); }
 }));
+
+test("a stage in persistent mode is stored as an ordinary effort an earlier release reads, and reopens in the mode", async () => isolated(async root => {
+  const mode = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent", access: "read-write" as const };
+  const pipeline = fixture("mode");
+  const stage = pipeline.stages[0]!;
+  stage.effort = "persistent";
+  stage.effectiveRole = { ...stage.effectiveRole, ...mode };
+  stage.prompt = 'Keep "effort":"persistent" in this text';
+  const seat = { engine: "codex" as const, model: mode.model, serviceTier: null, accountId: null };
+  pipeline.runs[0]!.attempts.push({ n: 1, state: "running", conversationId: null, flowId: null, launchId: null, sessionId: null, agentPath: null, paneId: null,
+    startedAt: pipeline.createdAt, completedAt: null, input: null, activatedBy: null, output: null, verdict: null, error: null,
+    effectiveRole: { ...stage.effectiveRole }, runtimeSwitches: [{ id: "switch", seq: 1, requestedAt: pipeline.createdAt, mode: "fork", phase: "committed",
+      actor: { kind: "operator" }, from: { ...seat, effort: "high", conversationId: "c", launchId: null, sessionId: null, agentPath: null },
+      to: { ...seat, effort: "persistent", accountId: "fixture-account", accountPinned: false } }] as never });
+  savePipelines([pipeline, fixture("plain")]);
+  const efforts = (value: unknown, found: unknown[] = []): unknown[] => {
+    if (value && typeof value === "object") for (const [key, item] of Object.entries(value)) { if (key === "effort") found.push(item); else efforts(item, found); }
+    return found;
+  };
+  const stored = () => JSON.parse((inspect(root).rows as { row_key: string; value_json: string }[]).find(row => row.row_key === "mode")!.value_json);
+  // An earlier release refuses a whole record over an effort outside its scale.
+  expect(efforts(stored())).toEqual(["high", "high", "high", "high", "high"]);
+  expect(stored().stages[0].prompt).toBe(stage.prompt);
+  const read = loadPipelines().find(row => row.id === "mode")!;
+  expect(efforts(read)).toEqual(["persistent", "persistent", "persistent", "high", "persistent"]);
+  expect(JSON.stringify(read)).not.toContain("effortMode");
+  expect(read.stages[0]!.prompt).toBe(stage.prompt);
+  // A change saved over it keeps the mode, and the mirror of a demotion is as readable as the rows.
+  await withPipelineMutation(async (rows, persist) => { rows.find(row => row.id === "mode")!.stateDetail = "noted"; await persist(); });
+  expect(loadPipelines().find(row => row.id === "mode")).toMatchObject({ stateDetail: "noted", stages: [{ effort: "persistent" }] });
+  checkpointPipelineRollbackMirrorsForDemotion();
+  const mirror = JSON.parse(fs.readFileSync(path.join(root, "pipelines.json"), "utf8"));
+  expect(new Set(efforts(mirror))).toEqual(new Set(["high", null]));
+  // An earlier release that changed the effort leaves the mark behind; its choice stands.
+  const db = new Database(path.join(root, "state.sqlite"));
+  const edited = stored(); edited.stages[0].effort = edited.stages[0].effectiveRole.effort = "low";
+  db.query("UPDATE state_rows SET value_json=?, row_revision=row_revision+1 WHERE row_key='mode'").run(JSON.stringify(edited)); db.close();
+  const fresh = spawnSync(process.execPath, ["--eval", `
+    const { loadPipelines } = await import(${JSON.stringify(path.join(import.meta.dir, "store.ts"))});
+    const row = loadPipelines().find(item => item.id === "mode");
+    console.log(JSON.stringify([row.stages[0].effort, row.stages[0].effectiveRole.effort, row.runs[0].attempts[0].effectiveRole.effort]));`], { env: process.env, encoding: "utf8" });
+  expect(JSON.parse(fresh.stdout)).toEqual(["low", "low", "persistent"]);
+}));
+
+test("an earlier release's edit of a persistent stage stands, and only a mark on both the stage and its role restores the mode", () => {
+  const stored = () => {
+    const pipeline = fixture("mode");
+    const stage = pipeline.stages[0]!;
+    stage.effort = "persistent";
+    stage.effectiveRole = { ...stage.effectiveRole, engine: "codex", model: "gpt-6.3-astra", effort: "persistent" } as never;
+    return JSON.parse(pipelineJsonForOlderReaders(JSON.stringify(pipeline)));
+  };
+  const efforts = (record: ReturnType<typeof stored>) => { restoreStoredModes(record); expect(JSON.stringify(record)).not.toContain("effortMode"); return [record.stages[0].effort, record.stages[0].effectiveRole.effort]; };
+  /* That release copies the stage, mark included, and builds the role anew without it. */
+  const edit = (patch: Record<string, unknown>) => { const record = stored(); const [stage] = record.stages; const { effortMode: _mark, ...role } = stage.effectiveRole;
+    record.stages[0] = { ...stage, ...patch, effectiveRole: { ...role, ...patch } }; return record; };
+  expect(efforts(stored())).toEqual(["persistent", "persistent"]);
+  expect(efforts(edit({ effort: "high" }))).toEqual(["high", "high"]);
+  expect(efforts(edit({ model: "gpt-6-astra" }))).toEqual(["high", "high"]);
+  expect(efforts(edit({ effort: "low" }))).toEqual(["low", "low"]);
+  // A stage that never named an effort keeps the one its role recorded.
+  const unnamed = stored(); delete unnamed.stages[0].effort; delete unnamed.stages[0].effortMode;
+  expect(efforts(unnamed)).toEqual([undefined, "persistent"]);
+});
