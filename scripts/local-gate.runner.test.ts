@@ -502,6 +502,13 @@ test("the queue budget grows with the runner's queue depth within a floor and a 
   expect(runnerLoad({ ...record, regular_jobs: "4" }, false)).toBeUndefined();
   expect(runnerLoad(undefined, false)).toBeUndefined();
 
+  // Cores or load hold the host at two regular jobs although slots are free.
+  const full = { ...record, regular_slots: 6, regular_jobs: 2, light_jobs: 0, host_full: { regular: true, light: true } };
+  expect(runnerLoad(full, false)).toEqual({ slots: 6, running: 2, queued: 6, hostFull: true });
+  expect(queueBudget(runnerLoad(full, false), false)).toEqual({ ms: QUEUE_CEILING_MS, basis: "regular 2/6 running, 6 queued, host cores or load full" });
+  expect(queueBudget({ slots: 6, running: 0, queued: 0, hostFull: true }, true).ms).toBe(TYPICAL_JOB_MS.regular);
+  expect(runnerLoad({ ...full, host_full: { regular: false, light: "yes" } }, true)).toEqual({ slots: 6, running: 0, queued: 2 });
+
   const deep = queueBudget(load(4, 4, 6), false);
   // Without a deadline dg-run still gets explicit budgets, never its three-hour default.
   expect(launchBudgets({ reserveMs: 0 }, deep, true, 0)).toEqual({ queueSeconds: 4320, timeoutSeconds: 3600, basis: deep.basis, credited: true });

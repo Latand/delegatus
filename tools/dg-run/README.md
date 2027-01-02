@@ -6,6 +6,13 @@ own Docker for `--docker`) and prints the command's output and a receipt with
 its exit code. `dg-run status`, `clean` and `prune` manage the project's queue
 entry and cache on the runner. `dg-run --help` lists every option.
 
+Options go before the command. `status`, `clean`, `prune` and `runners` take no
+arguments: anything after them is refused (exit 2) before a file is listed,
+except `--help` or `-h`, which prints the help. `dg-run -- clean …` runs a
+program of that name. A source directory in no Git checkout is refused
+(exit 125), for `--list` too, unless `--outside-git` is given; a caller that
+must also work with an older client runs `git init` in the directory instead.
+
 | File | Side | Role |
 | --- | --- | --- |
 | `dg-run` | client | argument parsing, transport, upload, receipt checks |
@@ -68,6 +75,11 @@ release"). What this source adds to `4b372cbfaae3fc67`:
   memory caps and memory admission margin from its `runner.json`. New: light
   jobs cannot keep an older regular job waiting for memory (see "Memory
   admission" below).
+- New: the client refuses arguments after a maintenance word and a source
+  directory outside Git (above).
+- New: the runner admits a job only within a core limit and a load limit (see
+  "Core and load admission" below). `status` reports both. This applies
+  without any change to `runner.json`.
 
 Without a runner table, without the optional `runner.json` keys and without
 `DG_RUN_RUNNER` or `DG_RUN_TIMEOUT`, one runner serves with the default values
@@ -144,12 +156,33 @@ memory, each a whole number:
 | `docker_cpus`, `docker_memory_gib` | 6, 22 | 1–256, 20–1024 | caps of a `--docker` job's QEMU container; the pinned guest boots with 18 GiB, so less than 20 is refused |
 | `light_cpus`, `light_memory_gib` | 2, 4 | 1–256, 1–1024 | caps of a light job |
 | `memory_margin_gib` | 4 | 0–1024 | memory a job's admission leaves free beyond its own cap |
+| `cpu_limit` | the host's cores | 1–4096 | cores promised to all running jobs together |
+| `load_limit` | twice the host's cores | 1–65536 | one-minute load average from which no further job starts |
+
+Core and load admission: each job is promised the CPU cap of its profile, a
+`--docker` guest included, from its admission to the end of its cleanup. A new
+job waits while the promised cores plus its own exceed `cpu_limit`, and while
+the load average is at or above `load_limit`. The load also covers work that
+`dg-run` did not start. When nothing runs, neither limit applies, so one job
+always runs. The limits never stop a running job. A waiting job reports the
+cores it needs and those promised, or the load and its limit.
+
+An older request whose cache and slot are free keeps the cores it waits for: a
+younger one of either pool starts first only if both fit, so none is passed for
+ever. While it lacks memory it keeps no cores, except as described next. A job
+still leaves the queue at its own `--queue-timeout`.
+
+With the default caps a 16-core runner carries two regular jobs and two light
+ones at once, however many slots it has. A runner with more slots runs fewer
+jobs together than before until `cpu_limit` is raised. After switching a
+runner to this release, requests already queued finish under the old rules; the
+running ones count with the caps of their pool.
 
 Memory admission: a job waits while the runner's available memory
 (`MemAvailable`) is below its memory cap plus the margin, and keeps its place
 ahead of younger jobs in its pool. Light jobs always have this check (8 GiB by
 default). Regular and `--docker` jobs have it as soon as `runner.json` sets any
-key of this table; a file that sets none leaves them unchecked.
+key of this table other than `cpu_limit` and `load_limit`; a file that sets none leaves them unchecked.
 
 Where regular and `--docker` jobs have the check, the oldest of them whose
 cache and a regular slot are free also holds back every younger `--light` job
@@ -226,12 +259,13 @@ python3 -I tools/dg-run/tests/test_prune.py
 python3 -I tools/dg-run/tests/test_prune_idle.py
 python3 -I tools/dg-run/tests/test_drain.py
 python3 -I tools/dg-run/tests/test_capacity.py
+python3 -I tools/dg-run/tests/test_burst.py
 ```
 
 `test_client.py` runs the real `dg-run` script with only its SSH child
 replaced by `tests/fake_runner.py`, which speaks the same protocol. On the
-runner itself: `dg-run -p <name> --light -- python3 -I dg-run/tests/test_client.py`
-from a directory holding a copy of this folder.
+runner itself, from a checkout of this repository:
+`dg-run -p <name> --light --only tools/dg-run -- python3 -I tools/dg-run/tests/test_client.py`.
 
 `test_prune.py` loads `serve.py` against a private state folder with a frozen
 clock and checks which caches `prune()` removes and that a job touches its cache.
@@ -246,7 +280,12 @@ margin come from `runner.json`, that a file without them keeps the defaults and
 checks memory for light jobs only, that invalid values stop the runner at
 import, and that on a sized runner every profile waits for its cap plus the
 margin in available memory and a regular job waiting for memory is not passed
-by younger light ones.
+by younger light ones. It also checks the core and load limits, the order of
+waiting jobs under them and what each says while it waits.
+`test_burst.py` starts twelve jobs and three guests as real `serve.py` sessions
+on a pretended 16-core host with a fake Podman. `python3 -I
+tools/dg-run/tests/burst.py [DIRECTORY]` prints the same burst for the
+`serve.py` in another directory.
 
 `test_integration.py` compares the installed release with this copy against
 the current runner (`status`, and `--light -- true` under project

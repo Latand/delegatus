@@ -170,19 +170,21 @@ export function parseArguments(argv: readonly string[]): Options {
 }
 
 /** One slot class as the runner reported it: its slots, the jobs running in
-    them and the requests queued for them. */
-export interface RunnerLoad { slots: number; running: number; queued: number }
+    them, the requests queued for them, and whether the host's cores or load
+    hold the next job back whatever slots are free. */
+export interface RunnerLoad { slots: number; running: number; queued: number; hostFull?: true }
 
 /** The load of `light`'s slot class from a `dg-run status --json` record, or
     undefined when the record does not carry it. */
 export function runnerLoad(record: unknown, light: boolean): RunnerLoad | undefined {
-  const value = record as { regular_slots?: unknown; regular_jobs?: unknown; light_slots?: unknown; light_jobs?: unknown; queue?: { regular?: unknown; light?: unknown } } | null;
+  const value = record as { regular_slots?: unknown; regular_jobs?: unknown; light_slots?: unknown; light_jobs?: unknown; queue?: { regular?: unknown; light?: unknown }; host_full?: { regular?: unknown; light?: unknown } } | null;
   if (!value || typeof value !== "object") return;
   const slots = light ? value.light_slots : value.regular_slots, running = light ? value.light_jobs : value.regular_jobs;
   const queued = light ? value.queue?.light : value.queue?.regular;
   const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
   if (!count(slots) || slots < 1 || !count(running) || !count(queued)) return;
-  return { slots, running, queued };
+  const hostFull = (light ? value.host_full?.light : value.host_full?.regular) === true;
+  return { slots, running, queued, ...(hostFull ? { hostFull } : {}) };
 }
 
 /** How long a job of `light`'s class may wait for a slot: a typical job
@@ -192,12 +194,14 @@ export function runnerLoad(record: unknown, light: boolean): RunnerLoad | undefi
 export function queueBudget(load: RunnerLoad | undefined, light: boolean): { ms: number; basis: string } {
   const slotClass: SlotClass = light ? "light" : "regular";
   if (!load) return { ms: QUEUE_UNKNOWN_MS, basis: `${slotClass} queue depth unknown` };
-  const waves = load.running < load.slots && load.queued === 0 ? 0 : Math.floor(load.queued / load.slots) + 1;
+  // A full host admits about as many jobs of this class as it runs now.
+  const places = load.hostFull ? Math.max(1, Math.min(load.slots, load.running)) : load.slots;
+  const waves = !load.hostFull && load.running < load.slots && load.queued === 0 ? 0 : Math.floor(load.queued / places) + 1;
   // Even a shallow queue can be blocked for a full regular job. Two light
   // job lengths alone would abandon a busy slot after just 16 minutes.
   const floor = waves ? TYPICAL_JOB_MS.regular : QUEUE_FLOOR_MS;
   const ms = Math.min(QUEUE_CEILING_MS, Math.max(floor, (waves + 1) * TYPICAL_JOB_MS[slotClass]));
-  return { ms, basis: `${slotClass} ${load.running}/${load.slots} running, ${load.queued} queued` };
+  return { ms, basis: `${slotClass} ${load.running}/${load.slots} running, ${load.queued} queued${load.hostFull ? ", host cores or load full" : ""}` };
 }
 
 export interface Budgets { queueSeconds: number; timeoutSeconds: number; stopAt?: number; basis: string; credited: boolean }

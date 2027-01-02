@@ -1899,7 +1899,9 @@ admission. A missing dg-run verdict still ends the step with exit 75.
    every wave of jobs ahead (the queued requests divided by the slots, plus
    one when the class is full), plus one job length of headroom. The minimum
    is 10 minutes with a free slot and 24 minutes when queued. The maximum is
-   90 minutes. An unknown load gets 20 minutes. Lane
+   90 minutes. An unknown load gets 20 minutes. When the runner reports that
+   its cores or load hold back the next job (`host_full`), the queue is divided
+   by the jobs of that class running now, since free slots are then no use. Lane
    publications and hand pushes get the same budget from the same rule, so a
    request keeps its place in the runner's first-come queue: on 2026-12-18 a
    fixed budget of about 400 seconds gave that place up on four of four

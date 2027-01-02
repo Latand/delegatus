@@ -40,14 +40,19 @@ VM_CACHE_GENERATION = "a0c4eb4d59f1cb021de72f2913b4a87a1c578af90105717122295c66a
 # concurrent regular (including --docker) and light jobs, the CPUs and memory
 # of each profile, and the memory a job's admission leaves free beyond its own
 # cap. Each value is (default, lowest, highest); a runner.json without a key
-# keeps its default.
+# keeps its default. `cpu_limit` is how many cores the running jobs may have
+# been promised together, `load_limit` the load average from which no further
+# job starts; both default from the cores of this host.
+CORES = os.cpu_count() or 1
 CAPACITY = {"min_free_gib": (32, 16, 1024), "idle_hours": (6, 1, 720),
             "regular_slots": (2, 1, 32), "light_slots": (2, 1, 64),
             "regular_cpus": (6, 1, 256), "regular_memory_gib": (22, 2, 1024),
             "docker_cpus": (6, 1, 256), "docker_memory_gib": (22, 20, 1024),
             "light_cpus": (2, 1, 256), "light_memory_gib": (4, 1, 1024),
-            "memory_margin_gib": (4, 0, 1024)}
-DISK_KEYS = {"min_free_gib", "idle_hours"}
+            "memory_margin_gib": (4, 0, 1024),
+            "cpu_limit": (CORES, 1, 4096), "load_limit": (2 * CORES, 1, 65536)}
+# The keys that leave the memory check of regular jobs as it was.
+UNSIZED_KEYS = {"min_free_gib", "idle_hours", "cpu_limit", "load_limit"}
 
 
 def _settings():
@@ -65,7 +70,7 @@ def _settings():
         if type(value) is not int or not low <= value <= high:
             raise SystemExit(f"dg-run runner has an invalid {name} in runner.json, expected a whole number from {low} to {high}")
         sizes[name] = value
-    return host, account, sizes, any(name in cfg for name in CAPACITY.keys() - DISK_KEYS)
+    return host, account, sizes, any(name in cfg for name in CAPACITY.keys() - UNSIZED_KEYS)
 
 
 HOST, ACCOUNT, _SIZES, SIZED = _settings()
@@ -84,6 +89,12 @@ LIMITS = {"regular": (_SIZES["regular_cpus"], _SIZES["regular_memory_gib"]),
 # caps that add up to more than the box has can still overcommit it. A runner
 # whose runner.json sizes no slot, cap or margin checks light jobs only.
 MEMORY_MARGIN = _SIZES["memory_margin_gib"]
+# The caps above are what a job is promised. Unlike memory, they are counted
+# for every running job, a --docker guest included, so jobs admitted close
+# together cannot overcommit the cores. The load average follows a minute
+# behind and also counts work dg-run did not start: it is the second bound.
+CPU_LIMIT = _SIZES["cpu_limit"]
+LOAD_LIMIT = _SIZES["load_limit"]
 
 
 def profile(image, light):
@@ -398,37 +409,94 @@ def free_slot(pool):
     return None
 
 
-def try_admit(rows, key, job, pool, floor):
+def pool_cpus(pool):
+    """Cores to assume for a request of this pool whose ticket names none (an older release wrote it)."""
+    return LIMITS["light"][0] if pool == "light" else max(LIMITS["regular"][0], LIMITS["docker"][0])
+
+
+def ticket_cpus(bucket, row):
+    """The cores the request behind this waiting() row was promised when it came in."""
+    since, pool, project, job = row
+    try:
+        value = int((ROOT / bucket / f"{since:020d}-{pool}-{project}-{job}").read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        value = 0
+    return value if value > 0 else pool_cpus(pool)
+
+
+def promised_cores(key=None):
+    """Under dispatch_lock. Running jobs and the cores promised to them.
+
+    A granted ticket lives from admission to the end of cleanup. A workspace
+    without one still counts while its container holds the project's lease; a
+    dead one holds nothing and waits for cleanup. `key` is a project whose
+    lease the caller holds, so nothing of it can be running."""
+    owners = [row for row in waiting("granted") if row[2] != key]
+    cores = [ticket_cpus("granted", row) for row in owners]
+    seen = {row[2] for row in owners} | {key}
+    for folder in (ROOT / "jobs").iterdir():
+        match = JOB.fullmatch(folder.name)
+        if not match or match[1] in seen:
+            continue
+        seen.add(match[1])
+        lease = lock("p-" + match[1])
+        if lease:
+            lease.close()
+        else:
+            cores.append(pool_cpus("light" if (folder / "light").is_file() else "regular"))
+    return len(cores), sum(cores)
+
+
+def host_full(cpus, running, promised):
+    """"cores" or "load" when one more job of `cpus` cores has to wait, else None. A lone job never waits."""
+    if not running:
+        return None
+    if promised + cpus > CPU_LIMIT:
+        return "cores"
+    return "load" if os.getloadavg()[0] >= LOAD_LIMIT else None
+
+
+def try_admit(rows, key, job, pool, floor, cpus):
     """Select the oldest eligible request per pool, preserving cache order.
 
     A job waits for `floor` bytes of available memory; 0 skips that check.
     Where regular jobs have that check, an older one with its cache and a slot
-    free holds back younger light jobs: only memory can still delay it, and
-    each light job admitted meanwhile would take some of what it waits for."""
+    free holds back younger light jobs: only memory, cores or load can still
+    delay it, and each light job admitted meanwhile would take some of them.
+
+    Cores are kept the same way for an older request of either pool that has
+    its cache and a slot free: unless both fit, the younger one waits, so no
+    request is passed for ever. One that lacks memory keeps no cores."""
     seen = set()
-    ready = set()
-    pools = {pool, "regular"} if memory_floor("regular") else {pool}
-    for _, kind, project, other in rows:
+    ready = {}
+    for row in rows:
+        _, kind, project, other = row
         if other == job:
             break
         if project in seen:
             continue
         seen.add(project)
-        if kind in pools and kind not in ready:
+        if kind not in ready:
             held = lock("p-" + project)
             if held:
                 held.close()
-                ready.add(kind)
+                ready[kind] = row
     else:
         raise ProtocolError("job registration lost")
     if key in seen:
         return None, "cache"
     if pool in ready:
         return None, "queue"
-    if ready:
-        slot = free_slot("regular")
-        if slot:
-            slot.close()
+    for other, row in ready.items():
+        slot = free_slot(other)
+        if not slot:
+            continue
+        slot.close()
+        need = memory_floor(other)
+        if other == "regular" and need:
+            return None, "queue"
+        both = promised_cores()[1] + ticket_cpus("waiting", row) + cpus
+        if both > CPU_LIMIT and not (need and memory_available() < need):
             return None, "queue"
     lease = lock("p-" + key)
     if not lease:
@@ -439,6 +507,10 @@ def try_admit(rows, key, job, pool, floor):
         slot = free_slot(pool)
         if not slot:
             return None, "capacity"
+        reason = host_full(cpus, *promised_cores(key))
+        if reason:
+            slot.close()
+            return None, reason
         result = lease, slot
         lease = None
         return result, None
@@ -451,6 +523,7 @@ def try_admit(rows, key, job, pool, floor):
 def admission(key, job, kind, announce, budget=3600):
     pool = "light" if kind == "light" else "regular"
     floor = memory_floor(kind)
+    cpus = LIMITS[kind][0]
     with dispatch_lock():
         # The runner may have started draining since the request arrived. Checked
         # together with the ticket, no job can appear after a status read that
@@ -459,6 +532,8 @@ def admission(key, job, kind, announce, budget=3600):
         ticket = ROOT/"waiting"/f"{time.monotonic_ns():020d}-{pool}-{key}-{job}"
         record = ticket.open("xb")
         fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record.write(str(cpus).encode("ascii"))
+        record.flush()
     end = time.monotonic() + budget
     claims = None
     shown, last_notice = None, 0
@@ -470,7 +545,7 @@ def admission(key, job, kind, announce, budget=3600):
                 rows = waiting()
                 if time.monotonic() >= end:
                     break
-                claims, reason = try_admit(rows, key, job, pool, floor)
+                claims, reason = try_admit(rows, key, job, pool, floor, cpus)
                 if claims:
                     # The original open file stays locked across the rename,
                     # shutdown of an earlier job and the final cache cleanup.
@@ -478,12 +553,15 @@ def admission(key, job, kind, announce, budget=3600):
                     break
                 _, mine = waiting_summary(rows, key)
                 q = next(r for r in mine if r["id"] == job)
+                running, promised = promised_cores() if reason in ("queue", "cores", "load") else (0, 0)
             if shown is None or time.monotonic()-last_notice >= 90 or (
                     shown != reason and time.monotonic()-last_notice >= 15):
                 limit = LIGHT_SLOTS if pool == "light" else SLOTS
                 text = {"cache": "waiting for this project's cache, use a distinct -p NAME for a separate cache",
-                        "queue": "waiting for an earlier eligible request",
+                        "queue": f"waiting for an earlier eligible request, {promised} of {CPU_LIMIT} cores are promised to {running} running jobs",
                         "memory": f"{kind} check waiting for at least {floor // 1024**3} GiB available",
+                        "cores": f"waiting for {cpus} cores, {promised} of {CPU_LIMIT} are promised to {running} running jobs",
+                        "load": f"waiting for the host load to fall below {LOAD_LIMIT}, it is {os.getloadavg()[0]:.1f} with {running} running jobs",
                         "capacity": f"waiting for a free {pool} slot, all {limit} busy"}[reason]
                 announce(f"{text}, {pool} queue #{q['position']}, waited {q['seconds']}s, job {job}")
                 shown, last_notice = reason, time.monotonic()
@@ -934,14 +1012,18 @@ def serve():
         with dispatch_lock():
             counts, queued = waiting_summary(waiting(), key)
             all_jobs = active_jobs()
+            running, promised = promised_cores()
         info.update(queue=counts, waiting=queued)
         active = sorted(name[len(key)+1:] for name in all_jobs if name.startswith(key + "-"))
         small = sum(all_jobs.values())
         ordinary = len(all_jobs)-small
         info.update(active=active, running_jobs=len(all_jobs), slots=SLOTS+LIGHT_SLOTS,
                     regular_jobs=ordinary, regular_slots=SLOTS, light_jobs=small, light_slots=LIGHT_SLOTS,
-                    cache_present=path.is_dir(), free_gib=shutil.disk_usage(ROOT).free // 2**30, draining=is_draining)
-        message = (f"{HOST}, regular {ordinary}/{SLOTS}, light {small}/{LIGHT_SLOTS}, {len(active)} for this project, {info['free_gib']} GiB free, "
+                    cache_present=path.is_dir(), free_gib=shutil.disk_usage(ROOT).free // 2**30, draining=is_draining,
+                    cores_promised=promised, cores_limit=CPU_LIMIT, load=round(os.getloadavg()[0], 1), load_limit=LOAD_LIMIT,
+                    host_full={"regular": bool(host_full(LIMITS["regular"][0], running, promised)),
+                               "light": bool(host_full(LIMITS["light"][0], running, promised))})
+        message = (f"{HOST}, regular {ordinary}/{SLOTS}, light {small}/{LIGHT_SLOTS}, cores {promised}/{CPU_LIMIT}, load {info['load']}/{LOAD_LIMIT}, {len(active)} for this project, {info['free_gib']} GiB free, "
                    f"project {key[:12]}, cache {'present' if path.is_dir() else 'empty'}")
         if active:
             message += ", active " + ", ".join(active)
