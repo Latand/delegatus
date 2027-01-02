@@ -39,7 +39,7 @@ for (const engine of ["claude", "codex"] as const) for (const resumed of [false,
         term: process.env.TERM,
         cwd: process.cwd(),
       }));
-      const thread = {id:"environment-thread", path:null, turns:[]};
+      const thread = {id:"environment-thread", cwd:process.cwd(), path:null, turns:[]};
       readline.createInterface({input:process.stdin}).on("line", line => {
         const frame = JSON.parse(line);
         if (${JSON.stringify(engine)} === "claude") {

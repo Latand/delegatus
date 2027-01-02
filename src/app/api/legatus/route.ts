@@ -6,6 +6,7 @@ import { executeLegatusSeatRequest } from "@/lib/orchestrator/seatCommand";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { accessKeyWithheld, isHumanActor, refuseAnonymous, teamActor } from "@/lib/team";
 import { requestWorkspaceScope, workspaceDenied, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { defaultModelFor } from "@/lib/agent/models";
 import os from "node:os";
 
 export const runtime = "nodejs";
@@ -45,10 +46,13 @@ async function workspacePOST(request: NextRequest) {
   let body: Record<string, unknown>;
   try { body = await request.json() as Record<string, unknown>; }
   catch { return NextResponse.json({ error: "invalid JSON", admission: "refused" }, { status: 400 }); }
-  /* Only the idempotency key crosses: the role preset chooses the runtime, and
-     the mandate is Legatus's own. Legatus belongs to no project folder, so it
-     runs in the operator's home. */
-  const result = await executeLegatusSeatRequest({ clientRequestId: body.clientRequestId, cwd: os.homedir() }, ownerCurrent);
+  // The owner can accept a one-time switch. Never forward a client model,
+  // account, mandate or permission setting to the seat command.
+  if (body.engine !== undefined && body.engine !== "claude" && body.engine !== "codex") {
+    return NextResponse.json({ error: "invalid engine", admission: "refused" }, { status: 400 });
+  }
+  const result = await executeLegatusSeatRequest({ clientRequestId: body.clientRequestId, cwd: os.homedir(),
+    ...(body.engine ? { engine: body.engine, model: defaultModelFor(body.engine), effort: "high" } : {}) }, ownerCurrent);
   return NextResponse.json(result.body, { status: result.status });
 }
 

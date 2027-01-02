@@ -1,5 +1,6 @@
 import { withoutOperatorCredentials } from "./operatorCredentials";
 import { engineMemoryOff } from "@/lib/memory/source";
+import { CodexLaunchError, diagnostic, runCodexProbe } from "./codexProbe";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -71,11 +72,7 @@ export function setCodexFeatureReaderForTest(reader: FeatureReader | undefined):
   return () => { testReader = previous; };
 }
 
-/** Read the exact launch binary, without account configuration, auth or a turn.
- * No cache: replacing the interpreter must also replace its feature inventory. */
-export function readCodexFeatures(binary: string, source: NodeJS.ProcessEnv = process.env): CodexFeature[] {
-  const probeSource = withoutOperatorCredentials(source);
-  if (testReader) return testReader(binary, probeSource);
+function featureProbe(source: NodeJS.ProcessEnv, probeSource: NodeJS.ProcessEnv) {
   // The Docker shim resolves the interpreter under HOME in the host mount
   // namespace. Its probe files must live on that shared mount as well.
   const hostShim = source.LLV_DOCKER_NSENTER_SHIMS === "1";
@@ -89,15 +86,41 @@ export function readCodexFeatures(binary: string, source: NodeJS.ProcessEnv = pr
     const temporary = path.join(root, "tmp");
     fs.mkdirSync(codexHome, { recursive: true });
     fs.mkdirSync(temporary);
-    // eslint-disable-next-line no-restricted-syntax -- Legacy isolated feature probe during serving Codex launch policy checks.
-    const result = spawnSync(binary, ["features", "list"], {
+    return { root, settings: {
       cwd: hostShim ? sharedHome : root,
       env: { ...probeSource, HOME: hostShim ? sharedHome : home, USERPROFILE: home, CODEX_HOME: codexHome,
         XDG_CONFIG_HOME: path.join(root, "config"), XDG_CACHE_HOME: path.join(root, "cache"),
         TMPDIR: temporary, TMP: temporary, TEMP: temporary,
         LLV_STATE_DIR: path.join(root, "state"), LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" },
-      encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024,
-    });
+      encoding: "utf8" as const, timeout: 10_000, maxBuffer: 1024 * 1024,
+    } };
+  } catch (error) {
+    fs.rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export async function readCodexFeaturesAsync(binary: string, source: NodeJS.ProcessEnv = process.env, deadline?: number): Promise<CodexFeature[]> {
+  const env = withoutOperatorCredentials(source);
+  if (testReader) return testReader(binary, env);
+  const { root, settings } = featureProbe(source, env);
+  try {
+    const result = await runCodexProbe(binary, ["features", "list"], settings, deadline);
+    if (result.status !== 0) throw new CodexLaunchError(diagnostic(result, "features list"));
+    try { return parseCodexFeatures(result.stdout); }
+    catch { throw new CodexLaunchError(diagnostic(result, "features list")); }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+/** Read the exact launch binary, without account configuration, auth or a turn.
+ * No cache: replacing the interpreter must also replace its feature inventory. */
+export function readCodexFeatures(binary: string, source: NodeJS.ProcessEnv = process.env): CodexFeature[] {
+  const probeSource = withoutOperatorCredentials(source);
+  if (testReader) return testReader(binary, probeSource);
+  const { root, settings } = featureProbe(source, probeSource);
+  try {
+    // eslint-disable-next-line no-restricted-syntax -- Synchronous command builders only.
+    const result = spawnSync(binary, ["features", "list"], settings);
     if (result.error || result.status !== 0) {
       throw new Error("Codex features could not be enumerated safely; sub-agent policy refuses this launch");
     }
@@ -137,15 +160,19 @@ export function codexReviewerArgs(reviewer: string | null): string[] {
 
 /** `terminal` carries the account home of an interactive launch and the
  * approval policy on its command line, if any. */
-export function codexSubagentArgs(binary: string, allowSubagents = false, env: NodeJS.ProcessEnv = process.env, terminal?: { codexHome: string; approvalPolicy?: string | null }): string[] {
-  const features = !allowSubagents || terminal ? readCodexFeatures(binary, env) : [];
+export function codexSubagentArgs(binary: string, allowSubagents = false, env: NodeJS.ProcessEnv = process.env, terminal?: { features?: CodexFeature[]; codexHome: string; approvalPolicy?: string | null }): string[] {
+  const features = terminal?.features ?? (!allowSubagents || terminal ? readCodexFeatures(binary, env) : []);
   const isolation = terminal && features.some((feature) => feature.name === "daemon_auto_start") ? ["--no-daemon"] : [];
   if (allowSubagents) return [...isolation, "-c", "agents.enabled=true",
     ...(terminal ? codexReviewerArgs(codexApprovalReviewer(terminal.codexHome, true, terminal.approvalPolicy)) : [])];
+  return [...isolation, ...singleAgentArgs(features)];
+}
+
+export function singleAgentArgs(features: CodexFeature[]): string[] {
   // Older supported interpreters reject --disable for a feature they do not
   // know. Their reported inventory still determines every emitted CLI flag.
   const reported = new Set(features.map((feature) => feature.name));
-  return [...isolation, "-c", "agents.enabled=false", ...codexReviewerArgs("user"),
+  return ["-c", "agents.enabled=false", ...codexReviewerArgs("user"),
     ...codexDeniedAliases(features).flatMap((alias) => ["-c", `features.${alias}=false`]),
     ...codexDeniedFeatures(features).filter((name) => reported.has(name))
     .flatMap((feature) => ["--disable", feature])];

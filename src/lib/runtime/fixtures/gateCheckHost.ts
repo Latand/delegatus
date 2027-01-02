@@ -46,7 +46,7 @@ if (mode === "engine") {
         case "config/read": reply({ config: { mcp_servers: {} } }); break;
         case "thread/resume":
           config = JSON.parse(fs.readFileSync(descriptor, "utf8"));
-          reply({ thread: { id: threadId, path: null, turns: [{ id: turnId, status: config.turnEnded ? "completed" : "inProgress", items: [] }],
+          reply({ thread: { id: threadId, cwd: message.params.cwd, path: null, turns: [{ id: turnId, status: config.turnEnded ? "completed" : "inProgress", items: [] }],
             status: config.turnEnded ? { type: "idle" } : { type: "active", activeFlags: [] } } });
           if (config.resolveWait) send({ method: "serverRequest/resolved", params: { threadId, requestId: "gate-wait" } });
           const callback = () => {

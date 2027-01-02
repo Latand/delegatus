@@ -15,7 +15,7 @@ import { accountForSpawn, codexHomeOwningSessionPath, isManagedCodexHome } from 
 import { claudeProviderForHome, claudeProviderLauncherPath, claudeSettingsPath, claudeTranscriptOwnership, isManagedClaudeHome, legacyClaudeHome } from "@/lib/accounts/claude";
 import { homeDirectory } from "@/lib/platformHome";
 import { agentCodexPublicationArgs, agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
-import { readCodexShellPolicy } from "@/lib/git/codexShellPolicy";
+import { CODEX_POLICY_BRIDGE, readCodexShellPolicy } from "@/lib/git/codexShellPolicy";
 import { mcpHttpAccessToken, MCP_HTTP_ACCESS_ENV } from "@/lib/mcp/httpAccess";
 import { codexMemoryHookArgs, installCodexMemoryHook } from "@/lib/memory/hook";
 import { isUnderClaudeSubagentsDir } from "@/lib/scanner/claudeNative";
@@ -32,7 +32,9 @@ import {
   viewerMcpServerEntry, viewerMcpTransportForLaunch, viewerMcpHttpUrl, VIEWER_SPAWN_CAPABILITY_ENV,
 } from "./spawnPolicy";
 import { explicitLaunchProfileSandbox, launchProfileCodexSandbox, launchProfileEngineReadOnly, type LaunchProfile } from "@/lib/accounts/migration/contracts";
-import { codexSubagentArgs } from "./codexSpawnPolicy";
+import { CodexLaunchError, diagnostic, runCodexProbe, type Probe } from "./codexProbe";
+export { CodexLaunchError } from "./codexProbe";
+import { codexSubagentArgs, readCodexFeaturesAsync, type CodexFeature } from "./codexSpawnPolicy";
 import { codexProcessCleanupArgs, codexProcessCleanupConfig } from "./processCleanupPolicy";
 
 export { ENGINE_EFFORTS, isEngineEffort } from "./efforts";
@@ -368,25 +370,64 @@ function normalizedMcpServers(value: readonly string[] | undefined): string[] {
   return grantedMcpServers(value);
 }
 
-function configuredCodexMcpServers(home: string, cwd: string): string[] {
-  const env = withoutOperatorCredentials({ ...process.env, CODEX_HOME: home });
-  // eslint-disable-next-line no-restricted-syntax -- Legacy terminal-launch MCP discovery invoked by serving launch controls.
-  const listed = spawnSync(resolveCodexBinary(), ["-c", "features.plugins=false", "mcp", "list", "--json"], {
-    cwd,
-    env,
-    encoding: "utf8",
-    timeout: 10_000,
-    maxBuffer: 2 * 1024 * 1024,
-  });
+function probeOptions(home: string, cwd: string) {
+  return { cwd, env: withoutOperatorCredentials({ ...process.env, CODEX_HOME: home }),
+    encoding: "utf8" as const, timeout: 10_000, maxBuffer: 2 * 1024 * 1024 };
+}
+
+const listArgs = ["-c", "features.plugins=false", "mcp", "list", "--json"];
+
+function listedServers(listed: Probe): string[] | null {
   if (listed.status === 0) {
     try {
-      const parsed = JSON.parse(listed.stdout) as unknown;
-      if (Array.isArray(parsed) && parsed.every((server) => server && typeof server === "object" && typeof (server as { name?: unknown }).name === "string")) {
-        return parsed.map((server) => (server as { name: string }).name);
+      const parsed: unknown = JSON.parse(listed.stdout);
+      if (Array.isArray(parsed) && parsed.every(server => typeof server?.name === "string" && server.name)) {
+        return parsed.map(server => server.name);
       }
-    } catch { /* fail closed below */ }
+    } catch { /* unreadable listing */ }
   }
-  throw new Error("Codex MCP configuration could not be enumerated safely");
+  return null;
+}
+
+function configuredCodexMcpServers(home: string, cwd: string): string[] {
+  // eslint-disable-next-line no-restricted-syntax -- Offline command builder only. Serving callers await codexInventory.
+  const result = spawnSync(resolveCodexBinary(), listArgs, probeOptions(home, cwd));
+  const servers = listedServers(result);
+  if (servers) return servers;
+  throw new CodexLaunchError(diagnostic({ ...result, code: (result.error as NodeJS.ErrnoException)?.code }, "mcp list"));
+}
+
+interface CodexInventory {
+  binary: string;
+  servers: string[] | null;
+  features: CodexFeature[];
+}
+
+async function codexInventory(home: string, cwd: string, binary: string, structured = false): Promise<CodexInventory> {
+  const settings = probeOptions(home, cwd);
+  const deadline = Date.now() + 30_000;
+  const listed = await runCodexProbe(binary, listArgs, settings, deadline);
+  const servers = listedServers(listed);
+  if (!servers) {
+    const reason = diagnostic(listed, "mcp list");
+    if (!structured || reason === "cli-missing") throw new CodexLaunchError(reason);
+    // Check readiness before reservation. The structured host reads the
+    // actual table again at thread open and applies the grants there.
+    const read = await runCodexProbe(process.execPath, ["--eval", CODEX_POLICY_BRIDGE, binary, "--check-mcp"], settings, deadline);
+    if (read.status !== 0 || read.stdout !== "ok") {
+      const failure = diagnostic(read, "config/read");
+      throw new CodexLaunchError(failure === "unavailable" && reason !== "unreadable-list" ? reason : failure);
+    }
+  }
+  return { binary, servers, features: await readCodexFeaturesAsync(binary, process.env, deadline) };
+}
+
+/** Serving spawn requests wait off-loop, before any launch reservation. */
+export async function freshSpawnSpec(engine: AgentEngine, cwd: string, options: FreshSpecOptions): Promise<ResumeSpec> {
+  if (engine !== "codex") return freshSpecFor(engine, cwd, options);
+  const home = options.codexHome ?? accountForSpawn().home;
+  const inventory = await codexInventory(home, cwd, resolveCodexBinary(), true);
+  return buildFreshSpec(engine, cwd, { ...options, codexHome: home }, inventory);
 }
 
 /** Terminal commands are persisted and become shell argv. Read the credential
@@ -423,9 +464,8 @@ function codexViewerMcpArgs(transport: "stdio" | "http", source: NodeJS.ProcessE
     .map(override => `-c ${shellQuote(override)}`).join(" ");
 }
 
-function codexMcpRuntimeOverrides(home: string, cwd: string, allowlist: readonly string[]): { overrides: string[]; viewerMcpArgs: string } {
+function codexMcpRuntimeOverrides(configured: string[], allowlist: readonly string[]): { overrides: string[]; viewerMcpArgs: string } {
   const enabled = new Set(allowlist);
-  const configured = configuredCodexMcpServers(home, cwd);
   const overrides = [
     /* Plugin-contributed servers (computer-use, github, …) carry no
        `[mcp_servers.*]` block in config.toml, so a fabricated
@@ -462,6 +502,10 @@ export function effectiveClaudePermissionMode(
 
 /** Boot spec for a brand-new agent (no prior conversation) in a chosen directory. */
 export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpecOptions = {}): ResumeSpec {
+  return buildFreshSpec(engine, cwd, options);
+}
+
+function buildFreshSpec(engine: AgentEngine, cwd: string, options: FreshSpecOptions, inventory?: CodexInventory): ResumeSpec {
   const mcpServers = normalizedMcpServers(options.mcpServers);
   if (engine === "claude") {
     /* A pre-chosen session id makes the transcript path knowable right at
@@ -606,26 +650,34 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
       },
     };
   }
-  const args = [resolveCodexBinary()];
+  const profile = freshCodexProfile(cwd, options, mcpServers);
+  if (inventory?.servers === null) return { ...profile, command: "" };
+  const args = [inventory?.binary ?? resolveCodexBinary()];
   if (options.omitSkillsInstructions) args.push("-c", "skills.include_instructions=false");
   if (engineMemoryOff(options)) args.push("-c", "features.memories=false");
   const home = options.codexHome ?? accountForSpawn().home;
   args.push(...agentCodexPublicationArgs({}, process.env));
   if (isManagedCodexHome(home)) args.push("-c", "cli_auth_credentials_store=file");
-  const mcp = codexMcpRuntimeOverrides(home, cwd, mcpServers);
+  const mcp = codexMcpRuntimeOverrides(inventory?.servers ?? configuredCodexMcpServers(home, cwd), mcpServers);
   for (const override of mcp.overrides) args.push("-c", override);
   if (options.model) args.push("-m", options.model);
   if (options.effort) args.push("-c", `model_reasoning_effort=${options.effort}`);
   if (options.serviceTier) args.push("-c", `service_tier=${options.serviceTier === "standard" ? "default" : options.serviceTier}`);
   else if (options.fast != null) args.push("-c", `service_tier=${options.fast ? "priority" : "standard"}`);
   if (options.readOnly) args.push("--sandbox", "read-only");
-  args.push(...codexSubagentArgs(args[0], options.allowSubagents, process.env, { codexHome: home }));
+  args.push(...codexSubagentArgs(args[0], options.allowSubagents, process.env, { codexHome: home, features: inventory?.features }));
   args.push(...codexProcessCleanupArgs(home));
   args.push(...codexNativeToolPolicy(options, home)?.args ?? []);
   const command = args.map(shellQuote).join(" ") + (mcp.viewerMcpArgs ? ` ${mcp.viewerMcpArgs}` : "");
   return {
+    ...profile,
     command: telegramScopedCommand(`${codexEnvPrefix(home, mcpServers)} ${command}`, mcpServers),
     codexPublication: { home, command, mcpServers, operatorDecisionForms: options.operatorDecisionForms, launchedWorker: options.launchedWorker, viewerMcpArgs: mcp.viewerMcpArgs },
+  };
+}
+
+function freshCodexProfile(cwd: string, options: FreshSpecOptions, mcpServers: string[]): Omit<ResumeSpec, "command"> {
+  return {
     cwd,
     windowName: "codex-new",
     engine: "codex",
@@ -701,7 +753,7 @@ export function resumeEligibility(root: string, pathname: string, options: Resum
  * prompt can be typed into it. Claude subagent transcripts have no resumable
  * session of their own, so only root session files qualify.
  */
-export function resumeSpecFor(root: string, pathname: string, options: ResumeSpecOptions = {}): ResumeSpec | null {
+export async function resumeSpecFor(root: string, pathname: string, options: ResumeSpecOptions = {}): Promise<ResumeSpec | null> {
   const eligibility = resumeEligibility(root, pathname, options);
   if (!eligibility.ok) return null;
   return resumeSpecForSession(eligibility.engine, eligibility.sessionId, eligibility.cwd, eligibility.home, {
@@ -718,13 +770,13 @@ export function resumeSpecFor(root: string, pathname: string, options: ResumeSpe
  * the session id and home off the path; a finalized launch receipt can pass its
  * recorded session id, cwd, and account home directly during scan lag.
  */
-export function resumeSpecForSession(
+export async function resumeSpecForSession(
   engine: AgentEngine,
   sessionId: string,
   cwd: string,
   home: string,
   options: ResumeSpecOptions = {},
-): ResumeSpec | null {
+): Promise<ResumeSpec | null> {
   if (!/^[0-9a-f-]{36}$/.test(sessionId)) return null;
   const mcpServers = normalizedMcpServers(options.mcpServers);
   if (engine === "claude") {
@@ -770,13 +822,14 @@ export function resumeSpecForSession(
     };
   }
   const codexBinary = resolveCodexBinary(options.hostTerminal);
+  const inventory = await codexInventory(home, cwd, codexBinary);
   let command = shellQuote(codexBinary);
   if (options.omitSkillsInstructions) command += " -c skills.include_instructions=false";
   if (engineMemoryOff(options)) command += " -c features.memories=false";
   const publicationArgs = agentCodexPublicationArgs({}, process.env);
   command += ` ${publicationArgs.map(shellQuote).join(" ")}`;
   if (isManagedCodexHome(home)) command += " -c cli_auth_credentials_store=file";
-  const mcp = codexMcpRuntimeOverrides(home, cwd, mcpServers);
+  const mcp = codexMcpRuntimeOverrides(inventory.servers!, mcpServers);
   for (const override of mcp.overrides) command += ` -c ${shellQuote(override)}`;
   if (mcp.viewerMcpArgs) command += ` ${mcp.viewerMcpArgs}`;
   if (options.model) command += ` -m ${shellQuote(options.model)}`;
@@ -789,7 +842,7 @@ export function resumeSpecForSession(
     ? options.permissionMode : null;
   if (approvalPolicy) command += ` --ask-for-approval ${shellQuote(approvalPolicy)}`;
   // The reviewer comes from the account's config file; plain flags stay readable.
-  command += ` ${codexSubagentArgs(codexBinary, options.allowSubagents, process.env, { codexHome: home, approvalPolicy })
+  command += ` ${codexSubagentArgs(codexBinary, options.allowSubagents, process.env, { codexHome: home, approvalPolicy, features: inventory.features })
     .map((arg) => /^[\w.=-]+$/.test(arg) ? arg : shellQuote(arg)).join(" ")}`;
   command += ` ${codexProcessCleanupArgs(home).map(shellQuote).join(" ")}`;
   const toolPolicy = codexNativeToolPolicy(options, home);

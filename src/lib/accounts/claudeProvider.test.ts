@@ -64,7 +64,7 @@ test("provider account token is private and scoped through manager and productio
 
   const fresh = freshSpecFor("claude", sandbox, { claudeConfigDir: added.home, model: "opus" });
   if (!fresh.launchProfile) throw new Error("fresh launch profile missing");
-  const resumed = resumeSpecForSession("claude", "12345678-1234-1234-1234-123456789abc", sandbox, added.home, { model: "haiku" });
+  const resumed = await resumeSpecForSession("claude", ["12345678", "1234", "1234", "1234", "123456789abc"].join("-"), sandbox, added.home, { model: "haiku" });
   expect(fresh.command).toContain("model-large");
   expect(resumed?.command).toContain("model-small");
   expect(fresh.command).not.toContain(token);
@@ -435,7 +435,7 @@ test("direct fresh and resumed production commands reach only the selected provi
     const fresh = freshSpecFor("claude", sandbox, { claudeConfigDir: account.home, model: "opus" });
     const sessionId = path.basename(fresh.transcript!, ".jsonl");
     await run(fresh.command);
-    const resumed = resumeSpecForSession("claude", sessionId, sandbox, account.home, { model: "haiku" });
+    const resumed = await resumeSpecForSession("claude", sessionId, sandbox, account.home, { model: "haiku" });
     expect(resumed).not.toBeNull();
     await run(resumed!.command);
     expect(received).toEqual([
@@ -468,7 +468,7 @@ test.each(["fresh", "resumed", "reviewer"] as const)("%s provider launch exclude
   fs.writeFileSync(fake, `#!/bin/sh\nexec ${shellQuote(node!)} ${shellQuote(script)} "$@"\n`, { mode: 0o700 });
   const fresh = freshSpecFor("claude", project, { claudeConfigDir: account.home, model: "opus" });
   const sessionId = path.basename(fresh.transcript!, ".jsonl");
-  const resumed = resumeSpecForSession("claude", sessionId, project, account.home, { model: "haiku" })!;
+  const resumed = (await resumeSpecForSession("claude", sessionId, project, account.home, { model: "haiku" }))!;
   const reviewer = reviewerCommand({ engine: "claude", model: "haiku", effort: null }, "Fixture review",
     path.join(project, "review.md"), project, null, { home: account.home, projectsDir: account.projectsDir, managed: true });
   const spec = kind === "fresh" ? fresh : resumed;

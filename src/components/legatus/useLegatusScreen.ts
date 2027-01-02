@@ -46,16 +46,24 @@ export function useLegatusScreen(active: boolean, initial?: LegatusScreenRead, i
 }
 
 /** «Start Legatus»: one idempotent request, retried with the same key. */
-export async function startLegatus(clientRequestId: string): Promise<{ ok: true } | { ok: false; error: string; status: number }> {
+const causes = ["cli-missing", "too-old", "unreadable-features", "config", "timeout", "signed-out", "unavailable"] as const;
+type Cause = typeof causes[number];
+
+export async function startLegatus(clientRequestId: string, engine?: "claude"): Promise<
+  { ok: true; fallback: boolean } | { ok: false; status: number; cause?: Cause; claude?: "cli-missing" | "signed-out"; offerClaude?: boolean }
+> {
   try {
     const response = await fetch("/api/legatus", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ clientRequestId }),
+      body: JSON.stringify({ clientRequestId, engine }),
     });
-    if (response.ok) return { ok: true };
-    const body = await response.json().catch(() => ({})) as { error?: string };
-    return { ok: false, error: body.error ?? `HTTP ${response.status}`, status: response.status };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error), status: 0 };
+    const body = await response.json().catch(() => null);
+    if (response.ok) return { ok: true, fallback: body?.fallback === "claude" };
+    const claude = body?.code === "ENGINE_NOT_CONNECTED" && body.details?.engine === "claude" ? body.details.reason : null;
+    return { ok: false, status: response.status, claude: claude === "cli-missing" || claude === "signed-out" ? claude : undefined,
+      cause: causes.find(value => value === body?.codexFailure),
+      offerClaude: body?.offerClaude === true };
+  } catch {
+    return { ok: false, status: 0 };
   }
 }

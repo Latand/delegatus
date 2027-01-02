@@ -27,7 +27,7 @@ const MCP_STUB_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-attach-mcp-"));
 const MCP_STUB = path.join(MCP_STUB_DIR, "codex-mcp-stub");
 fs.writeFileSync(MCP_STUB, `#!/bin/sh\nprintf '[{"name":"viewer"}]'\n`);
 fs.chmodSync(MCP_STUB, 0o755);
-/* spawnSync chdir's into the launch cwd to enumerate MCP servers, so it must be a
+/* Codex probes run in the launch cwd to enumerate MCP servers, so it must be a
    real directory. */
 const WORKTREE = path.join(MCP_STUB_DIR, "worktree");
 const ACCOUNT_HOME = path.join(MCP_STUB_DIR, "codex-home");
@@ -42,8 +42,7 @@ afterAll(() => {
 });
 
 /**
- * Pure attach-command composition (design §6). No spawning, no waiting — every
- * datum is already in the registry, so the command is composed synchronously.
+ * Attach composition with isolated command probes (design §6).
  */
 
 function spec(overrides: Partial<ResumeSpec> = {}): ResumeSpec {
@@ -88,9 +87,9 @@ test("cdCommand shell-quotes ordinary and space-bearing paths so both paste corr
     .toBe("cd '/has a space/atlas'");
 });
 
-test("resolveAttachCommand resolves a live/finished conversation to its own resume command", () => {
+test("resolveAttachCommand resolves a live/finished conversation to its own resume command", async () => {
   const f = file({ path: "/root.jsonl", engine: "codex", root: "codex-sessions" });
-  const res = resolveAttachCommand("/root.jsonl", deps([f]));
+  const res = await resolveAttachCommand("/root.jsonl", deps([f]));
   expect(res.ok).toBe(true);
   if (res.ok) {
     expect(res.value.accountId).toBe("d");
@@ -110,9 +109,9 @@ test("issue 561: the command uses the conversation's recorded cwd, not the spec'
   expect(cmd.fullCommand).toBe("cd '/real/project/dir' && claude --resume 22222222");
 });
 
-test("issue 561: resolveAttachCommand carries the entry's recorded cwd into the command", () => {
+test("issue 561: resolveAttachCommand carries the entry's recorded cwd into the command", async () => {
   const f = file({ path: "/root.jsonl", engine: "codex", root: "codex-sessions", cwd: "/home/user/atlas" });
-  const res = resolveAttachCommand("/root.jsonl", deps([f]));
+  const res = await resolveAttachCommand("/root.jsonl", deps([f]));
   expect(res.ok).toBe(true);
   if (res.ok) {
     /* The recorded cwd overrides the resolver's `/cwd/root.jsonl` spec fallback. */
@@ -121,33 +120,33 @@ test("issue 561: resolveAttachCommand carries the entry's recorded cwd into the 
   }
 });
 
-test("a Claude subagent resolves through its root session with a subagent-root note", () => {
+test("a Claude subagent resolves through its root session with a subagent-root note", async () => {
   const root = file({ path: "/root.jsonl", kind: "session" });
   const sub = file({ path: "/sub.jsonl", kind: "subagent", parent: "/root.jsonl" });
-  const res = resolveAttachCommand("/sub.jsonl", deps([root, sub]));
+  const res = await resolveAttachCommand("/sub.jsonl", deps([root, sub]));
   expect(res.ok).toBe(true);
   if (res.ok) expect(res.value.note).toBe("subagent-root");
 });
 
-test("an unknown path is rejected 404, a shell task 409", () => {
-  const missing = resolveAttachCommand("/nope.jsonl", deps([]));
+test("an unknown path is rejected 404, a shell task 409", async () => {
+  const missing = await resolveAttachCommand("/nope.jsonl", deps([]));
   expect(missing).toEqual({ ok: false, error: expect.any(String), status: 404 });
-  const shell = resolveAttachCommand("/task.sh", deps([file({ path: "/task.sh", engine: "shell" as FileEntry["engine"] })]));
+  const shell = await resolveAttachCommand("/task.sh", deps([file({ path: "/task.sh", engine: "shell" as FileEntry["engine"] })]));
   expect(shell.ok).toBe(false);
   if (!shell.ok) expect(shell.status).toBe(409);
 });
 
-test("a non-resumable subagent with no resumable ancestor is 409, not a crash", () => {
+test("a non-resumable subagent with no resumable ancestor is 409, not a crash", async () => {
   const orphan = file({ path: "/orphan.jsonl", kind: "subagent", parent: "/gone.jsonl" });
-  const res = resolveAttachCommand("/orphan.jsonl", deps([orphan]));
+  const res = await resolveAttachCommand("/orphan.jsonl", deps([orphan]));
   expect(res.ok).toBe(false);
   if (!res.ok) expect(res.status).toBe(409);
 });
 
-test("a cyclic parent chain terminates instead of looping forever", () => {
+test("a cyclic parent chain terminates instead of looping forever", async () => {
   const a = file({ path: "/a.jsonl", kind: "subagent", parent: "/b.jsonl" });
   const b = file({ path: "/b.jsonl", kind: "subagent", parent: "/a.jsonl" });
-  const res = resolveAttachCommand("/a.jsonl", deps([a, b]));
+  const res = await resolveAttachCommand("/a.jsonl", deps([a, b]));
   expect(res.ok).toBe(false);
 });
 
@@ -189,9 +188,9 @@ function launchDeps(over: Partial<LaunchAttachDeps> = {}): LaunchAttachDeps {
   };
 }
 
-test("a queued launch with no transcript withholds its provisional resume identity (#1329)", () => {
+test("a queued launch with no transcript withholds its provisional resume identity (#1329)", async () => {
   const receipt = launchDeps().receipt!;
-  const res = resolveLaunchAttachCommand(launchDeps({ receipt: { ...receipt, state: "path-pending" } }));
+  const res = await resolveLaunchAttachCommand(launchDeps({ receipt: { ...receipt, state: "path-pending" } }));
   expect(res.ok).toBe(false);
   if (!res.ok) {
     expect(res.status).toBe(409);
@@ -199,17 +198,17 @@ test("a queued launch with no transcript withholds its provisional resume identi
   }
 });
 
-test("a queued tmux launch composes from its durable receipt during scan lag", () => {
+test("a queued tmux launch composes from its durable receipt during scan lag", async () => {
   const receipt = launchDeps().receipt!;
-  const res = resolveLaunchAttachCommand(launchDeps({
+  const res = await resolveLaunchAttachCommand(launchDeps({
     receipt: { ...receipt, transport: "tmux", state: "path-pending" },
   }));
   expect(res.ok).toBeTrue();
   if (res.ok) expect(res.value.command).toContain(`resume ${SESSION_ID}`);
 });
 
-test("a finalized launch composes from its durable receipt while the scanner catches up", () => {
-  const res = resolveLaunchAttachCommand(launchDeps());
+test("a finalized launch composes from its durable receipt while the scanner catches up", async () => {
+  const res = await resolveLaunchAttachCommand(launchDeps());
   expect(res.ok).toBe(true);
   if (res.ok) {
     expect(res.value.cwd).toBe(WORKTREE);
@@ -226,9 +225,9 @@ for (const { serviceTier, fast, expectedTier } of [
   { serviceTier: undefined, fast: true, expectedTier: "priority" },
   { serviceTier: undefined, fast: null, expectedTier: null },
 ]) {
-  test(`receipt attach preserves service tier ${serviceTier ?? `legacy fast=${fast}`}`, () => {
+  test(`receipt attach preserves service tier ${serviceTier ?? `legacy fast=${fast}`}`, async () => {
     const receipt = launchDeps().receipt!;
-    const res = resolveLaunchAttachCommand(launchDeps({
+    const res = await resolveLaunchAttachCommand(launchDeps({
       receipt: {
         ...receipt,
         launchProfile: { model: "gpt-6-astra", effort: "high", fast, serviceTier },
@@ -246,19 +245,20 @@ for (const { serviceTier, fast, expectedTier } of [
   });
 }
 
-test("a worker's terminal command refuses its native message tool; a person's keeps it", () => {
+test("a worker's terminal command refuses its native message tool; a person's keeps it", async () => {
   const launcher = { conversationId: "conversation_launcher" };
   const home = path.join(MCP_STUB_DIR, "worker-home");
-  const commands = [{ delegationDepth: 0, launcher }, { delegationDepth: 0, agentRole: "builder" }, { delegationDepth: 0, launcher, agentRole: "issue-reporter" }].flatMap((facts) => {
-    const byReceipt = resolveLaunchAttachCommand(launchDeps({ receipt: { ...launchDeps().receipt!, ...facts }, homeForAccount: () => home }));
+  const commands: string[][] = [];
+  for (const facts of [{ delegationDepth: 0, launcher }, { delegationDepth: 0, agentRole: "builder" }, { delegationDepth: 0, launcher, agentRole: "issue-reporter" }]) {
+    const byReceipt = await resolveLaunchAttachCommand(launchDeps({ receipt: { ...launchDeps().receipt!, ...facts }, homeForAccount: () => home }));
     const entry = file({ path: "/repo/rollout.jsonl", engine: "codex", root: "codex-sessions", cwd: WORKTREE });
-    const byPath = resolveAttachCommand(entry.path, deps([entry], {
+    const byPath = await resolveAttachCommand(entry.path, deps([entry], {
       launchedWorkerForPath: () => launchedWorker(facts),
       resumeSpecFor: (_root, _path, options) => resumeSpecForSession("codex", SESSION_ID, WORKTREE, home, options),
     }));
     if (!byReceipt.ok || !byPath.ok) throw new Error("the fixture launch must attach");
-    return [[byReceipt.value.command, byPath.value.command]];
-  });
+    commands.push([byReceipt.value.command, byPath.value.command]);
+  }
   for (const command of commands[0]!) {
     expect(command).toContain('matcher="send_message_to_user_async"');
     expect(command).toContain("conversation_launcher");
@@ -273,9 +273,9 @@ test("a worker's terminal command refuses its native message tool; a person's ke
 });
 
 for (const serviceTier of ["ultrafast", undefined]) {
-  test(`path attach preserves service tier ${serviceTier ?? "unset"}`, () => {
+  test(`path attach preserves service tier ${serviceTier ?? "unset"}`, async () => {
     const entry = file({ path: "/repo/rollout.jsonl", engine: "codex", root: "codex-sessions", cwd: WORKTREE });
-    const res = resolveAttachCommand(entry.path, deps([entry], {
+    const res = await resolveAttachCommand(entry.path, deps([entry], {
       launchProfileForPath: () => ({ model: "gpt-6-astra", effort: "high", serviceTier }),
       resumeSpecFor: (_root, _path, options) => resumeSpecForSession(
         "codex", SESSION_ID, options?.cwd ?? WORKTREE, ACCOUNT_HOME, options,
@@ -293,14 +293,14 @@ for (const serviceTier of ["ultrafast", undefined]) {
   });
 }
 
-test.each(["default", "bypassPermissions", "plan"])("Claude attach preserves recorded %s permissions through path and receipt", (permissionMode) => {
+test.each(["default", "bypassPermissions", "plan"])("Claude attach preserves recorded %s permissions through path and receipt", async (permissionMode) => {
   const entry = file({ path: "/root.jsonl", cwd: WORKTREE });
-  const res = resolveAttachCommand(entry.path, deps([entry], {
+  const res = await resolveAttachCommand(entry.path, deps([entry], {
     launchProfileForPath: () => ({ permissionMode }),
     resumeSpecFor: (_root, _path, options) => resumeSpecForSession("claude", SESSION_ID, WORKTREE, MCP_STUB_DIR, options),
   }));
   const launch = launchDeps();
-  const receipt = resolveLaunchAttachCommand({ ...launch, receipt: { ...launch.receipt!, engine: "claude",
+  const receipt = await resolveLaunchAttachCommand({ ...launch, receipt: { ...launch.receipt!, engine: "claude",
     key: { engine: "claude", sessionId: SESSION_ID }, launchProfile: { ...launch.receipt!.launchProfile, permissionMode } },
     homeForAccount: () => MCP_STUB_DIR,
   });
@@ -316,14 +316,14 @@ test.each([
   { name: "full", sandbox: "full" as const, permissionMode: "bypassPermissions", expectedFlag: "--dangerously-skip-permissions" },
   { name: "restricted", sandbox: "restricted" as const, permissionMode: "auto", expectedFlag: "'--permission-mode' 'auto'" },
   { name: "legacy read-only", sandbox: undefined, permissionMode: "plan", expectedFlag: "'--permission-mode' 'plan'" },
-])("Claude attach preserves $name permission mode and repository policy", ({ sandbox, permissionMode, expectedFlag }) => {
+])("Claude attach preserves $name permission mode and repository policy", async ({ sandbox, permissionMode, expectedFlag }) => {
   const entry = file({ path: "/root.jsonl", cwd: WORKTREE });
-  const pathSpec = resolveAttachCommand(entry.path, deps([entry], {
+  const pathSpec = await resolveAttachCommand(entry.path, deps([entry], {
     launchProfileForPath: () => ({ readOnly: true, sandbox, permissionMode }),
     resumeSpecFor: (_root, _path, options) => resumeSpecForSession("claude", SESSION_ID, WORKTREE, MCP_STUB_DIR, options),
   }));
   const launch = launchDeps();
-  const receipt = resolveLaunchAttachCommand({ ...launch, receipt: { ...launch.receipt!, engine: "claude",
+  const receipt = await resolveLaunchAttachCommand({ ...launch, receipt: { ...launch.receipt!, engine: "claude",
     key: { engine: "claude", sessionId: SESSION_ID },
     launchProfile: { ...launch.receipt!.launchProfile, readOnly: true, sandbox, permissionMode } },
     homeForAccount: () => MCP_STUB_DIR,
@@ -337,33 +337,33 @@ test.each([
   }
 });
 
-test("P1#6: a materialized transcript is preferred and resolved through the full path flow", () => {
+test("P1#6: a materialized transcript is preferred and resolved through the full path flow", async () => {
   const byPath = { ok: true as const, value: { engine: "codex" as const, accountId: "work", accountLabel: "work · codex", cwd: "/repo/worktree", command: "codex resume from-path", cdCommand: "cd '/repo/worktree'", fullCommand: "cd '/repo/worktree' && codex resume from-path" } };
-  const res = resolveLaunchAttachCommand(launchDeps({ materializedPath: "/repo/rollout.jsonl", resolveByPath: () => byPath }));
+  const res = await resolveLaunchAttachCommand(launchDeps({ materializedPath: "/repo/rollout.jsonl", resolveByPath: () => byPath }));
   expect(res).toEqual(byPath);
 });
 
-test("P1#6: a launch whose session has not bound yet is a clear 409, never a 400", () => {
+test("P1#6: a launch whose session has not bound yet is a clear 409, never a 400", async () => {
   const receipt = launchDeps().receipt!;
-  const res = resolveLaunchAttachCommand(launchDeps({ receipt: { ...receipt, key: null } }));
+  const res = await resolveLaunchAttachCommand(launchDeps({ receipt: { ...receipt, key: null } }));
   expect(res.ok).toBe(false);
   if (!res.ok) expect(res.status).toBe(409);
 });
 
-test("P1#6: an unknown launch id is a 404", () => {
-  const res = resolveLaunchAttachCommand(launchDeps({ receipt: null }));
+test("P1#6: an unknown launch id is a 404", async () => {
+  const res = await resolveLaunchAttachCommand(launchDeps({ receipt: null }));
   expect(res.ok).toBe(false);
   if (!res.ok) expect(res.status).toBe(404);
 });
 
-test("issue 663: the registry launch profile wins over the raw scan entry for cwd, model, and effort", () => {
+test("issue 663: the registry launch profile wins over the raw scan entry for cwd, model, and effort", async () => {
   /* The attach route walks PRE-OVERLAY scan entries: a Claude session arrives
      with no cwd and a `model` that is transcript provenance. Composing from
      those produced `cd '$HOME'` — where `--resume <id>` finds nothing — and a
      `--model` the operator had already reconfigured away from. */
   const entry = file({ path: "/root.jsonl", cwd: undefined, model: "fable-5", effort: "high" });
   const seen: Record<string, unknown>[] = [];
-  const res = resolveAttachCommand("/root.jsonl", deps([entry], {
+  const res = await resolveAttachCommand("/root.jsonl", deps([entry], {
     resumeSpecFor: (_root, path, options) => {
       seen.push({ ...options });
       return spec({ cwd: options?.cwd ?? "/home/user" });
@@ -387,10 +387,10 @@ test("issue 663: the registry launch profile wins over the raw scan entry for cw
   if (res.ok) expect(res.value.cdCommand).toBe("cd '/home/user/.agents/tools/live-log-viewer-next'");
 });
 
-test("issue 663: a conversation with no registry profile still composes from the scan entry", () => {
+test("issue 663: a conversation with no registry profile still composes from the scan entry", async () => {
   const entry = file({ path: "/root.jsonl", cwd: "/scanned/dir", model: "sonnet", effort: "high" });
   const seen: Record<string, unknown>[] = [];
-  const res = resolveAttachCommand("/root.jsonl", deps([entry], {
+  const res = await resolveAttachCommand("/root.jsonl", deps([entry], {
     resumeSpecFor: (_root, path, options) => {
       seen.push({ ...options });
       return spec({ cwd: options?.cwd ?? "/home/user" });
@@ -401,14 +401,35 @@ test("issue 663: a conversation with no registry profile still composes from the
   expect(seen[0]).toMatchObject({ cwd: "/scanned/dir", model: "sonnet", effort: "high" });
 });
 
-test("a terminal command cannot reopen a clean conversation with account instructions", () => {
+test("a changed profile or launch while probing cannot return a stale terminal command", async () => {
+  const profile = { cwd: WORKTREE, mcpServers: ["viewer", "telegram"] };
+  const entry = file({ engine: "codex" });
+  const result = await resolveAttachCommand(entry.path, deps([entry], {
+    launchProfileForPath: () => profile,
+    resumeSpecFor: async () => { profile.mcpServers.pop(); return spec(); },
+  }));
+  expect(result).toMatchObject({ ok: false, status: 409 });
+  let current = true;
+  const launch = launchDeps({
+    launchCurrent: () => current,
+    resumeSpecForSession: async () => { current = false; return spec(); },
+  });
+  expect(await resolveLaunchAttachCommand(launch)).toMatchObject({ ok: false, status: 409 });
+  current = true;
+  expect(await resolveLaunchAttachCommand({ ...launch, materializedPath: entry.path,
+    resolveByPath: async () => { current = false; return { ok: false, status: 404, error: "missing" }; },
+    resumeSpecForSession: () => { throw new Error("stale receipt"); },
+  })).toMatchObject({ ok: false, status: 409 });
+});
+
+test("a terminal command cannot reopen a clean conversation with account instructions", async () => {
   const startContext = { clean: true };
   const entry = file();
-  const result = resolveAttachCommand(entry.path, deps([entry], { launchProfileForPath: () => ({ startContext }) }));
+  const result = await resolveAttachCommand(entry.path, deps([entry], { launchProfileForPath: () => ({ startContext }) }));
   expect(result).toMatchObject({ ok: false, status: 409 });
   const launch = launchDeps();
   launch.receipt!.launchProfile.startContext = startContext;
-  expect(resolveLaunchAttachCommand(launch)).toMatchObject({ ok: false, status: 409 });
-  expect(resolveLaunchAttachCommand({ ...launch, materializedPath: entry.path,
+  expect(await resolveLaunchAttachCommand(launch)).toMatchObject({ ok: false, status: 409 });
+  expect(await resolveLaunchAttachCommand({ ...launch, materializedPath: entry.path,
     resolveByPath: () => { throw Error("unsafe fallback"); } })).toMatchObject({ ok: false, status: 409 });
 });

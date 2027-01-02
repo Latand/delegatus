@@ -400,6 +400,46 @@ const screenProps = {
   onOpenProject: () => {},
 };
 
+test("a missing explicitly selected Claude command offers an installation action", async () => {
+  const host = await render(<LegatusScreen {...screenProps} initial={{ project: null, seat: null, pending: false, owner: true, workers: null, orchestrators: [] }} initialSystem={null} />);
+  startAnswer = () => Response.json({ code: "ENGINE_NOT_CONNECTED", details: { engine: "claude", reason: "cli-missing" } }, { status: 409 });
+  await click(host.querySelector("[data-legatus-start]"));
+  await until(() => Boolean(host.querySelector("[data-legatus-start-error]")));
+  expect(host.querySelector("[data-legatus-start-error]")?.textContent).toBe("Claude Code is missing. Install the Claude CLI.");
+});
+
+test("a lost automatic start answer replays its key and shows the Claude notice once", async () => {
+  const host = await render(<LegatusScreen {...screenProps} initial={{ project: null, seat: null, pending: false, owner: true, workers: null, orchestrators: [] }} initialSystem={null} />);
+  startAnswer = () => { throw new Error("lost answer"); };
+  await click(host.querySelector("[data-legatus-start]"));
+  await until(() => Boolean(host.querySelector("[data-legatus-start-error]")));
+  startAnswer = () => Response.json({ ok: true, replayed: true, fallback: "claude" });
+  await click(host.querySelector("[data-legatus-start]"));
+  await until(() => Boolean(host.querySelector("[data-legatus-fallback]")));
+  const bodies = calls.filter(call => call.method === "POST").map(call => call.body);
+  expect(bodies).toHaveLength(2);
+  expect(bodies[1]).toEqual(bodies[0]);
+  expect(host.querySelectorAll("[data-legatus-fallback]")).toHaveLength(1);
+});
+
+test("a one-time Claude choice survives a lost answer without exposing diagnostics", async () => {
+  const host = await render(<LegatusScreen {...screenProps} initial={{ project: null, seat: null, pending: false, owner: true, workers: null, orchestrators: [] }} initialSystem={null} />);
+  startAnswer = () => Response.json({ error: "private details", codexFailure: "timeout", offerClaude: true }, { status: 409 });
+  await click(host.querySelector("[data-legatus-start]"));
+  await until(() => Boolean(host.querySelector("[data-legatus-claude]")));
+  expect(host.querySelector("[role=alert]")?.textContent).toBe("Codex timed out. Try again.");
+  startAnswer = () => { throw new Error("private details"); };
+  await click(host.querySelector("[data-legatus-claude]"));
+  await until(() => Boolean(host.querySelector("[data-legatus-start-error]")));
+  expect(host.textContent).not.toContain("private details");
+  startAnswer = () => Response.json({ ok: true });
+  await click(host.querySelector("[data-legatus-start]"));
+  await until(() => calls.filter(call => call.method === "POST").length === 3);
+  const bodies = calls.filter(call => call.method === "POST").map(call => call.body);
+  expect(bodies[1]).toMatchObject({ engine: "claude" });
+  expect(bodies[2]).toEqual(bodies[1]);
+});
+
 test("not started: the screen says so, «Start Legatus» sends one key per press until it is answered, and the forms still wait in the column", async () => {
   startAnswer = () => Response.json({ error: "the host has not answered yet" }, { status: 503 });
   const host = await render(<LegatusScreen {...screenProps} initial={{ project: null, seat: null, pending: false, owner: true, workers: null, orchestrators: [] }} initialSystem={null} />);
@@ -411,7 +451,7 @@ test("not started: the screen says so, «Start Legatus» sends one key per press
 
   await click(host.querySelector("[data-legatus-start]"));
   await until(() => Boolean(host.querySelector("[data-legatus-start-error]")));
-  expect(host.querySelector("[data-legatus-start-error]")!.textContent).toBe("Legatus did not start: the host has not answered yet");
+  expect(host.querySelector("[data-legatus-start-error]")!.textContent).toBe("Couldn’t confirm the start. Try again.");
   const first = calls.filter((call) => call.method === "POST").map((call) => (call.body as { clientRequestId: string }).clientRequestId);
   expect(first).toHaveLength(1);
   expect(first[0]).toMatch(/^legatus-start-[0-9a-f-]{36}$/);

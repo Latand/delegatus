@@ -314,6 +314,8 @@ export function parseRoleMappingPatch(raw: unknown): Partial<Record<RoleId, Role
  * goes only when the patch resets it; a
  * row equal to the shipped value is dropped, so "default" is a real state and a
  * later change to the shipped defaults reaches every role nobody touched.
+ * Legatus keeps explicit choices even at shipped values because only an
+ * unpinned launch may automatically switch engines.
  */
 export function applyRoleMappingPatch(
   stored: Partial<Record<RoleId, RoleOverride>>,
@@ -326,7 +328,7 @@ export function applyRoleMappingPatch(
     if (change.promptScaffold === null) delete row.promptScaffold;
     if (change.config !== undefined) {
       const config = change.config;
-      if (config === null || sameConfig(config, shipped)) delete row.config;
+      if (config === null || (id !== "legatus" && sameConfig(config, shipped))) delete row.config;
       else row.config = config;
     }
     if (change.variants !== undefined) {
@@ -645,8 +647,16 @@ export function mergeRoleDefinitions(overrides: Partial<Record<RoleId, RoleOverr
 /** The role table a launch reads. With a project, that project's own rows stand
     over the machine's. */
 export function loadRoleDefinitions(project = ""): RoleDefinition[] {
-  const roles = mergeRoleDefinitions(loadRoleOverrides().overrides);
-  return project ? withProjectRows(roles, readProjectRows(project)) : roles;
+  return loadLaunchRoles(project).roles;
+}
+
+export function loadLaunchRoles(project: string) {
+  const { overrides } = loadRoleOverrides();
+  const rows = project ? readProjectRows(project) : {};
+  return {
+    roles: withProjectRows(mergeRoleDefinitions(overrides), rows),
+    legatusPinned: !!(overrides.legatus?.config || rows.legatus),
+  };
 }
 
 function canonicalJson(value: unknown): string {

@@ -12,7 +12,7 @@ import { AgentRegistry, agentRegistry, closeAgentRegistryForTests, setAgentRegis
 import { spawnAdmissionBodyDigest } from "@/lib/agent/spawnIdentity";
 import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { resolveSpawnRole, roleFenceBlock, roleSpawnPrompt } from "@/lib/roles/registry";
-import { changeProjectRoleMapping, loadRoleDefinitionsOrDefaults, saveRoleOverrides } from "@/lib/roles/store";
+import { changeRoleMapping, loadRoleOverrides, changeProjectRoleMapping, loadRoleDefinitionsOrDefaults, saveRoleOverrides } from "@/lib/roles/store";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain } from "@/lib/selfUpdate/drain";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
@@ -95,6 +95,73 @@ afterEach(() => {
 const AT = "2026-07-29T00:00:00.000Z";
 const NEW_ID = "conversation_33333333-3333-4333-8333-333333333333";
 const OLD_ID = "conversation_44444444-4444-4444-8444-444444444444";
+
+test("Legatus keeps the saved engine through a reset during dispatch and switches on the next start", async () => {
+  const config = ROLE_DEFAULTS.find(role => role.id === "legatus")!.config;
+  expect(changeRoleMapping({ legatus: { config } }, {}).state).toBe("written");
+  const { deps, recorded } = dependencies({ resolveProject: undefined, engineReadiness: () => "connected", launchSettlement: () => ({ kind: "unreserved" }) });
+  const spawn = deps.spawn;
+  deps.spawn = async body => {
+    if (body.engine !== "codex") return spawn(body);
+    changeRoleMapping({ legatus: { config: null } }, {});
+    return { status: 503, body: { code: "codex_launch_check", reason: "config", error: "invalid settings" } };
+  };
+  const first = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "before-reset" }, () => true, deps);
+  expect(first.body.offerClaude).toBe(true);
+  expect(recorded.spawns).toHaveLength(0);
+  const request = { cwd: sandbox, clientRequestId: "legatus-fallback" };
+  const result = await executeLegatusSeatRequest(request, () => true, deps);
+  expect(result.body).toMatchObject({ fallback: "claude", seat: { engine: "claude" } });
+  expect(recorded.spawns[0]).toMatchObject({ engine: "claude", model: defaultModelFor("claude") });
+  expect((await executeLegatusSeatRequest(request, () => true, deps)).body).toMatchObject({ replayed: true, fallback: "claude" });
+  expect(recorded.spawns).toHaveLength(1);
+});
+
+test("an explicit Claude start and its replay carry no automatic switch notice", async () => {
+  const { deps, recorded } = dependencies({ resolveProject: undefined, engineReadiness: () => "connected" });
+  const request = { cwd: sandbox, clientRequestId: "legatus-explicit", engine: "claude", model: defaultModelFor("claude"), effort: "high", claudeFallback: true };
+  for (const replay of [false, true]) {
+    const result = await executeLegatusSeatRequest(request, () => true, deps);
+    expect(result.status).toBe(200);
+    expect(result.body.replayed === true).toBe(replay);
+    expect(result.body.fallback).toBeUndefined();
+  }
+  expect(recorded.spawns).toHaveLength(1);
+});
+
+test.each(["saved", "reset", "explicit", "disconnected", "default"])("Legatus respects the %s engine decision", async choice => {
+  if (choice === "saved" || choice === "reset") {
+    const shipped = ROLE_DEFAULTS.find(role => role.id === "legatus")!.config;
+    expect(changeRoleMapping({ legatus: { config: { engine: "claude", model: defaultModelFor("claude"), effort: "high" } } }, {}).state).toBe("written");
+    expect(changeRoleMapping({ legatus: { config: shipped } }, {}).state).toBe("written");
+    expect(loadRoleOverrides().overrides.legatus?.config).toEqual(shipped);
+    if (choice === "reset") {
+      expect(changeRoleMapping({ legatus: { config: null } }, {}).state).toBe("written");
+      expect(loadRoleOverrides().overrides.legatus?.config).toBeUndefined();
+    }
+  }
+  const { deps, recorded } = dependencies({ resolveProject: undefined,
+    engineReadiness: engine => engine === "codex" ? "cli-missing" : choice === "disconnected" ? "signed-out" : "connected" });
+  const result = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "legatus-choice",
+    ...(choice === "explicit" ? { engine: "codex" } : {}) }, () => true, deps);
+  if (choice === "default" || choice === "reset") {
+    expect(result.body.fallback).toBe("claude");
+    expect(recorded.spawns[0]?.engine).toBe("claude");
+  } else {
+    expect(result.body.codexFailure).toBe("cli-missing");
+    expect(result.body.offerClaude === true).toBe(choice !== "disconnected");
+    expect(recorded.spawns).toHaveLength(0);
+  }
+});
+
+test("an uncertain Codex dispatch never opens a second Legatus launch", async () => {
+  let calls = 0;
+  const { deps } = dependencies({ resolveProject: undefined, engineReadiness: () => "connected",
+    spawn: async () => { calls++; return { status: 503, body: { code: "codex_launch_check", launchId: "held" } }; } });
+  const result = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "legatus-uncertain" }, () => true, deps);
+  expect(result.status).toBe(503);
+  expect(calls).toBe(1);
+});
 
 test("Legatus uses a local service key and replays the designation without launching again", async () => {
   const { deps, recorded } = dependencies({ resolveProject: undefined });

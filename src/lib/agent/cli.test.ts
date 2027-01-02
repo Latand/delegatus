@@ -1,5 +1,5 @@
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -9,7 +9,7 @@ import { setCodexShellPolicyReaderForTest } from "@/lib/git/codexShellPolicy";
 
 import { resolveAttachCommand } from "./attachCommand";
 import { viewerMcpServerEnv } from "./spawnPolicy";
-import { parseCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
+import { parseCodexFeatures, readCodexFeaturesAsync, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
 import type { FileEntry } from "@/lib/types";
 import { sessionOriginFor } from "./pluginAllowlist";
 import { headlessCodexThreadConfig } from "@/lib/codexHeadlessConfig";
@@ -24,7 +24,7 @@ process.env.LLV_STATE_DIR = path.join(SANDBOX, "state");
 process.env.LLV_CODEX_HOME = path.join(SANDBOX, "legacy");
 process.env.LLV_CLAUDE_HOME = path.join(SANDBOX, "legacy-claude");
 
-const { claudeEnvPrefix, freshSpecFor, resumeSpecFor, resumeSpecForSession, withSpawnCapability, prepareAgentPublicationSpec } = await import("./cli");
+const { claudeEnvPrefix, freshSpecFor, freshSpawnSpec, resumeSpecFor, resumeSpecForSession, withSpawnCapability, prepareAgentPublicationSpec } = await import("./cli");
 const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
 const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
 const { saveTelegramSession, telegramConnectorTokenPath, telegramSessionPath } = await import("@/lib/telegram/sessionStore");
@@ -41,7 +41,7 @@ test("delegated Codex specs omit skills in terminal and structured launches; ope
     const options = { codexHome: home, omitSkillsInstructions: delegated };
     const fresh = freshSpecFor("codex", SANDBOX, options);
     const sessionId = ["11111111", "1111", "4111", "8111", "111111111111"].join("-");
-    const resumed = resumeSpecForSession("codex", sessionId, SANDBOX, home, fresh.launchProfile!)!;
+    const resumed = (await resumeSpecForSession("codex", sessionId, SANDBOX, home, fresh.launchProfile!))!;
     for (const spec of [fresh, resumed, await prepareAgentPublicationSpec(fresh)]) {
       expect(spec.command.includes("skills.include_instructions=false")).toBe(delegated);
       const profile = spec.launchProfile!;
@@ -61,7 +61,7 @@ test("delegated Codex specs omit skills in terminal and structured launches; ope
       durableLineage: { kind: "spawn", role: null, parentConversationId: null,
         depth: delegated ? 1 : 0, reviewsConversationId: null, memberships: [] } };
     for (const profile of [fresh.launchProfile!, { ...fresh.launchProfile!, omitSkillsInstructions: undefined }]) {
-      const attached = resolveAttachCommand(entry.path, {
+      const attached = await resolveAttachCommand(entry.path, {
         files: [entry], launchProfileForPath: () => profile,
         accountIdForPath: () => "account-a", accountLabelFor: () => "Account A",
         resumeSpecFor: (_root, _pathname, input) => resumeSpecForSession("codex", sessionId, SANDBOX, home, input),
@@ -72,7 +72,7 @@ test("delegated Codex specs omit skills in terminal and structured launches; ope
   }
 });
 
-test("fresh and resumed terminal launches deny all native agent routes and future features", () => {
+test("fresh and resumed terminal launches deny all native agent routes and future features", async () => {
   const home = path.join(SANDBOX, "legacy");
   fs.mkdirSync(path.join(home, "sessions"), { recursive: true });
   fs.writeFileSync(path.join(home, "config.toml"), "[mcp_servers]\n");
@@ -86,7 +86,7 @@ test("fresh and resumed terminal launches deny all native agent routes and futur
   process.env.LLV_CODEX_BINARY = binary;
   try {
   for (const allowed of [false, true]) {
-    for (const spec of [freshSpecFor("codex", SANDBOX, { codexHome: home, allowSubagents: allowed }), resumeSpecFor("codex-sessions", transcript, { allowSubagents: allowed })]) {
+    for (const spec of [freshSpecFor("codex", SANDBOX, { codexHome: home, allowSubagents: allowed }), await resumeSpecFor("codex-sessions", transcript, { allowSubagents: allowed })]) {
       expect(spec?.command).toContain("--no-daemon");
       expect(spec?.command).toContain(`agents.enabled=${allowed}`);
       expect(spec?.command).toContain("features.hooks=true");
@@ -105,7 +105,7 @@ test("fresh and resumed terminal launches deny all native agent routes and futur
   }
 });
 
-test("a granted terminal launch names its account's reviewer whenever it may ask", () => {
+test("a granted terminal launch names its account's reviewer whenever it may ask", async () => {
   const sessionId = randomUUID();
   const project = path.join(SANDBOX, "reviewer-project");
   fs.mkdirSync(path.join(project, ".codex"), { recursive: true });
@@ -131,9 +131,9 @@ test("a granted terminal launch names its account's reviewer whenever it may ask
     expect(reviewers(freshSpecFor("codex", project, { codexHome: home, allowSubagents: false }))).toEqual(['approvals_reviewer="user"']);
     // "default" is not a Codex policy, so the resumed terminal gets none.
     for (const permissionMode of ["on-request", "untrusted", "never", "default", undefined]) {
-      expect(reviewers(resumeSpecForSession("codex", sessionId, project, home, { allowSubagents: true, permissionMode })))
+      expect(reviewers(await resumeSpecForSession("codex", sessionId, project, home, { allowSubagents: true, permissionMode })))
         .toEqual(permissionMode === "never" ? [] : granted);
-      expect(reviewers(resumeSpecForSession("codex", sessionId, project, home, { allowSubagents: false, permissionMode })))
+      expect(reviewers(await resumeSpecForSession("codex", sessionId, project, home, { allowSubagents: false, permissionMode })))
         .toEqual(['approvals_reviewer="user"']);
     }
   }
@@ -143,7 +143,7 @@ test("a granted terminal launch names its account's reviewer whenever it may ask
   }
 });
 
-test("an account reviewer value cannot leave its shell argument", () => {
+test("an account reviewer value cannot leave its shell argument", async () => {
   const home = path.join(SANDBOX, "reviewer-quoting");
   fs.mkdirSync(home, { recursive: true });
   fs.writeFileSync(path.join(home, "config.toml"), `approvals_reviewer = "x'; echo injected; $(echo sub) '"\n`);
@@ -153,8 +153,8 @@ test("an account reviewer value cannot leave its shell argument", () => {
   fs.chmodSync(binary, 0o755);
   const previousBinary = process.env.LLV_CODEX_BINARY;
   process.env.LLV_CODEX_BINARY = binary;
-  let spec: ReturnType<typeof resumeSpecForSession>;
-  try { spec = resumeSpecForSession("codex", randomUUID(), SANDBOX, home, { allowSubagents: true }); }
+  let spec: Awaited<ReturnType<typeof resumeSpecForSession>>;
+  try { spec = await resumeSpecForSession("codex", randomUUID(), SANDBOX, home, { allowSubagents: true }); }
   finally {
     if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
     else process.env.LLV_CODEX_BINARY = previousBinary;
@@ -178,7 +178,7 @@ for (const engine of ["claude", "codex"] as const) for (const mode of ["fresh", 
   fs.writeFileSync(path.join(home, native), "Synthetic native memory stays intact.");
   const { resumeSpecForSession } = await import("./cli");
   const spec = mode === "fresh" ? freshSpecFor(engine, SANDBOX, { claudeConfigDir: home, codexHome: home, deferClaudeSpawnPolicy: true })
-    : resumeSpecForSession(engine, "12345678-1234-1234-1234-123456789abc", SANDBOX, home)!;
+    : (await resumeSpecForSession(engine, ["12345678", "1234", "1234", "1234", "123456789abc"].join("-"), SANDBOX, home))!;
   const admitted = withSpawnCapability(spec, "a".repeat(43), { ...process.env, LLV_VIEWER_PORT: String(server.port) });
   let hook: { command: string; additionalContextLimit: number };
   if (engine === "codex") {
@@ -435,7 +435,7 @@ test("tmux Codex enumerates MCP servers from the launched working directory", ()
   }
 });
 
-test("fresh and resumed tmux Codex enumerate project and system MCP servers when user config is absent", () => {
+test("fresh and resumed tmux Codex enumerate project and system MCP servers when user config is absent", async () => {
   const home = process.env.LLV_CODEX_HOME!;
   const cwd = path.join(SANDBOX, "codex-project-only");
   const binary = path.join(SANDBOX, "codex-mcp-list-project-only");
@@ -460,7 +460,7 @@ test("fresh and resumed tmux Codex enumerate project and system MCP servers when
     expect(fs.existsSync(marker)).toBeTrue();
     expect(spec.command).toContain("'mcp_servers.project-sentinel.enabled=false'");
     expect(spec.command).toContain("'mcp_servers.system-sentinel.enabled=false'");
-    const resumed = resumeSpecFor("codex-sessions", transcript);
+    const resumed = await resumeSpecFor("codex-sessions", transcript);
     expect(resumed?.command).toContain("'mcp_servers.project-sentinel.enabled=false'");
     expect(resumed?.command).toContain("'mcp_servers.system-sentinel.enabled=false'");
   } finally {
@@ -469,7 +469,7 @@ test("fresh and resumed tmux Codex enumerate project and system MCP servers when
   }
 });
 
-test("finding 1: attach enumerates MCP servers at the RECORDED project cwd even when the transcript head sniffs to $HOME", () => {
+test("finding 1: attach enumerates MCP servers at the RECORDED project cwd even when the transcript head sniffs to $HOME", async () => {
   const home = process.env.LLV_CODEX_HOME!;
   const project = path.join(SANDBOX, "finding1-recorded-project");
   const binary = path.join(SANDBOX, "codex-mcp-list-finding1");
@@ -495,7 +495,7 @@ test("finding 1: attach enumerates MCP servers at the RECORDED project cwd even 
       proc: null, pid: null, model: null, effort: null, fast: false, pendingQuestion: null, waitingInput: null,
       cwd: project,
     } as unknown as FileEntry;
-    const res = resolveAttachCommand(transcript, {
+    const res = await resolveAttachCommand(transcript, {
       files: [file],
       resumeSpecFor,
       accountIdForPath: () => "terra",
@@ -518,49 +518,114 @@ test("finding 1: attach enumerates MCP servers at the RECORDED project cwd even 
   }
 });
 
-test("fresh and resumed tmux Codex fail closed when layered enumeration fails without user config", () => {
-  const home = process.env.LLV_CODEX_HOME!;
-  const cwd = path.join(SANDBOX, "codex-enumeration-failure");
-  const binary = path.join(SANDBOX, "codex-mcp-list-no-user-failure");
-  const transcript = path.join(home, "sessions", "2026", "07", "23", "rollout-019fa1b2-c3d4-0567-8899-aabbccddee00.jsonl");
-  fs.mkdirSync(cwd, { recursive: true });
-  fs.mkdirSync(path.dirname(transcript), { recursive: true });
-  fs.rmSync(path.join(home, "config.toml"), { force: true });
-  fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd } }) + "\n");
-  fs.writeFileSync(binary, "#!/bin/sh\nexit 1\n");
-  fs.chmodSync(binary, 0o755);
-  const previousBinary = process.env.LLV_CODEX_BINARY;
-  process.env.LLV_CODEX_BINARY = binary;
+function probeTest(title: string, run: (binary: string) => Promise<void>) {
+  test(title, async () => {
+    const binary = path.join(SANDBOX, "probe");
+    const previous = process.env.LLV_CODEX_BINARY;
+    process.env.LLV_CODEX_BINARY = binary;
+    try { await run(binary); }
+    finally {
+      if (previous === undefined) delete process.env.LLV_CODEX_BINARY;
+      else process.env.LLV_CODEX_BINARY = previous;
+    }
+  }, 30000);
+}
+
+function mcpProbe(binary: string, listing: string, table: unknown) {
+  fs.writeFileSync(binary, `#!${process.execPath}
+import { createInterface } from "node:readline";
+if (process.argv.includes("list")) { ${listing} }
+if (!process.argv.includes("features.plugins=false") || !process.argv.includes("app-server")) process.exit(2);
+const config = { mcp_servers: ${JSON.stringify(table)} };
+if (!config.mcp_servers) console.error(process.cwd() + " private-setting");
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (!id) continue;
+  const reply = method === "initialize" ? { result: {} } :
+    params.cwd === process.cwd() && config.mcp_servers ? { result: { config } } :
+    { error: { code: -32603, message: "invalid config.toml private-setting" } };
+  console.log(JSON.stringify({ id, ...reply }));
+}
+`, { mode: 0o700 });
+}
+
+probeTest("copied commands refuse failed listings even when native settings are readable", async binary => {
+  mcpProbe(binary, 'console.error("Error: failed to load config private-value"); process.exit(9)', { viewer: {}, project: {} });
+  const warnings = spyOn(console, "warn").mockImplementation(() => {});
   try {
-    expect(() => freshSpecFor("codex", cwd, { codexHome: home })).toThrow("could not be enumerated safely");
-    expect(() => resumeSpecFor("codex-sessions", transcript)).toThrow("could not be enumerated safely");
-  } finally {
-    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
-    else process.env.LLV_CODEX_BINARY = previousBinary;
+    await expect(resumeSpecForSession("codex", "1".repeat(36), SANDBOX, SANDBOX, { hostTerminal: true }))
+      .rejects.toMatchObject({ reason: "config" });
+    expect(() => freshSpecFor("codex", SANDBOX, { codexHome: SANDBOX })).toThrow("config");
+    mcpProbe(binary, 'console.log("noise []"); process.exit(0)', null);
+    expect(() => freshSpecFor("codex", SANDBOX, { codexHome: SANDBOX })).toThrow("unreadable-list");
+    await expect(freshSpawnSpec("codex", SANDBOX, { codexHome: SANDBOX })).rejects.toMatchObject({ reason: "config" });
+    const log = warnings.mock.calls.flat().join(" ");
+    expect(log).toContain("exit=9");
+    expect(log).toContain("failed to load config");
+    expect(log).toContain("reason=config stderr=[redacted] native exit=");
+    expect(log).not.toContain(SANDBOX);
+    expect(log).not.toContain("private-");
+  } finally { warnings.mockRestore(); }
+});
+
+probeTest("listing, native recovery and feature timeouts leave concurrent requests responsive", async binary => {
+  for (const dir of ["listing", "bridge", "features"]) fs.mkdirSync(path.join(SANDBOX, dir));
+  fs.writeFileSync(binary, `#!${process.execPath}
+if (process.argv.includes("features") || process.cwd().endsWith("listing") ||
+  process.cwd().endsWith("bridge") && process.argv.includes("app-server")) await Bun.sleep(20000);
+console.log("[]");
+if (process.cwd().endsWith("bridge")) process.exit(1);
+`, { mode: 0o700 });
+  const restore = setCodexFeatureReaderForTest(undefined);
+  let last = performance.now(), longest = 0;
+  const tick = () => {
+    const now = performance.now();
+    longest = Math.max(longest, now - last);
+    last = now;
+  };
+  const timer = setInterval(tick, 25);
+  try {
+    const results = await Promise.allSettled([
+      freshSpawnSpec("codex", path.join(SANDBOX, "bridge"), { codexHome: SANDBOX }),
+      resumeSpecForSession("codex", "1".repeat(36), path.join(SANDBOX, "listing"), SANDBOX),
+      freshSpawnSpec("codex", path.join(SANDBOX, "features"), { codexHome: SANDBOX }),
+    ]);
+    tick();
+    expect(longest).toBeLessThan(2000);
+    for (const result of results) expect(result).toMatchObject({ status: "rejected", reason: { reason: "timeout" } });
+  } finally { clearInterval(timer); restore(); }
+});
+
+probeTest("project-only Viewer stays in the structured thread on an unreadable listing", async binary => {
+  const table = { viewer: { command: "project-viewer" }, "other.one": { command: "deny" } };
+  mcpProbe(binary, 'console.log("banner []"); process.exit(0)', table);
+  const spec = await freshSpawnSpec("codex", SANDBOX, { codexHome: SANDBOX, mcpServers: ["other.one"] });
+  expect(spec.command).toBe("");
+  expect(spec.codexPublication).toBeUndefined();
+  const config = headlessCodexThreadConfig({ config: { mcp_servers: table } }, false, spec.launchProfile!.mcpServers);
+  expect(config.mcp_servers).toMatchObject({
+    viewer: { enabled: true, command: "project-viewer" }, "other.one": { enabled: false },
+  });
+});
+
+probeTest("successful listing keeps the original terminal overrides and resume argv", async binary => {
+  mcpProbe(binary, 'console.log(JSON.stringify([{name:"viewer"}, {name:"off",enabled:false}])); process.exit(0)', {});
+  for (const spec of [freshSpecFor("codex", SANDBOX, { codexHome: SANDBOX }),
+    await freshSpawnSpec("codex", SANDBOX, { codexHome: SANDBOX }),
+    await resumeSpecForSession("codex", "1".repeat(36), SANDBOX, SANDBOX)]) {
+    expect(spec!.command.match(/mcp_servers[^']+/g)).toEqual(["mcp_servers.viewer.enabled=true", "mcp_servers.off.enabled=false"]);
+    expect(spec!.command).not.toContain(" --cd ");
   }
 });
 
-test("tmux Codex rejects invalid native enumeration even when user config is locally parseable", () => {
-  const home = path.join(SANDBOX, "codex-mcp-invalid-native-output");
-  const binary = path.join(SANDBOX, "codex-mcp-list-invalid-output");
-  fs.mkdirSync(home, { recursive: true });
-  fs.writeFileSync(path.join(home, "config.toml"), [
-    "[mcp_servers.viewer]",
-    'command = "viewer-mcp"',
-    "[mcp_servers.unrelated]",
-    'command = "unrelated-mcp"',
-    "",
-  ].join("\n"));
-  fs.writeFileSync(binary, "#!/bin/sh\nprintf invalid-json\n");
-  fs.chmodSync(binary, 0o755);
-  const previousBinary = process.env.LLV_CODEX_BINARY;
-  process.env.LLV_CODEX_BINARY = binary;
+probeTest("feature banners and unsupported commands have distinct causes", async binary => {
+  const restore = setCodexFeatureReaderForTest(undefined);
   try {
-    expect(() => freshSpecFor("codex", SANDBOX, { codexHome: home })).toThrow("could not be enumerated safely");
-  } finally {
-    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
-    else process.env.LLV_CODEX_BINARY = previousBinary;
-  }
+    fs.writeFileSync(binary, "#!/bin/sh\necho banner\necho multi_agent stable true\n", { mode: 0o700 });
+    await expect(readCodexFeaturesAsync(binary)).rejects.toMatchObject({ reason: "unreadable-features" });
+    fs.writeFileSync(binary, "#!/bin/sh\necho 'error: unrecognized subcommand' >&2\nexit 2\n");
+    await expect(readCodexFeaturesAsync(binary)).rejects.toMatchObject({ reason: "too-old" });
+  } finally { restore(); }
 });
 
 test("fresh tmux Claude uses its exclusive native MCP file", () => {
@@ -591,7 +656,7 @@ test("fresh tmux Claude uses its exclusive native MCP file", () => {
   expect(spec.launchProfile?.mcpServers).toEqual(["viewer"]);
 });
 
-test("a resume rebuilds its command from the re-bounded grant, not the stored list", () => {
+test("a resume rebuilds its command from the re-bounded grant, not the stored list", async () => {
   const home = process.env.LLV_CLAUDE_HOME!;
   const transcript = path.join(home, "projects", "-repo", "019fa1b2-c3d4-0567-8899-aabbccddef77.jsonl");
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
@@ -607,7 +672,7 @@ test("a resume rebuilds its command from the re-bounded grant, not the stored li
 
   /* Launch profiles are durable and editable by hand, so a resume renders from
      the re-validated grant instead of throwing or trusting storage (#739). */
-  const resumed = resumeSpecFor("claude-projects", transcript, {
+  const resumed = await resumeSpecFor("claude-projects", transcript, {
     mcpServers: ["viewer", "slack"],
   });
   const mcpConfigPath = resumed!.command.match(/'--mcp-config' '([^']+)'/)![1]!;
@@ -618,13 +683,13 @@ test("a resume rebuilds its command from the re-bounded grant, not the stored li
   } });
 });
 
-test("allowSubagents enables Codex multi-agent for fresh and resumed launches", () => {
+test("allowSubagents enables Codex multi-agent for fresh and resumed launches", async () => {
   const transcript = path.join(SANDBOX, "legacy", "sessions", "2026", "07", "14", "rollout-019f5f2f-743a-7f23-7773-3cf2dd4b4168.jsonl");
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd: SANDBOX } }) + "\n");
 
   const fresh = freshSpecFor("codex", SANDBOX, { allowSubagents: true });
-  const resumed = resumeSpecFor("codex-sessions", transcript, { allowSubagents: true });
+  const resumed = await resumeSpecFor("codex-sessions", transcript, { allowSubagents: true });
 
   expect(fresh.command).not.toContain("--disable");
   expect(fresh.launchProfile?.allowSubagents).toBe(true);
@@ -670,7 +735,7 @@ test("fresh read-only Claude commands accept a non-interactive permission mode",
   expect(spec.launchProfile).toMatchObject({ readOnly: true, permissionMode: "dontAsk" });
 });
 
-test("Codex resume derives its owning account home from the transcript path", () => {
+test("Codex resume derives its owning account home from the transcript path", async () => {
   const transcript = path.join(SANDBOX, "legacy", "sessions", "2026", "07", "09", "rollout-019f423a-d6e9-7903-7597-3e676b6ff3d4.jsonl");
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd: SANDBOX } }) + "\n");
@@ -682,7 +747,7 @@ test("Codex resume derives its owning account home from the transcript path", ()
     "",
   ].join("\n"));
 
-  const spec = resumeSpecFor("codex-sessions", transcript);
+  const spec = await resumeSpecFor("codex-sessions", transcript);
 
   expect(spec?.command).toStartWith(
     `( unset LLV_TELEGRAM_MCP_TOKEN; env -u LLV_TOKEN -u LLV_TELEGRAM_MCP_TOKEN -u DELEGATUS_TOKEN -u LLV_OPERATOR_TOKEN -u DELEGATUS_OPERATOR_TOKEN CODEX_HOME='${path.join(SANDBOX, "legacy")}' `,
@@ -700,12 +765,12 @@ test.each([
   { name: "unknown origin", transcriptMode: null, configuredMode: null, expected: "default" },
   { name: "Delegatus bypass launch", transcriptMode: "default", configuredMode: "bypassPermissions", expected: "bypassPermissions" },
   { name: "malformed stored mode", transcriptMode: "default", configuredMode: "invalid mode", expected: "default" },
-])("Claude resume preserves $name permissions", ({ name, transcriptMode, configuredMode, expected }) => {
+])("Claude resume preserves $name permissions", async ({ name, transcriptMode, configuredMode, expected }) => {
   const transcript = path.join(process.env.LLV_CLAUDE_HOME!, "projects", name, `${PERMISSION_SESSION_ID}.jsonl`);
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, JSON.stringify({ type: "user", cwd: SANDBOX, permissionMode: transcriptMode }) + "\n");
   const options = configuredMode ? { permissionMode: configuredMode } : {};
-  const spec = resumeSpecFor("claude-projects", transcript, options)!;
+  const spec = (await resumeSpecFor("claude-projects", transcript, options))!;
   expect(spec).not.toBeNull();
   expect(spec.command.includes("--dangerously-skip-permissions")).toBe(expected === "bypassPermissions");
   if (expected !== "bypassPermissions") expect(spec.command).toContain(`'--permission-mode' '${expected}'`);
@@ -723,18 +788,18 @@ test.each([
   const transcript = path.join(process.env.LLV_CLAUDE_HOME!, "projects", name, `${PERMISSION_SESSION_ID}.jsonl`);
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
-  const spec = resumeSpecFor("claude-projects", transcript, { cwd: SANDBOX })!;
+  const spec = (await resumeSpecFor("claude-projects", transcript, { cwd: SANDBOX }))!;
   expect(spec.launchProfile?.permissionMode).toBe(expected);
   expect(spec.command.includes("--dangerously-skip-permissions")).toBe(expected === "bypassPermissions");
   const { readClaudePermissionMode } = await import("./claudePermissionMode");
   expect(await readClaudePermissionMode(transcript) ?? "default").toBe(expected);
 });
 
-test("read-only Claude resume keeps plan mode when the transcript records bypass", () => {
+test("read-only Claude resume keeps plan mode when the transcript records bypass", async () => {
   const transcript = path.join(process.env.LLV_CLAUDE_HOME!, "projects", "readonly", `${PERMISSION_SESSION_ID}.jsonl`);
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, JSON.stringify({ type: "user", permissionMode: "bypassPermissions" }) + "\n");
-  const spec = resumeSpecFor("claude-projects", transcript, { cwd: SANDBOX, readOnly: true })!;
+  const spec = (await resumeSpecFor("claude-projects", transcript, { cwd: SANDBOX, readOnly: true }))!;
   expect(spec.launchProfile?.permissionMode).toBe("plan");
   expect(spec.command).toContain("'--permission-mode' 'plan'");
   expect(spec.command).not.toContain("--dangerously-skip-permissions");
@@ -746,23 +811,23 @@ test("Claude resume uses confirmations for incomplete or unreadable mode evidenc
   const transcript = path.join(process.env.LLV_CLAUDE_HOME!, "projects", "incomplete", `${PERMISSION_SESSION_ID}.jsonl`);
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, JSON.stringify({ type: "user", permissionMode: "bypassPermissions" }) + '\n{"type":');
-  expect(resumeSpecFor("claude-projects", transcript, { cwd: SANDBOX })?.launchProfile?.permissionMode).toBe("default");
+  expect((await resumeSpecFor("claude-projects", transcript, { cwd: SANDBOX }))?.launchProfile?.permissionMode).toBe("default");
   for (const pathname of [transcript, `${transcript}.missing`, path.dirname(transcript)]) {
     expect(readClaudePermissionModeSync(pathname)).toBeNull();
     expect(await readClaudePermissionMode(pathname)).toBeNull();
   }
-  const spec = resumeSpecForSession("claude", PERMISSION_SESSION_ID, SANDBOX, process.env.LLV_CLAUDE_HOME!)!;
+  const spec = (await resumeSpecForSession("claude", PERMISSION_SESSION_ID, SANDBOX, process.env.LLV_CLAUDE_HOME!))!;
   expect(spec.command).toContain("'--permission-mode' 'default'");
   expect(spec.command).not.toContain("--dangerously-skip-permissions");
 });
 
-test("resume preserves the transcript model and reasoning effort for both engines", () => {
+test("resume preserves the transcript model and reasoning effort for both engines", async () => {
   const codexTranscript = path.join(SANDBOX, "legacy", "sessions", "2026", "07", "09", "rollout-019f423a-d6e9-7903-7597-3e676b6ff3d4.jsonl");
   const claudeTranscript = path.join(process.env.LLV_CLAUDE_HOME!, "projects", "-repo", "019f423a-d6e9-7903-7597-3e676b6ff3d4.jsonl");
   fs.mkdirSync(path.dirname(claudeTranscript), { recursive: true });
   fs.writeFileSync(claudeTranscript, JSON.stringify({ cwd: SANDBOX }) + "\n");
-  const codex = resumeSpecFor("codex-sessions", codexTranscript, { model: "gpt-5.6-terra", effort: "xhigh" });
-  const claude = resumeSpecFor("claude-projects", claudeTranscript, {
+  const codex = await resumeSpecFor("codex-sessions", codexTranscript, { model: "gpt-5.6-terra", effort: "xhigh" });
+  const claude = await resumeSpecFor("claude-projects", claudeTranscript, {
     model: "opus",
     effort: "max",
   });
@@ -776,14 +841,14 @@ test("resume preserves the transcript model and reasoning effort for both engine
   expect(claude?.launchProfile).toMatchObject({ permissionMode: "default" });
 });
 
-test("resume preserves read-only execution policy for both engines", () => {
+test("resume preserves read-only execution policy for both engines", async () => {
   const codexTranscript = path.join(SANDBOX, "legacy", "sessions", "2026", "07", "09", "rollout-019f423a-d6e9-7903-7597-3e676b6ff3d4.jsonl");
   const claudeTranscript = path.join(process.env.LLV_CLAUDE_HOME!, "projects", "-repo", "019f423a-d6e9-7903-7597-3e676b6ff3d4.jsonl");
   fs.mkdirSync(path.dirname(claudeTranscript), { recursive: true });
   fs.writeFileSync(claudeTranscript, JSON.stringify({ cwd: SANDBOX }) + "\n");
 
-  const codex = resumeSpecFor("codex-sessions", codexTranscript, { readOnly: true, permissionMode: "never" });
-  const claude = resumeSpecFor("claude-projects", claudeTranscript, { readOnly: true, permissionMode: "plan" });
+  const codex = await resumeSpecFor("codex-sessions", codexTranscript, { readOnly: true, permissionMode: "never" });
+  const claude = await resumeSpecFor("claude-projects", claudeTranscript, { readOnly: true, permissionMode: "plan" });
 
   expect(codex?.command).toContain("--sandbox read-only");
   expect(codex?.command).toContain("--ask-for-approval 'never'");
@@ -796,10 +861,10 @@ test("resume preserves read-only execution policy for both engines", () => {
 test.each([
   { sandbox: "full" as const, permissionMode: "bypassPermissions", expected: "--dangerously-skip-permissions" },
   { sandbox: "restricted" as const, permissionMode: "auto", expected: "'--permission-mode' 'auto'" },
-])("pipeline Claude resume keeps $sandbox execution mode beside read-only repository policy", ({ sandbox, permissionMode, expected }) => {
-  const spec = resumeSpecForSession("claude", PERMISSION_SESSION_ID, SANDBOX, process.env.LLV_CLAUDE_HOME!, {
+])("pipeline Claude resume keeps $sandbox execution mode beside read-only repository policy", async ({ sandbox, permissionMode, expected }) => {
+  const spec = (await resumeSpecForSession("claude", PERMISSION_SESSION_ID, SANDBOX, process.env.LLV_CLAUDE_HOME!, {
     readOnly: true, sandbox, permissionMode,
-  })!;
+  }))!;
   expect(spec.command).toContain(expected);
   expect(spec.command).not.toContain("'--permission-mode' 'plan'");
   expect(spec.launchProfile).toMatchObject({ readOnly: true, sandbox, permissionMode });
@@ -808,33 +873,33 @@ test.each([
 test.each([
   { sandbox: "full" as const, expected: "--sandbox danger-full-access" },
   { sandbox: "restricted" as const, expected: "--sandbox workspace-write" },
-])("pipeline Codex resume keeps $sandbox execution boundary", ({ sandbox, expected }) => {
-  const spec = resumeSpecForSession("codex", PERMISSION_SESSION_ID, SANDBOX, SANDBOX, {
+])("pipeline Codex resume keeps $sandbox execution boundary", async ({ sandbox, expected }) => {
+  const spec = (await resumeSpecForSession("codex", PERMISSION_SESSION_ID, SANDBOX, SANDBOX, {
     readOnly: true, sandbox,
-  })!;
+  }))!;
   expect(spec.command).toContain(expected);
   expect(spec.command).not.toContain("--sandbox read-only");
   expect(spec.launchProfile).toMatchObject({ readOnly: true, sandbox });
 });
 
-test("Claude resume normalizes transcript families and omits unknown model overrides", () => {
+test("Claude resume normalizes transcript families and omits unknown model overrides", async () => {
   const transcript = path.join(process.env.LLV_CLAUDE_HOME!, "projects", "-repo", "019f423a-d6e9-7903-7597-3e676b6ff3d4.jsonl");
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, JSON.stringify({ cwd: SANDBOX }) + "\n");
 
-  expect(resumeSpecFor("claude-projects", transcript, { model: "claude-fable-20260701" })?.command)
+  expect((await resumeSpecFor("claude-projects", transcript, { model: "claude-fable-20260701" }))?.command)
     .toContain("'--model' 'fable'");
   /* A pinned release resumes as itself: the `fable` alias runs Fable 5.1 on the
      2.1.318 CLI runs Fable 5.1, so folding a Fable 5.2 conversation to it would switch it back. */
-  expect(resumeSpecFor("claude-projects", transcript, { model: "claude-fable-5-2" })?.command)
+  expect((await resumeSpecFor("claude-projects", transcript, { model: "claude-fable-5-2" }))?.command)
     .toContain("'--model' 'claude-fable-5-2'");
-  expect(resumeSpecFor("claude-projects", transcript, { model: "claude-fable-5-1-20260901" })?.command)
+  expect((await resumeSpecFor("claude-projects", transcript, { model: "claude-fable-5-1-20260901" }))?.command)
     .toContain("'--model' 'claude-fable-5-1'");
-  expect(resumeSpecFor("claude-projects", transcript, { model: "mythos-1" })?.command)
+  expect((await resumeSpecFor("claude-projects", transcript, { model: "mythos-1" }))?.command)
     .not.toContain("'--model'");
 });
 
-test("managed Codex commands pin file-backed credential storage", () => {
+test("managed Codex commands pin file-backed credential storage", async () => {
   const account = createManagedCodexAccount("Review");
   const fresh = freshSpecFor("codex", SANDBOX, { codexHome: account.home, model: "gpt-5" });
   const transcript = path.join(account.sessionsDir, "2026", "07", "09", "rollout-019f423a-d6e9-7903-7597-3e676b6ff3d4.jsonl");
@@ -842,13 +907,13 @@ test("managed Codex commands pin file-backed credential storage", () => {
   fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd: SANDBOX } }) + "\n");
 
   expect(fresh.command).toContain("cli_auth_credentials_store=file");
-  expect(resumeSpecFor("codex-sessions", transcript)?.command).toContain("cli_auth_credentials_store=file");
+  expect((await resumeSpecFor("codex-sessions", transcript))?.command).toContain("cli_auth_credentials_store=file");
   expect(fresh.command.indexOf("cli_auth_credentials_store=file")).toBeLessThan(fresh.command.indexOf("gpt-5"));
-  const resumed = resumeSpecFor("codex-sessions", transcript)?.command ?? "";
+  const resumed = (await resumeSpecFor("codex-sessions", transcript))?.command ?? "";
   expect(resumed.indexOf("cli_auth_credentials_store=file")).toBeLessThan(resumed.indexOf(" resume "));
 });
 
-test("managed Claude fresh and resume commands pin the transcript owner and scrub shadowing env", () => {
+test("managed Claude fresh and resume commands pin the transcript owner and scrub shadowing env", async () => {
   const account = createManagedClaudeAccount("Claude Work");
   const fresh = freshSpecFor("claude", "/repo", { claudeConfigDir: account.home, claudeProjectsDir: account.projectsDir });
   const transcript = fresh.transcript!;
@@ -866,7 +931,7 @@ test("managed Claude fresh and resume commands pin the transcript owner and scru
     hooks: { PreToolUse: Array<{ matcher: string }> };
   };
   expect(settings.hooks.PreToolUse.some((group) => group.matcher === "Task|Agent|Workflow|TeamCreate|TeamDelete|SendMessage")).toBe(true);
-  const resumed = resumeSpecFor("claude-projects", transcript)?.command ?? "";
+  const resumed = (await resumeSpecFor("claude-projects", transcript))?.command ?? "";
   expect(resumed).toContain(`CLAUDE_CONFIG_DIR='${account.home}'`);
   expect(resumed).toContain(`'--strict-mcp-config' '--mcp-config' '${path.join(account.home, ".llv", "spawn-mcp", `resume-${sid}.json`)}'`);
   expect(resumed).toContain("--resume");
@@ -887,19 +952,19 @@ test("Claude child environment keeps each account home and removes the inherited
   }
 });
 
-test("legacy Claude fresh and resumed commands pin the same store as browser login", () => {
+test("legacy Claude fresh and resumed commands pin the same store as browser login", async () => {
   const home = process.env.LLV_CLAUDE_HOME!;
   const fresh = freshSpecFor("claude", SANDBOX);
   fs.mkdirSync(path.dirname(fresh.transcript!), { recursive: true });
   fs.writeFileSync(fresh.transcript!, JSON.stringify({ cwd: SANDBOX }) + "\n");
-  const resumed = resumeSpecFor("claude-projects", fresh.transcript!)!;
+  const resumed = (await resumeSpecFor("claude-projects", fresh.transcript!))!;
   for (const spec of [fresh, resumed]) {
     expect(spec.command).toContain(`CLAUDE_CONFIG_DIR='${home}'`);
     expect(spec.command).toContain("-u CLAUDE_SECURESTORAGE_CONFIG_DIR");
   }
 });
 
-test("allowSubagents retains process cleanup on managed Claude fresh and resumed spawns", () => {
+test("allowSubagents retains process cleanup on managed Claude fresh and resumed spawns", async () => {
   const account = createManagedClaudeAccount("Claude Orchestrator");
 
   const fresh = freshSpecFor("claude", "/repo", {
@@ -914,7 +979,7 @@ test("allowSubagents retains process cleanup on managed Claude fresh and resumed
 
   fs.mkdirSync(path.dirname(fresh.transcript!), { recursive: true });
   fs.writeFileSync(fresh.transcript!, JSON.stringify({ cwd: "/repo" }) + "\n");
-  resumeSpecFor("claude-projects", fresh.transcript!, { allowSubagents: true });
+  await resumeSpecFor("claude-projects", fresh.transcript!, { allowSubagents: true });
   const resumedSettings = JSON.parse(fs.readFileSync(
     path.join(account.home, ".llv", "spawn-settings", `resume-${sid}.json`),
     "utf8",
@@ -961,8 +1026,8 @@ test("a host-terminal resume spec resolves the CLI as the host, not the containe
   process.env.LLV_DOCKER_NSENTER_SHIMS = "1";
   try {
     const sessionId = "12345678-1234-1234-1234-123456789abc";
-    const inContainer = resumeSpecForSession("claude", sessionId, SANDBOX, account.home, {});
-    const forHost = resumeSpecForSession("claude", sessionId, SANDBOX, account.home, { hostTerminal: true });
+    const inContainer = await resumeSpecForSession("claude", sessionId, SANDBOX, account.home, {});
+    const forHost = await resumeSpecForSession("claude", sessionId, SANDBOX, account.home, { hostTerminal: true });
     expect(forHost).not.toBeNull();
     expect(inContainer).not.toBeNull();
     expect(forHost!.command.includes("/usr/local/bin/claude")).toBe(false);
@@ -985,7 +1050,7 @@ test("with the HTTP flag, a terminal attach/resume command keeps the stdio Viewe
   delete process.env.LLV_TOKEN;
   try {
     const sessionId = ["23456789", "2345", "4345", "8345", "23456789abcd"].join("-");
-    const spec = resumeSpecForSession("claude", sessionId, SANDBOX, account.home, { hostTerminal: true });
+    const spec = await resumeSpecForSession("claude", sessionId, SANDBOX, account.home, { hostTerminal: true });
     const configPath = path.join(account.home, ".llv", "spawn-mcp", `resume-${sessionId}.json`);
     expect(spec!.command).toContain(configPath);
     const viewer = (JSON.parse(fs.readFileSync(configPath, "utf8")) as { mcpServers: Record<string, Record<string, unknown>> }).mcpServers.viewer!;
@@ -1008,7 +1073,7 @@ test("terminal seat launches deny native questions while worker launches stay un
   fs.writeFileSync(path.join(home, "config.toml"), "[mcp_servers]\n");
   for (const engine of ["claude", "codex"] as const) for (const seat of [false, true]) for (const readOnly of [false, true]) {
     const options = { operatorDecisionForms: seat, allowSubagents: true, readOnly, claudeConfigDir: home, codexHome: home };
-    const specs = [freshSpecFor(engine, SANDBOX, options), resumeSpecForSession(engine, randomUUID(), SANDBOX, home, options)!];
+    const specs = [freshSpecFor(engine, SANDBOX, options), (await resumeSpecForSession(engine, randomUUID(), SANDBOX, home, options))!];
     for (const spec of specs) {
       if (engine === "claude") {
         expect(spec.command.includes("AskUserQuestion")).toBe(seat);
@@ -1033,7 +1098,7 @@ test("a terminal worker keeps its message refusal beside the cleanup and memory 
   process.env.LLV_CODEX_BINARY = binary;
   try {
     const options = { codexHome: home, launchedWorker: { launcherConversationId: "conversation_launcher", agentRole: null } };
-    for (const spec of [freshSpecFor("codex", SANDBOX, options), resumeSpecForSession("codex", randomUUID(), SANDBOX, home, options)!]) {
+    for (const spec of [freshSpecFor("codex", SANDBOX, options), (await resumeSpecForSession("codex", randomUUID(), SANDBOX, home, options))!]) {
       const command = withSpawnCapability(spec, "a".repeat(43), { ...process.env, LLV_VIEWER_PORT: "1" }).command;
       // Codex keeps the last value of a repeated setting, so that one must hold every hook.
       const last = (setting: string) => command.slice(command.lastIndexOf(`hooks.${setting}=`)).split(" '-c' ")[0]!;
@@ -1078,13 +1143,13 @@ for (const engine of ["claude", "codex"] as const) test(`${engine} terminal boun
 });
 
 for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
-  test(`${model} preserves all supported efforts in fresh and resumed Codex commands`, () => {
+  test(`${model} preserves all supported efforts in fresh and resumed Codex commands`, async () => {
     for (const effort of ["low", "medium", "high", "xhigh", "max", "ultra"]) {
       const fresh = freshSpecFor("codex", SANDBOX, { model, effort });
       expect(fresh.command).toContain(`model_reasoning_effort=${effort}`);
       expect(fresh.launchProfile).toMatchObject({ model, effort });
       const sessionId = ["11111111", "1111", "4111", "8111", "111111111111"].join("-");
-      const resumed = resumeSpecForSession("codex", sessionId, SANDBOX, SANDBOX, fresh.launchProfile!)!;
+      const resumed = (await resumeSpecForSession("codex", sessionId, SANDBOX, SANDBOX, fresh.launchProfile!))!;
       expect(resumed.command).toContain(`model_reasoning_effort=${effort}`);
       expect(resumed.launchProfile).toMatchObject({ model, effort });
     }

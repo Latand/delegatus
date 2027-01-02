@@ -646,6 +646,7 @@ if (ORDER_STATE) {
     });
   }
 }
+let startingWithClaude = false;
 function legatusRead() {
   const local = Object.entries(seats).filter(([project]) => project !== LEGATUS_KEY).map(([project, path]) => ({
     project, conversationId: idOf(path), path, engine: "claude", model: "claude-opus-5-5", remote: false, machine: null, install: null,
@@ -660,7 +661,7 @@ function legatusRead() {
   /* A workspace member reads no seat and no machine count (`owner: false`). */
   /* The owner's read carries Legatus's own recovery alarm, as `/api/legatus` does. */
   const recoveryAlarm = legatusSeat && LEGATUS_STATE !== "member" ? recoveryAlarmFor(LEGATUS_KEY, idOf(legatusSeat), LEGATUS_ROTATED ? 2 : 1) : null;
-  return { project: LEGATUS_KEY, seat, pending: false, owner: LEGATUS_STATE !== "member", workers: LEGATUS_STATE === "member" ? null : { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
+  return { project: LEGATUS_KEY, seat, pending: startingWithClaude, owner: LEGATUS_STATE !== "member", workers: LEGATUS_STATE === "member" ? null : { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
     ...(LEGATUS_STATE === "incident" ? { incident: {
       since: iso(34 * MIN),
       what: say("Пам’ять Viewer на робочому сервері росте на 1,2 ГБ за годину після релізу 1.42.0.", "Viewer memory on the work server grows 1.2 GB an hour since release 1.42.0."),
@@ -1084,6 +1085,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (ANSWERS_PARAM === "unread") return json({ error: "unavailable" }, 500);
       return json(answersPage(Number(url.searchParams.get("limit") ?? 50), url.searchParams.get("before")));
     }
+  }
+  if (LEGATUS_STATE === "not-started" && url.pathname === "/api/legatus" && method === "POST") {
+    startingWithClaude = params.get("start") === "claude";
+    return startingWithClaude ? json({ fallback: "claude" }, 202) : json({ codexFailure: "config" }, 409);
   }
   if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
   /* An answer, as the server takes it: the form leaves the waiting list, and the answer is the project's next read. */

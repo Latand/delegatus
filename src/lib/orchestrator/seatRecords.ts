@@ -48,6 +48,7 @@ export function seatLaunchNeverDispatched(intent: Pick<OrchestratorSeatIntent, "
 }
 
 export interface OrchestratorSeatIntent {
+  claudeFallback?: true;
   /** Client idempotency key; doubles as the spawn clientAttemptId or the
       delivery clientMessageId, so every side effect replays instead of
       duplicating. */
@@ -301,6 +302,7 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
     intent: {
       clientRequestId: intent.clientRequestId,
       mode: intent.mode,
+      ...(intent.claudeFallback === true ? { claudeFallback: true as const } : {}),
       launchId: typeof intent.launchId === "string" ? intent.launchId : null,
       error: typeof intent.error === "string" ? intent.error : null,
       ...(intent.automaticReplacement && typeof intent.automaticReplacement.conversationId === "string"

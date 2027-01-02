@@ -38,7 +38,7 @@ import { accountManager, ProjectAccountRefusedError, resolveHealthySpawnAccount,
 import { emptyLaunchProfile, validExplicitProject } from "@/lib/accounts/migration/contracts";
 import { requestClaudeAccountDecision } from "@/lib/accounts/claudeAccountDecisions";
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
-import { antigravityBinaryGap, copilotBinaryGap, freshSpecFor, type AgentEngine } from "@/lib/agent/cli";
+import { antigravityBinaryGap, copilotBinaryGap, CodexLaunchError, freshSpawnSpec, type AgentEngine } from "@/lib/agent/cli";
 import { NoAntigravityAccountError, UnknownAntigravityAccountError } from "@/lib/accounts/antigravity";
 import { NoCopilotAccountError, UnknownCopilotAccountError } from "@/lib/accounts/copilot";
 import { agentRegistry, prepareAgentRegistry, identityMaterializationFence, SpawnChildLimitError, type SpawnLauncher, type SpawnRequest } from "@/lib/agent/registry";
@@ -256,6 +256,7 @@ export interface SpawnCommandDependencies {
   rotationIncumbent?: string;
   /** Only the seat intent can attest that a file carries the complete role. */
   seatRulesInFile?: boolean;
+  seatRoles?: Parameters<typeof resolveSpawnRole>[1];
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
@@ -501,7 +502,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   if (body.allowSubagents !== undefined && typeof body.allowSubagents !== "boolean") {
     return NextResponse.json({ error: "allowSubagents must be a boolean" }, { status: 400 });
   }
-  const role = resolveSpawnRole(body);
+  const role = resolveSpawnRole(body, dependencies.seatRoles);
   if (!role.ok) return refuse(role.error);
   const reviewsError = mandatoryReviewsError(role.value?.role ?? null, body);
   if (reviewsError) return refuse(reviewsError);
@@ -1263,11 +1264,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       typeof requestedAccount === "string" ? requestedAccount : account.accountId,
       pinFallback || queuedUntil !== null,
     );
-    const specForAccount = (
+    const specForAccount = async (
       launchAccount: HealthySpawnAccountResolution,
       title: string | null,
     ) => {
-      const specBase = freshSpecFor(engine, cwd, {
+      const specBase = await freshSpawnSpec(engine, cwd, {
         ...(diskCleaner || ownerRelayHandoffOnly ? { readOnly: true } : {}),
         ...(engine === "codex" ? { omitSkillsInstructions: sessionOrigin === "delegated" } : {}),
         model: selectedModel.model,
@@ -1312,7 +1313,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       ? queuedPinnedSpawnTitle(prefersUkrainian(req) ? "uk" : "en", queuedUntil)
       : null;
     const pinTitle = pinFallback ? pinFallbackTitle(req) : null;
-    const spec = specForAccount(account, pinTitle);
+    let spec: Awaited<ReturnType<typeof specForAccount>>;
+    try { spec = await specForAccount(account, pinTitle); }
+    catch (error) {
+      if (!(error instanceof CodexLaunchError) || existingAttempt) throw error;
+      return NextResponse.json({ error: error.message, code: "codex_launch_check", reason: error.reason }, { status: 503 });
+    }
     workspaceAccountId = account.accountId;
     /* The receipt keeps the caller's requested account as durable routing
        authority. The separate account context below owns this generation's
@@ -1329,6 +1335,13 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       catch (error) {
         const reason = hardenedRedact(error instanceof Error ? error.message : "protocol validation failed")
           .replace(/\s+/g, " ").trim().slice(0, 500);
+        // A Legatus seat still owns its guarded intent. Let it choose the
+        // engine before fencing this key against any further admission.
+        if (engine === "codex" && body.role === "legatus" && dependencies.assertLaunchReservation) {
+          dependencies.assertLaunchReservation();
+          const cause = reason.includes("timed out") ? "timeout" : reason.includes("no older pin") ? "too-old" : "unavailable";
+          return NextResponse.json({ error: "Codex protocol check failed", code: "codex_launch_check", reason: cause }, { status: 503 });
+        }
         const fenced = await fenceSpawnAdmissionRejection(body as Record<string, unknown>, 409, reason, dependencies);
         if (fenced?.kind === "existing-receipt") {
           // The probe yielded before its refusal. A peer may already own this

@@ -254,11 +254,11 @@ function launchDirectory(cwd: string): string {
 }
 
 /** Resolve a role-shaped spawn body before the route creates a CLI spec. */
-export function resolveSpawnRole(body: { role?: unknown; roleParams?: unknown; confirm?: unknown; engine?: unknown; model?: unknown; effort?: unknown; project?: unknown; cwd?: unknown }): SpawnRoleResolution {
+export function resolveSpawnRole(body: { role?: unknown; roleParams?: unknown; confirm?: unknown; engine?: unknown; model?: unknown; effort?: unknown; project?: unknown; cwd?: unknown }, definitions?: RoleDefinition[]): SpawnRoleResolution {
   if (body.role === undefined || body.role === null || body.role === "") return { ok: true, value: null };
   if (typeof body.role !== "string") return { ok: false, error: "role must be a string" };
   const project = typeof body.project === "string" ? body.project : typeof body.cwd === "string" ? projectForCwd(launchDirectory(body.cwd)) ?? "" : "";
-  const definitions = loadRoleDefinitions(project);
+  definitions ??= loadRoleDefinitions(project);
   const base = resolveRole(body.role, body.roleParams, {}, definitions, project);
   if (!base.ok) return base;
   const explicit: ExplicitRoleConfig = {};

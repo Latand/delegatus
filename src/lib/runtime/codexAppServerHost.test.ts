@@ -278,7 +278,7 @@ test.each(["allowed", "protocol", "publication", "telegram", "resume-retry", "in
   let host: CodexAppServerHost | undefined;
   try {
     const opening = CodexAppServerHost.adopt("adoption-authority", { cwd: metadataState, cleanMemory: true,
-      readProtocolVersion: () => { if (boundary === "protocol") revoke(); return "0.162.1"; },
+      readProtocolVersion: async () => { await Promise.resolve(); if (boundary === "protocol") revoke(); return "0.162.1"; },
       assertCurrent: () => { if (!owned) throw new Error("adoption authority revoked"); },
       eventStore: new MemoryEventStore(), spawnProcess: (...args) => { spawns++; return fakeSpawn(server)(...args); },
     });
@@ -850,7 +850,8 @@ test.each([false, true])(`socket resume restores the delegated skills decision (
       readProtocolVersion: () => "0.162.1", spawnProcess: fakeSpawn(server), eventStore: new MemoryEventStore() });
     const params = server.requests.find(request => request.method === "thread/resume")!.params as Record<string, unknown>;
     const config = params.config as Record<string, unknown> | undefined;
-    expect(Object.keys(params).sort()).toEqual(stdioViewer || omitSkillsInstructions ? ["config", "threadId"] : ["threadId"]);
+    expect(params.cwd).toBe("/repo");
+    expect(Object.keys(params).sort()).toEqual(stdioViewer || omitSkillsInstructions ? ["config", "cwd", "threadId"] : ["cwd", "threadId"]);
     expect(Object.keys(config ?? {}).sort()).toEqual([
       ...(stdioViewer ? ["mcp_servers"] : []), ...(omitSkillsInstructions ? ["skills"] : []),
     ]);
@@ -2648,13 +2649,24 @@ describe("CodexAppServerHost", () => {
     } finally { await host.release(); fs.rmSync(parent, { recursive: true, force: true }); }
   });
 
+  test("ordinary adoption pins the policy directory and rejects a different transcript cwd", async () => {
+    const server = new FakeAppServer("moved-thread");
+    server.threadCwdOverride = "/previous";
+    await expect(CodexAppServerHost.adopt("moved-thread", {
+      cwd: "/current", eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server),
+    })).rejects.toThrow("thread/resume did not adopt the requested cwd");
+    for (const method of ["config/read", "thread/resume"]) {
+      expect(server.requests.find(row => row.method === method)?.params).toMatchObject({ cwd: "/current" });
+    }
+  });
+
   test("rejects a cleaner resume when Codex reports the previous workspace", async () => {
     const server = new FakeAppServer("cleaner-stale-thread");
     server.threadCwdOverride = "/retired/cleaner/scratch";
     await expect(CodexAppServerHost.adopt("cleaner-stale-thread", {
       cwd: "/current/cleaner/scratch/cwd", cleanerDiskWorkspace: true,
       eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server),
-    })).rejects.toThrow("thread/resume did not adopt the cleaner workspace cwd");
+    })).rejects.toThrow("thread/resume did not adopt the requested cwd");
   });
 
   test("rebuilds replay from resume history when a legacy host has no event ledger", async () => {

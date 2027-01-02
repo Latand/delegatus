@@ -24859,6 +24859,42 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
   const WIDTHS = [1440, 1200, 1000, 880, 768] as const;
   const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
 
+  browserTest("Legatus start outcomes on desktop and phone", async () => {
+    const work = path.resolve(".artifacts/legatus-start-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [1280, 390]) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        for (const lang of ["en", "uk"] as const) for (const start of ["claude", "none"]) {
+          const url = `${server.base}?lang=${lang}&legatus=not-started&scenario=forms&forms=2&start=${start}`;
+          const { page, context } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+          try {
+            if (phone) {
+              await page.click('[data-mobile2-open="projects"]');
+              await page.click("[data-mobile2-legatus]");
+            } else await page.click("[data-attention-count]");
+            await page.click("[data-legatus-start]");
+            const line = page.locator(start === "claude" ? "[data-legatus-fallback]" : "[data-legatus-start-error]");
+            await line.waitFor();
+            if (start === "claude") {
+              expect(await page.locator('[data-legatus-start][aria-busy="true"]:disabled').count()).toBe(1);
+              for (const key of ["legatus.starting", "legatus.fallback"] as const) {
+                expect((await page.locator("body").innerText()).split(translate(lang, key))).toHaveLength(2);
+              }
+            }
+            expect(await line.textContent()).toBe(translate(lang, start === "claude" ? "legatus.fallback" : "legatus.codex.config"));
+            await page.evaluate(() => document.fonts.ready);
+            expect(await line.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+            await page.screenshot({ path: path.join(OUT, `${width}-${lang}-${theme}-${start}.png`), animations: "disabled" });
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+
   browserTest("the Legatus screen from a project's board, every state, width, language and theme", async () => {
     const work = path.resolve(".artifacts/legatus-screen-bundle");
     fs.mkdirSync(work, { recursive: true });

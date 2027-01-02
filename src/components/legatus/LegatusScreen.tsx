@@ -105,24 +105,27 @@ function ReportsNone({ touch }: { touch: boolean }) {
 }
 
 /** The not-started face: what Legatus is, what its switch says, «Start Legatus», and why a start failed. */
-function NotStarted({ starting, onStart, error }: { starting: boolean; onStart: () => void; error: string | null }) {
+function NotStarted({ starting, onStart, error, onClaude }: { onClaude?: () => void; starting: boolean; onStart: () => void; error: string | null }) {
   const { t } = useLocale();
   return (
     <div data-legatus-not-started="" className="flex min-w-0 flex-col gap-2 px-3 py-3">
-      <p className="m-0 text-body font-semibold text-primary">{t("legatus.notStarted.title")}</p>
+      <p className="m-0 text-body font-semibold text-primary">{t(starting ? "legatus.starting" : "legatus.notStarted.title")}</p>
       <p className="m-0 max-w-[640px] text-ui text-secondary">{t("legatus.notStarted.lead")}</p>
       {/* The switch's mode beside the missing seat: both facts, then the start. */}
       <div className="max-w-[640px]"><LegatusAutonomy seat={false} /></div>
       <button
         type="button"
         data-legatus-start=""
+        aria-busy={starting}
         disabled={starting}
         onClick={onStart}
         className="inline-flex h-9 items-center justify-center gap-1.5 self-start rounded-control bg-accent px-3.5 text-ui font-semibold text-white hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60 [@media(pointer:coarse)]:h-11"
       >
         {starting ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden /> : <Landmark className="h-4 w-4" aria-hidden />}
-        {starting ? t("legatus.starting") : t("legatus.start")}
+        {t("legatus.start")}
       </button>
+      {onClaude ? <button type="button" disabled={starting} onClick={onClaude} data-legatus-claude=""
+        className="min-h-11 self-start text-ui font-semibold text-accent underline">{t("legatus.tryClaude")}</button> : null}
       {error ? <p role="alert" data-legatus-start-error="" className="m-0 text-ui text-danger">{error}</p> : null}
     </div>
   );
@@ -220,22 +223,29 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
   const state = legatusScreenState(read);
   const gridId = useId();
   /* The key of a start whose outcome is unknown: a retry replays it. */
-  const [requestId, setRequestId] = useState<string | null>(null);
+  const [request, setRequest] = useState<{ key: string; engine?: "claude" } | null>(null);
+  const [offerClaude, setOfferClaude] = useState(false);
+  const [fallback, setFallback] = useState(false);
   const [sending, setSending] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
-  const start = useCallback(async () => {
-    const key = requestId ?? `legatus-start-${crypto.randomUUID()}`;
-    setRequestId(key);
+  const start = useCallback(async (engine?: "claude") => {
+    const attempt = request ?? { key: `legatus-start-${crypto.randomUUID()}`, engine };
+    setRequest(attempt);
+    setOfferClaude(false);
+    setFallback(false);
     setSending(true);
     setStartError(null);
-    const answer = await startLegatus(key);
+    const answer = await startLegatus(attempt.key, attempt.engine);
     setSending(false);
-    if (answer.ok) { setRequestId(null); await legatus.refresh(); return; }
+    if (answer.ok) { setFallback(answer.fallback); setRequest(null); await legatus.refresh(); return; }
+    setOfferClaude(answer.offerClaude === true);
     if (answer.status === 403) setStartError(t("legatus.startOwnerOnly"));
-    else setStartError(t("legatus.startFailed", { error: answer.error }));
+    else if (answer.claude) setStartError(t(`legatus.claude.${answer.claude}`));
+    else if (answer.cause) setStartError(t(`legatus.codex.${answer.cause}`));
+    else setStartError(t("legatus.startRetry"));
     /* A refusal settled that key; a lost answer or a server fault leaves it for the retry. */
-    if (answer.status >= 400 && answer.status < 500) setRequestId(null);
-  }, [requestId, legatus, t]);
+    if (answer.status >= 400 && answer.status < 500) setRequest(null);
+  }, [request, legatus, t]);
 
   const origin = useLegatusOrigin(projectDisplayNames);
   const projectName = origin.projectName;
@@ -299,7 +309,10 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
       onOpenProject={onOpenProject}
     />
   );
-  const failedLine = legatus.failed ? <p role="status" data-legatus-read-failed="" className="m-0 text-ui text-warning">{t("legatus.readFailed")}</p> : null;
+  const failedLine = legatus.failed
+    ? <p role="status" data-legatus-read-failed="" className="m-0 text-ui text-warning">{t("legatus.readFailed")}</p>
+    : fallback && state !== "member" && (!read?.seat || read.seat.engine === "claude")
+      ? <p role="status" data-legatus-fallback="" className="m-0 text-ui text-secondary">{t("legatus.fallback")}</p> : null;
   const quotaLine = read?.quotaWait ? (
     <p role="status" data-legatus-quota-wait="" className="m-0 rounded-surface border border-border bg-warning-soft px-3 py-2 text-ui text-warning">
       {t(`legatus.quotaWait.${read.quotaWait}`)}
@@ -307,7 +320,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
   ) : null;
   const notStarted = state === "loading" ? (
     <p role="status" className="m-0 flex items-center gap-2 px-3 py-3 text-ui text-muted"><LoaderCircle className="h-4 w-4 animate-spin" aria-hidden />{t("decisions.loading")}</p>
-  ) : state === "member" ? <OwnerRuns /> : <NotStarted starting={state === "starting" || sending} onStart={() => void start()} error={startError} />;
+  ) : state === "member" ? <OwnerRuns /> : <NotStarted starting={state === "starting" || sending} onStart={() => void start()} error={startError} onClaude={offerClaude ? () => void start("claude") : undefined} />;
 
   if (phone) {
     return (

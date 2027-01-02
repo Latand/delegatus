@@ -8,6 +8,7 @@ import { freshSpecFor, prepareAgentPublicationSpec, resumeSpecForSession, withSp
 import { setCodexShellPolicyReaderForTest } from "@/lib/git/codexShellPolicy";
 import { parseCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
 
+const sessionId = ["12345678", "1234", "1234", "1234", "123456789abc"].join("-");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "terminal-mcp-"));
 const restorePolicy = setCodexShellPolicyReaderForTest(() => ({}));
 const restoreFeatures = setCodexFeatureReaderForTest(() => parseCodexFeatures("multi_agent stable true"));
@@ -24,7 +25,7 @@ for (const mode of ["fresh", "resume"] as const) test(`${mode} terminal material
   try {
     const home = path.join(root, mode); fs.mkdirSync(home);
     const initial = mode === "fresh" ? freshSpecFor("codex", root, { codexHome: home, cleanMemory: true })
-      : resumeSpecForSession("codex", "12345678-1234-1234-1234-123456789abc", root, home, { cleanMemory: true })!;
+      : (await resumeSpecForSession("codex", sessionId, root, home, { cleanMemory: true }))!;
     const prepared = await prepareAgentPublicationSpec(initial);
     for (const transport of [undefined, "", "stdio", "http"]) {
       const admitted = withSpawnCapability(prepared, "a".repeat(43), {
@@ -94,7 +95,7 @@ printf 'credential received\\n'
   try {
     for (const mode of ["fresh", "resume"]) {
       const initial = mode === "fresh" ? freshSpecFor("codex", root, { codexHome: home, cleanMemory: true })
-        : resumeSpecForSession("codex", "12345678-1234-1234-1234-123456789abc", root, home, { cleanMemory: true })!;
+        : (await resumeSpecForSession("codex", sessionId, root, home, { cleanMemory: true }))!;
       const admitted = withSpawnCapability(await prepareAgentPublicationSpec(initial), "e".repeat(43), source);
       command = admitted.command;
       expect(admitted.command.includes(source.LLV_TOKEN)).toBe(false);
@@ -133,7 +134,7 @@ test.each(["0.0.0.0", "::", "192.0.2.10"])("a keyed %s bind keeps fresh and resu
   try {
     for (const mode of ["fresh", "resume"]) {
       const initial = mode === "fresh" ? freshSpecFor("codex", root, { codexHome: home, cleanMemory: true })
-        : resumeSpecForSession("codex", "12345678-1234-1234-1234-123456789abc", root, home, { cleanMemory: true })!;
+        : (await resumeSpecForSession("codex", sessionId, root, home, { cleanMemory: true }))!;
       const admitted = withSpawnCapability(await prepareAgentPublicationSpec(initial), "e".repeat(43), {
         NODE_ENV: "test", LLV_MCP_TRANSPORT: "http", LLV_TOKEN: crypto.randomBytes(32).toString("base64url"), HOSTNAME: hostname,
       });
@@ -179,7 +180,7 @@ test("a registered stdio Viewer remains unchanged with an HTTP launch preference
   }
 });
 
-test("fresh and resumed launches execute the selected Codex path containing spaces", () => {
+test("fresh and resumed launches execute the selected Codex path containing spaces", async () => {
   const selected = path.join(root, "selected codex");
   const invocationLog = path.join(root, "selected-codex-invocations.log");
   fs.writeFileSync(selected, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${invocationLog}'\ncase "$*" in *"mcp list"*) printf '[{"name":"other"}]' ;; esac\n`, { mode: 0o700 });
@@ -187,7 +188,7 @@ test("fresh and resumed launches execute the selected Codex path containing spac
   process.env.LLV_CODEX_BINARY = selected;
   try {
     const fresh = freshSpecFor("codex", root, { codexHome: root, cleanMemory: true });
-    const resumed = resumeSpecForSession("codex", "12345678-1234-1234-1234-123456789abc", root, root, { cleanMemory: true })!;
+    const resumed = (await resumeSpecForSession("codex", sessionId, root, root, { cleanMemory: true }))!;
     for (const spec of [fresh, resumed]) {
       const result = Bun.spawnSync(["sh", "-c", spec.command], {
         cwd: root, env: { ...process.env, CODEX_HOME: root }, stdout: "pipe", stderr: "pipe",
