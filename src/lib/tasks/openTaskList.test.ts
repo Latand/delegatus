@@ -46,7 +46,7 @@ function seed(): { file: string; database: string } {
     task("hidden", { board: "hidden" }), task("grouped", { groupHidden: { at: AT, by: "operator" } }), task("chosen", { chosen: true }),
     task("held", { hold: { kind: "external", note: "Очікує «відповіді»", since: AT, by: "agent" } }),
     task("linked", { assignments: [assignment("failed"), assignment("linked")] }), task("failed", { assignments: [{ ...assignment("failed"), error: '"state":"linked"' }] }),
-    task("told-status", { statusBy: { actor: { kind: "agent", conversationId: null }, from: null, at: "2026-09-03T00:00:00.000Z" } }),
+    task("told-status", { statusBy: { actor: { kind: "agent", role: null, conversationId: null }, from: null, at: "2026-09-03T00:00:00.000Z" } }),
     task("bad-status", { statusBy: { actor: { kind: "someone" }, from: null, at: "2026-09-03T00:00:00.000Z" } as never }),
     task("bad-hold", { hold: { kind: "external", note: "no author", since: AT } as never }),
     task("text-hold", { hold: "later" as never }),

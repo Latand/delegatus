@@ -194,7 +194,7 @@ const STORED = { guard: "59f4fd791d59212e35fe2a8cd20210a6.e3b0c44298fc1c149afbf4
 test("fingerprints stored by the release that read every task still compare", async () => {
   const before = [card("done-plain"), card("done-held", { hold: { kind: "task", ref: "open-work", note: "Чекає «відповіді»", since: iso(-300), by: "agent", conversationId: CONVERSATION } }),
     card("done-owned", { assignments: assigned("linked"), statusBy: { actor: { kind: "operator" }, from: "assigned", at: iso(-170) } }),
-    card("done-accepted", { chosen: true, statusBy: { actor: { kind: "agent", conversationId: null }, from: null, at: iso(-160) } }),
+    card("done-accepted", { chosen: true, statusBy: { actor: { kind: "agent", role: null, conversationId: null }, from: null, at: iso(-160) } }),
     card("done-notice", { text: "Paused\nmonitor-ref: seat-tick-settings" }), card("done-elsewhere", { project: "another-project" }),
     card("open-work", { status: "inbox", doneAt: undefined }), card("z-open", { status: "inbox", doneAt: undefined })];
   saveTasks(before);
