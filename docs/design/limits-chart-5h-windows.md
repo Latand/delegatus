@@ -20,7 +20,7 @@ Code: `src/components/BurndownPanel.tsx`, geometry in `src/components/burndownPl
 
 A window opens at its first request, so it is placed by the reset moment its readings carried and never on a fixed grid (`fiveHourGrid`).
 
-- `limits_history` samples are `{ t, remaining, resetsAt? }`. A number is the provider's reset moment. `null` is a reading with nothing used and no reset moment: no window was open, so that time is idle. A sample without the field was stored before reset moments were kept, or had usage and no reset moment; its window is unknown and the time is hatched. Nothing is migrated: older rows keep loading and age out after eight days.
+- `limits_history` samples are `{ t, remaining, resetsAt? }`. A number is the provider's reset moment. `null` is a reading with nothing used and no reset moment: no window was open, so that time is idle. A sample without the field was stored before reset moments were kept, or had usage and no reset moment; its window is unknown and the time is hatched. Older rows keep loading. Session readings age out after eight days. The week, 5-hour and sparkline views read eight days. The Month tab reads the last 30 days of weekly readings plus one week for the window crossing the left edge.
 - Codex transcripts add their own readings with reset moments, and the provider's `usage_limit` refusals.
 - Reset moments within 120 seconds of each other name one window. A window ends early where the next one begins inside it.
 - A gap over 20 minutes between readings is time without data. No window is made up inside it.
@@ -28,7 +28,13 @@ A window opens at its first request, so it is placed by the reset moment its rea
 
 `GET /api/limits/history` adds `fiveHour` and `hits` to the weekly series of a full read. The sparklines' stored-only read computes neither, and a client meeting an older server draws the chart without windows.
 
-## Not shown
+## Month
+
+The Month tab requests `GET /api/limits/history?engine=…&account=…&view=month` for one listed account. It uses only stored weekly samples. The axis extends four days ahead. A window changes when the remaining level rises by at least four percentage points or the reported reset shifts by over six hours from the latest known reset time in that window. A single stale poll returning to the previous week just after a reset is discarded. The next window starting over an hour ahead of schedule marks the old one as reset early.
+
+The server splits the line at gaps over 12 hours before keeping one point per two hours, the endpoints of each run and the first zero. The rows use the lowest observed balance. A reset inside the chart keeps its marker and row even when every reading for that week has moved off the left edge. An incomplete tail shows the last measured balance and time and marks the final balance as unknown. The hatch stops at the present.
+
+## Not shown on the weekly chart
 
 - Windows guessed from jumps in the level, for history stored without reset moments: a small reset is missed, so the guess is wrong.
 - Refusals by Claude: no source records them. A Claude hit is a reading at 100%.

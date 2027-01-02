@@ -4,6 +4,7 @@ import type { BurndownPayload, BurndownSeries, EngineBurndown, FiveHourGrid, Fiv
 /** Standard window lengths in seconds. Codex transcripts can carry an exact
     `window_minutes`, which overrides these when present. */
 export const WINDOW_SECONDS = { session: 5 * 3600, weekly: 7 * 24 * 3600 } as const;
+export const MONTH_GAP_S = 12 * 3600;
 
 export type WindowKey = keyof typeof WINDOW_SECONDS;
 
@@ -27,6 +28,14 @@ export function storedSample(t: number, window: Pick<LimitWindow, "usedPercent" 
   if (typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt)) sample.resetsAt = Math.round(window.resetsAt);
   else if (window.usedPercent <= 0) sample.resetsAt = null;
   return sample;
+}
+
+/** One rule for keeping both sides of weekly resets and displaying them. */
+export function resetBetween(before: StoredLimitSample, after: StoredLimitSample, planned = before.resetsAt): boolean {
+  // Allow for roundoff on the 0–100 scale (67.6 - 63.6 falls just below 4).
+  return after.remaining - before.remaining >= 4 - 100 * Number.EPSILON
+    || (typeof planned === "number" && typeof after.resetsAt === "number"
+      && Math.abs(after.resetsAt - planned) > 6 * 3600);
 }
 
 /** Clamp a percentage into the drawable 0–100 range. */

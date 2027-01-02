@@ -21,6 +21,7 @@ import {
   recordLimitSample,
   resetLimitsHistoryStoreForTests,
   RETENTION_S,
+  weeklyHistorySamples,
 } from "@/lib/limitsHistoryStore";
 import { readAuthorshipEvidence } from "@/lib/reaperAuthorship";
 import {
@@ -42,6 +43,7 @@ import { HOT_STATE_BACKEND } from "./hotStateAuthority";
 import { ensureLegacyCollectionsImported } from "./legacyCollections";
 import { resetLegacyDocumentStoresForTests } from "./legacyDocumentStore";
 import { readStateCollectionRevision, readStateImport } from "./sqliteStateStore";
+import { assertStateChildSuccess } from "./stateChildResult.fixture";
 
 /* #1870 slice 8, the histories: limits history, reaper evidence and handoff
    lineage move from whole-file JSON into keyed rows of `state.sqlite`. */
@@ -90,7 +92,8 @@ function limits(session: number, weekly: number): EngineLimits {
 async function runChild(root: string, code: string): Promise<void> {
   const child = Bun.spawn([process.execPath, "-e", code], { env: { ...process.env, LLV_STATE_DIR: root }, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect([stdout, stderr, exit]).toEqual(["", "", 0]);
+  assertStateChildSuccess(exit, stderr);
+  expect(stdout).toBe("");
 }
 
 const libDir = path.resolve(import.meta.dir, "..");
@@ -158,6 +161,56 @@ test("limits history: a sample two days on deletes the days that left the window
   expect(keys.every((key) => key.startsWith("series:claude|account-0|session:"))).toBe(true);
   // Untouched series keep their rows until their own next sample.
   expect(readHistory().series["claude|account-1|weekly"]).toEqual((body.series as Record<string, { t: number; remaining: number }[]>)["claude|account-1|weekly"]);
+});
+
+test("limits history: restart catches up once per elapsed weekly day and preserves resets across gaps", async () => {
+  const root = sandbox();
+  const day = 86_400, start = 20_000 * day;
+  const key = (offset: number) => `series:claude|a|weekly:0${20_000 + offset}`;
+  const write = (t: number, remaining: number) =>
+    recordLimitSample("claude", "a", { ...limits(0, 100 - remaining), session: null }, "live", t * 1000);
+  write(start - 96 * day, 30);
+  // The first point after the pause and the last before the reset survive.
+  write(start + day - 900, 22);
+  write(start + day - 600, 21);
+  write(start + day - 300, 20);
+  write(start + day, 24);
+  write(start + day + 300, 23);
+  write(start + day + 600, 22);
+  write(start + 3 * day, 90);
+  write(start + 3 * day + 300, 89);
+  write(start + 3 * day + 600, 88);
+  const now = start + 12 * day;
+  await runChild(root, `const { recordLimitSample } = await import(${JSON.stringify(path.join(libDir, "limitsHistoryStore.ts"))});
+    recordLimitSample("claude", "a", { session: null, weekly: { usedPercent: 30, resetsAt: null } }, "live", ${now * 1000});`);
+  expect(lastCommitKeys(root, "limits_history")).toEqual([-96, 0, 1, 3, 12].map(key));
+  const kept = [
+    { t: start + day - 900, remaining: 22 },
+    { t: start + day - 300, remaining: 20 },
+    { t: start + day, remaining: 24 }, { t: start + day + 600, remaining: 22 },
+    { t: start + 3 * day, remaining: 90 }, { t: start + 3 * day + 600, remaining: 88 },
+    { t: now, remaining: 70 },
+  ];
+  expect(weeklyHistorySamples("claude", "a", now)).toEqual(kept);
+  expect(readHistory().series["claude|a|weekly"]).toEqual(kept.slice(-1));
+  write(now + 300, 69);
+  expect(lastCommitKeys(root, "limits_history")).toEqual([key(12)]);
+  write(now + day, 68);
+  expect(lastCommitKeys(root, "limits_history")).toEqual([key(13)]);
+
+  // The rollback document and SQLite still contain ordinary v1 sample arrays.
+  const file = path.join(root, "limits-history.json");
+  checkpointLimitsHistoryRollbackMirrorForDemotion(file);
+  const mirror = JSON.parse(fs.readFileSync(file, "utf8"));
+  expect(mirror.version).toBe(1);
+  const all = [...kept, { t: now + 300, remaining: 69 }, { t: now + day, remaining: 68 }];
+  expect(mirror.series["claude|a|weekly"]).toEqual(all);
+  const fresh = sandbox();
+  const copy = seed(fresh, "limits-history.json", mirror);
+  expect(weeklyHistorySamples("claude", "a", now + day)).toEqual(all);
+  expect(readHistory().series["claude|a|weekly"]).toEqual(all.slice(-3));
+  expect(importLegacyLimitsHistory(copy).state).toBe("imported");
+  expect(weeklyHistorySamples("claude", "a", now + day)).toEqual(all);
 });
 
 test("limits history: the rollback mirror carries the file shape, and samples the older release adds merge with SQLite's", () => {

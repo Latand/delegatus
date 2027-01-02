@@ -18205,6 +18205,130 @@ describe("redesign S2 the Stages window on the phone", () => {
 });
 
 describe("account burndown chart on the phone", () => {
+  browserTest("monthly usage fits ten weekly windows on desktop and phone", async () => {
+    const { accountRowRoutes } = await import("@/components/accountRowFrames");
+    const { buildBurndownMonth } = await import("@/lib/burndownMonth");
+    const now = Date.UTC(2026, 8, 24, 12) / 1000;
+    const day = 86_400;
+    const starts = [30, 27, 24, 22, 15, 13, 10, 8, 6, 2];
+    const samples = starts.flatMap((days, index) => {
+      const start = now - days * day;
+      const hours = index === 3 ? 7 * 24 - 36 + 1 : (days - (starts[index + 1] ?? 0)) * 24;
+      const spent = [73, 100, 54, 58, 48, 81, 69, 39, 78, 42][index]!;
+      return Array.from({ length: hours + (index === starts.length - 1 ? 1 : 0) }, (_, hour) => ({
+        t: start + hour * 3600, remaining: Math.max(0, 100 - Math.round(spent * (hour / (hours - 1)) ** 1.4)),
+        resetsAt: start + 7 * day,
+      }));
+    });
+    const month = buildBurndownMonth(samples, now);
+    const root = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts");
+    const out = path.join(root, "usage-month-fix");
+    fs.mkdirSync(out, { recursive: true });
+    const rows = accountRowRoutes();
+    rows.control.history = true;
+    rows.control.reset("core");
+    const history = rows.routes["/api/limits/history"]!;
+    const server = await serveEvidenceFixture(out, undefined, { ...rows.routes, "/api/limits/history": (request: Request) => {
+      const params = new URL(request.url).searchParams;
+      return params.get("view") === "month"
+        ? Response.json({ ...month, accountId: params.get("account"), engine: params.get("engine") })
+        : history(request);
+    } });
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] });
+    try {
+      for (const width of [1440, 1000, 695, 390, 320]) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width <= 390;
+        const engine = width === 1000 || (phone && theme === "dark") ? "codex" : "claude";
+        const id = engine === "codex" ? "studio" : "backup";
+        const { page, context, pageErrors } = await openFixture(browser,
+          `${server.base}?scenario=account-row&surface=${phone ? "phone" : "footer"}&engine=${engine}`,
+          { width, height: width === 320 ? 568 : phone ? 844 : 800 }, theme, lang, "reduce", phone, 1, new Date(now * 1000));
+        try {
+          const open = page.locator(`[data-account-chart${phone ? "" : "-open"}="${id}"]`);
+          if (phone) await open.tap(); else await open.click();
+          const panel = page.locator("[data-burndown-dialog]");
+          await panel.getByRole("tab", { name: translate(lang, "burndown.month") }).click();
+          await panel.locator("[data-month-row]").last().waitFor({ timeout: 5000 });
+          await page.evaluate(() => document.fonts.ready);
+          expect(await panel.locator("[data-month-row]").count()).toBe(10);
+          expect(await panel.locator("[data-month-reset=early]").count()).toBe(8);
+          expect(await panel.locator("[data-month-reset=planned], [data-burndown-hit], [data-burndown-nodata]").count()).toBe(3);
+          const partial = await panel.locator("[data-month-row]").nth(6).innerText();
+          expect(partial).toContain("58 %");
+          expect(partial).toContain(lang === "uk" ? "лишалося 42 %" : "42% left");
+          expect(partial).toContain("00:00");
+          expect(partial).toContain(translate(lang, "burndown.month.unknown"));
+          const marks = await panel.evaluate((node) => {
+            const box = node.getBoundingClientRect();
+            const buttons = [...node.querySelectorAll("header button")].map(b => b.getBoundingClientRect());
+            const apart = buttons.every((b, i) => b.left >= (buttons[i - 1]?.right ?? box.left) && b.right <= box.right);
+            const chart = node.querySelector('svg[role="img"]')!;
+            const band = getComputedStyle(chart.querySelector(":scope > rect")!);
+            const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+            const paint = (color: string, opacity = "1") => {
+              canvas.globalAlpha = Number(opacity);
+              canvas.fillStyle = color;
+              canvas.fillRect(0, 0, 1, 1);
+              const [r, g, b] = Array.from(canvas.getImageData(0, 0, 1, 1).data, value => {
+                const c = value / 255;
+                return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+              });
+              return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+            };
+            const contrast = (mark: Element, tinted: boolean) => {
+              const stroke = getComputedStyle(mark);
+              const card = paint(getComputedStyle(node).backgroundColor);
+              const ground = tinted ? paint(band.fill, band.opacity) : card;
+              const ink = paint(stroke.stroke, stroke.opacity);
+              return (Math.max(ink, ground) + 0.05) / (Math.min(ink, ground) + 0.05);
+            };
+            return { apart, count: buttons.length, target: Math.min(...buttons.flatMap(b => [b.width, b.height])),
+              trace: contrast(chart.querySelector("g:last-child path")!, true),
+              planned: contrast(chart.querySelector("[data-month-reset=planned]")!, false),
+              early: contrast(chart.querySelector("[data-month-reset=early]")!, false) };
+          });
+          expect(marks.count).toBe(4);
+          expect(marks.apart).toBe(true);
+          if (phone) expect(marks.target).toBeGreaterThanOrEqual(44);
+          expect(Math.min(marks.trace, marks.planned, marks.early)).toBeGreaterThanOrEqual(3);
+          await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}.png`) });
+          if (!phone) {
+            const intersections = await panel.evaluate((node) => {
+              const box = node.getBoundingClientRect();
+              const overlaps: string[] = [];
+              for (const engine of document.querySelectorAll("[data-engine-limits]")) {
+                const walker = document.createTreeWalker(engine, NodeFilter.SHOW_TEXT);
+                const range = document.createRange();
+                for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+                  if (!text.textContent?.trim()) continue;
+                  range.selectNodeContents(text);
+                  for (const rect of range.getClientRects()) {
+                    if (rect.left < box.right && rect.right > box.left && rect.top < box.bottom && rect.bottom > box.top) {
+                      overlaps.push(text.textContent);
+                    }
+                  }
+                }
+              }
+              return overlaps;
+            });
+            expect(intersections).toEqual([]);
+          }
+          const fits = await panel.evaluate((node) => {
+            const box = node.getBoundingClientRect();
+            const rows = Array.from(node.querySelectorAll<HTMLElement>("[data-month-row]"));
+            const inside = () => rows.every((row) => row.scrollWidth <= row.clientWidth && [...row.children].every((cell) => cell.scrollWidth <= cell.clientWidth + 1));
+            const list = rows[0]!.parentElement!.parentElement!;
+            const ok = inside() && box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight && list.scrollWidth <= list.clientWidth;
+            list.scrollTop = list.scrollHeight;
+            return ok && inside() && rows.at(-1)!.getBoundingClientRect().bottom <= box.bottom;
+          });
+          expect(fits).toBe(true);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+
   /* Any account's reading on the phone's accounts screen opens that account's chart as a bottom sheet: a non-active
      account with partial history (solid readings, dashed gaps), and a signed-in account with no reading at all (axes,
      window and a dashed level). At 390 and 430 px, in both languages and schemes. Fails on a target under 44 px, a sheet
