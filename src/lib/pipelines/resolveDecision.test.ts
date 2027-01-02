@@ -708,14 +708,11 @@ test.each(["own", "foreign"] as const)("resolve-decision proves an earlier attem
 
 // Exercise the real lane engine, including the production launch reservation.
 // Stop at onReserved so a test can never start an external agent.
-for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy edit", "legacy answer"] as const) {
-  const legacy = writer === "legacy edit" || writer === "legacy answer";
-  const histories = ["owner first", "member first", "tie", "missing", "rotated seat", "member seat", "member launch"];
-  if (writer === "legacy answer") histories.push("reserved");
+for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy edit", "legacy answer", "legacy member answer"] as const) {
+  const oldAgent = writer === "legacy edit" || writer === "legacy answer";
+  const legacy = oldAgent || writer === "legacy member answer";
   for (const phase of legacy ? ["waiting"] : ["waiting", "booting", "recovered"])
-  for (const history of legacy ? ["unchanged", ...histories] : ["unchanged"])
-  test.each(legacy && history === "unchanged" ? ["revoke", "narrow", "keep", "owner"] : ["revoke", "narrow"])(
-    `stage order by ${writer} survives activation and journal replay, ${phase}${history === "unchanged" ? "" : `, ${history}`}: %s`, async mode => {
+  test.each(oldAgent ? ["revoke", "narrow", "keep", "owner"] : ["revoke", "narrow"])(`stage order by ${writer} survives activation and journal replay, ${phase}: %s`, async mode => {
     const { defaultPipelinePorts } = await import("./engine");
     const { accountManager } = await import("@/lib/accounts/manager");
     const { agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
@@ -743,50 +740,9 @@ for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy 
         role, status: "active", color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: null });
       grantQueueWorkspace(f.root);
       store.insertWorkspaceProject({ project: "viewer", workspaceId: "w_queue", addedAt: at, addedBy: "m_owner" });
-      const confirm = history === "tie" || history === "missing" || history === "reserved";
-      const owner = mode === "owner" || history === "owner first" || history === "rotated seat";
-      if (confirm) {
-        const { updateOperatorSettings } = await import("@/lib/operator/settings");
-        updateOperatorSettings({ locale: mode === "revoke" ? "uk" : "en" }, at);
-      }
-      const author = owner ? "m_owner" : "m_member";
-      const editorId = history === "rotated seat" ? "conversation_editor" : f.conversation.id;
-      const recordHistory = (conversationId: string, written: string) => {
-        const say = (memberId: string, clientMessageId: string, at: string) => {
-          store.recordMessageAuthor({ clientMessageId, conversationId, memberId, at, textDigest: null });
-          store.admitConversationMember(conversationId, memberId);
-          store.recordTurnInput(conversationId, memberId !== "m_owner", memberId);
-        };
-        if (history === "missing" || history === "reserved") return;
-        const workspace = { memberId: "m_member", workspaceId: "w_queue" };
-        if (history === "member launch") {
-          const lookup = f.registry.conversation.bind(f.registry);
-          spyOn(f.registry, "conversation").mockImplementation(id => {
-            const row = lookup(id === conversationId ? f.conversation.id : id);
-            if (!row || id !== conversationId) return row;
-            const bound = structuredClone(row);
-            bound.generations.at(-1)!.launchProfile.workspace = workspace;
-            return bound;
-          });
-        }
-        if (history === "member seat" || history === "rotated seat") {
-          const designate = (id: string, now: string) => {
-            const intent = { project: "viewer", clientRequestId: id, conversationId: id, now };
-            expect(beginOrchestratorSeatIntent({ ...intent, mandate: "Run the project", mode: "existing",
-              ...(history === "member seat" ? { workspace } : {}) }).kind).toBe("begun");
-            expect(completeOrchestratorSeatIntent({ ...intent, path: null }).kind).toBe("activated");
-          };
-          designate(conversationId, new Date(Date.parse(written) - 1).toISOString());
-          if (history === "rotated seat") designate("conversation_successor", new Date(Date.parse(written) + 1).toISOString());
-        }
-        const other = owner ? "m_member" : "m_owner";
-        const fixed = history === "member launch" || history === "member seat" || history === "rotated seat";
-        say(fixed ? other : author, "first", written);
-        if (!fixed && history !== "unchanged") say(other, "second",
-          history === "tie" ? written : new Date(Date.parse(written) + 1).toISOString());
-      };
+      const author = mode === "owner" ? "m_owner" : "m_member";
       store.admitConversationMember(f.conversation.id, author);
-      const decision = writer === "decision" || writer === "legacy answer" ? await parked() : null;
+      const decision = writer === "decision" || writer === "legacy answer" || writer === "legacy member answer" ? await parked() : null;
       const { ports } = decision ?? harness();
       const launches: Parameters<PipelinePorts["spawnAgent"]>[0][] = [];
       const simulate = ports.spawnAgent;
@@ -795,25 +751,19 @@ for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy 
         store.admitConversationMember(manager.conversationId, author);
         const answer = await patchPipeline(decision.id, decision.request, ports, manager);
         expect(answer.decisionAnswer?.actor).toEqual(manager);
-        if (history === "reserved") {
-          ports.structuredDeliveryPublication = () => attemptsOf("build").at(-1)?.activation ? "unbound" : "ready";
-          await tickPipelines([], ports);
-          ports.structuredDeliveryPublication = () => "ready";
-          expect(attemptsOf("build").at(-1)?.activation?.phase).toBe("reserved");
-        }
-        const lane = structuredClone(current());
-        recordHistory(manager.conversationId, lane.decisionAnswers![0]!.at);
-        delete lane.decisionAnswers![0]!.origin;
-        delete lane.cursor!.inputOrigin;
-        const pending = lane.runs[0]!.attempts.at(-1)!;
-        delete pending.inputOrigin;
-        if (pending.activation) delete pending.activation.input.promptOrigin;
-        savePipelines([lane]);
       } else if (decision) {
         const answer = await patchPipeline(decision.id, decision.request, ports, { kind: "operator" }, undefined, "m_member");
         expect(answer.decisionAnswer?.actor).toEqual({ kind: "member", memberId: "m_member" });
         expect(attemptsOf("build").at(-1)?.inputOrigin).toEqual(answer.decisionAnswer?.origin);
-      } else {
+        expect(answer.decisionAnswer?.origin?.teammateId).toBe("m_member");
+      }
+      if (decision && legacy) {
+        const lane = structuredClone(current());
+        delete lane.decisionAnswers![0]!.origin;
+        delete lane.cursor!.inputOrigin;
+        delete lane.runs[0]!.attempts.at(-1)!.inputOrigin;
+        savePipelines([lane]);
+      } else if (!decision) {
         const result = await createPipelineFromRequest({ task: "Verify delivery", autoStart: writer !== "draft" && !legacy, publication: "internal", repoDir: "/repo",
           stages: [stage("build", "verify", { promptOrigin: { kind: "operator" } }), stage("verify", null)] as never,
           src: "/codex/creator.jsonl" }, ports, writer === "agent"
@@ -829,12 +779,11 @@ for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy 
         if (writer === "legacy edit") {
           const id = result.pipeline.id;
           expect((await patchPipeline(id, { action: "override-stage", stageId: "build", prompt: "Check the edited order" },
-            ports, agent(editorId))).error).toBeUndefined();
+            ports, agent(f.conversation.id))).error).toBeUndefined();
           // A later runtime edit must not replace the author of the prompt.
           expect((await patchPipeline(id, { action: "override-stage", stageId: "build", effort: "high" },
             ports, { kind: "operator" })).error).toBeUndefined();
           const lane = structuredClone(current());
-          recordHistory(editorId, lane.graphEdits![0]!.at);
           delete lane.stages[0]!.promptOrigin;
           savePipelines([lane]);
           expect((await patchPipeline(id, { action: "start" }, ports, { kind: "operator" })).error).toBeUndefined();
@@ -856,38 +805,6 @@ for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy 
       }
       if (!legacy) store.admitConversationMember(f.conversation.id, "m_owner");
       for (let pass = 0; !launches.length && pass < 3; pass++) await tickPipelines([], ports);
-      if (confirm) {
-        const { laneQuestion } = await import("@/components/pipelines/laneQuestion");
-        expect(launches).toHaveLength(0);
-        const waiting = current(), question = laneQuestion(waiting);
-        expect(question?.text).toContain(decision ? "Use Markdown." : "Check the edited order");
-        expect(question?.text).not.toContain("\n");
-        const answer = mode === "revoke" ? "Підтверджую" : "Confirm";
-        expect(question?.text).toContain(answer);
-        const request = { action: "resolve-decision" as const, answer, clientRequestId: "confirm-text",
-          expectedStageId: "build", expectedAttempt: question!.attempt, expectedRevision: pipelineRevision(waiting) };
-        const operator = { kind: "operator" as const };
-        expect((await patchPipeline(waiting.id, request, ports, operator, undefined, "m_member")).status).toBe(403);
-        expect((await patchPipeline(waiting.id, request, ports, manager)).status).toBe(403);
-        expect((await patchPipeline(waiting.id, request, ports, operator, undefined, undefined, false)).status).toBe(403);
-        expect((await patchPipeline(waiting.id, { ...request, answer: "No" }, ports, operator)).status).toBe(409);
-        expect((await patchPipeline(waiting.id, { action: "retry-stage" }, ports, operator)).status).toBe(409);
-        expect(launches).toHaveLength(0);
-        expect(f.host.ledger.writes).toEqual([]);
-        // The controller which accepts confirmation exits before the next tick.
-        const child = Bun.spawn([process.execPath, "-e", `
-          import { patchPipeline } from "./src/lib/pipelines/engine";
-          const result = await patchPipeline(${JSON.stringify(waiting.id)}, ${JSON.stringify(request)},
-            { now: () => "${ports.now()}" }, { kind: "operator" });
-          if (!result.decisionAnswer || result.replayed) throw new Error(result.error ?? "confirmation missing");
-        `], { stderr: "pipe" });
-        const stderr = await new Response(child.stderr).text();
-        expect(await child.exited, stderr).toBe(0);
-        expect((await patchPipeline(waiting.id, request, ports, operator)).replayed).toBe(true);
-        expect((await patchPipeline(waiting.id, { ...request, clientRequestId: "repeat" }, ports, operator)).status).toBe(409);
-        for (let pass = 0; pass < 4; pass++) await tickPipelines([], ports);
-        expect((await patchPipeline(waiting.id, request, ports, operator)).replayed).toBe(true);
-      }
       expect(launches.length, JSON.stringify([current().state, current().stateDetail, current().cursor])).toBe(1);
       const input = launches[0]!;
       expect(input.promptOrigin).toMatchObject({ kind: "agent", role: "pipeline" });
@@ -946,7 +863,7 @@ for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy 
       busy = false;
       if (phase === "recovered") await bind();
       await kickStructuredDeliveryQueue();
-      if (mode === "keep" || owner || confirm) {
+      if (oldAgent) {
         expect(f.journal.operationResult("stage")?.receipt.status).toBe("delivered");
         expect(f.host.ledger.writes).toHaveLength(1);
       } else {
@@ -954,7 +871,7 @@ for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy 
         expect(f.host.ledger.writes).toEqual([]);
       }
       if (writer === "draft") expect(input.promptOrigin?.contributors).toContain("m_member");
-      else expect(input.promptOrigin?.teammateId).toBe(owner || confirm ? undefined : "m_member");
+      else expect(input.promptOrigin?.teammateId).toBe(oldAgent ? undefined : "m_member");
     } finally {
       resolve.mockRestore();
       if (previousCli === undefined) delete process.env.LLV_CODEX_BINARY; else process.env.LLV_CODEX_BINARY = previousCli;

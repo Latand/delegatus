@@ -480,7 +480,7 @@ export async function driveRuntimeSwitch(
       }
       let spawned;
       try {
-        spawned = receipt?.state === "completed" ? receipt : await ports.spawnAgent({ ...input, prompt: record.handoff.prompt, promptOrigin: record.handoff.promptOrigin ?? input.promptOrigin, clientAttemptId: record.launch!.clientAttemptId }, async reservation => {
+        spawned = receipt?.state === "completed" ? receipt : await ports.spawnAgent({ ...input, prompt: record.handoff.prompt, promptOrigin: record.handoff.promptOrigin, clientAttemptId: record.launch!.clientAttemptId }, async reservation => {
           record.launch!.launchId = reservation.launchId; record.launch!.conversationId = reservation.conversationId;
           attempt.launchId = reservation.launchId; attempt.conversationId = reservation.conversationId; attempt.accountId = reservation.accountId ?? record.to.accountId;
           attempt.sessionId = null; attempt.agentPath = null;
