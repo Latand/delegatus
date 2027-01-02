@@ -617,7 +617,7 @@ test.each([
   const codexCleanup = (codexOptions as { releaseCleanup?: () => void }).releaseCleanup;
   const claudeCleanup = (claudeOptions as { releaseCleanup?: () => void }).releaseCleanup;
   expect((codexOptions as { serviceTier?: string }).serviceTier).toBe(expectedTier);
-  expect((codexOptions as { developerInstructions?: string }).developerInstructions).toContain(rule);
+  expect((codexOptions as { developerInstructions?: string }).developerInstructions).toBeUndefined();
   expect((claudeOptions as { appendSystemPrompt?: string }).appendSystemPrompt).toContain(rule);
   expect(codexOptions).toMatchObject({
     cwd: "/repo",

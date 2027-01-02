@@ -310,7 +310,7 @@ test("resizing a frozen fallback keeps prior omissions and counts the extra cut 
   // Leave two bytes free. Removing the short line introduces a longer placeholder
   // because the remaining project rule is nested in the machine section.
   const filler = Array.from({ length: 32 }, (_, i) => rule(i + 4, EVERYWHERE, { rule: i < 4
-    ? `Check the ledger for record ${i} `.padEnd(i === 0 ? 244 : 242, "x")
+    ? `Check the ledger for record ${i} `.padEnd(i === 0 ? 250 : 242, "x")
     : `Check the ledger for record ${i} ${"界".repeat(262)}` }));
   const all = [principle, child, short, ...filler];
   store(all);

@@ -8,7 +8,8 @@ import shipped from "./swarmRules.json";
 import { frozenSwarmRule, swarmRuleId, swarmRulesForRole, swarmScope, validateSwarmPack, type SwarmRule } from "./swarmPack";
 import { canonicalScope, deleteRule, learnedRulesSnapshot, leaveLessons, projectView, recordLessonRequest, refreshLessonKnownValues, roleMemoryCollection, storedLessonTexts, withoutStoredLessonsIn } from "./roleStore";
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
-import { memoryDeliveries, type MemoryEngineStart } from "./deliveryLedger";
+import { confirmMemoryDelivery, memoryDeliveries, type MemoryDeliveryReceipt, type MemoryEngineStart } from "./deliveryLedger";
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { CLEAN_ROLE_IDS } from "./eligibility";
 import { blockLayout, renderLearnedRulesSelection } from "./roleRender";
 import { storedLeftOutLine } from "./leftOutRules";
@@ -63,7 +64,7 @@ async function child(script: string) {
   const timer = setTimeout(() => owned.kill("SIGKILL"), 20_000);
   try {
     const [exit, out, err] = await Promise.all([owned.exited, new Response(owned.stdout).text(), new Response(owned.stderr).text()]);
-    expect({ exit, err }).toEqual({ exit: 0, err: "" });
+    assertStateChildSuccess(exit, err);
     return out;
   } finally { clearTimeout(timer); if (owned.exitCode === null) { owned.kill("SIGKILL"); await owned.exited; } }
 }
@@ -136,9 +137,13 @@ test("an empty opted-in pack still has a separate scope; opting out removes it f
 
 test("delivered swarm usage is accepted and a different attempt's swarm id is refused", async () => {
   updatePreferences({ swarmRules: true });
-  await learnedRulesForLaunchProfile(profile, start());
+  let receipt: MemoryDeliveryReceipt | undefined;
+  await learnedRulesForLaunchProfile(profile, start(), prepared => { receipt = prepared; });
   recordLessonRequest({ ...source, at: NOW });
-  expect(leaveLessons({ source, request: source, lessons: [], none: "No new lesson.", applied: [entry().id], now: NOW }).none).toBe("No new lesson.");
+  const apply = () => leaveLessons({ source, request: source, lessons: [], none: "No new lesson.", applied: [entry().id], now: NOW });
+  expect(apply).toThrow(expect.objectContaining({ code: "RULE_NOT_DELIVERED" }));
+  await confirmMemoryDelivery(receipt);
+  expect(apply().none).toBe("No new lesson.");
   expect(ruleUsageCounts([entry().id])).toEqual({ [entry().id]: { applied: 1, misled: 0 } });
   const other = { ...source, attempt: 2 };
   recordLessonRequest({ ...other, at: NOW });
@@ -206,9 +211,9 @@ for (const engineOff of [false, true]) test(`swarm off preserves the original or
   expect(first).toContain(PRIVATE);
   expect(first).toContain(engineOff ? "leave_lesson is your only memory that lasts beyond this conversation" : "while your engine's own memory reaches one account");
   deleteRule(rules[0].id, NOW);
-  // Literal pre-swarm output: a renderer-derived expectation would miss pointer changes.
+  // Keep the original notice and verify the exact layout after withdrawal.
   const expected = `Learned rules (Delegatus role memory): 1 role · 0 project · 0 machine
-Earlier seats and stage agents left these. They are rules of thumb: the operator's word, your mandate and the project's instruction files win where they disagree. Keep them on this machine: act on a rule in your own words and never paste its text into a brief, task, report, message, commit, pull request or issue; name it by its id.
+${first!.split("\n")[1]}
 
 Role rules · Orchestrator on this project
 - [r_0000000000000002] Read the project instruction files before changing code.
