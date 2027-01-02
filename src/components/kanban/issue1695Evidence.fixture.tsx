@@ -896,7 +896,7 @@ if (ASKS_YOU) {
   });
 }
 /* t-links: a simple chain parked on a decision. */
-const linksImpl = add(conversation("links-impl", "Which of the two anchors should win?", { mtime: now - 17 * MIN, engine: "codex", model: "gpt-5.6", waitingInput: { since: now - 17 * MIN } }));
+const linksImpl = add(conversation("links-impl", "Which of the two anchors should win?", { mtime: now - 17 * MIN, engine: "codex", model: "gpt-5.6", waitingInput: GHOSTS || UNSTARTED ? null : { since: now - 17 * MIN } }));
 /* t-limits: build failed, the fail edge started diagnose, which needs a decision. */
 const limitsBuild = add(conversation("limits-build", "Rate limited before the verdict", { mtime: now - 3 * 24 * 60 * MIN, engine: "codex", model: "gpt-5.6" }));
 const limitsDiag = add(conversation("limits-diag", "Retry on another account, or wait for the reset?", { mtime: now - 3 * 24 * 60 * MIN + 20 * MIN }));
@@ -1905,6 +1905,8 @@ function laneAssignments(prefix: string, daysAgo: number, lanes: ReadonlyArray<r
   for (let round = 1; round <= rounds; round += 1) add(`flow_${prefix}${round}_round${round}`);
   return rows;
 }
+// Outside the initial catalog. Only a read pinned to the last assignment finds it.
+const sqliteAttempt = UNSTARTED ? conversation("sqlite-43", L("Verify the SQLite migration", "Перевірити перенесення до SQLite"), { mtime: now - 4 * 24 * 60 * MIN }) : null;
 const sqliteRows = UNSTARTED ? laneAssignments("sqlite", 5, [
   ["a1", ["design", "build", "review", "build", "review", "build", "review", "build", "review", "review"]],
   ["a2", ["build", "review", "build", "review"]],
@@ -2350,6 +2352,7 @@ const ghostOld = GHOSTS ? add(conversation("ghost-backfill", L("Migrate the invo
 const ghostYoung = GHOSTS ? add(conversation("ghost-young", L("Starting on the settings audit", "Починаю аудит налаштувань"), working({ plan: { current: L("Reading the settings screen", "Читаю екран налаштувань") } }))) : null;
 /* A launch whose receipt failed two minutes ago: no transcript, only its placeholder. */
 const ghostFailed = GHOSTS ? add(conversation("ghost-failed", L("Rotate the webhook signing secret", "Замінити секрет підпису вебхуків"), {
+  cwd: "/repo/release", goal: { objective: L("Check the release notes", "Перевірити примітки до випуску"), status: "active", tokensUsed: null, timeUsedSeconds: null },
   path: "spawn:launch-ghost-failed", size: 0, mtime: now - 2 * MIN, activityReason: "structured_spawn_failed",
   spawn: { launchId: "launch-ghost-failed", clientAttemptId: null, accountId: null, conversationId: "conversation_ghost-failed",
     state: "failed", initialMessage: "failed", retrySafe: true, error: "account limit reached: the weekly window resets in 3 days" },
@@ -3091,6 +3094,10 @@ function roleAvatarSeat(): string {
 }
 
 function transcriptOf(pathname: string): string {
+  if (sqliteAttempt && pathname === sqliteAttempt.path) return `${[
+    asked(now - sqliteAttempt.mtime + MIN, sqliteAttempt.title),
+    said(now - sqliteAttempt.mtime, L("All 43 SQLite checks passed.", "Усі 43 перевірки SQLite пройшли.")),
+  ].join("\n")}\n`;
   const file = files.find((entry) => entry.path === pathname);
   if (!file || file === pendingWorker) return "";
   if (FLEET) return `${[
@@ -3100,7 +3107,7 @@ function transcriptOf(pathname: string): string {
   ].join("\n")}\n`;
   if (ROLE_MEMORY && (file as { conversationId?: string }).conversationId === "conversation_md-impl") return roleMemoryStageTranscript();
   /* A launch the transcript has not appeared for reads nothing. */
-  if ((LAUNCH_CLS || SEAT_CLS || NEW_AGENT) && file.path.startsWith("spawn:")) return "";
+  if ((LAUNCH_CLS || SEAT_CLS || NEW_AGENT || GHOSTS || SCENARIO === "stopped-launches") && file.path.startsWith("spawn:")) return "";
   if (ROLE_AVATARS && file === orchestrator) return roleAvatarSeat();
   if (ROLE_AVATARS && file === searchImpl2) return `${[
     roleAvatarRelay(12 * MIN, ROLE_AVATAR_BRIEF),
@@ -5337,7 +5344,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       copilot: { active: "default", accounts: [accountRow("default", "Account H", "Pro", 22, 160), accountRow("account-k", "Account K", "Pro", 9, 190)], mutationLocked: false, migration: null, autoBalance: null },
     } : accountsBody);
   }
-  if (NEW_AGENT && url.pathname === "/api/spawn" && method === "GET") {
+  if ((NEW_AGENT || GHOSTS) && url.pathname === "/api/spawn" && method === "GET") {
     const images = { supported: true, reason: null, formats: ["image/png", "image/jpeg"], maxImages: 8, maxRawBytesPerImage: 5_000_000, maxEncodedBytesPerRequest: 20_000_000 };
     /* A handoff's source names its own checkout, as the route reads it from the source transcript. */
     const sourceCwd = url.searchParams.get("src") && NEW_AGENT_SEED !== "handoff-lost" ? "/repo/worktrees/export-csv" : null;
@@ -5460,7 +5467,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
        an idle process and a turn that closed, nothing waits on the operator,
        and no pipeline is in flight. The projects and their tasks are the
        same ones. */
-    const shown = OVERVIEW_QUIET
+    const shown = sqliteAttempt && url.searchParams.get("path") === sqliteAttempt.conversationId
+      ? [...files, sqliteAttempt]
+      : OVERVIEW_QUIET
       ? files.map((file) => ({
         ...file,
         activity: "idle",

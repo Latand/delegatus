@@ -109,6 +109,8 @@ export interface KanbanCard {
       opens. A pipeline stage's or a review round's is left out: it opens from
       its pipeline's chips and Past attempts. */
   notLoadedRefs: KanbanRecordedConversation[];
+  /** The other unloaded conversations, including attempts of lanes no longer on the board. */
+  stageRefs: KanbanRecordedConversation[];
   /** The task's own launches that did not start, on evidence only: a failed
       receipt at once, and a launch that never minted a conversation past the
       grace a starting launch gets. None is a conversation; the card offers to
@@ -369,17 +371,22 @@ function workingStageConversationsOf(stagePaths: ReadonlyMap<string, { pipeline:
     summarizes lanes outside the board model (the phone's pipeline and task
     screens). `now` is epoch seconds, as the board model reads it. */
 export function workingStageConversations(pipelines: readonly Pipeline[], files: readonly FileEntry[], now: number): WorkingConversations {
+  return workingStageConversationsOf(stagesByPath(pipelines, files), files, now);
+}
+
+/** A launch may already belong to a stage while only its conversation id resolves. */
+export function stagesByPath(pipelines: readonly Pipeline[], files: readonly FileEntry[]) {
   const pathByConversation = new Map(files.filter((file) => file.conversationId).map((file) => [file.conversationId!, file.path]));
-  const stagePaths = new Map<string, { pipeline: Pipeline }>();
+  const stagePaths = new Map<string, { pipeline: Pipeline; stage: PipelineStage }>();
   for (const pipeline of pipelines) {
     for (const stage of pipeline.stages) {
       for (const attempt of stageAttempts(pipeline, stage.id)) {
         const attemptPath = attempt.agentPath ?? (attempt.conversationId ? pathByConversation.get(attempt.conversationId) : undefined);
-        if (attemptPath) stagePaths.set(attemptPath, { pipeline });
+        if (attemptPath) stagePaths.set(attemptPath, { pipeline, stage });
       }
     }
   }
-  return workingStageConversationsOf(stagePaths, files, now);
+  return stagePaths;
 }
 
 function memberOf(key: string, file: FileEntry, stageByPath: ReadonlyMap<string, { pipeline: Pipeline; stage: PipelineStage }>, now: number): KanbanMember {
@@ -674,16 +681,7 @@ function modelIndexes(input: KanbanModelInput) {
     pipelineWorkById.set(pipeline.id, latest);
     return latest;
   };
-  const stageByPath = new Map<string, { pipeline: Pipeline; stage: PipelineStage }>();
-  const pathByConversation = new Map((input.files ?? []).filter((file) => file.conversationId).map((file) => [file.conversationId!, file.path]));
-  for (const pipeline of pipelines) {
-    for (const stage of pipeline.stages) {
-      for (const attempt of stageAttempts(pipeline, stage.id)) {
-        const attemptPath = attempt.agentPath ?? (attempt.conversationId ? pathByConversation.get(attempt.conversationId) : undefined);
-        if (attemptPath) stageByPath.set(attemptPath, { pipeline, stage });
-      }
-    }
-  }
+  const stageByPath = stagesByPath(pipelines, input.files ?? []);
   const bandTitle = new Map(bands.map((band) => [band.id, band.title] as const));
 
   return { knownConversations, workByIdentity, reviewerWorkAt, tasksById, pipelineById, flowsById, flowsByDeck,
@@ -868,7 +866,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     /* Conversations: what the band carries, plus durable rows it could not
        resolve to a transcript on this board. */
     const identities = new Set<string>();
-    let notLoaded = 0;
+    const stageRefs: KanbanRecordedConversation[] = [];
     const notLoadedRefs: KanbanRecordedConversation[] = [];
     const neverMinted: { kind: string; state: string; conversationId: string | null; launchId: string | null; path: string | null }[] = [];
     for (const member of members) identities.add(conversationIdentity(member.file));
@@ -905,8 +903,8 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       const transcript = reference.path && !reference.path.startsWith("spawn:") ? reference.path : null;
       if (transcript || (reference.conversationId && reference.state !== "failed")) {
         identities.add(identity);
-        notLoaded += 1;
-        if (!stageWork(reference)) notLoadedRefs.push({ key: identity, path: transcript, conversationId: reference.conversationId });
+        const refs = stageWork(reference) ? stageRefs : notLoadedRefs;
+        refs.push({ key: identity, path: transcript, conversationId: reference.conversationId });
         return;
       }
       if (!reference.conversationId) neverMinted.push(reference);
@@ -1048,8 +1046,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
          here; it says how many conversations they add
          (docs/design/board-cold-load-summary.md). */
       conversations: identities.size + (task?.omitted?.recorded ?? 0),
-      notLoaded: notLoaded + (task?.omitted?.recorded ?? 0),
+      notLoaded: stageRefs.length + notLoadedRefs.length + (task?.omitted?.recorded ?? 0),
       notLoadedRefs,
+      stageRefs,
       unstarted,
       otherSurfaces,
       drafts,

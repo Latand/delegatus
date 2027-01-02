@@ -1845,6 +1845,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "spawnChip.reconciling": "Узгодження",
   "spawnChip.recoverable-timeout": "Завершується",
   "spawnChip.live-late-success": "Пізня доставка успішна",
+  "spawnChip.failedShort": "Збій",
+  "spawnChip.initial.failedShort": "Не надіслано",
   "spawnChip.failed": "Запуск не вдався",
   "spawnChip.recovered": "Запущено",
   "spawnChip.initial.pending": "Перше повідомлення: очікує",
@@ -5588,6 +5590,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "mobile2.overview.emptyColumn": "У колонці «{column}» агенти зараз не працюють.",
   /* The phone's task screen (#2072 slice 5, phone-kanban §3.5). */
   "mobile2.task.pipelines": { one: "{count} пайплайн", few: "{count} пайплайни", many: "{count} пайплайнів", other: "{count} пайплайна" },
+  "mobile2.task.earlierConversations": "Попередні розмови в пайплайнах · {count}",
   "mobile2.task.agents": "Агенти",
   "mobile2.task.description": "Опис",
   "mobile2.task.answer": "Відповісти",
