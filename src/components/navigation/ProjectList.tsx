@@ -4,7 +4,6 @@ import { ChevronDown, FolderPlus, Search, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
-import { requestFilesRefresh } from "@/lib/filesEvents";
 import { useLocale } from "@/lib/i18n";
 
 import { CatalogFailureNotice } from "../CatalogFailureNotice";
@@ -169,7 +168,7 @@ export function ProjectList({ summaries, places, roots, fleet, busy, archived, c
 
   const targetOf = (project: string): ProjectMenuTarget | null => {
     const summary = summaries.find((entry) => entry.project === project);
-    return summary ? { project, name: summary.displayName, root: roots.get(project) ?? null, crowned: crowned.has(project), archived: archived.has(project), working: busy.has(project) } : null;
+    return summary ? { project, name: summary.displayName, registered: summary.registered, hasWork: summary.hasWork, root: roots.get(project) ?? null, crowned: crowned.has(project), archived: archived.has(project), working: busy.has(project) } : null;
   };
   const menuTarget = menu ? targetOf(menu.project) : null;
   const renameTarget = renaming ? targetOf(renaming) : null;
@@ -396,7 +395,6 @@ export function ProjectList({ summaries, places, roots, fleet, busy, archived, c
           onMove={workspace ? moveProject : undefined}
           onRename={() => { setMenu(null); setRenaming(menu.project); }}
           onDeleted={(project) => {
-            requestFilesRefresh();
             if (current.current.selected === project) onSelect(OVERVIEW);
           }}
           onError={(project, text) => setRowError({ project, text })}

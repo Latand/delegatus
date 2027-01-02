@@ -127,3 +127,88 @@ test("a fresh process rebuilds the delivery compaction cursor from the registry"
     finally { fs.rmSync(directory, { recursive: true, force: true }); }
   }
 });
+
+test("operator history stays bounded, covers the seventh day and releases older excess", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "operator-history-"));
+  const file = path.join(directory, "registry.json");
+  const start = Date.parse("2026-12-01T10:00:00Z");
+  setSystemTime(start);
+  const open = () => new AgentRegistry(file, undefined, undefined, { sqliteMode: "off" });
+  let registry = open();
+  try {
+    const { id } = registry.ensureConversation("codex", "/sessions/operator-history.jsonl", null);
+    const delivery = registry.holdDelivery(id, "Keep this", "typed", "text", [], null,
+      { operationId: "typed", origin: { kind: "operator" } });
+    registry.recordDeliveryOutcome(delivery.id, "delivered");
+    const snapshot = registry.snapshot();
+    registry.close();
+    const template = snapshot.deliveryOperationOwners.typed!;
+    for (let i = 0; i < 2050; i++) {
+      const operationId = "typed-" + String(i).padStart(4, "0");
+      snapshot.deliveryOperationOwners[operationId] = { ...template, deliveryId: operationId,
+        command: { ...template.command, operationId }, clientMessageId: operationId };
+    }
+    fs.writeFileSync(file, JSON.stringify(snapshot));
+    setSystemTime(start + RETENTION_MS);
+    registry = open();
+    registry.compactDeliveryReservations();
+    expect(registry.recentTerminalDeliveryOwners(id)).toHaveLength(2048);
+    registry.close();
+    setSystemTime(start + RETENTION_MS + 1);
+    registry = open();
+    registry.compactDeliveryReservations();
+    expect(registry.recentTerminalDeliveryOwners(id)).toHaveLength(200);
+    expect(registry.heldDeliveryById(delivery.id)).toBeUndefined();
+  } finally {
+    registry.close();
+    setSystemTime();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test.each(["alarm", "unverified"])("a delivered reservation yields to an older %s through reload", async kind => {
+  const { recordSendFailureNotice, sendFailureNoticeOpen } = await import("@/lib/runtime/sendFailureNotice");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "priority-"));
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = directory;
+  const file = path.join(directory, "registry.json");
+  const start = Date.parse("2026-12-01T10:00:00Z");
+  setSystemTime(start);
+  const open = () => new AgentRegistry(file, undefined, undefined, { sqliteMode: "sqlite" });
+  let registry = open();
+  try {
+    const { id } = registry.ensureConversation("codex", "/sessions/recipient.jsonl", null);
+    const sender = registry.ensureConversation("codex", "/sessions/sender.jsonl", null);
+    for (let i = 0; i < 201; i++) {
+      setSystemTime(start + i * 1000);
+      const operationId = "priority-" + i;
+      const held = registry.holdDelivery(id, operationId, operationId, "text", [], null,
+        { operationId, origin: { kind: "agent", role: "reviewer", conversationId: sender.id } });
+      if (i >= 101) registry.recordDeliveryOutcome(held.id, "delivered");
+      else if (kind === "alarm") {
+        registry.recordDeliveryOutcome(held.id, "failed", "fixture failure", "lost");
+        recordSendFailureNotice(registry, operationId, "failed", "fixture failure");
+      } else {
+        registry.recordDeliveryOutcome(held.id, "failed", "unverified", "unverified");
+        expect(await registry.acknowledgeUnconfirmedDelivery(id, operationId,
+          () => ({ kind: "operator", conversationId: null }))).toMatchObject({ changed: true });
+      }
+    }
+    registry.compactDeliveryReservations();
+    registry.close();
+    registry = open();
+    const snapshot = registry.snapshot();
+    const oldest = snapshot.deliveryOperationOwners["priority-0"];
+    if (kind === "alarm") expect(sendFailureNoticeOpen("priority-0")).toBe(true);
+    expect(oldest?.terminalDisposition).toBe(kind === "alarm" ? "lost" : "unverified");
+    expect(Object.keys(snapshot.deliveryOperationOwners)).toHaveLength(200);
+    expect(Object.values(snapshot.heldDeliveries).every(row => !!snapshot.deliveryOperationOwners[row.command.operationId])).toBe(true);
+    expect(snapshot.deliveryOperationOwners["priority-101"]).toBeUndefined();
+    expect(snapshot.deliveryOperationOwners["priority-200"]?.terminalState).toBe("delivered");
+  } finally {
+    registry.close();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    setSystemTime();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 90_000);

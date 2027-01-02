@@ -1144,6 +1144,8 @@ for (const queued of [true, false]) test.each(["replace", "unlink", "truncate"])
     const file = store.ledgerPath("stream");
     const calls: Array<() => void> = [];
     const sync = spyOn(fs, "fsync").mockImplementation(((_fd, done) => { calls.push(() => done(null)); }) as typeof fs.fsync);
+    const fstat = fs.fstatSync.bind(fs);
+    const descriptor = spyOn(fs, "fstatSync");
     try {
       store.append("stream", idle(1));
       if (queued) store.append("stream", idle(2));
@@ -1151,11 +1153,23 @@ for (const queued of [true, false]) test.each(["replace", "unlink", "truncate"])
       if (damage === "replace") {
         fs.renameSync(file, file + ".old");
         fs.copyFileSync(file + ".old", file);
-      } else if (damage === "unlink") fs.unlinkSync(file);
-      else fs.truncateSync(file, fs.statSync(file).size - 1);
+      } else if (damage === "unlink") {
+        // The descriptor still checks out when the path vanishes before stat.
+        descriptor.mockImplementationOnce(((fd: number) => {
+          const current = fstat(fd);
+          fs.unlinkSync(file);
+          return current;
+        }) as typeof fs.fstatSync);
+      } else fs.truncateSync(file, fs.statSync(file).size - 1);
       while (calls.length) calls.shift()!();
-      await expect(pending).rejects.toThrow();
+      if (damage === "unlink") {
+        await expect(pending).rejects.toMatchObject({
+          message: expect.stringContaining("runtime event ledger"),
+          cause: { code: "ENOENT", syscall: "stat", path: file },
+        });
+      } else await expect(pending).rejects.toThrow("runtime event ledger changed during sync");
     } finally {
+      descriptor.mockRestore();
       sync.mockRestore();
       fs.rmSync(directory, { recursive: true, force: true });
     }

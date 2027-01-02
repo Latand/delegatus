@@ -46,6 +46,7 @@ export function sameMessageOrigin(left: MessageOrigin | undefined, right: Messag
     && left?.project === right?.project && left?.conversationId === right?.conversationId && left?.channel === right?.channel
     && left?.urgent === right?.urgent
     && a?.project === b?.project && a?.installationLabel === b?.installationLabel && a?.decisionScope === b?.decisionScope
+    && a?.connectionId === b?.connectionId
     && a?.source?.installationId === b?.source?.installationId && a?.source?.seatEpoch === b?.source?.seatEpoch
     && a?.source?.seatId === b?.source?.seatId;
 }
@@ -55,6 +56,8 @@ export function sameMessageOrigin(left: MessageOrigin | undefined, right: Messag
 export interface LinkedSeatOrigin {
   project: string;
   installationLabel?: string;
+  /** Local digest of the admitting link, retained for queued Legatus input. */
+  connectionId?: string;
   decisionScope: "foreign-only";
   source?: { installationId: string; seatEpoch: number; seatId: string };
 }
@@ -178,13 +181,16 @@ export function messageOriginConversationId(value: unknown): string | undefined 
   return typeof value === "string" && CONVERSATION_ID.test(value) ? value : undefined;
 }
 
-function parseLinkedSeatOrigin(value: unknown): LinkedSeatOrigin | undefined {
+function parseLinkedSeatOrigin(value: unknown, role: string): LinkedSeatOrigin | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const body = value as Partial<LinkedSeatOrigin>;
-  if (typeof body.project !== "string" || !/^repo-[0-9a-f]{32}$/.test(body.project) || body.decisionScope !== "foreign-only") return;
+  if (typeof body.project !== "string" || body.decisionScope !== "foreign-only") return;
+  if (role === "legatus" ? body.project !== "legatus" : !/^repo-[0-9a-f]{32}$/.test(body.project)) return;
   const installationLabel = messageOriginProject(body.installationLabel);
   const source = body.source;
   return { project: body.project, decisionScope: "foreign-only", ...(installationLabel ? { installationLabel } : {}),
+    ...(role === "legatus" && typeof body.connectionId === "string" && /^[0-9a-f]{64}$/.test(body.connectionId)
+      ? { connectionId: body.connectionId } : {}),
     ...(installationLabel && source && typeof source.installationId === "string"
       && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(source.installationId)
       && Number.isSafeInteger(source.seatEpoch) && source.seatEpoch > 0
@@ -205,7 +211,7 @@ export function parseMessageOrigin(value: unknown): MessageOrigin | null {
   const project = body.kind === "agent" ? messageOriginProject(body.project) : undefined;
   const conversationId = body.kind === "agent" ? messageOriginConversationId(body.conversationId) : undefined;
   const channel = body.kind === "operator" ? messageChannel(body.channel) : undefined;
-  const linkedSeat = role === "orchestrator" ? parseLinkedSeatOrigin(body.linkedSeat) : undefined;
+  const linkedSeat = role === "orchestrator" || role === "legatus" ? parseLinkedSeatOrigin(body.linkedSeat, role) : undefined;
   const localConversationId = conversationId && !linkedSeat ? conversationId : undefined;
   return { kind: body.kind, ...(localConversationId && body.urgent === true ? { urgent: true } : {}), ...(role ? { role } : {}), ...(project ? { project } : {}),
     ...(localConversationId ? { conversationId: localConversationId } : {}), ...(channel ? { channel } : {}), ...(body.teammate === true ? { teammate: true as const } : {}), ...(linkedSeat ? { linkedSeat } : {}) };

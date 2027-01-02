@@ -8997,6 +8997,37 @@ describe("linked boards M1 settings", () => {
     } finally { await browser.close(); server.stop(); }
   }, 20_000);
 
+  browserTest("Legatus link switches show independent permissions in both languages and themes", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-scratch", "legatus-link-frames");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links": { self: { label: "Machine A", publicUrl: "https://board.example.test", check: { code: "ok", at: "2026-09-28T00:00:00Z" } }, state: "ok", entry: { port: 8897, publishable: true }, keyOn: true },
+      "/api/links/shared": { shared: { v: 1, all: false, projects: [] }, known: [], states: [] },
+      "/api/links/peers": { peers: [{ id: "fixture-peer", label: "Machine B", url: "https://peer.example.test", state: "active", legatus: true }] },
+      "/api/links/grants": { grants: [{ id: "fixture-grant", label: "Machine C", requests: 12, today: 3, sevenDays: 12, lastUsed: null }] },
+      "/api/links/connect": { proposals: [] },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1280, 390]) {
+        const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 900 }, theme, lang, "reduce", width === 390);
+        try {
+          await openEventDialog(page, "delegatus:open-linked-settings");
+          const dialog = page.locator("[data-linked-settings]");
+          const switches = dialog.getByRole("switch");
+          await switches.nth(1).waitFor();
+          expect(await switches.count()).toBe(2);
+          expect(await switches.first().isChecked()).toBe(true);
+          expect(await switches.last().isChecked()).toBe(false);
+          expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+          await switches.last().scrollIntoViewIfNeeded();
+          if (width === 1280) await page.screenshot({ path: path.join(out, `${lang}-${theme}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 120_000);
+
   browserTest("pairing and shared projects fit at desktop and 390 px", async () => {
     const out = path.resolve(".artifacts/linked-boards-m1");
     fs.mkdirSync(out, { recursive: true });
@@ -9072,6 +9103,122 @@ describe("one-click linking", () => {
     return [...range.getClientRects()].filter((box) => box.width > 0 && (box.left < -0.5 || box.right > innerWidth + 0.5 || box.top < bounds.top - 0.5 || box.bottom > Math.min(bounds.bottom, innerHeight) + 0.5))
       .map((box) => `${Math.round(box.left)},${Math.round(box.top)},${Math.round(box.right)},${Math.round(box.bottom)}`);
   }, selector);
+
+  for (const reverse of [false, true]) browserTest(reverse ? "custom home port keeps guidance on the server" : "automatic review contains keyboard focus and returns it to the composer", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links/connect": (req: Request) => Response.json(reverse ? { acceptHere: new URL(req.url).origin }
+        : { preview: { id: "local", here: "Home", name: "Work", origin: waiting.url, match: waiting.match, known: true, visible: Array.from({ length: 240 }, (_, n) => "Studio project " + n) } }),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const { context, page } = await openFixture(browser, server.base + "?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview",
+        { width: 1440, height: 844 }, "dark", "en", "reduce");
+      try {
+        await page.click('[data-rail-project="harbor"]');
+        await page.locator('[data-id="task:fleet-webhook"] [data-stage="reviewer"]').first().click();
+        const field = page.locator("[data-kanban-reader] textarea:visible").first();
+        await field.waitFor({ timeout: 8000 });
+        await field.focus();
+        const original = page.url();
+        const draft = await field.inputValue();
+        const missing = Promise.withResolvers<void>();
+        await page.route("http://127.0.0.1:8898/**", async route => { await route.abort("connectionrefused"); missing.resolve(); });
+        await page.waitForFunction(() => (window as unknown as { evidence: { presence: { focusedPath?: string }[] } }).evidence.presence.at(-1)?.focusedPath, undefined, { timeout: 8000 });
+        await page.evaluate(() => {
+          const path = (window as unknown as { evidence: { presence: { focusedPath?: string }[] } }).evidence.presence.at(-1)?.focusedPath;
+          window.dispatchEvent(new CustomEvent("delegatus:link-result", { detail: { ticket: "prepared", path } }));
+        });
+        if (reverse) {
+          await missing.promise;
+          await page.locator('[data-linked-settings] [role="alert"]').waitFor({ timeout: 5000 });
+          expect(page.url()).toBe(original);
+          expect(await page.locator("[data-linked-settings]").innerText()).toContain("Ask in Delegatus on the home computer");
+          await page.screenshot({ path: path.join(out, "custom-port-1440-dark-en.png") });
+        } else {
+          await page.locator("[data-link-allow]").waitFor({ timeout: 5000 });
+          const inside = () => page.evaluate(() => !!document.activeElement?.closest("[data-linked-settings]"));
+          expect(await inside()).toBe(true);
+          const list = page.locator("[data-link-visible] li");
+          expect(await list.count()).toBe(240);
+          await list.last().scrollIntoViewIfNeeded();
+          expect(await cut(page, "[data-link-visible] li:last-child")).toEqual([]);
+          await page.keyboard.type("review");
+          await field.evaluate(node => node.focus());
+          for (const key of ["Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
+            await page.keyboard.press(key);
+            expect(await inside()).toBe(true);
+          }
+          expect(await field.inputValue()).toBe(draft);
+          await page.keyboard.press("Escape");
+          await page.locator("[data-linked-settings]").waitFor({ state: "detached", timeout: 5000 });
+          expect(await field.evaluate(node => node === document.activeElement)).toBe(true);
+        }
+      } finally { await context.close(); }
+    } finally { await browser.close(); server.stop(); }
+  }, 60_000);
+
+  browserTest("two owner presses cross origins in the same tab without fields", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const keyFile = path.join(os.tmpdir(), "fixture.key"), cert = path.join(os.tmpdir(), "fixture.crt");
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", keyFile, "-out", cert, "-subj", "/CN=localhost"], { stdio: "ignore" });
+    const here = "Home workstation · Design studio · Main editing desk upstairs · Personal computer";
+    const hereProjects = ["Harbor Web", "Studio Notes", "Design System", "Release Tools"];
+    const thereProjects = ["Harbor Web", "Release Tools", "Analytics"];
+    const name = "Build server · Research group · Shared projects and automated checks · Europe";
+    const peer = "Project server · Engineering workspace · Release builds and integration tests";
+    const calls: string[] = [];
+    const other = await serveEvidenceFixture(out, undefined, {
+      "/api/links/authorize": async (req: Request) => {
+        const post = req.method === "POST";
+        calls.push(post ? (await req.json()).decision : new URL(req.url).searchParams.get("request")!);
+        return Response.json({ id: request, state: post ? "approved" : "pending", peer: here, requestedName: name, peerId: "5f0c2a91",
+          match: waiting.match, expiresAt: waiting.expiresAt, here: { label: peer, url: null }, projects: [], visible: thereProjects, legatus: true, refusal: null });
+      },
+    }, { tls: { site: "projects.example.test", key: fs.readFileSync(keyFile, "utf8"), cert: fs.readFileSync(cert, "utf8") } });
+    const origin = new URL(other.base).origin, confirmUrl = other.base + "links/authorize?request=" + request;
+    const home = await serveEvidenceFixture(out, undefined, {
+      "/api/links/connect": async (req: Request) => {
+        const body = await req.json();
+        calls.push(body.action === "allow" && body.legatus !== true ? "missing-choice" : body.action);
+        return Response.json(body.action === "preview" ? { preview: { id: "local", here, name, origin, match: waiting.match, visible: hereProjects, known: false } }
+          : { proposal: { ...waiting, projects: [], url: origin, confirmUrl } });
+      },
+    });
+    const browser = await chromium.launch({ ...LAUNCH, args: [...LAUNCH.args!, "--ignore-certificate-errors", "--host-resolver-rules=MAP projects.example.test 127.0.0.1"] });
+    try {
+      for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        calls.length = 0;
+        const { context, page, pageErrors } = await openFixture(browser, home.base + "#link=" + encodeURIComponent(origin), { width, height: 844 }, theme, lang, "reduce", width === 390);
+        try {
+          const snap = async (side: string, button: string, labels: string[]) => {
+            await page.locator(button).waitFor({ timeout: 10000 });
+            const selector = side === "home" ? "[data-linked-settings]" : "[data-link-authorize]";
+            const content = page.locator(selector);
+            for (const label of labels) expect(await content.innerText()).toContain(label);
+            expect(await content.locator('input:not([type="checkbox"])').count()).toBe(0);
+            expect(await content.locator("[data-link-visible] li").allTextContents()).toEqual(side === "home" ? hereProjects : thereProjects);
+            if (side === "home") expect(await content.locator('input[type="checkbox"]').isChecked()).toBe(true);
+            expect(await cut(page, selector)).toEqual([]);
+            expect(context.pages()).toHaveLength(1);
+            await page.screenshot({ path: path.join(out, `${side}-${width}-${theme}-${lang}.png`) });
+            await page.locator(button).click();
+          };
+          await snap("home", "[data-link-allow]", [here, name, origin, waiting.match]);
+          await page.waitForURL(confirmUrl);
+          const compared = page.locator("[data-link-name-comparison] dd");
+          await compared.first().waitFor({ timeout: 5000 });
+          const [left, right] = await compared.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+          expect(left.right).toBeLessThanOrEqual(right.left);
+          expect(left.top).toBe(right.top);
+          await snap("server", "[data-link-authorize-link]", [peer, here, name, waiting.match]);
+          await page.locator('[data-link-authorize-state="approved"]').waitFor();
+          expect(calls).toEqual(["preview", "allow", request, "link"]);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); home.stop(); other.stop(); }
+  }, 180_000);
 
   browserTest("the dialog, its proxy fix, the wait and the confirmation read whole at three widths in both languages and themes", async () => {
     fs.mkdirSync(out, { recursive: true });
@@ -56272,7 +56419,7 @@ describe("relay requester enrolment on the board", () => {
               },
             });
           }, lang);
-          const project = "Workshop";
+          const project = width === 1000 ? "Workshop" : null;
           const label = lang === "uk" ? "Рецензент збірки" : "Build reviewer";
           const scope = { relay: "fixture-relay", target: "fixture-clone" };
           const target = { id: scope.target, name: "Workshop clone", answered_by: "install", fallback: "none",
@@ -56295,7 +56442,8 @@ describe("relay requester enrolment on the board", () => {
               operation: { action: "confirm", ...scope, entryId: "fixture-proposed" }, targetName: target.name, project, label,
               status: "candidate", candidate: { name: "Demo participant", chatTitle: "Workshop group", at } });
             if (req.method() === "POST") {
-              const { confirmed, operation } = req.postDataJSON();
+              const { confirmed, operation, project: submitted } = req.postDataJSON();
+              expect(submitted).toBe(project);
               expect(confirmed).toBe(true);
               if (operation.action === "start_enrolment") {
                 expect(operation.label).toBe(label);
@@ -56375,10 +56523,22 @@ describe("relay requester enrolment on the board", () => {
           await frame("2-code");
           status = "candidate";
           await panel.getByText("Demo participant", { exact: false }).waitFor();
+          const pending = panel.locator('[data-requester-pending="candidate"]');
+          const pendingText = await pending.innerText();
           await frame("3-candidate");
           await panel.getByRole("button", { name: action("confirm") }).click();
           await panel.getByText(translate(lang, "externalRelay.requesters.reach"), { exact: true }).waitFor();
           expect(await panel.getByRole("alertdialog").locator("[data-requester-candidate]").textContent()).toContain("Demo participant · Workshop group");
+          if (project === null) {
+            const confirmation = panel.getByRole("alertdialog");
+            await confirmation.getByText(translate(lang, "externalRelay.requesters.unassigned"), { exact: false }).waitFor();
+            expect(await panel.locator("[data-requester-time]").count()).toBe(1);
+            expect(await panel.getByText(translate(lang, "externalRelay.requesters.verify"), { exact: true }).count()).toBe(1);
+            await frame("confirm-without-project");
+            await confirmation.getByRole("button", { name: translate(lang, "common.cancel") }).click();
+            expect(await pending.innerText()).toBe(pendingText);
+            await panel.getByRole("button", { name: action("confirm") }).click();
+          }
           await panel.getByRole("alertdialog").getByRole("button", { name: action("confirm") }).click();
           await panel.getByText(label, { exact: true }).waitFor();
           await frame("4-entries");
@@ -56411,7 +56571,7 @@ describe("relay requester enrolment on the board", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
-      expect(readings).toHaveLength(84);
+      expect(readings).toHaveLength(84 + 8);
     } finally {
       await browser.close();
       server.stop();
@@ -59219,4 +59379,110 @@ describe("agent attention while writing", () => {
       }
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
+});
+
+describe("project removal", () => {
+  browserTest("a created project without conversations, two conversations and a failed catalog request", async () => {
+    const { createManualProject, projectCurationSnapshot } = await import("@/lib/projects/curation");
+    const { GET } = await import("@/app/api/conversations/route");
+    const { POST } = await import("@/app/api/log/project-delete/route");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "garden-"));
+    const created = createManualProject("Garden", root);
+    if (!created.ok) throw new Error(created.code);
+    const { project, displayName } = created.entry;
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "project-removal");
+    fs.mkdirSync(out, { recursive: true });
+    const files = [1, 2].map(n => ({
+      project, projectName: displayName, path: `/sessions/garden-${n}.jsonl`, title: `Garden ${n}`,
+      root: "claude-projects", engine: "claude", kind: "session", fmt: "claude", parent: null,
+      activity: "idle", proc: null, mtime: 1_780_000_000, size: 128,
+    }));
+    const listed = () => projectCurationSnapshot().manualProjects.some(row => row.project === project);
+    const longName = "W".repeat(80);
+    let name = displayName;
+    let fail = false;
+    let items = files;
+    const server = await serveEvidenceFixture(path.join(root, "assets"), undefined, {
+      "/api/files": () => Response.json({ files: items, pipelines: [], tasks: [], flows: [], workflows: [],
+        projectCatalog: listed() ? [{ project, displayName: name, registered: true, projectRoot: "/work/garden", conversations: items.length, smt: 1_780_000_000 }] : [],
+        projectCwds: { [project]: "/work/garden" }, systemHealth: {} }),
+      "/api/log/project-delete": (request: Request) => POST(new NextRequest(request)),
+      "/api/tasks": { tasks: [] },
+      "/api/orchestrator/seat": { seat: null, previous: [], pending: null, all: { conversationIds: [], paths: [] } },
+      "/api/conversations": (request: Request) => fail ? new Response(null, { status: 503 })
+        : items.length ? Response.json({ revision: "fixture", items, nextCursor: null, total: items.length })
+        : GET(new NextRequest(request)),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const width of [1280, 835, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        for (const state of ["empty", "conversations", "unavailable", "long", ...(width === 390 ? [] : ["header"])]) {
+          if (!listed()) expect(createManualProject("Garden", root).ok).toBe(true);
+          fail = state === "unavailable";
+          const header = state === "header";
+          name = state === "long" || header ? longName : displayName;
+          items = state === "empty" || name === longName ? [] : files;
+          const phone = width === 390;
+          const tag = `${width}-${theme}-${lang}-${state}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=project-names#p=${project}`,
+            { width, height: 844 }, theme, lang, "reduce", phone, 1, new Date("2026-10-01T00:00:00Z"));
+          try {
+            if (header) {
+              await openBoardMenu(page, "project");
+              await page.locator("[data-project-delete]").click();
+            } else if (phone) {
+              await page.locator("[data-mobile2-open='projects']").first().click();
+              await page.locator(`[data-mobile2-project-menu='${project}']`).click();
+            } else {
+              await page.locator(`[data-rail-row='${project}']`).hover();
+              await page.locator(`[data-rail-row-menu='${project}']`).click();
+            }
+            if (!header) await page.locator("[data-row-menu-item='delete']").click();
+            const panel = header ? page.locator("[data-bar-more-menu]") : page.locator("[data-row-menu-page='delete']");
+            const ready = panel.locator("[data-row-menu-confirm='delete']:enabled");
+            const error = panel.locator("[data-row-menu-error]");
+            await ready.or(error).first().waitFor();
+            await page.evaluate(() => document.fonts.ready);
+            if (name === longName) {
+              const question = panel.locator(header ? "strong" : "[data-row-menu-question]");
+              expect(await question.textContent()).toContain(longName);
+              const bounds = await panel.boundingBox();
+              const text = await question.evaluate(element => {
+                const range = document.createRange();
+                range.selectNodeContents(element);
+                return range.getBoundingClientRect().toJSON();
+              });
+              if (!bounds || text.left < bounds.x || text.right > bounds.x + bounds.width ||
+                  text.top < bounds.y || text.bottom > bounds.y + bounds.height) failures.push(tag + " question overflows");
+            }
+            const frame = header ? panel : phone ? page.locator("[data-mobile2-sheet='projects']") : page.locator("[data-row-menu]");
+            await frame.screenshot({ path: path.join(out, tag + ".png"), animations: "disabled" });
+            if (fail) {
+              expect(await error.innerText()).toContain(translate(lang, "trash.projectLoadFailed"));
+              const retry = panel.locator("[data-project-retry]");
+              if (await retry.count()) {
+                fail = false;
+                await retry.click();
+                await ready.waitFor();
+              } else failures.push(tag + " missing retry");
+            } else if (!(await ready.count())) failures.push(tag + " " + await panel.innerText());
+            else {
+              expect(await panel.innerText()).toContain(translate(lang, "trash.folderStays"));
+              if (state === "empty") {
+                const done = page.waitForResponse(response => response.url().endsWith("/api/log/project-delete"));
+                await ready.click();
+                expect((await done).status()).toBe(200);
+                expect(listed()).toBe(false);
+                await page.waitForFunction(() => location.hash === "");
+                if (!phone) await page.locator(`[data-rail-row='${project}']`).waitFor({ state: "detached" });
+              }
+            }
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(root, { recursive: true, force: true }); }
+  }, 240_000);
 });
