@@ -1,3 +1,4 @@
+import { reportScheduleReady, installReportSchedule } from "./pipelineReportSchedule";
 import { declaredIndexes } from "./declaredIndexes";
 import { pipelineControllerObligationSql } from "./pipelineControllerIndex";
 import type { Database } from "bun:sqlite";
@@ -105,9 +106,12 @@ function installPriorityCursors(db: Database): void {
 }
 
 /** Headers only. Triggers keep old writers and raw SQL in the same queue;
- * acknowledgment is conditional on the revision that was actually observed. */
-export function installPipelineControllerSchedule(db: Database, directory: string, refresh = false): void {
+ * acknowledgment is conditional on the revision that was actually observed.
+ * `keepClocks` refreshes membership alone: a lane that stays keeps its due time,
+ * so an upgrade never puts live lanes behind a wave of dirty finished ones. */
+export function installPipelineControllerSchedule(db: Database, directory: string, refresh = false, keepClocks = false): void {
   const objects = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master").all().map(row => row.name));
+  if (!reportScheduleReady(db, objects) && mayRunStateStartupMutation(directory)) installReportSchedule(db, directory, objects);
   if (!pipelineHandoffWaitIndex.ready(objects) && mayRunStateStartupMutation(directory)) pipelineHandoffWaitIndex.install(db, directory);
   if (objects.has("pipeline_tick_work") && !objects.has("pipeline_tick_fair") && mayRunStateStartupMutation(directory)
     && !db.query("SELECT 1 FROM pragma_table_info('pipeline_tick_work') WHERE name='parked'").get()) {
@@ -138,39 +142,41 @@ export function installPipelineControllerSchedule(db: Database, directory: strin
   db.exec("CREATE TABLE IF NOT EXISTS pipeline_tick_clock (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)");
   db.exec("INSERT OR IGNORE INTO pipeline_tick_clock SELECT 1,COALESCE(MAX(row_revision),0) FROM state_rows");
   const put = `UPDATE pipeline_tick_clock SET revision=revision+1 WHERE id=1;
-    DELETE FROM pipeline_tick_work WHERE row_key=NEW.row_key AND NOT (${pipelineControllerObligationSql("NEW.value_json")});
-    INSERT INTO pipeline_tick_work(row_key,row_order,generation) SELECT NEW.row_key,NEW.row_order,(SELECT revision FROM pipeline_tick_clock WHERE id=1) WHERE ${pipelineControllerObligationSql("NEW.value_json")}
+    DELETE FROM pipeline_tick_work WHERE row_key=NEW.row_key AND NOT (${pipelineControllerObligationSql("NEW.value_json", "NEW.row_key")});
+    INSERT INTO pipeline_tick_work(row_key,row_order,generation) SELECT NEW.row_key,NEW.row_order,(SELECT revision FROM pipeline_tick_clock WHERE id=1) WHERE ${pipelineControllerObligationSql("NEW.value_json", "NEW.row_key")}
     ON CONFLICT(row_key) DO UPDATE SET row_order=excluded.row_order,generation=excluded.generation,dirty=1,due_at=0;`;
   db.exec(`CREATE TRIGGER pipeline_tick_insert AFTER INSERT ON state_rows WHEN NEW.collection='pipelines' BEGIN ${put} END`);
   db.exec(`CREATE TRIGGER pipeline_tick_update AFTER UPDATE ON state_rows
     WHEN OLD.collection='pipelines' OR NEW.collection='pipelines' BEGIN
       UPDATE pipeline_tick_clock SET revision=revision+1 WHERE id=1;
       DELETE FROM pipeline_tick_work WHERE row_key=OLD.row_key AND OLD.collection='pipelines'
-        AND (NEW.collection!='pipelines' OR NEW.row_key!=OLD.row_key OR NOT (${pipelineControllerObligationSql("NEW.value_json")}));
+        AND (NEW.collection!='pipelines' OR NEW.row_key!=OLD.row_key OR NOT (${pipelineControllerObligationSql("NEW.value_json", "NEW.row_key")}));
       INSERT INTO pipeline_tick_work(row_key,row_order,generation) SELECT NEW.row_key,NEW.row_order,(SELECT revision FROM pipeline_tick_clock WHERE id=1)
-        WHERE NEW.collection='pipelines' AND (${pipelineControllerObligationSql("NEW.value_json")}) ON CONFLICT(row_key) DO UPDATE SET
+        WHERE NEW.collection='pipelines' AND (${pipelineControllerObligationSql("NEW.value_json", "NEW.row_key")}) ON CONFLICT(row_key) DO UPDATE SET
         row_order=excluded.row_order,generation=excluded.generation,dirty=1,due_at=0;
     END`);
   db.exec(`CREATE TRIGGER pipeline_tick_delete AFTER DELETE ON state_rows WHEN OLD.collection='pipelines'
     BEGIN DELETE FROM pipeline_tick_work WHERE row_key=OLD.row_key; END`);
+  if (refresh) db.exec(`DELETE FROM pipeline_tick_work WHERE NOT EXISTS (
+    SELECT 1 FROM state_rows r WHERE r.collection='pipelines' AND r.row_key=pipeline_tick_work.row_key
+      AND (${pipelineControllerObligationSql("r.value_json", "r.row_key")})
+  )`);
   db.exec(`INSERT INTO pipeline_tick_work(row_key,row_order,generation)
     SELECT row_key,row_order,row_revision FROM state_rows r WHERE collection='pipelines'
-      AND (${pipelineControllerObligationSql("r.value_json")})
-    ON CONFLICT(row_key) DO UPDATE SET dirty=1,due_at=0`);
+      AND (${pipelineControllerObligationSql("r.value_json", "r.row_key")})
+    ON CONFLICT(row_key) DO ${keepClocks ? "NOTHING" : "UPDATE SET dirty=1,due_at=0"}`);
 }
 
 /** `priority` marks a row selected ahead of the walks; its selection leaves
  * the walk cursors where they were. */
 export type PipelineTickWork = { row_key: string; row_order: number; generation: number; attempt_cursor: number; dirty: number; due_at: number;
-  priority?: "provisioning" };
+  priority?: "provisioning" | "report"; reportDue?: number };
 
 /** Provisioning lanes whose job retry or step deadline has come, served
  * ahead of the walks. A lane before its first attempt bounds each wait by its
  * own step deadline, and that bound only holds if the lane runs when it comes
  * due. The due walk serves the oldest due row first, so a retry due seconds
- * from now otherwise waits behind every overdue lane, and finished lanes keep
- * a controller obligation (host reaping, stage Git retirement) until they are
- * archived, each re-acknowledged 30 seconds out. At most two per pass, and
+ * from now otherwise waits behind every overdue lane. At most two per pass, and
  * never the whole pass, so the walks keep moving. The projection is the slot
  * table the real store maintains. */
 const PROVISIONING_PRIORITY_PER_PASS = 2;
@@ -194,6 +200,22 @@ export function selectPipelineTickWork(db: Database, now: number, excluded: read
     if (ready.length === limit) return ready;
     return [...ready, ...selectPipelineTickWork(db, now, [...excluded, ...ready.map(row => row.row_key)], limit - ready.length)];
   }
+  // Leave room for provisioning and the ordinary cursor under sustained load.
+  if (limit > 1) {
+    const reports = db.query<PipelineTickWork, [number, string, number]>(`SELECT w.*, r.due_at AS reportDue
+      FROM pipeline_report_wait r INDEXED BY pipeline_report_due CROSS JOIN pipeline_tick_work w
+      WHERE r.due_at<=? AND w.row_key=r.row_key AND r.row_key NOT IN (SELECT value FROM json_each(?))
+      ORDER BY r.due_at,r.row_key LIMIT ?`).all(now, JSON.stringify(excluded), Math.min(2, limit - 1));
+    if (reports.length) {
+      const skip = [...excluded, ...reports.map(row => row.row_key)];
+      return [...reports.map(row => ({ ...row, priority: "report" as const })),
+        ...selectRemainingWork(db, now, skip, limit - reports.length)];
+    }
+  }
+  return selectRemainingWork(db, now, excluded, limit);
+}
+
+function selectRemainingWork(db: Database, now: number, excluded: readonly string[], limit: number) {
   const provisioning = dueProvisioningWork(db, now, excluded, Math.min(PROVISIONING_PRIORITY_PER_PASS, limit - 1));
   if (provisioning.length) {
     return [...provisioning, ...selectPipelineWalk(db, now, [...excluded, ...provisioning.map(row => row.row_key)], limit - provisioning.length)];

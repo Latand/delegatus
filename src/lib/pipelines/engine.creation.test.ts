@@ -1126,7 +1126,9 @@ test("durable pipeline membership recovers one pending adoption", async () => {
   expect(attempts[1]).toMatchObject({ historical: true, conversationId: "conversation_child", state: "running" });
 });
 
-test("a terminal historical adoption settles without changing the cursor", async () => {
+test.each(["paused", "completed"] as const)("a late historical adoption settles once without moving the %s cursor", async state => {
+  const { tickPipelinesController } = await import("./controllerPass");
+  const { selectControllerPipelines, selectPipelineControllerWork } = await import("./store");
   const h = harness();
   const pipeline = await create(h.ports);
   const sourceRun = pipeline.runs.find((run) => run.stageId === "plan")!;
@@ -1161,7 +1163,22 @@ test("a terminal historical adoption settles without changing the cursor", async
     paneId: null,
     startedAt: "1970-01-01T00:12:00.000Z",
   })!;
+  if (state === "completed") {
+    pipeline.state = "completed";
+    pipeline.cursor = null;
+    pipeline.pausedState = null;
+    pipeline.terminalReap = { rounds: 1, stopped: 2, lastAt: h.ports.now(), settledAt: h.ports.now(), settledAttempts: ["plan:1", "plan:2"] };
+  }
   savePipelines([pipeline]);
+  const pass = () => state === "completed" ? tickPipelinesController([entry("/codex/child.jsonl")], h.ports)
+    : tickPipelines([entry("/codex/child.jsonl")], h.ports);
+  if (state === "completed") {
+    h.durableTurns.set("/codex/child.jsonl", { turn: "busy", message: null });
+    await pass();
+    expect(await selectControllerPipelines("stage-git-retirement")).toEqual([]);
+    expect((await selectControllerPipelines("historical")).map(item => item.id)).toEqual([pipeline.id]);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[1]!.state).toBe("running");
+  }
   h.durableTurns.set("/codex/child.jsonl", {
     turn: "terminal",
     message: {
@@ -1170,7 +1187,7 @@ test("a terminal historical adoption settles without changing the cursor", async
     },
   });
 
-  await tickPipelines([entry("/codex/child.jsonl")], h.ports);
+  await pass();
   const settled = loadPipelines()[0]!;
   const historical = settled.runs.find((run) => run.stageId === "plan")!.attempts[1]!;
   expect(historical).toMatchObject({
@@ -1180,11 +1197,12 @@ test("a terminal historical adoption settles without changing the cursor", async
     verdict: { status: "pass" },
     output: null,
   });
-  expect(settled.cursor).toEqual(cursorBefore);
-  expect(settled.state).toBe("paused");
+  expect(settled.cursor).toEqual(state === "completed" ? null : cursorBefore);
+  expect(settled.state).toBe(state);
+  if (state === "completed") expect(await selectPipelineControllerWork(Date.parse(h.ports.now()), [])).toEqual([]);
 
   const afterFirst = JSON.stringify(settled);
-  await tickPipelines([entry("/codex/child.jsonl")], h.ports);
+  await pass();
   expect(JSON.stringify(loadPipelines()[0])).toBe(afterFirst);
   expect(adopted.conversationId).toBe("conversation_child");
 });

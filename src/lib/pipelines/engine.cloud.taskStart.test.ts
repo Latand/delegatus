@@ -7,6 +7,7 @@ import { mutateTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { settlePipelineControllerJobs } from "./controllerJobs";
+import { selectControllerPipelines, selectPipelineControllerWork } from "./store";
 import { tickPipelinesController } from "./controllerPass";
 import { attempt, fixture, lane, provisionBeforeDispatch, stage, step, submitted } from "./engine.cloud.fixture";
 import type { PipelineStageInput } from "./types";
@@ -513,17 +514,33 @@ test("a lane that parked while the task store was busy puts the task back on its
 
 test.each(controllerNames)("a skip while the task store was busy does not leave the task of a refused submission assigned (%s)", async controller => {
   const { h, client } = await cloudLane("codex-cloud", [{ id: "task-a" }]);
+  const ready = await provisionBeforeDispatch(h);
+  ready.runs[0]!.attempts.push({
+    n: 1, state: "failed", effectiveRole: structuredClone(ready.stages[0]!.effectiveRole),
+    launchId: "prior-local", conversationId: "prior-conversation", sessionId: "prior-session",
+    agentPath: "/codex/prior.jsonl", paneId: null, flowId: null, startedAt: h.ports.now(), completedAt: h.ports.now(),
+    input: "review", activatedBy: null, output: null, verdict: { status: "fail" }, error: "retry",
+  });
+  savePipelines([ready]);
   client.submit = async () => { throw new CloudSubmissionNotStartedError("Codex Cloud refused the task", "cloud-limit"); };
   await passUntil(h, () => attempt()?.cloud?.phase === "failed");
   expect(await withoutTaskStore(async () => {
     await passUntil(h, () => lane().state === "needs_decision");
     await act(h, { action: "skip-stage" });
     for (let i = 0; i < 5 && lane().state !== "completed"; i++) await controllers[controller](h, 1);
+    await scheduledPasses(h, 4);
   })).toBeGreaterThan(0);
   // No cursor names the attempt now, and its task still waits.
+  const queued = async () => (await selectPipelineControllerWork(Date.parse(h.ports.now()), [])).map(row => row.row_key);
+  expect(lane().terminalReap?.settledAt).toBeString();
+  expect(await selectControllerPipelines("stage-git-retirement")).toEqual([]);
+  expect(attempt()).toMatchObject({ state: "skipped", cloud: { submissionUnresolved: false }, cloudTaskSync: { state: "started" } });
+  expect(await queued()).toEqual([lane().id]);
   expect(lane()).toMatchObject({ state: "completed", cursor: null });
   expect(task("task-a").status).toBe("assigned");
   await controllers[controller](h);
   expect(task("task-a").status).toBe("inbox");
+  expect(attempt().cloudTaskSync?.state).toBe("returned");
+  expect(await queued()).toEqual([]);
   expect(task("task-a").cloudStarts).toBeUndefined();
 });
