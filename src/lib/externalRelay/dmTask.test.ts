@@ -375,6 +375,21 @@ test("a trusted requester's card link belongs to the acknowledged button claim",
   expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: asRequester }]);
 });
 
+test("a requester without a project cannot create a card or obtain owner choices", async () => {
+  const { addTrustedRequester } = await import("./trustedRequesterStore");
+  const target = { ...paired.targets[0]!, project: null, requesters: undefined };
+  updateRelayStore(store => ({ ...store, relays: [{ ...paired, targets: [target] }] }));
+  await addTrustedRequester(paired.id, target.id, 0, grant, { surface: "board", approvedBy: "operator" });
+  paired = relayStore.readRelayStore().relays[0]!;
+  for (const [index, text] of ["Fix Atlas build output", "/task Fix build output"].entries()) {
+    const answer = await reply(claim(trusted, text, `message-${index}`));
+    expect(answer.text).toBe("This chat cannot create that board task.");
+    expect(answer.buttons).toEqual([]);
+  }
+  expect(newTasks()).toEqual([]);
+  expect(directives).toEqual([]);
+});
+
 test("a live trusted requester reaches only the granted project, and never as the owner", async () => {
   const denied = await reply(claim(trusted, "Fix Beacon build output", "outside"));
   expect(denied.buttons).toEqual([]);

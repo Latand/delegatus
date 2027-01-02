@@ -8997,6 +8997,37 @@ describe("linked boards M1 settings", () => {
     } finally { await browser.close(); server.stop(); }
   }, 20_000);
 
+  browserTest("Legatus link switches show independent permissions in both languages and themes", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-scratch", "legatus-link-frames");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links": { self: { label: "Machine A", publicUrl: "https://board.example.test", check: { code: "ok", at: "2026-09-28T00:00:00Z" } }, state: "ok", entry: { port: 8897, publishable: true }, keyOn: true },
+      "/api/links/shared": { shared: { v: 1, all: false, projects: [] }, known: [], states: [] },
+      "/api/links/peers": { peers: [{ id: "fixture-peer", label: "Machine B", url: "https://peer.example.test", state: "active", legatus: true }] },
+      "/api/links/grants": { grants: [{ id: "fixture-grant", label: "Machine C", requests: 12, today: 3, sevenDays: 12, lastUsed: null }] },
+      "/api/links/connect": { proposals: [] },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1280, 390]) {
+        const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 900 }, theme, lang, "reduce", width === 390);
+        try {
+          await openEventDialog(page, "delegatus:open-linked-settings");
+          const dialog = page.locator("[data-linked-settings]");
+          const switches = dialog.getByRole("switch");
+          await switches.nth(1).waitFor();
+          expect(await switches.count()).toBe(2);
+          expect(await switches.first().isChecked()).toBe(true);
+          expect(await switches.last().isChecked()).toBe(false);
+          expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+          await switches.last().scrollIntoViewIfNeeded();
+          if (width === 1280) await page.screenshot({ path: path.join(out, `${lang}-${theme}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 120_000);
+
   browserTest("pairing and shared projects fit at desktop and 390 px", async () => {
     const out = path.resolve(".artifacts/linked-boards-m1");
     fs.mkdirSync(out, { recursive: true });
@@ -9072,6 +9103,122 @@ describe("one-click linking", () => {
     return [...range.getClientRects()].filter((box) => box.width > 0 && (box.left < -0.5 || box.right > innerWidth + 0.5 || box.top < bounds.top - 0.5 || box.bottom > Math.min(bounds.bottom, innerHeight) + 0.5))
       .map((box) => `${Math.round(box.left)},${Math.round(box.top)},${Math.round(box.right)},${Math.round(box.bottom)}`);
   }, selector);
+
+  for (const reverse of [false, true]) browserTest(reverse ? "custom home port keeps guidance on the server" : "automatic review contains keyboard focus and returns it to the composer", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links/connect": (req: Request) => Response.json(reverse ? { acceptHere: new URL(req.url).origin }
+        : { preview: { id: "local", here: "Home", name: "Work", origin: waiting.url, match: waiting.match, known: true, visible: Array.from({ length: 240 }, (_, n) => "Studio project " + n) } }),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const { context, page } = await openFixture(browser, server.base + "?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview",
+        { width: 1440, height: 844 }, "dark", "en", "reduce");
+      try {
+        await page.click('[data-rail-project="harbor"]');
+        await page.locator('[data-id="task:fleet-webhook"] [data-stage="reviewer"]').first().click();
+        const field = page.locator("[data-kanban-reader] textarea:visible").first();
+        await field.waitFor({ timeout: 8000 });
+        await field.focus();
+        const original = page.url();
+        const draft = await field.inputValue();
+        const missing = Promise.withResolvers<void>();
+        await page.route("http://127.0.0.1:8898/**", async route => { await route.abort("connectionrefused"); missing.resolve(); });
+        await page.waitForFunction(() => (window as unknown as { evidence: { presence: { focusedPath?: string }[] } }).evidence.presence.at(-1)?.focusedPath, undefined, { timeout: 8000 });
+        await page.evaluate(() => {
+          const path = (window as unknown as { evidence: { presence: { focusedPath?: string }[] } }).evidence.presence.at(-1)?.focusedPath;
+          window.dispatchEvent(new CustomEvent("delegatus:link-result", { detail: { ticket: "prepared", path } }));
+        });
+        if (reverse) {
+          await missing.promise;
+          await page.locator('[data-linked-settings] [role="alert"]').waitFor({ timeout: 5000 });
+          expect(page.url()).toBe(original);
+          expect(await page.locator("[data-linked-settings]").innerText()).toContain("Ask in Delegatus on the home computer");
+          await page.screenshot({ path: path.join(out, "custom-port-1440-dark-en.png") });
+        } else {
+          await page.locator("[data-link-allow]").waitFor({ timeout: 5000 });
+          const inside = () => page.evaluate(() => !!document.activeElement?.closest("[data-linked-settings]"));
+          expect(await inside()).toBe(true);
+          const list = page.locator("[data-link-visible] li");
+          expect(await list.count()).toBe(240);
+          await list.last().scrollIntoViewIfNeeded();
+          expect(await cut(page, "[data-link-visible] li:last-child")).toEqual([]);
+          await page.keyboard.type("review");
+          await field.evaluate(node => node.focus());
+          for (const key of ["Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
+            await page.keyboard.press(key);
+            expect(await inside()).toBe(true);
+          }
+          expect(await field.inputValue()).toBe(draft);
+          await page.keyboard.press("Escape");
+          await page.locator("[data-linked-settings]").waitFor({ state: "detached", timeout: 5000 });
+          expect(await field.evaluate(node => node === document.activeElement)).toBe(true);
+        }
+      } finally { await context.close(); }
+    } finally { await browser.close(); server.stop(); }
+  }, 60_000);
+
+  browserTest("two owner presses cross origins in the same tab without fields", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const keyFile = path.join(os.tmpdir(), "fixture.key"), cert = path.join(os.tmpdir(), "fixture.crt");
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", keyFile, "-out", cert, "-subj", "/CN=localhost"], { stdio: "ignore" });
+    const here = "Home workstation · Design studio · Main editing desk upstairs · Personal computer";
+    const hereProjects = ["Harbor Web", "Studio Notes", "Design System", "Release Tools"];
+    const thereProjects = ["Harbor Web", "Release Tools", "Analytics"];
+    const name = "Build server · Research group · Shared projects and automated checks · Europe";
+    const peer = "Project server · Engineering workspace · Release builds and integration tests";
+    const calls: string[] = [];
+    const other = await serveEvidenceFixture(out, undefined, {
+      "/api/links/authorize": async (req: Request) => {
+        const post = req.method === "POST";
+        calls.push(post ? (await req.json()).decision : new URL(req.url).searchParams.get("request")!);
+        return Response.json({ id: request, state: post ? "approved" : "pending", peer: here, requestedName: name, peerId: "5f0c2a91",
+          match: waiting.match, expiresAt: waiting.expiresAt, here: { label: peer, url: null }, projects: [], visible: thereProjects, legatus: true, refusal: null });
+      },
+    }, { tls: { site: "projects.example.test", key: fs.readFileSync(keyFile, "utf8"), cert: fs.readFileSync(cert, "utf8") } });
+    const origin = new URL(other.base).origin, confirmUrl = other.base + "links/authorize?request=" + request;
+    const home = await serveEvidenceFixture(out, undefined, {
+      "/api/links/connect": async (req: Request) => {
+        const body = await req.json();
+        calls.push(body.action === "allow" && body.legatus !== true ? "missing-choice" : body.action);
+        return Response.json(body.action === "preview" ? { preview: { id: "local", here, name, origin, match: waiting.match, visible: hereProjects, known: false } }
+          : { proposal: { ...waiting, projects: [], url: origin, confirmUrl } });
+      },
+    });
+    const browser = await chromium.launch({ ...LAUNCH, args: [...LAUNCH.args!, "--ignore-certificate-errors", "--host-resolver-rules=MAP projects.example.test 127.0.0.1"] });
+    try {
+      for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        calls.length = 0;
+        const { context, page, pageErrors } = await openFixture(browser, home.base + "#link=" + encodeURIComponent(origin), { width, height: 844 }, theme, lang, "reduce", width === 390);
+        try {
+          const snap = async (side: string, button: string, labels: string[]) => {
+            await page.locator(button).waitFor({ timeout: 10000 });
+            const selector = side === "home" ? "[data-linked-settings]" : "[data-link-authorize]";
+            const content = page.locator(selector);
+            for (const label of labels) expect(await content.innerText()).toContain(label);
+            expect(await content.locator('input:not([type="checkbox"])').count()).toBe(0);
+            expect(await content.locator("[data-link-visible] li").allTextContents()).toEqual(side === "home" ? hereProjects : thereProjects);
+            if (side === "home") expect(await content.locator('input[type="checkbox"]').isChecked()).toBe(true);
+            expect(await cut(page, selector)).toEqual([]);
+            expect(context.pages()).toHaveLength(1);
+            await page.screenshot({ path: path.join(out, `${side}-${width}-${theme}-${lang}.png`) });
+            await page.locator(button).click();
+          };
+          await snap("home", "[data-link-allow]", [here, name, origin, waiting.match]);
+          await page.waitForURL(confirmUrl);
+          const compared = page.locator("[data-link-name-comparison] dd");
+          await compared.first().waitFor({ timeout: 5000 });
+          const [left, right] = await compared.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+          expect(left.right).toBeLessThanOrEqual(right.left);
+          expect(left.top).toBe(right.top);
+          await snap("server", "[data-link-authorize-link]", [peer, here, name, waiting.match]);
+          await page.locator('[data-link-authorize-state="approved"]').waitFor();
+          expect(calls).toEqual(["preview", "allow", request, "link"]);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); home.stop(); other.stop(); }
+  }, 180_000);
 
   browserTest("the dialog, its proxy fix, the wait and the confirmation read whole at three widths in both languages and themes", async () => {
     fs.mkdirSync(out, { recursive: true });
@@ -28016,6 +28163,213 @@ describe("Codex service tier rendered evidence", () => {
   }, 1_500_000);
 });
 
+/* Persistent mode is a switch beside the reasoning levels with its one line, and a mark of its own on
+   the card, in the conversation's header and on the pill. Measured as whole text inside the window. */
+describe("Codex persistent mode rendered evidence", () => {
+  browserTest("the switch, its line and the marks are whole in both languages and themes", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "codex-persistent");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    const cases: Record<string, unknown>[] = [];
+    const run = async (width: number, theme: "light" | "dark", locale: "en" | "uk") => {
+      const phone = width === 390;
+      const open = (query: string) => openFixture(browser, `${server.base}${query}`, { width, height: 844 }, theme, locale, "reduce", phone, 2);
+      const name = translate(locale, "reasoningTier.persistent"), hint = translate(locale, "reasoningTier.persistentHint");
+      const shot = async (page: Page, state: string, selectors: string[], texts: string[]) => {
+        const read = await page.evaluate((list) => list.map((selector) => {
+          const element = [...document.querySelectorAll<HTMLElement>(selector)].find((item) => item.getClientRects().length > 0);
+          if (!element) return { selector, whole: false, text: null };
+          const range = document.createRange(); range.selectNodeContents(element);
+          const box = element.closest("[data-runtime-sheet], [data-runtime-popover]")?.getBoundingClientRect();
+          const inside = [...range.getClientRects()].filter((rect) => rect.width > 0).every((rect) => rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth + 0.5 && rect.bottom <= innerHeight + 0.5
+            && (!box || rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5));
+          const clipped = [element, ...element.querySelectorAll("*")].some((node) => getComputedStyle(node).textOverflow === "ellipsis" && node.scrollWidth > node.clientWidth + 0.5);
+          return { selector, whole: inside && !clipped, text: element.textContent };
+        }), selectors);
+        const frame = `persistent-${state}-${locale}-${theme}-${width}.png`;
+        await page.screenshot({ path: path.join(out, frame) });
+        for (const item of read) expect(item, frame).toMatchObject({ whole: true });
+        for (const text of texts) expect(read.map((item) => item.text).join("\n"), frame).toContain(text);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), frame).toBeFalse();
+        cases.push({ state, locale, theme, width, frame, measured: read });
+      };
+      /* One mark where a person looks for it: drawn, settled, whole inside the window, on top, told apart
+         from what is behind it, and named. */
+      const mark = async (page: Page, target: string, selector: string) => {
+        const found = page.locator(`${selector} [data-effort-persistent]`).first();
+        await found.waitFor({ state: "attached", timeout: 15_000 });
+        await found.evaluate(async (element) => {
+          element.scrollIntoView({ block: "center", inline: "nearest" });
+          /* A person cannot scroll a clipped line, so it is read from its start. */
+          for (let node = element.parentElement; node; node = node.parentElement) if (["hidden", "clip"].includes(getComputedStyle(node).overflowX)) node.scrollLeft = 0;
+          await document.fonts.ready;
+          for (let same = 0, last = ""; same < 3;) {
+            await new Promise((done) => requestAnimationFrame(done));
+            const box = element.getBoundingClientRect(), now = `${box.x},${box.y},${box.width},${box.height}`;
+            same = now === last ? same + 1 : 0; last = now;
+          }
+        });
+        const read = await found.evaluate((element) => {
+          const box = element.getBoundingClientRect(), icon = element.querySelector("svg")!.getBoundingClientRect();
+          const context = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+          const over = (colors: string[]) => { context.fillStyle = "#fff"; context.fillRect(0, 0, 1, 1); for (const color of colors) { context.fillStyle = color; context.fillRect(0, 0, 1, 1); } return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)]; };
+          const light = (rgb: number[]) => { const [r, g, b] = rgb.map((value) => { const c = value / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!; };
+          const behind: string[] = []; let opacity = 1;
+          for (let node: Element | null = element; node; node = node.parentElement) { behind.unshift(getComputedStyle(node).backgroundColor); opacity *= Number(getComputedStyle(node).opacity); }
+          const [a, c] = [light(over(behind)), light(over([...behind, getComputedStyle(element).color]))].sort((x, y) => y - x);
+          let whole = true;
+          const row = element.closest('[data-mobile2-row="conversation"]'), phrase = row?.querySelector("[data-mobile2-phrase]");
+          const range = document.createRange(); if (phrase) range.selectNodeContents(phrase);
+          for (const [start, rects] of [[element, [box]], ...(phrase ? [[phrase, [...range.getClientRects()]]] : [])] as [Element, DOMRect[]][]) {
+            for (let node = start.parentElement; node; node = node.parentElement) {
+              const overflow = getComputedStyle(node).overflowX;
+              if (overflow === "visible") continue;
+              const clip = node.getBoundingClientRect();
+              if (["hidden", "clip"].includes(overflow) && node.scrollLeft !== 0 || rects.some((rect) => rect.left < clip.left - 0.1 || rect.right > clip.right + 0.1)) whole = false;
+            }
+          }
+          return { name: element.getAttribute("aria-label"), whole, line: row ? element.parentElement!.textContent : undefined, box: [box.x, box.y, box.width, box.height].map((value) => Math.round(value * 10) / 10), icon: [icon.width, icon.height],
+            inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, opacity,
+            onTop: element.contains(document.elementFromPoint(icon.x + icon.width / 2, icon.y + icon.height / 2)), contrast: Math.round((a! + 0.05) / (c! + 0.05) * 100) / 100 };
+        });
+        const frame = `persistent-${target}-${locale}-${theme}-${width}.png`;
+        await page.screenshot({ path: path.join(out, frame) });
+        expect(read, frame).toMatchObject({ name, whole: true, inside: true, onTop: true });
+        expect(Math.min(...read.icon), frame).toBeGreaterThanOrEqual(12);
+        expect(read.contrast, frame).toBeGreaterThanOrEqual(3);
+        expect(read.opacity, frame).toBeGreaterThan(0.5);
+        cases.push({ state: target, locale, theme, width, frame, mark: read });
+      };
+      /* A control says the mode in words: its text has to fit the closed select. */
+      const closedSelect = async (select: Locator, shown = name) => {
+        const fits = await select.evaluate((element) => {
+          const style = getComputedStyle(element), context = document.createElement("canvas").getContext("2d")!;
+          context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+          const text = (element as HTMLSelectElement).selectedOptions[0]!.textContent!, box = element.getBoundingClientRect();
+          return { text, needs: Math.ceil(context.measureText(text).width), has: Math.floor(element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)),
+            inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, onTop: element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) };
+        });
+        expect(fits).toMatchObject({ text: shown, inside: true, onTop: true });
+        /* The native arrow stands inside the select's content box. */
+        expect(fits.has - 18, JSON.stringify(fits)).toBeGreaterThanOrEqual(fits.needs);
+        return fits;
+      };
+      const row = phone ? "[data-runtime-persistent]" : '[data-runtime-value="persistent"]';
+      const note = phone ? "[data-runtime-persistent] [data-runtime-row-note]" : "[data-runtime-row-note]";
+      for (const state of ["off", "on"] as const) {
+        const { context, page, pageErrors } = await open(`?scenario=service-tier&persistent=${state}`);
+        try {
+          const pill = page.locator("[data-runtime-pill]");
+          await pill.waitFor();
+          expect(await pill.locator("[data-effort-persistent]").count()).toBe(state === "on" ? 1 : 0);
+          if (state === "on") await shot(page, "pill", ["[data-runtime-pill]"], [name]);
+          await pill.click();
+          await page.locator(row).waitFor();
+          await page.locator(note).scrollIntoViewIfNeeded();
+          if (phone) {
+            /* The sheet draws the mode as a switch in both states, under a rule that ends the reasoning levels. */
+            const drawn = await page.locator(row).evaluate((element) => {
+              const track = element.querySelector("[data-runtime-switch]")!, box = track.getBoundingClientRect(), levels = element.previousElementSibling!;
+              return { state: track.getAttribute("data-runtime-switch"), pressed: element.querySelector('[role="switch"]')!.getAttribute("aria-checked"), size: [box.width, box.height],
+                rule: parseFloat(getComputedStyle(element).borderTopWidth) > 0, outside: levels.getAttribute("role") === "radiogroup" && levels.getBoundingClientRect().bottom <= element.getBoundingClientRect().top };
+            });
+            expect(drawn).toEqual({ state, pressed: String(state === "on"), size: [40, 24], rule: true, outside: true });
+            cases.push({ state: `${state}-switch`, locale, theme, width, drawn });
+          }
+          await shot(page, state, [row, note], [name, hint]);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      {
+        const { context, page, pageErrors } = await open("?scenario=service-tier&persistent=on&surface=controls");
+        try {
+          await page.locator("optgroup").first().waitFor({ state: "attached" });
+          expect(await page.locator("optgroup").evaluateAll((groups) => groups.map((group) => [(group as HTMLOptGroupElement).label, group.textContent]))).toEqual([[hint, name], [hint, name]]);
+          const chosen = await page.locator('select:has(optgroup)').evaluateAll((selects) => selects.map((select) => (select as HTMLSelectElement).selectedOptions[0]?.textContent));
+          expect(chosen).toEqual([name, name]);
+          const notes = page.locator("[data-persistent-note]");
+          expect(await notes.allTextContents()).toEqual([hint, hint]);
+          await notes.evaluateAll((lines) => { lines[0]!.id = "launch-note"; lines[1]!.id = "stage-note"; });
+          await shot(page, "controls", ["[data-runtime-pill]", "#launch-note", "#stage-note"], [name, hint]);
+          await page.goto(`${server.base}?scenario=service-tier&persistent=on&mapping=1`);
+          /* A role table offers no mode: a row stored with it stands at the ordinary effort its launches take. */
+          const ordinary = async (select: Locator) => {
+            await select.waitFor(); await select.scrollIntoViewIfNeeded();
+            await select.evaluate((element) => { element.id = "row-effort"; });
+            expect(await page.locator('optgroup, [data-persistent-note], option[value="persistent"]').count()).toBe(0);
+            return closedSelect(select, "high");
+          };
+          const fits = await ordinary(page.locator('[data-mapping-row="builder"] select').last());
+          cases.push({ state: "role-control", locale, theme, width, control: fits });
+          await shot(page, "roles", ["#row-effort"], []);
+          await page.goto(`${server.base}?scenario=service-tier&persistent=on&surface=guide`);
+          const guide = page.locator('[data-roles-row="builder"]');
+          await guide.waitFor();
+          const toggle = guide.locator("[data-roles-row-toggle]");
+          if (await toggle.count()) await toggle.click();
+          cases.push({ state: "guide-control", locale, theme, width, control: await ordinary(guide.locator("select").last()) });
+          await shot(page, "guide", ["#row-effort"], []);
+          await page.goto(`${server.base}?scenario=service-tier&persistent=off&surface=controls`);
+          await page.locator("optgroup").first().waitFor({ state: "attached" });
+          expect(await page.locator("[data-persistent-note]").count()).toBe(0);
+          await shot(page, "controls-off", ["[data-runtime-pill]"], []);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      /* A relay target's picker: the mode is chosen in the control itself, and then its
+         name and its usage line are both in sight, whole and clear of each other. */
+      {
+        const { context, page, pageErrors } = await open("?scenario=service-tier&persistent=off&surface=relay");
+        try {
+          await page.locator("[data-external-relay-target-fold]").click();
+          const select = page.locator("select:has(optgroup)"), line = page.locator("[data-persistent-note]");
+          await select.waitFor();
+          expect(await select.locator("optgroup").evaluate((group) => [(group as HTMLOptGroupElement).label, group.textContent])).toEqual([hint, name]);
+          expect(await line.count()).toBe(0);
+          await select.selectOption("persistent");
+          await line.waitFor(); await line.scrollIntoViewIfNeeded();
+          const control = await closedSelect(select);
+          const [box, note] = await Promise.all([select.boundingBox(), line.boundingBox()]);
+          const overlap = Math.max(0, Math.min(box!.x + box!.width, note!.x + note!.width) - Math.max(box!.x, note!.x)) * Math.max(0, Math.min(box!.y + box!.height, note!.y + note!.height) - Math.max(box!.y, note!.y));
+          expect(overlap).toBe(0);
+          const onTop = await line.evaluate((element) => { const at = element.getBoundingClientRect(); return element.contains(document.elementFromPoint(at.x + 8, at.y + at.height / 2)); });
+          expect(onTop).toBeTrue();
+          cases.push({ state: "relay-control", locale, theme, width, control, note: { onTop, overlap } });
+          await shot(page, "relay-picker", ["[data-persistent-note]"], [hint]);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      {
+        const { context, page, pageErrors } = await open("?persistent=1");
+        try {
+          if (phone) {
+            await mark(page, "phone-card", '[data-phone-card="task:t-links"] [data-mobile2-engine] ~');
+            await mark(page, "stage-chip", '[data-phone-card-shell]:has([data-phone-card="task:t-links"]) .pb-pill');
+            await page.locator('[data-phone-card="task:t-links"]').click();
+            await mark(page, "phone-row", '[data-mobile2-row="conversation"]');
+          } else {
+            await mark(page, "card", '[data-id="task:t-export"] .tile');
+            await mark(page, "stage-chip", '[data-id="task:t-links"] .pb-pill');
+          }
+          await page.goto(`${server.base}?persistent=1&runtime=structured#c=conversation_links-impl`);
+          await page.reload();
+          await mark(page, "header", phone ? "[data-mobile2-chat-identity]" : '[data-kanban-reader="conversation_links-impl"] .ch-model');
+          if (!phone) await shot(page, "header-text", ['[data-kanban-reader="conversation_links-impl"] .ch-model'], [name]);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    };
+    try {
+      for (const width of [1440, 768, 390]) for (const theme of ["light", "dark"] as const) {
+        await Promise.all((["en", "uk"] as const).map((locale) => run(width, theme, locale)));
+      }
+      fs.mkdirSync("evidence/codex-persistent", { recursive: true });
+      fs.writeFileSync("evidence/codex-persistent/rendered.json", JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", cases }, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+  }, 600_000);
+});
+
 describe("linked board sync health", () => {
   browserTest("open links show waiting, successful sync and honest failure in both directions", async () => {
     const out = path.resolve(".artifacts/linked-board-sync-health");
@@ -39785,11 +40139,10 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     expect(failures.sort()).toEqual([]);
   }, 120_000);
 
-  /* The tint of a row that asks: the whole sidebar with none, one and three of 14 projects asking, and with one of the
-     three selected, hovered and focused. Every word on such a row is read against the pixels drawn behind it. */
-  browserTest("a project with a question is tinted, and its words stay readable", async () => {
+  /* Read each word against the pixels behind it, including a second line and three adjacent pinned projects. */
+  browserTest("a project with a question has an amber edge and readable text", async () => {
     fs.mkdirSync(OUT, { recursive: true });
-    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-tint-")));
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-asks-")));
     const browser = await chromium.launch(LAUNCH);
     const THREE = ["lantern-api", "slate-board", "paper-kite"];
     const PLAIN = "copper-relay";
@@ -39800,7 +40153,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
       { name: "three", asks: THREE },
       { name: "selected", asks: THREE, hash: `#p=${ACTED}` },
       { name: "hovered", asks: THREE, act: (page) => page.hover(`[data-rail-project='${ACTED}']`) },
-      { name: "namesake-selected", asks: THREE, twins: true, hash: `#p=${ACTED}` },
+      { name: "namesake-selected", asks: ["acme-ledger", ACTED, "harbor-docs", "paper-kite"], twins: true, hash: `#p=${ACTED}` },
       { name: "namesake-hovered", asks: THREE, twins: true, act: (page) => page.hover(`[data-rail-project='${ACTED}']`) },
       { name: "focused", asks: THREE, act: async (page) => { await page.keyboard.press("Shift"); await page.locator(`[data-rail-project='${ACTED}']`).focus(); } },
     ];
@@ -39809,9 +40162,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     const linear = (value: number) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
     const luminance = (rgb: ArrayLike<number>) => 0.2126 * linear(rgb[0]! / 255) + 0.7152 * linear(rgb[1]! / 255) + 0.0722 * linear(rgb[2]! / 255);
     try {
-      await Promise.all((["light", "dark"] as const).flatMap((scheme) => scenes.map(async ({ name, asks, twins, hash = "", act }) => {
+      for (const { name, asks, twins, hash = "", act } of scenes) await Promise.all((["light", "dark"] as const).map(async (scheme) => {
         const frame = `asks-${name}-${scheme}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fourteen&load=calm${twins ? "&railtwins" : ""}${hash}`, { width: 1440, height: 900 }, scheme, "en", "reduce");
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fifteen&load=calm${twins ? "&railtwins" : ""}${hash}`, { width: 1440, height: 900 }, scheme, "en", "reduce");
         try {
           page.setDefaultTimeout(20_000);
           await page.waitForSelector("[data-rail-project='paper-kite']");
@@ -39822,7 +40175,12 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
           await page.waitForFunction((count) => document.querySelectorAll("nav [data-rail-row]:has([data-state-dot='form'])").length === count, asks.length);
           await act?.(page);
           await page.waitForTimeout(400);
-          await page.locator(RAIL).screenshot({ path: path.join(OUT, `${frame}.png`) });
+          const projects = await rows(page);
+          expect(projects).toHaveLength(15);
+          expect(projects.slice(0, asks.length).sort()).toEqual([...asks].sort());
+          if (hash) expect(await page.locator(`[data-rail-project='${ACTED}'][aria-current='page']`).count()).toBe(1);
+          if (name === "focused") expect(await page.locator(`[data-rail-project='${ACTED}']:focus-visible`).count()).toBe(1);
+          await page.screenshot({ path: path.join(OUT, `${frame}.png`) });
           const words = await page.evaluate(() => {
             const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
             const edge = document.querySelector("nav [data-whole-rows]")!.getBoundingClientRect().bottom;
@@ -39834,7 +40192,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
           });
           if (twins) expect(await page.locator(`[data-rail-row='${ACTED}'] [data-rail-place]`).count()).toBe(1);
           /* The same rows without their words: what is left is the ground each word stands on. */
-          await page.addStyleTag({ content: "nav [data-rail-row] * { color: transparent !important; fill: transparent !important; }" });
+          await page.addStyleTag({ content: "nav [data-rail-row] :is([data-rail-name], [data-rail-live]) { visibility: hidden !important; }" });
           const { data, info } = await sharp(await page.screenshot()).removeAlpha().raw().toBuffer({ resolveWithObject: true });
           const pixel = (x: number, y: number) => data.subarray((y * info.width + x) * info.channels, (y * info.width + x) * info.channels + 3);
           for (const { project, text, ink, left, top, width, height } of words) {
@@ -39844,6 +40202,16 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
               least = Math.min(least, (Math.max(one, two) + 0.05) / (Math.min(one, two) + 0.05));
             }
             if (least < 4.5) failures.push(`${frame}: «${text}» of ${project} has a contrast of ${least.toFixed(2)}`);
+          }
+          for (const project of asks) {
+            const row = page.locator(`[data-rail-row="${project}"]`);
+            const box = (await row.boundingBox())!;
+            const x = Math.round(box.x) + 1;
+            const y = Math.round(box.y + box.height / 2);
+            const amber = await row.locator("[data-state-dot]").evaluate((dot) => getComputedStyle(dot).color);
+            expect(`rgb(${pixel(x, y).join(", ")})`).toBe(amber);
+            expect(pixel(x, y - 10)).not.toEqual(pixel(x, y));
+            expect(await row.locator("[data-rail-name]").evaluate((el) => Number(getComputedStyle(el).fontWeight))).toBeGreaterThanOrEqual(600);
           }
           const fill = async (project: string) => {
             const box = (await page.locator(`[data-rail-row="${project}"]`).boundingBox())!;
@@ -39855,13 +40223,13 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         } catch (error) {
           failures.push(`${frame}: ${(error as Error).message}`);
         } finally { await context.close(); }
-      })));
+      }));
     } finally { await browser.close(); server.stop(); }
     console.log(`asks-fills ${JSON.stringify(fills, null, 1)}`);
     for (const scheme of ["light", "dark"]) {
       const of = (name: string) => fills[`asks-${name}-${scheme} asks`]!;
       const plain = fills[`asks-three-${scheme} plain`]!;
-      if (of("three") === plain || of("one") === plain) failures.push(`${scheme}: a row that asks looks like any other`);
+      if (of("three") !== plain || of("one") !== plain) failures.push(`${scheme}: a question changed the row background`);
       for (const name of ["selected", "hovered"]) if (of(name) === of("three")) failures.push(`${scheme}: a ${name} row that asks looks like one at rest`);
     }
     expect(failures.sort()).toEqual([]);
@@ -56272,7 +56640,7 @@ describe("relay requester enrolment on the board", () => {
               },
             });
           }, lang);
-          const project = "Workshop";
+          const project = width === 1000 ? "Workshop" : null;
           const label = lang === "uk" ? "Рецензент збірки" : "Build reviewer";
           const scope = { relay: "fixture-relay", target: "fixture-clone" };
           const target = { id: scope.target, name: "Workshop clone", answered_by: "install", fallback: "none",
@@ -56295,7 +56663,8 @@ describe("relay requester enrolment on the board", () => {
               operation: { action: "confirm", ...scope, entryId: "fixture-proposed" }, targetName: target.name, project, label,
               status: "candidate", candidate: { name: "Demo participant", chatTitle: "Workshop group", at } });
             if (req.method() === "POST") {
-              const { confirmed, operation } = req.postDataJSON();
+              const { confirmed, operation, project: submitted } = req.postDataJSON();
+              expect(submitted).toBe(project);
               expect(confirmed).toBe(true);
               if (operation.action === "start_enrolment") {
                 expect(operation.label).toBe(label);
@@ -56375,10 +56744,22 @@ describe("relay requester enrolment on the board", () => {
           await frame("2-code");
           status = "candidate";
           await panel.getByText("Demo participant", { exact: false }).waitFor();
+          const pending = panel.locator('[data-requester-pending="candidate"]');
+          const pendingText = await pending.innerText();
           await frame("3-candidate");
           await panel.getByRole("button", { name: action("confirm") }).click();
           await panel.getByText(translate(lang, "externalRelay.requesters.reach"), { exact: true }).waitFor();
           expect(await panel.getByRole("alertdialog").locator("[data-requester-candidate]").textContent()).toContain("Demo participant · Workshop group");
+          if (project === null) {
+            const confirmation = panel.getByRole("alertdialog");
+            await confirmation.getByText(translate(lang, "externalRelay.requesters.unassigned"), { exact: false }).waitFor();
+            expect(await panel.locator("[data-requester-time]").count()).toBe(1);
+            expect(await panel.getByText(translate(lang, "externalRelay.requesters.verify"), { exact: true }).count()).toBe(1);
+            await frame("confirm-without-project");
+            await confirmation.getByRole("button", { name: translate(lang, "common.cancel") }).click();
+            expect(await pending.innerText()).toBe(pendingText);
+            await panel.getByRole("button", { name: action("confirm") }).click();
+          }
           await panel.getByRole("alertdialog").getByRole("button", { name: action("confirm") }).click();
           await panel.getByText(label, { exact: true }).waitFor();
           await frame("4-entries");
@@ -56411,7 +56792,7 @@ describe("relay requester enrolment on the board", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
-      expect(readings).toHaveLength(84);
+      expect(readings).toHaveLength(84 + 8);
     } finally {
       await browser.close();
       server.stop();
@@ -59219,4 +59600,110 @@ describe("agent attention while writing", () => {
       }
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
+});
+
+describe("project removal", () => {
+  browserTest("a created project without conversations, two conversations and a failed catalog request", async () => {
+    const { createManualProject, projectCurationSnapshot } = await import("@/lib/projects/curation");
+    const { GET } = await import("@/app/api/conversations/route");
+    const { POST } = await import("@/app/api/log/project-delete/route");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "garden-"));
+    const created = createManualProject("Garden", root);
+    if (!created.ok) throw new Error(created.code);
+    const { project, displayName } = created.entry;
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "project-removal");
+    fs.mkdirSync(out, { recursive: true });
+    const files = [1, 2].map(n => ({
+      project, projectName: displayName, path: `/sessions/garden-${n}.jsonl`, title: `Garden ${n}`,
+      root: "claude-projects", engine: "claude", kind: "session", fmt: "claude", parent: null,
+      activity: "idle", proc: null, mtime: 1_780_000_000, size: 128,
+    }));
+    const listed = () => projectCurationSnapshot().manualProjects.some(row => row.project === project);
+    const longName = "W".repeat(80);
+    let name = displayName;
+    let fail = false;
+    let items = files;
+    const server = await serveEvidenceFixture(path.join(root, "assets"), undefined, {
+      "/api/files": () => Response.json({ files: items, pipelines: [], tasks: [], flows: [], workflows: [],
+        projectCatalog: listed() ? [{ project, displayName: name, registered: true, projectRoot: "/work/garden", conversations: items.length, smt: 1_780_000_000 }] : [],
+        projectCwds: { [project]: "/work/garden" }, systemHealth: {} }),
+      "/api/log/project-delete": (request: Request) => POST(new NextRequest(request)),
+      "/api/tasks": { tasks: [] },
+      "/api/orchestrator/seat": { seat: null, previous: [], pending: null, all: { conversationIds: [], paths: [] } },
+      "/api/conversations": (request: Request) => fail ? new Response(null, { status: 503 })
+        : items.length ? Response.json({ revision: "fixture", items, nextCursor: null, total: items.length })
+        : GET(new NextRequest(request)),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const width of [1280, 835, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        for (const state of ["empty", "conversations", "unavailable", "long", ...(width === 390 ? [] : ["header"])]) {
+          if (!listed()) expect(createManualProject("Garden", root).ok).toBe(true);
+          fail = state === "unavailable";
+          const header = state === "header";
+          name = state === "long" || header ? longName : displayName;
+          items = state === "empty" || name === longName ? [] : files;
+          const phone = width === 390;
+          const tag = `${width}-${theme}-${lang}-${state}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=project-names#p=${project}`,
+            { width, height: 844 }, theme, lang, "reduce", phone, 1, new Date("2026-10-01T00:00:00Z"));
+          try {
+            if (header) {
+              await openBoardMenu(page, "project");
+              await page.locator("[data-project-delete]").click();
+            } else if (phone) {
+              await page.locator("[data-mobile2-open='projects']").first().click();
+              await page.locator(`[data-mobile2-project-menu='${project}']`).click();
+            } else {
+              await page.locator(`[data-rail-row='${project}']`).hover();
+              await page.locator(`[data-rail-row-menu='${project}']`).click();
+            }
+            if (!header) await page.locator("[data-row-menu-item='delete']").click();
+            const panel = header ? page.locator("[data-bar-more-menu]") : page.locator("[data-row-menu-page='delete']");
+            const ready = panel.locator("[data-row-menu-confirm='delete']:enabled");
+            const error = panel.locator("[data-row-menu-error]");
+            await ready.or(error).first().waitFor();
+            await page.evaluate(() => document.fonts.ready);
+            if (name === longName) {
+              const question = panel.locator(header ? "strong" : "[data-row-menu-question]");
+              expect(await question.textContent()).toContain(longName);
+              const bounds = await panel.boundingBox();
+              const text = await question.evaluate(element => {
+                const range = document.createRange();
+                range.selectNodeContents(element);
+                return range.getBoundingClientRect().toJSON();
+              });
+              if (!bounds || text.left < bounds.x || text.right > bounds.x + bounds.width ||
+                  text.top < bounds.y || text.bottom > bounds.y + bounds.height) failures.push(tag + " question overflows");
+            }
+            const frame = header ? panel : phone ? page.locator("[data-mobile2-sheet='projects']") : page.locator("[data-row-menu]");
+            await frame.screenshot({ path: path.join(out, tag + ".png"), animations: "disabled" });
+            if (fail) {
+              expect(await error.innerText()).toContain(translate(lang, "trash.projectLoadFailed"));
+              const retry = panel.locator("[data-project-retry]");
+              if (await retry.count()) {
+                fail = false;
+                await retry.click();
+                await ready.waitFor();
+              } else failures.push(tag + " missing retry");
+            } else if (!(await ready.count())) failures.push(tag + " " + await panel.innerText());
+            else {
+              expect(await panel.innerText()).toContain(translate(lang, "trash.folderStays"));
+              if (state === "empty") {
+                const done = page.waitForResponse(response => response.url().endsWith("/api/log/project-delete"));
+                await ready.click();
+                expect((await done).status()).toBe(200);
+                expect(listed()).toBe(false);
+                await page.waitForFunction(() => location.hash === "");
+                if (!phone) await page.locator(`[data-rail-row='${project}']`).waitFor({ state: "detached" });
+              }
+            }
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(root, { recursive: true, force: true }); }
+  }, 240_000);
 });

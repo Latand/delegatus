@@ -103,7 +103,7 @@ export interface OutboxEntry {
       time must never fall back to submission time, including after reload. */
   receiptSettlement?: "known" | "unknown";
   /** Assistant output began for the turn created by this submission. This is
-      causal delivery proof and permanently retires the optimistic bubble. */
+      causal delivery proof. A composer row still awaits its own echo. */
   responseStartedAt?: number;
   /** The server attached this launch to its materialized live transcript. That
       conversation replaces the optimistic launch bubble even when an image-only
@@ -570,14 +570,9 @@ function authoritativeReceiptTime(
     slot holds an unresolved operation a new submission is refused before its
     draft leaves the composer (see {@link outboxCanAdmit}). */
 export const OUTBOX_LIMIT = 32;
-/** A delivered entry stops rendering once the transcript grew past its
-    delivery moment: newer transcript records prove the agent has moved on, so
-    keeping the bubble in the window tail would paint the operator's message
-    BELOW output that came after it. The grace absorbs the echo's own write and
-    small clock skew. Mirrors DELIVERY_ECHO_MTIME_GRACE_MS. */
+/** Fallbacks for launches and context injections, which can lack an echo. */
 export const OUTBOX_MTIME_GRACE_MS = 2_000;
-/** Hard cap so a conversation whose transcript never grows again cannot keep
-    optimistic bubbles on screen forever. */
+/** Hard cap for launches and context injections whose transcript stops growing. */
 export const OUTBOX_DELIVERED_TTL_MS = 10 * 60_000;
 
 const storageKey = (cardId: string) => "llvOutbox:" + cardId;
@@ -1006,6 +1001,16 @@ function readOccurrenceTombstones(cardId: string): readonly PersistedOccurrenceT
   }
 }
 
+/** The transcript can arrive late even after the outbox entry aged out.
+ * Only use this time for an independently identified submission. */
+export function retiredSubmissionTimes(cardId: string): ReadonlyMap<string, number> {
+  const times = new Map<string, number>();
+  for (const entry of readOccurrenceTombstones(cardId)) {
+    if (!entry.launchOwned && Number.isFinite(entry.at)) times.set(entry.id, entry.at);
+  }
+  return times;
+}
+
 function persistOccurrenceTombstones(
   cardId: string,
   tombstones: readonly PersistedOccurrenceTombstone[],
@@ -1099,7 +1104,9 @@ export function outboxEntryUnresolved(entry: OutboxEntry): boolean {
 }
 
 /**
- * Bound a queue to {@link OUTBOX_LIMIT} by evicting the OLDEST settled entries
+ * Named deliveries awaiting their record have a separate recent-history
+ * allowance. Restoring those rows never displaces a pending submission.
+ * Bound each group to {@link OUTBOX_LIMIT} by evicting the oldest settled entries
  * first, in queue order. Unresolved entries are never evicted, so a queue whose
  * unresolved population alone exceeds the limit is returned intact; only
  * {@link enqueueOutbox} adds operator submissions, and it refuses admission in
@@ -1109,14 +1116,21 @@ export function outboxEntryUnresolved(entry: OutboxEntry): boolean {
 export function compactOutboxQueue(
   queue: readonly OutboxEntry[],
 ): { kept: OutboxEntry[]; evicted: OutboxEntry[] } {
-  let overflow = queue.length - OUTBOX_LIMIT;
-  if (overflow <= 0) return { kept: [...queue], evicted: [] };
+  if (queue.length <= OUTBOX_LIMIT) return { kept: [...queue], evicted: [] };
+  const awaitingEcho = (entry: OutboxEntry) => entry.state === "delivered" && !entry.launchOwned
+    && !entry.intent && !entry.retiredEchoId && submissionNamesItsDelivery(entry);
+  const awaiting = queue.filter(awaitingEcho).length;
+  let historyOverflow = awaiting - OUTBOX_LIMIT;
+  let overflow = queue.length - awaiting - OUTBOX_LIMIT;
+  if (overflow <= 0 && historyOverflow <= 0) return { kept: [...queue], evicted: [] };
   const kept: OutboxEntry[] = [];
   const evicted: OutboxEntry[] = [];
   for (const entry of queue) {
-    if (overflow > 0 && !outboxEntryUnresolved(entry)) {
+    const history = awaitingEcho(entry);
+    if ((history ? historyOverflow : overflow) > 0 && !outboxEntryUnresolved(entry)) {
       evicted.push(entry);
-      overflow -= 1;
+      if (history) historyOverflow--;
+      else overflow--;
       continue;
     }
     kept.push(entry);
@@ -1134,7 +1148,7 @@ export function compactOutboxQueue(
  */
 export function outboxCanAdmit(queue: readonly OutboxEntry[]): boolean {
   if (queue.length < OUTBOX_LIMIT) return true;
-  return queue.some((entry) => !outboxEntryUnresolved(entry));
+  return queue.filter(outboxEntryUnresolved).length < OUTBOX_LIMIT;
 }
 
 /** Compact recent queue/history while preserving older terminal occurrence owners
@@ -1164,6 +1178,19 @@ export function readOutbox(cardId: string): readonly OutboxEntry[] {
   const restored = persistedQueue(cardId);
   queues.set(cardId, restored);
   return restored;
+}
+
+/** Restore a confirmed submission directly into feed history, in one write: a
+    subscriber running during hydration never sees it as dispatchable. */
+export function restoreDeliveredSubmission(
+  cardId: string,
+  entry: Pick<OutboxEntry, "id" | "at" | "text" | "images" | "files" | "operationId" | "echoBaseline"> & { settledAt: number },
+): void {
+  const queue = readOutbox(cardId);
+  if (queue.some((row) => row.id === entry.id
+    || (entry.operationId && (row.operationId === entry.operationId || row.deliveryReceipt?.operationId === entry.operationId)))
+    || readOccurrenceTombstones(cardId).some((row) => row.id === entry.id)) return;
+  writeBounded(cardId, [...queue, { ...entry, state: "delivered", receiptSettlement: "known" }]);
 }
 
 /**
@@ -1365,8 +1392,8 @@ export function updateOutbox(cardId: string, id: string, patch: Partial<Omit<Out
 }
 
 /** Settle one submission when the assistant starts its matching runtime turn.
-    The entry remains in recent history while its optimistic bubble retires. */
-export function markOutboxResponded(cardId: string, id: string, at: number): void {
+    The feed keeps the row until the matching transcript record arrives. */
+export function markOutboxResponded(cardId: string, id: string, at: number, operationId?: string): void {
   const queue = readOutbox(cardId);
   const entry = queue.find((item) => item.id === id);
   if (!entry || entry.responseStartedAt !== undefined) return;
@@ -1375,6 +1402,9 @@ export function markOutboxResponded(cardId: string, id: string, at: number): voi
     state: "delivered" as const,
     settledAt: item.settledAt ?? at,
     responseStartedAt: at,
+    operationId: item.operationId ?? operationId,
+    deliveryUncertain: undefined,
+    awaitingTurn: undefined,
   } : item));
   const updated = next.find((item) => item.id === id);
   if (updated) recordCurrentLaunchEntry(cardId, updated, at);
@@ -1758,9 +1788,6 @@ export type TranscriptEchoCounts = ReadonlyMap<string, number>;
  * the same stable conversation identity as the queue itself.
  */
 const echoSnapshots = new Map<string, TranscriptEchoCounts>();
-const echoListeners = new Set<() => void>();
-const EMPTY_ECHO_COUNTS: TranscriptEchoCounts = new Map();
-
 function countsFromLedger(ledger: readonly PersistedEchoObservation[]): TranscriptEchoCounts {
   const counts = new Map<string, number>();
   for (const echo of ledger) {
@@ -1878,6 +1905,7 @@ function echoOwners(cardId: string): { owners: EchoOwner[]; queue: readonly Outb
 export function transcriptEchoBindings(
   cardId: string,
   observations: readonly TranscriptEchoObservation[],
+  recordsNamed = true,
 ): ReadonlyMap<string, string> {
   const { owners } = echoOwners(cardId);
   const bindings = new Map<string, string>();
@@ -1893,7 +1921,7 @@ export function transcriptEchoBindings(
       bindings.set(owner.retiredEchoId, owner.id);
       continue;
     }
-    const echo = claimEcho(owner, ledger, claimed);
+    const echo = claimEcho(owner, ledger, claimed, recordsNamed);
     if (!echo) continue;
     claimed.add(echo.id);
     bindings.set(echo.id, owner.id);
@@ -1925,16 +1953,19 @@ export function transcriptEchoBindings(
  *    settle on text: an unknown fate is not resolved by a message that
  *    happens to repeat its words, and its own receipt is the other way out;
  *  - a record that carries an identity nobody here has resolved is somebody's
- *    delivery, so text never claims it for anybody.
+ *    delivery, so text never claims it for anybody;
+ *  - an engine whose records never name a delivery (`recordsNamed` false)
+ *    leaves the occurrence rule as the only one there is, for every owner.
  */
 function claimEcho(
   owner: EchoOwner,
   ledger: readonly PersistedEchoObservation[],
   claimed: ReadonlySet<string>,
+  recordsNamed: boolean,
 ): PersistedEchoObservation | undefined {
   const named = ledger.find((echo) => echo.submissionId === owner.id && !claimed.has(echo.id));
   if (named) return named;
-  if (owner.uncertain || owner.identified || !owner.key) return undefined;
+  if (owner.uncertain || (owner.identified && recordsNamed) || !owner.key) return undefined;
   const baseline = new Set(owner.echoBaselineIds ?? []);
   let remainingBaseline = baseline.size ? 0 : (owner.echoBaseline ?? 0);
   return ledger.find((echo) => {
@@ -1961,6 +1992,7 @@ function claimEcho(
 function reconcileEchoRetirements(
   cardId: string,
   ledger: readonly PersistedEchoObservation[],
+  recordsNamed = true,
 ): void {
   const { owners, queue, tombstones } = echoOwners(cardId);
   if (!queue.length && !tombstones.length) return;
@@ -1971,7 +2003,7 @@ function reconcileEchoRetirements(
       retirements.set(entry.id, { echoId: entry.retiredEchoId, retiredAt: Date.now() });
       continue;
     }
-    const owner = claimEcho(entry, ledger, claimed);
+    const owner = claimEcho(entry, ledger, claimed, recordsNamed);
     if (!owner) continue;
     claimed.add(owner.id);
     retirements.set(entry.id, {
@@ -2059,12 +2091,12 @@ function reconcileEchoRetirements(
 export function publishTranscriptEchoes(
   cardId: string,
   observations: TranscriptEchoCounts | readonly TranscriptEchoObservation[],
+  recordsNamed = true,
 ): void {
   if (!Array.isArray(observations)) {
     const counts = observations as TranscriptEchoCounts;
     if (sameCounts(echoSnapshots.get(cardId), counts)) return;
     echoSnapshots.set(cardId, counts);
-    for (const listener of echoListeners) listener();
     return;
   }
 
@@ -2084,10 +2116,8 @@ export function publishTranscriptEchoes(
       || echo.unresolvedSubmission !== ledger[index]?.unresolvedSubmission);
   if (ledgerChanged) persistEchoLedger(cardId, ledger);
   const counts = countsFromLedger(ledger);
-  const countsChanged = !sameCounts(echoSnapshots.get(cardId), counts);
-  if (countsChanged) echoSnapshots.set(cardId, counts);
-  reconcileEchoRetirements(cardId, ledger);
-  if (countsChanged) for (const listener of echoListeners) listener();
+  if (!sameCounts(echoSnapshots.get(cardId), counts)) echoSnapshots.set(cardId, counts);
+  reconcileEchoRetirements(cardId, ledger, recordsNamed);
 }
 
 /** How many transcript echoes of `text` the feed has published for a
@@ -2099,20 +2129,6 @@ export function transcriptEchoCount(cardId: string, text: string): number {
     echoSnapshots.set(cardId, counts);
   }
   return counts.get(echoKey(text)) ?? 0;
-}
-
-/** Reactive transcript-echo snapshot for the composer. Delivery success can
-    arrive after its user bubble was already written, so exact feed evidence
-    retires the temporary receipt row immediately. */
-export function useTranscriptEchoes(cardId: string): TranscriptEchoCounts {
-  return useSyncExternalStore(
-    (listener) => {
-      echoListeners.add(listener);
-      return () => echoListeners.delete(listener);
-    },
-    () => echoSnapshots.get(cardId) ?? EMPTY_ECHO_COUNTS,
-    () => EMPTY_ECHO_COUNTS,
-  );
 }
 
 /**
@@ -2129,25 +2145,18 @@ export function useTranscriptEchoes(cardId: string): TranscriptEchoCounts {
  * watermark (legacy/reloaded) treats the baseline as 0, so it still retires once
  * its text is present — preserving reload retirement.
  *
- * A `delivered` bubble whose echo never arrives (a lost poll, a finished pane)
- * still retires at a hard TTL so nothing lingers forever.
- *
- * A `delivered` bubble also retires the moment the rendered transcript holds a
- * record NEWER than its delivery (`newestTranscriptAtMs` past `settledAt` plus
- * {@link OUTBOX_MTIME_GRACE_MS}). The window tail renders outbox bubbles after
- * every flushed transcript row, so a delivered bubble whose echo was missed —
- * a scaffolded payload, a tail window attached after the echo, a capped tail —
- * would otherwise pin the operator's message BELOW the agent's newer tool
- * calls and reply until the TTL. Delivery is already proven; once the
- * transcript grew past it the bubble must leave the tail. Pending and failed
- * entries are untouched: they carry state the transcript cannot show.
+ * A matching assistant turn confirms delivery. Neither that turn, an
+ * unrelated transcript update nor elapsed time supplies the missing row.
+ * Launch and context entries retain their separate retirement rules, and a
+ * delivered attachment whose record cannot be recognised leaves on the first
+ * user record written after it was sent (`records`).
  *
  * `transcriptEchoCounts` maps each trimmed transcript user-text to its occurrence
  * count in the rendered transcript. It answers only for a submission with no
  * identity of its own (#1950 round 3): one this browser can name the delivery
  * of leaves on `bound` — the submissions {@link transcriptEchoBindings} gave a
  * record in this same render, the one binding the feed also adopts rows by —
- * or on its persisted retirement, its turn, or its settled receipt. Counting
+ * or on its persisted retirement. Counting
  * words for it was how a second send's record hid the first send's row while
  * the first was still delivering.
  */
@@ -2158,6 +2167,7 @@ export function visibleOutbox(
   paneOwner?: OutboxOwner | null,
   newestTranscriptAtMs?: number,
   bound?: ReadonlySet<string>,
+  records?: { named: boolean; newestUserAtMs: number | undefined },
 ): OutboxEntry[] {
   const consumed = new Map<string, number>();
   const visible: OutboxEntry[] = [];
@@ -2207,6 +2217,17 @@ export function visibleOutbox(
       }
     }
     if (entry.adoptedAt !== undefined) continue;
+    if (!entry.launchOwned && !entry.intent) {
+      /* A record that names nobody and carries the attachment's inbox path
+         matches this row neither by identity nor by words. The first user
+         record written since the send left is taken for it, or the message
+         would stay on screen twice. */
+      const unmatchable = entry.state === "delivered" && entry.images + (entry.files ?? 0) > 0
+        && (records?.named === false || !submissionNamesItsDelivery(entry));
+      if (!unmatchable || records?.newestUserAtMs === undefined
+        || records.newestUserAtMs < (entry.dispatchedAt ?? entry.at)) visible.push(entry);
+      continue;
+    }
     if (entry.responseStartedAt !== undefined) continue;
     if (entry.state === "delivered" && entry.receiptSettlement !== "unknown") {
       const settledAt = entry.receiptSettlement === "known" ? entry.settledAt : entry.settledAt ?? entry.at;
@@ -2291,7 +2312,6 @@ export function resetOutboxForTests(): void {
   operationReads.clear();
   listeners.clear();
   echoSnapshots.clear();
-  echoListeners.clear();
   echoLedgers.clear();
   occurrenceTombstones.clear();
   currentLaunches.clear();

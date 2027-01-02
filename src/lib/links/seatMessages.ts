@@ -6,26 +6,34 @@ import { procBackend } from "@/lib/proc";
 import { canonicalProject } from "@/lib/projects/aliases";
 import type { LinkedSeatOrigin } from "@/lib/runtime/messageOrigin";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature } from "@/lib/state/sqliteStateStore";
-import { peerSeatMessages, recordSeatMessages, wasSeatLinkRevoked } from "./boardLinks";
-import { linkedContext, type LinkedPeer } from "./linked";
+import { peerSeatMessages, seatCapability, wasSeatLinkRevoked } from "./boardLinks";
+import { legatusConnection, linkedContext, permissionRevision, seatMessageConnection as connection, type LinkedPeer } from "./linked";
 import { grantRows, peerRows } from "./protocol";
 import { readSelf } from "./self";
 import { sha, sharedProjects } from "./state";
-import { LINKED_SEAT_RECEIPT_SCOPE } from "./seatMessageContract";
+import { LINKED_LEGATUS_RECEIPT_SCOPE, LINKED_SEAT_RECEIPT_SCOPE } from "./seatMessageContract";
 import { deliverLinkedSeatMessage, linkedSeatAuthor, linkedSeatMessageLabel } from "./seatMessageDelivery";
 import { linkStoreStep } from "./syncFailure";
 
 type Ack = { id: string; st: "accepted" | "refused"; code?: string };
+const DISABLED = "legatus_messages_disabled";
+const ENABLE_GUIDANCE = "Turn on “Legatus seats can write to each other” for this link in Linked installs on both machines.";
+const UPDATE_CODE = "peer_cannot_relay_legatus";
+// A v1 reader counts every outbound row without an ack against project
+// capacity. Give it a conservative local receipt. Only the matching generation
+// can offer the words. A real wire ack replaces this local record.
+type DirectPending = { st: "unknown"; code: typeof UPDATE_CODE; linkKey: string; generation: string };
 export type SeatMessage = { id: string; p: string; at: number; k: string; t: string };
 export type SeatMessagePart = { v: 1; out?: SeatMessage[]; ack?: Ack[] };
 type SeatMessageAuthor = { installationId: string; seatEpoch: number };
-type SeatMessageExchange = { sm: SeatMessagePart; smAuthors?: Record<string, SeatMessageAuthor> };
+type SeatMessageExchange = { sm: SeatMessagePart; smAuthors?: Record<string, SeatMessageAuthor>; smMore?: true; smTo?: number };
 type Row = { key: string; dir: "out" | "in"; id: string; link: string; connection: string; p: string; at: number; k: string;
-  t?: string; ackPending?: boolean; digest: string; sentAt?: number; ack?: Ack; receivedAt?: number; prelude?: string;
+  t?: string; ackPending?: boolean; digest: string; sentAt?: number; ack?: Ack | DirectPending; receivedAt?: number; prelude?: string;
   sender?: SeatMessageAuthor; linkedSeat?: LinkedSeatOrigin;
   st?: "received" | "delivering" | "accepted" | "refused" | "not-delivered"; admissionFence?: string; code?: string; operationId?: string;
   lease?: { pid: number; identity: string | null; token: string } };
 const DAY = 86_400_000;
+export const SEAT_BACKLOG = 20;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CODE = /^[a-zA-Z0-9_-]{1,64}$/;
 const OBJECT = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -95,6 +103,11 @@ export function resolveSeatMessageMachine(machine: string, project: string, opti
     refuse("machine_ambiguous", `The machine name is ambiguous. Choose an installation by its full ID (${installs.join(", ")}).`);
   }
   const link = matches[0]!;
+  if (project === "legatus") {
+    requireLegatusGeneration(link);
+    // A previous failed call does not revoke the link. Queue until it recovers.
+    return link;
+  }
   if (!link.projects.has(canonicalProject(project))) refuse("project_not_linked", `The project is not shared with ${link.label}; both machines must share it.`);
   const health = link.side === "peer" ? peerRows().find(peer => peer.id === link.id) : grantRows().find(grant => grant.id === link.id);
   if (health?.state === "failing" || (link.side === "grant" && Date.now() - (health?.lastCall ?? 0) > 900_000)) refuse("peer_unreachable", `${link.label} has not been reachable recently.`);
@@ -115,15 +128,65 @@ export function seatMessageMachineAddress(link: LinkedPeer): string {
   return collidesWithSelector || collidesWithLink || UUID.test(label) ? link.install : link.label;
 }
 
+// The reserved address is never a local project alias, even during recovery.
+function messageProject(project: string) {
+  return project === "legatus" ? project : canonicalProject(project);
+}
+function generationFor(link: LinkedPeer, capability = seatCapability(link.key)) {
+  const local = permissionRevision(link);
+  if (capability?.legatus && local > 0 && (capability.remotePermission ?? 0) > 0)
+    return `${capability.legatus}:${local}:${capability.remotePermission}`;
+}
+function requireLegatusGeneration(link: LinkedPeer) {
+  const capability = seatCapability(link.key);
+  if (!capability?.legatus) refuse(UPDATE_CODE, `Update Delegatus on ${link.label} to receive messages for Legatus.`);
+  return generationFor(link, capability) ?? refuse(DISABLED, ENABLE_GUIDANCE);
+}
+
+function awaitingAnswer(row: Row, generation: string | undefined): boolean {
+  if (row.st === "not-delivered") return false;
+  if (row.p !== "legatus") return !row.ack;
+  return row.ack?.st === "unknown" && !!generation && row.ack.generation === generation;
+}
+
+function eligible(row: Row, link: LinkedPeer, generation: string | undefined, offered?: ReadonlySet<string>) {
+  return row.dir === "out" && row.link === link.install && !offered?.has(row.id)
+    && (row.p === "legatus" || link.projects.has(row.p))
+    && Date.now() - row.at <= 30 * DAY && awaitingAnswer(row, generation) && row.connection === connection(link);
+}
+
+function disposition(row: Row) {
+  if (row.p === "legatus" && row.ack?.st === "refused" && row.ack.code === DISABLED)
+    return { state: "not-delivered", code: DISABLED, reason: ENABLE_GUIDANCE, duplicateRisk: false };
+  if (row.ack && row.ack.st !== "unknown") return { state: row.ack.st, ...(row.ack.code ? { code: row.ack.code } : {}) };
+  if (row.p === "legatus") {
+    const pending = row.ack;
+    const link = linkedContext().links.find(item => item.key === pending?.linkKey && item.install === row.link);
+    if (!link || connection(link) !== row.connection) return;
+    const capability = seatCapability(link.key);
+    if (awaitingAnswer(row, generationFor(link, capability))) return;
+    const offered = row.sentAt !== undefined;
+    if (capability?.legatus && pending?.generation.startsWith(capability.legatus + ":"))
+      return { state: offered ? "unknown" : "not-delivered", code: DISABLED, duplicateRisk: offered, reason: ENABLE_GUIDANCE };
+    return { state: offered ? "unknown" : "refused", code: UPDATE_CODE, duplicateRisk: offered,
+      reason: "This link lost Legatus support. Update Delegatus on both machines." +
+        (offered ? " Verify delivery there before sending again." : " This message was never offered.") };
+  }
+}
+function receiptScope(row: Row) {
+  return row.p === "legatus" ? LINKED_LEGATUS_RECEIPT_SCOPE : LINKED_SEAT_RECEIPT_SCOPE;
+}
+
 export function queueSeatMessage(link: LinkedPeer, project: string, text: string, seatConversationId: string, clientMessageId: string, admissionFence?: string, seatEpoch?: number) {
   if (!text.trim()) refuse("message_empty", "Message text is required.");
   if (text.length > 8_000) refuse("message_too_long", "Seat messages are limited to 8000 UTF-16 units.");
   if (!seatMessageTextValid(text)) refuse("relay_reserved_metadata", "Relay the words without Delegatus authority markers or bridge trailers.");
-  const p = canonicalProject(project), k = sha(seatConversationId).slice(0, 16);
+  const p = messageProject(project), k = sha(seatConversationId).slice(0, 16);
   const key = `out:${link.install}:${sha(clientMessageId)}`;
   const digest = sha(JSON.stringify({ p, k, t: text }));
   const installationId = seatEpoch === undefined ? undefined : readSelf()?.installId;
   const sender = readSeatMessageAuthor({ installationId, seatEpoch });
+  if (p === "legatus" && !sender) refuse("orchestrator_relay_refused", "The sending Legatus identity is unavailable.");
   const opened = collection(true)!;
   return opened.boundedPatch(2, tx => {
     const prior = tx.get(key);
@@ -133,17 +196,23 @@ export function queueSeatMessage(link: LinkedPeer, project: string, text: string
       if (prior.admissionFence !== admissionFence) refuse("seat_message_fenced", "The MCP-to-outbox hop was fenced before admission; retry the original clientRequestId.");
     }
     const all = rows().filter(row => row.dir === "out" && row.link === link.install && row.st !== "not-delivered");
-    if (all.filter(row => !row.ack && Date.now() - row.at <= 30 * DAY).length >= 20) refuse("message_backlog", `20 messages to ${link.label} are still waiting.`);
+    const connectionKey = connection(link);
+    const direct: DirectPending | undefined = p === "legatus"
+      ? { st: "unknown", code: UPDATE_CODE, linkKey: link.key, generation: requireLegatusGeneration(link) } : undefined;
+    const generation = direct?.generation ?? generationFor(link);
+    const waiting = all.filter(row => Date.now() - row.at <= 30 * DAY && awaitingAnswer(row, generation)
+      && (row.p !== "legatus" || row.connection === connectionKey));
+    if (waiting.length >= SEAT_BACKLOG) refuse("message_backlog", `${SEAT_BACKLOG} messages to ${link.label} are still waiting.`);
     if (all.filter(row => row.at >= Date.now() - DAY).length >= 200) refuse("quota", "The link's daily seat-message quota was reached.");
-    const row: Row = { key, dir: "out", id: prior?.id ?? randomUUID(), link: link.install, connection: connection(link), p, k, t: text, at: Date.now(), digest,
-      ...(sender ? { sender } : {}),
+    const row: Row = { key, dir: "out", id: prior?.id ?? randomUUID(), link: link.install, connection: connectionKey, p, k, t: text, at: Date.now(), digest,
+      ...(sender ? { sender } : {}), ...(direct ? { ack: direct } : {}),
       ...(prior?.admissionFence ? { admissionFence: prior.admissionFence } : {}) };
     tx.put(row); return seatMessageAcceptance(row, link.label);
   });
 }
 function seatMessageAcceptance(row: Row, machine?: string) {
-  return { outcome: "accepted", operationId: `seatmsg_${row.id}`, ...LINKED_SEAT_RECEIPT_SCOPE,
-    ...(machine ? { machine } : {}), state: row.ack?.st ?? "queued", ...(row.ack?.code ? { code: row.ack.code } : {}) };
+  return { outcome: "accepted", operationId: `seatmsg_${row.id}`, ...receiptScope(row),
+    ...(machine ? { machine } : {}), ...(disposition(row) ?? { state: "queued" }) };
 }
 /** Explicit retries bind the current fence before atomically reclaiming their
  * MCP receipt. Old HTTP requests cannot revive a fenced attempt. */
@@ -158,7 +227,7 @@ export function recoverSeatMessage(install: string, clientMessageId: string, req
   const key = `out:${install}:${sha(clientMessageId)}`;
   const opened = collection();
   const row = opened?.get(key);
-  const p = request ? canonicalProject(request.project) : "", k = request ? sha(request.caller).slice(0, 16) : "";
+  const p = request ? messageProject(request.project) : "", k = request ? sha(request.caller).slice(0, 16) : "";
   const digest = request ? sha(JSON.stringify({ p, k, t: request.text })) : "";
   if (row && request && row.digest !== digest) refuse("idempotency_conflict", "The recovery payload contradicts the outbound message.");
   if (row && row.st !== "not-delivered") return seatMessageAcceptance(row);
@@ -183,25 +252,27 @@ export function recoverSeatMessage(install: string, clientMessageId: string, req
   });
 }
 
-function connection(link: LinkedPeer): string {
-  return link.side === "grant" ? link.key : `${link.key}:${peerRows().find(peer => peer.id === link.id)?.grantId ?? "missing"}`;
-}
 export function seatMessageReceipt(operationId: string) {
   const row = rows().find(row => row.dir === "out" && `seatmsg_${row.id}` === operationId);
   if (!row) return null;
-  if (row.st === "not-delivered") return { operationId, state: "not-delivered", ...LINKED_SEAT_RECEIPT_SCOPE };
-  const linked = linkedContext().links.some(link => link.install === row.link && row.connection === connection(link) && link.projects.has(row.p) && peerSeatMessages(link.key));
+  if (row.st === "not-delivered") return { operationId, state: "not-delivered", ...receiptScope(row) };
+  const result = disposition(row);
+  if (result) return { operationId, ...receiptScope(row), ...result };
+  const linked = linkedContext().links.some(link => link.install === row.link && row.connection === connection(link)
+    && (row.p === "legatus" || link.projects.has(row.p)) && peerSeatMessages(link.key));
   const expired = Date.now() - row.at > 30 * DAY;
-  return { operationId, ...LINKED_SEAT_RECEIPT_SCOPE, state: row.ack?.st ?? (!linked || expired ? row.sentAt ? "unknown" : "not-delivered" : "queued"),
-    ...(row.ack?.code ? { code: row.ack.code } : {}) };
+  return { operationId, ...receiptScope(row), state: !linked || expired ? row.sentAt !== undefined ? "unknown" : "not-delivered" : "queued" };
 }
 /** Work a sync with this peer still holds: a word without an answer, or an
  * answer owed. `offered` leaves out words already carried by the sync asking. */
 export function messagesPending(id: string, offered?: ReadonlySet<string>): boolean {
   const link = linkedContext().links.find(link => link.side === "peer" && link.id === id);
-  return !!link && peerSeatMessages(link.key) && rows().some(row => row.link === link.install && row.connection === connection(link) && (
-    row.dir === "in" ? row.ackPending && (row.st === "accepted" || row.st === "refused")
-      : row.st !== "not-delivered" && !row.ack && !offered?.has(row.id) && link.projects.has(row.p) && Date.now() - row.at <= 30 * DAY));
+  if (!link) return false;
+  const capability = seatCapability(link.key);
+  const generation = generationFor(link, capability);
+  return !!capability && rows().some(row => row.dir === "in"
+    ? row.ackPending && (row.st === "accepted" || row.st === "refused") && row.link === link.install && row.connection === connection(link)
+    : eligible(row, link, generation, offered));
 }
 
 /** The envelope is strict. Invalid individual rows with a valid id get a refusal. */
@@ -212,9 +283,10 @@ export function validSeatMessagePart(value: unknown): value is SeatMessagePart {
     || !["accepted", "refused"].includes(String(row.st)) || (row.code !== undefined && (typeof row.code !== "string" || !CODE.test(row.code))) || Object.keys(row).some(k => !["id", "st", "code"].includes(k))))) return false;
   return true;
 }
-function validMessage(row: SeatMessage, projects: ReadonlySet<string>): boolean {
-  return Object.keys(row).every(k => ["id", "p", "at", "k", "t"].includes(k)) && typeof row.p === "string" && projects.has(row.p)
-    && /^repo-[0-9a-f]{32}$/.test(row.p) && Number.isSafeInteger(row.at) && row.at >= 0 && typeof row.k === "string" && /^[0-9a-f]{16}$/.test(row.k)
+function validMessage(row: SeatMessage, projects: ReadonlySet<string>, legatus: boolean): boolean {
+  return Object.keys(row).every(k => ["id", "p", "at", "k", "t"].includes(k)) && typeof row.p === "string"
+    && (row.p === "legatus" ? legatus : projects.has(row.p) && /^repo-[0-9a-f]{32}$/.test(row.p))
+    && Number.isSafeInteger(row.at) && row.at >= 0 && typeof row.k === "string" && /^[0-9a-f]{16}$/.test(row.k)
     && typeof row.t === "string" && seatMessageTextValid(row.t);
 }
 
@@ -225,8 +297,7 @@ function readSeatMessageAuthor(value: unknown): SeatMessageAuthor | undefined {
     && Number.isSafeInteger(seatEpoch) && seatEpoch > 0) return { installationId, seatEpoch };
 }
 
-export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, authors?: unknown): number {
-  recordSeatMessages(link.key, true);
+export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, authors?: unknown, legatus = false, targetRevision?: unknown): number {
   if (!part.out?.length && !part.ack?.length) return 0;
   const newMessages = (part.out ?? []).filter(message => !rows().some(row => row.key === `in:${link.install}:${message.id}`));
   const today = rows().filter(row => row.dir === "in" && row.link === link.install && (row.receivedAt ?? 0) >= Date.now() - DAY).length;
@@ -242,19 +313,22 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
       });
       continue;
     }
-    const malformed = !validMessage(message, link.projects);
-    const code = malformed ? "malformed" : Date.now() - message.at > 30 * DAY ? "expired" : message.at > Date.now() + 3_600_000 ? "malformed" : null;
-    const display = sharedProjects().find(project => project.key === message.p)?.name ?? "";
     const sender = OBJECT(authors) && Object.hasOwn(authors, message.id) ? readSeatMessageAuthor(authors[message.id]) : undefined;
+    const verified = sender && sender.installationId === link.install && sender.installationId !== self;
+    const malformed = !validMessage(message, link.projects, legatus) || (message.p === "legatus" && !verified);
+    const proof = message.p === "legatus" && targetRevision === permissionRevision(link) ? legatusConnection(link) : undefined;
+    const code = malformed ? "malformed" : message.p === "legatus" && !proof ? DISABLED : Date.now() - message.at > 30 * DAY ? "expired" : message.at > Date.now() + 3_600_000 ? "malformed" : null;
+    const display = malformed ? "" : message.p === "legatus" ? "Legatus" : sharedProjects().find(project => project.key === message.p)?.name ?? "";
+    const connectionKey = connection(link);
     const installationLabel = linkedSeatMessageLabel(link.label, "Linked machine");
     const linkedSeat: LinkedSeatOrigin = {
       project: message.p, installationLabel, decisionScope: "foreign-only",
-      ...(sender && sender.installationId === link.install && sender.installationId !== self
-        ? { source: { ...sender, seatId: message.k } } : {}),
+      ...(proof ? { connectionId: proof } : {}),
+      ...(verified ? { source: { ...sender, seatId: message.k } } : {}),
     };
     collection(true)!.boundedPatch(2, tx => {
       if (tx.get(key)) return;
-      tx.put({ key, dir: "in", id: message.id, link: link.install, connection: connection(link), p: malformed ? "" : message.p, at: malformed ? Date.now() : message.at,
+      tx.put({ key, dir: "in", id: message.id, link: link.install, connection: connectionKey, p: malformed ? "" : message.p, at: malformed ? Date.now() : message.at,
         k: malformed ? "" : message.k, receivedAt: Date.now(), digest: sha(JSON.stringify(message)),
         ...(code ? { st: "refused", code, ackPending: true } : {
           st: "received", t: message.t, prelude: linkedSeatAuthor(display, installationLabel), linkedSeat,
@@ -263,48 +337,74 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
   }
   for (const ack of part.ack ?? []) {
     const original = rows().find(row => row.dir === "out" && row.link === link.install && row.connection === connection(link) && row.id === ack.id);
-    if (!original || original.ack) continue;
+    if (!original || (original.ack && original.ack.st !== "unknown")) continue;
     collection(true)!.boundedPatch(2, tx => {
       const held = tx.get(original.key);
-      if (!held || held.ack) return;
+      if (!held || held.st === "not-delivered" || (held.ack && held.ack.st !== "unknown")) return;
+      if (held.p === "legatus" && held.sentAt === undefined) return;
       delete held.t; held.ack = ack; tx.put(held); moved++;
     });
   }
   return moved;
 }
 
-export function seatMessagesPart(link: LinkedPeer | null): SeatMessageExchange {
-  if (!link || !peerSeatMessages(link.key)) return { sm: { v: 1 } };
+// This optional v9 hint only skips offers for this reply. It never retires a
+// message or acknowledges it on the recipient's behalf.
+export function replyExclusions(input: unknown): ReadonlySet<string> | undefined {
+  const seen = OBJECT(input) && input.smSeen;
+  return Array.isArray(seen) && seen.length <= SEAT_BACKLOG && seen.every(id => typeof id === "string" && UUID.test(id))
+    ? new Set(seen) : undefined;
+}
+
+// Keep the request's negotiation even if another exchange updates the stored
+// capability while this one waits for the recipient.
+export function seatMessagesPart(link: LinkedPeer | null, legatus = false, offered?: ReadonlySet<string>): SeatMessageExchange {
+  const capability = link && seatCapability(link.key);
+  if (!link || !capability) return { sm: { v: 1 } };
+  const generation = legatus ? generationFor(link, capability) : undefined;
   const all = rows();
-  const candidates = all.filter(row => row.dir === "out" && row.link === link.install && row.connection === connection(link) && row.st !== "not-delivered" && !row.ack && link.projects.has(row.p) && Date.now() - row.at <= 30 * DAY)
-    .sort((a, b) => a.at - b.at).slice(0, 10);
+  const candidates = all.filter(row => eligible(row, link, generation, offered))
+    .sort((a, b) => (a.sentAt ?? 0) - (b.sentAt ?? 0) || a.at - b.at || a.id.localeCompare(b.id));
   const pending: Row[] = [];
   const out: SeatMessage[] = [];
   for (const row of candidates) {
+    if (out.length === 10) break;
     const message = { id: row.id, p: row.p, at: row.at, k: row.k, t: row.t! };
     // Reserve room for ten acknowledgements before adding escaped text.
     if (Buffer.byteLength(JSON.stringify({ v: 1, out: [...out, message] })) > 158_000) break;
     pending.push(row); out.push(message);
   }
-  const ack = all.filter(row => row.dir === "in" && row.link === link.install && row.connection === connection(link) && row.ackPending && (row.st === "accepted" || row.st === "refused"))
+  const ack = all.filter(row => row.dir === "in" && row.ackPending && row.link === link.install && row.connection === connection(link) && (row.st === "accepted" || row.st === "refused"))
     .sort((a, b) => (b.receivedAt ?? 0) - (a.receivedAt ?? 0)).slice(0, 10)
     .map(row => ({ id: row.id, st: row.st as Ack["st"], ...(row.code ? { code: row.code } : {}) }));
-  const unsent = pending.filter(row => !row.sentAt);
+  const more = link.side === "grant" && pending.length < candidates.length;
+  // Rotate a full reply even if the caller disconnects before the next page.
+  const mark = pending.filter(row => more || row.sentAt === undefined);
   // One commit: a refused write leaves every answer still owed.
-  if (ack.length || unsent.length) collection(true)!.boundedPatch((ack.length + unsent.length) * 2, tx => {
+  if (ack.length || mark.length) collection(true)!.boundedPatch((ack.length + mark.length) * 2, tx => {
+    const stamp = more ? Math.max(Date.now(), (candidates.at(-1)?.sentAt ?? 0) + 1) : Date.now();
     for (const item of ack) {
       const row = tx.get(`in:${link.install}:${item.id}`);
       if (row?.ackPending) { row.ackPending = false; tx.put(row); }
     }
-    for (const row of unsent) {
+    const liveGeneration = generation && generationFor(link);
+    for (const row of mark) {
       const held = tx.get(row.key);
-      if (held && !held.sentAt) { held.sentAt = Date.now(); tx.put(held); }
+      if (!held || held.id !== row.id || !eligible(held, link, liveGeneration, offered)) {
+        const index = pending.indexOf(row);
+        pending.splice(index, 1);
+        out.splice(index, 1);
+        continue;
+      }
+      held.sentAt = stamp; tx.put(held);
     }
   });
   // v1 readers validate sm and its rows strictly, and ignore other board
   // exchange fields. Only export authors for messages in this page.
   const authors = pending.flatMap(row => row.sender ? [[row.id, row.sender] as const] : []);
   return { sm: { v: 1, ...(out.length ? { out } : {}), ...(ack.length ? { ack } : {}) },
+    ...(pending.some(row => row.p === "legatus") ? { smTo: capability.remotePermission } : {}),
+    ...(legatus && more ? { smMore: true as const } : {}),
     ...(authors.length ? { smAuthors: Object.fromEntries(authors) } : {}) };
 }
 
@@ -327,7 +427,9 @@ export async function drainSeatMessages(link: LinkedPeer): Promise<void> {
       const admissionGuard = () => {
         const live = linkedContext().links.find(current => current.key === link.key && current.install === link.install && connection(current) === held.connection);
         if (!live) throw new DeliveryAdmissionRefusedError("link_revoked");
-        if (!live.projects.has(held.p)) throw new DeliveryAdmissionRefusedError("project_not_linked");
+        if (held.p === "legatus" && (!held.linkedSeat?.connectionId || legatusConnection(live) !== held.linkedSeat.connectionId))
+          throw new DeliveryAdmissionRefusedError(DISABLED);
+        if (held.p !== "legatus" && !live.projects.has(held.p)) throw new DeliveryAdmissionRefusedError("project_not_linked");
       };
       const author = linkedSeatMessageLabel(held.prelude ?? "", "Shared project on linked machine");
       const linkedSeat: LinkedSeatOrigin = held.linkedSeat ?? { project: held.p, decisionScope: "foreign-only" };

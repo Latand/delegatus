@@ -12,6 +12,7 @@ import { comparisonPhaseBudgetMs } from "./local-gate-tests";
 import { batchTests, discover } from "./gate-plan";
 import { nativeBatches, nativeShard, parseNativeArguments } from "./verify-native-codex-runtime";
 import { isolatedEnvironment } from "./local-gate";
+import { pullRequestHistory } from "./pull-request-base.fixture";
 import { evaluateExpression, laneGuarded } from "./workflow-lane-guard.fixture";
 
 /* The job in `bun-runtime.yml` is the answer to "nobody here can reproduce
@@ -38,7 +39,7 @@ interface WorkflowStep {
   env?: Record<string, string>;
 }
 
-type WorkflowJob = { if?: string; needs?: string[]; name?: string; outputs?: Record<string, string>; strategy?: { "max-parallel"?: number; matrix: { repetition?: number[]; codex?: string; shard?: number[] | string; driver?: string[] } }; steps: WorkflowStep[] };
+type WorkflowJob = { if?: string; env?: Record<string, string>; needs?: string[]; name?: string; outputs?: Record<string, string>; strategy?: { "max-parallel"?: number; matrix: { repetition?: number[]; codex?: string; shard?: number[] | string; driver?: string[] } }; steps: WorkflowStep[] };
 const workflow = Bun.YAML.parse(workflowSource) as { jobs: Record<string, WorkflowJob> };
 // The build job and the runtime checks that need no build.
 const steps = workflow.jobs["bun-runtime"].steps;
@@ -341,11 +342,10 @@ test("one stable runtime context receives the PR selection and every runtime job
   const shards = workflow.jobs["pull-request-tests"]!;
   const planner = workflow.jobs["pull-request-plan"]!;
   expect(planner.if).toBe(laneGuarded("github.event_name == 'pull_request'"));
-  expect(planner.steps.slice(0, 3)).toEqual(prSteps.slice(0, 3));
-  expect(planner.steps[3]!.with?.["bun-version"]).toBe("${{ steps.pin.outputs.version }}");
+  // The plan alone resolves the base; the checkout, its fetch and the pin are shared.
+  expect([planner.steps[0], ...planner.steps.slice(2, 4)]).toEqual(prSteps.slice(0, 3));
+  expect(planner.steps[4]!.with?.["bun-version"]).toBe("${{ steps.pin.outputs.version }}");
   expect(planner.steps.at(-1)).toMatchObject({ id: "plan" });
-  expect(planner.steps.at(-1)!.env?.CHANGED_FILES).toBe("${{ github.event.pull_request.changed_files }}");
-  expect(planner.steps.at(-1)!.run).toContain('--plan "$CHANGED_FILES"');
   expect(planner.outputs?.shards).toBe("${{ steps.plan.outputs.shards }}");
   expect(shards.needs).toEqual(["pull-request-plan"]);
   expect(shards.strategy?.matrix.shard).toBe("${{ fromJSON(needs.pull-request-plan.outputs.shards) }}");
@@ -609,13 +609,10 @@ test.skipIf(process.env.LLV_PR_CI_CONTROL !== "1")("required PR selection distin
       git(checkout, "remote", "add", "origin", origin);
       git(checkout, "fetch", "--depth=1", "origin", head);
       git(checkout, "checkout", "--detach", head);
-      // Run the real shallow fetch and pin. Only the comparison API is offline.
-      const githubEnv = path.join(scratch, head);
-      execFileSync("bash", ["-c", `gh() { echo "$PR_BASE_SHA"; }\n${prSteps[fetchBase]!.run!}`], {
-        cwd: checkout, stdio: "pipe",
-        env: { ...env, PR_HEAD_SHA: head, PR_BASE_SHA: mergeBase, GITHUB_REPOSITORY: "test/fixture", GITHUB_ENV: githubEnv },
+      // Run the real shallow fetch and pin.
+      execFileSync("bash", ["-c", prSteps[fetchBase]!.run!], {
+        cwd: checkout, stdio: "pipe", env: { ...env, PR_HEAD_SHA: head, PR_MERGE_BASE: mergeBase },
       });
-      expect(fs.readFileSync(githubEnv, "utf8").trim()).toBe(`PR_MERGE_BASE=${mergeBase}`);
       expect(git(checkout, "rev-parse", "refs/heads/pipeline-test-base")).toBe(mergeBase);
       const exists = (file: string) => fs.existsSync(path.join(checkout, file));
       expect(git(checkout, "diff", "--name-only", mergeBase, head)).toBe(engine);
@@ -643,6 +640,150 @@ test.skipIf(process.env.LLV_PR_CI_CONTROL !== "1")("required PR selection distin
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+}, 210_000);
+
+const engineFile = "src/lib/pipelines/engine.ts";
+const engineTest = (name: string) => `src/lib/pipelines/engine.${name}.test.ts`;
+const engineCase = (name: string, body: string) => `
+  import { test, expect } from "bun:test";
+  import { admitted } from "./engine";
+  test(${JSON.stringify(name)}, () => ${body});
+`;
+/** A branch opened at an old main that the event still records. Main then
+ * changed a source file and gained a failing engine test, and the branch
+ * merged it. The plan and shard steps of the workflow run on top of it. */
+function stalePullRequest(scratch: string) {
+  const history = pullRequestHistory(scratch, {
+    recorded: {
+      ...Object.fromEntries([".github/workflows/bun-runtime.yml", ".github/workflows/platform-tests.yml"]
+        .map(file => [file, fs.readFileSync(path.join(repositoryRoot, file), "utf8")])),
+      [engineFile]: "export const admitted = true;\n",
+      [engineTest("old")]: engineCase("old engine case", "expect(admitted).toBe(true)"),
+      "src/lib/other.ts": "export const other = 1;\n",
+      "src/lib/other.test.ts": 'import { test, expect } from "bun:test";\ntest("other", () => expect(1).toBe(1));\n',
+    },
+    main: {
+      "src/lib/other.ts": "export const other = 2;\n",
+      [engineTest("fromMain")]: engineCase("failure main already has", "expect(admitted).toBe(1 as never)"),
+    },
+    branch: { [engineFile]: "export const admitted = true; // branch\n" },
+  });
+  // The fixture tree has no scripts; the real selector runs from this checkout.
+  history.script("bun", `#!/bin/bash
+args=()
+for arg in "$@"; do [[ "$arg" != scripts/ci-pr-tests.ts ]] || arg=${JSON.stringify(path.join(repositoryRoot, "scripts/ci-pr-tests.ts"))}; args+=("$arg"); done
+exec ${JSON.stringify(process.execPath)} "\${args[@]}"
+`);
+  const planner = workflow.jobs["pull-request-plan"]!;
+  const plan = (cwd: string, event = history.event()) => {
+    let env: Record<string, string> = {}, output: Record<string, string> = {}, text = "";
+    for (const step of planner.steps.filter(step => step.run && step.name !== "Resolve the image's Bun pin")) {
+      const result = history.runStep(step, cwd, { event, token: "fixture" }, env);
+      env = { ...env, ...result.env }; output = { ...output, ...result.output }; text += result.text;
+      if (result.exit !== 0) return { exit: result.exit, env, output, text };
+    }
+    return { exit: 0, env, output, text };
+  };
+  const shard = (cwd: string, outputs: Record<string, string>, event = history.event(), extra: Record<string, string> = {}) => {
+    const job = workflow.jobs["pull-request-tests"]!;
+    const needs = { "pull-request-plan": { result: "success", outputs } };
+    let env: Record<string, string> = { ...extra, SHARD: "1/1", ...Object.fromEntries(Object.entries(job.env ?? {})
+      .map(([key, value]) => [key, String(evaluateExpression(value, { github: {}, needs }) ?? "")])) };
+    let text = "";
+    for (const step of [prSteps[fetchBase]!, prSteps.at(-1)!]) {
+      const result = history.runStep(step, cwd, { event, token: "fixture" }, env, needs);
+      env = { ...env, ...result.env }; text += result.text;
+      if (result.exit !== 0) return { exit: result.exit, text };
+    }
+    return { exit: 0, text };
+  };
+  return { ...history, plan, shard };
+}
+
+test("the plan compares with the current base branch, and the event's old base chooses nothing", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pr-stale-plan-"));
+  try {
+    const f = stalePullRequest(scratch);
+    const checkout = f.checkout("plan", f.head);
+    for (const recorded of [f.recorded, f.head, ""]) {
+      const planned = f.plan(checkout, f.event({ recorded }));
+      expect(planned.exit, planned.text).toBe(0);
+      expect(planned.env.PR_MERGE_BASE).toBe(f.merged);
+      // The event says 2,228 changed files; one file differs from main.
+      expect(planned.output).toEqual({ merge_base: f.merged, shards: "[1,2]" });
+    }
+    expect(f.git(checkout, "rev-parse", "refs/heads/pipeline-test-base")).toBe(f.merged);
+    expect(selectPullRequestTests(checkout, f.head, f.merged)).toEqual({ touched: [engineTest("fromMain"), engineTest("old")], linux: [] });
+    // The old base also selected what only main had changed.
+    f.git(checkout, "fetch", "-q", "--depth=1", "origin", f.recorded);
+    expect(selectPullRequestTests(checkout, f.head, f.recorded).touched).toContain("src/lib/other.test.ts");
+    // A real difference above 150 files still gets every shard.
+    const wide = f.commit("topic", Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`docs/${i}.md`, "x\n"])));
+    const large = f.plan(f.checkout("wide", wide), f.event({ head: wide }));
+    expect(JSON.parse(large.output.shards!), large.text).toHaveLength(26);
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+}, 60_000);
+
+test("a base that cannot be read, or a head already in the base branch, fails the plan and the shard", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pr-stale-base-"));
+  try {
+    const f = stalePullRequest(scratch);
+    const checkout = f.checkout("head", f.head);
+    const refused = (planned: ReturnType<typeof f.plan>) => {
+      expect(planned.exit).not.toBe(0);
+      expect(planned.output).toEqual({});
+    };
+    refused(f.plan(checkout, f.event({ ref: "missing" })));
+    refused(f.plan(checkout, f.event({ ref: "" })));
+    const landed = f.plan(f.checkout("landed", f.merged), f.event({ head: f.merged }));
+    refused(landed);
+    expect(landed.text).toContain("already in main");
+    // The comparison answers, but the commit cannot be fetched.
+    for (const merge_base of ["", "not-a-commit", "0".repeat(40)]) {
+      const result = f.shard(checkout, { merge_base });
+      expect(result.exit).not.toBe(0);
+      expect(result.text).not.toContain("Pull request test selection");
+    }
+    // An API that answers with something other than a commit, or fails.
+    for (const body of ["echo '{}'", "exit 1"]) {
+      f.script("gh", `#!/bin/bash\n${body}\n`);
+      refused(f.plan(checkout));
+    }
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+}, 60_000);
+
+test.skipIf(process.env.LLV_PR_CI_CONTROL !== "1")("a branch that merged a newer main answers only for its own failures, also when main moves during the run", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pr-stale-verdict-"));
+  try {
+    const f = stalePullRequest(scratch);
+    const env = isolatedEnvironment(path.join(scratch, "env"), f.env);
+    const extra = Object.fromEntries(Object.entries({ ...env, LLV_GATE_LOCK_DIR: path.join(scratch, "locks"), CI: "true", GITHUB_ACTIONS: "true" })
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[0] !== "PATH"));
+    const broken = f.commit("topic", {
+      [engineFile]: "export const admitted = false;\n",
+      [engineTest("added")]: engineCase("failure in the branch's own file", "expect(1).toBe(2)"),
+    });
+    for (const [name, head] of [["clean", f.head], ["broken", broken]] as const) {
+      const event = f.event({ head });
+      const planned = f.plan(f.checkout(`${name}-plan`, head), event);
+      expect(planned.exit, planned.text).toBe(0);
+      // Main moves after the plan, and now contains what the branch changed.
+      f.commit("main", { [engineFile]: `export const admitted = false; // ${name}\n` });
+      const result = f.shard(f.checkout(`${name}-shard`, head), planned.output, event, extra);
+      const lines = result.text.split("\n").filter(line => /^(?:NEW |PRE-EXISTING )/.test(line));
+      console.log(`Stale base control ${name}: exit ${result.exit}\n${lines.join("\n")}`);
+      expect(result.text).toContain(`merge base \`${f.merged}\``);
+      expect(lines.some(line => /^PRE-EXISTING .*failure main already has/.test(line)), result.text).toBeTrue();
+      const introduced = lines.filter(line => line.startsWith("NEW ")).join("\n");
+      if (name === "clean") expect(introduced).toBe("");
+      else {
+        expect(introduced).toContain("old engine case");
+        expect(introduced).toContain("failure in the branch's own file");
+        expect(introduced).not.toContain("failure main already has");
+      }
+      expect(result.exit, result.text).toBe(name === "clean" ? 0 : 1);
+    }
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }, 210_000);
 
 test("parallel runtime controls require both processes to finish successfully", () => {

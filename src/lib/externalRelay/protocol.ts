@@ -126,6 +126,8 @@ const mentionSchema = z.object({ author_key: id, offset: z.number().int().min(0)
 const messageOrigin = z.enum(["human", "bot", "business_bot"]);
 export type RelayMessageOrigin = z.infer<typeof messageOrigin>;
 const messageSchema = z.object({
+  // Preserve only the forwarding flag. The source identity never grants authority.
+  forwarded: z.boolean().optional().catch(true),
   id,
   media: z.array(inputMediaSchema).max(MAX_INPUT_MEDIA_REFS).optional(),
   author: z.object({
@@ -388,6 +390,8 @@ export const requestSchema = z.preprocess((raw, context) => {
   return { ...value, input: { ...input,
     ...(Array.isArray(input.conversation) ? { conversation: input.conversation.map((message, entryIndex) => {
       if (!message || typeof message !== "object") return message;
+      if (message.is_automatic_forward || message.is_forwarded || Object.keys(message).some(key => key.startsWith("forward_")))
+        message = { ...message, forwarded: true };
       if (inbound && allowed.has(message.id) || !inbound && value.delivery === "guest") return message;
       const kept: InputMedia[] = [];
       if (Object.hasOwn(message, "media")) {
@@ -677,8 +681,11 @@ export const compactCompletionSchema = z.union([
 ]);
 
 // Celestia H1–H3: strict wire objects reject undocumented private fields.
+// present_targets (relay_v1 OwnerHistoryGroups) names the paired targets seen in the group;
+// services older than it omit the field.
 export const ownerHistoryGroupsSchema = z.object({ groups: z.array(z.object({
   chat_id: z.number().int(), title: z.string(),
+  present_targets: z.array(id).refine(targets => new Set(targets).size === targets.length).optional(),
 }).strict()) }).strict();
 const ownerHistoryFilterId = z.number().int().min(1).max(2147483647);
 export const ownerHistoryFiltersSchema = z.object({

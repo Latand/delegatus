@@ -1,3 +1,4 @@
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import type { ProcessIdentity } from "@/lib/processIdentity";
 import type { Determinable } from "@/lib/runtime/determinable";
 
@@ -94,7 +95,9 @@ export function evaluateAgentState(facts: AgentFacts, now: number, policy = AGEN
   });
   const available = (key: (typeof missing)[number]) => !missing.includes(key);
   const stuck = available("process") && facts.process.determined && facts.process.value.status === "alive" && available("turn") && available("transcript") && facts.turn.determined && facts.transcript.determined
-    && facts.turn.value.state === "open" && now - facts.transcript.value.mtimeMs >= policy.stuckMs;
+    && facts.turn.value.state === "open" && now - facts.transcript.value.mtimeMs >= policy.stuckMs
+    // Silence says nothing about a turn in persistent mode while its process lives.
+    && !(facts.activity?.determined && facts.activity.value.flags.includes(PERSISTENT_EFFORT));
   let state: AgentState | null = null;
   let reason = missing.length ? `unverified ${missing.join(", ")}` : "boundary-unresolved";
   if (available("process") && facts.process.determined) {

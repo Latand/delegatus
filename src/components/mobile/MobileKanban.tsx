@@ -1,4 +1,6 @@
 "use client";
+import { PersistentMark } from "@/components/EffortPills";
+import { shownEffort } from "@/lib/agent/efforts";
 import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { openOlderTaskRecord, readBoardTasks, useMaterializedCreationIds } from "@/hooks/useFiles";
 
@@ -341,6 +343,7 @@ function Agent({ file, working = false }: { file: FileEntry; working?: boolean }
     <>
       <span data-mobile2-engine={file.engine} className="inline-flex shrink-0"><EngineMark engine={file.engine} size={16} working={working} /></span>
       {model ? <span className="shrink-0">{model}</span> : null}
+      <PersistentMark effort={shownEffort(file)} color="var(--color-codex-mark)" />
     </>
   );
 }

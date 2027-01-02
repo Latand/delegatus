@@ -11,6 +11,7 @@ import { directReviewFlows } from "@/components/flows/directReviewGroups";
 import { ReviewHistoryHost } from "@/components/flows/ReviewHistory";
 import { MERGE_REASONS } from "@/lib/forge/mergeReasons";
 import { createChecksFixtureRoute, type ChecksFixtureMode } from "@/components/pipelines/pipelineChecksFixture";
+import { ExternalRelaySection } from "@/components/externalRelay/ExternalRelaySection";
 import { RelayChatsView } from "@/components/externalRelay/RelayChats";
 import type { RelayChatsPayload } from "@/lib/externalRelay/relayChats";
 import { PipelineTemplatePicker } from "@/components/pipelines/PipelineTemplatePicker";
@@ -21,7 +22,7 @@ import { codexAttentionActions, projectCodexAttentionActions } from "@/lib/runti
 import { questionsResolution } from "@/components/runtime/ConversationAttention";
 import type { RuntimeAttention } from "@/components/runtime/runtimeModel";
 import { SystemBlock } from "@/components/navigation/SystemBlock";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { nativeAssociationForm } from "@/lib/attention/nativeAssociationForm";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
 import { appConnectForm } from "@/lib/forge/appConnectForm";
@@ -40,9 +41,11 @@ import { lessonRequestLines, renderLearnedRules } from "@/lib/memory/roleRender"
 import { taskReferencePrelude } from "@/lib/selection/selectedContext";
 import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { AgentMappingTable } from "@/components/onboarding/AgentMappingTable";
+import { EMPTY_ROLES_SESSION, RolesStep } from "@/components/onboarding/RolesStep";
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { ROLE_VARIANT_DEFAULTS } from "@/lib/roles/paramConfig";
 import { RuntimePill } from "@/components/RuntimePill";
+import { RuntimeControlsView } from "@/components/AgentRuntimeControls";
 import { AgentLaunchControls, useAgentLaunchDraft } from "@/components/draft/AgentLaunchControls";
 import { DraftRuntimePill } from "@/components/draft/DraftRuntimePill";
 import { RunsOnRow } from "@/components/orchestrator/RunsOnRow";
@@ -135,6 +138,7 @@ import { readObstacles } from "@/components/soundCaptionPlacement";
  */
 
 const SCENARIO = new URLSearchParams(location.search).get("scenario");
+const PERSISTENT_PARAM = new URLSearchParams(location.search).get("persistent");
 const COMPOSER_ISOLATION = SCENARIO === "composer-isolation";
 const PROJECT_DERIVATION = SCENARIO === "project-derivation" || COMPOSER_ISOLATION;
 const OVERVIEW_PERFORMANCE = SCENARIO === "overview-performance";
@@ -1097,14 +1101,14 @@ if (RAIL && !FLEET) {
   talk("ledger-ask", LEDGER, L("Ship the export with the rounding fix or without it?", "Випускати експорт з виправленням округлення чи без нього?"), { mtime: now - 4 * MIN, waitingInput: { since: now - 4 * MIN } });
   talk("harbor-quiet", "harbor-docs", "Indexed the handbook", { mtime: now - 3 * 60 * MIN });
   talk("northwind-build", RAIL_LONG, "Copying the customer tables", working({ pid: 4_513, mtime: now - 2 * MIN }));
-  if (RAIL === "many" || RAIL === "fourteen") {
+  if (RAIL === "many" || RAIL === "fourteen" || RAIL === "fifteen") {
     const quiet: [string, string, number, number][] = [
       ["tidal-forecast", "Tidal Forecast", 22, 40 * MIN], ["lantern-api", "Lantern API", 47, 95 * MIN], ["copper-relay", "Copper Relay", 6, 5 * 60 * MIN],
       ["marble-index", "Marble Index", 19, 9 * 60 * MIN], ["delta-sync", "Delta Sync", 103, 26 * 60 * MIN], ["ember-cli", "Ember CLI", 8, 2 * 24 * 60 * MIN],
       ["juniper-mail", "Juniper Mail", 15, 3 * 24 * 60 * MIN], ["slate-board", "Slate Board", 4, 5 * 24 * 60 * MIN], ["willow-auth", "Willow Auth", 27, 8 * 24 * 60 * MIN],
       ["onyx-queue", "Onyx Queue", 11, 12 * 24 * 60 * MIN], ["quiet-orchard", "Quiet Orchard", 3, 20 * 24 * 60 * MIN], ["birch-notes", "Birch Notes", 7, 31 * 24 * 60 * MIN],
     ];
-    for (const [project, displayName, conversations, age] of RAIL === "many" ? quiet : quiet.slice(0, 8)) named(project, RAIL_TWINS && project === "juniper-mail" ? "Slate Board" : displayName, conversations, age);
+    for (const [project, displayName, conversations, age] of RAIL === "many" ? quiet : quiet.slice(0, RAIL === "fifteen" ? 9 : 8)) named(project, RAIL_TWINS && project === "juniper-mail" ? "Slate Board" : displayName, conversations, age);
     talk("tidal-build", "tidal-forecast", "Fitting the harbour gauge model", working({ pid: 4_514, mtime: now - 40 }));
     talk("lantern-ask", "lantern-api", L("Keep the v1 routes for another release?", "Залишити маршрути v1 ще на один випуск?"), { engine: "codex", model: "gpt-5.6", mtime: now - 95 * MIN, waitingInput: { since: now - 95 * MIN } });
     localStorage.setItem("llvArchivedProjects", JSON.stringify(["quiet-orchard", "birch-notes"]));
@@ -5081,7 +5085,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (answer) return answer;
   }
   const url = new URL(String(input), location.origin);
-  if (url.pathname === "/api/activity/year") return serverFetch(input, init);
+  if (url.pathname === "/api/activity/year" || url.href === "http://127.0.0.1:8898/api/ready") return serverFetch(input, init);
   if (CLOUD_PAIR && (url.pathname === "/api/logs" || url.pathname.endsWith("/transcript"))) return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")
     || ["/api/files", "/api/team", "/api/tasks", "/api/tasks/accepted-control-task"].includes(url.pathname))) return serverFetch(input, init);
@@ -5090,7 +5094,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     && ["/api/files", "/api/tasks", "/api/board/work-time", "/api/pipelines/summary-lane"].includes(url.pathname)) return serverFetch(input, init);
 
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
-  if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
+  if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/log/project-delete", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
   if (SCENARIO === "spend-credits" && url.pathname.startsWith("/api/accounts")) return serverFetch(input, init);
   if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
   if (SECRETS && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
@@ -5198,11 +5202,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
      Account B listing ultrafast for GPT-6.1-Sol and Account D only priority, and the in-place speed action. */
   if (SCENARIO === "service-tier" && (SPEED_PARAMS_FETCH.has("speed") || SPEED_PARAMS_FETCH.has("draft")) && url.pathname === "/api/accounts" && method === "GET") return json(accountsBody);
   if (SCENARIO === "service-tier" && url.pathname === "/api/accounts/codex/models") {
-    const id = url.searchParams.get("account") || accountsBody.codex.active;
+    const id = (url.searchParams.get("account") ?? "").replace("*", "") || accountsBody.codex.active;
     const row = accountsBody.codex.accounts.find((account) => account.id === id);
     if (!row) return json({ error: "Codex account was not found in the requested pool" }, 404);
     const tiers = id === "default" ? [{ id: "priority", name: "Fast" }, { id: "ultrafast", name: "Ultrafast" }] : [{ id: "priority", name: "Fast" }];
-    return json({ accounts: [{ id, label: row.label, models: [{ slug: "gpt-6.1-sol", tiers }] }] });
+    return json({ accounts: [{ id, label: row.label, models: [{ slug: "gpt-6.1-sol", tiers }, { slug: "gpt-6.3-astra", tiers, efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] }] }] });
   }
   if (SCENARIO === "service-tier" && url.pathname === "/api/conversation-host" && method === "POST") {
     const body = JSON.parse(String(init?.body ?? "{}")) as { action?: string; serviceTier?: string };
@@ -5214,7 +5218,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       return json({ ok: true, operationId: "speed-fixture", requestedTier: body.serviceTier, appliedTier: body.serviceTier, echoed: true });
     }
   }
-  if (SCENARIO === "service-tier" && url.pathname === "/api/roles") return json({ roles: ROLE_DEFAULTS.map(role => ({ ...role, promptPreview: role.promptScaffold, config: { ...role.config, ...(role.id === "reviewer" ? { serviceTier: "ultrafast" } : {}) }, shipped: { config: role.config } })) });
+  if (SCENARIO === "service-tier" && url.pathname === "/api/roles") return json({ roles: ROLE_DEFAULTS.map(role => ({ ...role, promptPreview: role.promptScaffold, config: { ...role.config, ...(role.id === "reviewer" ? { serviceTier: "ultrafast" } : {}), ...(role.id === "builder" && PERSISTENT_PARAM ? { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" } : {}) }, shipped: { config: role.config } })) });
   if (SCENARIO === "memory-settings" && ["/api/telemetry", "/api/memory/settings"].includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
   if (HEADER_MENU && HEADER_ROUTES.includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
   /* The installation's memory source (memory-source-switch.md §3.4): not chosen, unless the driver answers it under `&header=1`. */
@@ -5496,7 +5500,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           const own = shown.filter((file) => file.project === project);
           return { project, conversations: own.length, smt: Math.max(...own.map((file) => file.mtime)) };
         }).concat(railCatalog.map((entry) => ({ ...entry, displayName: railNamed(entry.project, entry.displayName)!, ...(WORKSPACES || RAIL_TWINS ? { projectRoot: `/srv/projects/${entry.project}` } : {}) })), TELEGRAM_STEP ? [TELEGRAM_REPOSITORY] : []),
-        ...(RAIL ? { crownedProjects: FLEET ? ["parts", "harbor"] : [LEDGER, "harbor-docs"], archivedProjects: [...railShelf] } : {}),
+        ...(RAIL ? { crownedProjects: FLEET ? ["parts", "harbor"] : RAIL_TWINS ? [LEDGER, "harbor-docs", "slate-board"] : [LEDGER, "harbor-docs"], archivedProjects: [...railShelf] } : {}),
         flows: OVERVIEW_QUIET ? [] : flows,
         pipelines: OVERVIEW_QUIET ? [] : pipelines,
         tasks,
@@ -6587,6 +6591,11 @@ const retainedBuilder = { ...searchImpl2, projectRoot: "/repo", cwd: "/repo", re
 const retainedArchive = reviewFlow("retained-review", retainedBuilder, searchRev, ["REQUEST_CHANGES", "APPROVE"], 60 * MIN) as unknown as ArchivedReview;
 retainedArchive.state = "paused";
 const directBuilder = { ...searchImpl1, conversationId: "direct-subject", path: "/direct-subject.jsonl" };
+if (PERSISTENT_PARAM && SCENARIO === null) {
+  const astra = { model: "gpt-6.3-astra", effort: "persistent" };
+  for (const file of files) if (file.engine === "codex") Object.assign(file, astra);
+  for (const lane of pipelines) for (const role of [...lane.stages.map((item) => item.effectiveRole), ...lane.runs.flatMap((run) => run.attempts.map((item) => item.effectiveRole))]) if (role?.engine === "codex" || lane.id === "p-links") Object.assign(role!, { engine: "codex" }, astra);
+}
 const directFiles = [directBuilder, ...[1, 2].map(n => ({ ...searchRev, path: `/direct-review-${n}.jsonl`,
   conversationId: `direct-review-${n}`, mtime: now - (3 - n) * 60,
   durableLineage: { ...searchRev.durableLineage, role: "reviewer", reviewsConversationId: "old-direct-subject", memberships: [] },
@@ -6655,6 +6664,49 @@ function SpeedSeatScene() {
   };
   return <RuntimePill file={file} surface="structured" runtimeSettings={{ perTurnEffort: true, perTurnModel: false }} />;
 }
+/* Persistent mode (`service-tier&persistent=on|off`): the conversation's pill on Astra, and with
+   `&surface=controls` the launch, stage and draft controls, with `&surface=guide` the setup guide's roles. On the board, `?persistent=1` puts
+   every Codex conversation and stage in the mode (`PERSISTENT_BOARD`). */
+if (SPEED_PARAMS.get("surface") === "relay" && SPEED_PARAMS.has("persistent")) {
+  /* The picker on its real reads. It keeps the choice it is sent, as the server does. */
+  const answered = window.fetch;
+  const runtime = { engine: "codex", model: "gpt-6.3-astra", effort: "high" };
+  const target = { id: "bot-1", name: "Support bot", answered_by: "install", fallback: "service", enabled: true, project: null, concurrency: 1, hardCapMinutes: 30, ...runtime };
+  window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    if (url === "/api/external-relay/known") return json({ known: [] });
+    if (url.startsWith("/api/external-relay/relays/")) { Object.assign(target, JSON.parse(String(init?.body)).target); return json({ relay: {} }); }
+    if (url === "/api/external-relay") return json({ pending: [], status: [], relays: [{ id: "relay-1", origin: "https://relay.example", name: "Example relay", description: "", paused: false,
+      owner: { namespace: "example", id: "owner-1", display_name: "Person A", handle: null }, pairedAt: iso(600), targets: [target] }] });
+    return answered(input, init);
+  }) as typeof fetch;
+}
+/* The setup guide's Roles step, whose builder row is stored in the mode. */
+function PersistentGuideScene() {
+  const [session, setSession] = useState(EMPTY_ROLES_SESSION);
+  const action = useRef<(() => Promise<boolean>) | null>(null);
+  const signedIn = { connected: true, account: null };
+  return <div className="w-full max-w-[560px]"><RolesStep statuses={{ claude: signedIn, codex: signedIn, antigravity: { connected: false, account: null } }} settled phone={innerWidth < 640} session={session} onSession={setSession} actionRef={action} /></div>;
+}
+function PersistentScene({ on }: { on: boolean }) {
+  const effort = on ? "persistent" : "xhigh";
+  const launch = useAgentLaunchDraft({ storage: { read: (name) => ({ engine: "codex", model: "gpt-6.3-astra", effort, accountId: "default" } as Record<string, string>)[name] ?? "", write: () => {} } });
+  const [stageDraft, setStageDraft] = useState({ model: "gpt-6.3-astra", effort, fast: false });
+  if (SPEED_PARAMS.get("surface") === "relay") return <div className="w-full max-w-[560px]"><ExternalRelaySection /></div>;
+  if (SPEED_PARAMS.get("surface") === "guide") return <PersistentGuideScene />;
+  if (SPEED_PARAMS.get("surface") !== "controls") {
+    const file: FileEntry = { ...searchVer2, engine: "codex", root: "codex-sessions", durableLineage: undefined, model: "gpt-6.3-astra", effort, effortBeforePersistent: on ? "xhigh" : undefined, fast: false, serviceTier: null };
+    return <RuntimePill file={file} surface="structured" runtimeSettings={{ perTurnEffort: true, perTurnModel: false }} />;
+  }
+  return (
+    <div className="flex max-w-[640px] flex-col gap-3" data-persistent-controls>
+      <AgentLaunchControls draft={launch} stacked />
+      <RuntimeControlsView engine="codex" draft={stageDraft} state="idle" error="" showSpeed={false} withDefaults account="default" onEdit={setStageDraft} onApply={() => {}} />
+      <div><DraftRuntimePill launch={launch} /></div>
+    </div>
+  );
+}
 function SpeedDraftScene({ mode }: { mode: string }) {
   /* `&inherit=1`: a rotation the operator left untouched, so no speed is chosen and the incumbent's tier carries over. */
   const seeded: Record<string, string> = { engine: "codex", model: "gpt-6.1-sol", effort: "high", speed: SPEED_PARAMS.has("inherit") ? "" : "ultrafast", accountId: SPEED_PARAMS.get("account") === "d" ? "account-d" : "default" };
@@ -6709,7 +6761,7 @@ if (SCENARIO === "accepted-creation") Object.assign(window, {
   refreshAcceptedEvidence: () => acceptedFilesCache.retryPipelineCreationRead?.(),
 });
 
-createRoot(document.getElementById("root")!).render(location.pathname === "/year" ? <YearDeck /> : SCENARIO === "link-authorize" ? <LinkAuthorize /> : SCENARIO === "account-row" ? <AccountRowScene /> : SCENARIO === "spend-credits" ? <SpendCreditsScene /> : SCENARIO === "retired-review" && new URLSearchParams(location.search).has("surface") ? <RetiredReviewScene /> : SCENARIO === "workspaces-team" ? <TeamPage initialTab={WORKSPACE_PARAMS.has("members") ? "members" : "workspaces"} initialCreate={WORKSPACE_PARAMS.has("create")} />
+createRoot(document.getElementById("root")!).render(location.pathname === "/year" ? <YearDeck /> : SCENARIO === "link-authorize" || location.pathname === "/links/authorize" ? <LinkAuthorize /> : SCENARIO === "account-row" ? <AccountRowScene /> : SCENARIO === "spend-credits" ? <SpendCreditsScene /> : SCENARIO === "retired-review" && new URLSearchParams(location.search).has("surface") ? <RetiredReviewScene /> : SCENARIO === "workspaces-team" ? <TeamPage initialTab={WORKSPACE_PARAMS.has("members") ? "members" : "workspaces"} initialCreate={WORKSPACE_PARAMS.has("create")} />
   : SCENARIO === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   /* `attach`: the draft is created and attaching its issue fails, so the picker keeps it with the reason. */
   : PIPELINE_LINK ? <PipelineTemplatePicker repoDir="/project" onCreate={async () => (PIPELINE_LINK === "attach" ? { pipeline: linkDraft, warning: "the pipeline store is busy; retry" } : {})} onCreated={() => {}} onClose={() => {}} />
@@ -6733,7 +6785,7 @@ createRoot(document.getElementById("root")!).render(location.pathname === "/year
     </article>)}
   </div>
 ) : SCENARIO === "task-queue-preview" ? queueTaskPreview : SCENARIO === "native-queue-proof" ? queueProofPreview : SCENARIO === "service-tier" || SCENARIO === "role-defaults" ? (
-  SPEED_PARAMS.has("draft") ? <div className="p-6"><SpeedDraftScene mode={SPEED_PARAMS.get("draft")!} /></div>
+  SPEED_PARAMS.has("persistent") && !SPEED_PARAMS.has("mapping") ? <div className="p-6" style={{ paddingTop: SPEED_PARAMS.has("surface") ? 24 : 480 }}><PersistentScene on={SPEED_PARAMS.get("persistent") === "on"} /></div> : SPEED_PARAMS.has("draft") ? <div className="p-6"><SpeedDraftScene mode={SPEED_PARAMS.get("draft")!} /></div>
   : SPEED_PARAMS.has("speed") ? <div className="p-6" style={{ paddingTop: 400 }}><SpeedSeatScene /></div>
   : new URLSearchParams(location.search).has("mapping") ? <div className="p-6"><AgentMappingTable statuses={{ claude: { connected: true, account: null }, codex: { connected: true, account: null } }} layout={innerWidth < 640 ? "card" : "table"} onConnect={() => {}} /></div> : <div className="p-6" style={{ paddingTop: 400 }}>
     <RuntimePill file={{ ...searchVer2, engine: "codex", root: "codex-sessions", model: "gpt-6-astra", effort: "high", fast: true, serviceTier: "ultrafast" }} surface="structured" runtimeSettings={{ perTurnEffort: true, perTurnModel: false }} />

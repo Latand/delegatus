@@ -33,6 +33,8 @@ export interface UnconfirmedDeliveryAction {
 
 export interface UnconfirmedDelivery {
   operationId: string;
+  /** Restores send time and identity. Arrival still needs an operator read. */
+  recovered?: boolean;
   /** The message's original idempotency key. */
   key: string;
   text: string;
@@ -103,7 +105,7 @@ function forget(cardId: string): void {
 /** What decides a repaint: every field the row draws. The actions' functions
     are the publisher's forwarders and are not compared. */
 function signatureOf(items: readonly UnconfirmedDelivery[]): string {
-  return JSON.stringify(items.map((item) => [item.operationId, item.key, item.text, item.at, item.status, item.failure, !!item.retryLost,
+  return JSON.stringify(items.map((item) => [item.operationId, item.key, item.text, item.at, item.status, item.recovered, item.failure, !!item.retryLost,
     item.retry ? [item.retry.label, item.retry.kind, item.retry.disabled] : null,
     item.discard ? [item.discard.disabled, item.discard.reason] : null]));
 }

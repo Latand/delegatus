@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { replaceRoleCatalog, type RoleCatalogItem } from "@/components/DraftAgentPane";
 import { equivalentConfig } from "@/lib/roles/equivalents";
+import { shownRow } from "@/lib/roles/paramConfig";
 import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
 /**
@@ -70,7 +71,7 @@ function parseCatalogue(body: unknown): Catalogue | null {
   if (!row) return null;
   return {
     revision: typeof value.revision === "string" ? value.revision : null,
-    config: row.config,
+    config: shownRow(row.config),
     roles,
     choices: value.launchChoices as LaunchChoice[],
   };

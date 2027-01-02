@@ -1,5 +1,8 @@
 "use client";
 
+import { PersistentMark } from "@/components/EffortPills";
+import { PERSISTENT_EFFORT, shownEffort } from "@/lib/agent/efforts";
+import { ENGINE_MODELS } from "@/lib/agent/models";
 import { modelName } from "@/components/activity/tokenParts";
 import { EngineMark } from "@/components/EngineMark";
 import { ChevronRight, Crown, Mic } from "@/components/icons";
@@ -167,6 +170,10 @@ export function ConversationRow({ row, quiet, now, onOpen, catalogPath }: {
   const { t } = useLocale();
   const { state } = row;
   const edge = state.edge ? EDGE[state.edge] : "";
+  /* The persistent mark takes its room from the model's name: the short one, which ends in an ellipsis
+     before the mark is cut. */
+  const persistent = shownEffort(row.file) === PERSISTENT_EFFORT;
+  const shortModel = persistent ? ENGINE_MODELS.codex.find((model) => model.id === row.file.model)?.shortLabel : undefined;
   return (
     <button
       type="button"
@@ -198,7 +205,7 @@ export function ConversationRow({ row, quiet, now, onOpen, catalogPath }: {
             /* The one elastic fragment of the line: it absorbs whatever the
                row cannot fit, so the model and the launch stay whole at
                390 px. Its separator rides inside it and goes with it. */
-            <span data-mobile2-now className="min-w-0 truncate">
+            <span data-mobile2-now className="min-w-0 shrink-[9999] truncate">
               <span aria-hidden className="mr-[5px] opacity-60">·</span>
               {row.now}
             </span>
@@ -209,7 +216,8 @@ export function ConversationRow({ row, quiet, now, onOpen, catalogPath }: {
               <span data-mobile2-engine={row.file.engine} className="inline-flex shrink-0">
                 <EngineMark engine={row.file.engine} size={16} working={state.key === "working"} />
               </span>
-              <span data-mobile2-model className="shrink-0">{row.file.engine === "codex" ? modelName(row.file.model, row.file.engine, t) : fileModelLabel(row.file)}</span>
+              <span data-mobile2-model className={persistent ? "min-w-0 truncate" : "shrink-0"}>{shortModel ?? (row.file.engine === "codex" ? modelName(row.file.model, row.file.engine, t) : fileModelLabel(row.file))}</span>
+              <PersistentMark effort={shownEffort(row.file)} color="var(--color-codex-mark)" />
             </>
           ) : null}
           {row.launchedAt === null || startedRepeatsStateAge(t, state, row.launchedAt, now) ? null : (

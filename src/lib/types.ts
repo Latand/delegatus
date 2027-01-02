@@ -253,9 +253,14 @@ export interface FileEntry {
       display-normalized `model` because resuming a pinned Claude model needs
       the original identifier. */
   launchModel?: string | null;
-  /** Reasoning-effort tier (minimal|low|medium|high|xhigh|max|ultra) or null
-      when no reliable source exists (claude transcripts carry none). */
+  /** Reasoning-effort tier (minimal|low|medium|high|xhigh|max|ultra), the mode
+      `persistent`, or null when no reliable source exists (claude transcripts carry none). */
   effort?: string | null;
+  /** What the conversation is seen running at, where that differs from `effort`:
+      a turn accepted with its own effort, or a transcript in a mode nobody chose here. */
+  turnEffort?: string | null;
+  /** In persistent mode, the effort the conversation had before it. */
+  effortBeforePersistent?: string | null;
   /** Codex speed read from argv or applied thread settings; null when unavailable. */
   fast?: boolean | null;
   serviceTier?: string | null;
@@ -442,6 +447,10 @@ export interface ConversationMigration {
 }
 
 export interface ProjectCatalogEntry {
+  /** A manual registration can be removed even when the scanner finds no transcripts. */
+  registered?: true;
+  /** A task keeps the project reachable after its last conversation is erased. */
+  hasTasks?: true;
   project: string;
   /** Human repository label; grouping and routing continue to use `project`. */
   displayName?: string;

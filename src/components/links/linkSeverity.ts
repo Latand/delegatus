@@ -55,7 +55,7 @@ export function proposalErrorMessage(t: TFunction, error: string): string {
   }
 }
 
-/** The sentence for a failed connect. An unknown code is named, never swallowed. */
+/** Only local messages may be rendered for untrusted pairing replies. */
 export function connectErrorMessage(t: TFunction, error: string): string {
   switch (error) {
     case "invalid-code": return t("links.error.invalidCode");
@@ -75,7 +75,7 @@ export function connectErrorMessage(t: TFunction, error: string): string {
     case "owner-required": return t("links.error.ownerOnly");
     case "staging": return t("links.error.staging");
     case "unavailable": return t("links.state.unavailable");
-    default: return t("links.error.other", { reason: error });
+    default: return t("links.state.unavailable");
   }
 }
 

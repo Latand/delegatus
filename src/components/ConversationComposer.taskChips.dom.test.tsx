@@ -263,7 +263,7 @@ test("a send carries every chip as a task reference, with one plain line each fo
   expect(readTaskChips("atlas")).toEqual([]);
 });
 
-test("after a send the delivered echo shows the operator's words, never the reference lines", async () => {
+test("the feed keeps the operator's words and the composer clears the task references", async () => {
   const host = await mountComposer();
   const title = "request_attention: the target blinks (#1696)";
   await act(async () => { addTaskChip("atlas", { id: TASK_A, title }); });
@@ -273,10 +273,8 @@ test("after a send the delivered echo shows the operator's words, never the refe
   /* The seat did read the lines; the composer's own rows must not show them. */
   expect(sent[0]!.text).toContain("[task reference —");
   expect(sent[0]!.selectedContext?.tasks).toEqual([{ id: TASK_A, title }]);
-  const deliveries = host.querySelector("[data-testid=composer-deliveries]");
-  expect(deliveries).not.toBeNull();
-  expect(deliveries!.textContent).toContain("start this one");
-  expect(deliveries!.textContent).not.toContain("task reference");
+  expect(host.querySelector("[data-testid=composer-deliveries]")).toBeNull();
+  expect(readOutbox(COMPOSING).at(-1)?.text).toBe("start this one");
   expect(host.textContent).not.toContain("[task reference —");
 });
 

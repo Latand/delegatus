@@ -113,6 +113,8 @@ export type ProjectSpawnRequest = {
   preferredId?: string | null;
   /** The model the launch names, so a per-model quota window gates it (#1796). */
   model?: string | null;
+  /** The effort the work runs at. Persistent mode narrows the candidates to accounts that have it. */
+  effort?: string | null;
   /** Accounts already attempted for this launch, deprioritized as before. */
   excludedIds?: string[];
   /** Accounts with terminal evidence that they cannot accept this launch.

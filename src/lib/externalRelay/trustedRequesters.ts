@@ -23,7 +23,19 @@ export const requesterSettingsSchema = z.strictObject({ revision: z.number().int
   entries: z.array(entries).max(50) }).refine(({ entries }) =>
   new Set(entries.map(entry => entry.id)).size === entries.length
   && new Set(entries.map(entry => entry.label)).size === entries.length);
-export type TrustedRequesterEntry = z.infer<typeof entries>;
+type StoredEntry = z.infer<typeof entries>;
+export type TrustedRequesterEntry = z.infer<typeof pairedEntry>
+  | (Omit<z.infer<typeof requesterEntry>, "project"> & { project: string | null });
+
+// Older readers reject the whole list (including its owner) on a null requester
+// project. A NUL-prefixed, entry-specific value cannot name a real project.
+// Decode only here, never when resolving a target or a requested destination.
+const unassigned = (id: string) => `\0unassigned:${id}`;
+export function storedRequesterEntry(entry: TrustedRequesterEntry): StoredEntry {
+  if (entry.kind === "paired-owner") return entry;
+  return { ...entry, project: entry.project ?? unassigned(entry.id) };
+}
+
 export type TrustedRequesterSettings = z.infer<typeof requesterSettingsSchema>;
 export type RelayRunEntry = Pick<TrustedRequesterEntry, "id" | "kind" | "project" | "label"> & { tier: "owner" | "requester" };
 
@@ -55,7 +67,7 @@ export function legacyRequesterId(targetId: string): string {
   return `earlier-switch-${targetId}`;
 }
 
-export function earlierSwitchEntry(relay: Pick<PairedRelay, "pairedAt">, target: RelayTargetSettings): TrustedRequesterEntry | null {
+export function earlierSwitchEntry(relay: Pick<PairedRelay, "pairedAt">, target: RelayTargetSettings): z.infer<typeof pairedEntry> | null {
   if (target.ownerTier !== true || target.requesters !== undefined) return null;
   return { id: legacyRequesterId(target.id), kind: "paired-owner", project: canonicalRelayProject(target.project),
     label: "Paired owner", addedAt: relay.pairedAt, source: "earlier-switch" };
@@ -64,7 +76,8 @@ export function earlierSwitchEntry(relay: Pick<PairedRelay, "pairedAt">, target:
 export function requesterEntries(relay: Pick<PairedRelay, "pairedAt">, target: RelayTargetSettings): readonly TrustedRequesterEntry[] {
   if (target.requesters !== undefined) {
     const checked = requesterSettingsSchema.safeParse(target.requesters);
-    return checked.success ? checked.data.entries : [];
+    return checked.success ? checked.data.entries.map(entry =>
+      entry.kind === "requester" && entry.project === unassigned(entry.id) ? { ...entry, project: null } : entry) : [];
   }
   const legacy = earlierSwitchEntry(relay, target);
   return legacy ? [legacy] : [];

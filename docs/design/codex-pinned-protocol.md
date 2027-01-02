@@ -382,8 +382,77 @@ identical. Additions that the adapter does not use:
 The 0.177.1 `model/list` adds `gpt-6.3-astra` (display name GPT-6.3-Astra,
 default effort medium, efforts low through ultra plus `persistent`, Fast
 `priority` tier only, text, image and audio input). Delegatus offers the
-low…ultra scale. The `persistent` effort is not in its effort vocabulary yet,
-and that change is deferred.
+low…ultra scale and, beside it, the persistent mode described next.
+
+### Persistent mode
+
+`persistent` is a reasoning effort on the wire (`model_reasoning_effort`,
+`turn/start.effort`) and a mode in Delegatus: `effortScale` never carries it, so
+no default, clamp, account move or fallback can reach it, and only
+`acceptsEffort` admits a value somebody chose. It is offered on a model Codex
+lists it for (`PERSISTENT_MODELS` in `src/lib/agent/efforts.ts`) when the
+account's own `models_cache.json` lists it and the Codex CLI that would run is
+0.177.0 or newer (`src/lib/accounts/codexPersistent.ts`,
+`codexCliPersistent.ts`): a newer CLI sharing the home may have written the
+catalog. The role tables and the maintainer picker do not offer it, because work
+that names no effort never runs in it; a row stored with it shows `high` there. A
+launch, a stage, a live switch, an account move and the turn itself
+each ask, and refuse with a sentence that names the model. The host asks once
+more before it starts a process, so a queued launch or a recovery is not run on
+an account that lost the mode. A retry of an admitted launch is answered from its
+receipt.
+
+Codex gives a root turn a 24-hour budget that refreshes every 12 hours, and the
+model may wait on `clock.sleep`. Codex keeps side chats out of the mode, and
+Delegatus passes it to no conversation that did not ask for it. Three things are
+never a choice: a transcript that shows an earlier turn in the mode, a role row
+that holds it (work that names no effort takes the row's model at `high`), and
+Codex's own configuration. Where the merged `config.toml` layers say `persistent`,
+a launch or a thread without a choice is started at `high`. Codex also starts turns
+by itself from its native queue, at the thread's stored settings: before such a turn
+can start on a resumed thread, the host sets the thread's effort with
+`thread/settings/update`, and holds the queue when that is refused.
+
+The CLI version is read off the event loop and kept per binary. A terminal attach
+command and each launch of a relay answer ask again and refuse with the same
+sentence.
+
+A switch applies from the next turn. In a pipeline stage too: turning the mode on
+or off from the composer waits in the conversation's queue for the running turn to
+end and neither stops nor continues it. A steer still reaches that turn, and the
+switch's settlement window starts at the turn's end, stamped on its receipt
+(`settleBy`). The stage records such a change (`attempt.turnEndChange`) and takes
+the new effort when the conversation applies it; a change that fails leaves the
+stage's effort as it was and says why. The launch profile keeps the
+effort the mode replaced (`effortBeforePersistent`) through a failed or replaced
+switch and through a resume.
+
+A silent or sleeping persistent turn is ordinary work. The host records the effort
+each turn was accepted with, so a later switch does not change how the running one
+is judged, and a host that reconnects to the same process after a restart judges
+it the same way. At the silence deadline the host asks Codex for the thread
+(`thread/read`): the same active turn gets another window, and a thread that is
+idle or runs another turn ends the recorded one. A read without an answer is
+retried every 30 seconds, and after ten in a row the turn ends as for any other
+effort. An answer that the thread is active, with a history that does not name the
+running turn, keeps the turn, marks it unproven and is asked again.
+
+A transcript is read in bounded windows, and a turn that runs for hours leaves its
+context far behind them. `src/lib/scanner/codexTurnMode.ts` then reads the file
+backwards to the turn's start, off the event loop, once; afterwards only what was
+appended. A finished turn shows the effort it ran at and is never a choice. Liveness, the card's activity and the central agent state call the turn
+working while its process lives, and retirement does not take a live process with
+such a turn for abandoned. The windows for a summary rewrite and for commit and
+publication repairs do not count the running time of a persistent producer's turn.
+Turns are still ended by an exited process, a stop, a limit the user set and the
+usage guard.
+
+Stored records stay readable by a release that predates the mode, which refuses an
+effort it does not know. A role row and every stage, attempt and runtime switch of
+a pipeline are stored with `high` and a mark beside it; the earlier release skips
+the mark and runs them at `high`. That release edits a stage by copying it, mark
+included, and writes the stage's role anew. So a stage returns to the mode only when
+both it and its role carry the mark; otherwise the earlier release's choice stands.
 
 ## Codex 0.178.0 compatibility review
 

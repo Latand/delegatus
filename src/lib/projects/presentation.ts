@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
 import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import { writeJsonDurably } from "@/lib/state/durableJson";
-import { withFileTransaction } from "@/lib/state/fileTransaction";
+import { withFileTransaction, withFileTransactionAttempt } from "@/lib/state/fileTransaction";
 import { canonicalProject, projectAliasKeys, projectAliasResolver, projectAliasSnapshot } from "./aliases";
 
 type Setting<T> = { value: T; changedAt: string; changedBy: string };
@@ -99,5 +99,29 @@ export async function setProjectPresentation(
     if (patch.archived !== undefined) entry.archived = { value: patch.archived, changedAt: now, changedBy };
     writeJsonDurably(file(), { schemaVersion: 1, projects: { ...projects, [key]: entry } });
     cache.invalidate();
+  });
+}
+
+/** Clear overrides under every predecessor before the key can be reused.
+ * Keep the settings lock through the registration write. */
+export function forgetProjectPresentation(keys: readonly string[], commit: () => boolean): boolean {
+  return withFileTransactionAttempt(file(), "Project presentation settings are busy", () => {
+    cache.invalidate();
+    const projects = cache.read(file());
+    if (!keys.some(key => Object.hasOwn(projects, key))) return commit();
+    const remaining = { ...projects };
+    for (const key of keys) delete remaining[key];
+    writeJsonDurably(file(), { schemaVersion: 1, projects: remaining });
+    cache.invalidate();
+    let committed = false;
+    try {
+      committed = commit();
+      return committed;
+    } finally {
+      if (!committed) {
+        writeJsonDurably(file(), { schemaVersion: 1, projects });
+        cache.invalidate();
+      }
+    }
   });
 }

@@ -1,4 +1,5 @@
 import type { RuntimeEngine as FlowEngine } from "@/lib/agent/runtimeConfig";
+import { effortWithoutMode } from "@/lib/agent/efforts";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { BoardTask } from "@/lib/tasks/types";
 import { BEARER_TOKEN, hardenedRedact } from "@/lib/view/compactText";
@@ -84,7 +85,8 @@ export function ensurePipelineForTask(
       role: { roleId: "builder" },
       engine: spawnParams.engine,
       model: spawnParams.model,
-      effort: spawnParams.effort,
+      // The conversation's own persistent mode is no choice for the stage: that is made on the stage.
+      effort: effortWithoutMode(spawnParams.effort),
       access: "read-write",
       "prompt": "{{task}}",
       next: null,

@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { writeProjectPresentation } from "@/components/projectActions/presentationClient";
 import type { ProjectActionResult } from "@/components/projectActions/rights";
 import { projectKey } from "@/components/projectModel";
-import { requestFilesRefresh } from "@/lib/filesEvents";
+import { PROJECT_REMOVED_EVENT, requestFilesRefresh } from "@/lib/filesEvents";
 import { remapProjectSet } from "@/lib/projects/clientAliases";
 import type { FileEntry } from "@/lib/types";
 
@@ -86,6 +86,22 @@ export function useArchivedProjects(
     storedRef.current = loaded;
     /* eslint-disable-next-line react-hooks/set-state-in-effect */
     setStored(loaded);
+  }, []);
+
+  useEffect(() => {
+    const removed = (event: Event) => {
+      const keys = new Set((event as CustomEvent<string[]>).detail);
+      const next = new Set([...storedRef.current].filter(key => !keys.has(key)));
+      if (next.size !== storedRef.current.size) {
+        storedRef.current = next;
+        setStored(next);
+        writeStored(next);
+      }
+      for (const key of keys) confirmed.current.delete(key);
+      setPending(previous => new Map([...previous].filter(([key]) => !keys.has(key))));
+    };
+    window.addEventListener(PROJECT_REMOVED_EVENT, removed);
+    return () => window.removeEventListener(PROJECT_REMOVED_EVENT, removed);
   }, []);
 
   useEffect(() => {

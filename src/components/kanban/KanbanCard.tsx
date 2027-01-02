@@ -1,5 +1,8 @@
 "use client";
 
+import { effortTierLabel } from "@/components/builderCopy";
+import { PersistentMark } from "@/components/EffortPills";
+import { PERSISTENT_EFFORT, shownEffort } from "@/lib/agent/efforts";
 import { CardStatusBadge } from "@/components/CardStatusBadge";
 import { rowStateWord } from "@/components/mobile/mobileBoardModel";
 
@@ -171,13 +174,14 @@ const MemberTile = memo(function MemberTile({ member, workspace, open, onOpen }:
       data-member={member.file.path}
       data-member-open={open ? "" : undefined}
       title={reason}
-      aria-label={t("kanban.openMember", { role, state })}
+      aria-label={t("kanban.openMember", { role, state: shownEffort(member.file) === PERSISTENT_EFFORT ? `${state}, ${effortTierLabel(t, PERSISTENT_EFFORT)}` : state })}
       onClick={() => onOpen(member.file)}
     >
       <span className="row">
         <EngineMark engine={member.file.engine} size={12} className="engine" label={member.file.engine} working={member.working} />
         <span className="role" title={hint}>{parts ? parts.name : role}</span>
         {parts && parts.attempt !== null ? <span className="attempt"> · {parts.attempt}</span> : null}
+        <PersistentMark effort={shownEffort(member.file)} color="var(--color-codex-mark)" />
         {member.file.agentActivity && member.file.proc === "running" ? <CardStatusBadge file={member.file} /> : <span className={`state ${stateClass}`}>{state}</span>}
       </span>
       {member.latest ? <span className="latest">{member.latest}</span> : null}
