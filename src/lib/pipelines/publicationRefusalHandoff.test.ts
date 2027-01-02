@@ -210,7 +210,7 @@ type Lane = Awaited<ReturnType<typeof refusedLane>>;
 async function answered(f: Lane, answer: string) {
   const lane = current(), attempt = lane.runs[0]!.attempts.at(-1)!;
   const result = await rawPatchPipeline(lane.id, { action: "resolve-decision", clientRequestId: `answer-${attempt.n}`, answer,
-    expectedStageId: "build", expectedAttempt: attempt.n, expectedRevision: pipelineRevision(lane) }, f.h.ports);
+    expectedStageId: "build", expectedAttempt: attempt.n, expectedRevision: pipelineRevision(lane) }, f.h.ports, { kind: "operator" });
   expect(result.error).toBeUndefined();
   return launched(f);
 }

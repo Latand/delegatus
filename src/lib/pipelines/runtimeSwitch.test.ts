@@ -10,7 +10,8 @@ import { pathToFileURL } from "node:url";
 /* Isolated state only: this suite drives the production pipeline controller
    over a store of its own and must never read or write the operator's. */
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-severed-turn-resume-"));
-const { createPipelineFromRequest, tickPipelines, patchPipeline, reportStageCompletion } = await import("./engine");
+const { createPipelineFromRequest, tickPipelines, reportStageCompletion } = await import("./engine");
+const { patchPipeline } = await import("./operatorPatch.fixture");
 const { loadPipelines, savePipelines } = await import("./store");
 const { registerPipelineTick } = await import("./controllerSignal");
 type PipelinePorts = import("./engine").PipelinePorts;

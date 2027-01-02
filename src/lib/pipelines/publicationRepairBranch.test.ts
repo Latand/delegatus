@@ -38,7 +38,7 @@ exit 1
     const retry = async (prompt: string) => {
       expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: refused });
       expect(pushes()).toEqual([refused]);
-      expect((await rawPatchPipeline(current().id, { action: "override-stage", stageId: "build", prompt }, ports)).error).toBeUndefined();
+      expect((await rawPatchPipeline(current().id, { action: "override-stage", stageId: "build", prompt }, ports, { kind: "operator" })).error).toBeUndefined();
       expect((await rawPatchPipeline(current().id, { action: "retry-stage" }, ports)).error).toBeUndefined();
     };
     const verifyReview = async (fixed: string) => {

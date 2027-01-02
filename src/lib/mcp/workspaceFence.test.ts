@@ -1278,7 +1278,7 @@ for (const action of ["update-draft", "add-stage", "override-stage"] as const) t
   const id = created.pipeline!.id;
   expect(findPipelineRecord(id)?.workspace).toBeUndefined();
   const stage = { id: "build", kind: "run" as const, role: { roleId: "builder" as const }, prompt: "Workspace work", next: null };
-  if (action === "override-stage") expect((await patchPipeline(id, { action: "add-stage", stage })).pipeline).toBeDefined();
+  if (action === "override-stage") expect((await patchPipeline(id, { action: "add-stage", stage }, undefined, { kind: "operator" })).pipeline).toBeDefined();
   const request = action === "update-draft" ? { action, task: "Member's work" }
     : action === "add-stage" ? { action, stage }
       : { action, stageId: "build", prompt: "Member's instructions" };

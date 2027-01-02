@@ -177,7 +177,7 @@ test.each(["clean integration", "merge with extra content", "unrelated commit", 
         expect(unauthorized.status).toBe(403);
         expect(h.current().lastPassedCommit).toBe(h.accepted);
       }
-      const publication = await patchPipeline(h.lane.id, { action: "publish", acceptedSha: moved }, h.ports);
+      const publication = await patchPipeline(h.lane.id, { action: "publish", acceptedSha: moved }, h.ports, { kind: "operator" });
       if (shape === "merge with extra content" || shape === "unrelated commit") {
         expect(publication.status).toBe(409);
         expect(publication.error).toContain(shape === "merge with extra content"
@@ -445,7 +445,7 @@ test.each(["unreserved", "failed", "gone", "unavailable", "completed-gone", "run
     if (shape === "gone") h.git("commit", "-q", "--allow-empty", "-m", "producer repair before host loss");
     const retainedHead = h.git("rev-parse", "HEAD");
     const { patchPipeline } = await import("./engine");
-    expect((await patchPipeline(h.lane.id, { action: "override-stage", stageId: "build", prompt: "Repair the named publication failure using the current instructions." }, h.ports)).error).toBeUndefined();
+    expect((await patchPipeline(h.lane.id, { action: "override-stage", stageId: "build", prompt: "Repair the named publication failure using the current instructions." }, h.ports, { kind: "operator" })).error).toBeUndefined();
     const restarted = spawnSync(process.execPath, ["-e", `
       const { defaultPipelinePorts, patchPipeline } = await import("./src/lib/pipelines/engine");
       const ports: PipelinePorts = { ...defaultPipelinePorts(), now: () => "2026-10-11T04:23:00.000Z",

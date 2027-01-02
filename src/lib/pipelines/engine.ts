@@ -11533,7 +11533,11 @@ async function spawnCorrelatedRunStage(
     if (!preparedInput) return;
     assertSetupCurrent();
     assertInputCurrent();
-    spawnInput = preparedInput;
+    // A reservation made before the upgrade can still carry a member's
+    // decision on its attempt, even on an installation-owned lane.
+    spawnInput = preparedInput.promptOrigin === undefined
+      ? { ...preparedInput, promptOrigin: stageInputOrigin(pipeline, bound, attempt) }
+      : preparedInput;
     if (attempt.activation?.prepareInput || prepareInput) {
       if (attempt.activation) {
         attempt.activation.input = spawnInput;

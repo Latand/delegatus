@@ -408,7 +408,7 @@ test.each(["published", "uncertain", "declined"])("repair settlement retains pub
     await h.tick();
     fs.writeFileSync(h.hook, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
     const { patchPipeline } = await import("./engine");
-    expect((await patchPipeline(h.lane.id, { action: "publish" }, h.ports)).error).toBeUndefined();
+    expect((await patchPipeline(h.lane.id, { action: "publish" }, h.ports, { kind: "operator" })).error).toBeUndefined();
     const { publishPipelineBranch, reconcilePipelinePublication } = await import("./git");
     let entered!: () => void;
     const ready = new Promise<void>(resolve => { entered = resolve; });
@@ -475,7 +475,7 @@ test("a repair supersedes a pending replacement admission without spending its a
     fs.writeFileSync(h.hook, "#!/bin/sh\necho 'pre-push: privacy' >&2\nexit 1\n", { mode: 0o700 });
     await h.tick();
     const { patchPipeline } = await import("./engine");
-    expect((await patchPipeline(h.lane.id, { action: "publish" }, h.ports)).error).toBeUndefined();
+    expect((await patchPipeline(h.lane.id, { action: "publish" }, h.ports, { kind: "operator" })).error).toBeUndefined();
     const pending = h.current().delivery!.operation!;
     expect(pending.state).toBe("pending");
     fs.writeFileSync(path.join(h.repo, "src/work.ts"), "export const work = 2;\n");

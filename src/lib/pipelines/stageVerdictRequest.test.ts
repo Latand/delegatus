@@ -353,7 +353,7 @@ test("skip-stage adopts the parked stage's pushed head and advances the lane (#1
   /* Pushed: the branch on the remote is exactly the worktree HEAD. */
   h.setRemote(STAGE_HEAD);
 
-  const skipped = await patchPipeline(pipeline.id, { action: "skip-stage" }, h.ports);
+  const skipped = await patchPipeline(pipeline.id, { action: "skip-stage" }, h.ports, { kind: "operator" });
 
   expect(skipped.error).toBeUndefined();
   /* Publication is reserved by the patch and executed by the next tick. */
@@ -373,7 +373,7 @@ test("skip-stage carries the parked stage's unpublished local head in an interna
   const pipeline = await parkedFinishedLane(h, "internal");
   const callsBefore = h.calls.length;
 
-  const skipped = await patchPipeline(pipeline.id, { action: "skip-stage" }, h.ports);
+  const skipped = await patchPipeline(pipeline.id, { action: "skip-stage" }, h.ports, { kind: "operator" });
 
   expect(skipped.error).toBeUndefined();
   // The accepted skip reserves work; the controller tick verifies and adopts it.

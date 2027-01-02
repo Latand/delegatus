@@ -19,7 +19,8 @@ fs.mkdirSync(process.env.HOME, { recursive: true });
 afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
 const { accountManager, ProjectAccountRefusedError } = await import("@/lib/accounts/manager");
-const { createPipelineFromRequest, defaultPipelinePorts, patchPipeline } = await import("./engine");
+const { createPipelineFromRequest, defaultPipelinePorts } = await import("./engine");
+const { patchPipeline } = await import("./operatorPatch.fixture");
 const { loadPipelines, savePipelines } = await import("./store");
 const { stageDigest } = await import("./stageDigest");
 const { registerPipelineTick } = await import("./controllerSignal");

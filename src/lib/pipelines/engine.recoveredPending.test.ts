@@ -412,6 +412,21 @@ test("completed fail's confirmed stop survives shutdown bookkeeping and controll
   } finally { await f.close(); }
 });
 
+test("a legacy reservation retains the person on its attempt when the controller returns", async () => {
+  const h = await reserveActivationOnly();
+  const records = loadPipelines();
+  const attempt = records[0]!.runs[0]!.attempts[0]!;
+  delete attempt.activation!.input.promptOrigin;
+  attempt.inputOrigin = { kind: "operator", teammate: true, teammateId: "m_answer" };
+  savePipelines(records);
+  await engineModule.drainStageActivations(h.ports);
+  await engineModule.drainStageActivations(h.ports);
+  expect(h.spawnInputs).toHaveLength(1);
+  expect(h.spawnInputs[0]!.promptOrigin).toMatchObject({
+    kind: "agent", role: "pipeline", teammate: true, teammateId: "m_answer",
+  });
+});
+
 test("retry recovers a zero-launch pending replacement after pause/resume with a stale activation (#2996)", async () => {
   const h = await reserveActivationOnly();
   const records = loadPipelines();

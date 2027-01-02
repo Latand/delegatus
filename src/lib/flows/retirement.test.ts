@@ -107,7 +107,7 @@ test("pipeline create, draft/add-stage/copy paths and legacy start/resume refuse
   for (const req of [
     { action: "update-draft", stages: lane.stages }, { action: "add-stage", stage: lane.stages[1] },
     ...["start", "resume", "advance", "retry-stage", "continue-review", "resolve-decision"].map(action => ({ action })),
-  ]) expect(await patchPipeline(lane.id, req as PatchPipelineRequest, ports)).toMatchObject(STAGE_RETIREMENT);
+  ]) expect(await patchPipeline(lane.id, req as PatchPipelineRequest, ports, { kind: "operator" })).toMatchObject(STAGE_RETIREMENT);
   const bindings = viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies, callerAttribution: () => ({ kind: "agent", conversationId: owner, role: "builder" }), attentionAuthority: () => ({ kind: "worker", conversationId: owner, role: "builder" }) } as never);
   await expect(bindings.create_pipeline({ clientRequestId: "legacy-create", task: "Historical work", repoDir: root, src: flow().implementerPath, stages: lane.stages }))
     .rejects.toMatchObject({ details: { code: "STAGE_KIND_RETIRED", status: 410 } });
@@ -125,7 +125,7 @@ test("a graph replaced with a retired definition during preparation is rechecked
   const held = new Promise<void>(resolve => { release = resolve; });
   const ports = { ...defaultPipelinePorts(), preflightRepo: () => ({ ok: true as const, repoDir: root, gitCommonDir: path.join(root, ".git"), worktreeParent: path.dirname(root) }),
     exec: async () => { started(); await held; return { code: 1, stdout: "", stderr: "no remote" }; } };
-  const pending = patchPipeline(live.id, { action: "update-draft", repoDir: root }, ports);
+  const pending = patchPipeline(live.id, { action: "update-draft", repoDir: root }, ports, { kind: "operator" });
   try {
     await entered;
     savePipelines([legacyLane()]); const before = rows();
@@ -195,14 +195,14 @@ test("set-delivery-remote refuses a legacy graph restored while its Git read is 
   try {
     const converted = await patchPipeline(lane.id, {
       action: "convert-legacy-review", clientRequestId: "race-convert", expectedRevision: pipelineRevision(lane),
-    } as never, ports);
+    } as never, ports, { kind: "operator" });
     if (!converted.pipeline) throw new Error(converted.error);
     const conversionRevision = pipelineRevision(converted.pipeline);
-    const adopting = patchPipeline(lane.id, { action: "set-delivery-remote" } as never, ports);
+    const adopting = patchPipeline(lane.id, { action: "set-delivery-remote" } as never, ports, { kind: "operator" });
     await gitStarted;
     const reverted = await patchPipeline(lane.id, {
       action: "revert-legacy-review", clientRequestId: "race-revert", stageId: "review", expectedRevision: conversionRevision,
-    } as never, ports);
+    } as never, ports, { kind: "operator" });
     expect(reverted.error).toBeUndefined();
     expect(reverted.pipeline?.stages.some(stage => stage.kind === "review-loop")).toBe(true);
     const retainedRows = rows();

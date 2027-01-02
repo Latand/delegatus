@@ -212,7 +212,7 @@ test.each([
   };
   savePipelines([persisted]);
   const override = await patchPipeline(h.lane.id, { action: "override-stage", stageId: "build",
-   ["prompt"]: "Use the current stage instruction to repair the refusal." }, h.ports);
+   ["prompt"]: "Use the current stage instruction to repair the refusal." }, h.ports, { kind: "operator" });
   expect(override.error).toBeUndefined();
   const socket=`/proc/${process.pid}/fd/${socketDirectory}/dead.sock`; process.env.LLV_RUNTIME_HOST_SOCKET=socket;
   server=serveRuntimeHost(socket,{handle:request=>host.handle(request)});await once(server,"listening");

@@ -58,7 +58,7 @@ test("draft edit recomputes warnings from the normalized replacement", async () 
   const created = await createPipelineFromRequest(request("codex"), ports(), { allowOperatorDraftWithoutLineage: true });
   const corrected = request("codex");
   corrected.stages[0]!.prompt = "Update workflow and its regression test.";
-  const edited = await patchPipeline(created.pipeline!.id, { action: "override-stage", stageId: "build", prompt: corrected.stages[0]!.prompt }, ports());
+  const edited = await patchPipeline(created.pipeline!.id, { action: "override-stage", stageId: "build", prompt: corrected.stages[0]!.prompt }, ports(), { kind: "operator" });
   expect(edited.error).toBeUndefined();
   expect(edited.briefWarnings).toBeUndefined();
   expect(edited.pipeline?.stages[0]?.effectiveRole.access).toBe("read-write");
