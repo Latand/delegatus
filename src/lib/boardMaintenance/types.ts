@@ -81,6 +81,8 @@ export interface MaintenanceRun {
   launchBody?: Record<string, unknown>;
   /** An undispatched claim keeps its identity across an update admission hold. */
   admissionDeferred?: boolean;
+  /** First unanswered spawn attempt. Only a confirmed dispatch starts cooldown. */
+  launchPendingSince?: number;
   launchedAt: string | null;
   state: MaintenanceRunState;
   endedAt: string | null;

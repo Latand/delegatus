@@ -10,6 +10,7 @@ import { AgentRegistry } from "@/lib/agent/registry";
 import { defaultSeatTickSources, type SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { productionBoardMaintenanceController, type BoardMaintenancePorts, type MaintenanceObservation } from "./run";
 import { saveRoleMapping } from "@/lib/roles/store";
+import { MAINTENANCE_LAUNCH_GRACE_MS } from "./types";
 import { claim, sandbox, input, PROJECT, NOW } from "./testFixture";
 import { maintenanceRuns, readMaintenanceProject, readMaintenanceRun, recordMaintenanceChange } from "./store";
 import type { TaskWorkEvidence } from "./evidence";
@@ -84,6 +85,46 @@ test("wakes off spends no maintenance slot, and resuming wakes launches once", a
   expect(readMaintenanceProject(PROJECT)).toBeNull(); expect(tasks()).toHaveLength(0);
   await h.controller.launchIfDue(input()); await h.controller.launchIfDue(input());
   expect(h.bodies).toHaveLength(1);
+});
+for (const outcome of ["expired", "expired while paused", "legacy pause", "retry", "receipt"] as const) test(`timed-out maintenance launch: ${outcome}`, async () => {
+  const attempts: unknown[] = [];
+  const h = harness(true, { launchTimeoutMs: 0, launch: async body => {
+    attempts.push(body.clientAttemptId);
+    if (attempts.length === 1) return new Promise<never>(() => {});
+    return { status: 202, body: { state: "starting" } };
+  } });
+  expect(await h.controller.launchIfDue(input())).toContain("launch pending");
+  const { runId } = h.run();
+  if (outcome === "retry") {
+    await h.controller.reconcile(PROJECT);
+    expect(attempts).toEqual([runId, runId]);
+    return;
+  }
+  if (outcome === "legacy pause") {
+    const { patchMaintenanceRun } = await import("./store");
+    patchMaintenanceRun(runId, { launchPendingSince: undefined });
+  }
+  const settings = h.sources.settings;
+  if (outcome !== "expired") h.sources.settings = project => ({ ...settings(project), enabled: false });
+  h.now(NOW + MAINTENANCE_LAUNCH_GRACE_MS);
+  if (outcome === "receipt") {
+    const createdAt = new Date(NOW).toISOString();
+    h.registry.spawnReceiptForClientAttempt = key => key === runId ? { createdAt } as never : null;
+    h.observe({ state: "ended", finalText: "Verdict: pass" });
+    await h.controller.reconcile(PROJECT);
+    expect(readMaintenanceRun(runId)).toMatchObject({ state: "succeeded", launchedAt: createdAt });
+  } else {
+    await h.controller.reconcile(PROJECT);
+    expect(readMaintenanceRun(runId)).toMatchObject({ state: "failed", failure: { kind: "launch-failed" }, launchedAt: null, endedAt: new Date(h.sources.now()).toISOString() });
+    expect(readMaintenanceProject(PROJECT)?.lastLaunchAt).toBeNull();
+    h.now(NOW + 3 * 3_600_000);
+    h.sources.settings = settings;
+    await h.controller.launchIfDue(input());
+    expect(h.run().runId).not.toBe(runId);
+    expect(attempts).toEqual([runId, h.run().runId]);
+    return;
+  }
+  expect(attempts).toEqual([runId]);
 });
 test("a recovered claim waits while wakes are off without dispatching or losing its key", async () => {
   const h = harness(); const run = claim();

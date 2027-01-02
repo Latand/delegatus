@@ -274,6 +274,7 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, swee
     if (!admitted()) refuse();
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const attemptedAt = ports.sources.now();
   const response = await Promise.race([
     (ports.launch ?? launchMaintenanceConversation)(run.launchBody!, authorize),
     new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ports.launchTimeoutMs ?? MAINTENANCE_LAUNCH_TIMEOUT_MS); }),
@@ -283,7 +284,10 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, swee
   }).finally(() => { if (timer) clearTimeout(timer); });
   // The spawn handler can translate authorization errors to HTTP failures.
   if (replaced) return "maintenance: viewer release replaced";
-  if (!response) return "maintenance: launch pending";
+  if (!response) {
+    if (run.launchPendingSince === undefined) patchMaintenanceRun(run.runId, { launchPendingSince: attemptedAt });
+    return "maintenance: launch pending";
+  }
   if (response.body.code === "AUTO_UPDATE_DRAIN") {
     patchMaintenanceRun(run.runId, { admissionDeferred: true });
     return "maintenance: held for the automatic update";
@@ -316,7 +320,17 @@ export async function reconcileBoardMaintenance(project: string, ports: BoardMai
     // The receipt can outlive a lost reply or an expired check. Observe that
     // launch even under a hold, before considering another reservation.
     const receipt = ports.sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId);
-    if (!receipt) return launchRun(run, ports, sweepIsCurrent);
+    if (!receipt) {
+      // Older pending rows have only the claim clock. Preserve an enabled
+      // successor's retry of a prepared payload that never reached spawn.
+      const now = ports.sources.now();
+      if (!run.admissionDeferred && now - (run.launchPendingSince ?? Date.parse(run.claimedAt)) >= MAINTENANCE_LAUNCH_GRACE_MS
+        && (run.launchPendingSince !== undefined || !effectiveSeatTickSettings(ports.sources.settings(project), now, SEAT_TICK_WAKE_INTERVAL_MS).enabled)) {
+        settle(run, { state: "failed", failure: { kind: "launch-failed", detail: "launch expired without a reservation" } }, ports);
+        return "maintenance: launch expired";
+      }
+      return launchRun(run, ports, sweepIsCurrent);
+    }
     run = patchMaintenanceRun(run.runId, { launchedAt: receipt.createdAt, admissionDeferred: false })!;
   }
   const observed = await (ports.observe ?? (r => observeMaintenanceRun(r, ports.sources)))(run);
