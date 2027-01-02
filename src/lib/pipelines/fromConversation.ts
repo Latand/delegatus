@@ -11,6 +11,8 @@ import { projectForCwd } from "@/lib/scanner/describe";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { assignmentHoldsIdentity } from "@/lib/tasks/membership";
 import { loadTasksByIds } from "@/lib/tasks/store";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
+import { admitTextAuthor } from "@/lib/runtime/messageOrigin";
 import { assertWorkspaceProject, requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -104,7 +106,8 @@ function boundSource(req: NextRequest, input: Pick<ConversationDraftRequest, "co
   }, { conversationId: conversation.id, path: generation?.path }));
   if (!holds) refuse("SOURCE_NOT_ON_TASK", "the task no longer holds this conversation");
   if (!generation?.path) refuse("SOURCE_TEXT_UNAVAILABLE", "source transcript is unavailable");
-  return { conversation, generation, task };
+  const memberId = turnWorkspacePrincipal(id => registry.conversation(id as ViewerConversationId), conversation.id)?.memberId;
+  return { conversation, generation, task, memberId };
 }
 
 function requestBudget(req: NextRequest) {
@@ -211,7 +214,7 @@ async function sourceCapture(req: NextRequest, input: Pick<ConversationDraftRequ
       const current = boundSource(req, input, ports);
       const stat = fs.fstatSync(pinned.descriptor);
       try {
-        if (current.conversation.id !== bound.conversation.id || current.generation.id !== bound.generation.id
+        if (current.memberId !== bound.memberId || current.conversation.id !== bound.conversation.id || current.generation.id !== bound.generation.id
           || current.generation.path !== bound.generation.path || current.generation.launchProfile.cwd !== originalCwd
           || !pinned.sameIdentity() || fs.realpathSync(bound.generation.path) !== canonicalPath
           || hash([stat.dev, stat.ino, stat.size, stat.mtimeMs]) !== hash(transcriptIdentity)
@@ -349,7 +352,10 @@ export async function createConversationDraft(req: NextRequest, input: Conversat
     }, { ...ports.pipeline, exec, preflightRepo: directory => preflightPipelineRepo(directory, {
       homeDir: os.homedir, stat: fs.statSync, access: fs.accessSync, exec,
     }) }, {
-      briefer: { kind: "operator" }, allowOperatorDraftWithoutLineage: true, queueWhenBusy: false, creationRequest,
+      briefer: { kind: "agent", conversationId: source.conversation.id },
+      workspaceMemberId: requestWorkspaceScope(req)?.memberId ?? source.memberId,
+      conversationAuthor: admitTextAuthor({ kind: "agent", conversationId: source.conversation.id }, source.memberId ?? null),
+      allowOperatorDraftWithoutLineage: true, queueWhenBusy: false, creationRequest,
       conversationSource: { conversationId: source.conversation.id, branch: source.branch, head: source.head, capturedAt },
       beforeConversationCreate: async () => { await source.recheck(); }, admitConversationCreate: source.assertCurrent,
       admitConversationReplay: admitReplay,

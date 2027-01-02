@@ -19,9 +19,10 @@ export const DELIVERY_PROGRESS_POLL_MS = 3_000;
  */
 
 const subscribers = new Map<string, Set<() => void>>();
-const observations = new Map<string, { record?: DeliveryProgressRecord; at: number }>();
+const observations = new Map<string, { record?: DeliveryProgressRecord; removable: boolean; at: number }>();
 const retired = new Set<string>();
 export interface DeliveryProgressReading {
+  removable: ReadonlySet<string>;
   records: ReadonlyMap<string, DeliveryProgressRecord>;
   /** When the records were read, so "next check in" is measured from a clock
       that moves with each read. Zero before the first read. */
@@ -50,16 +51,17 @@ async function poll(): Promise<void> {
       const query = batch.map((id) => `operationId=${encodeURIComponent(id)}`).join("&");
       const response = await fetch(`/api/runtime/delivery-progress?${query}&progressOnly=1`, { signal: controller.signal, cache: "no-store" });
       if (!response.ok) return;
-      const body = await response.json() as { records?: DeliveryProgressRecord[] };
+      const body = await response.json() as { records?: DeliveryProgressRecord[]; removable?: string[] };
       if (inFlight !== controller || controller.signal.aborted || !Array.isArray(body.records)) return;
       // Publish each answer immediately, even while another batch is pending.
       // Keep a parked reader's last successful observation until another poll can replace it.
       for (const id of retired) observations.delete(id);
       retired.clear();
       const returned = new Map(body.records.map(record => [record.operationId, record]));
+      const removable = new Set(body.removable);
       const at = Date.now();
       for (const id of batch) {
-        if (subscribers.has(id)) observations.set(id, { record: returned.get(id), at });
+        if (subscribers.has(id)) observations.set(id, { record: returned.get(id), removable: removable.has(id), at });
       }
       emit(batch);
     }));
@@ -106,7 +108,7 @@ function subscribeOperations(operationIds: readonly string[], listener: () => vo
   };
 }
 
-const EMPTY: DeliveryProgressReading = { records: new Map(), readAt: 0 };
+const EMPTY: DeliveryProgressReading = { records: new Map(), removable: new Set(), readAt: 0 };
 
 /** A batch that answered another operation leaves this snapshot and its read clock intact. */
 function selection(ids: string[]) {
@@ -119,6 +121,7 @@ function selection(ids: string[]) {
         const current = observations.get(id);
         if (!current) continue;
         readAt = Math.max(readAt, current.at);
+        if (previous.removable.has(id) !== current.removable) changed = true;
         if (current.record) {
           count++;
           if (previous.records.get(id) !== current.record) changed = true;
@@ -130,7 +133,7 @@ function selection(ids: string[]) {
         const record = observations.get(id)?.record;
         if (record) records.set(id, record);
       }
-      previous = { records, readAt };
+      previous = { records, readAt, removable: new Set(ids.filter(id => observations.get(id)?.removable)) };
       return previous;
     },
   };
@@ -161,7 +164,7 @@ export function resetDeliveryProgressPollerForTests(next: ReadonlyMap<string, De
   retired.clear();
   answered.clear();
   for (const id of new Set([...subscribers.keys(), ...next.keys()])) {
-    observations.set(id, { record: next.get(id), at: readAt });
+    observations.set(id, { record: next.get(id), removable: false, at: readAt });
     if (!subscribers.has(id)) retired.add(id);
   }
   emit(subscribers.keys());

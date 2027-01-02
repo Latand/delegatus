@@ -1,6 +1,6 @@
 import type { MessageAuthorClaim, PriorSubmission, TeamActor } from "./contract";
 import { recordMessageAuthor } from "./events";
-import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
+import { admitTextAuthor, storedTextAuthor, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { existingTeamStore } from "./store";
 import { conversationSubject, recordConversationEvent } from "./subjects";
 
@@ -21,15 +21,38 @@ export function admitConversationMember(actor: TeamActor, conversationId: string
   store.admitConversationMember(id, actor.memberId);
 }
 
+/** Older queues recorded only the teammate flag. The submission key is
+ * client-chosen, so a match in another conversation proves nothing. A failed
+ * read returns null. A successful miss leaves the identity absent. */
+export function recoverPersonOrigin(origin: MessageOrigin | undefined, conversationId: string, key?: string | null): MessageOrigin | null {
+  if (origin && (origin.kind !== "operator" || !origin.teammate || origin.teammateId)) return origin;
+  try {
+    const store = existingTeamStore();
+    const author = key && store?.messageAuthors([key]).get(key);
+    if (!author || author.conversationId !== conversationId) return storedTextAuthor(origin);
+    if (!store?.member(author.memberId)) return { kind: "operator", teammate: true };
+    return { ...origin, kind: "operator", teammate: true, teammateId: author.memberId };
+  } catch { return null; }
+}
+
+/** Only a live owner or the person behind this specific admission can
+ * withdraw a waiting message. Never use a client-supplied authorship claim. */
+export function canRemoveMessage(actor: TeamActor, origin?: MessageOrigin): boolean {
+  if (actor.kind === "operator") return !origin?.teammate;
+  if (actor.kind !== "member") return false;
+  const member = existingTeamStore()?.member(actor.memberId);
+  return member?.status === "active" && (member.role === "owner" || origin?.teammateId === member.id);
+}
+
 /** The origin of input typed in the app. A person who is not proven to be the
  * active owner is marked, so a queued message keeps that fact until it runs. */
 export function personMessageOrigin(actor: TeamActor): MessageOrigin {
-  if (actor.kind !== "member") return { kind: "operator" };
+  if (actor.kind !== "member") return admitTextAuthor({ kind: "operator" }, null);
   try {
     const member = existingTeamStore()?.member(actor.memberId);
-    if (member?.role === "owner" && member.status === "active") return { kind: "operator" };
+    if (member?.role === "owner" && member.status === "active") return admitTextAuthor({ kind: "operator" }, null);
   } catch { /* unread membership proves no owner */ }
-  return { kind: "operator", teammate: true };
+  return admitTextAuthor({ kind: "operator" }, actor.memberId);
 }
 
 /*

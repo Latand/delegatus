@@ -255,7 +255,7 @@ test.each(["pause", "owner epoch", "passed head"] as const)("takeover revalidate
       return f.h.ports.exec(...args);
     } });
     expect(await Promise.race([probing.then(() => true), settlement.then(() => false)])).toBe(true);
-    if (changed === "pause") expect((await rawPatchPipeline(id, { action: "pause" }, f.h.ports)).error).toBeUndefined();
+    if (changed === "pause") expect((await rawPatchPipeline(id, { action: "pause" }, f.h.ports, { kind: "operator" })).error).toBeUndefined();
     else await withPipelineMutation(async (lanes, persist) => {
       const current = lanes.find(item => item.id === (changed === "owner epoch" ? owner.id : id))!;
       if (changed === "owner epoch") { current.delivery!.epoch++; current.delivery!.operation!.epoch++; }

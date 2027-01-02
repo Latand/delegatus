@@ -9,18 +9,19 @@ import { agentRegistry, DeliveryReservationConflictError, type AgentRegistry, ty
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, refuseAnonymous, settleMessageAuthor, teamActor } from "@/lib/team";
-import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
+import { admitConversationMember, canRemoveMessage, personMessageOrigin, recoverPersonOrigin } from "@/lib/team/authorship";
 import type { TeamActor } from "@/lib/team/contract";
 import { limitedImageReach } from "@/lib/team/workspaceRoute";
 import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { structuredDeliveryHostForConversation } from "./structuredDeliveryController";
 import type { NativeQueueSnapshot } from "./nativeCodexQueue";
-import { handOffRequestText, type NativeQueueRecord } from "./nativeQueueContracts";
+import { handOffRequestText, heldByDelegatus, sameNativeQueueBinding, type NativeQueueRecord } from "./nativeQueueContracts";
 import { parseRuntimeCommand } from "./commands";
 import type { RuntimeOperationResult } from "./contracts";
 import { nativeQueueDeliveryKey } from "./deliveryDedup";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
 import { agentMessageOrigin } from "./agentMessageAuthor";
+import { settleNativeQueueEntry } from "./nativeQueueSettlement";
 import { admitAgentInput } from "./telegramAuthority";
 import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
@@ -65,6 +66,18 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   if (!dependencies.enabled()) return NextResponse.json({ error: "structured hosts are disabled" }, { status: 503 });
   const client = dependencies.client();
   if (!client?.nativeQueueRead) return NextResponse.json({ error: "native queue journal is unavailable" }, { status: 503 });
+  const lookup = (id: string) => (dependencies.registry ?? agentRegistry)().conversation(id as ViewerConversationId);
+  const canRemove = (actor: TeamActor, entry: NativeQueueRecord) => {
+    const origin = entry.versions.find(version => version.revision === entry.revision)?.origin;
+    if (origin?.kind === "operator" && origin.teammate && !origin.teammateId) {
+      const registry = (dependencies.registry ?? agentRegistry)();
+      const owner = registry.deliverySnapshotForOperation(entry.entryId).deliveryOperationOwners[entry.entryId];
+      const key = owner && !owner.directAdmission && entry.revision === 1
+        ? owner.clientMessageId : nativeQueueDeliveryKey(entry.entryId, entry.revision);
+      return canRemoveMessage(actor, recoverPersonOrigin(origin, entry.conversationId, key) ?? origin);
+    }
+    return canRemoveMessage(actor, origin);
+  };
   if (request.method === "GET") {
     const conversationId = request.nextUrl.searchParams.get("conversationId");
     if (!conversationId || !/^conversation_[a-zA-Z0-9_-]+$/.test(conversationId)) return NextResponse.json({ error: "conversationId is invalid" }, { status: 400 });
@@ -72,7 +85,8 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
       const [entries, native] = await Promise.all([
         client.nativeQueueRead(conversationId), dependencies.nativeSnapshot?.(conversationId) ?? null,
       ]);
-      return NextResponse.json({ entries, native });
+      const actor = teamActor(request);
+      return NextResponse.json({ entries: entries.map(entry => ({ ...entry, canRemoveHeld: canRemove(actor, entry) })), native });
     } catch {
       return NextResponse.json({ error: "native queue history is unavailable" }, { status: 503 });
     }
@@ -106,7 +120,12 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
       try { agentOrigin = agentMessageOrigin(agentRegistry().readOnlySnapshot(), person.conversationId); }
       catch { agentOrigin = { kind: "agent", role: "agent", conversationId: person.conversationId }; }
     }
-    body = { ...payload, origin: person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : agentOrigin };
+    if (person.kind === "agent") {
+      try { agentOrigin = admitAgentInput(lookup, agentOrigin, null); }
+      catch { return NextResponse.json({ error: "conversation authority could not be recorded" }, { status: 503 }); }
+    }
+    body = { ...payload, origin: person.kind === "agent" ? agentOrigin
+      : person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : agentOrigin };
     if (Array.isArray(payload.images) && payload.images.some((image) => image && typeof image === "object" && "base64" in image)) {
       const admitted = dependencies.admitImages(payload.images);
       if (admitted.error) return NextResponse.json({ error: admitted.error.error }, { status: admitted.error.status });
@@ -140,6 +159,38 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   }
   try { command = parseRuntimeCommand("native-queue", body); }
   catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "invalid native queue command" }, { status: 400 }); }
+  if (command.kind === "native-queue" && command.action === "delete") {
+    const { entryId, conversationId, expectedRevision, binding, idempotencyKey } = command;
+    try {
+      const entry = (await client.nativeQueueRead(conversationId)).find(row => row.entryId === entryId);
+      if (!entry || entry.conversationId !== conversationId || entry.revision !== expectedRevision || !sameNativeQueueBinding(entry.binding, binding)) {
+        return NextResponse.json({ error: "queue entry changed" }, { status: 409 });
+      }
+      if (!canRemove(person, entry)) {
+        return NextResponse.json({ error: "only the author or owner may remove this message" }, { status: 403 });
+      }
+      const removed = (row: NativeQueueRecord) => row.state === "refused" && row.reason === "delivery-discarded";
+      if (heldByDelegatus(entry) || removed(entry)) {
+        // This add has no Codex handle. Withdraw the original operation
+        // conditionally, then read back the outcome even after a lost reply.
+        if (!removed(entry)) {
+          if (!client.nativeQueueTransition) throw new Error("queue withdrawal unavailable");
+          try { await client.nativeQueueTransition(entry.entryId, { phase: "seat-withdrawal", reason: "delivery-discarded" }); }
+          catch { /* The add may already be dispatching. Only readback can decide. */ }
+          const after = (await client.nativeQueueRead(conversationId)).find(row => row.entryId === entryId);
+          if (!after || !removed(after)) return NextResponse.json({ error: "queue entry changed" }, { status: 409 });
+          dependencies.kick();
+        }
+        const progress = dependencies.progress === undefined ? ownedDeliveryProgressStore() : dependencies.progress;
+        await settleNativeQueueEntry((dependencies.registry ?? agentRegistry)(), {
+          conversationId, entryId: entry.entryId, state: "refused", reason: "delivery-discarded",
+        }, progress);
+        return NextResponse.json({ withdrawn: { conversationId, entryId, expectedRevision, idempotencyKey } });
+      }
+    } catch {
+      return NextResponse.json({ error: "queue withdrawal is unavailable", retryable: true }, { status: 503 });
+    }
+  }
   /* Stored refs are held to the project, as on a send. This conversation's own
      queue also vouches for the pictures it holds, whoever queued them and
      whether or not they were ever noted. */

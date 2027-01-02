@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
+import { setStructuredDeliveryKick } from "@/lib/runtime/structuredDeliverySignal";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { deputyMessageKey, type OrchestratorDeputy } from "./deputies";
 import { productionDeputyCommandPorts } from "./deputyCommandPorts";
@@ -128,6 +129,9 @@ for (const change of ["unchanged", "member-revoked", "owner-revoked", "project-r
       command: async (command: Parameters<RuntimeJournal["executeOperation"]>[0]) => { commands++; return journal.executeOperation(command); },
     } as unknown as RuntimeHostClient;
     clientSpy = spyOn(clientModule, "runtimeHostClient").mockReturnValue(client);
+    setStructuredDeliveryKick((_fresh, _conversationId, operationId) => {
+      if (operationId) expect(journal.operationResult(operationId)).toBeTruthy();
+    });
     const pending = productionDeputyCommandPorts({ registry }).deliver({ conversationId: fork.id, path: fork.generations.at(-1)!.path,
       clientMessageId: deputyMessageKey(begun.deputy.askId), text: "Workspace question", images: [], origin: { kind: "operator" } });
     delivery = pending;
@@ -141,7 +145,10 @@ for (const change of ["unchanged", "member-revoked", "owner-revoked", "project-r
     release.resolve();
     const result = await pending.then(value => ({ value }), error => ({ error }));
     expect(commands).toBe(change === "unchanged" ? 1 : 0);
-    if (change === "unchanged") expect(result).toMatchObject({ value: { ok: true } });
+    if (change === "unchanged") {
+      expect(result).toMatchObject({ value: { ok: true } });
+      expect(registry.pendingDeliveries(fork.id)[0]?.command.origin).toEqual({ kind: "operator", teammate: true, teammateId: actor.id });
+    }
     else {
       expect("error" in result ? String(result.error) : JSON.stringify(result.value))
         .toContain(change === "owner-revoked" ? "member authority is unavailable" : "workspace access denied");
@@ -149,6 +156,7 @@ for (const change of ["unchanged", "member-revoked", "owner-revoked", "project-r
     }
   } finally {
     release.resolve(); await Promise.allSettled(delivery ? [delivery] : []);
+    setStructuredDeliveryKick(null);
     clientSpy?.mockRestore(); clock.mockRestore(); journal.close(); registry.close();
     setAgentRegistryForTests(previousRegistry); resetTeamStoreForTests();
     process.env.LLV_STATE_DIR = previousState;

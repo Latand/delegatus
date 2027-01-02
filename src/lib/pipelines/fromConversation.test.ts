@@ -735,3 +735,35 @@ test("empty visible rows cannot make excerpt capture read more than four pages",
     expect(result.recent).toEqual([]);
   } finally { read.mockRestore(); fs.closeSync(pinned!.descriptor); }
 });
+
+test("a member's draft from a conversation is stored under that member", async () => {
+  const f = await fixture();
+  const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
+  const { mintSession, MEMBER_COOKIE } = await import("@/lib/team/sessions");
+  const { workspaceRoute } = await import("@/lib/team/workspaceRoute");
+  const { setAgentRegistryForTests } = await import("@/lib/agent/registry");
+  const project = projectForCwd(f.repo)!, at = "2026-01-01T00:00:00.000Z";
+  const input = await f.createInput();
+  resetTeamStoreForTests(); setAgentRegistryForTests(f.registry);
+  try {
+    const store = teamStore();
+    for (const role of ["member", "owner"] as const) store.insertMember({ id: "m_" + role, name: role, role, status: "active", color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: null });
+    store.insertWorkspace({ id: "w_queue", name: "Queue", nameKey: "queue", color: "teal", createdAt: at, updatedAt: at, createdBy: "m_owner" });
+    store.insertWorkspaceProject({ project, workspaceId: "w_queue", addedAt: at, addedBy: "m_owner" });
+    store.putWorkspaceMember("w_queue", "m_member", "member", "m_owner", at);
+    store.admitConversationMember(f.input.conversationId, "m_member");
+    const cookie = mintSession(store, "m_member", "claim", { surface: "desktop", browser: "chrome" }).value;
+    const request = new NextRequest("http://localhost/api/pipelines/from-conversation", { method: "POST", headers: { host: "localhost", origin: "http://localhost",
+      "content-type": "application/json", cookie: `${MEMBER_COOKIE}=${cookie}` }, body: JSON.stringify(input) });
+    const route = workspaceRoute("/api/pipelines/from-conversation", (async (req: NextRequest) => {
+      const result = await createConversationDraft(req, input, f.ports);
+      return Response.json({ error: result.error ?? null, status: result.status });
+    }) as never) as unknown as (r: unknown) => Promise<Response>;
+    const answer = await route(request);
+    expect(answer.status).toBe(200);
+    expect((await answer.json()).status).toBe(201);
+    const p = loadPipelines()[0]!;
+    expect(p.taskOrigin?.teammateId).toBe("m_member");
+    expect(p.stages[0]!.promptOrigin?.teammateId).toBe("m_member");
+  } finally { resetTeamStoreForTests(); setAgentRegistryForTests(null as never); }
+}, 60000);

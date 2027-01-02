@@ -119,6 +119,17 @@ test("only trusted seat admission can move role rules into a linked file", async
   }
 });
 
+for (const marker of [false, true]) test(`a workspace launch without a recorded order stays revocable (message fence ${marker})`, async () => {
+  const { spawnMessageOrigin } = await import("@/lib/runtime/structuredSpawn");
+  const clientAttemptId = marker ? "legacy_message_fence" : "member_workspace";
+  const result = await launch(undefined, { workspacePrincipal: { ...scope, ...(marker ? { fromMessage: true } : {}) } },
+    { clientAttemptId, role: "orchestrator", mandateOrigin: { kind: "operator" } });
+  expect(result.status, JSON.stringify(result.body)).toBe(202);
+  const receipt = registry.spawnReceiptForClientAttempt(clientAttemptId)!;
+  expect(receipt.mandateOrigin).toBeUndefined();
+  expect(spawnMessageOrigin(receipt)).toEqual({ kind: "operator", teammate: true, teammateId: member.id });
+});
+
 test("a caller's unbound decision launches unbound, whatever the parent's reach", async () => {
   const launched = await launch(fencedParent(), { workspacePrincipal: null });
   expect(launched).toMatchObject({ status: 202 });

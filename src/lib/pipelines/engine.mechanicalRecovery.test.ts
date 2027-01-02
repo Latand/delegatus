@@ -230,7 +230,7 @@ test.each(["automatic", "legacy-running", "retry-stage", "publish", "publish-hea
   const request = action === "retry-stage" ? { action: "retry-stage" as const }
     : { action: "publish" as const, ...(action.endsWith("head") ? { acceptedSha: parked.lastPassedCommit } : {}) };
   const automatic = action === "automatic" || action === "legacy-running";
-  if (!automatic) expect((await engineModule.patchPipeline(lane.id, request, h.ports)).error).toBeUndefined();
+  if (!automatic) expect((await engineModule.patchPipeline(lane.id, request, h.ports, { kind: "operator" })).error).toBeUndefined();
   if (action === "custody") expect(loadPipelines()[0]!.delivery!.operation).toMatchObject({
     id: oldOperation.id, state: "settled", result: { ok: false, outcome: "superseded" } });
   let reservation: string | undefined;

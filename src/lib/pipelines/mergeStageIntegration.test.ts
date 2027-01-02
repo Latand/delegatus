@@ -187,7 +187,7 @@ test("the lane's creator or seat may ask on the stage's behalf; another conversa
     await h.tick();
     expectNothingPublished(h);
     // A direct user action is the operator.
-    expect((await patchPipeline(h.lane.id, { action: "publish", acceptedSha: merged }, h.ports)).error).toBeUndefined();
+    expect((await patchPipeline(h.lane.id, { action: "publish", acceptedSha: merged }, h.ports, { kind: "operator" })).error).toBeUndefined();
     await h.tick();
     expect(h.remoteTip()).toBe(merged);
     expectStageStillRunning(h);

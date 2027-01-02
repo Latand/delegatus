@@ -41,6 +41,13 @@ export function spawnLineageSelectorForCaller(
 }
 
 export function isAgentInitiatedSpawn(req: Pick<NextRequest, "headers">): boolean {
+  const capability = req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER);
+  if (capability) {
+    // Internal reports use browser-shaped requests and the operator key.
+    // Every other capability must take the authenticated conversation path.
+    try { if (!matchesOperatorSpawnCapability(capability)) return true; }
+    catch { return true; }
+  }
   if (req.headers.get("sec-fetch-site") !== "same-origin") return true;
   const origin = req.headers.get("origin");
   const host = req.headers.get("host");

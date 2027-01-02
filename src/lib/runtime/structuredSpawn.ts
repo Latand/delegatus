@@ -52,6 +52,8 @@ import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import type { SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import { effectiveClaudePermissionMode, resolveAntigravityBinary, resolveCopilotBinary, type AgentEngine, type ResumeSpec } from "@/lib/agent/cli";
+import { delegatusMessageOrigin } from "./agentMessageAuthor";
+import { storedTextAuthor } from "./messageOrigin";
 import { isRegistryWriterBusyError, RegistryWriterBusyError, conversationIdsResolvingTo, identityMaterializationFence, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt, type StructuredSetupCleanupEvidence, type StructuredHostColumns, type StructuredHostClaimDecision } from "@/lib/agent/registry";
 import { sessionKey, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { forEachStartupBatch } from "./startupWork";
@@ -84,7 +86,6 @@ import { isRuntimeHostTransportFailure, withRuntimeRecoveryReads, RuntimeHostUna
 import { supervisedRuntimeHostUnavailableReason } from "./flags";
 import { StructuredHostAdoptionCleanupError, StructuredSessionMaterializationError, type EngineHost, type HostState, type SessionMaterializationEvidence } from "./engineHost";
 import type { MessageOrigin } from "./messageOrigin";
-import { agentMessageOrigin, delegatusMessageOrigin } from "./agentMessageAuthor";
 import { DELIVERY_REASON_LIMIT, isStructuredHostKind, runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeOperationResult, type RuntimeSession, type RuntimeSnapshot } from "./contracts";
 import { bindAntigravityHostPersistence, bindClaudeHostPersistence, bindCodexHostPersistence, bindCopilotHostPersistence, stopTerminalStructuredOrphan, structuredClaimRefusalDetail, type StructuredOrphanStopDependencies } from "./registry";
 import { AntigravityAcpHost, type AntigravityAcpHostOptions } from "./antigravityAcpHost";
@@ -1063,7 +1064,7 @@ export async function reconcileStructuredSpawnReplay(
         text: prompt,
         imageRefs,
         admissionGuard: projectStartCurrent ?? assertActive,
-        ...(readmittedOrigin ? { origin: readmittedOrigin } : {}),
+        origin: readmittedOrigin,
       }, {
         client: () => client,
         registry: () => registry,
@@ -2530,7 +2531,7 @@ async function recoverPendingStructuredSpawnPass(
         imageRefs,
         ...(typeof roleMemoryRevision === "string" ? { roleMemoryRevision } : {}),
         admissionGuard: projectStartCurrent ?? assertActive,
-        ...(origin ? { origin } : {}),
+        origin,
       }, {
         client: () => client,
         registry: () => registry,
@@ -2955,21 +2956,13 @@ async function defaultBindHost(
     : await bindClaudeHostPersistence(registry, key, host as ClaudeStreamBrokerHost, claimOwner, claimEpoch, releasedStatus);
 }
 
-/**
- * Authorship of a spawn's FIRST message (#1117), from the receipt's recorded
- * delegation depth: 0 is an operator/external root whose prompt the operator
- * typed; a deeper launch was delegated, so its mandate is inter-agent traffic
- * from the parent conversation (named by its role when the registry knows one).
- * Legacy receipts without a depth stay unattributed — the feed must not guess.
- */
-function spawnMessageOrigin(receipt: SpawnReceipt, registry: AgentRegistry): MessageOrigin | undefined {
-  const membership = registry.readOnlySnapshot().memberships[receipt.conversationId]
-    ?.find((entry) => entry.kind === "pipeline" || entry.kind === "flow");
-  if (membership) return delegatusMessageOrigin(membership.kind, receipt.explicitProject ?? receipt.launchProfile.project, receipt.cwd);
-  if (receipt.delegationDepth === 0) return { kind: "operator" };
-  if (receipt.delegationDepth === null || receipt.delegationDepth === undefined) return undefined;
-  return agentMessageOrigin(registry.readOnlySnapshot(), receipt.parentConversationId, receipt.parentConversationId
-    ? registry.conversation(receipt.parentConversationId)?.agentRole : null);
+/** First delivery and every readmission use the same receipt. */
+export function spawnMessageOrigin(receipt: SpawnReceipt, registry?: AgentRegistry): MessageOrigin {
+  const author = storedTextAuthor(receipt.promptOrigin ?? receipt.mandateOrigin, receipt.launchProfile.workspace?.memberId);
+  if (receipt.promptOrigin || receipt.mandateOrigin) return author;
+  const container = registry?.conversationMemberships(receipt.conversationId)
+    .find(row => row.kind === "pipeline" || row.kind === "flow");
+  return container ? { ...author, ...delegatusMessageOrigin(container.kind, receipt.explicitProject ?? receipt.launchProfile.project) } : author;
 }
 
 async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: string): Promise<void | "held"> {
@@ -2993,7 +2986,7 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
     text: input.prompt,
     imageRefs: input.imageRefs,
     ...(input.roleMemoryRevision ? { roleMemoryRevision: input.roleMemoryRevision } : {}),
-    ...(origin ? { origin } : {}),
+    origin,
   }, {
     client: () => input.client,
     registry: () => input.registry,
@@ -3594,7 +3587,7 @@ export async function recoverStagedStructuredLaunch(
         const result = await enqueueStructuredMessage({ path: receipt.artifactPath, conversationId: receipt.conversationId,
           clientMessageId: `spawn_${launchId}`, operationId: `spawn_message_${launchId}`, launchId, text: effect.prompt, imageRefs: images,
           ...(typeof roleMemoryRevision === "string" ? { roleMemoryRevision } : {}),
-          ...(origin ? { origin } : {}), admissionGuard: () => {
+          origin, admissionGuard: () => {
             options.assertActive?.();
             curatorAuthorize();
             if (!canPublishOrDispatch()) throw new Error("staged launch lost ownership before its first prompt");

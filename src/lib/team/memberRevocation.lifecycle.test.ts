@@ -5,17 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { defaultStartHost, spawnStructuredConversation, type SpawnedStructuredHost } from "@/lib/runtime/structuredSpawn";
+import { captureStructuredSetupCleanupTree, defaultStartHost, spawnStructuredConversation, type SpawnedStructuredHost } from "@/lib/runtime/structuredSpawn";
 import * as publicationSource from "@/lib/git/repositoryCommitIdentity";
 import { adoptClaudeRegistryHosts, adoptCodexRegistryHosts, flushStructuredHostPersistence } from "@/lib/runtime/registry";
 import { assertMemberLaunchAllowed } from "./memberLaunchAuthority";
 import { reconcileMemberRevocations } from "./memberRevocation";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture, structuredHostFixture } from "@/lib/agent/registryTestFixtures";
-import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity } from "@/lib/processIdentity";
+import { prepareTaskRows } from "@/lib/tasks/store";
+import { captureProcessIdentity, type ProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import * as runtimeClient from "@/lib/runtime/client";
 import { FakeEngineHost } from "@/lib/runtime/fixtures/fakeEngineHost";
+import { beforeStructuredSetupExec } from "@/lib/runtime/structuredSetupCustody";
 import { StructuredDeliveryQueue } from "@/lib/runtime/structuredDeliveryQueue";
 import { structuredHostKillRefFromRegistry, terminateStructuredHostTree } from "@/lib/runtime/structuredHostControl";
 import { runtimeJournalClient } from "@/lib/runtime/startupRecipient.fixture";
@@ -35,7 +37,7 @@ async function runFixtureCleanups(callbacks: FixtureCleanup[]): Promise<void> {
 }
 afterEach(async () => { await runFixtureCleanups(cleanups.splice(0)); });
 
-async function stopFixtureSetup(processes: readonly import("@/lib/processIdentity").ProcessIdentity[],
+async function stopFixtureSetup(processes: readonly ProcessIdentity[],
   engine: "claude" | "codex", conversationId: string | null): Promise<void> {
   const failures: unknown[] = [];
   for (const native of processes) {
@@ -49,18 +51,29 @@ async function stopFixtureSetup(processes: readonly import("@/lib/processIdentit
     } catch (error) { failures.push(error); }
   }
   if (failures.length) throw new AggregateError(failures, "fixture setup cleanup did not complete");
+  for (const identity of processes) expect(processIdentityStatus(identity)).toBe("dead");
 }
 
 /** Retain waiter and native identities before any fixture assertion can fail.
  * A successful checkpoint can delete setup custody, so retain its identities
  * locally too, until all fixture processes have confirmed termination. */
-function ownFixtureSetup(registry: AgentRegistry, launchId: string, engine: "claude" | "codex", conversationId: string | null) {
-  const processes: import("@/lib/processIdentity").ProcessIdentity[] = [];
+function ownFixtureSetup(registry: AgentRegistry, launch: string | ProcessIdentity, engine: "claude" | "codex", conversationId: string | null) {
+  const processes: ProcessIdentity[] = [];
   const capture = () => {
-    for (const native of registry.spawnReceipt(launchId)?.hostSetup?.processes ?? [])
+    // A setup crash creates its launch in the child. Even a missing reply
+    // leaves a receipt bound to that exact child in this fixture's registry.
+    const receipt = typeof launch === "string" ? registry.spawnReceipt(launch)
+      : Object.values(registry.readOnlySnapshot().receipts).find(row =>
+        row.admissionOwner && sameRecordedProcessIdentity(row.admissionOwner, launch));
+    const roots = receipt?.hostSetup?.processes ?? [];
+    const descendants = captureStructuredSetupCleanupTree(roots).cleanupSurvivors ?? [];
+    for (const native of [...roots, ...descendants])
       if (!processes.some(previous => sameRecordedProcessIdentity(previous, native))) processes.push(native);
+    return processes;
   };
-  const cleanup = async () => { capture(); await stopFixtureSetup(processes, engine, conversationId); };
+  const cleanup = async () => {
+    try { capture(); } finally { await stopFixtureSetup(processes, engine, conversationId); }
+  };
   cleanups.push(cleanup);
   return { capture, cleanup };
 }
@@ -71,6 +84,9 @@ async function fixture(killFailures = 0, engine: "claude" | "codex" = "claude") 
   cleanups.push(() => { resetTeamStoreForTests(); setAgentRegistryForTests(null); if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous; fs.rmSync(root, { recursive: true, force: true }); });
   process.env.LLV_STATE_DIR = root;
   resetTeamStoreForTests();
+  // Complete startup in the parent so the crash fixture can still require
+  // an empty diagnostic stream from its child.
+  prepareTaskRows(path.join(root, "tasks.json"));
   const store = teamStore();
   const device = { surface: "desktop" as const, browser: "chrome" as const };
   const owner = claimInstall(store, "Owner", device);
@@ -466,7 +482,6 @@ test("a host setup timeout retains admission until late cleanup confirms release
   const pendingHost = new Promise<SpawnedStructuredHost>(resolve => { finish = resolve; });
   const lateHost = new FakeEngineHost();
   let released = false;
-  lateHost.release = async () => { released = true; };
   cleanups.push(() => { finish(lateHost as unknown as SpawnedStructuredHost); });
   let ownerReleased!: () => void;
   const ownerRelease = new Promise<void>(resolve => { ownerReleased = resolve; });
@@ -478,7 +493,23 @@ test("a host setup timeout retains admission until late cleanup confirms release
   const opening = spawnStructuredConversation({ registry: f.registry, client: f.client, receipt: begun.receipt, engine: "claude", prompt: "",
     account: { engine: "claude", accountId: "subscription-a", kind: "legacy", home: f.root, transcriptRoot: f.root, env: { NODE_ENV: "test" } },
     spec: { engine: "claude", command: "claude", cwd: f.root, windowName: "late-setup", launchProfile: begun.receipt.launchProfile },
-  }, { durableSetupTimeoutMs: 100, startHost: () => { started(); return pendingHost; } });
+  }, { durableSetupTimeoutMs: 100, startHost: () => {
+    // The host has crossed exec but has not yet returned its identity.
+    // A fake host alone leaves setup in the pre-exec phase.
+    beforeStructuredSetupExec();
+    const native = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
+    const stop = async () => {
+      if (native.exitCode === null && native.signalCode === null) native.kill("SIGKILL");
+      await native.exited;
+    };
+    cleanups.push(stop);
+    const identity = captureProcessIdentity(native.pid);
+    const health = lateHost.health.bind(lateHost);
+    lateHost.health = async () => ({ ...await health(), pid: native.pid, processStartIdentity: identity.startIdentity });
+    lateHost.release = async () => { await stop(); released = true; };
+    started();
+    return pendingHost;
+  } });
   const failed = expect(opening).rejects.toThrow("durable host setup timed out");
   await entered;
   expect((await f.revoke()).status).toBe(202);
@@ -708,26 +739,30 @@ test("dead setup owner before exec converges after startup recovery", async () =
 
 
 
-test("dead setup owner after native exec is recovered by a fresh process before session staging", async () => {
-  const f = await fixture();
-  const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/memberRevocationChild.ts"), "setup-exec-crash", f.person.member.id], {
+async function crashAfterExec(f: Awaited<ReturnType<typeof fixture>>, mode: "setup-exec-crash" | "adoption-exec-crash",
+  engine: "claude" | "codex", beforeValidation?: (processes: ProcessIdentity[]) => void) {
+  const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/memberRevocationChild.ts"), mode, f.person.member.id, engine], {
     env: { ...process.env, LLV_STATE_DIR: f.root }, stdout: "pipe", stderr: "pipe",
   });
+  const custody = ownFixtureSetup(f.registry, mode === "setup-exec-crash" ? captureProcessIdentity(child.pid) : f.receipt.launchId,
+    engine, mode === "setup-exec-crash" ? null : f.receipt.conversationId);
   cleanups.push(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await child.exited; });
   const [exit, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  const processes = custody.capture();
+  beforeValidation?.(processes);
   expect({ exit, err: err.replace(/^.*signal-sandbox.*\n/gm, "") }).toEqual({ exit: 71, err: "" });
+  expect(processes.length).toBeGreaterThan(0);
+  return { out, processes };
+}
+
+test("dead setup owner after native exec is recovered by a fresh process before session staging", async () => {
+  const f = await fixture();
+  const { out, processes } = await crashAfterExec(f, "setup-exec-crash", "claude");
   const saved = JSON.parse(out) as import("@/lib/agent/registry").SpawnReceipt;
   expect(saved.key).toBeNull();
   expect(saved.hostSetup?.phase).toBe("executing");
   expect(saved.hostSetup?.processes.length).toBeGreaterThan(0);
   expect(processIdentityStatus(saved.admissionOwner!)).toBe("dead");
-  cleanups.push(async () => {
-    for (const identity of saved.hostSetup!.processes) {
-      if (processIdentityStatus(identity) === "alive") await terminateStructuredHostTree({ kind: "structured", ...identity,
-        startIdentity: identity.startIdentity!, bootEpoch: identity.bootEpoch ?? null, engine: "claude", sessionId: null,
-        conversationId: saved.conversationId, owned: false, seat: false, turnBusy: null, lastActiveAt: null });
-    }
-  });
   expect(saved.hostSetup!.processes.some(identity => processIdentityStatus(identity) === "alive")).toBe(true);
   await runChild(f, "revoke");
   for (let pass = 0; pass < 4 && f.store.memberRevocationPending(); pass++) {
@@ -736,6 +771,7 @@ test("dead setup owner after native exec is recovered by a fresh process before 
   }
   expect(f.registry.spawnReceipt(saved.launchId)?.admissionOwner).toBeNull();
   expect(saved.hostSetup!.processes.every(identity => processIdentityStatus(identity) === "dead")).toBe(true);
+  for (const identity of processes) expect(processIdentityStatus(identity)).toBe("dead");
   expect(f.store.memberRevocationPending()).toBe(false);
   expect(f.store.events({ actions: ["member.revoked"], limit: 1 })[0]?.detail).toMatchObject({ stoppedHosts: 2, pending: false });
   expect((await f.revoke()).status).toBe(200);
@@ -798,8 +834,7 @@ test.each((["before-release", "after-release", "restart-before-release"] as cons
   expect(f.store.events({ actions: ["member.revoked"], limit: 1 })[0]!.detail).toMatchObject({ stoppedHosts: 2, heldLaunches: 0, pending: false });
 });
 
-test.each((["claude", "codex"] as const).flatMap(engine => [false, true].map(nullRoot => ({ engine, nullRoot }))))(
-  "boot adoption retains the replacement through revoke and Viewer loss (%j)", async ({ engine, nullRoot }) => {
+async function crashDuringAdoption(engine: "claude" | "codex", nullRoot: boolean, beforeValidation?: (processes: ProcessIdentity[]) => void) {
   const f = await fixture(0, engine);
   f.child.kill("SIGTERM"); await f.child.exited;
   const entry = f.registry.hostEntry(f.key)!;
@@ -807,16 +842,15 @@ test.each((["claude", "codex"] as const).flatMap(engine => [false, true].map(nul
     structuredHost: { ...entry.structuredHost!, ...(nullRoot ? { process: null } : {}), writerClaimEpoch: 0 } });
   const old = f.registry.spawnReceipt(f.receipt.launchId)!;
   if (old.admissionOwner) f.registry.releaseStructuredSpawnAdmissionOwner(old.launchId, old.admissionOwner);
-  const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/memberRevocationChild.ts"), "adoption-exec-crash", f.person.member.id, engine], {
-    env: { ...process.env, LLV_STATE_DIR: f.root }, stdout: "pipe", stderr: "pipe",
-  });
-  cleanups.push(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await child.exited; });
-  const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  expect({ code, err: err.replace(/^.*signal-sandbox.*\n/gm, "") }).toEqual({ code: 71, err: "" });
-  const native = JSON.parse(out) as import("@/lib/processIdentity").ProcessIdentity;
-  cleanups.push(async () => { if (processIdentityStatus(native) === "alive") await terminateStructuredHostTree({ kind: "structured", ...native,
-    startIdentity: native.startIdentity!, bootEpoch: native.bootEpoch ?? null, engine, sessionId: null, conversationId: null,
-    owned: false, seat: false, turnBusy: null, lastActiveAt: null }); });
+  const { out, processes } = await crashAfterExec(f, "adoption-exec-crash", engine, beforeValidation);
+  const native = JSON.parse(out) as ProcessIdentity;
+  expect(processes.some(identity => sameRecordedProcessIdentity(identity, native))).toBe(true);
+  return { f, native, processes };
+}
+
+test.each((["claude", "codex"] as const).flatMap(engine => [false, true].map(nullRoot => ({ engine, nullRoot }))))(
+  "boot adoption retains the replacement through revoke and Viewer loss (%j)", async ({ engine, nullRoot }) => {
+  const { f, native, processes } = await crashDuringAdoption(engine, nullRoot);
   expect(processIdentityStatus(native)).toBe("alive");
   const custody = f.registry.spawnReceipt(f.receipt.launchId)!.hostSetup;
   expect(custody?.phase).toBe("executing");
@@ -831,6 +865,7 @@ test.each((["claude", "codex"] as const).flatMap(engine => [false, true].map(nul
   await runChild(f, "reconcile");
   await runChild(f, "reconcile");
   expect(processIdentityStatus(native)).toBe("dead");
+  for (const identity of processes) expect(processIdentityStatus(identity)).toBe("dead");
   expect((await f.revoke()).status).toBe(200);
   expect(f.store.memberRevocationPending()).toBe(false);
   expect(f.store.events({ actions: ["member.revoked"], limit: 1 })[0]!.detail).toMatchObject({ stoppedHosts: 1, pending: false });
@@ -1047,6 +1082,20 @@ test.each(["adoption.recovery-tree", "adoption.recovery-cleanup"])(
     expect(f.saved.hostSetup!.processes.some(native => processIdentityStatus(native) === "alive")).toBe(true);
 });
 
+
+for (const mode of ["setup", "claude", "codex"] as const) test(`fixture releases the ${mode} exec tree when child diagnostics fail`, async () => {
+  let recorded: ProcessIdentity[] = [];
+  const fail = (processes: ProcessIdentity[]) => {
+    recorded = processes.slice();
+    throw new Error("injected diagnostic failure");
+  };
+  const crash = mode === "setup" ? crashAfterExec(await fixture(), "setup-exec-crash", "claude", fail)
+    : crashDuringAdoption(mode, false, fail);
+  await expect(crash).rejects.toThrow("injected diagnostic failure");
+  expect(recorded.some(identity => processIdentityStatus(identity) === "alive")).toBe(true);
+  await runFixtureCleanups(cleanups.splice(0));
+  for (const identity of recorded) expect(processIdentityStatus(identity)).toBe("dead");
+});
 
 test.each(["claude", "codex"] as const)("fixture cleanup owns crashed setup before reply validation (%s)", async engine => {
   let saved!: import("@/lib/agent/registry").SpawnReceipt;

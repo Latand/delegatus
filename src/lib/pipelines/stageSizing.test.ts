@@ -16,7 +16,8 @@ fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true });
 fs.mkdirSync(process.env.HOME, { recursive: true });
 afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
-const { createPipelineFromRequest, defaultPipelinePorts, patchPipeline } = await import("./engine");
+const { createPipelineFromRequest, defaultPipelinePorts } = await import("./engine");
+const { patchPipeline } = await import("./operatorPatch.fixture");
 const { pipelineAcknowledgement } = await import("@/lib/mcp/compactAnswers");
 const { savePipelines } = await import("./store");
 const { ROLE_DEFAULTS } = await import("@/lib/roles/defaults");

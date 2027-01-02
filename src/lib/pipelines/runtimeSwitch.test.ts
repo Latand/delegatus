@@ -10,7 +10,8 @@ import { pathToFileURL } from "node:url";
 /* Isolated state only: this suite drives the production pipeline controller
    over a store of its own and must never read or write the operator's. */
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-severed-turn-resume-"));
-const { createPipelineFromRequest, tickPipelines, patchPipeline, reportStageCompletion } = await import("./engine");
+const { createPipelineFromRequest, tickPipelines, reportStageCompletion } = await import("./engine");
+const { patchPipeline } = await import("./operatorPatch.fixture");
 const { loadPipelines, savePipelines } = await import("./store");
 const { registerPipelineTick } = await import("./controllerSignal");
 type PipelinePorts = import("./engine").PipelinePorts;
@@ -2914,6 +2915,39 @@ async function inPlaceHarness() {
     answer: (value: typeof answer) => { answer = value; }, cutState: (value: typeof cutState) => { cutState = value; }, refuse: (value: string | null) => { refuse = value; } };
 }
 
+test("production Turbo records an operator tier switch on the running attempt", async () => {
+  const h = await inPlaceHarness();
+  const { productionPorts } = await import("@/lib/monitor/turboRuntime");
+  const ports = spyOn(await import("./engine"), "defaultPipelinePorts").mockReturnValue(h.ports);
+  try {
+    const result = await productionPorts().stageTier({ pipelineId: h.lane.id, stageId: "plan", attempt: 1,
+      definitionTier: null, switchOpen: false, conversationId: STAGE_CONVERSATION }, "ultrafast", "boundary", "turbo:" + h.ports.now());
+    expect(result).toEqual({ ok: true });
+    await tickPipelines([], h.ports);
+    expect(h.tierCalls).toHaveLength(1);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toMatchObject([{ n: 1, runtimeSwitches: [
+      { actor: { kind: "operator" }, inPlace: true, to: { serviceTier: "ultrafast" } },
+    ] }]);
+  } finally { ports.mockRestore(); }
+});
+
+test("production account move records an immediate operator switch on the running attempt", async () => {
+  const h = switchHarness();
+  const lane = await runningStage(h);
+  const { productionPorts } = await import("@/lib/accounts/claudeAccountDecisionForms");
+  const ports = spyOn(await import("./engine"), "defaultPipelinePorts").mockReturnValue(h.ports);
+  try {
+    const at = h.ports.now();
+    const result = await productionPorts.moveStage({ version: 1, key: "move", accountId: "default", problem: "limit",
+      resetsAt: null, requestedAt: at, updatedAt: at, state: "open",
+      work: { kind: "stage", pipelineId: lane.id, stageId: "plan", attempt: 1, project: lane.project, title: lane.task } }, "account-b");
+    expect(result.ok).toBe(true);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toMatchObject([{ n: 1, runtimeSwitches: [
+      { actor: { kind: "operator" }, phase: "requested", to: { accountId: "account-b" } },
+    ] }]);
+  } finally { ports.mockRestore(); }
+});
+
 test("in-place: a persisted cut intent recovers the interrupted turn before issuing another native switch", async () => {
   const h = await inPlaceHarness();
   await h.request();
@@ -3416,4 +3450,257 @@ test("in-place applies only to a tier-only change; a model change still forks", 
   expect(fork.runtimeSwitch?.inPlace).toBeUndefined();
   const other = await inPlaceHarness();
   expect((await other.request({ model: "gpt-6-astra", applyNowCut: "none" })).status).toBe(400);
+});
+
+// Exercise the public controls with real sessions, grants and workspace checks.
+// Keep the controller asleep and substitute only its runtime and checkout ports.
+const controls = {
+  pause: { action: "pause" },
+  stop: { action: "pause", stopNow: true },
+  resume: { action: "resume" },
+  model: { action: "override-stage", stageId: "plan", model: "opus" },
+  switch: { action: "override-stage", stageId: "plan", model: "opus", applyNow: true },
+  append: { action: "override-stage", stageId: "plan", prompt: "Plan\nCheck output" },
+  replace: { action: "override-stage", stageId: "plan", prompt: "Check output" },
+  retry: { action: "retry-stage", expectedStageId: "plan", expectedAttempt: 1 },
+  add: { action: "add-stage", stage: { id: "extra", kind: "run", role: { roleId: "architect" }, prompt: "Check output", next: null } },
+  close: { action: "close" },
+  parked: { action: "retry-stage", expectedStageId: "plan", expectedAttempt: 1 },
+} as const;
+
+function parkForRetry(lane: import("./types").Pipeline, ports: PipelinePorts) {
+  lane.state = "needs_decision";
+  const attempt = lane.runs[0]!.attempts[0]!;
+  attempt.state = "needs_decision";
+  attempt.completedAt = ports.now();
+  attempt.verdict = { status: "needs_decision", findings: [] };
+  ports.conversationAgentActive = async () => false;
+  ports.spawnReceipt = id => id === attempt.launchId ? { state: "completed", launchId: id,
+    conversationId: STAGE_CONVERSATION, sessionId: "session-1", transcript: STAGE_TRANSCRIPT, paneId: null, accountId: "default" } : null;
+}
+
+function useControlPorts(engine: typeof import("./engine"), ports: PipelinePorts) {
+  const patch = engine.patchPipeline;
+  return spyOn(engine, "patchPipeline").mockImplementation((id, request, _, ...rest) =>
+    patch(id, request, ports, ...rest));
+}
+
+async function controlService(agent: boolean) {
+  const { productionDomainDependencies, viewerMcpBindings, viewerMcpToolPolicy } = await import("@/lib/mcp/bindings");
+  const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
+  const { withWorkspaceMcpFence } = await import("@/lib/mcp/workspaceFence");
+  const engine = await import("./engine");
+  const conversationId = "conversation_creator";
+  const domain: typeof productionDomainDependencies = {
+    ...productionDomainDependencies,
+    patchPipeline: engine.patchPipeline,
+    ...(agent && {
+      attentionAuthority: () => ({ kind: "worker" as const, conversationId, role: "builder" }),
+      callerAttribution: () => ({ kind: "agent" as const, conversationId, role: "builder" }),
+      workspaceProject: () => "viewer",
+      workspaceConversation: id => id === conversationId ? {
+        id, projectOwnership: { project: "viewer" }, generations: [],
+      } as unknown as import("@/lib/agent/registry").RegistryConversation : null,
+    }),
+  };
+  return withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, domain),
+    new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domain)), domain);
+}
+
+function actionCaller(store: import("@/lib/team/store").TeamStore, memberId: string, createdAt: number) {
+  const records = store.oauth();
+  const clientId = "controls", resource = "fixture", grantId = "grant-" + memberId;
+  const tokenHash = createHash("sha256").update(grantId).digest("hex");
+  const fields = { memberId, clientId, resource, scope: "delegatus.read delegatus.act", createdAt, expiresAt: createdAt + 60000 };
+  records.insertCode({ ...fields, codeHash: memberId, redirectUri: resource, codeChallenge: memberId, consumedAt: null, grantId: null });
+  expect(records.exchangeCode(memberId, createdAt, () => ({
+    grant: { ...fields, id: grantId, clientKind: "dcr", clientName: clientId, lastUsedAt: createdAt, revokedAt: null, revokedReason: null },
+    tokens: [{ tokenHash, grantId, kind: "access", createdAt, expiresAt: fields.expiresAt, rotatedAt: null, revokedAt: null }],
+  })).outcome).toBe("issued");
+  return { memberId, grantId, action: { tokenHash, clientId, resource } };
+}
+
+for (const channel of ["HTTP", "MCP agent", "MCP action"] as const) {
+  for (const access of ["owner", "member", "excluded"] as const) {
+    test(`running controls through ${channel} as ${access}`, async () => {
+      const { NextRequest } = await import("next/server");
+      const { PATCH } = await import("@/app/api/pipelines/[id]/route");
+      const { MEMBER_COOKIE, mintSession } = await import("@/lib/team/sessions");
+      const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
+      const { ACTIONS, callAction } = await import("@/lib/mcp/observer/actions");
+      const { setOAuthClockForTests } = await import("@/lib/oauth/server");
+      const engine = await import("./engine");
+      const previous = process.env.LLV_STATE_DIR!;
+      process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(previous, "controls-"));
+      resetTeamStoreForTests();
+      const h = switchHarness();
+      const stops = spyOn(h.ports, "stopStageAgent");
+      const writer = useControlPorts(engine, h.ports);
+      try {
+        const lane = await runningStage(h);
+        const store = teamStore(), at = h.ports.now();
+        const memberId = access === "owner" ? "m_owner" : "m_member";
+        for (const role of ["member", "owner"] as const) store.insertMember({ id: "m_" + role, name: role,
+          role, status: "active", color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: null });
+        store.insertWorkspace({ id: "w_controls", name: "Controls", nameKey: "controls", color: "teal", createdAt: at, updatedAt: at, createdBy: "m_owner" });
+        store.insertWorkspaceProject({ project: lane.project, workspaceId: "w_controls", addedAt: at, addedBy: "m_owner" });
+        store.putWorkspaceMember("w_controls", "m_member", "member", "m_owner", at);
+        store.admitConversationMember("conversation_creator", memberId);
+        setOAuthClockForTests(h.wallClock);
+        const session = mintSession(store, memberId, "claim", { surface: "desktop", browser: "chrome" });
+        const caller = actionCaller(store, memberId, h.wallClock());
+        const service = await controlService(channel === "MCP agent");
+        if (access === "excluded") store.removeWorkspaceMember("w_controls", memberId);
+        for (const [label, body] of Object.entries(controls)) {
+          const args = { ...body, clientRequestId: "control-" + label, pipelineId: lane.id };
+          const external = ACTIONS.pipeline_action.input.safeParse(args);
+          if (channel === "MCP action") {
+            const supported = !["stop", "model", "switch", "append", "replace", "add"].includes(label);
+            expect(external.success, label).toBe(supported);
+            if (!supported) continue;
+          }
+          // Each command sees the same running attempt, including the refusal cases.
+          const seed = structuredClone(lane);
+          h.ports.conversationAgentActive = async () => true;
+          h.ports.spawnReceipt = () => null;
+          if (label === "resume") { seed.state = "paused"; seed.pausedState = "running"; }
+          if (label === "parked") parkForRetry(seed, h.ports);
+          savePipelines([seed]);
+          const before = structuredClone(loadPipelines()[0]!);
+          stops.mockClear();
+          const invoke = async () => {
+            if (channel === "HTTP") {
+              const { viewerControlOrigin } = await import("@/lib/mcp/controlEndpoint");
+              const url = new URL("/api/pipelines/" + lane.id, viewerControlOrigin({ LLV_VIEWER_PORT: "1" }));
+              const request = new NextRequest(url, {
+                method: "PATCH", body: JSON.stringify(body),
+                headers: { host: url.host, "content-type": "application/json", cookie: MEMBER_COOKIE + "=" + session.value },
+              });
+              const response = await PATCH(request, { params: Promise.resolve({ id: lane.id }) });
+              return { ...await response.json(), ok: response.ok, status: response.status };
+            }
+            if (channel === "MCP agent") return service.callTool("pipeline_action", args);
+            return callAction("pipeline_action", ACTIONS.pipeline_action.input.parse(args), caller, store, service, new AbortController().signal);
+          };
+          const reply = await invoke() as { ok: boolean; code?: string; status?: number; error?: string };
+          const after = loadPipelines()[0]!, attempt = after.runs[0]!.attempts[0]!;
+          const check = (value: unknown) => expect(value, [label, reply.error ?? "accepted"].join(" "));
+          check(h.spawnCount()).toBe(1);
+          if (access === "excluded" || label === "retry") {
+            check(reply.ok).toBe(false);
+            if (access === "excluded") check(reply.code).toBe("workspace_forbidden");
+            else check(reply.error).toContain("not confirmed stalled");
+            if (channel === "HTTP") check(reply.status).toBe(access === "excluded" ? 403 : 409);
+            check(after).toEqual(before);
+            check(stops).toHaveBeenCalledTimes(0);
+            continue;
+          }
+          check(reply.ok).toBe(true);
+          if (channel === "HTTP") check(reply.status).toBe(200);
+          check(after.state).toBe(body.action === "pause" ? "paused" : label === "close" ? "closed" : "running");
+          check(stops).toHaveBeenCalledTimes(label === "stop" ? 1 : 0);
+          const actor = channel === "MCP agent" ? "agent" : "operator";
+          if (body.action === "pause") {
+            check(after.pause?.actor?.kind).toBe(actor);
+            check(Boolean(attempt.suspension?.stoppedAt)).toBe(label === "stop");
+          }
+          if (body.action === "add-stage" || "prompt" in body) {
+            const target = after.stages[body.action === "add-stage" ? 1 : 0]!;
+            check(target.prompt).toBe(body.action === "add-stage" ? body.stage.prompt : body.prompt);
+            check(attempt.definition?.prompt).toBe("Plan");
+            check(target.promptOrigin?.kind).toBe(actor);
+            check(target.promptOrigin?.teammateId).toBe(access === "member" ? memberId : undefined);
+          }
+          if (body.action === "override-stage") {
+            check(attempt.effectiveRole.model).toBe("fable");
+            check(after.runs[0]!.attempts).toHaveLength(1);
+            check(attempt.runtimeSwitches ?? []).toHaveLength(label === "switch" ? 1 : 0);
+            if (label === "switch") check(attempt.runtimeSwitches).toMatchObject([{ actor: { kind: actor }, phase: "requested", to: { model: "opus" } }]);
+            else {
+              check(after.graphEdits?.at(-1)).toMatchObject({ actor: { kind: actor }, appliesFromAttempt: 2 });
+              if ("model" in body) check(after.stages[0]!.effectiveRole.model).toBe("opus");
+            }
+          }
+          if (label === "parked") check(after.cursor?.state).toBe("pending");
+          if (label === "resume") check(after.pause).toBeUndefined();
+          if (label === "close") check(after.cursor).toBeNull();
+        }
+      } finally {
+        writer.mockRestore();
+        stops.mockRestore();
+        setOAuthClockForTests(null);
+        resetTeamStoreForTests();
+        process.env.LLV_STATE_DIR = previous;
+      }
+    }, 60000);
+  }
+}
+
+test("background controls close a running stage after activation and during health cleanup", async () => {
+  const engine = await import("./engine");
+  const h = switchHarness();
+  const lane = await runningStage(h);
+  const { triageStuckLanes } = await import("@/lib/boardMaintenance/triage");
+  const triage = await triageStuckLanes(lane.project, {
+    sources: { now: h.wallClock, pipelines: () => [lane], tasks: () => [], liveness: async () => [] },
+    save: () => {},
+  });
+  expect(triage.closed).toEqual([]);
+  expect(loadPipelines()[0]!.state).toBe("running");
+  lane.activationCloseRequested = true;
+  savePipelines([lane]);
+  await engine.drainStageActivations(h.ports);
+  await engine.drainStageActivations(h.ports);
+  expect(loadPipelines()[0]).toMatchObject({ state: "closed", cursor: null });
+  expect(h.spawnCount()).toBe(1);
+
+  const health = switchHarness();
+  const probe = await runningStage(health);
+  const writer = useControlPorts(engine, health.ports);
+  try {
+    const { productionHealthCheckPorts } = await import("@/lib/onboarding/healthCheck");
+    const ports = await productionHealthCheckPorts();
+    const problems = await ports.cleanup({ pipelineId: probe.id, seatConversationId: null, stateDir: "check", project: null, repoDir: null });
+    expect(problems).toEqual([]);
+    expect(loadPipelines()[0]).toMatchObject({ state: "closed", cursor: null, closeTeardown: { acknowledgeHosts: true } });
+    expect(health.spawnCount()).toBe(1);
+  } finally { writer.mockRestore(); }
+});
+
+test("background controls pin the account and retry a parked stage once", async () => {
+  const h = switchHarness();
+  const lane = await runningStage(h);
+  parkForRetry(lane, h.ports);
+  savePipelines([lane]);
+  const { productionPorts } = await import("@/lib/accounts/claudeAccountDecisionForms");
+  const engine = await import("./engine");
+  const writer = useControlPorts(engine, h.ports);
+  try {
+    const at = h.ports.now();
+    const result = await productionPorts.moveStage({ version: 1, key: "parked", accountId: "default", problem: "limit",
+      resetsAt: null, requestedAt: at, updatedAt: at, state: "open",
+      work: { kind: "stage", pipelineId: lane.id, stageId: "plan", attempt: 1, project: lane.project, title: lane.task } }, "account-b");
+    expect(result.ok, result.detail).toBe(true);
+    expect(loadPipelines()[0]).toMatchObject({ state: "running", stages: [{ account: "account-b" }], cursor: { state: "pending" } });
+    expect(writer.mock.calls.map(call => call[1].action)).toEqual(["override-stage", "override-stage", "retry-stage"]);
+    expect(h.spawnCount()).toBe(1);
+  } finally { writer.mockRestore(); }
+});
+
+test("background controls restore only the matching Turbo stage definition", async () => {
+  const h = await inPlaceHarness();
+  const { productionPorts } = await import("@/lib/monitor/turboRuntime");
+  const ports = spyOn(await import("./engine"), "defaultPipelinePorts").mockReturnValue(h.ports);
+  try {
+    const stage = { pipelineId: h.lane.id, stageId: "plan", attempt: 1 };
+    const episode = "turbo:" + h.ports.now();
+    const turbo = productionPorts();
+    await turbo.restoreStageDefinition(stage, "ultrafast", "ultrafast", episode);
+    expect(loadPipelines()[0]!.graphEdits ?? []).toHaveLength(0);
+    await turbo.restoreStageDefinition(stage, "ultrafast", null, episode);
+    expect(loadPipelines()[0]!.stages[0]!.serviceTier).toBe("ultrafast");
+    await turbo.restoreStageDefinition(stage, null, "ultrafast", episode);
+    expect(loadPipelines()[0]!.stages[0]!.serviceTier).toBeNull();
+    expect(h.tierCalls).toHaveLength(0);
+  } finally { ports.mockRestore(); }
 });

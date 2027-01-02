@@ -11,13 +11,13 @@ import { forkClaudeHistory, HistorySecurityError } from "@/lib/accounts/migratio
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
-import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
+import { storedTextAuthor } from "@/lib/runtime/messageOrigin";
 import { commitTaskMembership } from "@/lib/tasks/membership";
 import { loadTasksForList } from "@/lib/tasks/store";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 
-import { deputyDeliveryOrigin, type DeputyCommandPorts } from "./deputyCommand";
+import type { DeputyCommandPorts } from "./deputyCommand";
 import type { OrchestratorDeputy } from "./deputies";
 import { deputyAnswered, deputyTerminalAnswer, readDeputyOwnLines, startDeputySweep } from "./deputySweep";
 import { readDeputySeatBusy } from "./deputySeatBusy";
@@ -105,13 +105,16 @@ export function productionDeputyCommandPorts(dependencies: { registry?: AgentReg
         .map((task) => ({ id: task.id, title: task.text.split(/\r?\n/, 1)[0] ?? "", status: task.status }));
       return { openLanes, recentTasks };
     },
-    deliver: async ({ conversationId, path: artifactPath, clientMessageId, text, images, origin }) => {
+    deliver: async ({ conversationId, path: artifactPath, clientMessageId, text, images }) => {
       const authorityGuard = () => {
         if (!productionDeputyPrincipal(conversationId)) throw new Error("the parallel question is no longer authorized by its seat");
         const deputy = readDeputies().find(row => row.deputyConversationId === conversationId);
-        if (deputy?.ask.memberId) requireMemberWorkspacePrincipal(deputy.ask.memberId, deputy.project);
-        if (deputy?.workspace && !workspacePrincipalAllows(deputy.workspace, deputy.project)) throw new Error("workspace access denied");
+        if (!deputy) throw new Error("parallel question is unavailable");
+        if (deputy.ask.memberId) requireMemberWorkspacePrincipal(deputy.ask.memberId, deputy.project);
+        if (deputy.workspace && !workspacePrincipalAllows(deputy.workspace, deputy.project)) throw new Error("workspace access denied");
+        return storedTextAuthor(deputy.ask.author, deputy.ask.memberId ?? deputy.workspace?.memberId);
       };
+      const origin = authorityGuard();
       const result = await enqueueStructuredMessage({
         path: artifactPath,
         conversationId,
@@ -119,9 +122,7 @@ export function productionDeputyCommandPorts(dependencies: { registry?: AgentReg
         text,
         images,
         admissionGuard: authorityGuard, recoveryAuthorityGuard: authorityGuard,
-        origin: origin.kind === "agent"
-          ? agentMessageOrigin(registry.readOnlySnapshot(), origin.conversationId, origin.role)
-          : deputyDeliveryOrigin(origin),
+        origin,
       });
       if (!result) return { ok: false, error: "structured delivery is unavailable" };
       if (result.ok) return { ok: true, outcome: result.outcome, operationId: result.operationId };

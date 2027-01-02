@@ -165,11 +165,7 @@ async function workspacePATCH(
     }
     const actor = body.action === "set-merge-hold" || body.action === "retry-merge"
       ? admission.actor.kind === "agent" || directOperatorActivityAuthority(req).ok ? admission.actor : null
-      : body.action === "skip-stage" ? skipActor
-      : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
-      || body.action === "publish"
-      ? admission.actor
-      : undefined;
+      : body.action === "skip-stage" ? skipActor : admission.actor;
     const callerProven = pipelineCallerProven(req);
     const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined, callerProven);
     if (!result.pipeline) return NextResponse.json({
@@ -220,7 +216,7 @@ async function workspaceDELETE(
   if ("refusal" in admission) return admission.refusal;
   const { id } = await ctx.params;
   try {
-    const result = await patchPipeline(id, { action: "delete" });
+    const result = await patchPipeline(id, { action: "delete" }, undefined, admission.actor);
     if (!result.pipeline) return NextResponse.json({ error: result.error ?? "could not delete pipeline" }, { status: result.status ?? 400 });
     return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(withBoardPublication(result.pipeline)) });
   } catch (error) {

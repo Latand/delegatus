@@ -85,6 +85,11 @@ test("a teammate's message Delegatus holds is not described as waiting for Codex
   expect(view({ entries: [base], native: { threadId: "thread-1", items: [], stale: false } }).notice).toEqual({ code: "pending", count: 1 });
 });
 
+test("a peer may not remove an entry Codex already holds", () => {
+  const projected = view({ entries: [entry({ entryId: "a", canRemoveHeld: false })] });
+  expect(projected.rows[0]!.actions).not.toContain("delete");
+});
+
 test("a dispatched entry can no longer be changed by anything", () => {
   const projected = view({
     entries: [entry({ entryId: "a", dispatchedRevision: 1, dispatchedTurnId: "turn-1", state: "dispatching" })],
@@ -263,4 +268,15 @@ test("the profile names what the thread was OBSERVED on, and the request as a re
     { requestedRuntime: { model: "gpt-6-astra", effort: "low" } },
     { model: null, effort: null },
   )).toEqual({ observed: null, requested: "gpt-6-astra · low" });
+});
+
+test.each(["message-author-access-lost", "message-author-not-found"])("a held entry permits authorized removal and a refusal shows %s", reason => {
+  const base = entry({ entryId: "held", nativeSubmissionId: null, state: "admitted", mutationOperationId: "held", canRemoveHeld: true });
+  const held = { ...base, versions: [{ ...base.versions[0]!, origin: { kind: "operator" as const, teammate: true as const } }] };
+  const lost = entry({ entryId: "lost", state: "refused", nativeSubmissionId: null, reason });
+  expect(view({ entries: [held, lost] }).rows).toMatchObject([
+    { actions: ["delete"], blocked: { code: "held" } },
+    { actions: [], blocked: { code: "refused", detail: lost.reason } },
+  ]);
+  expect(view({ entries: [held], inFlight: new Set(["held"]) }).rows[0]!.actions).toEqual([]);
 });

@@ -249,12 +249,18 @@ test.each(["delivery", "transcript", "host", "gone", "activity", "owner"])("retr
 test("fresh producer round limit is retained by the real store across a controller process restart", async () => {
   const f = await refusedFixture();
   try {
+    const original = current(), producer = original.runs[0]!.attempts[0]!;
+    producer.input = "Use the supplied format";
+    producer.inputOrigin = { kind: "operator", teammate: true, teammateId: "m_answer" };
+    savePipelines([original]);
     // Spend both rounds through the real transition, each with a new passed
     // producer whose head is still refused by the same repository hook.
     for (let round = 1; round <= 2; round++) {
       await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
       expect(current().runs[0]!.attempts.at(-1)!.publicationRepairFrom?.round).toBe(round);
       expect(current().publicationProducerRepairs).toBe(round);
+      expect(current().runs[0]!.attempts.at(-1)!.inputOrigin).toEqual(producer.inputOrigin);
+      expect(f.h.spawnInputs.at(-1)!.promptOrigin).toMatchObject({ kind: "agent", role: "pipeline", teammateId: "m_answer" });
       await f.commit(`still broken round ${round}`); await f.finish(round + 1);
       expect(current().state).toBe("needs_decision");
     }

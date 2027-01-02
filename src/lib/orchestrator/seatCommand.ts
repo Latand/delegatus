@@ -1,6 +1,8 @@
+import { personMessageOrigin } from "@/lib/team/authorship";
+import { admitTextAuthor, storedTextAuthor, withContributors, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { ensureLegatusProject, legatusSeatForProject, localLegatusProject } from "./legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { conversationWorkspaceReach, memberWorkspacePrincipal, type WorkspacePrincipal, type WorkspaceReach } from "@/lib/team/workspacePrincipal";
+import { conversationWorkspaceReach, memberWorkspacePrincipal, workspacePrincipalAllows, type WorkspacePrincipal, type WorkspaceReach } from "@/lib/team/workspacePrincipal";
 import { teamActor } from "@/lib/team/actor";
 import type { TeamActor } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
@@ -155,18 +157,35 @@ function seatWorkspace(project: string, admission: SeatLaunchAdmission | undefin
     const found = conversationWorkspaceReach((id: string) => agentRegistry().conversation(id as `conversation_${string}`), id);
     return found.fromMessage && found.principal && store ? { principal: memberWorkspacePrincipal(store, found.principal.memberId, project), fromMessage: true } : found;
   };
-  if (admission?.workspaceMemberId && store) return { principal: memberWorkspacePrincipal(store, admission.workspaceMemberId, project), fromMessage: false };
+  if (admission?.workspaceMemberId) {
+    if (!store) throw new Error("seat designator is unavailable");
+    return { principal: memberWorkspacePrincipal(store, admission.workspaceMemberId, project), fromMessage: false };
+  }
   if (trigger?.conversationId) {
     const triggered = reach(trigger.conversationId);
     if (triggered.fromMessage) return { principal: admission?.workspace ?? triggered.principal, fromMessage: true };
     if (!admission?.workspace) return triggered;
   }
   if (admission?.workspace) return { principal: admission.workspace, fromMessage: false };
-  if (incumbent?.workspace && !seatWorkspaceFromMessage(incumbent)) return { principal: incumbent.workspace, fromMessage: false };
-  return incumbent?.conversationId ? reach(incumbent.conversationId) : { principal: null, fromMessage: false };
+  const inherited = incumbent?.workspace && !seatWorkspaceFromMessage(incumbent)
+    ? { principal: incumbent.workspace, fromMessage: false }
+    : incumbent?.conversationId ? reach(incumbent.conversationId) : { principal: null, fromMessage: false };
+  if (inherited.principal && !isLegatusProject(project)) {
+    if (!store?.member(inherited.principal.memberId)) throw new SeatMembershipUnavailable();
+    if (!workspacePrincipalAllows(inherited.principal, project, store)) return { principal: null, fromMessage: false };
+  }
+  return inherited;
 }
-function seatWorkspaceInput(reach: WorkspaceReach): { workspace?: WorkspacePrincipal; workspaceFromMessage?: boolean } {
-  return reach.principal ? { workspace: reach.principal, ...(reach.fromMessage ? { workspaceFromMessage: true } : {}) } : {};
+function seatOrder(reach: WorkspaceReach, triggeredBy: OrchestratorSeatTrigger | null, admission: SeatLaunchAdmission | undefined,
+  mandate: string, rotation?: RotationDelivery) {
+  const memberId = triggeredBy?.kind === "agent" ? reach.principal?.memberId : admission?.workspaceMemberId;
+  const author = mandateOrigin(triggeredBy, memberId);
+  const historyOrigins = [...(rotation?.historyOrigins ?? [])];
+  if (rotation?.editedHistory || !rotation && splitMandate(mandate).history) historyOrigins.push(author);
+  return {
+    triggeredBy, mandateOrigin: author, historyOrigins,
+    ...(reach.principal ? { workspace: reach.principal, ...(reach.fromMessage ? { workspaceFromMessage: true } : {}) } : {}),
+  };
 }
 
 class SeatOwnerRequired extends Error {}
@@ -176,10 +195,11 @@ export interface SeatLaunchAdmission {
   /** Trusted serving-Viewer project start authority, never read from the body. */
   assertProjectStart?(): void;
   workspaceMemberId?: string;
-  workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
+  workspace?: WorkspacePrincipal;
   autonomous?: boolean;
   seatRecovery?: boolean;
   seatRulesInFile?: boolean;
+  mandateOrigin?: MessageOrigin;
   automaticReplacement?: OrchestratorSeat["intent"]["automaticReplacement"];
   assertAccount?(accountId: string): void;
   assertReservation?(): void;
@@ -215,7 +235,7 @@ export interface SeatCommandDependencies {
   spawn(body: Record<string, unknown>, autonomous?: boolean, admission?: SeatLaunchAdmission): Promise<{ status: number; body: Record<string, unknown> }>;
   /** Deliver the mandate to an existing conversation, idempotent on
       `clientMessageId`. */
-  deliver(input: { conversationId: string; path: string | null; clientMessageId: string; text: string }): Promise<{ ok: boolean; error?: string; outcome?: string }>;
+  deliver(input: MandateDelivery): Promise<{ ok: boolean; error?: string; outcome?: string }>;
   /** Registry-backed eligibility of a conversation offered for adoption. */
   conversationTarget(conversationId: string): ExistingConversationTarget | null;
   /** Start the board maintenance report for a seat epoch that just became
@@ -386,6 +406,7 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
     /* The seat record is the launch's whole workspace decision, an unbound
        seat included: the handover parent never binds the successor. */
     workspacePrincipal: admission?.workspace ?? null,
+    mandateOrigin: admission?.mandateOrigin,
     // Seat ticks have no Next request lifetime. Select the shared background
     // scheduler explicitly; operator requests keep response-close deferral.
     defer: autonomous ? startDeferredSpawnWork : productionSpawnCommandDependencies.defer,
@@ -401,30 +422,39 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
 
-async function deliverMandateInProcess(input: { conversationId: string; path: string | null; clientMessageId: string; text: string }): Promise<{ ok: boolean; error?: string; outcome?: string }> {
+interface MandateDelivery {
+  conversationId: string;
+  path: string | null;
+  clientMessageId: string;
+  text: string;
+  origin: MessageOrigin;
+}
+
+// An operator or tick can inherit the incumbent's workspace without
+// inheriting its author. Only a member or a calling agent speaks for it.
+function mandateOrigin(trigger: OrchestratorSeatTrigger | null | undefined, memberId?: string): MessageOrigin {
+  if (trigger?.kind === "agent" && trigger.conversationId) {
+    return admitTextAuthor({ kind: "agent", conversationId: trigger.conversationId }, memberId ?? null);
+  }
+  return personMessageOrigin(memberId ? { kind: "member", memberId } : { kind: "operator" });
+}
+
+function recordedMandateOrigin(seat: OrchestratorSeat): MessageOrigin {
+  return withContributors(storedTextAuthor(seat.intent.mandateOrigin, seat.workspace?.memberId), seat.intent.historyOrigins ?? []);
+}
+
+async function deliverMandateInProcess(input: MandateDelivery): Promise<{ ok: boolean; error?: string; outcome?: string }> {
+  const message = { ...input, path: input.path ?? "", images: [] };
   if (structuredHostsEnabled()) {
     const { enqueueStructuredMessage } = await import("@/lib/runtime/structuredMessageDelivery");
-    const structured = await enqueueStructuredMessage({
-      path: input.path ?? "",
-      conversationId: input.conversationId,
-      clientMessageId: input.clientMessageId,
-      text: input.text,
-      images: [],
-    });
+    const structured = await enqueueStructuredMessage(message);
     if (structured) {
       return structured.ok
         ? { ok: true, outcome: "outcome" in structured && typeof structured.outcome === "string" ? structured.outcome : "delivered" }
         : { ok: false, error: structured.error };
     }
   }
-  const outcome = await deliverConversationMessage({
-    pid: null,
-    path: input.path ?? "",
-    conversationId: input.conversationId,
-    clientMessageId: input.clientMessageId,
-    text: input.text,
-    images: [],
-  });
+  const outcome = await deliverConversationMessage({ pid: null, ...message });
   return outcome.ok
     ? { ok: true, outcome: outcome.outcome ?? "delivered" }
     : { ok: false, error: outcome.error };
@@ -1264,6 +1294,8 @@ async function guardedSeatTransition(
     try {
       return await run(retryingSqliteRequestId);
     } catch (thrown) {
+      if (thrown instanceof SeatMembershipUnavailable) return { status: 503,
+        body: { code: "team_store_unavailable", error: "Seat membership is unavailable. Retry this order." } };
       if (thrown instanceof SeatOwnerRequired) return { status: 403, body: { error: thrown.message, admission: "refused" } };
       const sqliteBusy = isSqliteBusy(thrown);
       const storeBusy = sqliteBusy || isAccountAdmissionRetryable(thrown);
@@ -1331,7 +1363,8 @@ function agentSeatSizingRefusal(
   return refusal ? { status: 400, body: { error: refusal, code: "sizing_refused", admission: "refused" } } : null;
 }
 
-type RotationDelivery = Pick<OrchestratorSeat, "roleTable" | "linkedRotation" | "confirmsDesignation">;
+type RotationDelivery = Pick<OrchestratorSeat, "roleTable" | "linkedRotation" | "confirmsDesignation">
+  & Pick<OrchestratorSeat["intent"], "historyOrigins"> & { editedHistory?: boolean };
 
 function seatDelivery(seat: RotationDelivery & { mandate: string }): string {
   return seat.linkedRotation
@@ -1548,7 +1581,7 @@ async function runOrchestratorSeatRequest(
       assertOwner: admission?.assertOwner,
       project,
       mandate,
-      ...seatWorkspaceInput(adopted),
+      ...seatOrder(adopted, triggeredBy, admission, mandate),
       roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
       clientRequestId,
       mode: "existing",
@@ -1556,7 +1589,6 @@ async function runOrchestratorSeatRequest(
       engine: target.engine ?? null,
       model: target.model ?? null,
       promptVersion,
-      triggeredBy,
       replayOnly: tooLarge !== null,
       now: dependencies.now(),
     });
@@ -1582,6 +1614,7 @@ async function runOrchestratorSeatRequest(
 
     const delivery = await dependencies.deliver({
       conversationId: deliveryTarget.conversationId,
+      origin: recordedMandateOrigin(begun.seat),
       path: deliveryTarget.path,
       /* Derived, never minted: a retry after a lost response reuses the same
          id and the delivery receipts answer it instead of delivering twice. */
@@ -1689,7 +1722,7 @@ async function runOrchestratorSeatRequest(
     mandate,
     confirmsDesignation,
     refreshMandate: ownPending?.intent.clientRequestId === clientRequestId && unadmittedBeforeConfirmation(ownPending, dependencies),
-    ...seatWorkspaceInput(workspace),
+    ...seatOrder(workspace, triggeredBy, admission, mandate, rotation),
     roleTable: rotation ? rotation.roleTable : legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
     linkedRotation: rotation?.linkedRotation,
     clientRequestId,
@@ -1700,7 +1733,6 @@ async function runOrchestratorSeatRequest(
     ...(firstRun ? { firstRun: true } : {}),
     automaticReplacement: admission?.automaticReplacement,
     promptVersion,
-    triggeredBy,
     replayOnly: tooLarge !== null,
     now: dependencies.now(),
   });
@@ -1793,6 +1825,7 @@ async function runOrchestratorSeatRequest(
     clientAttemptId: clientRequestId,
   };
   const spawnAdmission: SeatLaunchAdmission = { ...admission,
+    mandateOrigin: recordedMandateOrigin(begun.seat),
     seatRulesInFile: begun.seat.linkedRotation === "file",
     assertReservation: () => {
       const current = orchestratorSeatFor(project);
@@ -2266,6 +2299,7 @@ async function runOrchestratorRotation(
     project,
     clientRequestId,
     base,
+    incumbent,
     core,
     handoff,
     predecessor: predecessor ? { path: predecessor.path, engine: predecessor.engine } : null,
@@ -2409,6 +2443,9 @@ interface RotationComposition {
   project: string;
   clientRequestId: string;
   base: string;
+  incumbent: OrchestratorSeat;
+  historyOrigins?: MessageOrigin[];
+  editedHistory?: boolean;
   core: string;
   handoff: HandoffParts;
   predecessor: { path: string; engine: "claude" | "codex" } | null;
@@ -2422,6 +2459,27 @@ interface RotationComposition {
 function unadmittedBeforeConfirmation(pending: OrchestratorSeat, dependencies: SeatCommandDependencies): boolean {
   return pending.intent.mode === "spawn" && !pending.confirmsDesignation
     && dependencies.launchSettlement({ launchId: pending.intent.launchId, clientRequestId: pending.intent.clientRequestId }).kind === "unreserved";
+}
+
+class SeatMembershipUnavailable extends Error {}
+
+function mayCarry(project: string, origin: MessageOrigin): boolean {
+  try {
+    return mayCarrySection(project, origin);
+  } catch {
+    throw new SeatMembershipUnavailable();
+  }
+}
+
+function mayCarrySection(project: string, origin: MessageOrigin): boolean {
+  if (!origin.teammate) return true;
+  if (!origin.teammateId) return false;
+  const store = existingTeamStore();
+  const member = store?.member(origin.teammateId);
+  if (!store || !member) throw new SeatMembershipUnavailable();
+  if (member.status !== "active") return false;
+  const principal = memberWorkspacePrincipal(store, member.id, project);
+  return !principal || workspacePrincipalAllows(principal, project, store);
 }
 
 function composeRotationMandate(
@@ -2438,6 +2496,27 @@ function composeRotationMandate(
       delivery: { roleTable: pending.roleTable, linkedRotation: pending.linkedRotation, confirmsDesignation: pending.confirmsDesignation } };
   }
   const split = splitMandate(input.base);
+  const { incumbent } = input;
+  // Browser drafts prefill the previous mandate. Match the actual sections
+  // even when a caller changed the core. Keep a digest's sources together.
+  const prior = input.base === incumbent.mandate ? { ...split } : splitMandate(incumbent.mandate);
+  const author = storedTextAuthor(incumbent.intent.mandateOrigin, incumbent.workspace?.memberId);
+  const history = incumbent.intent.historyOrigins?.length ? incumbent.intent.historyOrigins
+    : [storedTextAuthor(undefined, incumbent.workspace?.memberId)];
+  input.editedHistory = Boolean(split.history && split.history !== prior.history)
+    || split.handoffs.some(section => !prior.handoffs.includes(section));
+  const carried: MessageOrigin[] = [];
+  if (split.history && split.history === prior.history) {
+    if (history.every(origin => mayCarry(input.project, origin))) carried.push(...history);
+    else split.history = null;
+  }
+  split.handoffs = split.handoffs.filter(section => {
+    if (!prior.handoffs.includes(section)) return true;
+    if (!mayCarry(input.project, author)) return false;
+    carried.push(author);
+    return true;
+  });
+  input.historyOrigins = [...new Map(carried.map(origin => [JSON.stringify(origin), origin])).values()];
   /* First rotation: no prior handoffs to compact, so no summarizer run — the
      fresh handoff already names the predecessor and its bounded message read. */
   if (split.history === null && split.handoffs.length === 0) {
@@ -2456,6 +2535,10 @@ function composeRotationMandate(
       });
     } catch {
       outcome = { kind: "fallback", reason: "error" };
+    }
+    if (!input.historyOrigins?.every(origin => mayCarry(input.project, origin))) {
+      input.historyOrigins = [];
+      return renderRotationMandate(input, input.core, null, "none", null);
     }
     if (outcome.kind === "digest") {
       return renderRotationMandate(input, input.core, boundHistoryBody(outcome.text), "digest", null);
@@ -2502,7 +2585,8 @@ function renderRotationMandate(
   return {
     kind: "composed",
     mandate: composed.mandate,
-    delivery: { roleTable: composed.roleTable, linkedRotation: composed.linkedRotation, confirmsDesignation: true },
+    delivery: { roleTable: composed.roleTable, linkedRotation: composed.linkedRotation, confirmsDesignation: true,
+      historyOrigins: history ? input.historyOrigins : undefined, editedHistory: Boolean(history && input.editedHistory) },
     files: composed.files,
     handoff: {
       history: source,

@@ -55,6 +55,8 @@ export const WORKSPACE_ROUTES = {
   "/api/external-relay/conversations": "owner",
   "/api/external-relay/known": "owner",
   "/api/external-relay/owner-history": "owner",
+  "/api/external-relay/owner-tools": "owner",
+  "/api/external-relay/owner-tools/proposal": "owner",
   "/api/external-relay/pairings": "owner",
   "/api/external-relay/pairings/[id]": "owner",
   "/api/external-relay/relays/[id]": "owner",
@@ -303,7 +305,10 @@ export const WORKSPACE_ROUTES = {
 } as const;
 export type WorkspaceRouteDecision = typeof WORKSPACE_ROUTES[keyof typeof WORKSPACE_ROUTES];
 
-export function workspaceRouteDecision(pathname: string): WorkspaceRouteDecision {
+export function workspaceRouteDecision(pathname: string, method?: string): WorkspaceRouteDecision {
+  // The discard handler checks the reservation's recipient and author. The
+  // same URL's status and retry operations remain installation-owner only.
+  if (method === "DELETE" && /^\/api\/runtime\/operations\/[^/]+$/.test(pathname)) return "team";
   const exact = WORKSPACE_ROUTES[pathname as keyof typeof WORKSPACE_ROUTES];
   if (exact) return exact;
   for (const [route, decision] of Object.entries(WORKSPACE_ROUTES)) {

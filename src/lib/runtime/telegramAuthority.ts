@@ -4,7 +4,7 @@ import { existingTeamStore, UNREADABLE_SENDER, type TeamStore } from "@/lib/team
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { conversationWorkspaceReach, memberWorkspacePrincipal, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 
-import type { MessageOrigin } from "./messageOrigin";
+import { admitTextAuthor, type MessageOrigin } from "./messageOrigin";
 
 type ConversationLookup = (id: string) => RegistryConversation | null;
 
@@ -63,7 +63,8 @@ function senderMember(lookup: ConversationLookup, origin: MessageOrigin | undefi
 
 /** Whether a person other than the owner, or an agent working for one, wrote it. */
 export function isTeammateInput(lookup: ConversationLookup, origin: MessageOrigin | undefined): boolean {
-  if (origin?.teammate) return true;
+  if (origin?.teammate || origin?.contributors?.length) return true;
+  if (origin?.ownerAgent) return false;
   try {
     const store = existingTeamStore();
     return store !== null && senderMember(lookup, origin, store) !== null;
@@ -79,17 +80,21 @@ export function isTeammateInput(lookup: ConversationLookup, origin: MessageOrigi
  * delivered then. An installation seat's own authority stands whoever writes.
  */
 export function admitAgentInput<T extends MessageOrigin | undefined>(lookup: ConversationLookup, origin: T, targetId: string | null | undefined): T {
-  if (origin?.kind !== "agent" || !isTeammateInput(lookup, origin)) return origin;
-  const marked = { ...origin, teammate: true as const };
-  let store: TeamStore | null;
-  // An unreadable team store already withholds the connector everywhere.
-  try { store = existingTeamStore(); } catch { return marked; }
-  const memberId = store && senderMember(lookup, origin, store);
+  if (origin?.kind !== "agent" || !origin.conversationId || origin.ownerAgent) return origin;
+  const store = existingTeamStore();
+  if (!store) return admitTextAuthor(origin, null) as T;
+  // An old, unresolved order cannot inherit a later turn's authority.
+  const memberId = origin.teammateId ?? (origin.teammate ? UNREADABLE_SENDER : senderMember(lookup, origin, store));
+  if (!memberId) return admitTextAuthor(origin, null) as T;
   const target = targetId ? lookup(targetId)?.id : null;
-  if (store && memberId && target && target !== lookup(origin.conversationId!)?.id && telegramWithheld(lookup, target, true)) {
+  const sender = lookup(origin.conversationId);
+  // A transient read failure must be retried before accepting the order.
+  // A missing sender still withholds Telegram permanently.
+  if (sender && memberId === UNREADABLE_SENDER && !origin.teammate) throw new Error("sender authority unavailable");
+  if (target && target !== sender?.id && (memberId !== UNREADABLE_SENDER || !sender) && telegramWithheld(lookup, target, true)) {
     store.admitConversationMember(target, memberId);
   }
-  return marked;
+  return memberId === UNREADABLE_SENDER ? { ...origin, teammate: true } : admitTextAuthor(origin, memberId) as T;
 }
 
 /** Whether an input must stay out of Codex's own queue. Codex starts a retained
@@ -118,7 +123,7 @@ export function recordTurnInput(lookup: ConversationLookup, conversationId: stri
   const teammate = isTeammateInput(lookup, origin);
   if (!teammate && !(origin?.kind === "operator" || origin?.conversationId)) return;
   if (!teammate && !opensTurn && !(connector && telegramWithheld(lookup, conversationId, true))) return;
-  try { existingTeamStore()?.recordTurnInput(lookup(conversationId)!.id, teammate); }
+  try { existingTeamStore()?.recordTurnInput(lookup(conversationId)!.id, teammate, origin?.teammateId); }
   catch (error) { if (teammate) throw error; /* an uncleared record only withholds */ }
 }
 

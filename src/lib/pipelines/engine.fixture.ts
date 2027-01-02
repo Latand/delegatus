@@ -105,7 +105,7 @@ afterAll(async () => {
 
 /** These state-machine assertions wait for remote settlement. Immediate
     acceptance and concurrent reads are covered by remoteActions.test.ts. */
-const patchPipeline: typeof rawPatchPipeline = async (id, request, ports = defaultPipelinePorts(), actor) => {
+const patchPipeline: typeof rawPatchPipeline = async (id, request, ports = defaultPipelinePorts(), actor = { kind: "operator" }) => {
   const accepted = await rawPatchPipeline(id, request, ports, actor);
   if (accepted.error || !accepted.pipeline) return accepted;
   if (accepted.pipeline.remoteAction?.state === "pending") await engineModule.settlePendingRemoteActions(ports);

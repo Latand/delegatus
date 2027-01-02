@@ -425,6 +425,29 @@ test("the journal the controller writes is finished after an interruption with t
   } finally { fake.stop(); }
 });
 
+test("Claude recovery refuses remaining prompt parts after a contributor loses access", async () => {
+  const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
+  const { h, fake } = await interruptedSubmission();
+  try {
+    const record = lane(), run = record.runs[0]!.attempts.at(-1)!;
+    const journal = run.cloud!.claudeSubmission!;
+    const sent = [...fake.sent];
+    journal.sent.pop();
+    delete journal.complete;
+    delete journal.lastToken;
+    const at = "2026-01-01T00:00:00.000Z";
+    teamStore().insertMember({ id: "m_contributor", name: "Contributor", role: "member", status: "revoked",
+      color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: at });
+    run.inputOrigin = { kind: "operator", contributors: ["m_contributor"] };
+    savePipelines([record]);
+    for (let i = 0; i < 6 && attempt().cloud?.phase === "submitting"; i++) await step(h);
+    expect(attempt().cloud?.phase).toBe("failed");
+    expect(attempt().cloud?.submissionUnresolved).toBe(true);
+    expect(fake.sent).toEqual(sent);
+    expect(fake.runCalls()).toBe(1);
+  } finally { fake.stop(); resetTeamStoreForTests(); }
+});
+
 test("an interrupted Claude submission adopts its bound session after restart without sending again", async () => {
   const { h, fake } = await interruptedSubmission();
   try {

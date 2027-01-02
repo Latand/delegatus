@@ -238,7 +238,9 @@ export class NativeQueueJournal {
       transition = { phase: "acknowledged", nativeSubmissionId: observed.id };
     }
     if (transition.phase === "seat-withdrawal") {
-      if (command.action !== "add" || entry.state !== "admitted" || version.input || entry.nativeSubmissionId || entry.proof) {
+      // A deferred teammate add can retain prepared input. The operation
+      // must still win the pending/queued CAS against preparation.
+      if (command.action !== "add" || entry.state !== "admitted" || (version.input && !version.origin?.teammate) || entry.nativeSubmissionId || entry.proof) {
         throw new Error("native add already crossed the dispatch boundary");
       }
       entry.state = "refused";

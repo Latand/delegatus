@@ -196,7 +196,7 @@ nativeTest("native MCP relay crosses the production HTTP handoff with the origin
     expect(first).toMatchObject({ ok: true, conversationId: f.recipient.id });
     const rows = Object.values(registry.readOnlySnapshot().heldDeliveries);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.command.origin).toEqual({ kind: "agent", role: "orchestrator", project: "project-a", conversationId: f.sender.id });
+    expect(rows[0]!.command.origin).toEqual({ kind: "agent", role: "orchestrator", project: "project-a", ownerAgent: true, conversationId: f.sender.id });
     expect(rows[0]!.text).toContain("Relay from the orchestrator of project project-a.");
     expect(f.envelopes).toHaveLength(1);
     expect(f.envelopes[0]).toMatchObject({ project: "project-b", conversationId: f.recipient.id, text: "Please inspect the queued work.", images: [], policy: "steer-or-queue" });
@@ -337,7 +337,7 @@ nativeTest("native relay retains its admitted receipt and author when the sender
     const rows = Object.values(registry.readOnlySnapshot().heldDeliveries);
     expect(rows).toHaveLength(1);
     expect(result).toMatchObject({ operationId: rows[0]!.command.operationId });
-    expect(rows[0]!.command.origin).toEqual({ kind: "agent", role: "orchestrator", project: "project-a", conversationId: f.sender.id });
+    expect(rows[0]!.command.origin).toEqual({ kind: "agent", role: "orchestrator", project: "project-a", ownerAgent: true, conversationId: f.sender.id });
   } finally { write.mockRestore(); await f.close(); }
 });
 function designate(project: string, id: string) {
@@ -1026,7 +1026,7 @@ for (const [index, post] of [POST, legacyPOST, orchestratorPOST].entries()) {
     const reservations = Object.values(registry.readOnlySnapshot().heldDeliveries);
     expect(reservations).toHaveLength(2);
     expect(reservations.find(row => row.command.operationId === operatorReceipt.operationId)?.command.origin).toEqual({ kind: "operator" });
-    expect(reservations.find(row => row.command.operationId === receipt.operationId)?.command.origin).toEqual({ kind: "agent", role: "gateway", conversationId: gateway.id });
+    expect(reservations.find(row => row.command.operationId === receipt.operationId)?.command.origin).toEqual({ kind: "agent", role: "gateway", ownerAgent: true, conversationId: gateway.id });
   });
 }
 

@@ -458,7 +458,7 @@ export async function driveRuntimeSwitch(
           writeArtifact(briefFile, brief); brief = `Read the complete stage brief: ${briefFile}`;
         }
         const prompt = brief + suffix;
-        record.handoff = { prompt, digest: crypto.createHash("sha256").update(prompt).digest("hex"), bytes: Buffer.byteLength(prompt) };
+        record.handoff = { prompt, promptOrigin: input.promptOrigin, digest: crypto.createHash("sha256").update(prompt).digest("hex"), bytes: Buffer.byteLength(prompt) };
         record.launch = { clientAttemptId: input.clientAttemptId, launchId: null, conversationId: null }; await persist();
       }
       const receipt = record.launch?.launchId ? ports.spawnReceipt(record.launch.launchId) : null;
@@ -480,7 +480,7 @@ export async function driveRuntimeSwitch(
       }
       let spawned;
       try {
-        spawned = receipt?.state === "completed" ? receipt : await ports.spawnAgent({ ...input, prompt: record.handoff.prompt, clientAttemptId: record.launch!.clientAttemptId }, async reservation => {
+        spawned = receipt?.state === "completed" ? receipt : await ports.spawnAgent({ ...input, prompt: record.handoff.prompt, promptOrigin: record.handoff.promptOrigin, clientAttemptId: record.launch!.clientAttemptId }, async reservation => {
           record.launch!.launchId = reservation.launchId; record.launch!.conversationId = reservation.conversationId;
           attempt.launchId = reservation.launchId; attempt.conversationId = reservation.conversationId; attempt.accountId = reservation.accountId ?? record.to.accountId;
           attempt.sessionId = null; attempt.agentPath = null;

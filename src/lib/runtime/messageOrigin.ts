@@ -20,6 +20,14 @@
 
 import type { SelectedContextRef } from "@/lib/selection/selectedContext";
 
+export const AUTHOR_ACCESS_LOST = "message-author-access-lost";
+
+export const AUTHOR_NOT_FOUND = "message-author-not-found";
+
+export function authorRefusal(reason?: string | null): reason is typeof AUTHOR_ACCESS_LOST | typeof AUTHOR_NOT_FOUND {
+  return reason === AUTHOR_ACCESS_LOST || reason === AUTHOR_NOT_FOUND;
+}
+
 export interface MessageOrigin {
   kind: "operator" | "agent";
   /** Sender role for agent origins, as attributed server-side at admission.
@@ -37,6 +45,13 @@ export interface MessageOrigin {
   /** A signed-in person other than the installation owner wrote it, or an
       agent working for one. */
   teammate?: true;
+  /** Server-side identity at admission. A later author of either conversation
+      cannot take over a waiting message. */
+  teammateId?: string;
+  /** A conversation acting for the owner at admission stays theirs. */
+  ownerAgent?: true;
+  /** Other members whose text was included in this order. */
+  contributors?: string[];
 }
 
 /** Compare durable authorship without depending on object property order. */
@@ -213,6 +228,47 @@ export function parseMessageOrigin(value: unknown): MessageOrigin | null {
   const channel = body.kind === "operator" ? messageChannel(body.channel) : undefined;
   const linkedSeat = role === "orchestrator" || role === "legatus" ? parseLinkedSeatOrigin(body.linkedSeat, role) : undefined;
   const localConversationId = conversationId && !linkedSeat ? conversationId : undefined;
-  return { kind: body.kind, ...(localConversationId && body.urgent === true ? { urgent: true } : {}), ...(role ? { role } : {}), ...(project ? { project } : {}),
-    ...(localConversationId ? { conversationId: localConversationId } : {}), ...(channel ? { channel } : {}), ...(body.teammate === true ? { teammate: true as const } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
+  const contributors = Array.isArray(body.contributors) ? body.contributors.filter((id): id is string =>
+    typeof id === "string" && /^m_[a-zA-Z0-9_-]{1,128}$/.test(id)) : [];
+  return { kind: body.kind,
+    ...(contributors.length ? { contributors } : {}),
+    ...(localConversationId && body.ownerAgent === true && !body.teammate ? { ownerAgent: true as const } : {}), ...(localConversationId && body.urgent === true ? { urgent: true } : {}), ...(role ? { role } : {}), ...(project ? { project } : {}),
+    ...(localConversationId ? { conversationId: localConversationId } : {}), ...(channel ? { channel } : {}), ...(body.teammate === true ? {
+      teammate: true as const,
+      ...(typeof body.teammateId === "string" && /^m_[a-zA-Z0-9_-]{1,128}$/.test(body.teammateId) ? { teammateId: body.teammateId } : {}),
+    } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
+}
+
+/** The caller supplies verified identity at the point that accepts the text.
+ * A null member is an explicit installation order. Only legacy readers can
+ * produce an unresolved person. */
+export function admitTextAuthor(source: MessageOrigin, memberId: string | null): MessageOrigin {
+  const author = parseMessageOrigin(source);
+  if (!author || memberId === undefined || memberId !== null && !/^m_[a-zA-Z0-9_-]{1,128}$/.test(memberId)) {
+    throw new Error("text admission requires an author");
+  }
+  if (author.teammate || author.ownerAgent) return author;
+  if (memberId) return { ...author, teammate: true, teammateId: memberId };
+  return author.conversationId ? { ...author, ownerAgent: true } : author;
+}
+
+/** Main wrote orders without an origin. Only absence permits the legacy
+ * installation fallback. Invalid records and unresolved people stay marked. */
+export function storedTextAuthor(author?: MessageOrigin, memberId?: string): MessageOrigin {
+  if (author !== undefined) return parseMessageOrigin(author) ?? { kind: "operator", teammate: true };
+  if (memberId === undefined) return { kind: "operator" };
+  return parseMessageOrigin({ kind: "operator", teammate: true, teammateId: memberId })!;
+}
+
+/** A composite prompt retains its ordering author for withdrawal. Other
+ * people's embedded instructions also need live access at dispatch. */
+export function withContributors(author: MessageOrigin, parts: (MessageOrigin | undefined)[]): MessageOrigin {
+  const members = new Set(author.contributors);
+  for (const part of parts) {
+    if (part?.teammate && !part.teammateId) return { kind: "operator", teammate: true };
+    if (part?.teammateId) members.add(part.teammateId);
+    for (const id of part?.contributors ?? []) members.add(id);
+  }
+  if (author.teammateId) members.delete(author.teammateId);
+  return members.size ? { ...author, contributors: [...members] } : author;
 }

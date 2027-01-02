@@ -976,3 +976,41 @@ test("a paused lane's export records the turn's end first, so a resume during it
     expect(cloudStageRunning(lane())).toBe(false);
   } finally { diff.resolve(); await settlePipelineControllerJobs(); }
 });
+
+for (const bound of [false, true]) test.each(["revoke", "narrow", "during", "allow"] as const)(
+  `cloud checks the stage author with lane binding ${bound}: %s`, async mode => {
+    const { resetTeamStoreForTests, teamStore } = await import("@/lib/team/store");
+    resetTeamStoreForTests();
+    const store = teamStore(), at = "2026-01-01T00:00:00.000Z";
+    const memberId = "m_cloud", workspaceId = "w_cloud";
+    try {
+      const { h, submits, client } = await fixture();
+      const record = await provisionBeforeDispatch(h);
+      if (!store.member(memberId)) store.insertMember({ id: memberId, name: "Member", role: "member", status: "active",
+        color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: null });
+      else store.updateMember({ ...store.member(memberId)!, status: "active", revokedAt: null });
+      if (!store.workspaceRows().some(row => row.id === workspaceId)) {
+        store.insertWorkspace({ id: workspaceId, name: "Cloud", nameKey: "cloud", color: "teal", createdAt: at, updatedAt: at, createdBy: memberId });
+        store.insertWorkspaceProject({ project: record.project, workspaceId, addedAt: at, addedBy: memberId });
+      }
+      store.putWorkspaceMember(workspaceId, memberId, "member", memberId, at);
+      record.stages[0]!.promptOrigin = { kind: "operator", teammate: true, teammateId: memberId };
+      if (bound) record.workspace = { memberId, workspaceId };
+      savePipelines([record]);
+      if (mode === "revoke") store.updateMember({ ...store.member(memberId)!, status: "revoked", revokedAt: at });
+      if (mode === "narrow") store.removeWorkspaceMember(workspaceId, memberId);
+      let entered = false;
+      if (mode === "during") client.submit = async input => {
+        entered = true;
+        await input.preparePrompt!("thread");
+        store.removeWorkspaceMember(workspaceId, memberId);
+        input.assertCurrent();
+        submits.push(input);
+        return { taskId, taskUrl };
+      };
+      for (let n = 0; n < 4 && !submits.length; n++) await step(h);
+      expect(entered).toBe(mode === "during");
+      expect(submits).toHaveLength(mode === "allow" ? 1 : 0);
+      if (mode !== "allow") expect(attempt().cloud?.error).toContain("message-author-access-lost");
+    } finally { resetTeamStoreForTests(); }
+  }, 60000);

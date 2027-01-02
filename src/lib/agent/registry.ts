@@ -155,7 +155,7 @@ import { structuredTerminationDecision } from "./structuredTerminationDecision";
 import { identityMaterializationFence } from "./identityMaterialization";
 import type { ResumePaneRecord } from "@/lib/resumePanesFile";
 import { DELIVERY_REASON_LIMIT, normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
-import { parseMessageOrigin, sameMessageOrigin } from "@/lib/runtime/messageOrigin";
+import { parseMessageOrigin, sameMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { normalizePendingPermissions, normalizePendingQuestions, normalizePendingToolUses, type PendingPermissionRequest, type PendingQuestionRequest, type PendingToolUse } from "@/lib/runtime/permissionRequests";
 import type { ProviderRetryEvidence } from "@/lib/runtime/engineHost";
 import { sendFailureNoticeOpen } from "@/lib/runtime/sendFailureNotice";
@@ -360,6 +360,10 @@ export interface QueuedPinnedSpawn {
 }
 
 export interface SpawnReceipt {
+  /** Admission identity of the first prompt, independent of launch authority. */
+  promptOrigin?: MessageOrigin;
+  /** Earlier receipts used this field for seat launches. */
+  mandateOrigin?: MessageOrigin;
   contextDelivery?: import("./startContext").ContextDelivery;
   /** A reservation becomes wakeable when its structured launch payload commits. */
   operatorLaunchWake?: { project: string; state: "reserved" | "pending" | "recorded" };
@@ -658,6 +662,7 @@ export interface DurableConversationMembership {
 export type DurableMembershipInput = Omit<DurableConversationMembership, "conversationId" | "createdAt">;
 
 export interface SpawnRequest {
+  promptOrigin?: MessageOrigin;
   /** Project of a direct operator launch, attested by the Viewer. */
   operatorLaunchWakeProject?: string;
   engine: AgentEngine;
@@ -5893,6 +5898,7 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
     : null;
   return {
     ...value,
+    promptOrigin: parseMessageOrigin(value.promptOrigin ?? value.mandateOrigin) ?? undefined,
     hostSetup: value.hostSetup ? { phase: value.hostSetup.phase,
       processes: normalizeStructuredTerminationSurvivors(value.hostSetup.processes)!,
       ...(value.hostSetup.resumeClaimEpoch === undefined ? {} : { resumeClaimEpoch: value.hostSetup.resumeClaimEpoch }),
@@ -10487,6 +10493,7 @@ export class AgentRegistry {
         ...(!parentConversationId && !conversationId && !rejection && input.origin?.kind === "operator" && input.operatorLaunchWakeProject
           ? { operatorLaunchWake: { project: input.operatorLaunchWakeProject, state: "reserved" } } : {}),
         clientAttemptId: input.clientAttemptId ?? null,
+        promptOrigin: purpose === "launch" && input.promptOrigin ? structuredClone(input.promptOrigin) : undefined,
         ...(purpose === "launch" && input.mcpDispatchId !== undefined ? { mcpDispatchId: input.mcpDispatchId } : {}),
         ...(input.scheduledCleanerRunId && input.scheduledCleanerRunId === input.clientAttemptId
           ? { scheduledCleanerRunId: input.scheduledCleanerRunId } : {}),

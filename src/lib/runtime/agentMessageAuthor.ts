@@ -7,7 +7,7 @@ import { projectDisplayName, readableProjectName } from "@/lib/displayNames";
 import { projectNamer } from "@/lib/projects/projectName";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
 
-import { messageOriginConversationId, messageOriginRole, type MessageOrigin } from "./messageOrigin";
+import { admitTextAuthor, messageOriginConversationId, messageOriginRole, type MessageOrigin } from "./messageOrigin";
 
 function senderProjectName(project: string | null, cwd?: string | null): string | null {
   const info = cwd ? projectInfoFromCwd(cwd) : null;
@@ -51,7 +51,7 @@ export function agentMessageOrigin(
 export function delegatusMessageOrigin(role: string, project?: string | null, cwd?: string | null): MessageOrigin {
   const senderRole = messageOriginRole(role);
   const projectName = senderProjectName(project ?? null, cwd);
-  return { kind: "agent", ...(senderRole ? { role: senderRole } : {}), ...(projectName ? { project: projectName } : {}) };
+  return admitTextAuthor({ kind: "agent", ...(senderRole ? { role: senderRole } : {}), ...(projectName ? { project: projectName } : {}) }, null);
 }
 
 export function delegatusOriginForRecipient(snapshot: RegistryFile, conversationId: string, role: string): MessageOrigin {

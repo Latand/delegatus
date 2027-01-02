@@ -17,6 +17,7 @@ import { operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
 import { recordOperatorMessageAdmission } from "@/lib/suggestions/store";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, recordConversationEvent, refuseAnonymous, settleMessageAuthor, teamActor, type PriorSubmission } from "@/lib/team";
+import { canDiscardOperation } from "./queuedAuthor";
 import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import { limitedImageReach } from "@/lib/team/workspaceRoute";
 import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
@@ -375,13 +376,16 @@ async function dispatchRuntimeCommand(
     if (command.kind === "send" || command.kind === "steer" || command.kind === "inject" || command.kind === "interrupt" || command.kind === "kill") {
       /* A signed-in person is named by their session, never by a request
          header they write, so a teammate's mark cannot be left out. */
-      const origin = byOperator || person.kind === "member" ? personMessageOrigin(person)
+      const origin = person.kind === "member" || byOperator && person.kind !== "agent" ? personMessageOrigin(person)
         : person.kind === "agent" ? (() => {
           try { return agentMessageOrigin((dependencies.registry ?? agentRegistry)().readOnlySnapshot(), person.conversationId); }
           catch { return { kind: "agent" as const, role: "agent", conversationId: person.conversationId }; }
         })()
         : API_CLIENT_ORIGIN;
-      command = { ...command, origin };
+      const directMessage = !dependencies.enqueue && (command.kind === "send" || command.kind === "steer" || command.kind === "inject");
+      command = { ...command, origin: directMessage
+        ? admitAgentInput(id => (dependencies.registry ?? agentRegistry)().conversation(id as `conversation_${string}`), origin, command.conversationId)
+        : origin };
     }
     if ((command.kind === "send" || command.kind === "steer" || command.kind === "inject" || command.kind === "answer") && byOperator) {
       dependencies.recordOperatorRequest?.(request, {
@@ -747,15 +751,19 @@ export async function handleRuntimeDiscard(
     if (!current.readable) return NextResponse.json({ error: current.reason, retryable: true }, { status: 503 });
     if (!current.value) return NextResponse.json({ error: "operation not found" }, { status: 404 });
     let operation = current.value;
+    const registry = (dependencies.registry ?? agentRegistry)();
+    const presentationOperationId = operation.receipt.presentationOperationId ?? operation.operationId;
+    const snapshot = registry.deliverySnapshotForOperation(presentationOperationId);
+    if (!canDiscardOperation(teamActor(request), registry, snapshot, presentationOperationId, operation.receipt.conversationId)) {
+      return NextResponse.json({ error: "operation not found" }, { status: 404 });
+    }
     if (operation.receipt.kind !== "send" && operation.receipt.kind !== "steer") {
       return NextResponse.json({ error: "runtime operation does not support discard" }, { status: 409 });
     }
     if (!operation.receipt.conversationId.startsWith("conversation_")) {
       return NextResponse.json({ error: "runtime operation has no delivery reservation" }, { status: 409 });
     }
-    const registry = (dependencies.registry ?? agentRegistry)();
-    const presentationOperationId = operation.receipt.presentationOperationId ?? operation.operationId;
-    const deliveryRecord = sendReceiptFor(registry.deliverySnapshotForOperation(presentationOperationId), presentationOperationId);
+    const deliveryRecord = sendReceiptFor(snapshot, presentationOperationId);
     const settleDelivered = async () => {
       /* Off the loop; refused, the answer still reports the journal's
          delivery and the queue's projection or the sweep writes it. */

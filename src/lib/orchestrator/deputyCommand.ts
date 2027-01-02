@@ -8,10 +8,13 @@ import crypto from "node:crypto";
 import path from "node:path";
 
 import type { LaunchProfile } from "@/lib/accounts/migration/contracts";
+import { agentRegistry } from "@/lib/agent/registry";
+import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
+import { admitAgentInput } from "@/lib/runtime/telegramAuthority";
 import { messageOriginRole, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import type { StructuredImageRef } from "@/lib/runtime/structuredContent";
 import type { RuntimeImageUpload } from "@/lib/runtime/runtimeImageStore";
-import { admitConversationMember } from "@/lib/team/authorship";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import { requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { TeamError } from "@/lib/team/members";
 
@@ -143,8 +146,8 @@ const defaultStore = {
 
 /** The ask's author as the delivery ledger records it (#1117): the operator's
     own words, or an agent message carrying the role the route admitted. */
-export function deputyDeliveryOrigin(origin: DeputyAskOrigin): MessageOrigin {
-  if (origin.kind === "operator") return { kind: "operator" };
+export function deputyDeliveryOrigin(origin: DeputyAskOrigin, memberId?: string): MessageOrigin {
+  if (origin.kind === "operator") return personMessageOrigin(memberId ? { kind: "member", memberId } : { kind: "operator" });
   const role = messageOriginRole(origin.role);
   return { kind: "agent", ...(role ? { role } : {}) };
 }
@@ -324,6 +327,12 @@ async function askOnce(input: AskInParallelInput, ports: DeputyCommandPorts): Pr
       const admittedSeat = ports.activeSeat(project);
       if (admittedSeat?.conversationId !== seat.conversationId || admittedSeat.seatEpoch !== seat.seatEpoch) return null;
       const workspace = input.memberId ? requireMemberWorkspacePrincipal(input.memberId, project) : null;
+      const origin = input.origin ?? { kind: "operator" };
+      const registry = origin.kind === "agent" ? agentRegistry() : null;
+      const author = registry && origin.kind === "agent"
+        ? admitAgentInput(id => registry.conversation(id as `conversation_${string}`),
+          agentMessageOrigin(registry.readOnlySnapshot(), origin.conversationId, origin.role), null)
+        : deputyDeliveryOrigin(origin, input.memberId);
       return store.begin({
         project,
         seatConversationId,
@@ -332,7 +341,7 @@ async function askOnce(input: AskInParallelInput, ports: DeputyCommandPorts): Pr
         clientRequestId,
         imageRefs,
         ...(workspace ? { workspace } : {}),
-        ask: { text, images: images.length, sender: input.sender ?? null, origin: input.origin ?? { kind: "operator" },
+        ask: { text, images: images.length, sender: input.sender ?? null, origin, author,
           ...(input.memberId ? { memberId: input.memberId } : {}) },
         now: ports.now(),
       });

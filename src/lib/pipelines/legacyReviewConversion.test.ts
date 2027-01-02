@@ -11,7 +11,8 @@ import type { FileEntry } from "@/lib/types";
    private to this file: nothing reaches a host, an account, a flow row or the
    operator's registry. Fixtures are synthetic. */
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-legacy-review-conversion-"));
-const { createPipelineFromRequest, patchPipeline, tickPipelines } = await import("./engine");
+const { createPipelineFromRequest, tickPipelines } = await import("./engine");
+const { patchPipeline } = await import("./operatorPatch.fixture");
 const { registerPipelineTick } = await import("./controllerSignal");
 const { archiveSettledPipelines, findPipelineRecord, loadPipelines, pipelineRevision, savePipelines } = await import("./store");
 const legacy = await import("./legacyReviewDefinition");

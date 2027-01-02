@@ -1,3 +1,4 @@
+import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
@@ -15,7 +16,8 @@ afterEach(() => {
   Object.assign(process.env, environment);
 });
 
-test("an ordinary queue send already held by Codex is removed before its seat message is redirected", async () => {
+test.each(["queued", "legacy", "delivery-discarded", "message-author-access-lost"] as const)(
+  "a seat rotation respects the winning Codex withdrawal: %s", async outcome => {
   setSystemTime(new Date("2026-10-16T12:06:32.000Z"));
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR!, "seat-native-queue-"));
   const runtime = await startComposerPayloadRuntime(root, { secondConversation: true });
@@ -28,6 +30,7 @@ test("an ordinary queue send already held by Codex is removed before its seat me
     path: runtime.artifactPath, now: "2026-10-16T12:06:32.000Z" });
   let nativeDeletionConfirmed = false;
   let nativeHeld = false;
+  const redirects = outcome === "queued" || outcome === "legacy";
   let redirected = 0;
   const client = new Proxy(journalClient, {
     get(target, key) {
@@ -48,6 +51,10 @@ test("an ordinary queue send already held by Codex is removed before its seat me
     now: () => Date.parse("2026-10-16T12:06:32.000Z"),
     ownsTraffic: () => true,
     enqueue: async request => {
+      if (outcome === "legacy") {
+        expect(request.origin?.teammateId).toBe("m_author");
+        expect(teamStore().latestConversationMember(request.conversationId!)).toBe("m_author");
+      }
       redirected++;
       return enqueueStructuredMessage({ operationId: "seat_native_redirect", ...request }, {
         enabled: () => true, registry: () => runtime.registry, client: () => client,
@@ -56,6 +63,7 @@ test("an ordinary queue send already held by Codex is removed before its seat me
     withdrawNative: async (conversationId, operationId) => {
       const entry = (await client.nativeQueueRead!(conversationId)).find(row => row.entryId === operationId);
       if (!entry) return false;
+      if (!redirects) await client.nativeQueueTransition!(operationId, { phase: "seat-withdrawal", reason: outcome });
       nativeHeld = false;
       nativeDeletionConfirmed = true;
       return true;
@@ -73,16 +81,29 @@ test("an ordinary queue send already held by Codex is removed before its seat me
       hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "held-turn", accountId: "fixture-account",
       capabilities: { steer: true, structuredAttention: true, nativeQueue: true },
     } });
+    const origin = outcome === "legacy" ? { kind: "operator" as const, teammate: true as const } : { kind: "operator" as const };
+    if (outcome === "legacy") {
+      const store = teamStore(), at = "2026-10-16T12:06:32.000Z";
+      for (const id of ["m_author", "m_other"]) store.insertMember({ id, name: id, role: "member", status: "active",
+        color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: null });
+      store.recordMessageAuthor({ clientMessageId: "ordinary-queue-seat-send", conversationId, memberId: "m_author", textDigest: null, at });
+      store.admitConversationMember(conversationId, "m_other");
+    }
     runtime.registry.holdDelivery(conversationId, "Deliver this once to the current seat", "ordinary-queue-seat-send", "text", [], null,
-      { operationId, kind: "send", policy: "queue" });
+      { operationId, kind: "send", policy: "queue", origin });
     const command = parseRuntimeCommand("send", { conversationId, operationId,
       idempotencyKey: "ordinary-queue-seat-send", text: "Deliver this once to the current seat", policy: "queue" });
-    runtime.journal.executeOperation(command);
+    // The authenticated route stamps the origin after parsing client input.
+    if (command.kind !== "send") throw new Error("expected send");
+    runtime.journal.executeOperation({ ...command, origin });
     expect(runtime.journal.effectBatch(100).some(row => row.kind === "runtime.native-queue")).toBe(true);
     const entry = (await client.nativeQueueRead!(conversationId)).find(row => row.entryId === operationId)!;
     const version = entry.versions.find(row => row.revision === entry.revision)!;
-    await client.nativeQueueTransition!(operationId, { phase: "prepared", input: [{ type: "text", text: version.text }], binding: entry.binding });
-    await client.nativeQueueTransition!(operationId, { phase: "acknowledged", nativeSubmissionId: "native-held-send" });
+    expect(version.origin).toEqual(origin);
+    if (outcome === "queued") {
+      await client.nativeQueueTransition!(operationId, { phase: "prepared", input: [{ type: "text", text: version.text }], binding: entry.binding });
+      await client.nativeQueueTransition!(operationId, { phase: "acknowledged", nativeSubmissionId: "native-held-send" });
+    }
     nativeHeld = true;
     const owner = runtime.registry.readOnlySnapshot().deliveryOperationOwners[operationId]!;
     expect(owner).toMatchObject({ command: { kind: "send", policy: "queue" } });
@@ -98,10 +119,12 @@ test("an ordinary queue send already held by Codex is removed before its seat me
 
     expect(nativeDeletionConfirmed).toBe(true);
     expect(nativeHeld).toBe(false);
-    expect(runtime.registry.readOnlySnapshot().heldDeliveries[owner.deliveryId]?.state).toBe("failed");
-    expect(redirected).toBe(1);
+    if (redirects) expect(runtime.registry.readOnlySnapshot().heldDeliveries[owner.deliveryId]?.state).toBe("failed");
+    else expect(runtime.journal.operationResult(operationId)?.receipt.reason).toBe(outcome);
+    expect(redirected).toBe(redirects ? 1 : 0);
   } finally {
     await runtime.close();
+    resetTeamStoreForTests();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

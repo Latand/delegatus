@@ -5,6 +5,7 @@ import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { processIdentityStatus, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { terminateStructuredHostTree } from "@/lib/runtime/structuredHostControl";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
+import { recheckWaitingMessages } from "@/lib/runtime/queuedAuthor";
 import { kickStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { existingTeamStore, type TeamStore, type MemberRevocation, type MemberRevocationTarget } from "./store";
@@ -265,8 +266,12 @@ async function reconcile(ports: RevocationPorts): Promise<boolean> {
   const assertActive = ports.assertActive ?? (() => {
     if (!viewerReleaseOwnsTraffic()) throw new Error("revocation lost Viewer release authority");
   });
+  // An unrelated host can take a full queue pass to answer. Start the
+  // member's shutdown immediately and join the pass before confirming it.
+  const queueCheck = recheckWaitingMessages(registry, assertActive)
+    .then(() => null, () => "waiting messages still need an access check");
+  const checked: { id: string; error: string | null }[] = [];
   const deadline = performance.now() + 250;
-  let complete = true;
   for (const revocation of pending) {
     let error: string | null = null;
     try {
@@ -281,12 +286,15 @@ async function reconcile(ports: RevocationPorts): Promise<boolean> {
         if (performance.now() >= deadline) break;
       }
     } catch (cause) { error = cause instanceof Error ? cause.message.slice(0, 240) : "revocation unavailable"; }
-    const done = !error && revocation.planned !== false && !store.revocationTargetsPending(revocation.id);
-    store.settleRevocationProgress(revocation.id, done, error, now());
-    complete &&= done;
+    checked.push({ id: revocation.id, error });
     if (performance.now() >= deadline) break;
   }
-  return complete && !store.memberRevocationPending();
+  const queueError = await queueCheck;
+  for (const { id, error } of checked) {
+    const done = !error && !queueError && !store.revocationTargetsPending(id);
+    store.settleRevocationProgress(id, done, error ?? queueError, now());
+  }
+  return !store.memberRevocationPending();
 }
 
 export function startMemberRevocationWorker(): void {

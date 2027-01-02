@@ -1021,6 +1021,7 @@ function isLegacyReviewConversion(value: unknown): boolean {
 function isDecisionAnswer(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const answer = value as Record<string, unknown>;
+  const actor = answer.actor as { kind?: unknown; memberId?: unknown } | null;
   return typeof answer.clientRequestId === "string" && answer.clientRequestId.length > 0 && answer.clientRequestId.length <= 200
     && typeof answer.expectedRevision === "string" && /^[0-9a-f]{64}$/.test(answer.expectedRevision)
     && typeof answer.stageId === "string" && answer.stageId.length > 0
@@ -1029,7 +1030,8 @@ function isDecisionAnswer(value: unknown): boolean {
     && typeof answer.question === "string"
     && typeof answer.answer === "string" && answer.answer.trim().length > 0 && answer.answer.length <= MAX_DECISION_ANSWER_CHARS
     && (answer.sameConversation === undefined || answer.sameConversation === true)
-    && isActor(answer.actor) && typeof answer.at === "string";
+    && (isActor(answer.actor) || actor?.kind === "member" && typeof actor.memberId === "string" && /^m_[a-zA-Z0-9_-]{1,128}$/.test(actor.memberId))
+    && typeof answer.at === "string";
 }
 
 const MERGE_STATES = new Set(["refreshing", "queued", "checking", "waiting-checks", "updating", "merging", "merged", "blocked", "cancelled"]);

@@ -10,7 +10,8 @@ import { pipelineRoleLookup } from "./roles";
    mock and the state directory is private to this file, so nothing here can
    reach a host, an account or the operator's registry. */
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-graph-edits-"));
-const { createPipelineFromRequest, patchPipeline, tickPipelines } = await import("./engine");
+const { createPipelineFromRequest, tickPipelines } = await import("./engine");
+const { patchPipeline } = await import("./operatorPatch.fixture");
 const { registerPipelineTick } = await import("./controllerSignal");
 const { loadPipelines, savePipelines } = await import("./store");
 const { graphDigest, stageDigest } = await import("./stageDigest");

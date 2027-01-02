@@ -20,7 +20,9 @@ import { parseRuntimeCommand, parseRuntimeIdleKillFence, parseRuntimeKillTargets
 import { withConversationActuation, type ActuationLease } from "@/lib/deliveryActuation";
 import { parseSelectedContextRef, type SelectedContextRef } from "@/lib/selection/selectedContext";
 
-import { parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
+import { nativeQueueDeliveryKey } from "./deliveryDedup";
+import { recoverPersonOrigin } from "@/lib/team/authorship";
+import { AUTHOR_ACCESS_LOST, AUTHOR_NOT_FOUND, parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
 import { relayBinding } from "@/lib/monitor/legatusRelay";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
@@ -54,6 +56,8 @@ export interface StructuredDeliveryEffect {
 export type StructuredDeliveryTransition = "queued" | "delivering" | "applying" | "delivered" | "applied" | "answered" | "interrupted" | "failed" | "uncertain";
 
 interface StructuredOperationStatus {
+  idempotencyKey?: string;
+  nativeQueue?: { entryId: string; revision: number };
   kind?: string;
   retirementClaim?: RuntimeRetirementClaim | null;
   status: string;
@@ -102,6 +106,9 @@ export interface StructuredDeliveryQueuePort {
     /** The durable settlement fence an add's first actuation must pass. */
     settled?: () => Promise<Evidence<boolean>>,
   ): Promise<NativeQueueExecution>;
+  authorAccess?(conversationId: string, origin?: MessageOrigin): "allowed" | "denied" | "unknown";
+  missingSender?(conversationId: string): boolean;
+  withdrawHeldAdd?(operationId: string, reason: string): Promise<void>;
   /** Whether an add stays in this queue until the conversation is idle, and
       then opens its own turn, instead of entering Codex's queue. */
   holdsNativeAdd?(origin?: MessageOrigin): boolean;
@@ -929,10 +936,12 @@ async function sendWithReadRetry(host: EngineHost, entry: QueueEntry, firstDispa
       observeTiming?.("host-send");
       return await host.send(entry, attempt === 1 ? firstDispatch : undefined, authorize, observeTiming);
     } catch (error) {
-      if (attempt > 1 && error instanceof RoleMemoryRefusal && error.message === ROLE_MEMORY_CHANGED_MESSAGE) {
+      if (attempt > 1 && ((error instanceof RoleMemoryRefusal && error.message === ROLE_MEMORY_CHANGED_MESSAGE)
+        || (error instanceof StructuredSendRefusedError && error.message === AUTHOR_ACCESS_LOST)
+        || error instanceof StructuredDispatchDeferredError)) {
         // An earlier call may have written before its confirmation read failed.
         // This authorization refusal proves only that the retry did not write.
-        throw new Error(`${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${ROLE_MEMORY_CHANGED_MESSAGE}`);
+        throw new Error(`${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${error.message}`);
       }
       // A failed confirmation read can follow a successful write.
       if (entry.origin?.kind === "operator" || attempt === THREAD_READ_ATTEMPTS || !isThreadReadTimeout(error)) throw error;
@@ -2104,6 +2113,7 @@ export class StructuredDeliveryQueue {
       effects = effects.filter(isControlEffect);
       if (effects.length === 0) return true;
     }
+    const unknownAuthors = new Set<string>();
     const openEffects: DeliveryEffect[] = [];
     const durableStatuses = new Map<string, StructuredOperationStatus | null>();
     let nativeReceiptUnavailable = false;
@@ -2136,6 +2146,52 @@ export class StructuredDeliveryQueue {
         this.firstDispatches.delete(effect.operationId);
         this.contendedRecoveries.delete(effect.operationId);
         continue;
+      }
+      // Visit all queued authors before a busy head, a switch or a missing
+      // host can stop the lane. The journal fences both paths against a
+      // concurrent hand-over. A later write checks live access again.
+      if ((isMessageEffect(effect) || effect.kind === "answer" || (effect.kind === "native-queue" && effect.action === "add"))
+        && (effect.origin?.teammate || effect.origin?.contributors?.length) && (durable.value?.status === "pending" || durable.value?.status === "queued")
+        && !durable.value.deliveryUnverified && durable.value.reason !== "delivery-auto-retry") {
+        let authorMissing = false;
+        if (effect.origin.kind === "operator" && effect.origin.teammate && !effect.origin.teammateId) {
+          const receipt = durable.value;
+          // Direct Codex adds record the version key. A send converted to
+          // an add still uses the original browser submission key.
+          let key = receipt.kind === "native-queue" && receipt.nativeQueue
+            ? nativeQueueDeliveryKey(receipt.nativeQueue.entryId, receipt.nativeQueue.revision) : receipt.idempotencyKey;
+          if (receipt.presentationOperationId && receipt.presentationOperationId !== effect.operationId) {
+            const original = await this.checking(lane, effect, "reading the original submission", () => this.readStatus(receipt.presentationOperationId!));
+            if (!original.readable) return this.fenceUnavailable();
+            key = original.value?.idempotencyKey;
+          }
+          const recovered = recoverPersonOrigin(effect.origin, effect.conversationId, key);
+          if (recovered) {
+            effect.origin = recovered;
+            authorMissing = !recovered.teammateId;
+          }
+        }
+        const access = this.port.authorAccess?.(effect.conversationId, effect.origin);
+        // Preserve the Telegram refusal for an absent agent. A failed
+        // membership read on an existing sender must stay retryable.
+        const missing = access === "unknown" && effect.kind === "answer" && effect.origin.kind === "agent"
+          && effect.origin.conversationId && !effect.origin.teammateId && this.port.missingSender?.(effect.origin.conversationId)
+          && this.port.telegramFence?.(effect.conversationId, effect.origin);
+        if (!missing && effect.origin.kind === "agent" && (effect.origin.conversationId || effect.origin.role === "pipeline")
+          && effect.origin.teammate && !effect.origin.teammateId) authorMissing = true;
+        if (access === "unknown" && !missing && !authorMissing) unknownAuthors.add(effect.operationId);
+        if (access === "denied" || missing || authorMissing) {
+          const reason = authorMissing ? AUTHOR_NOT_FOUND : missing ? TELEGRAM_HELD_FOR_OWNER : AUTHOR_ACCESS_LOST;
+          if (effect.kind === "native-queue") {
+            if (!this.port.withdrawHeldAdd) throw new Error("native queue withdrawal unavailable");
+            await this.port.withdrawHeldAdd(effect.operationId, reason);
+            this.settleProgress(effect.operationId, "failed", reason);
+          } else {
+            await this.transitionUnlessSettled(effect.operationId, "failed", { reason },
+              { fromStatuses: ["pending", "queued"] });
+          }
+          continue;
+        }
       }
       // The acknowledgement may have vanished after journal admission. Recover
       // an unconditional kill's saved cohort before expiry or any actuation.
@@ -2417,7 +2473,7 @@ export class StructuredDeliveryQueue {
     for (const [index, effect] of effects.entries()) {
       const priorityRuntimeCanJoin = effect.kind === "send" && effect.policy === "interrupt-active" && effect.origin?.kind === "operator"
         && effect.runtime && pendingBatch.every(p => !p.effect.runtime);
-      if (pendingBatch.length && (!canCoalesce(effect)
+      if (pendingBatch.length && (unknownAuthors.has(effect.operationId) || !canCoalesce(effect)
         || pendingBatch[0]!.host !== this.resolveHost(effect.conversationId)
         || effect.kind === "send" && pendingBatch[0]!.effect.turnId !== effect.turnId
         || (JSON.stringify(pendingBatch[0]!.effect.runtime) !== JSON.stringify(effect.kind === "send" || effect.kind === "steer" ? effect.runtime : undefined)
@@ -2439,6 +2495,12 @@ export class StructuredDeliveryQueue {
           replacesTurn: effect.kind !== "inject" && effect.policy === "interrupt-active" };
       }
       if (this.port.handoffHeld?.()) { blockRest("update-handoff"); this.noteWait(effect, "update-handoff"); return true; }
+      if (unknownAuthors.has(effect.operationId)) {
+        this.noteWait(effect, "evidence-unreadable", { wake: "retry", detail: "message author access is unavailable" });
+        blockRest("conversation-busy", "retry");
+        this.retrySoon();
+        return true;
+      }
       const seat = !isControlEffect(effect) && !isReconfigureEffect(effect)
         && !(effect.kind === "native-queue" && (effect.action === "delete" || effect.action === "reorder")) ? await (this.port.seatRecipientAsync?.(effect.conversationId) ?? this.port.seatRecipient?.(effect.conversationId)) : undefined;
       if (seat?.kind === "unknown") {
@@ -3378,7 +3440,8 @@ export class StructuredDeliveryQueue {
     if ("error" in outcome) {
       const error = outcome.error;
       const reason = failureReason(error);
-      if (error instanceof RoleMemoryRefusal && reason === ROLE_MEMORY_CHANGED_MESSAGE) {
+      if ((error instanceof RoleMemoryRefusal && reason === ROLE_MEMORY_CHANGED_MESSAGE)
+        || (error instanceof StructuredSendRefusedError && reason === AUTHOR_ACCESS_LOST)) {
         // The queued snapshot can predate another executor's retry. Read the
         // evidence retained by our committed fence before claiming non-execution.
         const current = await this.readStatus(effect.operationId);
@@ -4884,6 +4947,12 @@ export class StructuredDeliveryQueue {
         throw new StructuredAnswerError("attention changed before dispatch", "unavailable");
       }
       if (effect.kind === "answer") {
+        const access = this.port.authorAccess?.(effect.conversationId, effect.origin);
+        if (access === "unknown") return deferControl("message author access is unavailable");
+        if (access === "denied") {
+          await this.transitionUnlessSettled(effect.operationId, "failed", { reason: AUTHOR_ACCESS_LOST }, { fromStatuses: ["delivering"] });
+          return { blocked: false, terminated: false };
+        }
         if (this.port.telegramFence?.(effect.conversationId, effect.origin)) throw new StructuredSendRefusedError(TELEGRAM_HELD_FOR_OWNER);
         hostCallStarted = true;
         await host.answer(effect.attentionId!, effect.resolution);

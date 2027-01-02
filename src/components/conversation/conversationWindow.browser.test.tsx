@@ -9426,6 +9426,59 @@ describe("figures in the feed", () => {
   }, 900_000);
 });
 
+describe("messages held for a busy conversation", () => {
+  browserTest("author access refusal and removal at desktop and phone width", async () => {
+    const out = path.resolve(".artifacts/held-author");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const engine of ["codex", "claude"]) for (const width of [1440, 390])
+        for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const claude = engine === "claude";
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=${claude ? "held-claude" : "held-author"}&lang=${lang}`,
+          { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390);
+        try {
+          if (claude) await page.locator("[data-receipts-chip]").click();
+          const refusal = page.locator(claude ? '[data-operation="refused"] [data-receipt-status]' : '[data-entry="refused"] [data-testid="native-queue-row-status"]');
+          const remove = page.locator(claude ? '[data-operation="waiting"] [data-receipt-discard]' : '[data-entry="waiting"] [data-testid="native-queue-delete"]');
+          await remove.waitFor();
+          await page.evaluate(() => document.fonts.ready);
+          expect(await refusal.innerText()).toContain(translate(lang, "receipt.human.authorAccessLost"));
+          expect(await remove.innerText()).toBe(translate(lang, claude ? "runtime.receipt.discard" : "queue.delete"));
+          if (claude) {
+            expect(await page.locator('[data-operation="peer"] [data-receipt-status]').isVisible()).toBe(true);
+            expect(await page.locator("[data-receipt-discard]").count()).toBe(1);
+          } else expect(await page.locator('[data-entry="refused"] button').count()).toBe(0);
+          const visible = (item: typeof remove) => item.evaluate(element => {
+            const rect = element.getBoundingClientRect();
+            const parent = element.closest("ul, details")!.getBoundingClientRect();
+            const header = element.closest("details")?.querySelector("summary")?.getBoundingClientRect();
+            return rect.top >= (header?.bottom ?? parent.top) && rect.bottom <= parent.bottom && rect.left >= 0 && rect.right <= innerWidth;
+          });
+          const frame = `${engine}-${width}-${lang}-${theme}`;
+          expect(await visible(refusal)).toBe(true);
+          expect(await refusal.evaluate(el => [el, ...el.querySelectorAll("*")].every(child => child.scrollWidth <= child.clientWidth + 1))).toBe(true);
+          if (claude && width === 390) {
+            await page.screenshot({ path: path.join(out, `${frame}-reason.png`) });
+            await remove.evaluate(async element => {
+              const list = element.closest("details")!;
+              list.scrollTop = list.scrollHeight;
+              // Let the composer remeasure the list after scrolling.
+              await new Promise(requestAnimationFrame);
+              await new Promise(requestAnimationFrame);
+            });
+          }
+          expect(await visible(remove)).toBe(true);
+          if (claude) expect(await visible(page.locator('[data-operation="peer"] [data-receipt-status]'))).toBe(true);
+          await page.screenshot({ path: path.join(out, `${frame}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); served.stop(); }
+  }, 180_000);
+});
+
 browserTest("compacted delivery returns to its send time and only the unknown message stays counted", async () => {
   const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "delivery-history");
   fs.mkdirSync(out, { recursive: true });

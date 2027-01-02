@@ -119,7 +119,7 @@ test.each([
     lane.runs[0]!.attempts[0]!.conversationId = conversation.id;
     savePipelines([lane]);
     const prompt = "Use the current stage instruction to repair the refusal.";
-    expect((await rawPatchPipeline(lane.id, { action: "override-stage", stageId: "build", prompt }, f.h.ports)).error).toBeUndefined();
+    expect((await rawPatchPipeline(lane.id, { action: "override-stage", stageId: "build", prompt }, f.h.ports, { kind: "operator" })).error).toBeUndefined();
     const original = structuredClone(current().runs[0]!.attempts[0]!);
     const receipts = path.join(stageGitReceiptDirectory(original.launchId!), "commits");
     const recorded = fs.readdirSync(receipts).sort().map(name => [name, fs.readFileSync(path.join(receipts, name), "utf8")]);

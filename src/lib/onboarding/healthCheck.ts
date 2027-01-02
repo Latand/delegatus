@@ -813,7 +813,8 @@ export async function productionHealthCheckPorts(): Promise<HealthCheckPorts> {
     },
     cleanup: (input) => cleanupHealthRun(input, {
       closePipeline: async (id) => {
-        const closed = await patchPipeline(id, { action: "close", acknowledgeHosts: true });
+        const closed = await patchPipeline(id, { action: "close", acknowledgeHosts: true }, undefined,
+          { kind: "agent", role: "health-check", conversationId: null });
         return closed.error ?? null;
       },
       pipeline: (id) => getPipeline(id),

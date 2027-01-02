@@ -1,6 +1,7 @@
 import type { SelectedContextRef } from "@/lib/selection/selectedContext";
 import type { NativeQueuedSubmission, NativeQueueSnapshot } from "@/lib/runtime/nativeCodexQueue";
-import type { NativeQueueRecord } from "@/lib/runtime/nativeQueueContracts";
+import { authorRefusal } from "@/lib/runtime/messageOrigin";
+import { heldByDelegatus, type NativeQueueRecord } from "@/lib/runtime/nativeQueueContracts";
 import type { RuntimeSendSettings } from "@/lib/runtime/contracts";
 import type { StructuredImageRef } from "@/lib/runtime/structuredContent";
 
@@ -137,12 +138,6 @@ function nativeOrder(items: readonly NativeQueuedSubmission[] | null | undefined
   return order;
 }
 
-/** A teammate's message never enters Codex's queue: Delegatus holds it until the
-    running turn ends and starts a turn with it, so no acknowledgement is due. */
-function heldByDelegatus(entry: NativeQueueRecord): boolean {
-  return entry.state === "admitted" && !entry.nativeSubmissionId && latestVersion(entry)?.origin?.teammate === true;
-}
-
 /**
  * What this row may offer, and the one sentence that says why when it offers
  * nothing.
@@ -164,7 +159,7 @@ function rowActions(
   busy: boolean,
   turn: NativeQueueViewInput["turn"],
 ): { actions: NativeQueueRowAction[]; blocked: NativeQueueBlocked | null } {
-  if (heldByDelegatus(entry)) return { actions: [], blocked: { code: "held" } };
+  if (heldByDelegatus(entry)) return { actions: !busy && entry.canRemoveHeld ? ["delete"] : [], blocked: { code: "held" } };
   if (busy) return { actions: [], blocked: { code: "busy" } };
   if (entry.dispatchedRevision !== null || entry.state === "dispatching") {
     return { actions: [], blocked: { code: "dispatched" } };
@@ -189,7 +184,7 @@ function rowActions(
       : { actions: [], blocked: { code: "withdrawn-running" } };
   }
   if (!entry.nativeSubmissionId) return { actions: [], blocked: { code: "unacknowledged" } };
-  return { actions: ["edit", "delete", "move", "send-now"], blocked: null };
+  return { actions: entry.canRemoveHeld === false ? ["edit", "move", "send-now"] : ["edit", "delete", "move", "send-now"], blocked: null };
 }
 
 export function projectNativeQueue(input: NativeQueueViewInput): NativeQueueView {
@@ -200,10 +195,11 @@ export function projectNativeQueue(input: NativeQueueViewInput): NativeQueueView
      still dispatch, and counting delivered messages into its header read
      "129 messages" above a queue holding one. History belongs to the transcript,
      which is where a delivered message actually appears. */
-  const live = input.entries.filter((entry) => !TERMINAL.has(entry.state));
+  const live = input.entries.filter((entry) => !TERMINAL.has(entry.state)
+    || (entry.state === "refused" && authorRefusal(entry.reason)));
   const rows: NativeQueueRow[] = live.map((entry) => {
     const version = latestVersion(entry);
-    const busy = inFlight.has(entry.entryId) || (entry.mutationOperationId !== null && entry.state !== "uncertain");
+    const busy = inFlight.has(entry.entryId) || (!heldByDelegatus(entry) && entry.mutationOperationId !== null && entry.state !== "uncertain");
     const { actions, blocked } = rowActions(entry, busy, input.turn);
     return {
       entryId: entry.entryId,

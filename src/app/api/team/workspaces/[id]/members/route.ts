@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { crossOrigin, readJson, requireMember, teamErrorResponse, teamJson } from "@/lib/team/http";
+import { recheckWaitingMessages } from "@/lib/runtime/queuedAuthor";
 import { TeamError } from "@/lib/team/members";
 import { requireWorkspaceManager, workspaceScope } from "@/lib/team/workspaceAccess";
 
@@ -59,6 +60,7 @@ export async function DELETE(req: NextRequest, ctx: Context): Promise<NextRespon
       if (typeof body.memberId !== "string") throw new TeamError("member_required", "choose a member");
       authed.store.removeWorkspaceMember(id, body.memberId);
     });
+    void recheckWaitingMessages().catch(() => console.error("[team] queued messages await an access check"));
     return teamJson({ ok: true });
   } catch (error) { return teamErrorResponse(error); }
 }

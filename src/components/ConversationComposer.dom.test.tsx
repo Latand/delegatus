@@ -8,6 +8,7 @@ import { createRoot, type Root } from "react-dom/client";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { FileEntry } from "@/lib/types";
 import { setLocale, translate } from "@/lib/i18n";
+import { resetDeliveryProgressPollerForTests } from "@/hooks/useDeliveryProgress";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 
 import { appendComposerDraft, mergeRuntimeReceipts, RuntimeComposerReceipts, ConversationComposer } from "./ConversationComposer";
@@ -1378,8 +1379,13 @@ async function runTimeoutThenQueuedAdmission(locale: "en" | "uk", viewportWidth:
   const prompt = "довгий виробничий запит — ship the composer reconciliation contract";
   const sentKeys: string[] = [];
   const recoveries: Array<{ url: string; method: string; body: unknown }> = [];
+  resetDeliveryProgressPollerForTests();
+  const permission = Promise.withResolvers<Response>();
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
+    if (url === "/api/runtime/delivery-progress?operationId=op-timeout-terminal-0001&progressOnly=1") {
+      return permission.promise;
+    }
     if (url === "/api/conversation-host") {
       const body = JSON.parse(String(init?.body)) as { clientMessageId: string; text: string };
       sentKeys.push(body.clientMessageId);
@@ -1496,6 +1502,9 @@ async function runTimeoutThenQueuedAdmission(locale: "en" | "uk", viewportWidth:
     expect(summary.querySelector("[data-receipt-pending-count] [data-receipt-count-value]")?.textContent).toBe("1");
     expect(host.querySelectorAll('[data-operation="op-timeout-terminal-0001"]')).toHaveLength(1);
     expect(host.querySelectorAll("[data-receipt-uncertain-retry]")).toHaveLength(1);
+    // Recovery proves admission. Only the progress response confirms the viewer may withdraw it.
+    expect(host.querySelector("[data-receipt-discard]")).toBeNull();
+    await settle(() => permission.resolve(Response.json({ records: [], removable: ["op-timeout-terminal-0001"] })));
     expect(host.querySelectorAll("[data-receipt-discard]")).toHaveLength(1);
     expect(host.querySelector("[data-outbox-retry], [data-outbox-cancel]")).toBeNull();
     expect(host.querySelector('[data-optimistic-message="true"]')?.textContent).toContain(prompt);

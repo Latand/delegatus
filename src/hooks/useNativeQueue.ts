@@ -278,6 +278,12 @@ export function useNativeQueue(
       });
       const error = answer.body.code === ATTACHMENT_OUTSIDE_PROJECT ? translate(getLocale(), "queue.picturesOutsideProject")
         : typeof answer.body.error === "string" ? answer.body.error : "";
+      const withdrawn = answer.body.withdrawn as Record<string, unknown> | undefined;
+      if (answer.status === 200 && mutation.action === "delete" && entryId && withdrawn
+        && withdrawn.entryId === entryId && withdrawn.conversationId === conversationId
+        && withdrawn.expectedRevision === mutation.expectedRevision && withdrawn.idempotencyKey === idempotencyKey) {
+        return { ok: true, status: answer.status };
+      }
       const carriesReceipt = Boolean(answer.body.receipt) || typeof answer.body.operationId === "string";
       /* NO RECEIPT AT ALL. The route answered before the journal did — a parser
          refusal, an ownership conflict, a host that is not there — so there is no
