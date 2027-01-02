@@ -41,9 +41,16 @@ jobs:
         if: github.event.pull_request.state == 'open' && !startsWith(github.head_ref, 'merge-batch/')
         id: inputs
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/docker-image-scope.cjs "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+        shell: bash
+        # The event's base commit can be an old one. The script compares from
+        # the merge base of the head and the base branch's current tip.
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --force origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          base_sha="$(git rev-parse --verify "refs/remotes/origin/${BASE_REF}^{commit}")"
+          node scripts/docker-image-scope.cjs "$base_sha" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
       - name: Finish closure or merge-batch cancellation without a build
         if: github.event.pull_request.state != 'open' || startsWith(github.head_ref, 'merge-batch/')
         run: echo 'Image verification skipped for a closed PR or merge batch.'

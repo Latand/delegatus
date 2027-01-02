@@ -1,5 +1,6 @@
 import { emptyBackgroundTaskLedger, foldBackgroundTaskRecords, pendingBackgroundTasks } from "@/lib/pipelines/backgroundTasks";
 import { recordValue, recordsValue } from "@/lib/scanner/json";
+import { codexTurnMode } from "@/lib/scanner/codexTurnMode";
 import { lastTurnFromRecords } from "@/lib/scanner/turnDuration";
 import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
 import { checkCommand, waitShapedCall, type AgentActivityFacts } from "./agentActivity";
@@ -81,5 +82,6 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
   }
   const openCall = [...calls.values()].sort((a,b) => b.at - a.at).find(p => waitShapedCall(p.call))?.call ?? [...calls.values()].at(-1)?.call ?? null;
   const background = pendingBackgroundTasks(foldBackgroundTaskRecords(emptyBackgroundTaskLedger(), currentRecords), nowMs).filter(t => t.kind !== "wakeup").map(task => ({ id: task.id, description: taskLabels.get(task.id) ?? null }));
-  return { lastRecordAt, turnStartedAt, turnBoundaryFound, openCall, recentWait, background };
+  return { lastRecordAt, turnStartedAt, turnBoundaryFound, openCall, recentWait, background,
+    ...(codex && codexTurnMode(records) === "persistent" ? { persistent: true as const } : {}) };
 }

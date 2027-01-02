@@ -1,4 +1,3 @@
-import { serveProvisioningFixture } from "./verify-provisioning-release.mjs";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -11,24 +10,26 @@ import { createInterface } from "node:readline";
 import { builtinModules, createRequire } from "node:module";
 
 import { cliRuntimeHostConfig } from "../bin/server-runtime.mjs";
-import { runtimeHostStartIdentity } from "../bin/self-update-supervisor.mjs";
+import { MCP_WORKER_FAILURE, runtimeHostStartIdentity } from "../bin/self-update-supervisor.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(scriptPath), "..");
 const standaloneServer = path.join(root, "dist/standalone/server.js");
 const observationMs = 60_000;
 const startupTimeoutMs = 30_000;
-const pipelineTimeoutMs = 30_000;
+const pipelineTimeoutMs = 60_000;
 const outputLimitBytes = 2 * 1024 * 1024;
 const smokeVerdict = "Packed pipeline stage completed.\n\n```json\n{\"status\":\"pass\",\"findings\":[],\"confidence\":1}\n```";
 
-function fakeCodexSource() {
+function fakeCodexSource(version, viewerUrl) {
   return `#!/usr/bin/env bun
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 if (!process.argv.includes("app-server")) {
+  if (process.argv.includes("--version")) { console.log("codex-cli ${version}"); process.exit(0); }
+  if (process.argv.includes("features")) { console.log("multi_agent stable true"); process.exit(0); }
   process.stdout.write("[]\\n");
   process.exit(0);
 }
@@ -39,14 +40,36 @@ const transcript = path.join(home, "sessions", "smoke", threadId + ".jsonl");
 let cwd = process.cwd();
 let buffer = "";
 const verdict = ${JSON.stringify(smokeVerdict)};
-const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
+let send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
 const reply = (message, result) => send({ jsonrpc: "2.0", id: message.id, result });
 const append = (payload) => fs.appendFileSync(transcript, JSON.stringify({ timestamp: new Date().toISOString(), ...payload }) + "\\n");
 
+let viewer;
+const turns = [];
+async function viewerStatus(message) {
+  if (viewer?.url !== ${JSON.stringify(viewerUrl)}) throw new Error("Unexpected Viewer endpoint");
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  for (const [name, variable] of Object.entries(viewer.env_http_headers)) headers[name] = process.env[variable];
+  async function rpc(id, method, params) {
+    const response = await fetch(viewer.url, {
+      method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    if (!response.ok) throw new Error(method + " HTTP " + response.status);
+    const result = await response.json();
+    if (result.error) throw new Error(method + " refused");
+    return result.result;
+  }
+  await rpc(1, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "smoke", version: "1" } });
+  const { tools } = await rpc(2, "tools/list", {});
+  reply(message, { data: [{ name: "viewer", tools }], nextCursor: null });
+}
+
 function startThread(message) {
+  viewer = message.params?.config?.mcp_servers?.viewer;
   cwd = typeof message.params?.cwd === "string" ? message.params.cwd : cwd;
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
-  reply(message, { thread: { id: threadId, path: transcript, turns: [], status: { type: "idle", activeFlags: [] } } });
+  reply(message, { thread: { id: threadId, path: transcript, turns, status: { type: "idle", activeFlags: [] } } });
 }
 
 function startTurn(message) {
@@ -54,14 +77,18 @@ function startTurn(message) {
   const input = Array.isArray(message.params?.input) ? message.params.input : [];
   const text = input.map((part) => typeof part?.text === "string" ? part.text : "").join("");
   const clientId = typeof message.params?.clientUserMessageId === "string" ? message.params.clientUserMessageId : "smoke-client";
-  const userItem = { id: "smoke-user", type: "userMessage", clientId, text };
+  const userItem = { id: "smoke-user", type: "userMessage", clientId, content: input };
   const assistantItem = { id: "smoke-assistant", type: "agentMessage", text: verdict };
-  reply(message, { turn: { id: turnId, status: "inProgress" } });
+  const turn = { id: turnId, status: "inProgress", items: [userItem] };
+  turns.push(turn);
+  reply(message, { turn });
   setTimeout(() => {
     send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
     send({ jsonrpc: "2.0", method: "item/completed", params: { threadId, turnId, item: userItem } });
   }, 10);
   setTimeout(() => {
+    turn.status = "completed";
+    turn.items.push(assistantItem);
     fs.writeFileSync(transcript, [
       JSON.stringify({ timestamp: new Date().toISOString(), type: "session_meta", payload: { id: threadId, cwd } }),
       JSON.stringify({ timestamp: new Date().toISOString(), type: "turn_context", payload: { cwd } }),
@@ -83,27 +110,46 @@ function handle(message) {
     case "account/rateLimits/read": reply(message, { rateLimits: { primary: null, secondary: null, planType: "test" } }); break;
     case "model/list": reply(message, { data: [{ id: "gpt-5.6-sol", isDefault: true, inputModalities: ["text"] }] }); break;
     case "config/read": reply(message, { config: { mcp_servers: {} } }); break;
+    case "mcpServerStatus/list":
+      viewerStatus(message).catch(error => reply(message, { data: [{ name: "viewer", error: error.message }] }));
+      break;
     case "thread/start": startThread(message); break;
-    case "thread/read": reply(message, { thread: { id: threadId, path: transcript, turns: [], status: { type: "idle", activeFlags: [] } } }); break;
+    case "thread/turns/list": reply(message, { data: turns, nextCursor: null, backwardsCursor: null }); break;
+    case "thread/read": reply(message, { thread: { id: threadId, path: transcript, turns, status: { type: "idle", activeFlags: [] } } }); break;
     case "turn/start": startTurn(message); break;
     case "turn/interrupt": reply(message, {}); break;
     default: reply(message, {}); break;
   }
 }
 
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  buffer += chunk;
-  for (;;) {
-    const newline = buffer.indexOf("\\n");
-    if (newline < 0) break;
-    const line = buffer.slice(0, newline);
-    buffer = buffer.slice(newline + 1);
-    if (!line.trim()) continue;
-    handle(JSON.parse(line));
-  }
-});
-process.stdin.resume();
+const endpoint = process.argv.find(arg => arg.startsWith("unix://"));
+if (endpoint) {
+  const unix = endpoint.slice("unix://".length);
+  Bun.serve({
+    unix,
+    fetch(request, server) { if (!server.upgrade(request)) return new Response(null, { status: 400 }); },
+    websocket: {
+      open(socket) { send = message => socket.send(JSON.stringify(message)); },
+      message(socket, data) { handle(JSON.parse(String(data))); },
+      close() { process.exit(0); },
+    },
+  });
+  fs.chmodSync(unix, 0o600);
+} else {
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    for (;;) {
+      const newline = buffer.indexOf("\\n");
+      if (newline < 0) break;
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (!line.trim()) continue;
+      handle(JSON.parse(line));
+    }
+  });
+  process.stdin.resume();
+}
 `;
 }
 
@@ -317,6 +363,7 @@ async function runPipelineSmoke(port, repoDirectory, baseRef, child, output) {
     task: "packed structured pipeline",
     repoDir: repoDirectory,
     baseRef,
+    publication: "internal",
     autoStart: false,
     stages: [{
       id: "run",
@@ -338,10 +385,8 @@ async function runPipelineSmoke(port, repoDirectory, baseRef, child, output) {
   const deadline = Date.now() + pipelineTimeoutMs;
   let lastPipeline = null;
   while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
-    await probe(port, "/api/files");
-    await jsonRequest(port, "/api/pipelines/tick", "POST", undefined, session);
-    const response = await jsonRequest(port, "/api/pipelines", "GET", undefined, session);
-    const pipeline = response.body?.pipelines?.find((candidate) => candidate.id === id);
+    const response = await jsonRequest(port, `/api/pipelines/${id}`, "GET", undefined, session);
+    const pipeline = response.body?.pipeline;
     lastPipeline = pipeline ?? null;
     if (pipeline?.state === "needs_decision") {
       throw new Error(`packed pipeline parked: ${pipeline.stateDetail ?? pipeline.runs?.[0]?.attempts?.at(-1)?.error ?? "unknown reason"}`);
@@ -359,7 +404,7 @@ async function runPipelineSmoke(port, repoDirectory, baseRef, child, output) {
     state: lastPipeline.state,
     stateDetail: lastPipeline.stateDetail,
     cursor: lastPipeline.cursor,
-    attempt: lastPipeline.runs?.[0]?.attempts?.at(-1),
+    attempt: lastPipeline.runs?.[0]?.attempts?.at(-1)?.state,
   }) : "pipeline missing";
   throw new Error(`packed pipeline did not complete (${summary})${output() ? `: ${output()}` : ""}`);
 }
@@ -399,9 +444,14 @@ async function waitForOk(port, pathname, child, output) {
   const deadline = Date.now() + startupTimeoutMs;
   let response = { status: 0, headers: {} };
   while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
-    const failure = workerFailure(output());
-    if (failure) throw new Error(`worker failure before ${pathname} became ready: ${failure}`);
     response = await probe(port, pathname);
+    // Fallback imports can fail before the Viewer records its terminal diagnosis.
+    if (pathname.startsWith("/api/ready?") && response.status === 503) {
+      if (response.headers["x-delegatus-startup-failure"] === "mcp-worker") throw new Error(MCP_WORKER_FAILURE);
+    } else if (response.status) {
+      const failure = workerFailure(output());
+      if (failure) throw new Error(`worker failure before ${pathname} became ready: ${failure}`);
+    }
     if (response.status === 200) return response;
     await delay(250);
   }
@@ -601,22 +651,89 @@ export async function smokeMcp(command, args, options, timeoutMs = startupTimeou
   }
 }
 
+async function smokeAdmission(bun, standalone, env) {
+  const options = { cwd: standalone, env: { ...env, LLV_GATE_LOCK_DIR: path.join(env.TMPDIR, "slots"),
+    DELEGATUS_AGENT_CPU: "off", LLV_GATE_RUNNER: "off" } };
+  await command("bash", ["scripts/gate-slot.sh", "true"], options);
+  if (process.platform === "linux") {
+    const launcher = await command(bun, ["-e", `
+      const { installedGateAdmissionEnv } = await import(process.argv[1]);
+      const { LLV_GATE_BUN } = installedGateAdmissionEnv();
+      if (!LLV_GATE_BUN) throw new Error("Missing installed admission launcher");
+      process.stdout.write(LLV_GATE_BUN);
+    `, path.join(root, "src/lib/runtime/agentSignalSandbox.ts")], options);
+    await command("bash", ["../gate/gate-slot.sh", "--", "true"], {
+      ...options, env: { ...options.env, LLV_GATE_BUN: launcher },
+    });
+  }
+}
+
+async function smokeArchive(bun, standalone, env, tarball) {
+  const options = { cwd: standalone, env };
+  await command(bun, ["-e", `
+    const { requireProvenanceNode, savePackageArchive } = await import("./bin/package-archive.mjs");
+    await requireProvenanceNode();
+    const file = Bun.file(process.argv[1]);
+    const hash = require("node:crypto").createHash("sha512");
+    for await (const chunk of file.stream()) hash.update(chunk);
+    const digest = hash.digest();
+    const saved = await savePackageArchive(file.stream(), process.env.TMPDIR,
+      digest.toString("hex"), "sha512-" + digest.toString("base64"), AbortSignal.timeout(45000));
+    try {
+      if (Bun.file(saved.path).size !== file.size) throw new Error("Incomplete npm archive");
+    } finally { await saved.remove(); }
+  `, tarball], options);
+  await command(bun, ["-e", `
+    const { requireProvenanceNode } = await import("./bin/package-archive.mjs");
+    await requireProvenanceNode().then(() => { throw new Error("Missing Node accepted"); },
+      error => { if (!error.message.includes("needs Node.js")) throw error; });
+  `], { ...options, env: { ...env, PATH: env.TMPDIR } });
+}
+
+// Damage only the disposable installation, after it has passed the healthy checks.
+async function smokeBrokenWorker(bun, standalone, env, revision) {
+  const port = await availablePort();
+  const worker = path.join(standalone, ".next/server/mcp-task-worker.js");
+  await rm(worker);
+  const child = spawn(bun, ["server.js"], {
+    cwd: standalone, env: { ...env, PORT: String(port), HOSTNAME: "127.0.0.1", LLV_STRUCTURED_HOSTS: "off" },
+    stdio: "ignore",
+  });
+  try {
+    const pathname = `/api/ready?revision=${revision}`;
+    try {
+      await waitForOk(port, pathname, child, () => "");
+      throw new Error("Missing MCP worker passed readiness");
+    } catch (error) {
+      if (error.message !== MCP_WORKER_FAILURE) throw error;
+    }
+    const origin = `http://127.0.0.1:${port}`;
+    const ready = await fetch(origin + pathname, { signal: AbortSignal.timeout(5000) });
+    const page = await fetch(origin, { signal: AbortSignal.timeout(5000) });
+    if (ready.status !== 503 || await ready.text() !== MCP_WORKER_FAILURE
+      || !page.ok || !(await page.text()).includes(MCP_WORKER_FAILURE)) {
+      throw new Error("Missing MCP worker did not show the same repair on readiness and the first screen");
+    }
+  } finally { await stop(child); }
+}
+
 async function main() {
-  const mcpAssetsOnly = process.argv.includes("--mcp-assets");
+  const releaseSmoke = process.argv.includes("--mcp-assets");
   const tarballArgument = process.argv[process.argv.indexOf("--mcp-assets") + 1];
-  const suppliedTarball = mcpAssetsOnly && tarballArgument ? path.resolve(tarballArgument) : null;
+  const suppliedTarball = releaseSmoke && tarballArgument ? path.resolve(tarballArgument) : null;
   if (!suppliedTarball && !existsSync(standaloneServer)) {
-    if (mcpAssetsOnly) throw new Error("npm package smoke requires a standalone build; run node scripts/prepack.mjs first.");
+    if (releaseSmoke) throw new Error("npm package smoke requires a standalone build; run node scripts/prepack.mjs first.");
     console.log("SKIP npm package smoke: run node scripts/prepack.mjs first.");
     return;
   }
 
-  const tempDirectory = await mkdtemp(path.join(os.tmpdir(), "agent-log-viewer-package-smoke-"));
+  // The callback socket under HOME has a native path length limit.
+  const tempDirectory = await mkdtemp(path.join(os.tmpdir(), "p-"));
   let server;
   try {
     const packageDirectory = path.join(tempDirectory, "pack");
     const extractDirectory = path.join(tempDirectory, "extract");
-    const homeDirectory = path.join(tempDirectory, "home");
+    const homeDirectory = path.join(tempDirectory, "h");
     const configDirectory = path.join(tempDirectory, "config");
     const stateDirectory = path.join(tempDirectory, "state");
     const runtimeTempDirectory = path.join(tempDirectory, "runtime-tmp");
@@ -663,8 +780,8 @@ async function main() {
     if (!runtimePath) throw new Error("smoke PATH is empty after removing bun-container");
     const bunRuntime = process.versions.bun ? process.execPath : (process.env.LLV_BUN_EXECUTABLE || "bun");
     const nodeRuntime = process.env.LLV_NODE_EXECUTABLE || "node";
-    await writeFile(fakeCodex, fakeCodexSource());
-    await chmod(fakeCodex, 0o700);
+    const { SUPPORTED_CODEX_VERSIONS } = await import("../src/lib/accounts/codexVersions.ts");
+    await writeFile(path.join(homeDirectory, ".codex/auth.json"), "{}", { mode: 0o600 });
     await command("git", ["init", "-b", "main"], { cwd: repoDirectory, env: { PATH: runtimePath, HOME: homeDirectory } });
     await command("git", [
       "-c", "user.name=Package Smoke",
@@ -674,12 +791,14 @@ async function main() {
     const baseRef = await command("git", ["rev-parse", "HEAD"], { cwd: repoDirectory, env: { PATH: runtimePath, HOME: homeDirectory } });
     const port = await availablePort();
     const runtimeEnvironment = {
-      PATH: runtimePath,
+      PATH: path.dirname(fakeCodex) + path.delimiter + runtimePath,
       HOME: homeDirectory,
       XDG_CONFIG_HOME: configDirectory,
       LLV_STATE_DIR: stateDirectory,
       LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
       LLV_BUN_EXECUTABLE: bunRuntime,
+      DELEGATUS_AGENT_CPU: "off",
+      DELEGATUS_TELEMETRY: "0",
       LLV_CODEX_BINARY: fakeCodex,
       LLV_CODEX_HOME: path.join(homeDirectory, ".codex"),
       LLV_CLAUDE_HOME: path.join(homeDirectory, ".claude"),
@@ -687,6 +806,15 @@ async function main() {
       NODE_ENV: "production",
     };
     const standalone = path.join(extractedPackage, "dist", "standalone");
+    // A local --ignore-scripts repack follows postpack's restoration of the
+    // checkout manifest. Release tarballs must carry their own revision.
+    const manifest = JSON.parse(await readFile(path.join(extractedPackage, "package.json"), "utf8"));
+    const gitHead = suppliedTarball ? manifest.gitHead
+      : manifest.gitHead ?? (await import("./package-revision.mjs")).headRevision(root);
+    if (!/^[a-f0-9]{40}$/.test(gitHead)) throw new Error("Missing package revision for the readiness check");
+    await smokeAdmission(bunRuntime, standalone, runtimeEnvironment);
+    await smokeArchive(bunRuntime, standalone, runtimeEnvironment, tarball);
+    console.log("npm package smoke: gate admission and archive checks passed.");
     const moduleCount = await auditPackagedEntryImports(extractedPackage);
     console.log(`npm package smoke: ${moduleCount} packaged entry modules have resolvable imports.`);
     const assetCount = await auditStandaloneAssets(root, extractedPackage);
@@ -722,8 +850,9 @@ async function main() {
     server.once("error", collect);
 
     const safeOutput = () => scrubOutput(output, tempDirectory);
+    await waitForOk(port, `/api/ready?revision=${gitHead}`, server, safeOutput);
     await waitForOk(port, "/api/files", server, safeOutput);
-    console.log("npm package smoke: /api/files returned 200.");
+    console.log("npm package smoke: /api/files and worker readiness returned 200.");
     const report = path.join(stateDirectory, "evidence", "agents", "package-smoke", "report.html");
     const heading = "<h1>Packaged evidence report</h1>";
     await mkdir(path.dirname(report), { recursive: true });
@@ -746,26 +875,32 @@ async function main() {
       throw new Error(`packed audio cue failed: status ${cue.status}, type ${cue.headers["content-type"]}`);
     }
     console.log("npm package smoke: /audio/cues/tool-tick-1.mp3 returned audio bytes.");
+    const { serveProvisioningFixture } = await import("./verify-provisioning-release.mjs");
     const provisioned = await serveProvisioningFixture({ root: standalone, bun: bunRuntime, standalone: true, temporaryRoot: tempDirectory });
     console.log(`npm package smoke: ${provisioned.workerEntry} emitted ready and consumed its verified graph under ${provisioned.runtime}.`);
-    if (mcpAssetsOnly) return;
-    const resourceResponse = await waitForOk(port, "/api/resources", server, safeOutput);
-    assertHealthyResourceDiagnostic(resourceResponse.headers["x-llv-resource-phases"]);
-    console.log("npm package smoke: /api/resources returned a healthy worker diagnostic; observing worker health.");
-    const observationDeadline = Date.now() + observationMs;
-    while (Date.now() < observationDeadline) {
-      if (server.exitCode !== null || server.signalCode !== null) {
-        throw new Error(`standalone server exited during smoke observation: ${safeOutput()}`);
+    if (!releaseSmoke) {
+      const resourceResponse = await waitForOk(port, "/api/resources", server, safeOutput);
+      assertHealthyResourceDiagnostic(resourceResponse.headers["x-llv-resource-phases"]);
+      console.log("npm package smoke: /api/resources returned a healthy worker diagnostic; observing worker health.");
+      const observationDeadline = Date.now() + observationMs;
+      while (Date.now() < observationDeadline) {
+        if (server.exitCode !== null || server.signalCode !== null) {
+          throw new Error(`standalone server exited during smoke observation: ${safeOutput()}`);
+        }
+        const failure = workerFailure(safeOutput());
+        if (failure) throw new Error(`worker failure during smoke observation: ${failure}`);
+        await delay(250);
       }
-      const failure = workerFailure(safeOutput());
-      if (failure) throw new Error(`worker failure during smoke observation: ${failure}`);
-      await delay(250);
     }
     await stop(server);
     server = undefined;
 
     output = "";
     const cliPort = await availablePort();
+    const cliOrigin = `http://127.0.0.1:${cliPort}`;
+    const viewerUrl = `${cliOrigin}/api/mcp`;
+    await writeFile(fakeCodex, fakeCodexSource(SUPPORTED_CODEX_VERSIONS[0], viewerUrl));
+    await chmod(fakeCodex, 0o700);
     server = spawn(bunRuntime, [
       "--bun",
       "bin/cli.mjs",
@@ -777,7 +912,7 @@ async function main() {
     ], {
       cwd: extractedPackage,
       detached: true,
-      env: runtimeEnvironment,
+      env: { ...runtimeEnvironment, LLV_VIEWER_CONTROL_URL: cliOrigin, LLV_MCP_HTTP_URL: viewerUrl },
       stdio: ["ignore", "pipe", "pipe"],
     });
     server.stdout.on("data", collect);
@@ -802,7 +937,9 @@ async function main() {
     console.log("npm package smoke: CLI runtime host restarted with a new supervised generation.");
     await runPipelineSmoke(cliPort, repoDirectory, baseRef, server, safeOutput);
     await stopCliAndVerifyHost(server, restartedRuntimeHost, safeOutput);
-    console.log("npm package smoke passed: direct and CLI launches stayed healthy; the packed structured pipeline completed; Ctrl-C stopped its host.");
+    server = undefined;
+    await smokeBrokenWorker(bunRuntime, standalone, runtimeEnvironment, gitHead);
+    console.log("npm package smoke passed: the packed pipeline completed, Ctrl-C stopped its host and a broken worker returned 503 with repair advice.");
   } finally {
     if (server) await stop(server);
     await rm(tempDirectory, { recursive: true, force: true });

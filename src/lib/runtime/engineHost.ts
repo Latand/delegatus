@@ -209,6 +209,10 @@ export interface HostState {
   eventCursor: number;
   protocolVersion: string | null;
   activeTurnRef: string | null;
+  /** The effort the running turn was accepted with, where the engine takes one per turn. The launch profile holds the next turn's. */
+  activeTurnEffort?: string | null;
+  /** The model the next turn has to put the thread on, until a turn was accepted with it. */
+  replacesThreadModel?: string | null;
   /** Includes every answerable request; only validated blocking requests affect status. */
   pendingAttention: string[];
   /** The pending attentions that are tool permission requests (#2215), with

@@ -303,6 +303,78 @@ test.each(["read-only", "read-write"] as const)("a %s staging refusal parks and 
   expect(h.calls.some(call => call.startsWith("git reset --hard") || call.startsWith("git clean"))).toBe(false);
 });
 
+test.each([
+  { name: "a persistent producer works for hours", persistent: true, active: true, ends: "after-hours", passes: true },
+  { name: "an ordinary producer has twenty minutes", persistent: false, active: true, ends: "after-hours", passes: false },
+  { name: "a persistent producer whose host is gone", persistent: true, active: null, ends: "never", passes: false },
+  { name: "a persistent producer that never took the request", persistent: true, active: false, ends: "never", passes: false },
+] as const)("the commit repair window: $name", async ({ persistent, active, ends, passes }) => {
+  const h = harness();
+  await runningStage(h);
+  if (persistent) {
+    const lane = loadPipelines()[0]!;
+    Object.assign(lane.runs[0]!.attempts[0]!.effectiveRole, { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" });
+    savePipelines([lane]);
+  }
+  h.hookAnswers(refusal(WHITESPACE_REFUSAL));
+  h.advance(1_000);
+  h.endTurn(PASS);
+  await tickPipelines([], h.ports);
+  expect(h.requests).toHaveLength(1);
+  h.ports.conversationAgentActive = async () => active;
+  h.ports.publicationRepairProducerState = async () => active === null ? "gone" : active ? "active" : "idle";
+  h.advance(TICK_MS);
+  if (active !== false) h.keepWorking();
+  for (let hour = 0; hour < 3; hour += 1) { h.advance(3_600_000); await tickPipelines([], h.ports); }
+  if (ends === "after-hours" && passes) {
+    expect(loadPipelines()[0]!.state).toBe("running");
+    h.ports.conversationAgentActive = async () => false;
+    h.hookAnswers({ code: 0, stdout: "", stderr: "" });
+    h.endTurn(PASS);
+    await tickPipelines([], h.ports);
+    expect(study().state).toBe("passed");
+    expect(loadPipelines()[0]!.lastPassedCommit).toBe(STAGE_HEAD);
+  } else {
+    expect(loadPipelines()[0]!.state).toBe("needs_decision");
+    expect(loadPipelines()[0]!.stateDetail).toContain("in time");
+  }
+});
+
+/* The attempt records what it was launched with; its conversation may have changed effort since. */
+test.each([
+  { name: "launched on high and switched to the mode, as the running turn says", launched: "high", running: "persistent", change: null, passes: true },
+  { name: "launched in the mode and switched off, as the running turn says", launched: "persistent", running: "high", change: null, passes: false },
+  { name: "the mode went on before the repair turn", launched: "high", running: null, change: { fromEffort: "high", toEffort: "persistent" }, passes: true },
+  { name: "the mode went off before the repair turn", launched: "persistent", running: null, change: { fromEffort: "persistent", toEffort: "high" }, passes: false },
+] as const)("the commit repair window follows the effort the repair turn runs at: $name", async ({ launched, running, change, passes }) => {
+  const h = harness();
+  await runningStage(h);
+  const lane = loadPipelines()[0]!, attempt = lane.runs[0]!.attempts[0]!;
+  Object.assign(attempt.effectiveRole, { engine: "codex", model: "gpt-6.3-astra", effort: launched });
+  if (change) attempt.turnEndChange = { id: "stage-turn-end-fixture", requestedAt: h.ports.now(), settledAt: h.ports.now(), stageEffort: null, configuredEffort: launched, phase: "applied", ...change };
+  savePipelines([lane]);
+  h.ports.conversationTurnEffort = () => running;
+  h.hookAnswers(refusal(WHITESPACE_REFUSAL));
+  h.advance(1_000);
+  h.endTurn(PASS);
+  await tickPipelines([], h.ports);
+  expect(h.requests).toHaveLength(1);
+  h.ports.conversationAgentActive = async () => true;
+  h.ports.publicationRepairProducerState = async () => "active";
+  h.advance(TICK_MS);
+  h.keepWorking();
+  for (let hour = 0; hour < 3; hour += 1) { h.advance(3_600_000); await tickPipelines([], h.ports); }
+  expect(loadPipelines()[0]!.state).toBe(passes ? "running" : "needs_decision");
+  if (!passes) return;
+  h.ports.conversationAgentActive = async () => false;
+  h.ports.conversationTurnEffort = () => null;
+  h.hookAnswers({ code: 0, stdout: "", stderr: "" });
+  h.endTurn(PASS);
+  if (!change) return; // what a finished turn ran at is known from the recorded change
+  await tickPipelines([], h.ports);
+  expect(study().state).toBe("passed");
+});
+
 test("retry-stage refuses a settlement retry while the repair turn is still busy or queued", async () => {
   const h = harness({ access: "read-only" });
   await runningStage(h, "read-only");

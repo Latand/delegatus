@@ -19,10 +19,11 @@ import time
 
 LIB = Path(__file__).resolve().parent
 sys.path.insert(0, str(LIB))
-from snapshot import snapshot
+from snapshot import in_git, snapshot
 from wire import VERSION, CHUNK, ProtocolError, Upload, frame, receive, pack, unpack, tree_id
 
 
+MAINTENANCE = ("status", "clean", "prune", "runners")
 RUNNER_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
@@ -102,6 +103,8 @@ def parse_args():
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="exclude files in addition to .dgignore")
     p.add_argument("--only", action="append", default=[], metavar="PATH", help="send only this file or folder relative to the project (repeatable, keeps privacy filters)")
     p.add_argument("--tracked-only", action="store_true", help="Git tracked files only, including current edits")
+    p.add_argument("--outside-git", action="store_true",
+                   help="send a source directory that is in no Git checkout: every file in it except private and generated ones")
     p.add_argument("--timeout", type=int, default=None,
                    help="execution timeout in seconds, up to 86400 (default $DG_RUN_TIMEOUT, else 3600); long suites set it per project")
     p.add_argument("--queue-timeout", type=int, metavar="SECONDS",
@@ -110,12 +113,21 @@ def parse_args():
     p.add_argument("--json", action="store_true", help="use JSON for receipt lines on stderr")
     p.add_argument("command", nargs=argparse.REMAINDER)
     opts = p.parse_args()
+    # Settled before anything else: a slip in a maintenance command must never
+    # become a remote command, which would send the current folder.
+    first, *rest = opts.command or [None]
+    if first in (*MAINTENANCE, "run") and rest[:1] in (["--help"], ["-h"]):
+        p.print_help()
+        sys.exit(0)
+    if first in MAINTENANCE and rest:
+        p.error(f"{first} takes no arguments, and options go before it; nothing was sent. "
+                f"To run a program named {first} on the runner: dg-run -- {first} ...")
     if opts.light and (opts.docker or opts.image == "vm:docker"):
         p.error("--docker needs a regular slot and cannot use --light")
     opts.action = "run"
     if opts.command and opts.command[0] == "--":
         opts.command.pop(0)
-    elif len(opts.command) == 1 and opts.command[0] in ("status", "clean", "prune", "runners"):
+    elif first in MAINTENANCE:
         opts.action = opts.command.pop()
     elif opts.command and opts.command[0] == "run":
         opts.command.pop(0)
@@ -253,6 +265,9 @@ def main():
         raise ValueError("choose a project directory instead of the entire home or filesystem")
     if not root.is_dir():
         raise ValueError("source must be a directory")
+    if cfg.action == "run" and not cfg.outside_git and not in_git(root):
+        raise ValueError(f"{root} is not in a Git checkout, so nothing was listed or sent; "
+                         "add --outside-git to send every file in it except private and generated ones")
     proj = project_id(root, cfg.project, mode, project_prefix())
     rows, skipped = (snapshot(root, cfg.exclude, cfg.tracked_only, cfg.only) if cfg.action == "run" else ([], {}))
     if skipped.get("private_material") and not cfg.json:

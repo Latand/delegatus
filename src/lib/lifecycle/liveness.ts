@@ -737,7 +737,8 @@ export function evaluateActivityLiveness(input: Parameters<typeof evaluateLivene
   const verdict = evaluateLiveness({ ...input, turnVerified: verified,
     apiRequestAgeMs: requestVisible ? input.apiRequestAgeMs : null,
     settledStage: input.settledStage && activity?.state !== "checking" && !input.activityFacts?.openCall,
-    silentForMs: activity?.state === "checking" ? null : input.silentForMs });
+    // A live host in persistent mode is at work however long it stays silent.
+    silentForMs: activity && (activity.state === "checking" || input.activityFacts?.persistent) ? null : input.silentForMs });
   return { ...verdict, verified,
     activity: verified && (verdict.lifecycle === "running" || verdict.lifecycle === "stalled") ? activity : undefined };
 }

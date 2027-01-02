@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { PersistentModeUnavailableError } from "@/lib/accounts/codexPersistent";
+import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import type { FileEntry } from "@/lib/types";
 import type { ResumeSpec } from "./cli";
 import { resumeSpecForSession } from "./cli";
@@ -411,4 +413,22 @@ test("a terminal command cannot reopen a clean conversation with account instruc
   expect(resolveLaunchAttachCommand(launch)).toMatchObject({ ok: false, status: 409 });
   expect(resolveLaunchAttachCommand({ ...launch, materializedPath: entry.path,
     resolveByPath: () => { throw Error("unsafe fallback"); } })).toMatchObject({ ok: false, status: 409 });
+});
+
+test("the command resumes in persistent mode only when the conversation is recorded in it", () => {
+  const asked: (string | null | undefined)[] = [];
+  const attach = (effort: string | null | undefined, recorded?: string) => resolveAttachCommand("/root.jsonl", deps([file({ root: "codex-sessions", engine: "codex", effort })], {
+    resumeSpecFor: (_root, _path, options) => { asked.push(options?.effort); return spec(); },
+    ...(recorded ? { launchProfileForPath: () => emptyLaunchProfile({ cwd: "/repo", effort: recorded }) } : {}) }));
+  attach("persistent"); attach("persistent", "medium"); attach("high", "persistent"); attach("low");
+  expect(asked).toEqual(["high", "medium", "persistent", "low"]);
+});
+
+test("both attach paths say why a terminal without persistent mode gets no command", () => {
+  const refusal = "persistent mode is not available for gpt-6.3-astra: the installed Codex CLI 0.170.0 predates it; update the Codex CLI";
+  const refuse = () => { throw new PersistentModeUnavailableError(refusal); };
+  const entry = file({ root: "codex-sessions", engine: "codex" });
+  expect(resolveAttachCommand(entry.path, deps([entry], { resumeSpecFor: refuse }))).toEqual({ ok: false, error: refusal, status: 409 });
+  expect(resolveLaunchAttachCommand({ ...launchDeps(), resumeSpecForSession: refuse })).toEqual({ ok: false, error: refusal, status: 409 });
+  expect(() => resolveAttachCommand(entry.path, deps([entry], { resumeSpecFor: () => { throw new Error("disk"); } }))).toThrow("disk");
 });

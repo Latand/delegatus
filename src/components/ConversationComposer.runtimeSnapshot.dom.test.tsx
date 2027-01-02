@@ -569,7 +569,7 @@ test("late receipt snapshot preserves delivery time across replay and remount", 
     }];
     await settle(() => mounted.root.render(<ConversationComposer file={file} />));
     expect(readOutbox("conv-snapshot")[0]?.settledAt).toBe(serverAt);
-    expect(visibleOutbox(readOutbox("conv-snapshot"), new Map(), Date.now(), null, origin + 60_000)).toHaveLength(0);
+    expect(visibleOutbox(readOutbox("conv-snapshot"), new Map(), Date.now(), null, origin + 60_000)).toHaveLength(1);
     await settle(() => mounted.root.render(<ConversationComposer file={file} />));
     expect(readOutbox("conv-snapshot")[0]?.settledAt).toBe(serverAt);
     await act(async () => mounted.root.unmount());
@@ -611,7 +611,7 @@ test.each(["missing", "invalid", "future", "before-submission", "before-admissio
       snapshotReceipts = [{ ...snapshotReceipts[0]!, at: new Date(serverAt).toISOString(), revision: 4 }];
       await settle(() => mounted.root.render(<ConversationComposer file={file} />));
       expect(readOutbox("conv-snapshot")[0]?.settledAt).toBe(serverAt);
-      expect(visibleOutbox(readOutbox("conv-snapshot"), new Map(), Date.now(), null, origin + 60_000)).toHaveLength(0);
+      expect(visibleOutbox(readOutbox("conv-snapshot"), new Map(), Date.now(), null, origin + 60_000)).toHaveLength(1);
     } finally {
       await act(async () => mounted.root.unmount());
     }

@@ -12,6 +12,13 @@ export async function assembleStandaloneRuntime(root, standalone) {
   for (const bundle of ["mcp-server.mjs", "runtime-host.mjs", "gate"]) {
     await cp(join(root, "dist", bundle), join(bundles, bundle), { recursive: true });
   }
+  // The Linux admission launcher and direct standalone checks can both
+  // select scripts/. Replace traced helpers there with the same self-contained
+  // gate as dist/gate, leaving unrelated checkout scripts alone.
+  await cp(join(bundles, "gate"), join(standalone, "scripts"), {
+    recursive: true,
+    filter: source => !source.endsWith("codex-probe.test.ts") && !source.endsWith("codex-update.ts"),
+  });
   // A broad Next trace can copy the checkout's .gitignore here. npm applies
   // that nested file even though package.json includes the outer dist tree,
   // dropping .next and dist (including MCP's bundle) from the tarball. This

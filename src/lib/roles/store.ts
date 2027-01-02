@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 
 import { statePath } from "@/lib/configDir";
-import { effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, EFFORT_AFTER_PERSISTENT, effortScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { validAgentMemoryMax } from "@/lib/runtime/agentMemoryConfig";
 import { normalizeClaudeLaunchModel, validateLaunchModel } from "@/lib/agent/models";
 
@@ -97,8 +97,8 @@ function isCompatibleConfig(id: string, config: RoleConfig): boolean {
   if (config.engine === "codex" && !config.model.startsWith("gpt-")) return false;
   if (config.engine === "antigravity" && "error" in validateLaunchModel("antigravity", config.model)) return false;
   if (config.serviceTier && config.engine !== "codex") return false;
-  const scale = effortScale(config.engine, config.model)!;
-  if (!scale.includes(config.effort)) {
+  if (!acceptsEffort(config.engine, config.model, config.effort)) {
+    const scale = effortScale(config.engine, config.model)!;
     throw new RoleStoreError(`invalid role override: ${id}; effort for ${config.engine}/${config.model} must be one of: ${scale.join(", ")}`);
   }
   return true;
@@ -148,20 +148,54 @@ function parseRoleOverrides(raw: Partial<RoleOverridesFile>): RoleOverridesFile 
   return { schemaVersion: schemaVersionFor(overrides), overrides, ...(retirements ? { retirements } : {}) };
 }
 
+/* A row in persistent mode is stored with an ordinary effort, and its key is
+   listed beside the rows. A release that predates the mode refuses the whole
+   table over an effort it does not know; it skips the list, runs the row at
+   that effort and drops the list with its next write. */
+type StoredOverrides = RoleOverridesFile & { persistent?: string[] };
+function withRowEfforts(overrides: RoleOverridesFile["overrides"], effort: (row: string, held: string | undefined) => string | undefined): RoleOverridesFile["overrides"] {
+  const config = <C extends Partial<RoleConfig> | undefined>(row: string, value: C): C => {
+    const next = effort(row, value?.effort);
+    return next === value?.effort ? value : { ...value, effort: next } as C;
+  };
+  return Object.fromEntries(Object.entries(overrides).map(([id, row]) => [id, row && {
+    ...row,
+    ...(row.config ? { config: config(id, row.config) } : {}),
+    ...(row.variants ? { variants: Object.fromEntries(Object.entries(row.variants).map(([key, value]) => [key, config(`${id}:${key}`, value)])) } : {}),
+  }]));
+}
+function storedOverrides(file: RoleOverridesFile): StoredOverrides {
+  const persistent: string[] = [];
+  const overrides = withRowEfforts(file.overrides, (row, held) => {
+    if (held !== PERSISTENT_EFFORT) return held;
+    persistent.push(row);
+    return EFFORT_AFTER_PERSISTENT;
+  });
+  return persistent.length ? { ...file, overrides, persistent } : file;
+}
+function parseStoredOverrides(raw: Partial<StoredOverrides>): RoleOverridesFile {
+  const file = parseRoleOverrides(raw);
+  const persistent = Array.isArray(raw.persistent) ? raw.persistent : [];
+  return persistent.length ? parseRoleOverrides({ ...file, overrides: withRowEfforts(file.overrides, (row, held) =>
+    held === EFFORT_AFTER_PERSISTENT && persistent.includes(row) ? PERSISTENT_EFFORT : held) }) : file;
+}
+
 const emptyRoleOverrides = (): RoleOverridesFile => ({ schemaVersion: 1, overrides: {} });
 export const rolePresetStore = smallStore<RoleOverridesFile>({
-  collection: "role_presets", empty: emptyRoleOverrides, parse: raw => parseRoleOverrides(raw as Partial<RoleOverridesFile>),
-  toRows: file => [
+  collection: "role_presets", empty: emptyRoleOverrides, parse: raw => parseStoredOverrides(raw as Partial<StoredOverrides>),
+  toRows: document => { const file = storedOverrides(document); return [
     { key: "meta", value: { schemaVersion: file.schemaVersion } },
     ...Object.entries(file.overrides).map(([key, value]) => ({ key: `role:${key}`, value })),
     ...Object.entries(file.retirements ?? {}).map(([key, value]) => ({ key: `retirement:${key}`, value })),
-  ],
-  fromRows: rows => parseRoleOverrides({
+    ...(file.persistent ? [{ key: "persistent", value: file.persistent }] : []),
+  ]; },
+  fromRows: rows => parseStoredOverrides({
     schemaVersion: (rows.find(row => row.key === "meta")?.value as { schemaVersion: RoleOverridesFile["schemaVersion"] } | undefined)?.schemaVersion ?? 1,
     overrides: Object.fromEntries(rows.filter(row => row.key.startsWith("role:")).map(row => [row.key.slice(5), row.value])),
     ...(rows.some(row => row.key.startsWith("retirement:")) ? { retirements: Object.fromEntries(rows.filter(row => row.key.startsWith("retirement:")).map(row => [row.key.slice(11), row.value])) } : {}),
-  } as RoleOverridesFile),
-  toFile: file => file,
+    persistent: rows.find(row => row.key === "persistent")?.value as string[] | undefined,
+  } as StoredOverrides),
+  toFile: storedOverrides,
   error: (message, cause) => new RoleStoreError(message, { cause }),
   readLegacy: file => {
     let raw: Partial<RoleOverridesFile>;
@@ -170,7 +204,7 @@ export const rolePresetStore = smallStore<RoleOverridesFile>({
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyRoleOverrides();
       throw new RoleStoreError("role override registry contains malformed JSON", { cause: error });
     }
-    return parseRoleOverrides(raw);
+    return parseStoredOverrides(raw);
   },
 });
 

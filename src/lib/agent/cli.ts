@@ -32,7 +32,10 @@ import {
   viewerMcpServerEntry, viewerMcpTransportForLaunch, viewerMcpHttpUrl, VIEWER_SPAWN_CAPABILITY_ENV,
 } from "./spawnPolicy";
 import { explicitLaunchProfileSandbox, launchProfileCodexSandbox, launchProfileEngineReadOnly, type LaunchProfile } from "@/lib/accounts/migration/contracts";
+import { PersistentModeUnavailableError, persistentRefusal } from "@/lib/accounts/codexPersistent";
 import { codexSubagentArgs } from "./codexSpawnPolicy";
+import { ordinaryCodexEffort } from "./codexNativeEffort";
+import { PERSISTENT_EFFORT } from "./efforts";
 import { codexProcessCleanupArgs, codexProcessCleanupConfig } from "./processCleanupPolicy";
 
 export { ENGINE_EFFORTS, isEngineEffort } from "./efforts";
@@ -93,7 +96,20 @@ export function resolveBinary(name: string): string {
   return findAgentBinary(name, { home }) ?? name;
 }
 
-function resolveCodexBinary(hostTerminal = false): string {
+/** The reasoning effort a Codex command names. Persistent mode only by choice and only
+    where the account's catalog and the CLI that runs the command have it, the operator's
+    own terminal included; a launch without a choice is kept out of it even when Codex's own
+    configuration could put it there. The caller asks the CLI first (`readCodexCliVersion`):
+    one that was never asked is not taken to have the mode. */
+function codexCommandEffort(options: Pick<FreshSpecOptions, "effort" | "model" | "replaysAdmission">, home: string, cwd: string, binary: string): string | null {
+  if (options.effort === PERSISTENT_EFFORT && !options.replaysAdmission) {
+    const refusal = persistentRefusal([{ id: "launch", home }], "codex", options.model, options.effort, { binary, known: true });
+    if (refusal) throw new PersistentModeUnavailableError(refusal);
+  }
+  return options.effort || ordinaryCodexEffort(home, cwd);
+}
+
+export function resolveCodexBinary(hostTerminal = false): string {
   return process.env.LLV_CODEX_BINARY?.trim() || (hostTerminal ? resolveHostBinary : resolveBinary)("codex");
 }
 
@@ -257,6 +273,8 @@ export interface FreshSpecOptions {
   title?: string | null;
   model?: string | null;
   effort?: string | null;
+  /** The launch was admitted before and this builds its receipt again. The host checks what it starts. */
+  replaysAdmission?: boolean;
   /** Codex only: true → `service_tier=priority` ("Fast" in the TUI), false →
       `service_tier=standard`; unset leaves the user's config.toml default. */
   fast?: boolean | null;
@@ -615,7 +633,8 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
   const mcp = codexMcpRuntimeOverrides(home, cwd, mcpServers);
   for (const override of mcp.overrides) args.push("-c", override);
   if (options.model) args.push("-m", options.model);
-  if (options.effort) args.push("-c", `model_reasoning_effort=${options.effort}`);
+  const effort = codexCommandEffort(options, home, cwd, args[0]!);
+  if (effort) args.push("-c", `model_reasoning_effort=${effort}`);
   if (options.serviceTier) args.push("-c", `service_tier=${options.serviceTier === "standard" ? "default" : options.serviceTier}`);
   else if (options.fast != null) args.push("-c", `service_tier=${options.fast ? "priority" : "standard"}`);
   if (options.readOnly) args.push("--sandbox", "read-only");
@@ -780,7 +799,8 @@ export function resumeSpecForSession(
   for (const override of mcp.overrides) command += ` -c ${shellQuote(override)}`;
   if (mcp.viewerMcpArgs) command += ` ${mcp.viewerMcpArgs}`;
   if (options.model) command += ` -m ${shellQuote(options.model)}`;
-  if (options.effort) command += ` -c ${shellQuote(`model_reasoning_effort=${options.effort}`)}`;
+  const effort = codexCommandEffort(options, home, cwd, codexBinary);
+  if (effort) command += ` -c ${shellQuote(`model_reasoning_effort=${effort}`)}`;
   if (options.serviceTier) command += ` -c ${shellQuote(`service_tier=${options.serviceTier === "standard" ? "default" : options.serviceTier}`)}`;
   else if (options.fast != null) command += ` -c ${shellQuote(`service_tier=${options.fast ? "priority" : "standard"}`)}`;
   const codexSandbox = launchProfileCodexSandbox(options);

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { requireProvenanceNode } from "../../../bin/package-archive.mjs";
 import { verifiedPackageArchive, type VerifiedArchive } from "./provenance";
 import { realPorts } from "./steps";
 import { writeAtomic } from "./apply";
@@ -35,6 +36,7 @@ export function packageRoot(record: LauncherRecord): string {
     installed with its package manager, never from the dialog. */
 export async function registryRevision(version = "latest", fetcher: typeof fetch = fetch): Promise<Revision> {
   if (!/^(latest|\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)$/.test(version)) throw new Error("Invalid package version");
+  if (version === "latest") await requireProvenanceNode();
   const response = await fetcher(`https://registry.npmjs.org/delegatus-cli/${version}`, { signal: AbortSignal.timeout(15_000) });
   if (!response.ok) throw new Error(`Package registry answered ${response.status}`);
   const value = await response.json() as { version?: unknown; gitHead?: unknown };

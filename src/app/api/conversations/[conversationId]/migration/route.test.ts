@@ -7,6 +7,8 @@ import { NextRequest } from "next/server";
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import type { SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
 import { applyConversationMigration } from "@/lib/accounts/migration/conversationCommand";
+import * as codexAccounts from "@/lib/accounts/codex";
+import { setCodexCliVersionForTest } from "@/lib/accounts/codexCliPersistent";
 import { AgentRegistry, setAgentRegistryForTests, type ConversationObservation } from "@/lib/agent/registry";
 
 const { POST } = await import("./route");
@@ -442,4 +444,24 @@ describe("a member's explicit account choice on a running conversation", () => {
       expect(JSON.stringify(body)).not.toContain("foreign-account-canary");
     } finally { probe.mockRestore(); }
   });
+});
+
+test("an automatic reseat of a conversation in persistent mode passes over accounts without it, and names the model when none is left", async () => {
+  const { registry, id } = seededRegistry(true);
+  const accounts = [{ id: "default", label: "Default", home: path.join(roots.at(-1)!, "default") }, { id: "limited", label: "Limited", home: path.join(roots.at(-1)!, "limited") }];
+  const catalog = (...efforts: string[]) => { fs.mkdirSync(accounts[0]!.home, { recursive: true });
+    fs.writeFileSync(path.join(accounts[0]!.home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: efforts.map(effort => ({ effort })) }] })); };
+  const listed = spyOn(codexAccounts, "listCodexAccounts").mockReturnValue(accounts as never);
+  setCodexCliVersionForTest("0.180.0");
+  const reseat = () => applyConversationMigration({ conversationId: id, action: "reseat" }, { registry: () => registry, kick: async () => {} });
+  try {
+    registry.updateConversationLaunchProfile(id, { model: "gpt-6.3-astra", effort: "persistent", fast: false });
+    catalog("high");
+    const refused = await reseat();
+    expect(refused).toMatchObject({ status: 409, body: { error: expect.stringContaining("gpt-6.3-astra") } });
+    expect(registry.conversation(id)!.migration ?? null).toBeNull();
+    catalog("high", "persistent");
+    expect((await reseat()).status).toBe(200);
+    expect(registry.conversation(id)!.migration?.targetId).toBe("default");
+  } finally { listed.mockRestore(); setCodexCliVersionForTest(null); }
 });

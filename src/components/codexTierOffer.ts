@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 
+import { modelHasPersistent, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import type { TFunction } from "@/lib/i18n";
 
 /** The tier the speed rows' Ultra stands for, by the catalog's own id. */
@@ -21,7 +22,7 @@ export type TierOffer =
   | { state: "unknown"; account: string }
   | { state: "no-model" };
 
-type CatalogAccount = { id: string; label?: string; models?: { slug: string; tiers: { id: string; name: string }[] | null }[] };
+type CatalogAccount = { id: string; label?: string; models?: { slug: string; tiers: { id: string; name: string }[] | null; efforts?: string[] }[] };
 
 /** The offer one catalog answer makes; `null` is a read that failed. */
 export function tierOfferFrom(account: CatalogAccount | null, requested: string, model: string, tier: string): TierOffer {
@@ -68,6 +69,45 @@ export function useCodexTierOffer({ account, model, tier = ULTRA_TIER, enabled }
   }, [account, key]);
   if (!model) return { state: "no-model" };
   return answer && answer.key === key ? tierOfferFrom(answer.account, account, model, tier) : { state: "loading" };
+}
+
+/* Pickers open together can ask the same question at once; one read answers them all. */
+const persistentReads = new Map<string, Promise<CatalogAccount[]>>();
+
+function readCatalogAccounts(query: string): Promise<CatalogAccount[]> {
+  const pending = persistentReads.get(query);
+  if (pending) return pending;
+  const read = fetch(`/api/accounts/codex/models${query}`)
+    .then(async (response) => {
+      const body = response.ok ? await response.json() as { accounts?: unknown } : null;
+      return Array.isArray(body?.accounts) ? body.accounts as CatalogAccount[] : [];
+    })
+    .catch(() => [])
+    .finally(() => persistentReads.delete(query));
+  persistentReads.set(query, read);
+  return read;
+}
+
+/**
+ * Whether Codex offers persistent mode here: the model has it and an account the
+ * work may run on lists it in its own catalog. `account` names that account, ""
+ * is the engine's active one, and "*" is any account (of `project`, when named),
+ * for a setting that binds none. False until a read says otherwise.
+ */
+export function usePersistentOffer({ engine, model, account, project, enabled = true }: {
+  engine: string; model: string; account: string; project?: string | null; enabled?: boolean;
+}): boolean {
+  const params = new URLSearchParams({ ...(account ? { account } : {}), ...(project ? { project } : {}) }).toString();
+  const query = enabled && modelHasPersistent(engine, model) ? params && `?${params}` : null;
+  const [answer, setAnswer] = useState<{ query: string; accounts: CatalogAccount[] } | null>(null);
+  useEffect(() => {
+    if (query === null) return;
+    let cancelled = false;
+    void readCatalogAccounts(query).then((accounts) => { if (!cancelled) setAnswer({ query, accounts }); });
+    return () => { cancelled = true; };
+  }, [query]);
+  return answer !== null && answer.query === query
+    && answer.accounts.some((entry) => entry?.models?.some((row) => row.slug === model && row.efforts?.includes(PERSISTENT_EFFORT)));
 }
 
 /** The Ultra row, where a surface offers it: whether it can be chosen, and the

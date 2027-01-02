@@ -1,5 +1,9 @@
 import { translate, getLocale, hasMessage } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
+import { PERSISTENT_EFFORT, shownEffort } from "@/lib/agent/efforts";
+
+import { InfinityIcon } from "./icons";
+import { effortToken } from "./reasoningTier";
 
 import { effortTint, effortTitle } from "./utils";
 
@@ -54,6 +58,7 @@ export function EffortScale({ effort, className, color, title }: {
   /** Overrides the shared "reasoning: <tier>" tooltip. */
   title?: string;
 }) {
+  if ((effort ?? "").trim().toLowerCase() === PERSISTENT_EFFORT) return <PersistentMark effort={PERSISTENT_EFFORT} className={className} color={color} />;
   const level = effortStep(effort);
   if (!level) return null;
   /* The tier is a CLI token; the ladder's label says it in the reader's own
@@ -91,5 +96,22 @@ export function EffortScale({ effort, className, color, title }: {
 /** The conversation-card meter: the same ladder, in the entry's effort-shifted
     model tint, so the chip and its bars keep reading as one identity unit. */
 export function EffortPills({ file }: { file: FileEntry }) {
-  return <EffortScale effort={file.effort} color={effortTint(file).color} title={effortTitle(file)} />;
+  const effort = shownEffort(file);
+  if (effort === PERSISTENT_EFFORT) return <PersistentMark effort={effort} color={effortTint(file).color} word />;
+  return <EffortScale effort={effort} color={effortTint(file).color} title={effortTitle(file)} />;
+}
+
+/** Codex's persistent mode, drawn where the ladder would stand: a mode has no
+    height among the bars. Nothing for any other effort. `word` spells it for a
+    surface that names no effort. */
+export function PersistentMark({ effort, className, color, word = false }: { effort: string | null | undefined; className?: string; color?: string; word?: boolean }) {
+  if (effort !== PERSISTENT_EFFORT) return null;
+  const name = effortToken(PERSISTENT_EFFORT);
+  return (
+    <span data-effort-persistent role="img" aria-label={name} title={name}
+      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-caption font-semibold${className ? ` ${className}` : ""}`} style={color ? { color } : undefined}>
+      <InfinityIcon aria-hidden width={14} height={14} />
+      {word ? <span aria-hidden>{name}</span> : null}
+    </span>
+  );
 }

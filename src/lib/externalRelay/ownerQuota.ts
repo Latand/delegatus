@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { accountQuotaVerdict } from "@/lib/accounts/headlessSelection";
-import { accountManager } from "@/lib/accounts/manager";
+import { accountManager, accountsWithoutMode } from "@/lib/accounts/manager";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import { canonicalProject } from "@/lib/projects/aliases";
@@ -169,7 +169,7 @@ export function selectOwnerQuotaAccount(registry: AgentRegistry, id: Conversatio
     || conversationProjectKey(conversation?.projectOwnership, source.launchProfile) !== canonicalProject(target.project)) return null;
   const project = canonicalProject(target.project);
   if (!allowedAccountIdsForProject(project, "codex")?.some(accountId => accountId !== cut.accountId)) return null;
-  const selection = accountManager.resolveHeadlessSpawn("codex", null, [cut.accountId], project, source.launchProfile.model);
+  const selection = accountManager.resolveHeadlessSpawn("codex", null, [cut.accountId], project, source.launchProfile.model, accountsWithoutMode("codex", source.launchProfile.model, source.launchProfile.effort));
   return selection.kind === "available" && selection.account.accountId && selection.account.accountId !== cut.accountId
     && quotaAccountAvailable(registry, project, selection.account.accountId, source.launchProfile.model) ? selection.account.accountId : null;
 }

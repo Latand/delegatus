@@ -76,6 +76,8 @@ export interface LaunchProfile {
   cwd: string;
   model: string | null;
   effort: string | null;
+  /** In persistent mode, the effort a switch out of it returns to. */
+  effortBeforePersistent?: string | null;
   fast: boolean | null;
   serviceTier?: string | null;
   permissionMode: string | null;

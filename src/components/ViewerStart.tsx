@@ -3,7 +3,7 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
 import { OVERVIEW } from "@/lib/client/projectNameCache";
-import { getLocale } from "@/lib/i18n";
+import { getLocale, useLocale } from "@/lib/i18n";
 import type { FirstPhoneCards } from "./mobile/firstPhoneCards";
 import { parseTimelinePreference, timelineStorageKey } from "./kanban/boardTimelineStore";
 import { FILES_AUTHORITY_HEADER, filesAuthorityStamp, workspacesAuthority } from "@/lib/filesAuthority";
@@ -28,6 +28,15 @@ if (typeof window !== "undefined" && window.matchMedia?.(MOBILE_LAYOUT_QUERY).ma
   void (window as Window & { __llvEarlyRecord?: Promise<unknown> }).__llvEarlyRecord?.then(record => {
     if (record) void import("@/hooks/useFiles").catch(() => {});
   }).catch(() => {});
+}
+
+export function WorkerFailure() {
+  const { t } = useLocale();
+  return (
+    <main className="grid h-full place-items-center overflow-auto p-6">
+      <p role="alert" className="max-w-sm text-lg font-medium">{t("load.workerFailure")}</p>
+    </main>
+  );
 }
 
 /** A plain phone board can show links from the prepared catalog before

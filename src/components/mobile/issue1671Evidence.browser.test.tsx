@@ -15206,6 +15206,111 @@ describe("delivery confirmation recovery", () => {
   }, 420_000);
 });
 
+/* A delivered message lives in the conversation and nowhere else. The server is the case's own, so the message's
+   transcript record arrives last: after its receipt, and after newer work of the agent. */
+describe("a delivered message stays in the conversation alone", () => {
+  browserTest("no row over the field, and one copy in the feed until the transcript shows it", async () => {
+    const { deliveryDedupToken } = await import("@/lib/runtime/deliveryDedup");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "delivered-row", process.env.LLV_EVIDENCE_PHASE ?? "after");
+    fs.mkdirSync(out, { recursive: true });
+    const clock = new Date("2026-10-12T12:15:00Z");
+    const text = "Please check why the search lane stopped after the last update, and keep the draft open until the release is ready.";
+    const operationId = "operation-delivered-row";
+    /* The window and the phone hold a Codex conversation, whose record names its delivery in a marker; the board's column
+       holds a Claude seat, whose record is joined by its own id. */
+    const lines = (claude: boolean) => (seconds: number, role: "user" | "assistant", words: string, sent = false) => {
+      const timestamp = new Date(clock.getTime() + seconds * 1_000).toISOString();
+      return JSON.stringify(claude
+        ? { type: role, uuid: sent ? "record-delivered-row" : `record-${seconds}`, timestamp, ...(sent ? { promptSource: "sdk" } : {}),
+          message: { role, content: role === "user" ? words : [{ type: "text", text: words }] } }
+        : { type: "event_msg", timestamp, payload: { type: role === "user" ? "user_message" : "agent_message",
+          message: sent ? `<!-- llv:structured-user dedup=${deliveryDedupToken(operationId)} -->\n${words}` : words } }) + "\n";
+    };
+    let transcript = "";
+    const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "delivered-row-"));
+    const server = await serveEvidenceFixture(bundle, "src/components/mobile/issue1671Evidence.fixture.tsx", {
+      "/api/operator/settings": { language: "en", lang: "en" },
+      "/api/evidence/delivery": () => Response.json({ transcript }),
+      "/api/runtime/send": async (request: Request) => {
+        if (request.method !== "POST") return Response.json({}, { status: 404 });
+        const body = await request.json() as { conversationId: string; idempotencyKey: string; text: string };
+        return Response.json({ operationId, receipt: { operationId, idempotencyKey: body.idempotencyKey, conversationId: body.conversationId,
+          kind: "send", status: "delivered", text: body.text, at: clock.toISOString(), revision: 1 } });
+      },
+    });
+    const browser = await launchChromium();
+    const faults: string[] = [];
+    try {
+      for (const [place, width, height, route] of [
+        ["window", 1280, 800, "#c=conversation_running"], ["phone", 390, 844, "#c=conversation_running"], ["column", 1440, 900, "&kanban=1&seathost=running#p=atlas"],
+      ] as const) for (const scheme of SCHEMES) {
+        const tag = `${place}-${scheme}`;
+        const record = lines(place === "column");
+        const opening = record(-480, "user", "Keep the search fix moving.") + record(-120, "assistant", "Search: the verifier passed on the second attempt.");
+        transcript = opening;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?context-mode=noinject&delivery-recovery=row${route}`,
+          { width, height }, scheme, "en", "reduce", place === "phone", 1, clock);
+        try {
+          const input = page.locator("textarea:visible").first();
+          await input.waitFor();
+          await page.getByText("the verifier passed").first().waitFor();
+          /* The server's answers for a message the runtime delivered: its state, and which submission a Claude record is. */
+          await page.evaluate((id) => {
+            const next = window.fetch;
+            let submissionId = "";
+            window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+              const url = new URL(String(input), location.origin);
+              if (url.pathname === "/api/runtime/send" && init?.method === "POST") submissionId = (JSON.parse(String(init.body)) as { idempotencyKey: string }).idempotencyKey;
+              if (url.pathname === "/api/log/provenance") return Response.json({ messages: { "record-delivered-row": { origin: "operator", submissionId } }, occurrences: [] });
+              if (url.pathname !== "/api/runtime/delivery-progress") return next(input, init);
+              const asked = url.searchParams;
+              return Response.json({ records: [], operatorMessages: asked.getAll("submissionId").map(asking => ({
+                conversationId: asked.get("conversationId"), submissionId: asking, operationId: id, state: "confirmed", proof: "delivery-progress" })) });
+            }) as typeof fetch;
+          }, operationId);
+          const rows = page.locator("[data-log-feed-scroller] [data-own-message]").filter({ hasText: text });
+          await input.fill(text);
+          await input.press("Enter");
+          await rows.first().waitFor();
+          await page.evaluate((words) => {
+            const seen = new Set<number>();
+            const count = () => { seen.add([...document.querySelectorAll("[data-log-feed-scroller] [data-own-message]")].filter(row => row.textContent?.includes(words)).length); };
+            count();
+            new MutationObserver(count).observe(document.body, { childList: true, subtree: true, characterData: true });
+            Object.assign(window, { rowCounts: () => [...seen] });
+          }, text);
+          const settled = () => page.waitForTimeout(600);
+          await settled();
+          await page.screenshot({ path: path.join(out, `${tag}-delivered.png`) });
+          /* Over the field: the field's own form holds the message's words nowhere but in the feed. */
+          const over = await input.evaluate((field, words) => {
+            const form = field.closest("form")!;
+            return [...form.querySelectorAll("*")].filter(node => !node.closest("[data-log-feed-scroller]") && node.children.length === 0 && node.textContent?.includes(words.slice(0, 40))).length;
+          }, text);
+          if (over) faults.push(`${tag}: ${over} row over the field`);
+
+          transcript = opening + record(8, "assistant", "Reading the search lane's last run.");
+          await page.getByText("Reading the search lane").first().waitFor();
+          await settled();
+          await page.screenshot({ path: path.join(out, `${tag}-work-first.png`) });
+
+          transcript += record(9, "user", text, true) + record(12, "assistant", "The lane waits for two checks.");
+          await page.getByText("The lane waits for two checks").first().waitFor();
+          await settled();
+          await page.screenshot({ path: path.join(out, `${tag}-recorded.png`) });
+          const counts = await page.evaluate(() => (window as unknown as { rowCounts(): number[] }).rowCounts());
+          if (counts.join() !== "1") faults.push(`${tag}: the message was in the feed ${counts.join(", ")} times`);
+          if (pageErrors.length) faults.push(`${tag}: ${pageErrors.join("; ")}`);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `${tag}-stopped.png`) });
+          faults.push(`${tag}: ${String(error).slice(0, 300)}`);
+        } finally { await context.close(); }
+      }
+      expect(faults).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(bundle, { recursive: true, force: true }); }
+  }, 240_000);
+});
+
 describe("stale working status", () => {
   browserTest("stale working: phone task counts only the live neighbor", async () => {
     const root = path.resolve(".artifacts/stale-working/phone");

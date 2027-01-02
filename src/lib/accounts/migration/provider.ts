@@ -1,3 +1,4 @@
+import { launchPersistentRefusal } from "@/lib/accounts/codexPersistent";
 import { createInterface } from "node:readline";
 import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
 import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
@@ -1857,6 +1858,13 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
     };
   }
 
+  /** Persistent mode is written into the resumed thread before any turn could refuse it,
+      so the target account and CLI are asked before the move copies anything. */
+  private async assertCodexMode(profile: LaunchProfile, target: AccountContext): Promise<void> {
+    const refusal = await launchPersistentRefusal([{ id: target.accountId, home: target.home }], "codex", profile.model, profile.effort);
+    if (refusal) throw new MigrationTargetUnavailableError("not-allowed", refusal);
+  }
+
   private async createCodex(
     operationId: string,
     conversationId: string,
@@ -1895,6 +1903,8 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
     journalRoot: string,
     assertLeaseOwned: () => void,
   ): Promise<ProviderReceipt> {
+    assertLeaseOwned();
+    await this.assertCodexMode(profile, target);
     assertLeaseOwned();
     // The metadata fork and target validation resume also construct threads.
     // Legacy profiles recover the launch class from the durable conversation.
@@ -2060,6 +2070,8 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
     });
     assertLeaseOwned();
     await recordContinuityPath(copied.path);
+    assertLeaseOwned();
+    await this.assertCodexMode(profile, target);
     assertLeaseOwned();
     const targetClient = await this.dependencies.startCodex(target.home, assertLeaseOwned, profile.startContext);
     try {
