@@ -159,8 +159,8 @@
       "theme": "light",
       "width": 1440,
       "control": {
-        "text": "Persistent",
-        "needs": 59,
+        "text": "high",
+        "needs": 26,
         "has": 82,
         "inside": true,
         "onTop": true
@@ -172,8 +172,8 @@
       "theme": "light",
       "width": 1440,
       "control": {
-        "text": "Постійний",
-        "needs": 62,
+        "text": "high",
+        "needs": 26,
         "has": 82,
         "inside": true,
         "onTop": true
@@ -187,9 +187,9 @@
       "frame": "persistent-roles-en-light-1440.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -201,9 +201,9 @@
       "frame": "persistent-roles-uk-light-1440.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -213,9 +213,9 @@
       "theme": "light",
       "width": 1440,
       "control": {
-        "text": "Persistent",
-        "needs": 59,
-        "has": 82,
+        "text": "high",
+        "needs": 26,
+        "has": 74,
         "inside": true,
         "onTop": true
       }
@@ -228,9 +228,9 @@
       "frame": "persistent-guide-en-light-1440.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -240,9 +240,9 @@
       "theme": "light",
       "width": 1440,
       "control": {
-        "text": "Постійний",
-        "needs": 62,
-        "has": 82,
+        "text": "high",
+        "needs": 26,
+        "has": 74,
         "inside": true,
         "onTop": true
       }
@@ -255,9 +255,9 @@
       "frame": "persistent-guide-uk-light-1440.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -290,75 +290,13 @@
       ]
     },
     {
-      "state": "maintainer-control",
-      "locale": "en",
-      "theme": "light",
-      "width": 1440,
-      "control": {
-        "text": "Persistent",
-        "needs": 57,
-        "has": 114,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "en",
-      "theme": "light",
-      "width": 1440,
-      "frame": "persistent-maintainer-picker-en-light-1440.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
-    },
-    {
-      "state": "maintainer-control",
-      "locale": "uk",
-      "theme": "light",
-      "width": 1440,
-      "control": {
-        "text": "Постійний",
-        "needs": 61,
-        "has": 114,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "uk",
-      "theme": "light",
-      "width": 1440,
-      "frame": "persistent-maintainer-picker-uk-light-1440.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
       "state": "relay-control",
       "locale": "en",
       "theme": "light",
       "width": 1440,
       "control": {
         "text": "Persistent",
-        "needs": 57,
+        "needs": 54,
         "has": 98,
         "inside": true,
         "onTop": true
@@ -389,7 +327,7 @@
       "width": 1440,
       "control": {
         "text": "Постійний",
-        "needs": 61,
+        "needs": 57,
         "has": 98,
         "inside": true,
         "onTop": true
@@ -423,7 +361,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          718.9,
+          717.8,
           454.8,
           14,
           14
@@ -448,7 +386,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          718.9,
+          717.8,
           454.8,
           14,
           14
@@ -523,7 +461,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          769.3,
+          764.8,
           98,
           14,
           14
@@ -562,7 +500,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          796,
+          789.5,
           98,
           14,
           14
@@ -749,8 +687,8 @@
       "theme": "dark",
       "width": 1440,
       "control": {
-        "text": "Persistent",
-        "needs": 59,
+        "text": "high",
+        "needs": 26,
         "has": 82,
         "inside": true,
         "onTop": true
@@ -764,9 +702,9 @@
       "frame": "persistent-roles-en-dark-1440.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -776,8 +714,8 @@
       "theme": "dark",
       "width": 1440,
       "control": {
-        "text": "Постійний",
-        "needs": 62,
+        "text": "high",
+        "needs": 26,
         "has": 82,
         "inside": true,
         "onTop": true
@@ -791,9 +729,9 @@
       "frame": "persistent-roles-uk-dark-1440.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -803,9 +741,9 @@
       "theme": "dark",
       "width": 1440,
       "control": {
-        "text": "Persistent",
-        "needs": 59,
-        "has": 82,
+        "text": "high",
+        "needs": 26,
+        "has": 74,
         "inside": true,
         "onTop": true
       }
@@ -818,9 +756,9 @@
       "frame": "persistent-guide-en-dark-1440.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -830,9 +768,9 @@
       "theme": "dark",
       "width": 1440,
       "control": {
-        "text": "Постійний",
-        "needs": 62,
-        "has": 82,
+        "text": "high",
+        "needs": 26,
+        "has": 74,
         "inside": true,
         "onTop": true
       }
@@ -845,9 +783,9 @@
       "frame": "persistent-guide-uk-dark-1440.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -880,75 +818,13 @@
       ]
     },
     {
-      "state": "maintainer-control",
-      "locale": "en",
-      "theme": "dark",
-      "width": 1440,
-      "control": {
-        "text": "Persistent",
-        "needs": 57,
-        "has": 114,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "en",
-      "theme": "dark",
-      "width": 1440,
-      "frame": "persistent-maintainer-picker-en-dark-1440.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
-    },
-    {
-      "state": "maintainer-control",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 1440,
-      "control": {
-        "text": "Постійний",
-        "needs": 61,
-        "has": 114,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 1440,
-      "frame": "persistent-maintainer-picker-uk-dark-1440.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
       "state": "relay-control",
       "locale": "en",
       "theme": "dark",
       "width": 1440,
       "control": {
         "text": "Persistent",
-        "needs": 57,
+        "needs": 54,
         "has": 98,
         "inside": true,
         "onTop": true
@@ -979,7 +855,7 @@
       "width": 1440,
       "control": {
         "text": "Постійний",
-        "needs": 61,
+        "needs": 57,
         "has": 98,
         "inside": true,
         "onTop": true
@@ -1013,7 +889,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          718.9,
+          717.8,
           454.8,
           14,
           14
@@ -1063,7 +939,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          718.9,
+          717.8,
           454.8,
           14,
           14
@@ -1113,7 +989,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          769.3,
+          764.8,
           98,
           14,
           14
@@ -1152,7 +1028,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          796,
+          789.5,
           98,
           14,
           14
@@ -1339,8 +1215,8 @@
       "theme": "light",
       "width": 768,
       "control": {
-        "text": "Persistent",
-        "needs": 59,
+        "text": "high",
+        "needs": 26,
         "has": 82,
         "inside": true,
         "onTop": true
@@ -1352,8 +1228,8 @@
       "theme": "light",
       "width": 768,
       "control": {
-        "text": "Постійний",
-        "needs": 62,
+        "text": "high",
+        "needs": 26,
         "has": 82,
         "inside": true,
         "onTop": true
@@ -1367,9 +1243,9 @@
       "frame": "persistent-roles-uk-light-768.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -1381,9 +1257,9 @@
       "frame": "persistent-roles-en-light-768.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -1393,9 +1269,9 @@
       "theme": "light",
       "width": 768,
       "control": {
-        "text": "Persistent",
-        "needs": 59,
-        "has": 82,
+        "text": "high",
+        "needs": 26,
+        "has": 74,
         "inside": true,
         "onTop": true
       }
@@ -1406,9 +1282,9 @@
       "theme": "light",
       "width": 768,
       "control": {
-        "text": "Постійний",
-        "needs": 62,
-        "has": 82,
+        "text": "high",
+        "needs": 26,
+        "has": 74,
         "inside": true,
         "onTop": true
       }
@@ -1421,9 +1297,9 @@
       "frame": "persistent-guide-uk-light-768.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -1435,9 +1311,9 @@
       "frame": "persistent-guide-en-light-768.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -1470,75 +1346,13 @@
       ]
     },
     {
-      "state": "maintainer-control",
-      "locale": "uk",
-      "theme": "light",
-      "width": 768,
-      "control": {
-        "text": "Постійний",
-        "needs": 61,
-        "has": 114,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-control",
-      "locale": "en",
-      "theme": "light",
-      "width": 768,
-      "control": {
-        "text": "Persistent",
-        "needs": 57,
-        "has": 114,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "uk",
-      "theme": "light",
-      "width": 768,
-      "frame": "persistent-maintainer-picker-uk-light-768.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "en",
-      "theme": "light",
-      "width": 768,
-      "frame": "persistent-maintainer-picker-en-light-768.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
-    },
-    {
       "state": "relay-control",
       "locale": "uk",
       "theme": "light",
       "width": 768,
       "control": {
         "text": "Постійний",
-        "needs": 61,
+        "needs": 57,
         "has": 98,
         "inside": true,
         "onTop": true
@@ -1555,7 +1369,7 @@
       "width": 768,
       "control": {
         "text": "Persistent",
-        "needs": 57,
+        "needs": 54,
         "has": 98,
         "inside": true,
         "onTop": true
@@ -1603,7 +1417,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          474.9,
+          473.8,
           454.8,
           14,
           14
@@ -1628,7 +1442,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          474.9,
+          473.8,
           454.8,
           14,
           14
@@ -1703,7 +1517,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          501.3,
+          496.8,
           50,
           14,
           14
@@ -1742,7 +1556,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          528,
+          521.5,
           50,
           14,
           14
@@ -1929,8 +1743,8 @@
       "theme": "dark",
       "width": 768,
       "control": {
-        "text": "Постійний",
-        "needs": 62,
+        "text": "high",
+        "needs": 26,
         "has": 82,
         "inside": true,
         "onTop": true
@@ -1944,9 +1758,9 @@
       "frame": "persistent-roles-uk-dark-768.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -1956,8 +1770,8 @@
       "theme": "dark",
       "width": 768,
       "control": {
-        "text": "Persistent",
-        "needs": 59,
+        "text": "high",
+        "needs": 26,
         "has": 82,
         "inside": true,
         "onTop": true
@@ -1971,9 +1785,9 @@
       "frame": "persistent-roles-en-dark-768.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -1983,9 +1797,9 @@
       "theme": "dark",
       "width": 768,
       "control": {
-        "text": "Постійний",
-        "needs": 62,
-        "has": 82,
+        "text": "high",
+        "needs": 26,
+        "has": 74,
         "inside": true,
         "onTop": true
       }
@@ -1998,9 +1812,9 @@
       "frame": "persistent-guide-uk-dark-768.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -2010,9 +1824,9 @@
       "theme": "dark",
       "width": 768,
       "control": {
-        "text": "Persistent",
-        "needs": 59,
-        "has": 82,
+        "text": "high",
+        "needs": 26,
+        "has": 74,
         "inside": true,
         "onTop": true
       }
@@ -2025,9 +1839,9 @@
       "frame": "persistent-guide-en-dark-768.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -2060,75 +1874,13 @@
       ]
     },
     {
-      "state": "maintainer-control",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 768,
-      "control": {
-        "text": "Постійний",
-        "needs": 61,
-        "has": 114,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 768,
-      "frame": "persistent-maintainer-picker-uk-dark-768.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
-      "state": "maintainer-control",
-      "locale": "en",
-      "theme": "dark",
-      "width": 768,
-      "control": {
-        "text": "Persistent",
-        "needs": 57,
-        "has": 114,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "en",
-      "theme": "dark",
-      "width": 768,
-      "frame": "persistent-maintainer-picker-en-dark-768.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
-    },
-    {
       "state": "relay-control",
       "locale": "uk",
       "theme": "dark",
       "width": 768,
       "control": {
         "text": "Постійний",
-        "needs": 61,
+        "needs": 57,
         "has": 98,
         "inside": true,
         "onTop": true
@@ -2159,7 +1911,7 @@
       "width": 768,
       "control": {
         "text": "Persistent",
-        "needs": 57,
+        "needs": 54,
         "has": 98,
         "inside": true,
         "onTop": true
@@ -2193,7 +1945,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          474.9,
+          473.8,
           454.8,
           14,
           14
@@ -2243,7 +1995,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          474.9,
+          473.8,
           454.8,
           14,
           14
@@ -2293,7 +2045,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          528,
+          521.5,
           50,
           14,
           14
@@ -2332,7 +2084,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          501.3,
+          496.8,
           50,
           14,
           14
@@ -2583,8 +2335,8 @@
       "theme": "light",
       "width": 390,
       "control": {
-        "text": "Постійний",
-        "needs": 83,
+        "text": "high",
+        "needs": 34,
         "has": 302,
         "inside": true,
         "onTop": true
@@ -2598,9 +2350,9 @@
       "frame": "persistent-roles-uk-light-390.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -2610,8 +2362,8 @@
       "theme": "light",
       "width": 390,
       "control": {
-        "text": "Persistent",
-        "needs": 79,
+        "text": "high",
+        "needs": 34,
         "has": 302,
         "inside": true,
         "onTop": true
@@ -2625,9 +2377,9 @@
       "frame": "persistent-roles-en-light-390.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -2637,9 +2389,9 @@
       "theme": "light",
       "width": 390,
       "control": {
-        "text": "Постійний",
-        "needs": 81,
-        "has": 119,
+        "text": "high",
+        "needs": 31,
+        "has": 98,
         "inside": true,
         "onTop": true
       }
@@ -2652,9 +2404,9 @@
       "frame": "persistent-guide-uk-light-390.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -2664,9 +2416,9 @@
       "theme": "light",
       "width": 390,
       "control": {
-        "text": "Persistent",
-        "needs": 76,
-        "has": 119,
+        "text": "high",
+        "needs": 31,
+        "has": 98,
         "inside": true,
         "onTop": true
       }
@@ -2679,9 +2431,9 @@
       "frame": "persistent-guide-en-light-390.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -2714,75 +2466,13 @@
       ]
     },
     {
-      "state": "maintainer-control",
-      "locale": "uk",
-      "theme": "light",
-      "width": 390,
-      "control": {
-        "text": "Постійний",
-        "needs": 81,
-        "has": 142,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "uk",
-      "theme": "light",
-      "width": 390,
-      "frame": "persistent-maintainer-picker-uk-light-390.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
-      "state": "maintainer-control",
-      "locale": "en",
-      "theme": "light",
-      "width": 390,
-      "control": {
-        "text": "Persistent",
-        "needs": 76,
-        "has": 142,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "en",
-      "theme": "light",
-      "width": 390,
-      "frame": "persistent-maintainer-picker-en-light-390.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
-    },
-    {
       "state": "relay-control",
       "locale": "uk",
       "theme": "light",
       "width": 390,
       "control": {
         "text": "Постійний",
-        "needs": 81,
+        "needs": 75,
         "has": 152,
         "inside": true,
         "onTop": true
@@ -2813,7 +2503,7 @@
       "width": 390,
       "control": {
         "text": "Persistent",
-        "needs": 76,
+        "needs": 72,
         "has": 152,
         "inside": true,
         "onTop": true
@@ -2847,7 +2537,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          124.5,
+          112.4,
           276.5,
           14,
           14
@@ -2897,7 +2587,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          124.5,
+          112.4,
           276.5,
           14,
           14
@@ -2923,7 +2613,7 @@
         "whole": true,
         "line": "чекає · 17 хв тому·6.3-Astra",
         "box": [
-          231.3,
+          218.6,
           596.8,
           14,
           14
@@ -2974,7 +2664,7 @@
         "whole": true,
         "line": "waiting · 17m ago·6.3-Astra",
         "box": [
-          225.3,
+          213.1,
           596.8,
           14,
           14
@@ -2999,7 +2689,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          300,
+          297,
           28,
           14,
           14
@@ -3024,7 +2714,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          300,
+          295.4,
           28,
           14,
           14
@@ -3261,8 +2951,8 @@
       "theme": "dark",
       "width": 390,
       "control": {
-        "text": "Постійний",
-        "needs": 83,
+        "text": "high",
+        "needs": 34,
         "has": 302,
         "inside": true,
         "onTop": true
@@ -3274,8 +2964,8 @@
       "theme": "dark",
       "width": 390,
       "control": {
-        "text": "Persistent",
-        "needs": 79,
+        "text": "high",
+        "needs": 34,
         "has": 302,
         "inside": true,
         "onTop": true
@@ -3289,9 +2979,9 @@
       "frame": "persistent-roles-en-dark-390.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -3303,9 +2993,9 @@
       "frame": "persistent-roles-uk-dark-390.png",
       "measured": [
         {
-          "selector": "[data-mapping-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -3315,9 +3005,9 @@
       "theme": "dark",
       "width": 390,
       "control": {
-        "text": "Persistent",
-        "needs": 76,
-        "has": 119,
+        "text": "high",
+        "needs": 31,
+        "has": 98,
         "inside": true,
         "onTop": true
       }
@@ -3328,9 +3018,9 @@
       "theme": "dark",
       "width": 390,
       "control": {
-        "text": "Постійний",
-        "needs": 81,
-        "has": 119,
+        "text": "high",
+        "needs": 31,
+        "has": 98,
         "inside": true,
         "onTop": true
       }
@@ -3343,9 +3033,9 @@
       "frame": "persistent-guide-en-dark-390.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -3357,9 +3047,9 @@
       "frame": "persistent-guide-uk-dark-390.png",
       "measured": [
         {
-          "selector": "[data-roles-row=\"builder\"] [data-persistent-note]",
+          "selector": "#row-effort",
           "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
+          "text": "lowmediumhighxhighmaxultra"
         }
       ]
     },
@@ -3392,75 +3082,13 @@
       ]
     },
     {
-      "state": "maintainer-control",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 390,
-      "control": {
-        "text": "Постійний",
-        "needs": 81,
-        "has": 142,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-control",
-      "locale": "en",
-      "theme": "dark",
-      "width": 390,
-      "control": {
-        "text": "Persistent",
-        "needs": 76,
-        "has": 142,
-        "inside": true,
-        "onTop": true
-      },
-      "note": {
-        "onTop": true,
-        "overlap": 0
-      }
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "uk",
-      "theme": "dark",
-      "width": 390,
-      "frame": "persistent-maintainer-picker-uk-dark-390.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Працює самостійно годинами й може витратити багато ліміту"
-        }
-      ]
-    },
-    {
-      "state": "maintainer-picker",
-      "locale": "en",
-      "theme": "dark",
-      "width": 390,
-      "frame": "persistent-maintainer-picker-en-dark-390.png",
-      "measured": [
-        {
-          "selector": "[data-persistent-note]",
-          "whole": true,
-          "text": "Keeps working on its own for hours and can use much of the limit"
-        }
-      ]
-    },
-    {
       "state": "relay-control",
       "locale": "uk",
       "theme": "dark",
       "width": 390,
       "control": {
         "text": "Постійний",
-        "needs": 81,
+        "needs": 75,
         "has": 152,
         "inside": true,
         "onTop": true
@@ -3477,7 +3105,7 @@
       "width": 390,
       "control": {
         "text": "Persistent",
-        "needs": 76,
+        "needs": 72,
         "has": 152,
         "inside": true,
         "onTop": true
@@ -3525,7 +3153,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          124.5,
+          112.4,
           276.5,
           14,
           14
@@ -3550,7 +3178,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          124.5,
+          112.4,
           276.5,
           14,
           14
@@ -3626,7 +3254,7 @@
         "whole": true,
         "line": "чекає · 17 хв тому·6.3-Astra",
         "box": [
-          231.3,
+          218.6,
           596.8,
           14,
           14
@@ -3652,7 +3280,7 @@
         "whole": true,
         "line": "waiting · 17m ago·6.3-Astra",
         "box": [
-          225.3,
+          213.1,
           596.8,
           14,
           14
@@ -3677,7 +3305,7 @@
         "name": "Постійний",
         "whole": true,
         "box": [
-          300,
+          297,
           28,
           14,
           14
@@ -3702,7 +3330,7 @@
         "name": "Persistent",
         "whole": true,
         "box": [
-          300,
+          295.4,
           28,
           14,
           14

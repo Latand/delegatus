@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { replaceRoleCatalog, type RoleCatalogItem } from "@/components/DraftAgentPane";
-import { effortAfterPersistent, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { equivalentConfig } from "@/lib/roles/equivalents";
+import { shownRow } from "@/lib/roles/paramConfig";
 import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
 /**
@@ -22,7 +22,7 @@ export interface LaunchChoice {
   engine: RoleEngine;
   /* The catalogue's own flags: a launch alias of a pinned row and a retired
      row are launch ids the picker does not offer beside the current choices. */
-  models: Array<{ id: string; label: string; shortLabel: string; use: string; efforts: readonly string[]; /** Modes offered beside the ladder. */ modes?: readonly string[]; duplicateOf?: string; retired?: boolean }>;
+  models: Array<{ id: string; label: string; shortLabel: string; use: string; efforts: readonly string[]; duplicateOf?: string; retired?: boolean }>;
 }
 
 /** The models the picker offers for `engine`, as the shared catalogue lists
@@ -71,7 +71,7 @@ function parseCatalogue(body: unknown): Catalogue | null {
   if (!row) return null;
   return {
     revision: typeof value.revision === "string" ? value.revision : null,
-    config: row.config,
+    config: shownRow(row.config),
     roles,
     choices: value.launchChoices as LaunchChoice[],
   };
@@ -174,21 +174,20 @@ export function runtimeForEngine(choices: readonly LaunchChoice[], from: Maintai
   const models = offeredModels(choices, engine, wanted);
   if (models.length === 0) return { ...from, engine };
   const model = models.find((candidate) => candidate.id === wanted) ?? models[0]!;
-  return { engine, model: model.id, effort: effortFor(model, from.effort) };
+  return { engine, model: model.id, effort: effortFor(model.efforts, from.effort) };
 }
 
 export function runtimeForModel(choices: readonly LaunchChoice[], from: MaintainerRuntime, modelId: string): MaintainerRuntime {
   const model = choices.find((choice) => choice.engine === from.engine)?.models.find((candidate) => candidate.id === modelId);
-  return model ? { engine: from.engine, model: model.id, effort: effortFor(model, from.effort) } : from;
+  return model ? { engine: from.engine, model: model.id, effort: effortFor(model.efforts, from.effort) } : from;
 }
 
 const TIERS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /** `effort` when the ladder has it, else the highest tier of the ladder that
     does not exceed it, else the ladder's lowest. */
-function effortFor({ efforts: ladder, modes }: LaunchChoice["models"][number], effort: string): string {
-  if (ladder.includes(effort) || modes?.includes(effort)) return effort;
-  if (effort === PERSISTENT_EFFORT && ladder.length) return effortAfterPersistent(ladder);
+function effortFor(ladder: readonly string[], effort: string): string {
+  if (ladder.includes(effort)) return effort;
   const rank = TIERS.indexOf(effort);
   const below = ladder.filter((tier) => TIERS.indexOf(tier) <= rank);
   return below.length > 0 ? below[below.length - 1]! : ladder[0] ?? effort;

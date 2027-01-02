@@ -22,7 +22,6 @@ const { McpToolRefusal } = await import("@/lib/mcp/server");
 const { newTargetSettings, readRelayStore, updateRelayStore } = await import("@/lib/externalRelay/store");
 const { GET, PUT } = await import("@/app/api/roles/route");
 const { PATCH } = await import("@/app/api/external-relay/relays/[id]/route");
-const { runtimeForEngine, runtimeForModel } = await import("@/components/orchestrator/useMaintainerRole");
 type LaunchChoice = import("@/components/orchestrator/useMaintainerRole").LaunchChoice;
 
 const ASTRA = { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" } as const;
@@ -50,7 +49,7 @@ afterAll(() => {
 
 const scoped = (project: string | null) => project ? { project } : {};
 const http = {
-  modes: async (project: string | null) => {
+  models: async (project: string | null) => {
     const body = await (await GET(new NextRequest(`http://127.0.0.1/api/roles${project ? `?project=${project}` : ""}`))).json() as { launchChoices: LaunchChoice[] };
     return body.launchChoices.find(choice => choice.engine === "codex")!.models;
   },
@@ -73,11 +72,9 @@ const mcp = {
 };
 
 test.each(SCOPES)("role rows and variants take persistent mode over HTTP and MCP exactly where the scope's accounts have it (%s)", async (project, offered) => {
-  const models = await http.modes(project);
-  expect(models.find(model => model.id === "gpt-6.3-astra")!.modes ?? []).toEqual(offered ? ["persistent"] : []);
-  expect(models.find(model => model.id === "gpt-6.3-astra")!.efforts).not.toContain("persistent");
+  // The pickers read their choices here, and none of them offers the mode.
+  expect(JSON.stringify(await http.models(project))).not.toContain("persistent");
   // The older model's catalog row names the mode too; Delegatus does not offer it there.
-  expect(models.find(model => model.id === "gpt-6.2-sol")!.modes).toBeUndefined();
   expect(await mcp.modes(project)).toEqual(offered ? { "gpt-6.3-astra": ["persistent"] } : {});
   for (const write of [http.put, mcp.put]) for (const overrides of [{ builder: { config: ASTRA } }, { builder: { variants: { frontend: ASTRA } } }]) {
     const refused = await write(overrides, project);
@@ -95,13 +92,6 @@ test("an older CLI withdraws the mode from every role interface although the cat
     expect(await http.put({ builder: { config: ASTRA } }, "atlas")).toContain("gpt-6.3-astra");
     expect(await mcp.put({ builder: { config: ASTRA } }, "atlas")).toContain("gpt-6.3-astra");
   } finally { setCodexCliVersionForTest("0.180.0"); }
-});
-
-test("the maintainer's picker keeps the mode where its catalog offers it and leaves it for an ordinary effort elsewhere", async () => {
-  const withMode = [{ engine: "codex" as const, models: await http.modes("atlas") }], without = [{ engine: "codex" as const, models: await http.modes("nebula") }];
-  expect(runtimeForEngine(withMode, ASTRA, "codex")).toEqual(ASTRA);
-  expect(runtimeForModel(withMode, ASTRA, "gpt-6.2-sol")).toEqual({ engine: "codex", model: "gpt-6.2-sol", effort: "high" });
-  expect(runtimeForModel(without, ASTRA, "gpt-6.3-astra")).toEqual({ ...ASTRA, effort: "high" });
 });
 
 test("a relay target takes persistent mode by the same accounts, and a cloud target never", async () => {

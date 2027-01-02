@@ -13,7 +13,6 @@ test("cost classes of the shipped defaults reflect the selected model and effort
   expect(byRole.architect).toBe("very-heavy");
   expect(byRole["prod-auditor"]).toBe("very-heavy");
   expect(costClass({ model: "haiku", effort: "low" })).toBe("light");
-  expect(costClass({ model: "gpt-6.3-astra", effort: "persistent" })).toBe("very-heavy");
   /* An uncatalogued model counts as large. */
   expect(costWeight({ model: "gpt-9-unknown", effort: "low" })).toBe(6);
 });

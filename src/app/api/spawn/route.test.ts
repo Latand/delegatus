@@ -4743,8 +4743,10 @@ test("persistent mode is launched only by name, on an account that lists it, ove
   };
   const older = account("Older catalog", "high", "ultra"), lists = account("Lists the mode", "high", "persistent");
   store.setEngineRouting("codex", older.id);
-  const previous = { LLV_SPAWN_TRANSPORT: process.env.LLV_SPAWN_TRANSPORT, LLV_STRUCTURED_HOSTS: process.env.LLV_STRUCTURED_HOSTS, LLV_RUNTIME_HOST_SOCKET: process.env.LLV_RUNTIME_HOST_SOCKET };
-  Object.assign(process.env, { LLV_SPAWN_TRANSPORT: "structured", LLV_STRUCTURED_HOSTS: "1", LLV_RUNTIME_HOST_SOCKET: path.join(cwd, "unused.sock") });
+  const previous = { LLV_SPAWN_TRANSPORT: process.env.LLV_SPAWN_TRANSPORT, LLV_STRUCTURED_HOSTS: process.env.LLV_STRUCTURED_HOSTS, LLV_RUNTIME_HOST_SOCKET: process.env.LLV_RUNTIME_HOST_SOCKET, LLV_CODEX_BINARY: process.env.LLV_CODEX_BINARY };
+  const codexBinary = path.join(cwd, "codex-test");
+  fs.writeFileSync(codexBinary, "#!/bin/sh\nprintf '[]'\n", { mode: 0o755 });
+  Object.assign(process.env, { LLV_SPAWN_TRANSPORT: "structured", LLV_STRUCTURED_HOSTS: "1", LLV_RUNTIME_HOST_SOCKET: path.join(cwd, "unused.sock"), LLV_CODEX_BINARY: codexBinary });
   setAgentRegistryForTests(store);
   let attempt = 0;
   const post = async (body: Record<string, unknown>) => {

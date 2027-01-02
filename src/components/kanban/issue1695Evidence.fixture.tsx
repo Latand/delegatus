@@ -12,8 +12,6 @@ import { ReviewHistoryHost } from "@/components/flows/ReviewHistory";
 import { MERGE_REASONS } from "@/lib/forge/mergeReasons";
 import { createChecksFixtureRoute, type ChecksFixtureMode } from "@/components/pipelines/pipelineChecksFixture";
 import { ExternalRelaySection } from "@/components/externalRelay/ExternalRelaySection";
-import { SeatTickBody, useSeatTickDraft } from "@/components/orchestrator/SeatTickBody";
-import type { SeatTickSettingsRead } from "@/components/orchestrator/useSeatTickSettings";
 import { RelayChatsView } from "@/components/externalRelay/RelayChats";
 import type { RelayChatsPayload } from "@/lib/externalRelay/relayChats";
 import { PipelineTemplatePicker } from "@/components/pipelines/PipelineTemplatePicker";
@@ -6669,17 +6667,14 @@ function SpeedSeatScene() {
 /* Persistent mode (`service-tier&persistent=on|off`): the conversation's pill on Astra, and with
    `&surface=controls` the launch, stage and draft controls, with `&surface=guide` the setup guide's roles. On the board, `?persistent=1` puts
    every Codex conversation and stage in the mode (`PERSISTENT_BOARD`). */
-if (["maintainer", "relay"].includes(SPEED_PARAMS.get("surface") ?? "") && SPEED_PARAMS.has("persistent")) {
-  /* The two pickers on their real reads. Each keeps the choice it is sent, as the server does. */
+if (SPEED_PARAMS.get("surface") === "relay" && SPEED_PARAMS.has("persistent")) {
+  /* The picker on its real reads. It keeps the choice it is sent, as the server does. */
   const answered = window.fetch;
   const runtime = { engine: "codex", model: "gpt-6.3-astra", effort: "high" };
-  const ladder = ["low", "medium", "high", "xhigh", "max"];
   const target = { id: "bot-1", name: "Support bot", answered_by: "install", fallback: "service", enabled: true, project: null, concurrency: 1, hardCapMinutes: 30, ...runtime };
   window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-    if (url.startsWith("/api/roles")) return json({ revision: "fixture", health: "ok", roles: [{ id: "maintainer", name: "Maintainer", config: runtime }],
-      launchChoices: [{ engine: "codex", models: [{ id: runtime.model, label: "GPT-6.3-Astra", shortLabel: "6.3-Astra", use: "review", efforts: ladder, modes: ["persistent"] }] }] });
     if (url === "/api/external-relay/known") return json({ known: [] });
     if (url.startsWith("/api/external-relay/relays/")) { Object.assign(target, JSON.parse(String(init?.body)).target); return json({ relay: {} }); }
     if (url === "/api/external-relay") return json({ pending: [], status: [], relays: [{ id: "relay-1", origin: "https://relay.example", name: "Example relay", description: "", paused: false,
@@ -6687,17 +6682,7 @@ if (["maintainer", "relay"].includes(SPEED_PARAMS.get("surface") ?? "") && SPEED
     return answered(input, init);
   }) as typeof fetch;
 }
-function PersistentMaintainerScene() {
-  const phone = innerWidth < 640;
-  const settings = { project: "atlas", enabled: true, wakeIntervalMinutes: null, reason: null, monitorPrompt: null, until: null, updatedAt: null, setBy: null };
-  const record = { project: "atlas", changed: false, at: iso(0), settings, effective: { ...settings, isDefault: true, configured: false, lapsed: false }, defaults: settings, defaultWakeIntervalMinutes: 60, monitorPromptLength: 0,
-    policy: { checkIntervalMinutes: 5, staleAfterMinutes: 15, retryGuardWakes: 2 }, state: null, stateError: null, lastRun: null, lastDelivery: null, journalError: null, cardText: null,
-    maintenance: { enabled: true, intervalHours: 3, defaultIntervalHours: 3, minIntervalHours: 1, maxIntervalHours: 168, updatedAt: null, setBy: null, live: null, lastRun: null, nextEligibleAt: null, nextRunAt: null, waitingOn: null, pauseReason: null, runsError: null } };
-  const [read] = useState(() => ({ project: "atlas", answer: record, record, failed: false, saving: false, error: null, refresh: async () => {}, clearError: () => {}, save: async () => true }) as unknown as SeatTickSettingsRead);
-  const state = useSeatTickDraft(read);
-  return <div className={phone ? "w-full" : "w-[360px]"}><SeatTickBody project="atlas" projectName="Atlas" read={read} state={state} surface={phone ? "mobile" : "desktop"} actions={null} page="maintenance" /></div>;
-}
-/* The setup guide's Roles step, whose builder row is in the mode. */
+/* The setup guide's Roles step, whose builder row is stored in the mode. */
 function PersistentGuideScene() {
   const [session, setSession] = useState(EMPTY_ROLES_SESSION);
   const action = useRef<(() => Promise<boolean>) | null>(null);
@@ -6708,7 +6693,6 @@ function PersistentScene({ on }: { on: boolean }) {
   const effort = on ? "persistent" : "xhigh";
   const launch = useAgentLaunchDraft({ storage: { read: (name) => ({ engine: "codex", model: "gpt-6.3-astra", effort, accountId: "default" } as Record<string, string>)[name] ?? "", write: () => {} } });
   const [stageDraft, setStageDraft] = useState({ model: "gpt-6.3-astra", effort, fast: false });
-  if (SPEED_PARAMS.get("surface") === "maintainer") return <PersistentMaintainerScene />;
   if (SPEED_PARAMS.get("surface") === "relay") return <div className="w-full max-w-[560px]"><ExternalRelaySection /></div>;
   if (SPEED_PARAMS.get("surface") === "guide") return <PersistentGuideScene />;
   if (SPEED_PARAMS.get("surface") !== "controls") {

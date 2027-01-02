@@ -394,7 +394,9 @@ lists it for (`PERSISTENT_MODELS` in `src/lib/agent/efforts.ts`) when the
 account's own `models_cache.json` lists it and the Codex CLI that would run is
 0.177.0 or newer (`src/lib/accounts/codexPersistent.ts`,
 `codexCliPersistent.ts`): a newer CLI sharing the home may have written the
-catalog. A launch, a stage, a live switch, an account move and the turn itself
+catalog. The role tables and the maintainer picker do not offer it, because work
+that names no effort never runs in it; a row stored with it shows `high` there. A
+launch, a stage, a live switch, an account move and the turn itself
 each ask, and refuse with a sentence that names the model. The host asks once
 more before it starts a process, so a queued launch or a recovery is not run on
 an account that lost the mode. A retry of an admitted launch is answered from its

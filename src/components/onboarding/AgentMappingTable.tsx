@@ -6,15 +6,14 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { replaceRoleCatalog, type RoleCatalogItem } from "@/components/DraftAgentPane";
 import { EngineMark } from "@/components/EngineMark";
 import type { AccountOption } from "@/hooks/useEngineAccounts";
-import { PersistentNote, PersistentOption } from "@/components/PersistentOption";
-import { effortToken } from "@/components/reasoningTier";
-import { clampEffortToScale, effortScale, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
+import { clampEffortToScale, effortScale } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, listedModels } from "@/lib/agent/models";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { costClass, effortRank, tightestHeadroom, type CostClass } from "@/lib/roles/costHints";
 import { equivalentConfig } from "@/lib/roles/equivalents";
 import { quotaReadingFromAccountLimits, reconcileQuotaReadings } from "@/lib/rateLimit";
 import { lockedEngine } from "@/lib/roles/locks";
+import { shownRow } from "@/lib/roles/paramConfig";
 import { mappingRowRefusal } from "@/lib/roles/sizing";
 import type { RoleConfig, RoleEngine, RoleId, RoleMappingReset, RoleVariantId } from "@/lib/roles/types";
 
@@ -148,13 +147,15 @@ export function rowLabel(row: RowKey, t: TFunction): string {
 export function configOf(roles: readonly MappingCatalogItem[], row: RowKey): RoleConfig | null {
   const role = roles.find((candidate) => candidate.id === row.roleId);
   if (!role) return null;
-  return row.variant ? role.variants?.[row.variant] ?? null : role.config;
+  const config = row.variant ? role.variants?.[row.variant] : role.config;
+  return config ? shownRow(config) : null;
 }
 
 export function shippedOf(roles: readonly MappingCatalogItem[], row: RowKey): RoleConfig | null {
   const role = roles.find((candidate) => candidate.id === row.roleId);
   if (!role?.shipped) return null;
-  return row.variant ? role.shipped.variants?.[row.variant] ?? null : role.shipped.config;
+  const config = row.variant ? role.shipped.variants?.[row.variant] : role.shipped.config;
+  return config ? shownRow(config) : null;
 }
 
 /** A role row whose prompt text this install replaced (docs/design/agent-prompt-contract.md
@@ -440,7 +441,7 @@ export function modelLabel(config: Pick<RoleConfig, "engine" | "model">): string
 
 /** "Opus 5.5 · xhigh": a runtime as the model select names it. */
 export function runtimeName(config: RoleConfig): string {
-  return `${modelLabel(config)} · ${effortToken(config.effort)}${config.serviceTier ? ` · ${config.serviceTier}` : ""}`;
+  return `${modelLabel(config)} · ${config.effort}${config.serviceTier ? ` · ${config.serviceTier}` : ""}`;
 }
 
 /* The server refuses the light models a row may not run (docs/design/model-sizing-tiers.md
@@ -458,7 +459,7 @@ function modelOptions(row: RowKey, engine: RoleEngine, current: string) {
  * lands on the runtime `equivalentConfig` defines for the pair; a pick of
  * another model keeps the effort where the model's scale has it.
  */
-export function runtimeControls({ row, config, label, statuses, compact, t, onChange, selectClass = MAPPING_SELECT, project = null }: {
+export function runtimeControls({ row, config, label, statuses, compact, t, onChange, selectClass = MAPPING_SELECT }: {
   row: RowKey;
   config: RoleConfig;
   /** The row's name, for the controls' labels. */
@@ -469,8 +470,6 @@ export function runtimeControls({ row, config, label, statuses, compact, t, onCh
   t: TFunction;
   onChange: (config: RoleConfig) => void;
   selectClass?: string;
-  /** The project whose rows these are: persistent mode is offered where one of its accounts has it. */
-  project?: string | null;
 }): { engineControl: React.ReactNode; modelSelect: React.ReactNode; effortSelect: React.ReactNode } {
   const scale = effortScale(config.engine, config.model) ?? [];
   const models = modelOptions(row, config.engine, config.model);
@@ -496,9 +495,8 @@ export function runtimeControls({ row, config, label, statuses, compact, t, onCh
       onChange={(event) => onChange({ ...config, effort: event.target.value })}
       className={selectClass}
     >
-      {scale.includes(config.effort) || config.effort === PERSISTENT_EFFORT ? null : <option value={config.effort}>{config.effort}</option>}
+      {scale.includes(config.effort) ? null : <option value={config.effort}>{config.effort}</option>}
       {scale.map((tier) => <option key={tier} value={tier}>{tier}</option>)}
-      <PersistentOption engine={config.engine} model={config.model} effort={config.effort} project={project} />
     </select>
   );
   const engineControl = <EngineSegments value={config.engine} label={label} locked={lockedEngine(row.roleId)} statuses={statuses} compact={compact} onChange={(engine) => onChange(equivalentConfig(config, engine, row))} />;
@@ -557,15 +555,13 @@ function OwnRowState({ row, own, machine, now, onUntil, onClear }: { row: RowKey
   );
 }
 
-function RowControls({ row, config, shipped, own, project, scope, moved, reset, promptCustom, statuses, now, layout, framed, onChange, onUntil, onResetPrompt, onConnect }: {
+function RowControls({ row, config, shipped, own, project, moved, reset, promptCustom, statuses, now, layout, framed, onChange, onUntil, onResetPrompt, onConnect }: {
   row: RowKey;
   config: RoleConfig;
   /** What the row is without a change of its own: the shipped runtime, or under a project's table the machine's. */
   shipped: RoleConfig | null;
   /** The table is one project's; `own` is this row when the project holds it itself. */
   project: boolean;
-  /** That project's key, or null for the machine's table. */
-  scope: string | null;
   own: OwnRow | null;
   /** The standing receipt wrote this row and it still reads as written: the engine it left. */
   moved: RoleEngine | null;
@@ -592,7 +588,7 @@ function RowControls({ row, config, shipped, own, project, scope, moved, reset, 
   const absent = engineAbsent(status);
   const scale = effortScale(config.engine, config.model) ?? [];
   const nudge = !sameRuntime(config, shipped) && costClass(config) === "very-heavy" && effortRank(config.effort) > effortRank("high") && scale.includes("high");
-  const { engineControl, modelSelect, effortSelect } = runtimeControls({ row, config, label, statuses, compact: layout !== "card", t, onChange, project: scope });
+  const { engineControl, modelSelect, effortSelect } = runtimeControls({ row, config, label, statuses, compact: layout !== "card", t, onChange });
   /* The state sits on its own line under the name, so the longest Ukrainian
      names («Розробник, виправлення», «Аудитор продакшену») keep the whole
      column when a row is changed. */
@@ -660,7 +656,6 @@ function RowControls({ row, config, shipped, own, project, scope, moved, reset, 
         <div data-settings-unit="" className="flex [&>div]:flex-1">{engineControl}</div>
         <div data-settings-unit="" className="flex flex-col">{modelSelect}</div>
         <div data-settings-unit="" className="flex flex-col">{effortSelect}</div>
-        <PersistentNote effort={config.effort} />
         {blocked}
         {nudgeLine}
       </div>
@@ -684,10 +679,10 @@ function RowControls({ row, config, shipped, own, project, scope, moved, reset, 
           </span>
         )}
       </div>
-      {absent || nudgeLine || config.effort === PERSISTENT_EFFORT ? (
+      {absent || nudgeLine ? (
         <div className={`grid ${grid} items-start pt-1`}>
           <span />
-          <span className={`${dense ? "col-span-3" : "col-span-4"} flex min-w-0 flex-col gap-0.5`}>{blocked}<PersistentNote effort={config.effort} />{nudgeLine}</span>
+          <span className={`${dense ? "col-span-3" : "col-span-4"} flex min-w-0 flex-col gap-0.5`}>{blocked}{nudgeLine}</span>
         </div>
       ) : null}
     </div>
@@ -996,7 +991,6 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
                       config={config}
                       shipped={shippedOf(roles, row)}
                       project={!!project}
-                      scope={project}
                       own={ownRows[rowId(row)] ?? null}
                       moved={written && sameRuntime(written.to, config) ? written.from : null}
                       reset={resets.find((candidate) => candidate.row === rowId(row)) ?? null}

@@ -28095,7 +28095,7 @@ describe("Codex persistent mode rendered evidence", () => {
         cases.push({ state: target, locale, theme, width, frame, mark: read });
       };
       /* A control says the mode in words: its text has to fit the closed select. */
-      const closedSelect = async (select: Locator) => {
+      const closedSelect = async (select: Locator, shown = name) => {
         const fits = await select.evaluate((element) => {
           const style = getComputedStyle(element), context = document.createElement("canvas").getContext("2d")!;
           context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
@@ -28103,7 +28103,7 @@ describe("Codex persistent mode rendered evidence", () => {
           return { text, needs: Math.ceil(context.measureText(text).width), has: Math.floor(element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)),
             inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, onTop: element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) };
         });
-        expect(fits).toMatchObject({ text: name, inside: true, onTop: true });
+        expect(fits).toMatchObject({ text: shown, inside: true, onTop: true });
         /* The native arrow stands inside the select's content box. */
         expect(fits.has - 18, JSON.stringify(fits)).toBeGreaterThanOrEqual(fits.needs);
         return fits;
@@ -28146,20 +28146,23 @@ describe("Codex persistent mode rendered evidence", () => {
           await notes.evaluateAll((lines) => { lines[0]!.id = "launch-note"; lines[1]!.id = "stage-note"; });
           await shot(page, "controls", ["[data-runtime-pill]", "#launch-note", "#stage-note"], [name, hint]);
           await page.goto(`${server.base}?scenario=service-tier&persistent=on&mapping=1`);
-          const select = page.locator('[data-mapping-row="builder"] select:has(optgroup)');
-          await select.waitFor(); await select.scrollIntoViewIfNeeded();
-          expect(await select.evaluate((element) => (element as HTMLSelectElement).selectedOptions[0]?.textContent)).toBe(name);
-          const fits = await closedSelect(select);
+          /* A role table offers no mode: a row stored with it stands at the ordinary effort its launches take. */
+          const ordinary = async (select: Locator) => {
+            await select.waitFor(); await select.scrollIntoViewIfNeeded();
+            await select.evaluate((element) => { element.id = "row-effort"; });
+            expect(await page.locator('optgroup, [data-persistent-note], option[value="persistent"]').count()).toBe(0);
+            return closedSelect(select, "high");
+          };
+          const fits = await ordinary(page.locator('[data-mapping-row="builder"] select').last());
           cases.push({ state: "role-control", locale, theme, width, control: fits });
-          await shot(page, "roles", ['[data-mapping-row="builder"] [data-persistent-note]'], [hint]);
-          expect(await page.locator("[data-persistent-note]").count()).toBe(1);
+          await shot(page, "roles", ["#row-effort"], []);
           await page.goto(`${server.base}?scenario=service-tier&persistent=on&surface=guide`);
           const guide = page.locator('[data-roles-row="builder"]');
           await guide.waitFor();
           const toggle = guide.locator("[data-roles-row-toggle]");
           if (await toggle.count()) await toggle.click();
-          cases.push({ state: "guide-control", locale, theme, width, control: await closedSelect(guide.locator("select:has(optgroup)")) });
-          await shot(page, "guide", ['[data-roles-row="builder"] [data-persistent-note]'], [hint]);
+          cases.push({ state: "guide-control", locale, theme, width, control: await ordinary(guide.locator("select").last()) });
+          await shot(page, "guide", ["#row-effort"], []);
           await page.goto(`${server.base}?scenario=service-tier&persistent=off&surface=controls`);
           await page.locator("optgroup").first().waitFor({ state: "attached" });
           expect(await page.locator("[data-persistent-note]").count()).toBe(0);
@@ -28167,12 +28170,12 @@ describe("Codex persistent mode rendered evidence", () => {
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
       }
-      /* The maintainer's picker and a relay target's: the mode is chosen in the control itself, and then its
+      /* A relay target's picker: the mode is chosen in the control itself, and then its
          name and its usage line are both in sight, whole and clear of each other. */
-      for (const surface of ["maintainer", "relay"] as const) {
-        const { context, page, pageErrors } = await open(`?scenario=service-tier&persistent=off&surface=${surface}`);
+      {
+        const { context, page, pageErrors } = await open("?scenario=service-tier&persistent=off&surface=relay");
         try {
-          if (surface === "relay") await page.locator("[data-external-relay-target-fold]").click();
+          await page.locator("[data-external-relay-target-fold]").click();
           const select = page.locator("select:has(optgroup)"), line = page.locator("[data-persistent-note]");
           await select.waitFor();
           expect(await select.locator("optgroup").evaluate((group) => [(group as HTMLOptGroupElement).label, group.textContent])).toEqual([hint, name]);
@@ -28185,8 +28188,8 @@ describe("Codex persistent mode rendered evidence", () => {
           expect(overlap).toBe(0);
           const onTop = await line.evaluate((element) => { const at = element.getBoundingClientRect(); return element.contains(document.elementFromPoint(at.x + 8, at.y + at.height / 2)); });
           expect(onTop).toBeTrue();
-          cases.push({ state: `${surface}-control`, locale, theme, width, control, note: { onTop, overlap } });
-          await shot(page, `${surface}-picker`, ["[data-persistent-note]"], [hint]);
+          cases.push({ state: "relay-control", locale, theme, width, control, note: { onTop, overlap } });
+          await shot(page, "relay-picker", ["[data-persistent-note]"], [hint]);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
       }

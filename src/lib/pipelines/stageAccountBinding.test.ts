@@ -1192,6 +1192,10 @@ test("a speed and persistent mode have to be offered by one account; a preferred
     return account ? { kind: "available", account: accountManager.resolveSpawn("codex", account.id) } : { kind: "unavailable", allowedAccountIds: [accountA.id, accountB.id] };
   });
   const reserved: string[] = [];
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  const codexBinary = path.join(sandbox, "codex-test");
+  fs.writeFileSync(codexBinary, "#!/bin/sh\nprintf '[]'\n", { mode: 0o755 });
+  process.env.LLV_CODEX_BINARY = codexBinary;
   const launch = (source: "explicit" | "role-default", key: string) => defaultPipelinePorts().spawnAgent({ ...spawnInput(null), clientAttemptId: key,
     role: { ...spawnInput(null).role, ...astra, serviceTier: "ultrafast", serviceTierSource: source, ...(source === "role-default" ? { preferredServiceTier: "ultrafast" } : {}) } }, reservation => { reserved.push(reservation.launchId); });
   try {
@@ -1202,5 +1206,8 @@ test("a speed and persistent mode have to be offered by one account; a preferred
     expect(receipt.accountId).toBe(accountB.id);
     expect(receipt.launchProfile).toMatchObject({ effort: "persistent" });
     expect(receipt.launchProfile.serviceTier).not.toBe("ultrafast");
-  } finally { resolve.mockRestore(); clearAccountFixture(BINDINGS_SOURCE); }
+  } finally {
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY; else process.env.LLV_CODEX_BINARY = previousBinary;
+    resolve.mockRestore(); clearAccountFixture(BINDINGS_SOURCE);
+  }
 });

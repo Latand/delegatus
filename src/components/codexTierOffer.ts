@@ -71,7 +71,7 @@ export function useCodexTierOffer({ account, model, tier = ULTRA_TIER, enabled }
   return answer && answer.key === key ? tierOfferFrom(answer.account, account, model, tier) : { state: "loading" };
 }
 
-/* Every Astra row of a table asks the same question at once; one read answers them all. */
+/* Pickers open together can ask the same question at once; one read answers them all. */
 const persistentReads = new Map<string, Promise<CatalogAccount[]>>();
 
 function readCatalogAccounts(query: string): Promise<CatalogAccount[]> {

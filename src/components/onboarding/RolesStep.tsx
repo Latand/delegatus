@@ -5,8 +5,6 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type Dispatch, typ
 
 import { replaceRoleCatalog } from "@/components/DraftAgentPane";
 import { EngineMark } from "@/components/EngineMark";
-import { PersistentNote } from "@/components/PersistentOption";
-import { effortToken } from "@/components/reasoningTier";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
@@ -173,11 +171,11 @@ const TEXT_ACTION = `inline-flex shrink-0 items-center justify-center rounded-[6
 /* The columns of the table, shared by the head and every row: the name takes what is left, the engine segments are
    three 28 px marks in their frame, the model select gives up to 34 px of its 184 where the window is narrow, and
    the effort select holds its longest word. */
-const TABLE_GRID = "grid grid-cols-[minmax(7.5rem,1fr)_90px_minmax(150px,184px)_96px] gap-x-2";
-/* The tracks' smallest sum with their gaps and the row's inset (120 + 90 + 150 + 96, 24 and 24): the guide's column
+const TABLE_GRID = "grid grid-cols-[minmax(7.5rem,1fr)_90px_minmax(150px,184px)_88px] gap-x-2";
+/* The tracks' smallest sum with their gaps and the row's inset (120 + 90 + 150 + 88, 24 and 24): the guide's column
    is 514 px in the narrowest window that draws it beside the step list in full. Under this width (a phone, and a
    window that keeps the step list beside a 300 px column) a row is its name and runtime, opened one at a time. */
-const TABLE_FROM = 504;
+const TABLE_FROM = 496;
 /* A row's first line is as high as its tallest control, the engine segments: the name stands in the middle of it,
    and what the row says about itself takes the lines under the name without moving the controls off the name's line. */
 const TABLE_LINE = "min-h-[34px]";
@@ -187,7 +185,7 @@ function Runtime({ config }: { config: RoleConfig }) {
   return (
     <span data-roles-runtime="" className="inline-flex items-center gap-1 whitespace-nowrap text-ui text-primary">
       <EngineMark engine={config.engine} size={12} />
-      <span><span data-roles-runtime-model="">{modelLabel(config)}</span> · {effortToken(config.effort)}{config.serviceTier ? ` · ${config.serviceTier}` : ""}</span>
+      <span><span data-roles-runtime-model="">{modelLabel(config)}</span> · {config.effort}{config.serviceTier ? ` · ${config.serviceTier}` : ""}</span>
     </span>
   );
 }
@@ -231,7 +229,6 @@ function TableRow({ entry, statuses, onChange }: RowProps) {
       <span className={`flex ${TABLE_LINE} min-w-0 items-center`}>{engineControl}</span>
       <span className={`flex ${TABLE_LINE} min-w-0 items-center`}>{modelSelect}</span>
       <span className={`flex ${TABLE_LINE} min-w-0 items-center`}>{effortSelect}</span>
-      <span className="col-span-3 col-start-2"><PersistentNote effort={entry.config.effort} /></span>
     </li>
   );
 }
@@ -265,9 +262,8 @@ function CompactRow({ entry, statuses, onChange, open, onToggle }: RowProps & { 
           </div>
           <div className="flex min-w-0 gap-3">
             <span className="min-w-0 flex-[2_1_8rem]">{modelSelect}</span>
-            <span className="min-w-0 flex-[1_1_7rem]">{effortSelect}</span>
+            <span className="min-w-0 flex-[1_1_5rem]">{effortSelect}</span>
           </div>
-          <PersistentNote effort={entry.config.effort} />
         </div>
       ) : null}
     </li>

@@ -1,4 +1,4 @@
-import { effortWithoutMode } from "@/lib/agent/efforts";
+import { effortAfterPersistent, effortScale, effortWithoutMode, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 
 import type { RoleConfig, RoleId, RoleParamValues, RoleVariantId } from "./types";
 
@@ -65,6 +65,12 @@ export function shippedVariantConfig(roleId: RoleId | string, variant: RoleVaria
 }
 
 const ordinaryEffort = (config: RoleConfig): RoleConfig => config.effort === effortWithoutMode(config.effort) ? config : { ...config, effort: effortWithoutMode(config.effort) };
+
+/** A stored row as the role tables and the maintainer picker show it. They offer no persistent mode, because a launch
+    that names no effort replaces it; a row that holds it shows the ordinary effort such a launch takes. */
+export function shownRow(config: RoleConfig): RoleConfig {
+  return config.effort === PERSISTENT_EFFORT ? { ...config, effort: effortAfterPersistent(effortScale(config.engine, config.model)!) } : config;
+}
 
 /** The runtime a role definition runs on for these parameters: the selected
     variant's row (the install's mapping over its shipped value), else the base.
