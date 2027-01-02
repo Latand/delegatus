@@ -50,10 +50,51 @@ The journal matrix lives in `src/lib/runtime/structuredDeliveryController.migrat
 
 `src/lib/runtime/messageOrigin.test.ts` scans production source with the TypeScript parser. It checks admission arguments, launch records, deputy asks, decisions and stage edits. Forwarding adapters, client previews and host-only recovery are identified in the test. This is a structural check of known storage boundaries. Behaviour tests separately check which authenticated person each writer chooses.
 
-In an isolated checkout the two tests passed. A temporary module called `enqueueStructuredMessage` with a path, text and client message id and omitted its origin. The test exited 1 with the diagnostic below.
+In an isolated checkout the unmodified check passed. Adding one temporary
+writer at a time produced the following failures. Each run exited with code 1.
 
-```text
-runtime/unattributedOrder.ts:3 enqueueStructuredMessage requires origin
-```
+| Temporary writer | Diagnostic |
+|---|---|
+| Structured message | `enqueueStructuredMessage requires origin` |
+| First launch | `beginSpawnRequest requires promptOrigin` |
+| Fixed operator on creation | `createPipelineFromRequest requires authenticated briefer` |
+| Draft edit without a caller | `patchPipeline requires actor` |
+| Card details included in stage input | `taskDetails requires author` |
 
-Removing that module and rerunning the same file gave two passes and zero failures.
+## Upgrade and replay
+
+The reader distinguishes an absent field from a person whose identity is missing.
+Old stage definitions, answers, activations, launch receipts and seat orders can
+lack an origin. Use the answer’s recorded member, the launch or lane workspace,
+the seat binding or the deputy’s recorded member as applicable. With no person
+evidence the installation ordered the work. This applies on solo installations
+and on installations that added a team later. No store rewrite is required.
+
+An explicit teammate mark survives a missing team store. Only a matching
+submission and recipient can resolve an old human mark. A missing match gives
+`message-author-not-found`. A read error defers the write. A known member who
+lost access gives `message-author-access-lost`. Contributors need access too.
+The queue checks again when it can write, including after a restart.
+
+| Writer | Durable identity and delivery |
+|---|---|
+| Pipeline create, graph edit and MCP draft edit | The server resolves the caller. A patch carrying new text requires an actor. A changed field gets its own author. The launch uses the bound stage definition, task, spec and activation input. |
+| Draft from a conversation | The captured conversation and the signed-in requester supply the member evidence. Rechecking the pinned source includes its member. The draft grants no creator authority to the source. |
+| Local launch | The controller sends as an agent with role `pipeline`. The personal identity travels in `teammateId` and `contributors`. A legacy launch can recover its container from registry membership. |
+| Cloud launch | `projectAuthorAccess` checks the same membership and project as local delivery before submission, after prompt preparation and at the transport guard. An interrupted Claude submission checks again before continuing. A complete journal can recover its receipt. |
+| Decision and publication retries | The answer identity follows the input through cursor changes, adoption, provider replacement and both repair rounds. A later stage can return to the original producer. Each activation retains its client attempt id. A dispatching activation waits for its receipt and never gets a second launch permit. |
+
+The writer test also rejects a fixed operator briefer, a text patch without
+an actor and an untracked assignment of task details. Its controls exercise
+each diagnostic independently. The MCP schema declares the shape of the
+field. The existing assignment in `src/lib/pipelines/stageInput.ts` is the
+one known exception for card details.
+
+## Open paths
+
+- **Finding 5** covers the task card title or text used to create a draft
+  and the live card details joined by `stagePromptContext`. The task store
+  and the stage join still need to retain the people who wrote those fields.
+- **Finding 6** covers the note saved through `seat_tick_settings`. Its
+  contents can still enter the wake message under the controller’s identity.
+  The setting writer and the wake renderer need a shared author record.

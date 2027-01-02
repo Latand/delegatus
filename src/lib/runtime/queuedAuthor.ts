@@ -21,8 +21,25 @@ export function queuedAuthorAccess(
   conversationId: string,
   origin?: MessageOrigin,
 ): "allowed" | "denied" | "unknown" {
+  return projectAuthorAccess(origin, () => {
+    const conversation = lookup(conversationId);
+    const generation = conversation?.generations.at(-1);
+    if (!conversation || !generation) return null;
+    const project = conversationProjectKey(conversation.projectOwnership, generation.launchProfile)
+      ?? conversationCatalogEntry(generation.path)?.project;
+    if (!project) return null;
+    return { project, conversation, generation };
+  });
+}
+
+/** Cloud submissions have a target project before a local conversation exists. */
+export function projectAuthorAccess(origin: MessageOrigin | undefined, target: () => {
+  project: string;
+  conversation?: RegistryConversation;
+  generation?: RegistryConversation["generations"][number];
+} | null): "allowed" | "denied" | "unknown" {
   for (const teammateId of origin?.contributors ?? []) {
-    const access = queuedAuthorAccess(lookup, conversationId, { kind: "operator", teammate: true, teammateId });
+    const access = projectAuthorAccess({ kind: "operator", teammate: true, teammateId }, target);
     if (access !== "allowed") return access;
   }
   if (!origin?.teammate) return "allowed";
@@ -39,15 +56,13 @@ export function queuedAuthorAccess(
     if (!member) return "unknown";
     if (member.status !== "active") return "denied";
     if (member.role === "owner") return "allowed";
-    const conversation = lookup(conversationId);
-    const generation = conversation?.generations.at(-1);
-    if (!conversation || !generation) return "unknown";
-    const project = conversationProjectKey(conversation.projectOwnership, generation.launchProfile)
-      ?? conversationCatalogEntry(generation.path)?.project;
-    if (!project) return "unknown";
+    const recipient = target();
+    if (!recipient) return "unknown";
+    const { project, conversation, generation } = recipient;
     let allowed: boolean;
     if (isLegatusProject(project)) {
       // Only a Legatus bound to this member can use their set of projects.
+      if (!conversation || !generation) return "unknown";
       let binding = generation.launchProfile.workspace;
       if (!binding) {
         const seats = orchestratorSeatForOrUnknown(project);
@@ -95,7 +110,7 @@ async function recheckHeldMessages(registry: AgentRegistry, assertActive?: () =>
   const refusal = (id: string, origin: MessageOrigin | undefined, key: string | null) => {
     const recovered = origin && recoverPersonOrigin(origin, id, key);
     if (!recovered) return null;
-    if (recovered.teammate && !recovered.teammateId && (recovered.kind === "operator" || recovered.conversationId)) return AUTHOR_NOT_FOUND;
+    if (recovered.teammate && !recovered.teammateId && (recovered.kind === "operator" || recovered.conversationId || recovered.role === "pipeline")) return AUTHOR_NOT_FOUND;
     return queuedAuthorAccess(lookup, id, recovered) === "denied" ? AUTHOR_ACCESS_LOST : null;
   };
   const waitDeadlineAt = Date.now() + 5_000;

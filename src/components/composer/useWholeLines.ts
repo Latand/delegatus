@@ -122,6 +122,9 @@ export function useWholeLines(regionRef: RefObject<HTMLElement | null>, { shown,
       for (const list of lists) { list.removeAttribute("data-lines"); list.style.height = ""; }
       if (queue) queue.style.minHeight = "";
       const openList = receipts?.querySelector<HTMLElement>(`:scope > ${OPEN_LIST}`);
+      // Measuring without the cap can clamp the drawer to an earlier scroll
+      // position. Keep the operator's place when the cap comes back.
+      const drawerTop = openList?.scrollTop ?? 0;
       if (openList) openList.style.maxHeight = "";
       if (receipts && floor !== null) receipts.style.minHeight = region.clientHeight > 0 ? `${Math.min(floor, region.clientHeight)}px` : `${floor}px`;
 
@@ -149,6 +152,7 @@ export function useWholeLines(regionRef: RefObject<HTMLElement | null>, { shown,
         const room = receipts.clientHeight;
         if (openList && room > 0 && heightOf(openList) > room) openList.style.maxHeight = `${room}px`;
         settle(receipts, room, items, left.get(receipts)!, scrolled === receipts);
+        if (openList && openList.scrollTop !== drawerTop) openList.scrollTop = drawerTop;
       }
     };
 

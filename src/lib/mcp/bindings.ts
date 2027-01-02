@@ -3217,12 +3217,9 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
     context?.assertCaller?.();
     assertWorkspaceMcpCall();
   } : assertWorkspaceMcpCall;
-  const result = member
-    ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, { kind: "operator" }, assertActor, member)
-    : action === "retry-merge" || action === "skip-stage" || action === "retry-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "set-merge-hold" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
-    ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined,
-      pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertActor)
-    : await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, undefined, assertSource);
+  const actor = member ? { kind: "operator" } as const : pauseResumeActorOf(dependencies, request.action === "skip-stage");
+  const result = await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, actor,
+    action === "set-src" ? assertSource : assertActor, member);
   if (!result.pipeline) {
     const message = result.error ?? "could not update pipeline";
     if (result.code === STAGE_RETIREMENT.code) throw new McpToolRefusal(message, { ...STAGE_RETIREMENT, retryable: false });

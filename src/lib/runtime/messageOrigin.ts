@@ -252,10 +252,12 @@ export function admitTextAuthor(source: MessageOrigin, memberId: string | null):
   return author.conversationId ? { ...author, ownerAgent: true } : author;
 }
 
-/** Older orders can prove a member binding. A miss takes the same refusal
- * path as an older browser submission without an authorship record. */
+/** Main wrote orders without an origin. Only absence permits the legacy
+ * installation fallback. Invalid records and unresolved people stay marked. */
 export function storedTextAuthor(author?: MessageOrigin, memberId?: string): MessageOrigin {
-  return parseMessageOrigin(author) ?? { kind: "operator", teammate: true, ...(memberId ? { teammateId: memberId } : {}) };
+  if (author !== undefined) return parseMessageOrigin(author) ?? { kind: "operator", teammate: true };
+  if (memberId === undefined) return { kind: "operator" };
+  return parseMessageOrigin({ kind: "operator", teammate: true, teammateId: memberId })!;
 }
 
 /** A composite prompt retains its ordering author for withdrawal. Other
@@ -263,7 +265,7 @@ export function storedTextAuthor(author?: MessageOrigin, memberId?: string): Mes
 export function withContributors(author: MessageOrigin, parts: (MessageOrigin | undefined)[]): MessageOrigin {
   const members = new Set(author.contributors);
   for (const part of parts) {
-    if (part?.teammate && !part.teammateId) return storedTextAuthor();
+    if (part?.teammate && !part.teammateId) return { kind: "operator", teammate: true };
     if (part?.teammateId) members.add(part.teammateId);
     for (const id of part?.contributors ?? []) members.add(id);
   }

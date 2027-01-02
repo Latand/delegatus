@@ -1,6 +1,6 @@
 import type { MessageAuthorClaim, PriorSubmission, TeamActor } from "./contract";
 import { recordMessageAuthor } from "./events";
-import { admitTextAuthor, type MessageOrigin } from "@/lib/runtime/messageOrigin";
+import { admitTextAuthor, storedTextAuthor, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { existingTeamStore } from "./store";
 import { conversationSubject, recordConversationEvent } from "./subjects";
 
@@ -24,14 +24,14 @@ export function admitConversationMember(actor: TeamActor, conversationId: string
 /** Older queues recorded only the teammate flag. The submission key is
  * client-chosen, so a match in another conversation proves nothing. A failed
  * read returns null. A successful miss leaves the identity absent. */
-export function recoverPersonOrigin(origin: MessageOrigin, conversationId: string, key?: string | null): MessageOrigin | null {
-  if (origin.kind !== "operator" || !origin.teammate || origin.teammateId) return origin;
+export function recoverPersonOrigin(origin: MessageOrigin | undefined, conversationId: string, key?: string | null): MessageOrigin | null {
+  if (origin && (origin.kind !== "operator" || !origin.teammate || origin.teammateId)) return origin;
   try {
     const store = existingTeamStore();
-    if (!store) return origin;
-    const author = key && store.messageAuthors([key]).get(key);
-    if (!author || author.conversationId !== conversationId || !store.member(author.memberId)) return origin;
-    return { ...origin, teammateId: author.memberId };
+    const author = key && store?.messageAuthors([key]).get(key);
+    if (!author || author.conversationId !== conversationId) return storedTextAuthor(origin);
+    if (!store?.member(author.memberId)) return { kind: "operator", teammate: true };
+    return { ...origin, kind: "operator", teammate: true, teammateId: author.memberId };
   } catch { return null; }
 }
 

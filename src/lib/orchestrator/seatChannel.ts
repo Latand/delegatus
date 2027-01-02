@@ -15,7 +15,7 @@ import { isInterruptedCodexContinuationId } from "@/lib/runtime/recoveryNotices"
 import type { StructuredMessageRequest, StructuredMessageResult } from "@/lib/runtime/structuredMessageDelivery";
 import { existingTeamStore } from "@/lib/team/store";
 import { nativeQueueDeliveryKey } from "@/lib/runtime/deliveryDedup";
-import { authorRefusal, storedTextAuthor } from "@/lib/runtime/messageOrigin";
+import { authorRefusal } from "@/lib/runtime/messageOrigin";
 import { admitConversationMember, recoverPersonOrigin, settleMessageAuthor } from "@/lib/team/authorship";
 import { bindLegatusRelay, earlierRelayBindings, finishRelayPredecessor, finishRelayReservation, legatusDispatchAllowed, legatusSenderAllowed, relayBinding } from "@/lib/monitor/legatusRelay";
 import { relaySeatRevocation } from "./seatStore";
@@ -297,8 +297,8 @@ async function reconcileRevocation(revocation: OrchestratorRevocation, ports: Om
       } else if (!row.payload && sourceOwner?.evidenceText && !sourceOwner.evidenceImageCount) {
         row = { ...row, payload: { text: sourceOwner.evidenceText, origin: sourceOwner.command.origin } };
       }
-      if (row.class === "channel" && row.payload && !row.payload.origin) row = { ...row, payload: { ...row.payload, origin: storedTextAuthor() } };
-      if (row.payload?.origin?.teammate && row.payload.origin.kind === "operator" && !row.payload.origin.teammateId) {
+      if (row.payload && (row.class === "channel" && !row.payload.origin
+        || row.payload.origin?.teammate && row.payload.origin.kind === "operator" && !row.payload.origin.teammateId)) {
         const key = nativeEntry && (sourceOwner?.directAdmission || nativeEntry.revision > 1)
           ? nativeQueueDeliveryKey(nativeEntry.entryId, nativeEntry.revision) : row.clientMessageId;
         const recovered = recoverPersonOrigin(row.payload.origin, row.fromConversationId, key);

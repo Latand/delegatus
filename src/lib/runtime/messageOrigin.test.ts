@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
-import { admitTextAuthor, parseMessageOrigin, storedTextAuthor } from "./messageOrigin";
+import { admitTextAuthor, parseMessageOrigin, storedTextAuthor, withContributors } from "./messageOrigin";
 
 test("an order requires an explicit author and an explicit membership decision", () => {
   expect(() => admitTextAuthor(undefined as never, null)).toThrow("requires an author");
@@ -12,7 +12,11 @@ test("an order requires an explicit author and an explicit membership decision",
     expect(parseMessageOrigin(JSON.parse(JSON.stringify(author)))).toEqual(author);
     expect(admitTextAuthor(author, member ? null : "m_member")).toEqual(author);
   }
-  expect(storedTextAuthor()).toEqual({ kind: "operator", teammate: true });
+  expect(storedTextAuthor()).toEqual({ kind: "operator" });
+  const marked = { kind: "operator", teammate: true } as const;
+  expect(storedTextAuthor(marked, "m_other")).toEqual(marked);
+  expect(storedTextAuthor({} as never)).toEqual(marked);
+  expect(withContributors(storedTextAuthor(), [marked])).toEqual(marked);
   expect(storedTextAuthor(undefined, "m_member").teammateId).toBe("m_member");
 });
 
@@ -59,10 +63,31 @@ function missingAuthors(file: string, text: string) {
   const has = (obj: ts.Node | undefined, field: string) => obj && ts.isObjectLiteralExpression(obj)
     && obj.properties.some(p => p.name?.getText(tree).replace(/["']/g, "") === field
       && (ts.isShorthandPropertyAssignment(p) || ts.isPropertyAssignment(p) && !["undefined", "null"].includes(p.initializer.getText(tree))));
+  function valueOf(node: ts.Node | undefined, field: string) {
+    if (!node || !ts.isObjectLiteralExpression(node)) return;
+    const property = node.properties.find(p => p.name?.getText(tree).replace(/["']/g, "") === field);
+    if (property && ts.isPropertyAssignment(property)) return property.initializer;
+  }
   function visit(node: ts.Node) {
     if (ts.isCallExpression(node)) {
       const callee = ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : node.expression.getText(tree);
       const name = aliases.get(callee) ?? callee;
+      if (name === "createPipelineFromRequest") {
+        const options = node.arguments[2];
+        const briefer = valueOf(options, "briefer");
+        const kind = valueOf(briefer, "kind");
+        if (kind && ts.isStringLiteral(kind) && kind.text === "operator") fail(node, name, "authenticated briefer");
+      }
+      if (name === "patchPipeline" && !file.startsWith("src/components/")) {
+        const request = node.arguments[1];
+        const action = valueOf(request, "action");
+        // Account and tier changes, close, delete and retries carry no new text.
+        const writesText = !action || !ts.isStringLiteral(action)
+          || ["add-stage", "update-draft", "resolve-decision"].includes(action.text)
+          || action.text === "override-stage" && has(request, "prompt");
+        const actor = node.arguments[3]?.getText(tree);
+        if (writesText && (!actor || actor === "undefined" || actor === "null")) fail(node, name, "actor");
+      }
       const field = writes.get(name);
       if (field) {
         const arg = node.arguments[name.startsWith("holdDelivery") && node.arguments.length > 1 ? 6 : 0];
@@ -109,6 +134,15 @@ function missingAuthors(file: string, text: string) {
         && ts.isBinaryExpression(statement.expression) && statement.expression.left.getText(tree) === target + ".promptOrigin"
         && statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken))) fail(node, "prompt edit", "promptOrigin");
     }
+    // The existing card-details join in stageInput is open under finding 5.
+    // The MCP schema only describes the input, without storing it.
+    if (ts.isPropertyAssignment(node) && node.name.getText(tree).replace(/["']/g, "") === "taskDetails"
+      && !(file === "mcp/server.ts" && node.initializer.getText(tree) === "z.string().optional()"))
+      fail(node, "taskDetails", "author");
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && ts.isPropertyAccessExpression(node.left) && node.left.name.text === "taskDetails"
+      && !(file === "pipelines/stageInput.ts" && node.left.expression.getText(tree) === "resolved"))
+      fail(node, "taskDetails", "author");
     // The view redacts authors. The stored-record reader accepts older asks.
     if (file !== "orchestrator/deputyView.ts" && ts.isPropertyAssignment(node) && node.name.getText(tree) === "ask"
       && !(file === "orchestrator/deputies.ts" && node.initializer.getText(tree).includes("storedTextAuthor("))
@@ -122,7 +156,7 @@ function missingAuthors(file: string, text: string) {
 
 test("new agent text writers must carry an author", () => {
   const errors: string[] = [];
-  const candidates = new RegExp([...writes.keys(), "PipelineDecisionAnswer", "PipelineStage", "requestDigest", "ask:", "\\.prompt\\s*="].join("|"));
+  const candidates = new RegExp([...writes.keys(), "patchPipeline", "createPipelineFromRequest", "taskDetails", "PipelineDecisionAnswer", "PipelineStage", "requestDigest", "ask:", "\\.prompt\\s*="].join("|"));
   for (const path of new Bun.Glob("src/**/*.{ts,tsx,js,mjs}").scanSync(".")) {
     if (/\.(test|fixture|child)\.|\/(fixtures|test-helpers)\/|\/(registryTestFixtures|registryPerformanceDataset|receiptStoreProbeChild|testServer)\.ts$/.test(path)) continue;
     const source = readFileSync(path, "utf8");
@@ -130,3 +164,11 @@ test("new agent text writers must carry an author", () => {
   }
   expect(errors.sort()).toEqual([]);
 }, 30000);
+
+test.each([
+  ['createPipelineFromRequest(input, ports, {briefer: {kind: "operator"}})', "createPipelineFromRequest requires authenticated briefer"],
+  ['patchPipeline(id, {action: "update-draft", spec})', "patchPipeline requires actor"],
+  ['pipeline.inputContext = { taskDetails: text }', "taskDetails requires author"],
+])("reject an unattributed writer: %s", (source, error) => {
+  expect(missingAuthors("writer.ts", source)).toEqual(["writer.ts:1 " + error]);
+});

@@ -136,7 +136,8 @@ import { tierCutState as tierCutStateSync } from "@/lib/runtime/tierSwitch";
 import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } from "@/lib/runtime/structuredDeliveryQueue";
 import { enqueueStructuredMessage, idleContinuationDeliveryRetryable } from "@/lib/runtime/structuredMessageDelivery";
-import { admitTextAuthor, storedTextAuthor, withContributors, type MessageOrigin } from "@/lib/runtime/messageOrigin";
+import { projectAuthorAccess } from "@/lib/runtime/queuedAuthor";
+import { AUTHOR_ACCESS_LOST, AUTHOR_NOT_FOUND, admitTextAuthor, storedTextAuthor, withContributors, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { InterruptionJournalBusyError, interruptionObligationDirectory, readInterruptionObligations, submittedContinuationOutcome, withInterruptionObligationAdmission, type InterruptionObligation } from "@/lib/runtime/interruptionObligations";
 import { StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
@@ -1131,7 +1132,7 @@ async function spawnPipelineAgent(
         containerId: input.membership.containerId,
         creatorConversationId,
       },
-      promptOrigin: storedTextAuthor(input.promptOrigin, input.workspace?.memberId),
+      promptOrigin: input.promptOrigin ?? { ...storedTextAuthor(undefined, workspace?.memberId), ...delegatusMessageOrigin("pipeline", input.project) },
       memberships: [{ ...input.membership, parentConversationId: parent.conversationId }],
       launchProfile,
       clientAttemptId: input.clientAttemptId,
@@ -4275,6 +4276,7 @@ async function releaseDeliveredStageAttempt(
     : `released by retry-stage: launch ${first.id} received its first message (delivery record: ${firstMessageDeliveryLabel(first.bound.receipt!)}) and its agent stopped; a fresh attempt continues on the preserved worktree`;
   for (const launch of launches) await retireStageGitGuard(launch.id);
   if (attempt.effectiveRole.access === "read-write" && pipeline.cursor) {
+    pipeline.cursor.inputOrigin = attemptInputAuthor(pipeline, attempt);
     pipeline.cursor.input = renderCutRetryInput(attempt.input, attempt.n,
       failedBeforeTranscript ? "its agent stopping before the first message was confirmed" : DELIVERED_RELEASE_REASON);
   }
@@ -5755,6 +5757,7 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
   attempt.error = condition.kind === "host_death" ? "stage host died without output" : `stage cut by ${condition.label}`;
   const input = renderKeptReportInput(renderCutRetryInput(attempt.input, attempt.n, condition.label), attempt);
   setCursorState(pipeline, stage.id, "pending");
+  pipeline.cursor!.inputOrigin = attemptInputAuthor(pipeline, attempt);
   pipeline.cursor!.input = input;
   const retry = await newAttempt(pipeline, stage, ports.now(), condition.kind === "host_death" ? "host-lost" : condition.kind === "usage_limit" ? "account-limit" : "unknown");
   if (retry) {
@@ -6063,7 +6066,8 @@ function pendingStageOverride(pipeline: Pipeline, stage: PipelineStage, attempt:
 }
 
 function pipelineTextAuthor(actor: PipelineBriefer | null | undefined, memberId?: string): MessageOrigin {
-  if (actor?.kind !== "agent" || !actor.conversationId) return admitTextAuthor({ kind: "operator" }, memberId ?? null);
+  if (actor?.kind !== "agent") return admitTextAuthor({ kind: "operator" }, memberId ?? null);
+  if (!actor.conversationId) return admitTextAuthor({ kind: "agent" }, memberId ?? null);
   const conversationId = actor.conversationId;
   const member = memberId ?? turnWorkspacePrincipal(id => agentRegistry().conversation(id as ViewerConversationId), conversationId)?.memberId;
   return admitTextAuthor({ kind: "agent", conversationId }, member ?? null);
@@ -6074,10 +6078,21 @@ function decisionOrigin(pipeline: Pipeline, id: string): MessageOrigin {
   return storedTextAuthor(answer?.origin, answer?.actor.kind === "member" ? answer.actor.memberId : pipeline.workspace?.memberId);
 }
 
+function attemptInputAuthor(pipeline: Pipeline, attempt: PipelineStageAttempt): MessageOrigin | undefined {
+  return attempt.inputOrigin ?? (attempt.decisionAnswerId ? decisionOrigin(pipeline, attempt.decisionAnswerId) : undefined);
+}
+
 function stageInputOrigin(pipeline: Pipeline, bound: PipelineStage, attempt: PipelineStageAttempt): MessageOrigin {
-  const prompt = storedTextAuthor(bound.promptOrigin, pipeline.workspace?.memberId);
-  const source = attempt.inputOrigin ?? (attempt.decisionAnswerId ? decisionOrigin(pipeline, attempt.decisionAnswerId) : prompt);
-  return withContributors(source, [prompt, pipeline.taskOrigin, pipeline.specOrigin]);
+  const member = pipeline.workspace?.memberId;
+  const prompt = storedTextAuthor(bound.promptOrigin, member);
+  const source = attemptInputAuthor(pipeline, attempt) ?? prompt;
+  const author = withContributors(source, [prompt, storedTextAuthor(pipeline.taskOrigin, member),
+    pipeline.spec ? storedTextAuthor(pipeline.specOrigin, member) : undefined]);
+  // The controller launches the stage. Preserve the people behind its text
+  // independently of the sender used for launch recovery and presentation.
+  return { ...delegatusMessageOrigin("pipeline", pipeline.project),
+    ...(author.teammate ? { teammate: true, teammateId: author.teammateId } : {}),
+    ...(author.contributors ? { contributors: author.contributors } : {}) };
 }
 
 /** The stage as this attempt runs it: its bound definition over the live
@@ -6190,6 +6205,7 @@ export function adoptAttempt(
     startedAt: conversationRef.startedAt,
     completedAt: null,
     input: source.input,
+    inputOrigin: attemptInputAuthor(pipeline, source),
     activatedBy: source.activatedBy ? { ...source.activatedBy } : null,
     output: null,
     verdict: null,
@@ -7421,7 +7437,7 @@ async function retryTerminalStagePublication(
   if (attempt.publicationRepair?.reviewRequired) {
     // Keep the original exact-head approval as history. The new gate attempt
     // carries the same activation, including a terminal budget re-check.
-    pipeline.cursor = { stageId: stage.id, state: "pending", input: attempt.input, inputOrigin: attempt.inputOrigin, activatedBy: attempt.activatedBy };
+    pipeline.cursor = { stageId: stage.id, state: "pending", input: attempt.input, inputOrigin: attemptInputAuthor(pipeline, attempt), activatedBy: attempt.activatedBy };
     pipeline.stateDetail = "publication repair changed the reviewed content; review of the repaired head pending";
     return;
   }
@@ -8005,6 +8021,7 @@ async function startPublicationProducerRepair(pipeline: Pipeline, stage: Pipelin
   // carrying its activation so the existing review budgets remain authoritative.
   setCursorState(pipeline, worker.stage.id, "pending");
   pipeline.cursor!.activatedBy = worker.attempt.activatedBy ? { ...worker.attempt.activatedBy } : null;
+  pipeline.cursor!.inputOrigin = attemptInputAuthor(pipeline, worker.attempt);
   pipeline.cursor!.input = publicationRepairInput(worker.attempt.input, [
     `Publication repair round ${round} of ${PUBLICATION_PRODUCER_REPAIR_LIMIT}. The previous attempt passed; its committed work is preserved at the accepted head.`,
     "Repair the following publication refusal using this stage's current instructions, commit the fix on this branch, then report the result:"], publicationRefusalText(refusal));
@@ -9351,7 +9368,7 @@ async function retryOutOfMemoryStage(pipeline: Pipeline, stage: PipelineStage, a
   const retry = await newAttempt(pipeline, stage, ports.now(), "unknown");
   if (!retry) return;
   keepClaudeAccount(attempt, retry);
-  retry.inputOrigin = attempt.inputOrigin;
+  retry.inputOrigin = attemptInputAuthor(pipeline, attempt);
   retry.input = renderKeptReportInput(renderOutOfMemoryRetryInput(attempt.input, attempt.n, kill), attempt);
   retry.memoryWait = { startedAt: ports.now(), rounds: 0, retryAfter: new Date(unixMs(ports.now()) + 60_000).toISOString(), budgetMs: MEMORY_WAIT_BUDGET.budgetMs, retryMaxMs: MEMORY_WAIT_BUDGET.retryMaxMs };
   ports.scheduleTick?.(60_000);
@@ -9814,7 +9831,7 @@ async function startReplacementAttempt(
     replacement.definition = attempt.definition ? structuredClone(attempt.definition) : attempt.definition;
   }
   keepClaudeAccount(attempt, replacement);
-  replacement.inputOrigin = attempt.inputOrigin;
+  replacement.inputOrigin = attemptInputAuthor(pipeline, attempt);
   replacement.input = renderKeptReportInput(attempt.input, attempt);
   replacement.activatedBy = attempt.activatedBy ? { ...attempt.activatedBy } : null;
   const lastReport = cutAttemptReport(durable);
@@ -12147,7 +12164,7 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
             settled.completedAt = ports.now(); delete settled.pendingReason;
             resetStageForRetry(live, configured);
             const next = (await newAttempt(live, configured, ports.now(), "operator-revision"))!;
-            next.inputOrigin = current.inputOrigin;
+            next.inputOrigin = attemptInputAuthor(live, current);
             next.input = renderKeptReportInput(current.input, current);
             next.activatedBy = current.activatedBy ? { ...current.activatedBy } : null;
             next.restartContext = { previousAttempt: current.n, transcriptPath: record.from.agentPath };
@@ -12774,7 +12791,7 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   attempt.state = "failed"; attempt.completedAt = ports.now(); attempt.error = attempt.suspension.detail;
   resetStageForRetry(pipeline, stage);
   const next = (await newAttempt(pipeline, stage, ports.now()))!;
-  next.inputOrigin = attempt.inputOrigin;
+  next.inputOrigin = attemptInputAuthor(pipeline, attempt);
   next.input = renderKeptReportInput(attempt.input, attempt);
   next.activatedBy = attempt.activatedBy ? { ...attempt.activatedBy } : null;
   next.restartContext = { previousAttempt: attempt.n, transcriptPath: attempt.agentPath };
@@ -13160,6 +13177,8 @@ async function syncCloudStageTasks(pipeline: Pipeline, ports: PipelinePorts, run
   return result;
 }
 
+class StageAuthorUnavailable extends Error {}
+
 /** Cloud I/O owns a bounded controller job, never the lane mutation lease.
  * Only this attempt's unchanged durable cloud intent may consume its result. */
 function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, phaseDone?: Promise<void>): boolean {
@@ -13350,6 +13369,19 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         if (binding.principal) cloud.environmentPrincipal = binding.principal;
       }
       const accountGuard = guardAccount(account);
+      // Claude recovery can send the remaining parts of an interrupted input.
+      // A completed journal only needs to recover its receipt.
+      const origin = submitting && !(recovering && cloud.claudeSubmission?.complete)
+        ? stageInputOrigin(pipeline, bound, attempt) : undefined;
+      const assertAuthor = () => {
+        if (!origin) return;
+        const access = projectAuthorAccess(origin, () => ({ project: pipeline.project }));
+        if (access === "denied") throw new Error(AUTHOR_ACCESS_LOST);
+        if (access === "unknown") {
+          if (origin.teammate && !origin.teammateId) throw new Error(AUTHOR_NOT_FOUND);
+          throw new StageAuthorUnavailable("Stage author access unavailable");
+        }
+      };
       let privacyRevision: string | undefined;
       const assertCurrent = () => {
         accountGuard();
@@ -13428,6 +13460,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
               throw error;
             }
             accountGuard();
+            assertAuthor();
             if (storedLessonRevision() === revision) return consume(prompt, revision);
           }
           throw new Error(`${label} input privacy kept changing during preparation; retry limit reached`);
@@ -13443,7 +13476,10 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
             return text;
           }),
           writable: bound.effectiveRole.access === "read-write", model: bound.model!, reasoningEffort: attempt.effectiveRole.effort, allowProviderModelFallback: false,
-          account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal, assertCurrent,
+          account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal,
+          // Receipt lookup must remain possible after access changes. Every
+          // transport write, including later chunks, rechecks the live grant.
+          assertCurrent: () => { assertCurrent(); assertAuthor(); },
           ...(runtime === "claude-cloud" ? { claudeSubmission: cloud.claudeSubmission, checkpointSubmission: async submission => {
             assertCurrent(); cloud.claudeSubmission = submission;
             if (!await checkpoint(cloud)) throw new Error("Claude Cloud submission journal was superseded");
@@ -13452,6 +13488,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         });
         let submitted: Awaited<ReturnType<CloudStageClient["submit"]>>;
         if (recovering) {
+          assertAuthor();
           const recovered = await boundedCloudCall(() => client.recoverSubmission
             ? client.recoverSubmission(submitInput("")) : Promise.resolve({ state: "unknown" as const, reason: "Claude Cloud transport cannot look up the interrupted submission" }), abort.signal);
           assertCurrent();
@@ -13617,7 +13654,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       const contended = error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError;
       const retry = cloud.failures < 3 && (held
         ? outage || contended || abort.signal.aborted || error instanceof HostedSessionTimeout
-        : contended && !submissionDispatched && !recovering
+        : (contended || error instanceof StageAuthorUnavailable) && !submissionDispatched && !recovering
           || outage && (expected.phase !== "submitting" || error instanceof CloudSubmissionNotStartedError) && !abort.signal.aborted);
       // A recovery that found the receipt stays found, whatever failed after it.
       const unreconciled = recovering && !cloud.taskId;
@@ -13664,7 +13701,8 @@ function cloudTargetFingerprint(runtime: CloudRuntime, project: string, accountI
 function cloudExecutionFence(lane: Pipeline, stageId: string): string {
   const stage = lane.stages.find(item => item.id === stageId), attempt = currentAttempt(lane, stageId);
   const runtime: CloudRuntime = stage && attempt ? attemptCloudRuntime(stage, attempt) : stage?.runtime === "claude-cloud" ? "claude-cloud" : "codex-cloud";
-  return JSON.stringify([lane.state, lane.cursor?.stageId, lane.controlGeneration, lane.pausedAt, lane.resumedAt, lane.closedAt,
+  return JSON.stringify([lane.project, lane.workspace, lane.taskOrigin, lane.specOrigin, attempt?.inputOrigin,
+    lane.state, lane.cursor?.stageId, lane.controlGeneration, lane.pausedAt, lane.resumedAt, lane.closedAt,
     lane.worktreeDir, lane.branch, lane.lastPassedCommit, lane.delivery?.target, lane.delivery?.epoch,
     lane.delivery?.ownerId, lane.delivery?.active, lane.delivery?.publish, lane.delivery?.disposition,
     // Once a task has custody its frozen environment survives later settings edits.
@@ -16523,6 +16561,7 @@ async function deferRetiredLaunchRetry(
     if (!current || current.state !== "failed" || current.conversationId !== receipt.conversationId) return "settled";
     if (attempt.effectiveRole.access === "read-write") {
       attempt.input = renderCutRetryInput(attempt.input, attempt.n, "failed startup");
+      pipeline.cursor!.inputOrigin = attemptInputAuthor(pipeline, attempt);
       pipeline.cursor!.input = attempt.input;
     }
   }
@@ -19512,6 +19551,7 @@ type CreatePipelineOptions = {
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   workspaceMemberId?: string;
   conversationSource?: Pipeline["conversationSource"];
+  conversationAuthor?: MessageOrigin;
   /** Source capture and live authority are rechecked after asynchronous creation probes. */
   beforeConversationCreate?: () => Promise<void>;
   admitConversationCreate?: () => void;
@@ -19758,7 +19798,7 @@ async function admitPipelineFromRequest(
   };
   const authoringWorkspace = resolveWorkspace();
   const author = options.refreshOf ? delegatusMessageOrigin("pipeline", project)
-    : pipelineTextAuthor(options.briefer, authoringWorkspace?.memberId);
+    : withContributors(pipelineTextAuthor(options.briefer, authoringWorkspace?.memberId), [options.conversationAuthor]);
   if (authoringWorkspace && !workspacePrincipalAllows(authoringWorkspace, project)) return { error: "workspace access denied", code: "workspace_forbidden", status: 403 };
   const accountRefusal = stageAccountRefusal(normalized.stages, project, ports, Boolean(authoringWorkspace));
   if (accountRefusal) return accountRefusal;
@@ -19852,12 +19892,9 @@ async function admitPipelineFromRequest(
   if (req.requirePublicationRetryGrant) pipeline.publicationRetryGate = {};
   if (req.mergeHold) pipeline.mergeHeldBy = options.briefer?.kind === "operator" ? "operator" : "creator";
   const workspace = resolveWorkspace();
+  if (workspace?.memberId !== authoringWorkspace?.memberId) return { error: "pipeline author changed", status: 409 };
   if (workspace && !workspacePrincipalAllows(workspace, project)) return { error: "workspace access denied", code: "workspace_forbidden", status: 403 };
   if (workspace) pipeline.workspace = workspace;
-  if (workspace && !authoringWorkspace) {
-    const memberAccountRefusal = stageAccountRefusal(normalized.stages, project, ports, true);
-    if (memberAccountRefusal) return memberAccountRefusal;
-  }
   if (finishes.ids.length) pipeline.finishesTaskIds = finishes.ids;
   if (base?.ok) {
     pipeline.baseBranch = base.baseBranch;
@@ -20811,7 +20848,7 @@ async function startAnsweredAttempt(pipeline: Pipeline, stage: PipelineStage, at
   attempt.completedAt ??= ports.now();
   delete attempt.restoreContinuation;
   setCursorState(pipeline, stage.id, "pending");
-  pipeline.cursor!.inputOrigin = withContributors(storedTextAuthor(decision.origin, pipeline.workspace?.memberId), [attempt.inputOrigin]);
+  pipeline.cursor!.inputOrigin = withContributors(decisionOrigin(pipeline, decision.clientRequestId), [attemptInputAuthor(pipeline, attempt)]);
   pipeline.cursor!.input = renderDecisionInput(renderKeptReportInput(attempt.input, attempt), last
     ? { ...decision, question: `${decision.question}\n\nLast message of the previous agent:\n${last.slice(0, MAX_OUTPUT_CHARS)}` } : decision);
   const next = (await newAttempt(pipeline, stage, ports.now(), "unknown"))!;
@@ -20952,7 +20989,7 @@ async function resolveDecision(
   const refused = publicationDecision && !custodyDecision ? await publicationRefusalHandoff(pipeline, attempt, decision.question) : null;
   // Keep the original report and worktree. A fresh identity owns the continuation.
   setCursorState(pipeline, stage.id, "pending");
-  pipeline.cursor!.inputOrigin = withContributors(origin, [attempt.inputOrigin]);
+  pipeline.cursor!.inputOrigin = withContributors(origin, [attemptInputAuthor(pipeline, attempt)]);
   pipeline.cursor!.input = refused?.refused
     ? renderDecisionInput(withoutPublicationRefusals(attempt.input), { ...decision, question: publicationDecisionQuestion(decision.question, refused) })
     : renderDecisionInput(attempt.input, decision);
@@ -21274,7 +21311,7 @@ export async function patchPipeline(
   id: string,
   req: PatchPipelineRequest,
   ports: PipelinePorts = defaultPipelinePorts(),
-  actor: PauseResumeActor | null = OPERATOR_PAUSE_RESUME_ACTOR,
+  actor: PauseResumeActor | null = null,
   assertAuthority?: () => void,
   workspaceMemberId?: string,
   /** False when a request was admitted without a capability or direct operator
@@ -21296,7 +21333,7 @@ async function applyPipelinePatch(
   id: string,
   req: PatchPipelineRequest,
   ports: PipelinePorts = defaultPipelinePorts(),
-  actor: PauseResumeActor | null = OPERATOR_PAUSE_RESUME_ACTOR,
+  actor: PauseResumeActor | null = null,
   assertAuthority?: () => void,
   workspaceMemberId?: string,
   observeText?: (pipeline: Pipeline) => void,
@@ -21305,7 +21342,16 @@ async function applyPipelinePatch(
   if (req.repeatReason !== undefined && (!repeatReasonSchema.safeParse(req.repeatReason).success || !["retry-stage", "resolve-decision"].includes(req.action)))
     return { error: "invalid repeatReason for this action", status: 400 };
   assertAuthority?.();
-  const editOrigin = (project: string) => pipelineTextAuthor(actor, workspaceMemberId
+  const writesText = req.action === "update-draft" || req.action === "add-stage"
+    || req.action === "override-stage" && req.prompt !== undefined || req.action === "resolve-decision";
+  if (writesText && !actor) {
+    return { error: "pipeline text requires an authenticated actor", status: 403 };
+  }
+  // Capture an agent's turn before any asynchronous validation. Later turns
+  // on the same conversation cannot replace the author of this request.
+  const agentOrigin = writesText && actor?.kind === "agent" && !workspaceMemberId
+    ? pipelineTextAuthor(actor) : undefined;
+  const editOrigin = (project: string) => agentOrigin ?? pipelineTextAuthor(actor, workspaceMemberId
     ? requireMemberWorkspacePrincipal(workspaceMemberId, project)?.memberId : undefined);
   const memberInput = workspaceMemberId && ["resolve-decision", "continue-review", "update-draft", "add-stage", "override-stage"].includes(req.action);
   const inputPrincipal = (pipelines: readonly Pipeline[]) => {
@@ -23021,6 +23067,7 @@ async function applyPipelinePatch(
           if (pipeline.delivery) delete pipeline.delivery.operation;
           pipeline.publishedCommit = null;
           setCursorState(pipeline, stage.id, "pending");
+          pipeline.cursor!.inputOrigin = attemptInputAuthor(pipeline, attempt);
           pipeline.cursor!.input = publicationRepairInput(attempt.input, [
             "The previous attempt passed and its committed work is preserved at the accepted head. Its producer could not complete publication repair.",
             "Repair the following publication refusal using this stage's current instructions, then report the result:"], publicationRefusalText(refusal));

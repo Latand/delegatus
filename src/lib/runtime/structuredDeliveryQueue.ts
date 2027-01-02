@@ -2177,7 +2177,7 @@ export class StructuredDeliveryQueue {
         const missing = access === "unknown" && effect.kind === "answer" && effect.origin.kind === "agent"
           && effect.origin.conversationId && !effect.origin.teammateId && this.port.missingSender?.(effect.origin.conversationId)
           && this.port.telegramFence?.(effect.conversationId, effect.origin);
-        if (!missing && effect.origin.kind === "agent" && effect.origin.conversationId
+        if (!missing && effect.origin.kind === "agent" && (effect.origin.conversationId || effect.origin.role === "pipeline")
           && effect.origin.teammate && !effect.origin.teammateId) authorMissing = true;
         if (access === "unknown" && !missing && !authorMissing) unknownAuthors.add(effect.operationId);
         if (access === "denied" || missing || authorMissing) {

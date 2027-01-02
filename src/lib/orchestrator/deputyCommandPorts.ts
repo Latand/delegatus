@@ -112,7 +112,7 @@ export function productionDeputyCommandPorts(dependencies: { registry?: AgentReg
         if (!deputy) throw new Error("parallel question is unavailable");
         if (deputy.ask.memberId) requireMemberWorkspacePrincipal(deputy.ask.memberId, deputy.project);
         if (deputy.workspace && !workspacePrincipalAllows(deputy.workspace, deputy.project)) throw new Error("workspace access denied");
-        return storedTextAuthor(deputy.ask.author, deputy.ask.memberId);
+        return storedTextAuthor(deputy.ask.author, deputy.ask.memberId ?? deputy.workspace?.memberId);
       };
       const origin = authorityGuard();
       const result = await enqueueStructuredMessage({

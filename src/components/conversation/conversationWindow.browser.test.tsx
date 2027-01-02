@@ -9461,11 +9461,13 @@ describe("messages held for a busy conversation", () => {
           expect(await refusal.evaluate(el => [el, ...el.querySelectorAll("*")].every(child => child.scrollWidth <= child.clientWidth + 1))).toBe(true);
           if (claude && width === 390) {
             await page.screenshot({ path: path.join(out, `${frame}-reason.png`) });
-            await remove.evaluate(element => {
+            await remove.evaluate(async element => {
               const list = element.closest("details")!;
               list.scrollTop = list.scrollHeight;
+              // Let the composer remeasure the list after scrolling.
+              await new Promise(requestAnimationFrame);
+              await new Promise(requestAnimationFrame);
             });
-            await page.evaluate(() => new Promise(requestAnimationFrame));
           }
           expect(await visible(remove)).toBe(true);
           if (claude) expect(await visible(page.locator('[data-operation="peer"] [data-receipt-status]'))).toBe(true);

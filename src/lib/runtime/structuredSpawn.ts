@@ -52,6 +52,7 @@ import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import type { SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import { effectiveClaudePermissionMode, resolveAntigravityBinary, resolveCopilotBinary, type AgentEngine, type ResumeSpec } from "@/lib/agent/cli";
+import { delegatusMessageOrigin } from "./agentMessageAuthor";
 import { storedTextAuthor } from "./messageOrigin";
 import { isRegistryWriterBusyError, RegistryWriterBusyError, conversationIdsResolvingTo, identityMaterializationFence, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt, type StructuredSetupCleanupEvidence, type StructuredHostColumns, type StructuredHostClaimDecision } from "@/lib/agent/registry";
 import { sessionKey, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
@@ -1053,7 +1054,7 @@ export async function reconcileStructuredSpawnReplay(
       && effect.cwd === current.cwd
       && (prompt.trim() || imageRefs.length)
     ) {
-      const readmittedOrigin = spawnMessageOrigin(current);
+      const readmittedOrigin = spawnMessageOrigin(current, registry);
       const readmitted = await enqueueStructuredMessage({
         path: current.artifactPath,
         conversationId: current.conversationId,
@@ -2515,7 +2516,7 @@ async function recoverPendingStructuredSpawnPass(
       throw new Error(`structured spawn recovery has invalid role-memory revision for ${receipt.launchId}`);
     }
     if (prompt.trim() || imageRefs.length) {
-      const origin = spawnMessageOrigin(receipt);
+      const origin = spawnMessageOrigin(receipt, registry);
       const projectStartCurrent = projectStartSeatOperation(receipt.clientAttemptId)
         ? () => { assertActive(); assertProjectStartLaunch(receipt, registry); } : undefined;
       try { projectStartCurrent?.(); }
@@ -2956,8 +2957,12 @@ async function defaultBindHost(
 }
 
 /** First delivery and every readmission use the same receipt. */
-export function spawnMessageOrigin(receipt: SpawnReceipt): MessageOrigin {
-  return storedTextAuthor(receipt.promptOrigin ?? receipt.mandateOrigin, receipt.launchProfile.workspace?.memberId);
+export function spawnMessageOrigin(receipt: SpawnReceipt, registry?: AgentRegistry): MessageOrigin {
+  const author = storedTextAuthor(receipt.promptOrigin ?? receipt.mandateOrigin, receipt.launchProfile.workspace?.memberId);
+  if (receipt.promptOrigin || receipt.mandateOrigin) return author;
+  const container = registry?.conversationMemberships(receipt.conversationId)
+    .find(row => row.kind === "pipeline" || row.kind === "flow");
+  return container ? { ...author, ...delegatusMessageOrigin(container.kind, receipt.explicitProject ?? receipt.launchProfile.project) } : author;
 }
 
 async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: string): Promise<void | "held"> {
@@ -2971,7 +2976,7 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
       && delivery.command.roleMemoryRevision !== input.roleMemoryRevision);
     if (priorHold) throw new RoleMemoryChanged();
   }
-  const origin = spawnMessageOrigin(input.receipt);
+  const origin = spawnMessageOrigin(input.receipt, input.registry);
   const delivered = await enqueueStructuredMessage({
     path: artifactPath,
     conversationId: input.receipt.conversationId,
@@ -3569,7 +3574,7 @@ export async function recoverStagedStructuredLaunch(
         }
         if (!canPublishOrDispatch()) return read();
         curatorAuthorize();
-        const origin = spawnMessageOrigin(receipt);
+        const origin = spawnMessageOrigin(receipt, registry);
         // Payload lookup and validation cannot publish a message. Keep their
         // failures retryable; uncertainty starts only at the dispatch boundary.
         recovery = { ...recovery, phase: "uncertain" };

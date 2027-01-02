@@ -508,7 +508,7 @@ for (const mode of ["member", "owner", "revoked-before-persist", "store-lost-bef
     expect(child.status).toBe(0); expect(JSON.parse(child.stdout.trim())).toEqual(expected ?? null);
     const workspaces: unknown[] = [];
     const spawn = h.ports.spawnAgent;
-    h.ports.spawnAgent = async (...args) => { workspaces.push(args[0].workspace); expect(args[0].promptOrigin).toEqual(origin); return spawn(...args); };
+    h.ports.spawnAgent = async (...args) => { workspaces.push(args[0].workspace); expect(args[0].promptOrigin).toMatchObject({ ...origin, kind: "agent", role: "pipeline" }); return spawn(...args); };
     await tickPipelines([], h.ports);
     expect(workspaces).toEqual([expected]);
     expect(attemptsOf("build")[1]?.decisionAnswerId).toBe(h.request.clientRequestId);
@@ -708,7 +708,7 @@ test.each(["own", "foreign"] as const)("resolve-decision proves an earlier attem
 
 // Exercise the real lane engine, including the production launch reservation.
 // Stop at onReserved so a test can never start an external agent.
-for (const writer of ["member", "agent", "editor", "decision"] as const)
+for (const writer of ["member", "agent", "editor", "draft", "decision"] as const)
   for (const phase of ["waiting", "booting", "recovered"] as const)
   test.each(["revoke", "narrow"] as const)(`stage order by ${writer} survives activation and journal replay, ${phase}: %s`, async mode => {
     const { defaultPipelinePorts } = await import("./engine");
@@ -749,7 +749,7 @@ for (const writer of ["member", "agent", "editor", "decision"] as const)
         expect(answer.decisionAnswer?.actor).toEqual({ kind: "member", memberId: "m_member" });
         expect(attemptsOf("build").at(-1)?.inputOrigin).toEqual(answer.decisionAnswer?.origin);
       } else {
-        const result = await createPipelineFromRequest({ task: "Verify delivery", publication: "internal", repoDir: "/repo",
+        const result = await createPipelineFromRequest({ task: "Verify delivery", autoStart: writer !== "draft", publication: "internal", repoDir: "/repo",
           stages: [stage("build", "verify", { promptOrigin: { kind: "operator" } }), stage("verify", null)] as never,
           src: "/codex/creator.jsonl" }, ports, writer === "agent"
           ? { briefer: { kind: "agent", conversationId: f.conversation.id } }
@@ -761,14 +761,29 @@ for (const writer of ["member", "agent", "editor", "decision"] as const)
           expect(edit.error).toBeUndefined();
           expect(current().stages[1]?.promptOrigin).toEqual({ kind: "operator" });
         }
-        expect(current().stages[0]?.promptOrigin?.teammateId).toBe("m_member");
+        if (writer === "draft") {
+          const pipelineId = result.pipeline.id;
+          expect((await patchPipeline(pipelineId, { action: "update-draft", spec: "Unattributed" }, ports)).status).toBe(403);
+          const dependencies: Partial<ViewerMcpDomainDependencies> = {
+            readPipelineRecord: () => current(),
+            patchPipeline: (id, req, _ports, ...rest) => patchPipeline(id, req, ports, ...rest),
+            callerAttribution: () => ({ kind: "worker", conversationId: f.conversation.id, role: "builder" }) as never,
+          };
+          await viewerMcpBindings(undefined, undefined, dependencies as ViewerMcpDomainDependencies).pipeline_action!(
+            { pipelineId, action: "update-draft", spec: "Verify the edited spec", clientRequestId: "edit" } as never, undefined as never);
+          expect(current().specOrigin?.teammateId).toBe("m_member");
+          store.admitConversationMember(f.conversation.id, "m_owner");
+          expect((await patchPipeline(pipelineId, { action: "start" }, ports, { kind: "operator" })).error).toBeUndefined();
+        } else expect(current().stages[0]?.promptOrigin?.teammateId).toBe("m_member");
         await tickPipelines([], ports);
       }
       store.admitConversationMember(f.conversation.id, "m_owner");
       for (let pass = 0; !launches.length && pass < 3; pass++) await tickPipelines([], ports);
       expect(launches.length, JSON.stringify([current().state, current().stateDetail, current().cursor])).toBe(1);
       const input = launches[0]!;
-      expect(input.promptOrigin?.teammateId).toBe("m_member");
+      expect(input.promptOrigin).toMatchObject({ kind: "agent", role: "pipeline" });
+      if (writer === "draft") expect(input.promptOrigin?.contributors).toContain("m_member");
+      else expect(input.promptOrigin?.teammateId).toBe("m_member");
       if (writer === "decision") expect(input.prompt).toContain("Use Markdown.");
       if (writer === "editor") expect(input.prompt).toContain("Check the edited order");
       const adapter = defaultPipelinePorts();

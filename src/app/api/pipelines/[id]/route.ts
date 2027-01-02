@@ -165,11 +165,7 @@ async function workspacePATCH(
     }
     const actor = body.action === "set-merge-hold" || body.action === "retry-merge"
       ? admission.actor.kind === "agent" || directOperatorActivityAuthority(req).ok ? admission.actor : null
-      : body.action === "skip-stage" ? skipActor
-      : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
-      || body.action === "publish" || body.action === "add-stage" || body.action === "update-draft"
-      ? admission.actor
-      : undefined;
+      : body.action === "skip-stage" ? skipActor : admission.actor;
     const callerProven = pipelineCallerProven(req);
     const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined, callerProven);
     if (!result.pipeline) return NextResponse.json({
