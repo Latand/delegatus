@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, setSystemTime, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
@@ -295,6 +295,46 @@ test("a confirmed message stays confirmed through failed, empty and unmatched re
     globalThis.setInterval = originalInterval;
     globalThis.setTimeout = originalTimeout;
     globalThis.fetch = originalFetch;
+    await act(async () => root.unmount());
+  }
+});
+
+test("an open unknown operation rechecks without user input until confirmed", async () => {
+  const { DELIVERY_PROGRESS_POLL_MS, useOperatorMessage } = await import("./useDeliveryProgress");
+  const originalInterval = globalThis.setInterval, originalFetch = globalThis.fetch;
+  const start = Date.parse("2026-12-26T08:20:00Z");
+  setSystemTime(start);
+  let tick: () => void;
+  globalThis.setInterval = ((callback: () => void, ms: number) => {
+    if (ms !== DELIVERY_PROGRESS_POLL_MS) return originalInterval(callback, ms);
+    tick = callback;
+    return originalInterval(callback, 100_000);
+  }) as typeof setInterval;
+  const ref = { conversationId: "conversation_recheck", submissionId: "old", operationId: "old-send" };
+  const polls: boolean[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    polls.push(new URL(String(input), "http://localhost").searchParams.has("poll"));
+    return Response.json({ operatorMessages: [{ ...ref, ...(polls.length < 3
+      ? { state: "unknown" } : { state: "confirmed", proof: "delivery-progress" }) }] });
+  }) as typeof fetch;
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  function Reading() {
+    const { delivery } = useOperatorMessage(ref.conversationId, ref.submissionId, "one", ref.operationId);
+    return <output>{delivery.state}</output>;
+  }
+  try {
+    await act(async () => root.render(<Reading />));
+    for (const ms of [29999, 30000, 60000, 90000]) {
+      setSystemTime(start + ms);
+      await act(async () => tick!());
+      expect(container.textContent).toBe(ms < 60000 ? "unknown" : "confirmed");
+    }
+    expect(polls).toEqual([false, true, true]);
+  } finally {
+    globalThis.setInterval = originalInterval;
+    globalThis.fetch = originalFetch;
+    setSystemTime();
     await act(async () => root.unmount());
   }
 });

@@ -281,3 +281,16 @@ test("a successful activity restore stays restored after the agent idles and the
   try { expect(reopened.hook().archivedProjects.has("atlas")).toBe(false); }
   finally { reopened.unmount(); }
 });
+
+test("removal forgets both a local archive and an accepted press before the next poll", async () => {
+  const { notifyProjectRemoval } = await import("@/lib/filesEvents");
+  dom.localStorage.setItem("llvArchivedProjects", JSON.stringify(["old", "other"]));
+  const mounted = await mount({ files: [], server: [] });
+  try {
+    await act(async () => { await mounted.hook().archiveProject("garden"); });
+    expect(mounted.hook().archivedProjects.has("garden")).toBe(true);
+    await act(async () => { notifyProjectRemoval(["garden", "old"]); });
+    expect([...mounted.hook().archivedProjects]).toEqual(["other"]);
+    expect(JSON.parse(dom.localStorage.getItem("llvArchivedProjects")!)).toEqual(["other"]);
+  } finally { mounted.unmount(); }
+});

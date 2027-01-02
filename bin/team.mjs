@@ -14,7 +14,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 
@@ -64,6 +64,8 @@ function configuredPublicOrigin(env) {
 function usage() {
   return [
     "Usage:",
+    "  delegatus team link-owner [--origin https://your-delegatus.example]",
+    "      Signs a browser in for linking on a solo install with an access key.",
     "  delegatus team recover [--origin https://your-delegatus.example]",
     "      Prints a one-time link (15 minutes) that signs its browser in as the owner,",
     "      or makes it the owner when the team has none.",
@@ -82,6 +84,26 @@ export async function runTeamCommand(args, context) {
   const env = context.env ?? process.env;
   const now = (context.now ?? Date.now)();
   const command = args[0];
+  if (command === "link-owner") {
+    const site = option(args, "--origin") ?? configuredPublicOrigin(env) ?? `http://127.0.0.1:${context.port ?? 8898}`;
+    const url = new URL(site);
+    if ((url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+      || url.username || url.password || url.search || url.hash || url.pathname !== "/") {
+      log("Use the HTTPS origin or the local Delegatus address.");
+      return 2;
+    }
+    const proof = randomBytes(32).toString("base64url");
+    const directory = join(context.stateDirectory, "links");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const target = join(directory, "owner-login.json");
+    const temporary = target + "." + randomBytes(8).toString("hex");
+    writeFileSync(temporary, JSON.stringify({ origin: url.origin, expires: now + RECOVERY_TTL_MS,
+      digest: createHash("sha256").update(proof).digest("hex") }), { flag: "wx", mode: 0o600 });
+    renameSync(temporary, target);
+    log("Open once within 15 minutes in the browser you use for Delegatus. Keep this link private.");
+    log(`  ${url.origin}/links/authorize#owner=${proof}`);
+    return 0;
+  }
   if (command !== "recover" && command !== "revoke-sessions") {
     log(usage());
     return command === undefined || command === "--help" || command === "-h" ? 0 : 2;

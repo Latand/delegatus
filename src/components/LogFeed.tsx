@@ -9,6 +9,7 @@ import { ArrowDown, ChevronUp } from "@/components/icons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { LogTailState } from "@/hooks/useLogTail";
 import { useToolActivityCues } from "@/hooks/useToolActivityCues";
+import { deliveryDedupToken } from "@/lib/runtime/deliveryDedup";
 import { registerLiveFeed } from "@/lib/chime";
 import { accountIdFromPath } from "@/lib/accounts/badge";
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
@@ -53,6 +54,7 @@ import {
   seedLaunchOutbox,
   settleLaunchOutboxDelivered,
   settleLaunchOutboxFailed,
+  retiredSubmissionTimes,
   transcriptEchoBindings,
   transcriptEchoObservationId,
   useOutbox,
@@ -110,6 +112,7 @@ type ConversationRow =
       anchorKey?: string | null;
       entry: OutboxEntry | null;
       canonical: CanonicalMessage | null;
+      restored?: UnconfirmedDelivery;
       /** The transcript line of the canonical record. */
       src?: number;
       /** The agent works on something else and has not taken it yet. */
@@ -131,7 +134,7 @@ type FeedSource = Source & { row: ConversationRow };
 
 /** The row as the timeline reads it. A message this window sent, a launch and
     a parallel self's block keep their own drawing in their own place. */
-function timelineSource(row: ConversationRow): FeedSource {
+function timelineSource(row: ConversationRow, retired: ReadonlyMap<string, number>): FeedSource {
   if (row.kind === "delta") return { live: row.live, row };
   if (row.kind === "item") return row.live ? { live: row.live, key: row.key, row }
     : { entry: row.item === row.record.item ? row.record : { ...row.record, item: row.item }, ...(row.key === row.record.key ? {} : { key: row.key }), row };
@@ -141,7 +144,7 @@ function timelineSource(row: ConversationRow): FeedSource {
       kind: "message", key: row.key, anchorKey: row.anchorKey ?? null, at: recorded ?? row.entry?.at ?? null,
       from: "person", name: "", conversationId: null, text: row.entry?.text || row.canonical?.text || "", pictures: [], files: [],
       entry: null, sent: row, ...(row.waiting ? { waiting: true as const } : {}), ...(recorded === null ? { browserTime: true as const } : {}),
-      sentAt: row.canonical?.sentAt ?? null,
+      sentAt: row.entry?.at ?? (row.restored ? Date.parse(row.restored.at) : undefined) ?? retired.get(row.key.slice("msg:".length)) ?? row.canonical?.sentAt ?? null,
     };
     return { item, src: row.src, row };
   }
@@ -1506,6 +1509,8 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
        screen (round-4 P1). The rule is the invariant, not a retirement
        timing. */
     const adopted = new Set<string>();
+    const restored = new Map(receiptRows.filter(row => row.recovered).map(row => [deliveryDedupToken(row.operationId), row]));
+    const recoveredByKey = new Map([...restored.values()].map(row => [row.key, row]));
     let rows: ConversationRow[] = visibleItems.flatMap((record, visibleIndex) => {
       const { anchorKey, key, item, submissionDedup, src } = record;
       if (submissionDedup && withheldRecords.has(submissionDedup)) return [];
@@ -1527,7 +1532,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
       const part = native?.partIndex === undefined ? message : message?.parts?.[native.partIndex]?.provenance;
       const submission = part?.origin === "operator" && !part.mandate ? part.submissionId
         : item.kind === "user" && submissionDedup && provenanceLookup.forItem(item)?.origin !== "agent"
-          ? provenanceLookup.submissionFor(submissionDedup) : null;
+          ? provenanceLookup.submissionFor(submissionDedup) ?? restored.get(submissionDedup)?.key : null;
       const rowKey = item.kind === "user" ? messageRowKey(echoSourceId, submission ? `msg:${submission}` : key) : key;
       /* A record that carries no bubble of its own — a send that was nothing
          but an attachment — still belongs to a submission, and the delivery
@@ -1617,6 +1622,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
              slice exists to remove. */
           src,
           entry: bound ?? null,
+          restored: recoveredByKey.get(messageKey.slice("msg:".length)),
           canonical: {
             at,
             sentAt,
@@ -1691,7 +1697,8 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
     // Both merges must agree about the turn. A browser clock can be ahead
     // of the reply to its prompt or behind the work a follow-up waits for.
     const pendingAt = (entry: OutboxEntry, waiting?: boolean) =>
-      waiting ? Infinity : Math.min(entry.at, turnStartedAt ?? Infinity);
+      entry.deliveryUncertain || entry.state === "delivered" ? entry.at
+        : waiting ? Infinity : Math.min(entry.at, turnStartedAt ?? Infinity);
     if (liveTail.handoff.pending.length || liveTail.handoff.bindings.size) {
       const rowInstants = new Map<string, number | null>();
       for (const entry of visibleItems) {
@@ -1723,6 +1730,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
       return false;
     });
     for (const receipt of receiptRows) {
+      if (adopted.has(receipt.key) || tailOutbox.some(entry => entry.id === receipt.key)) continue;
       pending.push({ row: { kind: "receipt", key: `unconfirmed:${receipt.operationId}`, receipt },
         at: Date.parse(receipt.at) || Infinity });
     }
@@ -1748,9 +1756,40 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
     assistantHandoff, liveTail, answerFor, provenanceLookup, withheldRecords, withheldNativeRecords, deputies, holdsMandate, heldCard, firstMandateRecord, mandateCard, turnRuns, turnStartedAt]);
   /* The window as items: the same for every engine, for a record and for the
      turn as it streams, with the calls folded by one rule (`markBlocks`). */
-  const { items: timelineItems, sources } = useMemo(() => projectRows(conversationRows.map(timelineSource), {
-    running: turnRuns, resolve: (item) => resolveDeliveredItem(item, provenanceLookup),
-  }), [conversationRows, turnRuns, provenanceLookup]);
+  const { items: timelineItems, sources } = useMemo(() => {
+    const retired = memoryKey ? retiredSubmissionTimes(memoryKey) : new Map<string, number>();
+    const projected = projectRows(conversationRows.map(row => timelineSource(row, retired)), {
+      running: turnRuns, resolve: (item) => resolveDeliveredItem(item, provenanceLookup),
+    });
+    // The engine can record a message well after it was sent. Move its
+    // complete row (including attachments) back across intervening work.
+    // A fast browser clock must never move a prompt past its own reply.
+    const { items, sources } = projected;
+    const earlier = items.filter(item => {
+      const row = sources.get(item.key)?.row;
+      return row?.kind === "message" && row.canonical && !row.entry?.launchOwned
+        && item.kind === "message" && item.sentAt != null && item.sentAt < (row.canonical.sentAt ?? row.canonical.at ?? 0);
+    });
+    if (!earlier.length) return projected;
+    const sent = (item: typeof items[number]) => item.kind === "message" ? item.sentAt ?? item.at : item.at;
+    earlier.sort((a, b) => sent(a)! - sent(b)!);
+    const positions = new Map(earlier.map((item, index) => [item, index]));
+    let next = 0;
+    const ordered = [];
+    for (const item of items) {
+      const position = positions.get(item);
+      if (position !== undefined) {
+        // Keep the original position as an upper bound even at an
+        // undated tail or when the response has the same timestamp.
+        while (next <= position) ordered.push(earlier[next++]!);
+        continue;
+      }
+      const at = sent(item);
+      while (at !== null && next < earlier.length && sent(earlier[next]!)! < at) ordered.push(earlier[next++]!);
+      ordered.push(item);
+    }
+    return { items: ordered, sources };
+  }, [conversationRows, turnRuns, provenanceLookup, memoryKey]);
   /* One conversation's memory of which block each call was drawn in. */
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const blockNames = useMemo(() => new Map<string, string>(), [memoryKey]);
@@ -2197,6 +2236,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
                       menuScope={memoryKey ?? undefined}
                       entry={from.entry}
                       canonical={from.canonical}
+                      restoredOperationId={from.restored?.operationId}
                       at={item.sentAt ?? item.at}
                       pictures={item.pictures.length || item.files.length ? [...item.pictures, ...item.files] : undefined}
                       switchHold={outboxSwitchHold}

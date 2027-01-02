@@ -36,6 +36,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
 import { deputyDeliveryRefusal } from "@/lib/orchestrator/deputies";
 import { admitOrchestratorRelay } from "@/lib/orchestrator/relay";
+import { liveOwnerHandoffTurn } from "@/lib/externalRelay/ownerRun";
 import { markGuestOwnerHandoffAttempt } from "@/lib/externalRelay/ownerAuthority";
 import { runtimeReceiptForSend } from "@/lib/runtime/sendSettlement";
 import { attachmentsAreOrphaned, structuredAttachmentOutcome, type AttachmentDeliveryOutcome } from "@/lib/attachmentRetention";
@@ -292,10 +293,19 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
         ? NextResponse.json({ ...response, ok: true as const, outcome: "delivered" as const })
         : NextResponse.json({ ...response, ok: false, outcome: receipt.state, error: receipt.reason ?? "delivery failed", resend: receipt.resend }, { status: 409 });
     }
-    if (relay.origin.role === "owner-relay" && relay.origin.conversationId
-      && !await markGuestOwnerHandoffAttempt(relay.origin.conversationId).catch(() => false)) {
-      return NextResponse.json({ error: "The relay handoff attempt could not be recorded.",
-        code: "relay_evidence_unavailable", admission: "refused" }, { status: 409 });
+    if (relay.origin.role === "owner-relay" && relay.origin.conversationId) {
+      const sender = relay.origin.conversationId;
+      const turn = liveOwnerHandoffTurn(sender);
+      if (!await markGuestOwnerHandoffAttempt(sender).catch(() => false)) {
+        return NextResponse.json({ error: "The relay handoff attempt could not be recorded.",
+          code: "relay_evidence_unavailable", admission: "refused" }, { status: 409 });
+      }
+      if (turn && (liveOwnerHandoffTurn(sender) !== turn || typeof body.clientMessageId !== "string"
+        || !await turn.reserveProject(body.orchestratorRelayProject, relay.recipient, body.clientMessageId, sender, relay.text).catch(() => false)
+        || liveOwnerHandoffTurn(sender) !== turn)) {
+        return NextResponse.json({ error: "This owner request cannot start another handoff.",
+          code: "owner_handoff_already_attempted", admission: "refused" }, { status: 409 });
+      }
     }
   }
 

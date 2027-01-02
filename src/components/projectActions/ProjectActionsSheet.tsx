@@ -5,12 +5,11 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Archive, ArchiveRestore, ChevronLeft, ChevronRight, Crown, PencilLine, Trash2 } from "@/components/icons";
 import { useLocale } from "@/lib/i18n";
-import type { FileEntry } from "@/lib/types";
 
 import { openLinkedSettings } from "../links/openLinkedSettings";
 import { useShareProject } from "../links/useShareProject";
 import { MobileSheetDivider, MobileSheetRow, MobileSheetSection } from "../mobile/MobileSheet";
-import { deleteProjectFiles, loadProjectConversations } from "../ProjectTrash";
+import { useProjectDeletion } from "../ProjectTrash";
 import { WorkspaceDot } from "../team/WorkspaceSwitch";
 import type { TeamWorkspaces } from "../team/workspaceFilter";
 import { readProjectName } from "./presentationClient";
@@ -58,11 +57,9 @@ export function ProjectActionsSheetBody({ target, view, rights, actions, loaded,
   const share = useShareProject(target.project);
   const [page, setPage] = useState<Page>("rest");
   const [busy, setBusy] = useState(false);
-  const [counting, setCounting] = useState(false);
-  const countRead = useRef<object | null>(null);
-  useEffect(() => () => { countRead.current = null; }, []);
-  const [error, setError] = useState<string | null>(null);
-  const [doomed, setDoomed] = useState<FileEntry[] | null>(null);
+  const deletion = useProjectDeletion(target.project, target.name, target.hasWork, target.registered);
+  const [actionError, setError] = useState<string | null>(null);
+  const error = actionError ?? (deletion.retry ? t("trash.projectLoadFailed") : null);
   const [value, setValue] = useState(target.name);
   const [named, setNamed] = useState<NameRead>({ state: "reading" });
   const input = useRef<HTMLInputElement>(null);
@@ -80,8 +77,8 @@ export function ProjectActionsSheetBody({ target, view, rights, actions, loaded,
   /* Saving disables the field, which drops the focus; a refused name hands it back. */
   useEffect(() => { if (page === "rename" && error && !busy) input.current?.focus(); }, [page, error, busy]);
 
-  const go = (next: Page) => { countRead.current = null; setCounting(false); setPage(next); setError(null); setBusy(false); };
-  const back = <MobileSheetRow icon={<ChevronLeft className="h-[18px] w-[18px]" aria-hidden />} label={t("headerMenu.back")} attrs={{ "data-row-menu-back": "" }} disabled={busy} onSelect={() => { setDoomed(null); go("rest"); }} />;
+  const go = (next: Page) => { deletion.reset(); setPage(next); setError(null); setBusy(false); };
+  const back = <MobileSheetRow icon={<ChevronLeft className="h-[18px] w-[18px]" aria-hidden />} label={t("headerMenu.back")} attrs={{ "data-row-menu-back": "" }} disabled={busy} onSelect={() => { go("rest"); }} />;
   const errorLine = error ? <p role="alert" data-row-menu-error="" className="px-4 pb-2 text-label font-semibold text-danger">{error}</p> : null;
 
   if (page === "move" && view) {
@@ -147,13 +144,13 @@ export function ProjectActionsSheetBody({ target, view, rights, actions, loaded,
   if (page === "archive" || page === "delete") {
     const deleting = page === "delete";
     const confirm = async () => {
-      if (busy || (deleting && !doomed)) return;
+      if (busy || (deleting && !deletion.canDelete)) return;
       setBusy(true);
       setError(null);
-      if (deleting && doomed) {
-        const failed = await deleteProjectFiles(target.project, doomed);
+      if (deleting && deletion.plan) {
+        const failed = await deletion.remove();
         setBusy(false);
-        if (failed) { setError(t("trash.notDeleted", { failed, total: doomed.length })); return; }
+        if (failed) { setError(failed); return; }
         onDeleted(target.project);
         return;
       }
@@ -167,18 +164,20 @@ export function ProjectActionsSheetBody({ target, view, rights, actions, loaded,
       <div data-row-menu-page={page}>
         {back}
         <div className="flex flex-col gap-1 px-4 pb-2 pt-1">
-          <p data-row-menu-question="" className="text-body font-semibold text-primary">{t(deleting ? "rail.row.deleteTitle" : "rail.row.archiveTitle", { name: target.name })}</p>
-          {deleting && !doomed ? (
-            counting ? <p className="text-label text-muted">{t("rail.row.counting")}</p> : null
+          <p data-row-menu-question="" className="[overflow-wrap:anywhere] text-body font-semibold text-primary">{deleting ? deletion.title : t("rail.row.archiveTitle", { name: target.name })}</p>
+          {deleting && !deletion.plan ? (
+            deletion.counting ? <p className="text-label text-muted">{t("rail.row.counting")}</p> : null
           ) : (
-            <p className="text-label text-secondary">{deleting ? t("rail.row.deleteBody", { count: doomed?.length ?? 0 }) : t("rail.row.archiveBody")}</p>
+            <p className="text-label text-secondary">{deleting ? deletion.body : t("rail.row.archiveBody")}</p>
           )}
         </div>
         {errorLine}
         <div className="flex gap-2 px-4 pb-2">
-          <button type="button" data-row-menu-cancel="" className={`${BUTTON} border border-border bg-card text-secondary`} disabled={busy} onClick={() => { setDoomed(null); go("rest"); }}>{t("common.cancel")}</button>
-          {deleting ? (
-            <button type="button" data-row-menu-confirm="delete" className={`${BUTTON} bg-danger text-canvas`} disabled={busy || !doomed} onClick={() => void confirm()}>{busy && doomed ? t("trash.deleting") : t("trash.confirmYes")}</button>
+          <button type="button" data-row-menu-cancel="" className={`${BUTTON} border border-border bg-card text-secondary`} disabled={busy} onClick={() => { go("rest"); }}>{t("common.cancel")}</button>
+          {deleting && deletion.retry ? (
+            <button type="button" data-row-menu-stop="" data-project-retry="" className={`${BUTTON} bg-brand text-on-brand`} onClick={deletion.prepare}>{t("list.retry")}</button>
+          ) : deleting ? (
+            <button type="button" data-row-menu-confirm="delete" className={`${BUTTON} bg-danger text-canvas`} disabled={busy || !deletion.canDelete} onClick={() => void confirm()}>{busy && deletion.plan ? t("trash.deleting") : t("trash.confirmYes")}</button>
           ) : (
             <button type="button" data-row-menu-confirm="archive" className={`${BUTTON} bg-brand text-on-brand`} disabled={busy} onClick={() => void confirm()}>{busy ? t("rail.row.saving") : t("rail.row.archiveYes")}</button>
           )}
@@ -296,14 +295,7 @@ export function ProjectActionsSheetBody({ target, view, rights, actions, loaded,
         onSelect={() => {
           if (off) return;
           go("delete");
-          const read = {};
-          countRead.current = read;
-          setCounting(true);
-          loadProjectConversations(target.project).then((complete) => {
-            if (countRead.current !== read) return;
-            if (!complete.length) throw new Error("project catalog is empty");
-            setDoomed(complete);
-          }).catch(() => { if (countRead.current === read) setError(t("trash.projectLoadFailed")); }).finally(() => { if (countRead.current === read) setCounting(false); });
+          deletion.prepare();
         }}
       />,
     );

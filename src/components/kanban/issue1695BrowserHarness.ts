@@ -895,12 +895,13 @@ export async function serveEvidenceFixture(
   outDir: string,
   entryFixture = "src/components/kanban/issue1695Evidence.fixture.tsx",
   responses: Record<string, unknown> = {},
-  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1"; /** The case fills the fixture from a file outside the repository. */ outsideData?: boolean } = {},
+  options: { tls?: { key: string; cert: string; site: string }; derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1"; /** The case fills the fixture from a file outside the repository. */ outsideData?: boolean } = {},
 ): Promise<{ base: string; stop: () => void }> {
   const record = options.outsideData ? undefined : recorder?.fixture(entryFixture);
   const { entry, css } = await buildEvidenceAssets(outDir, entryFixture, options);
   const server = Bun.serve({
     hostname: options.hostname ?? "127.0.0.1",
+    tls: options.tls ? { key: options.tls.key, cert: options.tls.cert } : undefined,
     port: 0,
     // Browser Stop aborts an in-flight HTTP response. Bun's fixture adapter
     // needs the same aborted-request boundary the Next adapter supplies.
@@ -927,8 +928,8 @@ export async function serveEvidenceFixture(
       );
     },
   });
-  const hostname = options.hostname === "::1" ? "[::1]" : "127.0.0.1";
-  const origin = `http://${hostname}:${server.port}`;
+  const hostname = options.tls?.site ?? (options.hostname === "::1" ? "[::1]" : "127.0.0.1");
+  const origin = `${options.tls ? "https" : "http"}://${hostname}:${server.port}`;
   if (record) recordedOrigins.set(origin, record);
   const stop = () => { recordedOrigins.delete(origin); return server.stop(true); };
   adopt(stop);
