@@ -21,7 +21,8 @@ seedForgeCommitAccount(sandbox);
 
 const { MERGE_POLL_MS, MERGE_SETTLE_MS, MERGE_WAIT_LIMIT_MS, MERGE_REASONS, mergeAdmission, mergeEligible, productionAutoMergePorts, resetAutoMergeForTests, sweepAutoMerge, sweepTaskFinishes } = await import("./autoMerge");
 const { refreshRequest, refreshReservation } = await import("./autoRefresh");
-const { defaultPipelinePorts, normalizeStages, patchPipeline } = await import("@/lib/pipelines/engine");
+const { defaultPipelinePorts, normalizeStages } = await import("@/lib/pipelines/engine");
+const { patchPipeline } = await import("@/lib/pipelines/operatorPatch.fixture");
 const { pipelineRoleLookup } = await import("@/lib/pipelines/roles");
 const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineArtifactsDir, pipelineIdentity, savePipelines } = await import("@/lib/pipelines/store");
 const { mergeOnReviewSetting, resetProjectSettingsForTests, setMergeOnReview } = await import("@/lib/projects/settings");

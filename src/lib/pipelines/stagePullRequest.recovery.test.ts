@@ -54,7 +54,7 @@ test.each([
         state: mode === "parked-retry" ? "exhausted" : "pending", part: "body", reportSeq: null, detail, requestedAt: f.h.ports.now() };
       savePipelines([published]);
       f.setRefused(false);
-      expect((await engineModule.patchPipeline(f.id, { action: mode === "parked-retry" ? "retry-stage" : "publish" }, f.h.ports)).error).toBeUndefined();
+      expect((await engineModule.patchPipeline(f.id, { action: mode === "parked-retry" ? "retry-stage" : "publish" }, f.h.ports, { kind: "operator" })).error).toBeUndefined();
       await tickPipelines([], f.h.ports);
     }
     const settled = read();
@@ -132,7 +132,7 @@ test.each(["publish", "seat replacement"] as const)("a missing report and settle
       : { action: "publish" as const, expectedRevision: pipelineRevision(parked), prSummary: body };
     if (mode === "publish") {
       f.h.ports.conversationDeliveryOutstanding = () => true;
-      expect((await engineModule.patchPipeline(f.id, request, f.h.ports)).error).toBeUndefined();
+      expect((await engineModule.patchPipeline(f.id, request, f.h.ports, { kind: "operator" })).error).toBeUndefined();
       await tickPipelines([], f.h.ports);
       expect(read().stateDetail).toContain("previous summary turn is still live, queued or unverified");
       expect(read().delivery?.operation?.id).toBe(delivery.operation?.id);
@@ -140,7 +140,7 @@ test.each(["publish", "seat replacement"] as const)("a missing report and settle
       expect(pushes).toBe(1);
       f.h.ports.conversationDeliveryOutstanding = () => false;
     }
-    expect((await engineModule.patchPipeline(f.id, request, f.h.ports)).error).toBeUndefined();
+    expect((await engineModule.patchPipeline(f.id, request, f.h.ports, { kind: "operator" })).error).toBeUndefined();
     await tickPipelines([], f.h.ports);
     f.h.setConversationActive(false);
     await tickPipelines([], f.h.ports);
@@ -187,7 +187,7 @@ test("an accepted rewrite waits for terminal evidence without requesting the rep
     expect(accepted?.summary).toBe(publicSummary);
     f.setExpectedBody(publicSummary);
     finishReported(f.h, build.agentPath!, "pass", publicSummary);
-    const resume = await engineModule.patchPipeline(f.id, { action: "publish", acceptedSha: parked.lastPassedCommit }, f.h.ports);
+    const resume = await engineModule.patchPipeline(f.id, { action: "publish", acceptedSha: parked.lastPassedCommit }, f.h.ports, { kind: "operator" });
     expect(resume.error).toBeUndefined();
     await tickPipelines([], f.h.ports);
     const recovered = f.read();

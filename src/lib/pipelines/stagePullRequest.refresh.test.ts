@@ -122,8 +122,8 @@ test.each(["fix", "verification"])("a replacement after deferred publication rem
     expect(parked.stateDetail).toContain("absolute-path");
     expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
     const publish = { action: "publish" as const, expectedRevision: pipelineRevision(parked) };
-    expect((await engineModule.patchPipeline(f.id, { ...publish, prSummary: unsafeSummary }, f.h.ports)).status).toBe(400);
-    expect((await engineModule.patchPipeline(f.id, { ...publish, prSummary: "Public checks passed." }, f.h.ports)).error).toBeUndefined();
+    expect((await engineModule.patchPipeline(f.id, { ...publish, prSummary: unsafeSummary }, f.h.ports, { kind: "operator" })).status).toBe(400);
+    expect((await engineModule.patchPipeline(f.id, { ...publish, prSummary: "Public checks passed." }, f.h.ports, { kind: "operator" })).error).toBeUndefined();
     f.setLost();
     await tickPipelines([], f.h.ports);
     const lane = loadPipelines().find(row => row.id === f.id)!;
@@ -151,7 +151,7 @@ for (const exhausted of [false, true]) {
         ? { code: 1, stdout: "", stderr: "unavailable" } : exec(...input);
       const replacement = "Corrected public result.";
       expect((await engineModule.patchPipeline(f.id, { action: "publish", expectedRevision: pipelineRevision(parked),
-        prSummary: replacement }, f.h.ports)).error).toBeUndefined();
+        prSummary: replacement }, f.h.ports, { kind: "operator" })).error).toBeUndefined();
       await tickPipelines([], f.h.ports);
       let lane = loadPipelines().find(row => row.id === f.id)!;
       const initial = deferred ? lane.delivery!.pendingPullRequestRefresh!.summary : f.body();
