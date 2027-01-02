@@ -2,9 +2,9 @@ import { engineReadiness, type EngineName } from "@/lib/accounts/engineConnectio
 import { defaultModelFor } from "@/lib/agent/models";
 import { loadRoleDefinitions } from "@/lib/roles/store";
 import type { RoleConfig } from "@/lib/roles/types";
-import { launchAutonomousConversation, observeSpawnedTurn, type SpawnedTurnObservation } from "@/lib/agent/autonomousConversation";
+import { launchAutonomousConversation, observeSpawnedTurn, type AutonomousLaunchGuard, type SpawnedTurnObservation } from "@/lib/agent/autonomousConversation";
 import { repoDirForProject, type SeatTickSources } from "@/lib/monitor/seatTickSources";
-import type { SeatTickCheckInput } from "@/lib/monitor/types";
+import type { SeatTickCheckInput, SeatTrafficGuard } from "@/lib/monitor/types";
 import type { ReportSpawnResult } from "@/lib/telegram/reportSpawn";
 import { effectiveCurationSetting } from "@/lib/monitor/seatTickSettings";
 import { redactMonitorText } from "@/lib/monitor/redact";
@@ -20,7 +20,7 @@ import { outsideSeatTickWork } from "@/lib/monitor/seatTickWork";
 
 const LAUNCH_GRACE_MS = 15 * 60_000;
 export interface CurationController {
-  reconcile(project: string, sweepIsCurrent?: () => boolean): Promise<string | null>;
+  reconcile(project: string, sweepIsCurrent?: SeatTrafficGuard): Promise<string | null>;
   launchIfDue(input: SeatTickCheckInput): Promise<string | null>;
   /** Internal sweep coordination; production controllers add these methods. */
   finishProject?(project: string): void;
@@ -31,7 +31,7 @@ export interface CurationController {
 export interface CurationPorts extends CurationAdmissionPorts {
   sources: SeatTickSources;
   engineReadiness?: typeof engineReadiness;
-  launch?: (body: Record<string, unknown>, authorize: () => void) => Promise<ReportSpawnResult>;
+  launch?: (body: Record<string, unknown>, authorize: AutonomousLaunchGuard) => Promise<ReportSpawnResult>;
   observe?: (pass: CuratorPass) => Promise<SpawnedTurnObservation>;
   launchTimeoutMs?: number;
 }
@@ -40,7 +40,7 @@ export interface CurationPorts extends CurationAdmissionPorts {
  * wake state before making one machine-wide choice. A new sweep reads all
  * authority again; shared recovery and launch outlive individual project
  * checks and retain admission and release-generation fences. */
-export function curationForSweep(controller: CurationController, projects: readonly string[] = [], sweepIsCurrent: () => boolean = () => true, deferLaunch = false): CurationController {
+export function curationForSweep(controller: CurationController, projects: readonly string[] = [], sweepIsCurrent: SeatTrafficGuard = () => true, deferLaunch = false): CurationController {
   let reconcile: Promise<string | null> | undefined;
   const expected = new Set(projects);
   const ready = new Set<string>();
@@ -88,7 +88,7 @@ export function curationForSweep(controller: CurationController, projects: reado
     },
   };
 }
-async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: () => boolean = () => true): Promise<string | null> {
+async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: SeatTrafficGuard = () => true): Promise<string | null> {
   if (!sweepIsCurrent()) return null;
   const host = await hostAdmission(pass.project, ports, pass);
   if (!sweepIsCurrent()) return null;
@@ -115,13 +115,15 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
   const heldAgain = admissionHeld(pass.project, ports, pass); if (heldAgain) return heldAgain;
   if (!pass.launchedAt) pass = patchPass(pass.id, { launchedAt: new Date(ports.sources.now()).toISOString() })!;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const authorize = () => {
+  const authorize: AutonomousLaunchGuard = () => {
     if (!sweepIsCurrent()) throw Error("curation sweep ended");
     const ineligible = host.guard();
     if (ineligible) { settle(pass, ports, `abandoned: ${ineligible}`); throw Error(`curation admission held: ${ineligible}`); }
     if (admissionHeld(pass.project, ports, pass)) throw Error("curation admission held");
     if (machinePassAuthority()?.id !== pass.id || !passIsLive(readPassAuthority(pass.id))) throw Error("curation pass ended");
   };
+  const refresh = sweepIsCurrent.refresh;
+  if (refresh) authorize.refresh = async () => { if (!await refresh()) throw Error("curation sweep ended"); };
   const response = await Promise.race([
     (ports.launch ?? launchAutonomousConversation)(launchBody, authorize),
     new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ports.launchTimeoutMs ?? LAUNCH_GRACE_MS); }),
@@ -138,7 +140,7 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
   patchPass(pass.id, { state: response.body.state === "starting" ? "launching" : "running", launchId: typeof response.body.launchId === "string" ? response.body.launchId : null, conversationId: typeof response.body.conversationId === "string" ? response.body.conversationId : null, transcriptPath: typeof response.body.path === "string" ? response.body.path : null });
   return `curation: launched ${pass.id}`;
 }
-export async function reconcileCuration(project: string, ports: CurationPorts, sweepIsCurrent: () => boolean = () => true): Promise<string | null> {
+export async function reconcileCuration(project: string, ports: CurationPorts, sweepIsCurrent: SeatTrafficGuard = () => true): Promise<string | null> {
   if (!sweepIsCurrent()) return null;
   // Every sweep checks the incumbent's own host project before recovery.
   let pass = machinePassAuthority() ?? currentPassAuthority(project);

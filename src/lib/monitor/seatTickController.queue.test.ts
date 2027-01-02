@@ -675,6 +675,26 @@ test.each(["quota", "curation"])("demotion during %s fences continuations with n
   expect(rig.sent).toHaveLength(0);
 });
 
+test("a traffic reader that answers late lets curation settle and refuses its launch after demotion", async () => {
+  const rig = harness({ state: RECENT, turn: "busy" });
+  let owns = true;
+  const seen: unknown[] = [], launch = Promise.withResolvers<void>();
+  await reconcileSeatTick({ ...rig.deps, ...sweepPorts, ownsTraffic: async () => { await turn(); return owns; }, curation: {
+    reconcile: async (_project, sweepIsCurrent) => { seen.push(sweepIsCurrent!()); return null; },
+    launchIfDue: async input => {
+      seen.push(input.sweepIsCurrent!());
+      owns = false;
+      seen.push(await input.sweepIsCurrent!.refresh!(), input.sweepIsCurrent!());
+      launch.resolve();
+      return null;
+    },
+  } }, [PROJECT]);
+  // The refusal ends the sweep before the held launch reads its answer.
+  await launch.promise;
+  expect(seen).toEqual([true, true, false, false]);
+  expect(rig.journal.filter(row => row.verdict === "refused")).toHaveLength(1);
+});
+
 test("disabling a selected seat during admission spends the group's one inactive slot", async () => {
   const rig = harness({ state: RECENT, turn: "busy" }), s = rig.deps.sources!;
   const projects = ["a-gate", "b-switch", "c-paused", "d-foreground"];

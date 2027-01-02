@@ -12,7 +12,7 @@ process.env.XDG_CONFIG_HOME = path.join(SANDBOX, "config");
 process.env.TMPDIR = path.join(SANDBOX, "tmp");
 fs.mkdirSync(process.env.TMPDIR, { recursive: true });
 
-const { readSeatTickState, readSeatTickStateFile, seatTickStateForEpoch, seatTickStatePath, writeSeatTickState } = await import("./seatTickState");
+const { readSeatTickState, readSeatTickStateFile, seatTickStateAtRevision, seatTickStateForEpoch, seatTickStatePath, writeSeatTickState } = await import("./seatTickState");
 import { emptySeatTickState } from "./types";
 const { SeatTickAccounting } = await import("./seatTickAccounting");
 
@@ -539,4 +539,47 @@ test("the delivery alarm clock survives a restart within its epoch and clears on
   expect(child.status).toBe(0);
   expect(JSON.parse(child.stdout)).toEqual({ epoch: 8, since: null, episodeActive: false, alarmVersion: 2, progress: initial.catchUpProgress,
     owed: initial.reportsOwed, cursor: 41 });
+});
+
+test("a moved revision keeps the check's own decisions, takes the other writer's fields and can be stored", () => {
+  const file = path.join(SANDBOX, "moved-revision.json");
+  writeSeatTickState("viewer", row, file);
+  const opening = readSeatTickState("viewer", file);
+  const held = { ...opening, lastWakeAt: "2026-08-28T12:30:00.000Z", checkFingerprint: "digest-v1:held", itemsShown: ["shown-by-this-check"] };
+  writeSeatTickState("viewer", { ...opening, quotaAlarmPending: false }, file);
+  const stored = readSeatTickState("viewer", file);
+  expect(() => writeSeatTickState("viewer", held, file)).toThrow("stale seat tick state");
+
+  const current = seatTickStateAtRevision(held, stored, opening);
+  expect(current).toEqual({ ...held, quotaAlarmPending: false, accounting: stored.accounting });
+  writeSeatTickState("viewer", current, file);
+  expect(readSeatTickState("viewer", file)).toMatchObject({ checkFingerprint: "digest-v1:held", itemsShown: ["shown-by-this-check"], quotaAlarmPending: false });
+});
+
+test("a moved revision keeps a successor's fresh judgement", () => {
+  const file = path.join(SANDBOX, "moved-revision-epoch.json");
+  writeSeatTickState("viewer", row, file);
+  const opening = readSeatTickState("viewer", file);
+  const successor = seatTickStateForEpoch(opening, 8);
+  writeSeatTickState("viewer", { ...opening, quotaAlarmPending: true }, file);
+  const stored = readSeatTickState("viewer", file);
+  for (const current of [seatTickStateAtRevision(successor, stored, opening), seatTickStateAtRevision(successor, stored)]) {
+    expect(current).toMatchObject({ seatEpoch: 8, stalledSeen: [], quotaAlarmPending: true, accounting: stored.accounting });
+  }
+});
+
+test.each(["wake", "retired", "credit", "cursor"] as const)("a moved revision with new %s custody restarts the check", kind => {
+  const file = path.join(SANDBOX, `moved-custody-${kind}.json`);
+  writeSeatTickState("viewer", row, file);
+  const opening = readSeatTickState("viewer", file);
+  const wake = { clientMessageId: "moved-wake", conversationId: CONVERSATION, seatEpoch: 7, operationId: null,
+    commit: { proposal: false, reasons: [], fingerprint: "moved", eventsThrough: 0, children: [] } };
+  writeSeatTickState("viewer", { ...opening,
+    ...(kind === "wake" ? { outstandingWake: wake } : {}),
+    ...(kind === "retired" ? { retiredWakes: [{ wake, retiredAt: "2026-08-28T12:10:00.000Z", supersededBy: null, reason: "unresolved-age" as const }] } : {}),
+    ...(kind === "credit" ? { lastWakeAt: "2026-08-28T12:20:00.000Z" } : {}),
+    ...(kind === "cursor" ? { eventsThrough: (opening.eventsThrough ?? 0) + 1 } : {}) }, file);
+  const stored = readSeatTickState("viewer", file);
+  expect(() => seatTickStateAtRevision(opening, stored)).toThrow("controller snapshot changed");
+  expect(() => seatTickStateAtRevision({ ...opening, checkFingerprint: "held" }, stored, opening)).toThrow("controller snapshot changed");
 });

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { seatTickStateForEpoch } from "./seatTickState";
+import { seatTickDurableCursor, seatTickStateAtRevision } from "./seatTickState";
 import { openTaskWaits, PR_TITLE_LIMIT as PULL_REQUEST_TITLE_LIMIT, type ListLane } from "@/lib/pipelines/archiveList";
 import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
@@ -3758,10 +3758,12 @@ async function gatherSeatTickInputWork(
   const canonical = seatProjectResolver()(project);
   const accounting = state.accounting
     ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources") : undefined;
-  // Use the cursor belonging to the supplied revision. Upkeep may already
-  // have moved the durable row, and a carried first-read seal can hide null.
-  const openingCursor = state.accounting?.durableEventsThrough === undefined
-    ? state.eventsThrough : state.accounting.durableEventsThrough;
+  // Later movement is judged against the stored row of the supplied revision,
+  // since the caller's row can carry decisions it has not stored. Upkeep may
+  // already have moved storage; then only the supplied row is left to compare.
+  const stored = accounting?.readState();
+  const opening = stored && stored.accounting?.revision === state.accounting?.revision ? stored : state;
+  const openingCursor = seatTickDurableCursor(opening);
   await sources.prepareRead?.();
   const now = sources.now();
   const settings = effectiveSeatTickSettings(sources.settings(canonical), now, SEAT_TICK_WAKE_INTERVAL_MS);
@@ -3904,17 +3906,9 @@ async function gatherSeatTickInputWork(
   try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
   const machine = seatTickMachineLine(memory, sweep, scratch);
   const persisted = accounting?.readState();
-  // Child accounting advances the same revision as the project. Carry the
-  // row that owns that revision, and repeat settlement if custody moved
-  // during collection (including a late transport return on a retired wake).
-  if (persisted && persisted.accounting?.revision !== state.accounting?.revision) {
-    if (!isDeepStrictEqual(persisted.outstandingWake, state.outstandingWake)
-      || !isDeepStrictEqual(persisted.retiredWakes, state.retiredWakes)
-      || persisted.lastWakeAt !== state.lastWakeAt || persisted.eventsThrough !== openingCursor) {
-      throw new StateSnapshotChangedError();
-    }
-    state = seatTickStateForEpoch(persisted, state.seatEpoch);
-  }
+  // Child accounting advances the project's revision, and a late transport
+  // return can move wake custody during collection.
+  if (persisted) state = seatTickStateAtRevision(state, persisted, opening);
   const releaseAlerts: NonNullable<SeatTickCheckInput["releaseAlerts"]> = [];
   try {
     const release = readReleaseProject(canonical);

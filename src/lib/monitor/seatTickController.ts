@@ -90,7 +90,7 @@ import { renderedSeatTickBullet, seatTickNoteRevision, seatTickProposalMessage, 
 import { SEAT_TICK_WAKE_INTERVAL_MS, seatTickCatchUpItemCursor, seatTickDecision, seatTickPolicy, seatTickReportRequest, seatTickWakeCommit, seatTickWakeCommitPlan, seatTurnProgressing } from "./seatTick";
 import { seatTickFenceBoundMs, seatTickFenceLapsesAt, seatTickFenceRetirableOnAge, seatTickFenceSentence, seatTickReportedFence, seatTickWakeFence } from "./seatTickFence";
 import { effectiveSeatTickSettings, seatTickDefaultInterval, readSeatTickSettingsFile, readTurboSettings, seatTickSettingsAfterLapse, writeSeatTickSettings } from "./seatTickSettings";
-import { peekSeatTickState, readSeatTickState, readSeatTickStateFile, seatTickStateForEpoch, writeSeatTickState } from "./seatTickState";
+import { peekSeatTickState, readSeatTickState, readSeatTickStateFile, seatTickStateAtRevision, seatTickStateForEpoch, writeSeatTickState } from "./seatTickState";
 import {
   defaultSeatTickSources,
   gatherSeatTickInput,
@@ -3223,6 +3223,9 @@ async function check(
     } catch (error) { maintenanceDetails.push(`${name} reconcile: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
   }
   if (sweep) await sweep.assertCurrent();
+  // Notices and upkeep above write this row too. The inactive path gathers
+  // nothing that would carry their revision, and its own write needs it.
+  if (!priorityInput && !enabledSeat(canonical, sources)) settled = seatTickStateAtRevision(settled, readState(canonical));
   const inactive = priorityInput ? null : await inactiveSeatTickInput(canonical, settled, policy, sources);
   if (inactive && !inactiveAdmitted && sweep && !sweep.inactive()) return null;
   const gathered = priorityInput ?? inactive ?? await gatherSeatTickInput(canonical, settled, policy, sources);
@@ -3898,15 +3901,20 @@ export async function reconcileSeatTick(dependencies: SeatTickControllerDependen
   if (incumbent && !requestedProjects) projects.add(canonicalOrchestratorProject(incumbent.project));
   const curator = dependencies.curation === undefined ? productionCurationController(sources) : dependencies.curation;
   let curationAllowed = true;
-  const curation = curator ? curationForSweep(curator, [...projects].sort(), () => {
+  // Curation asks synchronously. A reader that answers late is judged by its
+  // last settled answer: this sweep was admitted on one, and every refusal
+  // stops the generation. A launch also waits for a fresh answer.
+  const ownsTraffic = dependencies.ownsTraffic ?? releaseOwnsTraffic;
+  let owned = true;
+  const curationIsCurrent = Object.assign(() => {
     if (!curationAllowed || generation !== tickHost.__llvSeatTickGeneration) return false;
-    // Launch authorization is synchronous, even after the queue has drained.
-    // A pending authority probe cannot grant it.
-    const owns = (dependencies.ownsTraffic ?? releaseOwnsTraffic)();
-    if (typeof owns === "boolean") return acceptTraffic(dependencies, generation, owns);
-    void owns.then(answer => acceptTraffic(dependencies, generation, answer)).catch(() => {});
-    return false;
-  }, true) : null;
+    if (ownsTraffic !== releaseOwnsTraffic && !releaseOwnsTraffic()) return false;
+    const answer = ownsTraffic();
+    if (typeof answer === "boolean") return acceptTraffic(dependencies, generation, answer);
+    void answer.then(owns => { owned = acceptTraffic(dependencies, generation, owns); }, () => { owned = false; });
+    return owned;
+  }, { refresh: async () => owned = await admitSeatSweep(dependencies, generation).catch(() => false) });
+  const curation = curator ? curationForSweep(curator, [...projects].sort(), curationIsCurrent, true) : null;
   // Enqueue the whole roster before any owed callbacks. A waiting project has
   // no SeatTickWork and spends no budget; every project gets a turn this pass.
   const preparation: SweepPreparation = {};
