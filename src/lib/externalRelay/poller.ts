@@ -7,7 +7,6 @@ import { ownerFailureAnswer, ownerFailureHandoffStatus, confirmOwnerStop, revoke
 import { effectiveOwnerRunTier, ownerRelayFailureReplyAuthorized, ownerRunIsRequester } from "./ownerAuthority";
 import { changeRun, changeRunAsync, OWNER_RELEASED_CUSTODY_RETENTION_MS, ownerStopPending } from "./store";
 import { sweepConversationsAsync } from "./conversations";
-import { readRelaySwitches } from "./switches";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -27,9 +26,12 @@ import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
 import { cloneDirectory } from "./cloneDirectory";
 import { sweepCloneAvatarPreviews } from "./cloneAvatar";
 import { offersCloneCreate } from "./cloneNames";
-import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_INVOCATION, RELAY_MENTIONABLE, RELAY_OWNER_TOOLS, RELAY_REPLY_TARGETS, RELAY_SERVICE_MESSAGES, RELAY_SERVICE_STATUS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
-import { offersRelayServiceStatus } from "./serviceStatus";
-import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
+import { requestSchema, type ExternalRelayCompletion } from "./protocol";
+import { relayClaimCapabilities } from "./claimCapabilities";
+import { beginRelayHoldRelease, declineHeldRelayRequests, endRelayHoldRelease, releasingRelayHolds } from "./hold";
+import { releaseBusyDetail } from "./busyDetail";
+import { markViewerClaiming, markViewerStopped } from "./claimers";
+import { declineClaimBusy } from "./standby";
 import {
   advertisedSlots,
   externalRelayTempRoot,
@@ -58,6 +60,7 @@ export type PollerState =
   | "paused";
 type PollLoop = {
   wake?: () => void;
+  done?: Promise<void>;
   finished?: boolean;
   retiring?: boolean;
   stopped: boolean;
@@ -82,6 +85,10 @@ type PollerController = {
   forcedDescriptorRefreshes?: Map<string, TargetRefresh>;
   prunedAt?: number;
   pollDiagnostics?: Map<string, RelayPollDiagnostics>;
+  exitReleaseInstalled?: boolean;
+  /** Set by the exit release; nothing arms the pollers again in this process. */
+  exiting?: boolean;
+  activeRequests?: Set<Promise<void>>;
 };
 const globalRelay = globalThis as typeof globalThis & {
   __llvExternalRelayPoller?: PollerController;
@@ -277,7 +284,10 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
       const request = requestSchema.parse(recoveryRequest);
       const owner = held.ownerTurn.context ?? ownerTierFor({ ownerTier: true }, request);
       const diagnostic = { ...ownerTurnDiagnostic("exception", held.ownerTurn.continuation?.failureReason ?? "The owner retry was interrupted by another install restart. Resend the request.", [recoveryRelay.credential], held.ownerTurn.continuation?.primaryFailure),
-        ...(held.ownerTurn.continuation?.failureReason ? { deliveryFailure: true as const } : {}) };
+        ...(held.ownerTurn.continuation?.failureReason ? { deliveryFailure: true as const,
+          // Only a stop released on the durable no-execution proof shows the
+          // current send never ran; otherwise it may have reached the agent.
+          ...(held.ownerTurn.released?.reason === "no_execution" && !held.ownerTurn.diagnostic?.deliveryUnverified ? {} : { deliveryUnverified: true as const }) } : {}) };
       const answer = owner && ownerFailureAnswer(request, owner, diagnostic, [recoveryRelay.credential], ownerFailureHandoffStatus(held.ownerTurn));
       if (answer) {
         changeRun(run.requestId, row => ({ ...row, ownerTurn: { ...row.ownerTurn!, diagnostic,
@@ -516,34 +526,7 @@ async function refreshTargetsNow(id: string): Promise<TargetRefreshOutcome> {
     return "failed";
   }
 }
-/** Enable only after the paired service releases guest-only isolated routing. */
-export const ISOLATED_GUEST_REQUESTERS_ENABLED = false;
-/** What this install implements of the optional parts of v1 (§A.2 rule 11). */
-export const CLAIM_FEATURES = ["requester_context", "relay_tool_calls", "relay_tool_actions", "request_deadline", "relay_guest_answers",
-  ...(ISOLATED_GUEST_REQUESTERS_ENABLED ? ["relay_isolated_requesters"] : [])];
-export function relayClaimCapabilities(relay?: Pick<PairedRelay, "features">) {
-  const switches = readRelaySwitches();
-  const rich = switches.rich_media && relay?.features?.includes("relay_rich_messages");
-  const features = [...CLAIM_FEATURES,
-    ...(relay?.features?.includes("chat_rights") && CLAIM_FEATURES.includes("relay_tool_calls")
-      && CLAIM_FEATURES.includes("requester_context") ? ["chat_rights"] : []),
-    ...(relay?.features?.includes(RELAY_DM_TASK_CHOICES) ? [RELAY_DM_TASK_CHOICES] : []),
-    ...[RELAY_INVOCATION, RELAY_SERVICE_MESSAGES].filter(feature => relay?.features?.includes(feature)),
-    ...(offersRelayServiceStatus(relay) ? [RELAY_SERVICE_STATUS] : []),
-    ...(relay?.features?.includes(RELAY_TOOLS_ON_DEMAND) ? [RELAY_TOOLS_ON_DEMAND] : []),
-    ...(relay?.features?.includes(RELAY_REPLY_TARGETS) ? [RELAY_REPLY_TARGETS] : []),
-    ...(relay?.features?.includes("relay_media_in") ? ["relay_media_in"] : []),
-    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_HISTORY_MEDIA) ? [RELAY_HISTORY_MEDIA] : []),
-    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_ANY_DOCUMENT) ? [RELAY_MEDIA_ANY_DOCUMENT] : []),
-    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) ? [RELAY_MEDIA_VIDEO] : []),
-    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) && relay.features.includes(RELAY_MEDIA_LARGE) ? [RELAY_MEDIA_LARGE] : []),
-    ...(rich ? ["relay_rich_messages",
-      ...(relay?.features?.includes("relay_media_out") ? ["relay_media_out"] : []),
-      ...(relay?.features?.includes(RELAY_MENTIONABLE) ? [RELAY_MENTIONABLE] : [])] : [])];
-  return { kinds: switches.compact ? ["answer", "compact"] : ["answer"],
-    features: switches.owner_tools && relay?.features?.includes(RELAY_OWNER_TOOLS)
-      ? [...features, RELAY_OWNER_TOOLS] : features };
-}
+export { CLAIM_FEATURES, ISOLATED_GUEST_REQUESTERS_ENABLED, relayClaimCapabilities } from "./claimCapabilities";
 /** The same request builder is used by polling and install wire captures. */
 export function relayClaimBody(relay: PairedRelay) {
   return { wait_s: Math.min(25, relay.limits.max_wait_s),
@@ -612,7 +595,7 @@ const FAST_EMPTY_CLAIM_MS = 1000;
 /** Fast empty answers in a row the loop tolerates before it paces its claims. */
 const FAST_EMPTY_CLAIMS_ALLOWED = 3;
 const FAST_EMPTY_MAX_WAIT_MS = 30_000;
-const activeRelayRequests = new Set<Promise<void>>();
+const activeRelayRequests = controller.activeRequests ??= new Set<Promise<void>>();
 async function poll(
   relay: PairedRelay,
   loop: PollLoop,
@@ -632,6 +615,9 @@ async function poll(
     let responseStatus: number | undefined;
     let observed = false;
     const timeoutMs = (Math.min(25, relay.limits.max_wait_s) + 15) * 1000;
+    // Recovery and target discovery can outlast the service window. Hand
+    // over from the standby only when this Viewer is about to claim.
+    markViewerClaiming();
     const claimedAt = Date.now();
     try {
       const result = await withViewerOperation("telegram.review-polls", () => relayCall<{ request?: unknown }>(
@@ -653,6 +639,15 @@ async function poll(
       observed = true;
       if (!loop.stopped) loop.state = "polling";
       backoff = 5000;
+      if (result.status === 200 && result.body?.request && releasingRelayHolds()) {
+        // This Viewer is stopping (a launcher stop or demotion) and a claim it
+        // opened before still received a request: decline it busy with the
+        // reason now, once, instead of running it in a process about to end.
+        await declineClaimBusy(relay, result.body.request, releaseBusyDetail(!!activeDrain()))
+          .then(outcome => noteRelayOutcome(relay.id, outcome === "invalid" || outcome === "failed" ? "local_error" : "declined:busy"))
+          .catch(() => console.warn("[external relay] busy outcome unavailable"));
+        break;
+      }
       const current = readRelayStore().relays.find((item) => item.id === relay.id);
       if (result.status === 200 && result.body?.request) {
         let leaseReady!: () => void;
@@ -710,9 +705,10 @@ async function poll(
   }
 }
 export function ensureExternalRelayPollers(): void {
-  if (isStagingMode()) return;
+  if (isStagingMode() || controller.exiting) return;
   if (!controller.armed) {
     controller.armed = true;
+    endRelayHoldRelease();
     if (mayRunStateStartupMutation(externalRelayFile("runs")))
       controller.dmTaskRecovery = new DmTaskDeliveryRecovery(() => !activeDrain());
     const tick = () => {
@@ -803,7 +799,7 @@ export function refreshExternalRelayPollers(changedId?: string): void {
       // Settings changes and stop drain the pending HTTP claim before another
       // loop can replace it. A received lease is still admitted or declined
       // against the current settings by the runner.
-      void poll(relay, loop).finally(() => {
+      loop.done = poll(relay, loop).finally(() => {
         loop.finished = true;
         if (loop.retiring && loops.get(relay.id) === loop) {
           loops.delete(relay.id);
@@ -813,6 +809,7 @@ export function refreshExternalRelayPollers(changedId?: string): void {
     }
 }
 export function stopExternalRelayPollers(): void {
+  if (controller.armed) markViewerStopped();
   controller.armed = false;
   if (controller.sweepTimer) clearInterval(controller.sweepTimer);
   controller.sweepTimer = null;
@@ -832,6 +829,65 @@ export function stopExternalRelayPollers(): void {
     loop.wake?.();
     if (loop.finished) loops.delete(id);
   }
+}
+/** Stop admission first. A sent claim can have a lease even before its
+ * response arrives. Its poll loop owns the full transport timeout and the
+ * busy acknowledgement. Only already running work has a separate grace. */
+export async function releaseExternalRelay(timeoutMs = 6000): Promise<void> {
+  controller.exiting = true;
+  beginRelayHoldRelease();
+  stopExternalRelayPollers();
+  const open = [...loops.values()].map(loop => loop.done);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const active = Promise.race([
+    Promise.allSettled([...activeRelayRequests]),
+    new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+  ]).finally(() => clearTimeout(timer));
+  await Promise.allSettled([declineHeldRelayRequests(timeoutMs), active, ...open]);
+}
+type ExitReleaseOptions = { timeoutMs?: number };
+export const releaseExternalRelayForExit = releaseExternalRelay;
+type ExitSignalTarget = Pick<NodeJS.Process, "on" | "once" | "listeners" | "removeListener" | "listenerCount" | "exit">;
+/** Installed once per Viewer process when its controllers start. `next start`
+    has already installed its own SIGTERM handler by then, which closes the
+    server and calls `process.exit(143)`; run beside the release, it could end
+    the process before the busy completions are sent. So this takes over the
+    SIGTERM listeners present at install: on SIGTERM it runs the release first
+    and then hands the signal to them in their order. One of them is the
+    Viewer's exit bound (`viewerExitBound.ts`), which starts counting only
+    then, so an open page cannot hold the exit after the drain. With none, it exits 143
+    itself. A listener added later runs at once, as before. Returns the undo. */
+export function installExternalRelayExitRelease(target: ExitSignalTarget = process, options: ExitReleaseOptions = {}): () => void {
+  if (controller.exitReleaseInstalled) return () => {};
+  controller.exitReleaseInstalled = true;
+  const prior = target.listeners("SIGTERM") as ((signal: NodeJS.Signals) => void)[];
+  for (const listener of prior) target.removeListener("SIGTERM", listener);
+  let fired = false;
+  const onSignal = () => {
+    fired = true;
+    void releaseExternalRelayForExit(options.timeoutMs)
+      .catch(error => console.error("[external relay] exit release failed", error instanceof Error ? error.name : "unknown"))
+      .finally(() => {
+        for (const listener of prior) {
+          try { listener.call(target, "SIGTERM"); }
+          catch (error) { console.error("[external relay] SIGTERM listener failed", error instanceof Error ? error.name : "unknown"); }
+        }
+        if (!prior.length && target.listenerCount("SIGTERM") === 0) target.exit(143);
+      });
+  };
+  target.once("SIGTERM", onSignal);
+  // The undo (tests; production never calls it) restores the listeners and
+  // ends this process's exit state, so a later install or arm starts clean.
+  return () => {
+    if (!controller.exitReleaseInstalled) return;
+    controller.exitReleaseInstalled = false;
+    controller.exiting = false;
+    endRelayHoldRelease();
+    if (!fired) {
+      target.removeListener("SIGTERM", onSignal);
+      for (const listener of prior) target.on("SIGTERM", listener);
+    }
+  };
 }
 export function externalRelayRows() {
   return readRelayStore().relays.map((relay) => ({

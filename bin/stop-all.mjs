@@ -34,6 +34,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { darwinKernelIdentity } from "./darwin-process-identity.mjs";
+import { childStopGraceMs, FULL_STOP_TIMEOUT_MS } from "./launcher-deadline.mjs";
 import { matchingProcess } from "./launcher-adoption.mjs";
 import { currentBootEpoch, readStartIdentity } from "./self-update-supervisor.mjs";
 
@@ -711,7 +712,8 @@ export async function stopEverything(input) {
     killMs: input.killMs ?? 2_000,
     pollMs: input.pollMs ?? 50,
   };
-  const launcherWaitMs = input.launcherWaitMs ?? 65_000;
+  const serviceOptions = { ...options, graceMs: input.graceMs ?? Math.max(options.graceMs, childStopGraceMs(input.stateDirectory)) };
+  const launcherWaitMs = input.launcherWaitMs ?? FULL_STOP_TIMEOUT_MS + 5_000;
   /** @type {StopReport} */
   const report = { platform, supported: probe !== null, launchers: [], services: [],
     registry: { state: "missing" }, stopped: [], gone: 0, notProven: [], survived: [] };
@@ -777,7 +779,7 @@ export async function stopEverything(input) {
       const identity = probe.identity(entry.pid);
       if (!identity) continue;
       const table = probe.table();
-      const outcome = await terminate(captureTree({ pid: entry.pid, identity }, table, probe, ownChain(table)), probe, options);
+      const outcome = await terminate(captureTree({ pid: entry.pid, identity }, table, probe, ownChain(table)), probe, serviceOptions);
       report.services.push({ role, pid: entry.pid, state: outcome.survivors.length ? "survived" : "stopped" });
     }
   }

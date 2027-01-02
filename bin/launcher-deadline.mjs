@@ -1,5 +1,5 @@
 import net from "node:net";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 // Covers load preflight, child retirement, host startup (5m), and Viewer
@@ -8,9 +8,29 @@ export const SWITCH_TIMEOUT_MS = 10 * 60_000;
 export const ROLLBACK_TIMEOUT_MS = 10 * 60_000;
 export const PROBE_TIMEOUT_MS = 2_000;
 export const STOP_TIMEOUT_MS = 10_000;
+// A Viewer can have a 25 s claim plus 15 s of transport time left.
+// Leave room for its busy completion and local cleanup before escalation.
+export const RELAY_DRAIN_MS = 60_000;
+export const SHUTDOWN_TIMEOUT_MS = RELAY_DRAIN_MS + 2 * STOP_TIMEOUT_MS;
+// The runtime host's standby claims with a 5 s wait. Its 15 s of transport
+// and one 5 s busy completion end well inside this.
+export const STANDBY_DRAIN_MS = 30_000;
+// A full stop runs in sequence: the Viewer drains the relay, then the agents
+// stop (at most about 15 s), then the runtime host drains its standby. It has
+// to end inside the login service's 120 s stop timeout.
+export const FULL_STOP_TIMEOUT_MS = RELAY_DRAIN_MS + STANDBY_DRAIN_MS + 20_000;
+const hasRelayState = stateDirectory => !!stateDirectory && existsSync(join(stateDirectory, "external-relay"));
+export function childStopGraceMs(stateDirectory, drainMs = RELAY_DRAIN_MS) {
+  return hasRelayState(stateDirectory) ? drainMs : 2_000;
+}
+// A wedged launcher of an installation without relay state has nothing to
+// drain, so its teardown keeps the short bound.
+export function shutdownTimeoutMs(stateDirectory) {
+  return hasRelayState(stateDirectory) ? SHUTDOWN_TIMEOUT_MS : 2 * STOP_TIMEOUT_MS;
+}
 export const RUNTIME_HOST_STARTUP_CEILING_MS = 300_000;
 export const VIEWER_PAGE_CHECK_TIMEOUT_MS = 90_000;
-export const TERMINAL_BOOTSTRAP_TIMEOUT_MS = SWITCH_TIMEOUT_MS + ROLLBACK_TIMEOUT_MS + 4 * STOP_TIMEOUT_MS + 30_000;
+export const TERMINAL_BOOTSTRAP_TIMEOUT_MS = SWITCH_TIMEOUT_MS + ROLLBACK_TIMEOUT_MS + 2 * SHUTDOWN_TIMEOUT_MS + 30_000;
 export const SWITCH_OVERRUN = "The launcher switch exceeded its 10 minute deadline";
 
 export function terminalHealthPublishedBefore(record, switchExpiry) {

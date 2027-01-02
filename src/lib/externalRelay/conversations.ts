@@ -12,6 +12,7 @@ import { requesterTrigger, type ExternalRelayRequest } from "./protocol";
 import { externalRelayFile, runHoldsConversation, withFileLock, withFileLockAsync, writeRelayFile, type PairedRelay, type RelayTargetSettings, type RunRecord } from "./store";
 import { relayRequestInFlight } from "./activity";
 import { effectiveRequester } from "./profile";
+import { MAX_WITHHELD_DOCUMENTS } from "./mediaInputValidation";
 import type { RelayRunEntry } from "./trustedRequesters";
 export type ConversationAuthority = "member" | "admin" | "owner" | "owner-tier" | `trusted:${string}`;
 export const elevatedConversationAuthority = (authority: unknown): authority is "owner-tier" | `trusted:${string}` =>
@@ -24,6 +25,9 @@ export type RelayConversation = {
   /** Latest accepted owner answer, bound to the native conversation that produced it. */
   answerWitness?: { conversationId: string; inReplyTo: string; textSha256: string };
   pendingCursor?: { operationId: string; seen: string[]; staticDigest: string };
+  /** Documents refused after download (`withheldDocumentKey`). A seen message is
+   * never fetched again, so a later turn learns of the refusal only from here. */
+  withheldDocuments?: string[];
   state: "idle" | "running" | "broken"; runningRequestId: string | null;
 };
 const file = () => statePath("external-relay/conversations.json");
@@ -181,7 +185,9 @@ function rowsFromValue(input: unknown, migrate = false): RelayConversation[] {
         !/^[a-f0-9]{64}$/.test(r.answerWitness.textSha256)) ||
       r.pendingCursor !== undefined && (!r.pendingCursor || typeof r.pendingCursor.operationId !== "string" ||
         !Array.isArray(r.pendingCursor.seen) || r.pendingCursor.seen.length > 200 ||
-        r.pendingCursor.seen.some(id => typeof id !== "string") || typeof r.pendingCursor.staticDigest !== "string"));
+        r.pendingCursor.seen.some(id => typeof id !== "string") || typeof r.pendingCursor.staticDigest !== "string") ||
+      r.withheldDocuments !== undefined && (!Array.isArray(r.withheldDocuments) || r.withheldDocuments.length > MAX_WITHHELD_DOCUMENTS ||
+        r.withheldDocuments.some(key => typeof key !== "string")));
   })) throw new Error("invalid conversations");
   if (version === 1) {
     if (migrate) for (const item of conversations as RelayConversation[]) deleteConversationFiles(item);
@@ -258,7 +264,7 @@ async function freshAsync(record: RelayConversation) {
   resetConversationFields(record);
 }
 function resetConversationFields(record: RelayConversation) {
-  Object.assign(record, { conversationId: null, sessionId: null, seen: [], staticDigest: null, answerWitness: undefined, turnsSinceCompaction: 0, lastPromptTokens: null, state: "idle", runningRequestId: null });
+  Object.assign(record, { conversationId: null, sessionId: null, seen: [], staticDigest: null, answerWitness: undefined, withheldDocuments: undefined, turnsSinceCompaction: 0, lastPromptTokens: null, state: "idle", runningRequestId: null });
 }
 const capIds = (ids: string[]) => [...new Set(ids)].slice(-200);
 function scopedChat(row: RelayConversation, relay: PairedRelay, target: RelayTargetSettings, request: ExternalRelayRequest) {

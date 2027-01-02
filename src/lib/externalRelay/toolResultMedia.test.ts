@@ -126,8 +126,10 @@ test.each(["not_found", "protected", "too_large", "unsupported_media_type"])("do
   } finally { await f.close(); }
 });
 
-test("inbound and attempted tool downloads share the byte limit", async () => {
+for (const large of [false, true])
+test(`inbound and attempted tool downloads share the byte limit (large=${large})`, async () => {
   const input = request();
+  if (large) input.features!.push("relay_media_video", "relay_media_large");
   input.input.conversation[0]!.media = Array.from({ length: 10 }, (_, i) =>
     photo(`inbound_${i}`, MAX_INPUT_MEDIA_TOTAL_BYTES / 10 - 1));
   const f = await harness(input, () => ({ status: 404, body: { error: { code: "not_found" } } }));

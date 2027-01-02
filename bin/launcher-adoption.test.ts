@@ -1,8 +1,11 @@
 import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
+import { tmpdir } from "node:os";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import path from "node:path";
-import { portFree } from "./launcher-adoption.mjs";
+import { portFree, stopRecorded } from "./launcher-adoption.mjs";
+import { readStartIdentity } from "./self-update-supervisor.mjs";
 
 const sockets = new Set<net.Socket>();
 const servers = new Set<net.Server>();
@@ -98,3 +101,19 @@ test("a stalled probe process is killed and reaped by the parent watchdog", asyn
   expect(result.exit).toEqual({ code: null, signal: "SIGKILL" });
   expect(result.timedOut).toBe(true);
 });
+
+test.skipIf(process.platform !== "linux")("a recorded runtime host with relay state finishes its claim drain before escalation", async () => {
+  const state = mkdtempSync(path.join(tmpdir(), "adoption-drain-"));
+  try {
+    mkdirSync(path.join(state, "external-relay"));
+    const socket = path.join(state, "runtime-host-fixture.sock");
+    // Longer than the 10 s an installation without relay state allows.
+    const child = spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => setTimeout(() => process.exit(0), 11_000)); setInterval(() => {}, 1000); console.log("ready")'],
+      { env: { ...process.env, LLV_RUNTIME_HOST_SOCKET: socket }, stdio: ["ignore", "pipe", "ignore"] });
+    children.push(child);
+    const exited = new Promise(resolve => child.once("exit", (code, signal) => resolve({ code, signal })));
+    await new Promise(resolve => child.stdout!.once("data", resolve));
+    expect(await stopRecorded({ pid: child.pid, startIdentity: readStartIdentity(child.pid!) }, socket)).toBe(true);
+    expect(await exited).toEqual({ code: 0, signal: null });
+  } finally { rmSync(state, { recursive: true, force: true }); }
+}, 30_000);

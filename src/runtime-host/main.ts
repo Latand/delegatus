@@ -190,6 +190,23 @@ await acquireRuntimeHostFence({
   report: (line) => console.error(line),
 });
 startup.record("fence-acquired");
+/* While no Viewer claims external relay requests (a release succession, a
+   Viewer restart), this host claims them and declines each one busy with the
+   reason, so none waits out the relay service's window in silence
+   (docs/design/relay-request-deadline.md §4.5). It runs beside everything
+   below and can never stop this host: it catches its own failures. */
+const relayStandby = new AbortController();
+const relayStandbyDone = import("@/lib/externalRelay/standby")
+  .then(standby => standby.startRelayStandby(relayStandby))
+  .catch(error => console.error("[relay standby] unavailable", error instanceof Error ? error.name : "unknown"));
+// A claim can arrive during journal recovery, before the socket is ready.
+let shutdownReady = false;
+function requestStop() {
+  relayStandby.abort();
+  if (shutdownReady) stop();
+}
+process.on("SIGINT", requestStop);
+process.on("SIGTERM", requestStop);
 // Capture this container's identity independently of the shared release target.
 const bootGeneration = currentRuntimeHostGeneration();
 const { performanceProcess } = await import("@/lib/performanceSpans");
@@ -387,20 +404,37 @@ const journalMaintenanceTimer = journal.isWritable() ? setInterval(() => {
   }
 }, JOURNAL_MAINTENANCE_INTERVAL_MS) : null;
 
+const HANDOFF_EXIT_GRACE_MS = 30_000;
+let handoffStarted = false;
+let stopping = false;
 function stop(): void {
+  if (stopping) return;
+  stopping = true;
+  relayStandby.abort();
   if (legacyTimer) clearInterval(legacyTimer);
   if (receiptSweepTimer) clearInterval(receiptSweepTimer);
   if (journalMaintenanceTimer) clearInterval(journalMaintenanceTimer);
-  server.close(() => {
+  // Drain sockets and relay leases concurrently. The handoff grace bounds
+  // socket clients only. The relay has its own claim and delivery timeouts.
+  const closed = new Promise<void>(resolve => {
+    server.close(() => resolve());
+    if (handoffStarted) setTimeout(resolve, HANDOFF_EXIT_GRACE_MS).unref();
+  });
+  void Promise.all([closed, relayStandbyDone]).then(() => {
     viewerLoopMonitor.stop();
-    journal.close();
+    try { journal.close(); }
+    catch (error) {
+      console.error("[runtime host] journal close failed", error instanceof Error ? error.name : "unknown");
+      process.exitCode = 1;
+    }
     deploymentProxy?.close();
     remoteEntryProxy?.close();
     fence.release();
+    if (handoffStarted) process.exit(0);
   });
 }
-process.once("SIGINT", stop);
-process.once("SIGTERM", stop);
+shutdownReady = true;
+if (relayStandby.signal.aborted) stop();
 
 /* #618: a deployment driven by a predecessor adapter promotes this generation
    without publishing its matching MCP runtime, so this boot is the first
@@ -419,8 +453,6 @@ if (deploymentAdapter && deployments && bootGeneration.revision) {
   });
 }
 
-const HANDOFF_EXIT_GRACE_MS = 30_000;
-let handoffStarted = false;
 /* #518 generation handoff. Invoked only after the successor container from
    the deployed candidate image is durably staged: dockerd owns it with a
    restart policy, it is waiting on the singleton fence, and this container's
@@ -433,23 +465,5 @@ function handOffToStagedSuccessor(context: { deploymentId: string; revision: str
   if (handoffStarted) return;
   handoffStarted = true;
   console.error(`[runtime host] deployment ${context.deploymentId} staged successor ${context.successor.image} (${context.revision}); handing off this generation`);
-  if (legacyTimer) clearInterval(legacyTimer);
-  if (receiptSweepTimer) clearInterval(receiptSweepTimer);
-  if (journalMaintenanceTimer) clearInterval(journalMaintenanceTimer);
-  server.close(() => {
-    viewerLoopMonitor.stop();
-    journal.close();
-    deploymentProxy?.close();
-    remoteEntryProxy?.close();
-    fence.release();
-    process.exit(0);
-  });
-  const forcedExit = setTimeout(() => {
-    try { journal.close(); } catch { /* crash-safe journal recovery owns this path */ }
-    deploymentProxy?.close();
-    remoteEntryProxy?.close();
-    fence.release();
-    process.exit(0);
-  }, HANDOFF_EXIT_GRACE_MS);
-  forcedExit.unref();
+  stop();
 }

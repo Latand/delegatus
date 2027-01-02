@@ -115,10 +115,10 @@ its lane is still being built):
   explicit early outcomes (§4.6).
 
 The pre-claim waiting matters for the install. The service already holds requests
-before the claim whenever our poll advertises `free: 0` (drain, full target)
-or the chat has a live lease (F7). Requests reach the install-side hold only
-through races: a poll opened before a drain began, two Viewer generations
-polling during a release succession, a slot advertised free in a poll that
+before the claim whenever our poll advertises `free: 0` (a full target)
+or the chat has a live lease (F7), and falls back at its own deadline when no
+claim takes them. Requests reach the install-side hold through a drain
+(§4.5) and through races: a slot advertised free in a poll that
 was opened before another claim filled it, or a chat whose previous turn's
 lease ended a few milliseconds before our runner released its conversation
 record (`runner.ts:617-623` runs after the completion is accepted).
@@ -307,9 +307,8 @@ former runs to `answered`, the latter immediately completes `declined` /
 | target concurrency full | `store.ts:254-261` through `runner.ts:301` | none |
 | chat already has a running turn | `conversations.ts:58` through `runner.ts:433` | yes |
 
-`advertisedSlots` (`runner.ts:74-94`) advertises `free: 0` for every target
-during a drain and stays that way; the service then holds requests before
-the claim (§1.2).
+`advertisedSlots` advertised `free: 0` for every target during a drain
+until 2026-12-14; see §4.5 for why it no longer does.
 
 ### 4.2 New order inside `runClaimedRequest`
 
@@ -388,15 +387,16 @@ Rules:
   them.
 - **Advertised slots.** `advertisedSlots` subtracts this process's capacity
   waiters for the target, so a poll reopened after a run ends does not hand a
-  newer request the slot the oldest waiter is about to take. During a drain
-  it still advertises 0.
+  newer request the slot the oldest waiter is about to take. A drain changes
+  nothing in the advertised slots (§4.5).
 - **Steps.** `RelayStepObservation` gains `queued?: boolean` and
   `relayStepFor` returns `queued` first when it is set. The 3 s step debounce is
   unchanged, so a hold that clears within 3 s of `accepted` never shows
   `queued`, and the step after admission is `thinking` (or what the run
   reports).
-- **Detail and retry hint on the bound's decline** are today's: drain
-  `null`, capacity `null`, chat `chat busy`; `retry_after_s` is `null`.
+- **Detail and retry hint on the bound's decline**: drain
+  `install update in progress` (`UPDATE_BUSY_DETAIL`), capacity `null`, chat
+  `chat busy`; `retry_after_s` is `null`.
 - **Pause or disable during a hold** is not re-read (today's checks also run
   only at the claim); see Deferred.
 
@@ -426,21 +426,79 @@ holds the request in the gate. Three endings:
    shorter than the drain's bound, so most drain-held requests end at the
    request's own bound with `declined` / `busy` about 110 s after the start.
 2. **The drain is admitted and this Viewer is demoted.** `onDemoted`
-   (`viewerInstrumentation.ts:992-996`) stops the pollers and then ends with
-   `process.exit` (`:293-318`). Held requests exist only in memory and the
-   successor cannot continue them, so `onDemoted` awaits a new
-   `declineHeldRelayRequests(5_000)` right after `stopExternalRelayPollers()`.
-   It marks the registry as releasing, which turns every gate into an
-   immediate `declined` / `busy` (cause detail), sends those completions in
-   parallel, one attempt each with the existing 5 s call timeout, and
-   resolves when they settle or after 5 s, whichever is first. Then demotion
-   continues and the process exits. The chat gets the busy error at that
-   moment, without waiting for the service's deadline.
-3. **The process dies without demotion** (crash, kill). Held requests vanish
+   (`viewerInstrumentation.ts`) awaits `releaseExternalRelay()` before
+   exiting. The Viewer stops scheduling claims and marks every admission
+   gate as releasing. Held requests get one immediate busy attempt. Running
+   requests and holds have six seconds to settle. In parallel each open
+   claim keeps its own deadline (up to 25 s plus 15 s for transport). If it
+   returns an assignment, its poll loop awaits the busy completion, with
+   a five-second HTTP timeout, before the release can finish.
+3. **The launcher stops the process.** An in-place relaunch can bypass
+   demotion. The Viewer installs `installExternalRelayExitRelease` when its
+   controllers start. It drains as above before forwarding SIGTERM to
+   the existing listeners in order, including Next's exit handler. With no
+   handler it exits 143. A listener added later still runs at once.
+   The long grace belongs to the drain alone. Next's handler waits for
+   every open connection, and each page holds an event stream, so the
+   Viewer also installs `installViewerExitBound` (`viewerExitBound.ts`) at
+   the start of its startup: it exits 143 two seconds after SIGTERM reaches
+   Next's handler. The release takes that bound over with Next's handler,
+   so the two seconds start after the drain.
+   Neither stop path allows the Viewer to rearm. In `bin/cli.mjs`,
+   `stopChild` allows the Viewer 60 s before SIGKILL when the installation
+   has relay state, and the runtime host 30 s: its standby claims wait 5 s
+   plus 15 s for transport, and one busy completion takes up to 5 s. Other
+   children keep two seconds. A full stop runs the Viewer's drain, the agent
+   stop and the host's drain one after another within 110 s
+   (`FULL_STOP_TIMEOUT_MS`), inside the login service's 120 s limit.
+4. **The process dies without either** (crash, SIGKILL). Held requests vanish
    without a completion, and the service posts its generic error at its
    deadline. Durable holds are under Deferred.
 
-Holding never delays the exit or the drain. The drain's quiet probe does not
+#### 4.5.1 While no Viewer claims: the runtime host's standby
+
+A request queued after the launcher stops one Viewer can expire before
+the next Viewer makes its first claim. The service window is 120 seconds.
+
+The runtime host starts before the Viewer and outlives Viewer restarts, so it
+runs a standby claimer (`externalRelay/standby.ts`, started from
+`runtime-host/main.ts` once the host holds its fence). It claims only while
+the claimer markers prove a gap, and declines every request it claims
+`declined` / `busy` at once, with `install update in progress` while a drain
+is held and `install restarting` otherwise (`busyDetail.ts`). It never runs a
+request, holds no run ledger row and takes no slot.
+
+- **Markers** (`externalRelay/claimers.ts`): each Viewer process writes
+  `state/external-relay/claimers/<pid>-<identity-hash>.json` with its process start identity:
+  `claiming` at its first claim, `stopped` (with the time) when they stop.
+  A Viewer killed before it wrote `stopped` leaves `claiming`, and the
+  identity check finds it gone; the standby dates that gap from when it first
+  saw it and records that time across restarts. A demoted generation
+  never overwrites its successor's.
+- **Gate**: a live `claiming` marker means a Viewer claims, and the standby
+  only rereads the markers every 2 s. Otherwise it claims while the latest
+  end is at most 10 minutes old (the launcher's startup deadline). With no
+  marker at all, as under a Viewer release older than the standby, it stays
+  idle, which is the behaviour before it.
+- **Claims** use `wait_s` 5, the Viewer's capabilities
+  (`claimCapabilities.ts`) and each enabled target's full concurrency, so the
+  service offers the standby every request it would offer the Viewer. A claim
+  the service answered after a Viewer armed is still declined by the
+  standby because only the lease holder can complete it. The socket and
+  overall deadline both include 15 s of transport margin. Each pairing has
+  one outstanding poll, completion or backoff. The next poll rechecks the
+  markers and settings even if another pairing is still busy.
+- **Host shutdown** stops new claims and wakes local sleeps. A sent claim
+  and its busy attempt drain before the host releases the singleton fence
+  or exits. A running standby retries until the request deadline. On stop
+  it finishes the current attempt and schedules no further retries.
+
+Known limit: a rollback to a Viewer release without markers, within 10
+minutes of a marked Viewer's stop, runs beside the standby, which then
+declines a share of requests busy until that bound passes.
+
+Holding never delays the drain, and it delays an exit by at most the
+release's bound. The drain's quiet probe does not
 read the external relay run ledger (`selfUpdate/quiet.ts`; its "relay" fields
 belong to review flows), and today a running relay child is interrupted at
 exit and completed `install_restarted` by the successor's sweep
@@ -603,7 +661,7 @@ against its lane.
 |---|---|---|
 | Normal request (free slot, no drain, chat idle) | heartbeat 1 `accepted` after the run slot is reserved; steps; completion | heartbeat 1 `accepted` a few ms earlier (before reservation); otherwise the same steps and completions |
 | Heartbeat timing | every interval + round trip + up to 1 s (largest daily gap 12.4 s, under the service's interim ~13 s tolerance) | on a fixed grid every `heartbeat_interval_s` from heartbeat 1, during holds and delivery too |
-| Claim during a drain (race with a poll opened before it) | `declined` / `busy` / detail `null`, no heartbeat | `accepted`, then step `queued` (≥ 3 s later, if still held), heartbeats every interval; if the drain ends: `thinking` and a normal run; else `declined` / `busy` / `null` at `declineAt` |
+| Claim during a drain (§4.5) | `declined` / `busy` / detail `null`, no heartbeat | `accepted`, then step `queued` (≥ 3 s later, if still held), heartbeats every interval; if the drain ends: `thinking` and a normal run; else `declined` / `busy` / `install update in progress` at `declineAt`; a DM task or project follow-up that meets the drain is declined at once with the same detail |
 | Target full (race) | `declined` / `busy` / `null`, no heartbeat | the same hold; admitted first-come-first-served when a slot frees; else `declined` / `busy` / `null` at `declineAt` |
 | Chat busy (race) | heartbeat 1, then `declined` / `busy` / `chat busy` at once | the same hold; admitted when the chat's turn ends; else `declined` / `busy` / `chat busy` at `declineAt` |
 | Held when this Viewer is demoted for a deploy | (not applicable) | `declined` / `busy` with the cause's detail at once, before the process exits |

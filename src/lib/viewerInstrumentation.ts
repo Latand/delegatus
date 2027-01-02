@@ -4,6 +4,7 @@ import { schemaCompileFailure } from "@/lib/state/schemaCompatibility";
 import { checkpointHotStateRollbackMirrorsForDemotion } from "./state/checkpointRollbackMirrors";
 export { checkpointHotStateRollbackMirrorsForDemotion } from "./state/checkpointRollbackMirrors";
 import { viewerLoopMonitor } from "@/lib/viewerLoopMonitor";
+import { installViewerExitBound } from "@/lib/viewerExitBound";
 import { installServingNextRenderMonitor } from "@/lib/nextRenderMonitor";
 import { installServingControlIngress } from "@/lib/mcp/controlIngress";
 import crypto from "node:crypto";
@@ -1281,6 +1282,7 @@ export async function installSpawnCapabilityResolverAtStartup(): Promise<void> {
 }
 
 export async function registerViewerRuntime(): Promise<void> {
+  installViewerExitBound();
   const startup = viewerStartupPhases();
   startup.begin("http-ingress");
   viewerLoopMonitor.start();
@@ -1501,6 +1503,9 @@ export async function registerViewerRuntime(): Promise<void> {
         }));
       },
       startControllers: async () => {
+        // A launcher stop (SIGTERM) skips demotion; held relay requests still get their busy answer.
+        try { (await import("@/lib/externalRelay/poller")).installExternalRelayExitRelease(); }
+        catch (error) { console.error("[external relay] exit release unavailable", error instanceof Error ? error.name : "unknown"); }
         await startCurrentReleaseControllers(process.env, undefined, { beforeSeatTick: worktreeRecovery.committed, onStep: activationStep });
         const { startRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
         await startRecordedCheckObserver();
@@ -1576,10 +1581,8 @@ export async function registerViewerRuntime(): Promise<void> {
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       (await import("@/lib/projects/cloudEnvironmentController")).stopCloudEnvironmentController();
       try {
-        const relays = await import("@/lib/externalRelay/poller");
-        relays.stopExternalRelayPollers();
-        const { declineHeldRelayRequests } = await import("@/lib/externalRelay/hold");
-        await declineHeldRelayRequests(5000);
+        // Holds and claims still on the wire end busy with the reason before demotion continues.
+        await (await import("@/lib/externalRelay/poller")).releaseExternalRelay();
       } catch (error) {
         console.error("[external relay] poller stop failed", error instanceof Error ? error.name : "unknown");
       }

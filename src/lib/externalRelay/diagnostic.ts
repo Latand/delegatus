@@ -9,6 +9,9 @@ export type OwnerTurnDiagnostic = {
   status?: number;
   /** The failure concerns delivery of an existing conversation continuation. */
   deliveryFailure?: true;
+  /** With deliveryFailure: the send may have reached the agent. Its fate is
+   * unknown, so the chat must neither claim non-execution nor ask for a resend. */
+  deliveryUnverified?: true;
   primaryFailure?: RuntimeDeliveryFailure;
   exitCode?: number | null;
   signal?: string | null;

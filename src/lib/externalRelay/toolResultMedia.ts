@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ExternalRelayError } from "./client";
 import { prepareInboundMedia, previewImageContent, type InboundFile } from "./mediaInput";
-import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, maxInputMediaTotalBytes, normalizeInputMediaDescriptor, validateMediaInput, type InputMedia, type MediaRequest } from "./mediaInputValidation";
+import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, inputMediaBudget, normalizeInputMediaDescriptor, validateMediaInput, type InputMedia, type MediaRequest } from "./mediaInputValidation";
 import type { PairedRelay } from "./store";
 import { canonical, type ToolProjection } from "./toolLoop";
 
@@ -34,7 +34,8 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
   let toolImages = 0, toolVideos = 0;
   // A counted ref has no entry until attempted. Null marks a download in progress.
   const outcomes = new Map<string, string | null>(initial.map(media => [media.ref, "Image supplied as inbound media."]));
-  let bytes = initial.reduce((sum, media) => sum + (media.byte_size ?? 0), 0);
+  const budget = inputMediaBudget(request.features);
+  for (const media of initial) budget.charge(media);
   const files: InboundFile[] = [];
   const expiry = new Map(initial.map(media => [media.ref, Date.parse(media.expires_at ?? "")]));
   const now = options.now ?? Date.now;
@@ -163,8 +164,8 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
               seen.set(media.ref, identity);
               toolVideos++;
             }
-            if (bytes + media.byte_size! > maxInputMediaTotalBytes(request.features)) throw new ExternalRelayError("too_large", 413);
-            expiry.set(media.ref, Date.parse(media.expires_at!)); bytes += media.byte_size!;
+            budget.charge(item);
+            expiry.set(media.ref, Date.parse(media.expires_at!));
             const projection: MediaRequest = { request_id: request.request_id, lease_id: request.lease_id, features: request.features,
               input: { respond_to: "tool_result", conversation: [{ id: "tool_result", reply_to: null, media: [item] }], documents: [] } };
             outcomes.set(media.ref, null);

@@ -12,7 +12,7 @@ import { reserveDiskSpace } from "./diskBudget";
 import type { FileHandle } from "node:fs/promises";
 import type { PairedRelay } from "./store";
 
-import { hasLargeMedia, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, maxInputMediaTotalBytes, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type MediaRequest } from "./mediaInputValidation";
+import { hasLargeMedia, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_WITHHELD_DOCUMENTS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, inputMediaBudget, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type InputMedia, type MediaRequest } from "./mediaInputValidation";
 export { hasInboundMedia, validateMediaInput } from "./mediaInputValidation";
 const MiB = 1024 * 1024;
 // A 1 MiB claim can expand sevenfold through prompt '<' escaping and JSONL
@@ -229,6 +229,10 @@ export async function writeInboundAgentInput(files: readonly InboundFile[], prom
 }
 export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | "credential">, request: MediaRequest, runDir: string,
   options: { signal: AbortSignal; deadlineAt: number; authorize: () => void; seenMessageIds?: ReadonlySet<string>; now?: () => number; pdfValidation?: { workerEntry?: string; memoryLimitMb?: number }; skipRejected?: boolean;
+    /** False when the agent cannot open a local path (restricted and Cloud runs): a
+     * document it can receive neither as an image nor as extracted text is listed
+     * as `no_file_access` and never downloaded, and images past the native input
+     * limit are listed as `image_limit`. Default true. */ fileAccess?: boolean;
     /** Test seam for the large-media free-space check. */ freeBytes?: (directory: string) => Promise<number>;
     /** Test seam for a download's timer, given its budget in milliseconds. */ timer?: (ms: number) => AbortSignal;
     /** Test seam for the writer of a downloaded original. */ writeStream?: (handle: FileHandle, destination: string) => NodeJS.WritableStream;
@@ -248,14 +252,32 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
     // Videos keep the service's bare media type, so the response must match it.
     const video = isVideoMedia;
     const large = hasLargeMedia(request);
-    const totalLimit = maxInputMediaTotalBytes(request.features);
+    const transfer = inputMediaBudget(request.features);
     const mimeOf = (media: (typeof refs)[number]) => anyDocument && media.kind === "document" || video(media)
       ? media.mime_type!.split(";")[0]!.trim().toLowerCase() : media.mime_type!;
+    // The service serves an opaque document (a negotiated arbitrary type
+    // outside the validated allowlist) as application/octet-stream. Its bytes
+    // are never parsed, so either response type is accepted; the listed type
+    // stays the descriptor's.
+    const opaque = (media: (typeof refs)[number]) => anyDocument && media.kind === "document" && !video(media)
+      && !Object.hasOwn(extensions, mimeOf(media));
+    const extracted = new Set(request.input.documents.filter(document => document.media_ref && document.text.trim()
+      && (document.extraction === "complete" || document.extraction === "truncated")).map(document => document.media_ref!));
+    const unreadable = (media: (typeof refs)[number]) => options.fileAccess === false && media.kind === "document" && !video(media)
+      && !isInboundImage(mimeOf(media)) && !extracted.has(media.ref);
+    // A run without file access sees an image only as native input, and takes
+    // at most MAX_INPUT_MEDIA_REFS of them. History documents can admit more
+    // ready images than that; the ones after the first MAX_INPUT_MEDIA_REFS in
+    // admitted order (trigger, parent, newest history) are listed as
+    // image_limit and never downloaded.
+    const imageOf = (media: (typeof refs)[number]) => media.availability === "ready" && !video(media) && isInboundImage(mimeOf(media));
+    const nativeImages = new Set(refs.filter(imageOf).slice(0, MAX_INPUT_MEDIA_REFS).map(media => media.ref));
+    const overImageLimit = (media: (typeof refs)[number]) => options.fileAccess === false && imageOf(media) && !nativeImages.has(media.ref);
     const basenames = new Map(refs.filter(media => media.availability === "ready").map((media, index) => [media.ref,
       anyDocument && media.kind === "document" && media.filename ? boundedBasename(documentBasename(media.filename))
         : `${index}${Object.hasOwn(extensions, media.mime_type!) ? extensions[media.mime_type!] : video(media) ? videoExtensions[mimeOf(media)] ?? ".video" : ".bin"}`]));
     const reserved = new Set([...basenames.values()].map(filenameKey)), used = new Set<string>();
-    let directory: string | null = null, total = 0;
+    let directory: string | null = null;
     const dispose = async () => { if (directory) { const owned = directory; directory = null; await fs.promises.rm(owned, { recursive: true, force: true }); } };
     try {
       for (const media of refs) {
@@ -264,6 +286,8 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
           skipped.push({ ref: media.ref, reason: media.availability === "unsupported_type" ? "unsupported_media_type" : media.availability });
           continue;
         }
+        if (unreadable(media)) { skipped.push({ ref: media.ref, reason: "no_file_access" }); continue; }
+        if (overImageLimit(media)) { skipped.push({ ref: media.ref, reason: "image_limit" }); continue; }
         let filename: string | undefined;
         let signal: AbortSignal | undefined;
         let expiryTimer = false;
@@ -311,17 +335,18 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
                 const declared = response.headers["content-length"];
                 if (typeof declared !== "string" || !/^[1-9][0-9]*$/.test(declared)) fail("malformed", 400);
                 const length = Number(declared);
-                if (length > fileLimit || total + length > totalLimit) fail("too_large", 413);
+                if (length > fileLimit || length > transfer.available(media)) fail("too_large", 413);
                 if (length !== media.byte_size) fail("malformed", 400);
-                if (response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== mime || response.headers["content-encoding"]) fail("unsupported_media_type", 415);
+                const served = response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+                if (served !== mime && !(served === "application/octet-stream" && opaque(media)) || response.headers["content-encoding"]) fail("unsupported_media_type", 415);
                 const digest = createHash("sha256");
                 let size = 0; const content = Object.hasOwn(extensions, mime) ? contentGuard(mime) : undefined;
                 const guard = new Transform({ transform(chunk: Buffer, _encoding, done) {
                   try {
                     check(); downloadSignal.throwIfAborted();
                     if (Date.parse(media.expires_at!) <= now()) fail("media_unavailable", 422);
-                    size += chunk.length; total += chunk.length;
-                    if (size > fileLimit || total > totalLimit) fail("too_large", 413);
+                    size += chunk.length; transfer.charge(media, chunk.length);
+                    if (size > fileLimit) fail("too_large", 413);
                     if (size > length) fail("malformed", 400);
                     digest.update(chunk); content?.add(chunk); done(null, chunk);
                   } catch (error) { done(error as Error); }
@@ -393,6 +418,41 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
       return { files, prompt, dispose, skipped, videoFrames: videoDigests?.frames ?? [] };
     } catch (error) { await dispose(); throw error; }
   });
+}
+
+/** Names a document across the requests of one conversation. Refs are opaque and
+ * addressed under one lease; the message id and the file's facts are not. */
+const withheldDocumentKey = (messageId: string, media: InputMedia) => createHash("sha256")
+  .update(JSON.stringify([messageId, media.filename ?? null, media.mime_type ?? null, media.byte_size ?? null])).digest("hex").slice(0, 32);
+
+/** Applies this turn's media refusals to the request: refused originals stop
+ * being seed candidates and their extracted text is removed. `withheld` holds
+ * the documents earlier turns of the conversation refused after download. This
+ * turn does not fetch a seen message again, so their text stays out too; a
+ * document it did fetch is judged by that fetch alone. Returns the list for the
+ * conversation to keep, or null when it is unchanged. */
+export function applyMediaRefusals(request: MediaRequest, inbound: { files: readonly InboundFile[]; skipped: readonly { ref: string; reason: string }[] },
+  withheld: readonly string[] = []): string[] | null {
+  const refused = new Map(inbound.skipped.map(item => [item.ref, item.reason]));
+  const fetched = new Set([...inbound.files.map(file => file.ref), ...refused.keys()]);
+  const kept = new Set(withheld);
+  const documents = request.input.conversation.flatMap(message => (message.media ?? [])
+    .filter(media => media.kind === "document" && media.availability === "ready")
+    .map(media => ({ ref: media.ref, key: withheldDocumentKey(message.id, media) })));
+  for (const { ref, key } of documents) {
+    if (!fetched.has(ref)) { if (kept.has(key)) refused.set(ref, "withheld"); continue; }
+    // Not fetched and not refused: this run only had no way to open the file.
+    if (refused.get(ref) === "no_file_access") continue;
+    kept.delete(key);
+    if (refused.has(ref)) kept.add(key);
+  }
+  for (const message of request.input.conversation) for (const media of message.media ?? []) {
+    const reason = refused.get(media.ref);
+    if (reason) media.availability = reason === "too_large" || reason === "image_limit" ? "too_large" : "unsupported_type";
+  }
+  request.input.documents = request.input.documents.filter(document => !document.media_ref || !refused.has(document.media_ref));
+  const next = [...kept].slice(-MAX_WITHHELD_DOCUMENTS);
+  return JSON.stringify(next) === JSON.stringify(withheld) ? null : next;
 }
 
 /** Relay videos take this share of what is left of the request. */

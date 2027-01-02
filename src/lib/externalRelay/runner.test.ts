@@ -1535,6 +1535,26 @@ for (const explicitReply of [false, true])
   } finally { accessor.mockRestore(); await server.close(); fs.rmSync(filename, { force: true }); }
 });
 
+function ownerExecutionTimer(enabled: boolean) {
+  // Exercise an admitted turn. A short real timer can instead expire while
+  // attribution still holds the ledger and force asynchronous stop recording.
+  const hardCapMs = 37_123;
+  const timers = enabled ? spyOn(globalThis, "setTimeout") : undefined;
+  let expired = false;
+  return {
+    timeoutMs: enabled ? hardCapMs : 4000,
+    expireAfterAdmission() {
+      if (!timers || expired) return;
+      const timer = timers.mock.calls.findLast(([, delay]) => delay === hardCapMs);
+      if (!timer || typeof timer[0] !== "function") throw Error("missing execution timer");
+      expired = true;
+      timer[0]();
+    },
+    expired: () => expired,
+    restore: () => timers?.mockRestore(),
+  };
+}
+
 for (const scenario of ["answer", "owner_tools", "lease_lost", "hard_cap", "invalid_request"] as const)
   test(`owner tier runner: ${scenario}`, async () => {
     const { contextRequest } = await import("./request.fixture");
@@ -1558,22 +1578,25 @@ for (const scenario of ["answer", "owner_tools", "lease_lost", "hard_cap", "inva
     const request = { ...contextRequest, liveness: { ...contextRequest.liveness, heartbeat_interval_s: 2 }, request_id: id, chat: { key: "owner-group" }, owner_delivery: { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: null },
       input: { ...contextRequest.input, ...(scenario === "owner_tools" ? { tools: ownerRequest().input.tools } : {}), requester: { ...contextRequest.input.requester, is_owner: scenario === "invalid_request" ? "true" : true } } };
     const conversationsBefore = readConversations();
+    const cap = ownerExecutionTimer(scenario === "hard_cap");
     try {
       setRelaySwitch("chain_conversations", true);
       if (scenario === "owner_tools") setRelaySwitch("relay:owner_tools:enabled", true);
       const completion = await runClaimedRequest(paired, request, undefined, {
-        command: "/missing-owner-must-never-run-cli", timeoutMs: scenario === "hard_cap" ? 50 : 4000,
+        command: "/missing-owner-must-never-run-cli", timeoutMs: cap.timeoutMs,
         ownerPorts: {
           launch: async body => { bodies.push(body); return { status: 202, body: { conversationId: "conversation_owner_runner" } }; },
           observe: async () => {
             expect(readRunLedger().runs[0]).toMatchObject({ conversationId: "conversation_owner_runner", childPid: null,
               ownerTurn: { request: { text: contextRequest.input.conversation[0]!.text, requestText: null } } });
+            cap.expireAfterAdmission();
             if (!beats.length || scenario === "lease_lost" || scenario === "hard_cap") return { state: "running" };
             return { state: "ended", finalText: relayReply("Owner reply") };
           },
           stop: async (_id, action) => { stops.push(action); }, pollMs: 5,
         },
       });
+      expect(cap.expired()).toBe(scenario === "hard_cap");
       expect(readConversations()).toEqual(conversationsBefore);
       expect(readRunLedger().runs).toEqual([]);
       if (scenario === "invalid_request") { expect(completion).toMatchObject({ outcome: "declined", reason: "invalid_request" }); expect(bodies).toEqual([]); }
@@ -1593,7 +1616,7 @@ for (const scenario of ["answer", "owner_tools", "lease_lost", "hard_cap", "inva
         }
         if (scenario === "hard_cap") { expect(completion).toMatchObject({ outcome: "answered", answer: { text: "Please try again." } }); expect(stops).toEqual(["interrupt"]); }
       }
-    } finally { fs.rmSync(switchFile, { force: true }); await server.close(); }
+    } finally { cap.restore(); fs.rmSync(switchFile, { force: true }); await server.close(); }
   });
 
 test("owner tier run keeps an enrolment code in chat history out of its run ledger and answer record, and recovery replays", async () => {
@@ -1758,8 +1781,12 @@ for (const trigger of ["hard_cap", "lease_lost"] as const) test(`owner ${trigger
   let firstStop: { mode: string; cutoff: string | undefined; leaseLost: boolean } | undefined;
   let reached!: () => void;
   const refused = new Promise<void>(r => { reached = r; });
+  const cap = ownerExecutionTimer(trigger === "hard_cap");
   const ports = { launch: async () => ({ status: 202, body: { conversationId: `conversation_stop_${trigger}`, initialMessage: "delivered" } }),
-    observe: async () => ({ state: "running" as const }), stopRetryMs: 1, pollMs: 1,
+    observe: async () => {
+      cap.expireAfterAdmission();
+      return { state: "running" as const };
+    }, stopRetryMs: 1, pollMs: 1,
     stop: async (_conversationId: string, mode: "interrupt" | "kill") => {
       if (++stops === 1) {
         const turn = readRunLedger().runs.find(row => row.requestId === requestId)?.ownerTurn;
@@ -1772,10 +1799,11 @@ for (const trigger of ["hard_cap", "lease_lost"] as const) test(`owner ${trigger
   let done: ReturnType<typeof runClaimedRequest> | undefined;
   try {
     done = runClaimedRequest(paired, { ...contextRequest, request_id: requestId, owner_delivery: { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: null }, liveness: { ...contextRequest.liveness, heartbeat_interval_s: 2 },
-      input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { timeoutMs: trigger === "lease_lost" ? 4000 : 20, ownerPorts: ports });
+      input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { timeoutMs: cap.timeoutMs, ownerPorts: ports });
     void done.then(() => { finished = true; });
     await refused;
     await new Promise<void>(r => setImmediate(r));
+    expect(cap.expired()).toBe(trigger === "hard_cap");
     expect(finished).toBe(false); expect(working).toBe(true);
     expect(firstStop).toEqual({ mode: "interrupt", cutoff: "interrupt", leaseLost: trigger === "lease_lost" });
     expect(readRunLedger().runs.find(row => row.requestId === requestId)).toMatchObject({
@@ -1796,7 +1824,7 @@ for (const trigger of ["hard_cap", "lease_lost"] as const) test(`owner ${trigger
         state: "finished", outcome: "lease_lost", delivery: null, finishedAt: expect.any(String) });
     } else expect(completion).toMatchObject({ outcome: "answered" });
     expect(stops).toBeGreaterThan(3); expect(working).toBe(false); expect(readRunLedger().runs).toEqual([]);
-  } finally { recover = true; await done; await service.close(); }
+  } finally { cap.restore(); recover = true; await done; await service.close(); }
 });
 
 for (const failure of ["observation", "turn-error", "observe-exception", "launch-exception", "launch-refusal", "invalid-launch"] as const)
@@ -2172,7 +2200,9 @@ for (const worker of [false, true]) test(`owner ${seam} failure keeps its runtim
     }
     const record = readAnswerRecord(paired.id, "target_1", requestId);
     expect(record).toMatchObject({ diagnostic: { source: "observation", message: expect.stringContaining(reason) } });
-    const text = seam === "continuation-receipt" ? "The agent session could not start." : "Your request could not be completed. Please try again.";
+    const text = seam === "continuation-receipt"
+      ? "This request was not carried out: the agent session did not start. Send it again. Your next message starts a new conversation."
+      : "Your request could not be completed. Please try again.";
     const expected = { outcome: "answered", answer: { action: "reply", text, reply_to: request.input.respond_to } };
     expect(completion).toMatchObject(expected);
     expect(completions).toHaveLength(1);
@@ -3165,7 +3195,9 @@ for (const refusal of ["history", "account", "accepted-failure"] as const) test(
     const result = await runClaimedRequest(paired, next, undefined, { ownerPorts: ports });
     expect(result?.outcome).toBe("answered");
     if (refusal !== "accepted-failure") {
-      expect(result).toMatchObject({ answer: { text: expect.stringContaining(refusal === "history" ? "history" : "account") } });
+      expect(result).toMatchObject({ answer: { text: refusal === "history"
+        ? "This request was not carried out: this conversation's history is no longer available. Send it again. Your next message starts a new conversation."
+        : "This request was not carried out: the account of the agent running this conversation is signed out or turned off. Send it again. Your next message starts a new conversation." } });
       expect(readAnswerRecord(paired.id, "target_1", next.request_id)).toMatchObject({ outcome: "failure_notice",
         diagnostic: { source: "launch", deliveryFailure: true } });
     }
@@ -3643,6 +3675,8 @@ test("inbound lease loss stops the runner without completion or agent launch", a
   request.features!.push("requester_context", "relay_media_in");
   request.input.conversation[0]!.media = [{ ref: "lost_media", kind: "document", availability: "ready", mime_type: "text/plain", byte_size: 5,
     filename: "input.txt", expires_at: "2099-01-01T00:00:00Z" }];
+  // A restricted run downloads a text original only when it also has its extraction.
+  request.input.documents = [{ title: "input.txt", text: "Extracted", message_id: "m1", media_ref: "lost_media", extraction: "complete" }];
   const completions: unknown[] = [];
   const server = await startTestRelay(req => {
     if (req.url?.endsWith("/media/lost_media")) return { status: 409, body: { error: { code: "lease_lost", message: "gone" } } };
@@ -3668,6 +3702,8 @@ test("lease loss during an active inbound stream stops consumption before agent 
   request.liveness.heartbeat_interval_s = 2;
   request.input.conversation[0]!.media = [{ ref: "stream_media", kind: "document", availability: "ready", mime_type: "text/plain", byte_size: 20 * 1024 * 1024,
     filename: "input.txt", expires_at: "2099-01-01T00:00:00Z" }];
+  // A restricted run downloads a text original only when it also has its extraction.
+  request.input.documents = [{ title: "input.txt", text: "Extracted", message_id: "m1", media_ref: "stream_media", extraction: "complete" }];
   let partialWritten!: () => void, lostLease!: () => void;
   const partial = new Promise<void>(resolve => { partialWritten = resolve; });
   const heartbeatLost = new Promise<void>(resolve => { lostLease = resolve; });
@@ -3751,7 +3787,9 @@ test.each([["codex", 1], ["claude", 1], ["codex", 10], ["claude", 10]] as const)
     expect(downloads).toBe(count); expect(fs.existsSync(fs.readFileSync(marker, "utf8"))).toBe(false);
   } finally { await server.close(); }
 });
-test.each([["codex", false], ["claude", false], ["codex", true], ["claude", true]] as const)("any-document originals reach the %s agent and are removed at run end (agent failure=%s)", async (engine, failAgent) => {
+// A restricted agent has no file tools, so an opaque original it cannot open is
+// listed as no_file_access and never downloaded. Local owner runs download it.
+test.each([["codex", false], ["claude", false], ["codex", true], ["claude", true]] as const)("any-document items reach a restricted %s agent as unreadable without a download (agent failure=%s)", async (engine, failAgent) => {
   const { richRequest } = await import("./rich.fixture");
   const { RELAY_MEDIA_ANY_DOCUMENT } = await import("./mediaInputValidation");
   const bytes = Buffer.from([80, 75, 0, 255]);
@@ -3777,6 +3815,7 @@ test.each([["codex", false], ["claude", false], ["codex", true], ["claude", true
     const media=JSON.parse(prompt.split('<inbound_media>')[1].split('</inbound_media>')[0]);
     if(a.includes('--image')||(a.includes('--input-format')&&a[a.indexOf('--input-format')+1]==='stream-json'))process.exit(2);
     for(const file of media){
+      if(!file.local_path){if(file.readable!==false||file.reason!=='no_file_access')process.exit(5);continue;}
       if(basename(file.local_path)!==file.filename||file.byte_size!==4)process.exit(3);
       if(Buffer.from(await Bun.file(file.local_path).arrayBuffer()).toString('hex')!=='504b00ff')process.exit(4);
     }
@@ -3791,10 +3830,10 @@ test.each([["codex", false], ["claude", false], ["codex", true], ["claude", true
   try {
     const result = await runClaimedRequest(paired, request, undefined, { command: fake });
     expect(result).toMatchObject(failAgent ? { outcome: "failed" } : { outcome: "answered", answer: { text: "Documents received" } });
-    expect(downloads).toBe(2);
-    const media = JSON.parse(fs.readFileSync(marker, "utf8")) as { local_path: string; filename: string; mime_type: string }[];
+    expect(downloads).toBe(0);
+    const media = JSON.parse(fs.readFileSync(marker, "utf8")) as { local_path?: string; filename: string; mime_type: string; readable?: boolean; reason?: string }[];
     expect(media.map(item => ({ filename: item.filename, mime_type: item.mime_type }))).toEqual(items.map(({ filename, mime_type }) => ({ filename, mime_type })));
-    for (const item of media) { expect(fs.existsSync(item.local_path)).toBe(false); expect(fs.existsSync(path.dirname(item.local_path))).toBe(false); }
+    for (const item of media) { expect(item).toMatchObject({ readable: false, reason: "no_file_access" }); expect(item).not.toHaveProperty("local_path"); }
   } finally { await server.close(); }
 });
 test.each(["mention", "photo"])("v2 %s contract refusal remains decisive without a changed completion", async kind => {
@@ -4168,13 +4207,15 @@ test.each([...unreadableMediaCases])(`unreadable reply media preserves the text 
         observe: async () => ({ state: "ended", finalText: relayReply("Two short posts") }), stop: async () => {}, pollMs: 1 } });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Two short posts" } });
     expect(completions).toHaveLength(1);
-    expect(downloads).toBe((mode.includes("gif") || mode.includes("animation") || ["oversize", "unavailable"].includes(mode)) ? 0 : 1);
+    // A restricted run cannot open a path, so an unextracted text document is not downloaded.
+    const noFileAccess = !owner && (mode === "executable" || mode === "archive");
+    expect(downloads).toBe((noFileAccess || mode.includes("gif") || mode.includes("animation") || ["oversize", "unavailable"].includes(mode)) ? 0 : 1);
     if (owner) expect(launches).toBe(1);
     const prompt = fs.readFileSync(marker, "utf8");
     expect(prompt).not.toContain("UNREADABLE_EXTRACTION_CANARY");
     const media = JSON.parse(prompt.split("<inbound_media>\n")[1]!.split("\n</inbound_media>")[0]!);
     expect(media).toHaveLength(1);
-    expect(media[0]).toMatchObject({ ref: "unreadable", readable: false, reason: mode === "oversize" ? "too_large" : "unsupported_media_type" });
+    expect(media[0]).toMatchObject({ ref: "unreadable", readable: false, reason: mode === "oversize" ? "too_large" : noFileAccess ? "no_file_access" : "unsupported_media_type" });
     expect(media[0]).not.toHaveProperty("local_path");
     expect(readAnswerRecord(paired.id, paired.targets[0]!.id, request.request_id)).toMatchObject({ outcome: "answered" });
   } finally { await server.close(); }
@@ -4203,8 +4244,10 @@ test.each(["declared", "mismatch", "oversize", "unavailable", "marker", "documen
     const result = await runClaimedRequest(paired, request, undefined, { command: fake, ownerPorts: {
       launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_media_only" } }; },
       observe: async () => ({ state: "ended", finalText: "Unexpected text answer" }), stop: async () => {}, pollMs: 1 } });
-    const reason = mode.includes("oversize") ? "media too large" : "unsupported media type";
-    const expected = mode.startsWith("short_") ? mode.includes("oversize") ? "Media too large." : "Unsupported media."
+    // A restricted run cannot open a ready text document, so it is never downloaded.
+    const noFileAccess = !owner && ["mismatch", "marker", "document_marker", "short_type"].includes(mode);
+    const reason = mode.includes("oversize") ? "media too large" : noFileAccess ? "document type not readable here" : "unsupported media type";
+    const expected = mode.startsWith("short_") ? mode.includes("oversize") ? "Media too large." : noFileAccess ? "Unreadable document." : "Unsupported media."
       : `Media could not be read: ${reason}. Send a JPEG/PNG image or a text request.`;
     expect(result).toMatchObject({ outcome: "answered", answer: { text: expected } });
     expect(expected.length).toBeLessThanOrEqual(request.answer.max_chars);

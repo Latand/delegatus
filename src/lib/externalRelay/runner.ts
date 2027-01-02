@@ -11,7 +11,7 @@ import { OwnerAnswerWithheld, scrubOwnerAnswerText, scrubOwnerReply } from "./ow
 import { cloudOwnerDirectory, CloudOwnerDirectoryError } from "./ownerRun";
 import { privateOwnerQuotaRequest } from "./ownerQuota";
 import { createOwnerRunDirectory, resolveOwnerRunDirectory } from "./runDirectory";
-import { hasInboundMedia, prepareInboundMedia, writeInboundAgentInput } from "./mediaInput";
+import { applyMediaRefusals, hasInboundMedia, prepareInboundMedia, writeInboundAgentInput } from "./mediaInput";
 import { createToolResultMedia } from "./toolResultMedia";
 import { isInboundImage, MAX_INPUT_MEDIA_REFS, RELAY_HISTORY_MEDIA, validateMediaInput } from "./mediaInputValidation";
 import { validateAnswerComposition } from "./composition";
@@ -56,6 +56,7 @@ import {
 import type { HeadlessReviewRuntime } from "@/lib/agent/headless";
 import { ExternalRelayError } from "./client";
 import { completeRelayRequest } from "./relayCompletion";
+import { releaseBusyDetail, UPDATE_BUSY_DETAIL } from "./busyDetail";
 import { authoredRelayServiceStatus, relayServiceLanguage, relayServiceNoticeWithheld } from "./serviceStatus";
 import { InlineRelayLeaseTransport, RelayLeaseTransport } from "./relayLeaseTransport";
 import { endRequesterLease, openRequesterLease, requesterLeaseActive, type RequesterLease } from "./requesterLease";
@@ -190,10 +191,16 @@ function retainOwnerReplyChain(request: ExternalRelayRequest, ownerMessageId: st
 export function runningCount(relayId: string, targetId: string): number {
   return active.get(countKey(relayId, targetId)) ?? 0;
 }
+/** Slots stay truthful during an update drain. The relay service holds a
+    request while every poll lists its target with `free: 0` and then falls
+    back at its own deadline without a word from this install; on 2026-12-14
+    that silenced every request of a release succession. A request claimed
+    during a drain enters the runner's drain hold instead: it runs once the
+    drain ends inside its window, or is declined `busy` with
+    `UPDATE_BUSY_DETAIL` at its bound or when this Viewer stops. */
 export function advertisedSlots(
   relay: PairedRelay,
 ): { target_id: string; free: number }[] {
-  const drainHeld = !!activeDrain();
   const held = readRunLedger().runs;
   return relay.targets
     .filter((target) => target.enabled && target.engine && target.model)
@@ -201,9 +208,9 @@ export function advertisedSlots(
       const running = runningCount(relay.id, target.id);
       const retained = held.filter(run => run.relayId === relay.id && run.targetId === target.id && runHoldsCapacity(run)).length;
       const waiting = capacityWaiters(relay.id, target.id);
-      const free = drainHeld ? 0 : Math.max(0, target.concurrency - Math.max(running, retained) - waiting);
+      const free = Math.max(0, target.concurrency - Math.max(running, retained) - waiting);
       if (free === 0) console.info("External relay target capacity", {
-        target: target.id, free, concurrency: target.concurrency, running, retained, waiting, reason: drainHeld ? "drain" : "full",
+        target: target.id, free, concurrency: target.concurrency, running, retained, waiting, reason: "full",
       });
       return { target_id: target.id, free };
     });
@@ -217,6 +224,11 @@ function free(relay: PairedRelay, target: RelayTargetSettings) {
   const key = countKey(relay.id, target.id);
   active.set(key, Math.max(0, (active.get(key) ?? 1) - 1));
 }
+export { UPDATE_BUSY_DETAIL } from "./busyDetail";
+const holdBusyDetail = (cause: RelayHoldCause | null): string | null =>
+  cause === "drain" ? UPDATE_BUSY_DETAIL : releasingRelayHolds() ? releaseBusyDetail(!!activeDrain()) : cause === "chat" ? "chat busy" : null;
+/** Paths that decline at once instead of holding still name a drain they met. */
+const drainBusyDetail = (): string | null => activeDrain() ? UPDATE_BUSY_DETAIL : null;
 const declined = (
   lease_id: string,
   reason: string,
@@ -1018,7 +1030,7 @@ export async function runClaimedRequest(
       // A fixed reply uses the acknowledged lease, without creating a profile,
       // recorder, agent or service-tool grant.
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && Date.now() < deadline.at;
-      if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+      if (!leaseHeld()) return await finish(declined(leaseId, "busy", null, drainBusyDetail()));
       const reply = await codeMatch(leaseHeld).catch(() => null);
       if (!reply || !leaseHeld()) return await finish(declined(leaseId, "busy"));
       return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
@@ -1030,7 +1042,7 @@ export async function runClaimedRequest(
     const prototype = await ownerPrototype();
     if (guestFormMessage && !recovery && !prototype && await routeForm(guestFormMessage)) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
-      if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+      if (!leaseHeld()) return await finish(declined(leaseId, "busy", null, drainBusyDetail()));
       return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
         answer: { action: "reply", text: "Відповіді на форми приймаються лише в приватному чаті з ботом. Відкрийте форму там або в Delegatus.",
           reply_to: guestFormMessage.messageId, ...(caps?.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } });
@@ -1050,16 +1062,16 @@ export async function runClaimedRequest(
       if (recoverLegatus && !legatus) return await finish(failed(leaseId, "cancelled"));
       if (legatus) {
         answerRoute = "owner-legatus";
-        if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+        if (!leaseHeld()) return await finish(declined(leaseId, "busy", null, drainBusyDetail()));
         return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
           answer: legatus.answer }, legatus.authorized, legatus.receiptOperationId);
       }
     }
     if (!prototype && dmTrigger) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
-      if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+      if (!leaseHeld()) return await finish(declined(leaseId, "busy", null, drainBusyDetail()));
       const answer = await answerDmTask(relay, request, dmTrigger, caps!, deadline.at, leaseHeld);
-      if (!answer || !leaseHeld()) return await finish(declined(leaseId, "busy"));
+      if (!answer || !leaseHeld()) return await finish(declined(leaseId, "busy", null, drainBusyDetail()));
       return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt, answer });
     }
     // The owner's reply to «which project?» hands the earlier request over
@@ -1069,7 +1081,7 @@ export async function runClaimedRequest(
       const answer = leaseHeld() ? await answerProjectFollowUp(relay, request, caps!, leaseHeld) : null;
       if (answer) {
         answerRoute = "owner-project";
-        if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+        if (!leaseHeld()) return await finish(declined(leaseId, "busy", null, drainBusyDetail()));
         return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt, answer });
       }
     }
@@ -1248,7 +1260,7 @@ export async function runClaimedRequest(
       while (!leaseUnavailable) {
         if (!requesterLeaseAllowsAdmission()) { loseLease(); return false; }
         if (Date.now() >= admissionCutoff()) {
-          admissionDecline = declined(leaseId, "busy", null, lastCause === "chat" ? "chat busy" : null);
+          admissionDecline = declined(leaseId, "busy", null, holdBusyDetail(lastCause));
           return false;
         }
         let resolved: RelayConversation | null = null;
@@ -1268,7 +1280,7 @@ export async function runClaimedRequest(
         }
         cause ??= resolved?.state === "running" ? "chat" :
           olderCapacityWaiter(relay.id, target.id, requestId, deadline) ? "capacity" : null;
-        if (releaseRequested || releasingRelayHolds()) { admissionDecline = declined(leaseId, "busy", null, cause === "chat" ? "chat busy" : null); releaseRequested = true; return false; }
+        if (releaseRequested || releasingRelayHolds()) { admissionDecline = declined(leaseId, "busy", null, holdBusyDetail(cause)); releaseRequested = true; return false; }
         if (!cause) {
           try {
             const admission = await reserveRunAsync(record, target.concurrency, admissionCutoff(), !!recovery);
@@ -1284,7 +1296,7 @@ export async function runClaimedRequest(
               }
               if (Date.now() >= admissionCutoff()) {
                 await releaseAdmission();
-                admissionDecline = declined(leaseId, "busy", null, lastCause === "chat" ? "chat busy" : null);
+                admissionDecline = declined(leaseId, "busy", null, holdBusyDetail(lastCause));
                 return false;
               }
             }
@@ -1297,7 +1309,7 @@ export async function runClaimedRequest(
         if (leaseUnavailable) return false;
         if (releaseRequested || releasingRelayHolds()) {
           releaseRequested = true;
-          admissionDecline = declined(leaseId, "busy", null, cause === "chat" ? "chat busy" : null);
+          admissionDecline = declined(leaseId, "busy", null, holdBusyDetail(cause));
           return false;
         }
         if (!cause) {
@@ -1314,7 +1326,7 @@ export async function runClaimedRequest(
         enterRelayHold({ requestId, relayId: relay.id, targetId: target.id, cause, deadline,
           release: () => { releaseRequested = true; wakeHold?.(); return released; } });
         steps?.observe({ queued: true });
-        if (Date.now() >= admissionCutoff()) { admissionDecline = declined(leaseId, "busy", null, cause === "chat" ? "chat busy" : null); return false; }
+        if (Date.now() >= admissionCutoff()) { admissionDecline = declined(leaseId, "busy", null, holdBusyDetail(cause)); return false; }
         await new Promise<void>(resolve => {
           const timer = setTimeout(() => { wakeHold = null; resolve(); }, Math.min(1000, admissionCutoff() - Date.now()));
           timer.unref();
@@ -1481,31 +1493,35 @@ export async function runClaimedRequest(
       if (rounds === 1 && hasInboundMedia(request)) {
         if (!await lease.ack()) return null;
         await inbound?.dispose();
+        // Only a local owner run opens a local path; a restricted or Cloud run
+        // receives images and extracted text, and is told which documents it cannot read.
         inbound = await prepareInboundMedia(relay, request, runDir, { signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at), skipRejected: true,
           // An owner Codex session reads a video by its path (Video Understanding or its own digest).
           ...(owner && target.engine === "codex" ? {} : { videoDigest: {} }),
+          fileAccess: !!owner && !usingCloud,
           ...(conversation && request.delivery !== "guest" ? { seenMessageIds: new Set(conversation.seen) } : {}),
           authorize: () => { if (leaseUnavailable || releaseRequested || owner && !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new ExternalRelayError("lease_lost", 409); } });
         callAbort.signal.throwIfAborted();
         if (toolMedia) toolMedia.replaceInbound(inbound);
         // Rejected originals must not remain seed candidates or contribute a
         // stale extraction to the text answer.
-        const refused = new Map(inbound.skipped.map(item => [item.ref, item.reason]));
-        for (const message of request.input.conversation) for (const media of message.media ?? []) {
-          const reason = refused.get(media.ref);
-          if (reason) media.availability = reason === "too_large" ? "too_large" : "unsupported_type";
+        const withheldDocuments = applyMediaRefusals(request, inbound, conversation?.withheldDocuments);
+        if (conversation && withheldDocuments) {
+          // Saved before the turn can mark the message seen, so a restart cannot
+          // leave the message seen and its refusal forgotten.
+          conversation.withheldDocuments = withheldDocuments;
+          await releaseConversationAsync(conversation.id, { state: "running", runningRequestId: requestId, withheldDocuments }, ownerRelayStoreDeadline(), requestId);
         }
-        request.input.documents = request.input.documents.filter(document => !document.media_ref || !refused.has(document.media_ref));
         const trigger = request.input.conversation.find(message => message.id === request.input.respond_to);
         const triggerContext = trigger ? promptConversationMessage(trigger) : undefined;
         const triggerText = (triggerContext?.text ?? "").trim().replace(/^\[(?:Media attached; description unavailable|Document attached; filename=[^\r\n]+; mime_type=[^\r\n]+; byte_size=\d+)\]\s*$/gm, "").trim();
         if (inbound.skipped.length && !inbound.files.length && !request.input.request_text?.trim()
           && !triggerText && !triggerContext?.media_description?.trim() && !trigger?.quote?.text.trim() && !trigger?.external_reply_context?.trim()) {
           const labels: Record<string, string> = { unsupported_media_type: "unsupported media type", too_large: "media too large",
-            protected: "protected media", missing: "media unavailable", media_unavailable: "media unavailable" };
+            protected: "protected media", missing: "media unavailable", media_unavailable: "media unavailable", no_file_access: "document type not readable here" };
           const reasons = [...new Set(inbound.skipped.map(item => labels[item.reason] ?? "media unavailable"))];
           const text = `Media could not be read: ${reasons.join(", ")}. Send a JPEG/PNG image or a text request.`;
-          const brief = reasons[0]!.replace("unsupported media type", "unsupported media");
+          const brief = reasons[0]!.replace("unsupported media type", "unsupported media").replace("document type not readable here", "unreadable document");
           const notice = text.length <= request.answer.max_chars ? text : `${brief[0]!.toUpperCase()}${brief.slice(1)}.`;
           return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - started,
             answer: { action: "reply", text: notice.slice(0, request.answer.max_chars), reply_to: request.input.respond_to, format: "plain" } });
@@ -1565,8 +1581,12 @@ export async function runClaimedRequest(
         if (owner && !cloud && !requesterTier) executionDeadline = Date.now() + target.hardCapMinutes * 60_000;
         const inboundRefs = new Set(inbound?.files.map(file => file.ref));
         const mediaMessageIds = request.input.conversation.filter(message => message.media?.some(media => inboundRefs.has(media.ref))).map(message => message.id);
+        // A downloaded document original is read from its local path in a local
+        // owner run, so its marker needs no get_media instruction there.
+        const documentRefs = new Set(inbound?.files.filter(file => file.kind === "document").map(file => file.ref));
+        const readableDocumentMessageIds = request.input.conversation.filter(message => message.media?.some(media => documentRefs.has(media.ref))).map(message => message.id);
         // The Cloud JSON tool loop cannot look up a catalogue through local MCP.
-        const ownerAdditions = { clock, mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, inlineOnly: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
+        const ownerAdditions = { clock, mediaMessageIds, ...(usingCloud ? {} : { readableDocumentMessageIds }), handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, inlineOnly: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
           ...(usingCloud ? [rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : "", frame] : []),
         ].filter(Boolean).join("\n") };
         // Prepare only the mode that will be sent. Cloud has no native cursor.
@@ -1622,7 +1642,7 @@ export async function runClaimedRequest(
           // A confirmed Cloud refusal may fall back to a native conversation;
           // recompute from unchanged inputs for that actual delivery mode.
           if (owner && cloudFailed) {
-            const fallbackAdditions = { clock, mediaMessageIds, handoffOnly, mandatory: [inbound?.prompt, ownerFileInstructions,
+            const fallbackAdditions = { clock, mediaMessageIds, readableDocumentMessageIds, handoffOnly, mandatory: [inbound?.prompt, ownerFileInstructions,
               rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : ""].filter(Boolean).join("\n") };
             preparedOwner = conversation?.conversationId
               ? ownerContinuationPrompt(request, owner, ownerTarget.hardCapMinutes, conversation, fallbackAdditions)

@@ -520,7 +520,7 @@ test.each([
     process.on("SIGTERM", () => {
       if (${ending === "agent drain"}) {
         process.send({ kind: "delegatus-launcher-stopping-agents" });
-        setTimeout(() => process.exit(0), 1000);
+        setTimeout(() => process.exit(0), 3000);
       }
     });
     writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
@@ -530,14 +530,17 @@ test.each([
   const pointer = pointerFile(fixture); mkdirSync(path.dirname(pointer), { recursive: true });
   writeFileSync(pointer, JSON.stringify({ ...replacement, checkoutHead: fixture.first }));
   const budgets = path.join(fixture.checkout, "bin/launcher-deadline.mjs");
-  writeFileSync(budgets, readFileSync(budgets, "utf8")
+  // An ordinary stop is killed within a second here, an announced agent drain keeps
+  // its full stop budget, so a replacement draining for 3 s tells them apart.
+  const shortened = readFileSync(budgets, "utf8")
     .replace(/TERMINAL_BOOTSTRAP_TIMEOUT_MS = [^;]+;/, `TERMINAL_BOOTSTRAP_TIMEOUT_MS = ${HANDOFF_BUDGET_MS};`)
-    .replace("STOP_TIMEOUT_MS = 10_000", "STOP_TIMEOUT_MS = 500"));
+    .replace("const STOP_TIMEOUT_MS = 10_000", "const STOP_TIMEOUT_MS = 500");
+  expect(shortened).toContain("const STOP_TIMEOUT_MS = 500");
+  writeFileSync(budgets, shortened);
   const entry = path.join(fixture.checkout, "bin/cli.mjs"), source = readFileSync(entry, "utf8");
   const seam = "const settled = () => {\n      startupSettled = true;";
   expect(source).toContain(seam);
-  writeFileSync(entry, source.replace(seam, `${seam}\n      writeFileSync(${JSON.stringify(settledFile)}, "settled");`)
-    .replace("FORWARDED_STOP_TIMEOUT_MS = 60_000", "FORWARDED_STOP_TIMEOUT_MS = 2_000"));
+  writeFileSync(entry, source.replace(seam, `${seam}\n      writeFileSync(${JSON.stringify(settledFile)}, "settled");`));
   const parent = spawn(process.execPath, ["--bun", entry, "--no-open"], { cwd: fixture.checkout, env: fixture.env, stdio: "ignore" });
   children.add(parent);
   const exited = new Promise<number | null>(resolve => parent.once("exit", code => resolve(code)));
