@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
-import { initializeStateCollections } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
 import { startComposerPayloadRuntime, type ComposerPayloadRuntime } from "@/lib/runtime/fixtures/composerPayloadRuntime";
 import { UnixRuntimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
 import { deliverHeldStructuredMessage, enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
@@ -11,7 +11,7 @@ import { lookupOriginalSend, resolveSendReceipt } from "@/lib/runtime/sendSettle
 import { deliverConversationMessage } from "@/lib/delivery";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorRevocations, readOrchestratorSeatFile, readOrchestratorSeatFileOrNull } from "./seats";
 import { writeStoredSeatRecord } from "./seatStoreFixture";
-import { currentSeat, reconcileSeatChannel, seatChannelRecord, seatDeliveryDisposition, seatRecipientVerdictAsync, withdrawRuntimeWake, SEND_SEAT_REVOKED_REASON, type SeatChannelPorts } from "./seatChannel";
+import { currentSeat, reconcileSeatChannel, seatChannelRecord, seatDeliveryDisposition, seatRecipientVerdictAsync, withdrawRuntimeWake, SEND_SEAT_REVOKED_REASON, type SeatChannelPorts, type SeatChannelRecord } from "./seatChannel";
 import { boardReportMessageId } from "./boardReportRun";
 import { deputyNoteKey } from "./deputySweep";
 import { bridgeDirectiveId } from "@/lib/bridge/directive";
@@ -28,6 +28,7 @@ import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { waitFor } from "@/lib/runtime/startupRecipient.fixture";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { onSeatChannelChange } from "./seatChannelSignal";
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 
 const environment = { ...process.env };
 afterEach(() => {
@@ -778,6 +779,52 @@ test("a deferred first reconciliation pass retries before one successor admissio
   expect(runtime.successor!.delivered[0]!.text).toEndWith("\nDeliver only to the successor");
 }, { sourceInitiallyUnavailable: true, pauseDeliveryQueue: true }));
 
+test("a row that stays too late is written once, and a peer's change to it is never skipped over", async () => {
+  const root = fs.mkdtempSync(path.join(process.env.TMPDIR!, "seat-channel-stuck-"));
+  process.env.LLV_STATE_DIR = root;
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    const conversation = registry.ensureConversation("codex", path.join(root, "former.jsonl"), null);
+    const revocation = { project: "channel-project", conversationId: conversation.id, seatEpoch: 1, revokedAt: AT };
+    const record: SeatChannelRecord = { fromConversationId: conversation.id, fromOperationId: "stuck-send", revokedSeatEpoch: 1,
+      project: revocation.project, class: "epoch", outcome: "unknown", at: AT, revokedAt: AT,
+      payload: { text: "still being applied" }, clientMessageId: "stuck-key", revision: 1 };
+    const seed = { collection: "seat-channel", schemaVersion: 1, migrationId: "seat-channel-v1",
+      key: (row: SeatChannelRecord) => row.fromOperationId, controllerActive: () => true, loadRecords: () => [record] };
+    initializeStateCollections(path.join(root, "state.sqlite"), [seed]);
+    const peer = new SqliteStateCollection<SeatChannelRecord>(path.join(root, "state.sqlite"), { ...seed, busyMessage: "busy",
+      decode: value => value as SeatChannelRecord, clone: structuredClone });
+    let status = "applying";
+    let onStatus = () => {};
+    const ports: SeatChannelPorts = { registry, ownsTraffic: () => true, now: () => Date.parse(AT),
+      enqueue: async () => { throw Error("nothing to redirect"); }, client: { operationStatus: async (operationId: string) => {
+        onStatus();
+        return { operationId, receipt: { status, conversationId: conversation.id } };
+      } } as unknown as RuntimeHostClient };
+    expect(await reconcileSeatChannel(revocation, ports)).toBe(false);
+    expect(seatChannelRecord("stuck-send")).toMatchObject({ outcome: "too-late", payload: record.payload });
+    const settled = peer.revision(), held = seatChannelRecord("stuck-send")!;
+    for (let pass = 0; pass < 5; pass++) expect(await reconcileSeatChannel(revocation, ports)).toBe(false);
+    expect(peer.revision()).toBe(settled);
+    expect(seatChannelRecord("stuck-send")).toEqual(held);
+
+    // A peer writes between this pass's two saves; its row is the one that stays.
+    let reads = 0;
+    const theirs = { ...held, toConversationId: "conversation_successor", revision: held.revision! + 1 };
+    onStatus = () => { if (++reads === 2) peer.patchSync(() => ({ records: [theirs] })); };
+    expect(await reconcileSeatChannel(revocation, ports)).toBe(false);
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(seatChannelRecord("stuck-send")).toEqual(theirs);
+
+    // The journal moves: that is a change, and it is written.
+    onStatus = () => {};
+    status = "delivered";
+    expect(await reconcileSeatChannel(revocation, ports)).toBe(true);
+    expect(seatChannelRecord("stuck-send")?.outcome).toBe("dropped");
+    peer.close();
+  } finally { registry.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("withdrawal treats a lost acknowledgement after the same terminal transition as withdrawn", async () => fixture(async (runtime, ports) => {
   designate(runtime);
   // Let reconciliation own the queued operation until its withdrawal is durable.
@@ -966,7 +1013,8 @@ test("a fresh process resumes open records outside the recent-rotation window", 
   `, original.operationId], { env: { ...process.env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   try {
     const errors = new Response(child.stderr).text();
-    expect({ exit: await child.exited, errors: await errors }).toEqual({ exit: 0, errors: "" });
+    // A loaded machine logs a successful write that took over 50 ms.
+    assertStateChildSuccess(await child.exited, await errors);
   } finally {
     if (child.exitCode === null) child.kill();
     await child.exited;

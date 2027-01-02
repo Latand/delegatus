@@ -1,3 +1,4 @@
+import { adoptCloudWorkers, recoverWorker, WorkerRecoveryHeld } from "./workerCustody";
 import { registryOpenSpawnReceipts } from "@/lib/agent/registry";
 import path from "node:path";
 import { restoreStageGitGuard } from "@/lib/git/stageAttemptGuard";
@@ -153,6 +154,9 @@ type StartupPassState = {
   generation?: string | null;
   checkpoint?: StartupPassCheckpoint;
   replacedHosts?: Map<string, SessionKey>;
+  /** The worker import a refused full pass still owes: Cloud work and the
+      live hosts it did not count. */
+  owedWorkers?: { hosts: Map<string, SessionKey>; delayMs: number; scheduled?: boolean };
   retained?: AdoptedStructuredHost[];
   recoveries?: OrchestratorRestartRecoveryTarget[];
   pending?: Promise<AdoptedStructuredHost[]>;
@@ -3610,6 +3614,7 @@ function startStructuredHostPass(
     // A scoped retry can finish while the first full startup is backed off.
     // Full startup owns the readiness result and the global checkpoints.
     if (fullStartup || current.ready) current.ready = unreleasedStartupHosts(hosts);
+    scheduleOwedWorkerImport(dependencies, registry);
     return hosts;
   }).finally(() => {
     current.pending = undefined;
@@ -4186,7 +4191,34 @@ async function adoptStructuredHostsPass(
         && (!evidenceMoved(entry) || (admitsPendingWork(entry) && eligible.pendingWork(entry)))
         && eligible(entry);
     };
+    const workerHeld = (entry: AgentRegistryEntry) => {
+      const key = sessionKeyId(entry.key);
+      skippedHostKeys.add(key);
+      deferredHostKeys.add(key);
+    };
     const rows = await startupStructuredHostEntries(adoptionSnapshot, assertActive);
+    // The controller upgrade opens the ordinary store, which can migrate
+    // legacy files. Only open it after strict startup admission succeeded.
+    // A refused pass leaves its imports owed to a later retry.
+    const owedWorkers = new Map<string, SessionKey>();
+    if (!resumeDeferred && !authorityUnavailable) await adoptCloudWorkers(assertActive);
+    if (!resumeDeferred) for (const entry of rows) {
+      if (!entry.structuredHost?.process || processIdentityStatus(entry.structuredHost.process) !== "alive") continue;
+      if (authorityUnavailable && deferredHostKeys.has(sessionKeyId(entry.key))) {
+        owedWorkers.set(sessionKeyId(entry.key), { ...entry.key });
+        continue;
+      }
+      assertActive();
+      try { await recoverWorker(registry, registry.conversationForPath(entry.artifactPath), entry, undefined, true); }
+      catch (error) {
+        if (!(error instanceof WorkerRecoveryHeld)) throw error;
+        workerHeld(entry);
+      }
+    }
+    if (!resumeDeferred) {
+      startupPassState(registry).owedWorkers = authorityUnavailable
+        ? { hosts: owedWorkers, delayMs: DEFERRED_STARTUP_REPROBE_INITIAL_MS } : undefined;
+    }
     const movingHosts = new Set<string>();
     if (signals.changedForAdoption) {
       const hosts = new Map<string, string>();
@@ -4473,7 +4505,7 @@ async function adoptStructuredHostsPass(
         totalHosts = Math.max(totalHosts, completedHosts);
         if (!resumeDeferred) markStructuredHostStartupProgress({ phase: "adopting Codex hosts", completedHosts, totalHosts });
       },
-      { onAdopted, onFailure, claimHost, assertActive, preparedSnapshot: adoptionSnapshot, ...(dependencies.adoptCodexHost ? { adoptHost: dependencies.adoptCodexHost } : {}) },
+      { onAdopted, onFailure, workerHeld, claimHost, assertActive, preparedSnapshot: adoptionSnapshot, ...(dependencies.adoptCodexHost ? { adoptHost: dependencies.adoptCodexHost } : {}) },
     );
     completedHosts = Math.max(completedHosts, codexCandidateCount);
     for (const item of codex) rememberStartupHostCustody(registry, item);
@@ -4538,7 +4570,7 @@ async function adoptStructuredHostsPass(
         totalHosts = Math.max(totalHosts, completedHosts);
         if (!resumeDeferred) markStructuredHostStartupProgress({ phase: "adopting Claude hosts", completedHosts, totalHosts });
       },
-      { onAdopted, onFailure, claimHost, assertActive, preparedSnapshot: adoptionSnapshot },
+      { onAdopted, onFailure, workerHeld, claimHost, assertActive, preparedSnapshot: adoptionSnapshot },
     );
     completedHosts = Math.max(completedHosts, codexCandidateCount + claudeCandidateCount);
     for (const item of claude) rememberStartupHostCustody(registry, item);
@@ -5096,6 +5128,62 @@ function scheduleOutsidePass(dependencies: StructuredStartupDependencies): NonNu
   return (callback, delayMs) => schedule(() => startupReadBudget.exit(() => outsideStartupWork(callback)), delayMs);
 }
 
+/** Imports what a refused full pass left owed, once pipeline authority
+    returns. Until then the ordinary store stays closed, and an upgraded store
+    admits no new worker. */
+async function importOwedWorkers(dependencies: StructuredStartupDependencies, registry: AgentRegistry): Promise<void> {
+  const state = startupPassState(registry);
+  const owed = state.owedWorkers;
+  if (!owed) return;
+  const assertActive = () => {
+    dependencies.signal?.throwIfAborted();
+    dependencies.assertActive?.();
+  };
+  try {
+    assertActive();
+    await withViewerOperation("runtime.startup-row", async () => {
+      if (!await withPipelineStartupAdmission(async available => available, "importing owed workers",
+        dependencies.observeLeaseHold, true, { signal: dependencies.signal })) return;
+      await adoptCloudWorkers(assertActive, async () => {
+        for (const [id, key] of owed.hosts) {
+          assertActive();
+          const entry = registry.hostEntry(key);
+          if (entry?.structuredHost?.process && processIdentityStatus(entry.structuredHost.process) === "alive") {
+            try { await recoverWorker(registry, registry.conversationForPath(entry.artifactPath), entry, undefined, true); }
+            catch (error) {
+              if (!(error instanceof WorkerRecoveryHeld)) throw error;
+              continue;
+            }
+          }
+          owed.hosts.delete(id);
+        }
+      });
+      if (owed.hosts.size === 0 && state.owedWorkers === owed) state.owedWorkers = undefined;
+    });
+  } catch (error) {
+    console.error("[structured hosts] owed worker import failed; retrying", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/** The deferral's re-probe carries an owed import. Only a pass that deferred
+    nothing needs a timer for it. */
+function scheduleOwedWorkerImport(dependencies: StructuredStartupDependencies, registry: AgentRegistry): void {
+  const state = startupPassState(registry);
+  const owed = state.owedWorkers;
+  if (!owed || owed.scheduled || deferredStartup?.probeScheduled) return;
+  owed.scheduled = true;
+  scheduleOutsidePass(dependencies)(async () => {
+    owed.scheduled = false;
+    if (state.owedWorkers !== owed) return;
+    try { dependencies.signal?.throwIfAborted(); dependencies.assertActive?.(); } catch { return; }
+    await importOwedWorkers(dependencies, registry);
+    owed.delayMs = Math.min(owed.delayMs * 2, DEFERRED_STARTUP_REPROBE_MAX_MS);
+    scheduleOwedWorkerImport(dependencies, registry);
+  }, owed.delayMs).unref?.();
+}
+
 function scheduleDeferredStartupReprobe(
   dependencies: StructuredStartupDependencies,
   registry: AgentRegistry,
@@ -5104,13 +5192,15 @@ function scheduleDeferredStartupReprobe(
   if (dependencies.signal?.aborted || state.probeScheduled) return;
   state.probeScheduled = true;
   const schedule = scheduleOutsidePass(dependencies);
-  schedule(() => {
+  const probe = () => {
     /* A later pass replaced this deferral; its own timer carries it. */
     if (dependencies.signal?.aborted || deferredStartup !== state) return;
     state.probeScheduled = false;
     try { dependencies.assertActive?.(); } catch { return; }
     return reprobeDeferredStructuredStartup(dependencies, registry, state);
-  }, state.delayMs).unref?.();
+  };
+  schedule(() => deferredStartup === state && startupPassState(registry).owedWorkers
+    ? importOwedWorkers(dependencies, registry).then(probe) : probe(), state.delayMs).unref?.();
 }
 
 /** What the rows held for their restart cut evidence look like now: whether

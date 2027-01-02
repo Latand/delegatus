@@ -7,6 +7,7 @@ import { Database } from "bun:sqlite";
 import type { FileEntry } from "@/lib/types";
 import { realExec } from "@/lib/workflows/provision";
 import type { Pipeline } from "./types";
+import { releaseSimulatedWorkers } from "@/lib/state/workerSlots.fixture";
 
 /* Graph slice 2 (#1730): a stage attempt reports its own completion through one
    MCP call. Host and account ports are mocks. Artifact reads inspect only the
@@ -101,7 +102,7 @@ function harness() {
       spawnedStages.push(input.membership.stageId ?? "");
       spawnedPrompts.push(input.prompt);
       const n = spawnedStages.length;
-      onReserved({ launchId: `launch-${n}`, conversationId: `conversation_stage_${n}`, accountId: "account-a" });
+      await onReserved({ launchId: `launch-${n}`, conversationId: `conversation_stage_${n}`, accountId: "account-a" });
       return { launchId: `launch-${n}`, conversationId: `conversation_stage_${n}`, sessionId: `session-${n}`, transcript: `/codex/stage-${n}.jsonl`, paneId: `%${n}`, accountId: "account-a" };
     },
     paneAgentAlive: async () => true,
@@ -153,6 +154,7 @@ const stage = (id: string, next: string | null, extra: Record<string, unknown> =
 
 async function started(ports: PipelinePorts, stages: unknown[], publication: Pipeline["publication"] = "internal", repoDir = "/repo"): Promise<string> {
   savePipelines([]);
+  await releaseSimulatedWorkers();
   const created = await createPipelineFromRequest({ task: "Graph slice 2", spec: "AC", publication, repoDir, stages: stages as never, src: "/codex/creator.jsonl" }, ports);
   if (!created.pipeline) throw new Error(created.error);
   await tickPipelines([], ports); // provision

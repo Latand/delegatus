@@ -74,9 +74,19 @@ const taskPreparation = z.strictObject({
 const transactionTiming = z.strictObject({ collection: z.string().min(1).max(80).optional(),
   heldMs: z.number().int().min(50), pid: z.number().int().positive(), role: z.string().min(1).max(32) });
 
+// privacyDiagnostics.ts summarises every privacy job. One that settled without
+// a failure or a cancellation is timing; a timeout or a failure stays visible.
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+const privacyJob = z.strictObject({ requestId: z.uuid(), jobId: z.uuid(),
+  owner: z.union([z.literal("unknown"), z.strictObject({ pipeline: digest, stage: digest, attempt: rowCount })]),
+  phase: z.literal("settled"), lastPhase: z.enum(["queued", "dispatched", "started", "compile", "match"]),
+  queuedAt: z.iso.datetime({ precision: 3 }), budgetMs: milliseconds, elapsedMs: milliseconds,
+  queueMs: z.union([milliseconds, z.literal("unknown")]), executeMs: z.union([milliseconds, z.literal("unknown")]),
+  cancelled: z.literal(false) });
+
 /** Successful state admission may log after 50 ms, even without contention.
  * Allow successful state/registry [blocking-wait] records, complete [mcp slow]
- * timing lines and the registry's slow-retry timing line. Keep every other diagnostic and unsuccessful exit visible to callers. */
+ * timing lines, the registry's slow-retry timing line and settled privacy jobs. Keep every other diagnostic and unsuccessful exit visible to callers. */
 export function assertStateChildSuccess(code: number | null, stderr: string, options: { correlatedOperationId?: string } = {}): void {
   const completed = new Set<string>();
   // Walk backwards so an in-flight record needs a later successful completion.
@@ -91,6 +101,11 @@ export function assertStateChildSuccess(code: number | null, stderr: string, opt
     const preparationPrefix = "[tasks preparation] ";
     if (line.startsWith(preparationPrefix)) {
       try { return !taskPreparation.safeParse(JSON.parse(line.slice(preparationPrefix.length))).success; }
+      catch { return true; }
+    }
+    const privacyPrefix = "[privacy-worker] ";
+    if (line.startsWith(privacyPrefix)) {
+      try { return !privacyJob.safeParse(JSON.parse(line.slice(privacyPrefix.length))).success; }
       catch { return true; }
     }
     const prefix = "[blocking-wait] ";

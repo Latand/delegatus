@@ -973,7 +973,9 @@ test("startup socket recovery retains a partially adopted host and drains its he
       journal.producerCursor(producerKind, eventKeyPrefix),
     effectBatch: async (kinds?: readonly string[], afterEventSeq?: number) => {
       effectCalls += 1;
-      if (effectCalls === 2) {
+      // Startup and the delivery queue read at once, in either order. Only the
+      // queue asks for its native rows, and only its read fails here.
+      if (kinds?.includes("runtime.native-queue") && socketFailures === 0) {
         socketFailures += 1;
         throw new RuntimeHostUnavailableError("runtime socket failed after host adoption");
       }
@@ -2125,10 +2127,15 @@ test.skipIf(process.platform === "win32").each(["terminal", "busy"] as const)("s
   });
   const stored = registry.readOnlySnapshot().entries[`codex:${sessionId}`]!;
   registry.upsert({ ...stored, structuredHost: { ...stored.structuredHost!, endpoint: `codex-unix:${socket}`, process: captureProcessIdentity(process.pid), pendingAttention: ["callback"] } });
+  // Each transcript variant owns a different registry with the same native key.
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(directory, "state");
   try {
     expect(await startupAdoptionAttempts(registry)).toEqual([`codex:${sessionId}`]);
     expect(registry.pendingDeliveries(conversation.id)).toEqual([]);
   } finally {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
     await new Promise<void>(resolve => server.close(() => resolve()));
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -2653,6 +2660,9 @@ test.each([
   const start = Date.parse("2026-11-17T12:00:00Z");
   setSystemTime(start);
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-cut-cap-"));
+  // Every outcome reuses the same session in its own registry, so each needs its own worker store.
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(directory, "state");
   const registry = new AgentRegistry(path.join(directory, "registry.json"));
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   const client = runtimeJournalClient(journal);
@@ -2831,6 +2841,8 @@ test.each([
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close();
     registry.close();
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
@@ -4319,7 +4331,10 @@ test.each(["codex", "claude"] as const)(
       expect(replacementAttempts).toBe(1);
       expect(replacements).toHaveLength(1);
       expect(hasStructuredDeliveryHost({ engine, sessionId })).toBe(true);
+      const { activeWorkers } = await import("@/lib/state/workerSlots");
+      expect(activeWorkers().filter(worker => worker.conversation === conversation.id)).toHaveLength(1);
       if (engine === "claude") {
+        expect(conversation.generations.at(-1)?.launchProfile.model).toBe("claude-opus-4-8");
         await waitFor(() => replacementLedger.writes.length > 0, 1000);
         expect(replacementLedger.writes.map(write => write.text)).toEqual(["continue after handover"]);
       }

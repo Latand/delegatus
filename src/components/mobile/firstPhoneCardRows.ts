@@ -21,6 +21,7 @@ import type { Locale, TFunction } from "@/lib/i18n";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
 import type { PipelineStage } from "@/lib/pipelines/types";
 import { prototypeReviewSummary } from "@/lib/prototypeReview/model";
+import { waitingForWorker } from "@/lib/state/workerPolicy";
 import { parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
 import { formatDue, isOverdue } from "@/lib/tasks/helpers";
 import { displayTaskIcon } from "@/lib/tasks/taskIconSuggest";
@@ -110,7 +111,7 @@ function laneRow(t: TFunction, locale: Locale, summary: KanbanPipeline, { nowMs,
       ...(aside ? [{ c: "pb-line sub", b: [grow, ...asideBox] }] : []),
     ]);
   }
-  const cpuWaiting = Boolean(parseCpuQueueDetail(pipeline.stateDetail));
+  const cpuWaiting = waitingForWorker(pipeline) || Boolean(parseCpuQueueDetail(pipeline.stateDetail));
   const reason = reasonLine ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
   const word = pipelineNeedsYou(pipeline) || laneState(pipeline).owner === "seat" || pipeline.state === "running" ? null : pipelineStateLabel(t, pipeline.state);
   const hold = cpuWaiting ? null : mergeHoldText(t, pipeline.mergeHeldBy);
@@ -192,6 +193,7 @@ export function firstPhoneCardRows(t: TFunction, locale: Locale, item: PhoneCard
   const activity = loose && item.firstAgent?.agentActivity ? item.firstAgent : null;
   const words = activity ? null : motionParts(t, locale, {
     finding: card.task?.finding, motion: card.motion, working: card.working, nowMs,
+    workerWaitShown: !loose && !!item.shown && waitingForWorker(item.shown.pipeline),
     laneShown: Boolean(!state && item.shown && !loose), taskTitle: card.holdTarget?.title, cpuWaiting: cardWaitsForCpu(card.pipelines, card.working),
   });
   const motion: FirstBox | null = words ? { c: "motion-line text-label leading-snug [overflow-wrap:anywhere]", t: words.text } : null;

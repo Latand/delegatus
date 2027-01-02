@@ -1,8 +1,8 @@
+import { workerProjectResolver } from "@/lib/state/workerIdentity";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
-import { canonicalProject } from "@/lib/projects/aliases";
 import { withFileTransactionSync } from "@/lib/state/fileTransaction";
 
 export const WORKER_LIMIT_DEFAULT = 3;
@@ -25,7 +25,6 @@ export interface WorkerLimits {
   schemaVersion: 1; machine: Entry | null; projects: Record<string, Entry>;
   history: History[]; unreadable?: boolean;
 }
-let cache: { file: string; mtime: number; size: number; value: WorkerLimits } | null = null;
 const empty = (): WorkerLimits => ({ schemaVersion: 1, machine: null, projects: {}, history: [] });
 export const isWorkerLimit = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= WORKER_LIMIT_MIN && value <= WORKER_LIMIT_MAX;
 function entry(value: unknown): Entry | null {
@@ -33,17 +32,18 @@ function entry(value: unknown): Entry | null {
   const row = value as Entry;
   return isWorkerLimit(row.value) && typeof row.changedAt === "string" && row.changedBy && typeof row.changedBy === "object" ? row : null;
 }
-/** One stat per read; callers receive copies so no reader can mutate the cache. */
+/** A replacement can preserve both size and timestamp. Always read the current file. */
 export function readWorkerLimits(): WorkerLimits {
   const file = statePath("worker-limit.json");
-  let stat: fs.Stats;
-  try { stat = fs.statSync(file); } catch (error) {
-    return { ...empty(), ...((error as NodeJS.ErrnoException).code === "ENOENT" ? {} : { unreadable: true }) };
-  }
-  if (cache?.file === file && cache.mtime === stat.mtimeMs && cache.size === stat.size) return structuredClone(cache.value);
   const value = empty();
+  let raw: string;
+  try { raw = fs.readFileSync(file, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") value.unreadable = true;
+    return value;
+  }
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    const parsed = JSON.parse(raw);
     if (parsed.schemaVersion !== 1 || !parsed.projects || typeof parsed.projects !== "object" || Array.isArray(parsed.projects) || !Array.isArray(parsed.history)) throw new Error("invalid worker limit file");
     value.machine = entry(parsed.machine);
     value.projects = Object.fromEntries(Object.entries(parsed.projects).flatMap(([key, row]) => {
@@ -53,30 +53,29 @@ export function readWorkerLimits(): WorkerLimits {
     value.history = parsed.history.slice(-500);
     if ((parsed.machine != null && !value.machine) || Object.keys(parsed.projects).length !== Object.keys(value.projects).length) value.unreadable = true;
   } catch { value.unreadable = true; }
-  cache = { file, mtime: stat.mtimeMs, size: stat.size, value };
-  return structuredClone(value);
+  return value;
 }
-export function effectiveWorkerLimit(project: string) {
-  const stored = readWorkerLimits();
-  const own = projectWorkerLimit(project, stored);
+export function effectiveWorkerLimit(project: string, stored = readWorkerLimits(), resolve?: (key: string) => string) {
+  const own = projectWorkerLimit(project, stored, resolve);
   const machine = stored.machine?.value ?? WORKER_LIMIT_DEFAULT;
   return { value: own?.value ?? machine, source: (own ? "project" : stored.machine ? "machine" : "default") as WorkerLimitSource, machine };
 }
 /** A moved key can still have its override stored under its predecessor. */
-export function projectWorkerLimit(project: string, stored = readWorkerLimits()): Entry | null {
-  const key = canonicalProject(project);
+export function projectWorkerLimit(project: string, stored = readWorkerLimits(), resolver?: (key: string) => string): Entry | null {
+  if (!Object.keys(stored.projects).length) return null;
+  const resolve = resolver ?? workerProjectResolver();
+  const key = resolve(project);
   return stored.projects[key] ?? stored.projects[project]
-    ?? Object.entries(stored.projects).find(([candidate]) => canonicalProject(candidate) === key)?.[1] ?? null;
+    ?? Object.entries(stored.projects).find(([candidate]) => resolve(candidate) === key)?.[1] ?? null;
 }
 const pinned = (entry: Entry | null) => entry?.changedBy.kind === "operator" || entry?.changedBy.kind === "gateway";
 function setLimit(project: string | null, value: number | null, actor: WorkerLimitActor, reason: string | null, requestId: string | null) {
   if (value !== null && !isWorkerLimit(value)) throw new Error("worker limit must be an integer from 1 to 64");
   if (actor.kind !== "operator" && (!reason?.trim() || reason.trim().length > 300)) throw new Error("worker limit reason is required (1 to 300 characters)");
-  const key = project === null ? null : canonicalProject(project.trim());
+  const key = project === null ? null : workerProjectResolver()(project.trim());
   if (key === "") throw new Error("project is required");
   const file = statePath("worker-limit.json");
   return withFileTransactionSync(file, "worker limit store is busy", () => {
-    cache = null;
     const stored = readWorkerLimits();
     // A malformed existing record cannot supply a truthful audit predecessor.
     if (stored.unreadable) throw new Error("worker limit store is unreadable");
@@ -100,8 +99,9 @@ function setLimit(project: string | null, value: number | null, actor: WorkerLim
 }
 function removePredecessors(stored: WorkerLimits, key: string | null) {
   if (key === null) return;
+  const resolve = workerProjectResolver();
   for (const candidate of Object.keys(stored.projects)) {
-    if (candidate !== key && canonicalProject(candidate) === key) delete stored.projects[candidate];
+    if (candidate !== key && resolve(candidate) === key) delete stored.projects[candidate];
   }
 }
 
@@ -124,7 +124,6 @@ function writeLimits(file: string, stored: WorkerLimits) {
     fs.renameSync(temporary, file);
   } finally {
     fs.rmSync(temporary, { force: true });
-    cache = null;
   }
 }
 

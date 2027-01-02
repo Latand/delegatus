@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 
 import { AgentRegistry, type ConversationObservation } from "@/lib/agent/registry";
 import { setBoardFileForTests } from "@/lib/board/store";
@@ -19,6 +19,15 @@ import { emptyLaunchProfile, type SuccessorProviderPort } from "./contracts";
 type Engine = "claude" | "codex";
 
 const sandboxes: string[] = [];
+const previousState = process.env.LLV_STATE_DIR;
+const state = fs.mkdtempSync(path.join(os.tmpdir(), "turn-authority-workers-"));
+process.env.LLV_STATE_DIR = state;
+afterAll(() => {
+  if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = previousState;
+  fs.rmSync(state, { recursive: true, force: true });
+});
+
 /** Original start/boot identities, registered before readiness waits. */
 const startedIdentities: ProcessIdentity[] = [];
 const startedChildren: ReturnType<typeof spawn>[] = [];
@@ -27,6 +36,11 @@ afterEach(async () => {
   setBoardFileForTests(null);
   for (const child of startedChildren.splice(0)) await stopFixtureProcess(child);
   for (const identity of startedIdentities.splice(0).reverse()) await stopFixtureIdentity(identity);
+  // The fake successors exit with each case. Their reservations live in
+  // the suite's state database, outside the per-case registry.
+  if (process.env.LLV_STATE_DIR !== state) throw new Error("turn authority fixture lost its state directory");
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  for (const worker of activeWorkers()) await releaseWorker(worker.grant_id, "verified-exit");
   for (const sandbox of sandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
 });
 

@@ -1,6 +1,12 @@
+import { accountProbeIdentity, AccountAdmissionChangedError, claudeProbeCredentialIdentityAsync } from "@/lib/accounts/accountMutation";
+import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
 import { subscriptionApiConsent } from "@/lib/accounts/subscriptionApiConsent";
 import { runHeadlessClaudeOnce } from "@/lib/agent/claudeHeadless";
 import { readClaudeCredentialsAsync } from "@/lib/accounts/claudeCredentials";
+import { failedQuotaReading, MAX_RATE_LIMIT_BACKOFF_MS, QUOTA_RETRY_MS } from "@/lib/accounts/migration/quotaPolicy";
+import { providerThrottleAdmission } from "./limitsThrottle";
+import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
+import { freshQuotaObservation } from "@/lib/accounts/accountProjection";
 import { paidCredits } from "@/lib/accounts/creditGuard";
 import { claudeTierDisplayName, normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import fs from "node:fs";
@@ -43,12 +49,9 @@ const MAX_FILES = 12;
 const MAX_RECENT_SESSION_DAYS = 8;
 const CACHE_MS = 30_000;
 /** One Claude usage read per account per window, whichever path asks first —
-    the footer's poll or the quota controller's minute tick (issue #1849). It is
-    shorter than the controller's 60-second cadence, so each tick still reads
-    unless a footer poll already did inside the window. */
+    the footer's fallback or the quota controller (issue #1849). */
 const CLAUDE_REFRESH_WINDOW_MS = 50_000;
 const FAILURE_COOLDOWN_MS = 60_000;
-const MAX_RATE_LIMIT_BACKOFF_MS = 15 * 60_000;
 const CODEX_INITIALIZE_TIMEOUT_REASON = "app-server-initialize-timeout";
 
 export { providerThrottleRetryAt, PROVIDER_THROTTLE_GRACE_MS } from "./limitsThrottle";
@@ -86,6 +89,8 @@ const CLAUDE_PARSER_VERSION = 3;
 const CODEX_ATTRIBUTION_VERSION = 1;
 export type LimitRead = {
   data: EngineLimits | null;
+  /** A reconciled Codex balance can come from a different reader than the windows. */
+  creditsSource?: "live" | "transcript";
   /** The reading `data` would have been without a rejection projected onto it,
       so what the cache keeps is never itself rejection-derived. */
   baseData?: EngineLimits | null;
@@ -118,6 +123,7 @@ function safeCacheEntry(value: unknown): EngineCacheEntry | null {
       (typeof provenance.reason !== "string" && provenance.reason !== null) ||
       (typeof provenance.staleSince !== "string" && provenance.staleSince !== null) ||
       (provenance.retryAt !== undefined && typeof provenance.retryAt !== "string" && provenance.retryAt !== null) ||
+      (provenance.providerRetryAt !== undefined && typeof provenance.providerRetryAt !== "string" && provenance.providerRetryAt !== null) ||
       (provenance.throttleAt !== undefined && typeof provenance.throttleAt !== "string" && provenance.throttleAt !== null) ||
       (entry.baseData !== undefined && entry.baseData !== null && typeof entry.baseData !== "object") ||
       (entry.retryAt !== undefined && entry.retryAt !== null && typeof entry.retryAt !== "number") ||
@@ -231,9 +237,9 @@ function lastCache(engine: EngineName, accountId: string): EngineCacheEntry | nu
     produced a newer truth than the 30-second cache holds; serving the cache
     would show the old window. A Claude re-read needs none of this: it goes
     through the same snapshot the footer answers from (issue #1849). */
-export function forgetCachedLimits(engine: EngineName, accountId: string): void {
+export function forgetCachedLimits(engine: EngineName, accountId: string, through = Infinity): void {
   const entries = cache().engines[engine];
-  if (!(accountId in entries)) return;
+  if (!(accountId in entries) || entries[accountId].at > through) return;
   delete entries[accountId];
   writeDiskCache(cache());
 }
@@ -307,13 +313,16 @@ function resolveRead(read: LimitRead, cached: EngineCacheEntry | null, staleSinc
       consecutiveInitializeTimeouts,
     };
   }
-  const consecutive429s = read.reason === LIMITS_RATE_LIMITED_REASON ? (cached?.consecutive429s ?? 0) + 1 : 0;
+  const refused = read.reason === LIMITS_RATE_LIMITED_REASON;
+  const wait = providerThrottleAdmission(cached?.provenance, now);
+  const consecutive429s = refused ? (cached?.consecutive429s ?? 0) + 1 : wait ? cached?.consecutive429s ?? 0 : 0;
   const exponentialMs = consecutiveInitializeTimeouts > 0
     ? initializeBackoffMs
-    : consecutive429s > 0
+    : refused
     ? Math.min(FAILURE_COOLDOWN_MS * (2 ** (consecutive429s - 1)), MAX_RATE_LIMIT_BACKOFF_MS)
     : FAILURE_COOLDOWN_MS;
-  const retryAt = Math.max(now + exponentialMs, read.retryAt ?? 0);
+  const retryAt = Math.max(now + exponentialMs, read.retryAt ?? 0,
+    refused || wait ? cached?.retryAt ?? 0 : 0);
   // Project from — and fall back to — the last reading that was not itself
   // derived from a rejection, so a projection never becomes the evidence the
   // next poll projects from or the number that outlives it.
@@ -339,6 +348,7 @@ function resolveRead(read: LimitRead, cached: EngineCacheEntry | null, staleSinc
     staleSince: cached?.provenance.staleSince ?? staleSince,
     retryAt: new Date(retryAt).toISOString(),
     throttleAt: new Date(now).toISOString(),
+    ...(!refused && wait ? { providerRetryAt: wait.retryAt } : {}),
   };
   return { data: base, observedAt: base && cached ? snapshotObservedAt(cached) : null, meta, retryAt, consecutive429s, consecutiveInitializeTimeouts };
 }
@@ -385,6 +395,8 @@ type EngineReadOptions = {
   windowMs?: number;
   /** Skip the fresh-cache and backoff rests: an operator asked for a read now. */
   force?: boolean;
+  responseClock?: () => number;
+  stageSnapshot?: (publish: () => void) => void;
 };
 
 function resolveEngineRead(engine: EngineName, accountId: string, now: number, clock: () => number, reader: () => Promise<LimitRead>, options: EngineReadOptions = {}): Promise<ResolvedRead> {
@@ -394,20 +406,25 @@ function resolveEngineRead(engine: EngineName, accountId: string, now: number, c
 
   const key = `${engine}:${accountId}`;
   const reads = inflightReads();
-  const existing = reads.get(key);
+  // An unvalidated forced request cannot serve another credential generation.
+  const existing = options.stageSnapshot ? undefined : reads.get(key);
   if (existing) return existing;
 
   const pending = (async () => {
     const latest = lastCache(engine, accountId);
     if (!options.force && cacheIsFresh(latest, now, windowMs)) return cachedRead(latest!);
     const read = await reader();
-    const resolvedAt = clock();
+    const resolvedAt = read.reason === LIMITS_RATE_LIMITED_REASON && options.responseClock ? options.responseClock() : clock();
     const resolved = resolveRead(read, latest, new Date(resolvedAt).toISOString(), resolvedAt);
     logFallbackReasons([[engine, resolved.meta]]);
-    remember(engine, accountId, resolved, now);
+    const publish = () => {
+      if ((lastCache(engine, accountId)?.at ?? 0) <= now) remember(engine, accountId, resolved, now);
+    };
+    if (options.stageSnapshot) options.stageSnapshot(publish);
+    else publish();
     return resolved;
   })();
-  reads.set(key, pending);
+  if (!options.stageSnapshot) reads.set(key, pending);
   const clear = () => {
     if (reads.get(key) === pending) reads.delete(key);
   };
@@ -429,6 +446,98 @@ function listedAccount<T>(resolve: () => T): T | null {
 
 function noAccountRead(engine: string): Pick<ResolvedRead, "data" | "meta"> {
   return { data: null, meta: { source: "unavailable", reason: `no ${engine} account`, staleSince: null } };
+}
+
+/** A reset or automatic launch can skip the ordinary cache window. Only
+ * an operator can skip a provider wait, including one another process saw. */
+export function claudeProbeDeferred(accountId: string, now: number, row?: DurableQuotaObservation): boolean {
+  return !!(providerThrottleAdmission(row?.provenance, now)
+    || providerThrottleAdmission(lastCache("claude", accountId)?.provenance, now));
+}
+
+/** An admission or footer read can encounter the refusal before the worker.
+ * Attach that wait once to the same admitted sample, even across a restart. */
+async function recordClaudeThrottle(accountId: string, meta: LimitsProvenance, started: number) {
+  const at = Date.parse(meta.throttleAt ?? "");
+  if (meta.reason !== LIMITS_RATE_LIMITED_REASON || !Number.isFinite(at) || at < started) return;
+  const registry = agentRegistry();
+  await registry.deliveryWriteOrBusy({ label: "quota.provider-wait" }, () => {
+    const row = registry.quotaObservations("claude").find(item => item.accountId === accountId);
+    if (!row || Date.parse(row.observedAt) > started || Date.parse(row.authCheckedAt ?? "") > started
+      || (row.failedPollAt ?? 0) >= started || row.provenance.throttleAt === meta.throttleAt) return;
+    registry.recordQuotaObservation(failedQuotaReading(row, at, LIMITS_RATE_LIMITED_REASON, meta));
+  });
+}
+
+/** The health selector supplies its own catalog and Keychain fence. A direct
+ * pinned launch checks the home and credentials around the same read. */
+export async function claudeAdmissionRead(accountId: string, reader: () => Promise<LimitRead>,
+  account?: Pick<ClaudeAccount, "home" | "kind">, afterValidation?: (commit: () => Promise<void>) => void): Promise<LimitRead> {
+  const now = Date.now();
+  const registry = agentRegistry();
+  const current = () => registry.quotaObservations("claude").find(item => item.accountId === accountId);
+  const fallback = (row: DurableQuotaObservation | undefined): LimitRead => {
+    if (row?.authenticated === false) return { data: null, reason: LIMITS_REAUTH_REQUIRED_REASON, source: "unavailable" };
+    if (row && freshQuotaObservation(row, Date.now())) return { data: row.limits, reason: null, source: "live" };
+    // A named future reset still holds a spent window after live headroom expires.
+    const limits = row?.limits;
+    const spent = (window: LimitWindow | null | undefined) => !!window && window.usedPercent >= 100
+      && window.resetsAt != null && window.resetsAt * 1000 > Date.now();
+    const data = limits ? { ...limits, session: spent(limits.session) ? limits.session : null,
+      weekly: spent(limits.weekly) ? limits.weekly : null, tiers: modelTierWindows(limits).filter(spent), flagship: null } : null;
+    return { data, reason: LIMITS_RATE_LIMITED_REASON, source: "unavailable" };
+  };
+  const row = current();
+  if (claudeProbeDeferred(accountId, now, row)) return fallback(row);
+  const revision = accountsCollectionRevision();
+  const identity = account && accountProbeIdentity({ home: account.home });
+  const credential = account && !afterValidation ? await claudeProbeCredentialIdentityAsync(account.home) : undefined;
+  if (credential === null) throw new AccountAdmissionChangedError();
+  if (claudeProbeDeferred(accountId, Date.now(), current())) return fallback(current());
+  const read = await reader();
+  const at = Date.now();
+  const commit = async () => {
+    const { recordLiveObservation } = await import("./accounts/liveLimits");
+    if (account && !afterValidation && credential !== await claudeProbeCredentialIdentityAsync(account.home)) throw new AccountAdmissionChangedError();
+    await registry.deliveryWriteOrBusy({ label: "quota.spawn-admission" }, () => {
+      if (account && (revision !== accountsCollectionRevision() || identity !== accountProbeIdentity({ home: account.home }))) {
+        throw new AccountAdmissionChangedError();
+      }
+      const latest = current();
+      const cached = lastCache("claude", accountId);
+      if ((cached?.at ?? 0) > now || latest && (Date.parse(latest.observedAt) > now
+        || Date.parse(latest.authCheckedAt ?? "") > now || (latest.failedPollAt ?? 0) > now)) return;
+      const resolved = resolveRead(read, cached, new Date(at).toISOString(), at);
+      recordLiveObservation({ engine: "claude", accountId, authenticated: read.source === "live" ? true : null,
+        observedAt: at, limits: read.data, provenance: resolved.meta }, account?.kind ?? "managed",
+        { registry, now: at, phase: "spawn-admission" });
+      remember("claude", accountId, resolved, at);
+    });
+  };
+  if (afterValidation) afterValidation(commit);
+  else await commit();
+  return read.reason === LIMITS_RATE_LIMITED_REASON ? fallback(current()) : read;
+}
+
+/** An open footer must not start another CLI on each browser poll. Prefer a
+ * newer local answer and respect existing provider backoff. With no scheduled
+ * reading (including older installations), retain the ordinary cache path. */
+function scheduledLimits(engine: EngineName, accountId: string, now: number) {
+  const row = agentRegistry().quotaObservations(engine).find(item => item.accountId === accountId);
+  if (!row) return null;
+  const resting = !!providerThrottleAdmission(row.provenance, now)
+    || row.failedPollAt != null && now >= row.failedPollAt && now - row.failedPollAt < QUOTA_RETRY_MS;
+  const at = Date.parse(row.observedAt);
+  const minutes = row.provenance.pollMinutes;
+  const scheduled = minutes === 3 || minutes === 10 || minutes === 30;
+  const fresh = scheduled && freshQuotaObservation(row, now);
+  if (!resting && !fresh && !(scheduled && now >= at && now - at < minutes * 60_000)) return null;
+  const cached = lastCache(engine, accountId);
+  if (cached && (snapshotObservedAt(cached) ?? 0) > at) return cachedRead(cached);
+  const data = row.limits && row.limits.capturedAt == null && Number.isFinite(at)
+    ? { ...row.limits, capturedAt: at / 1000 } : row.limits;
+  return { data, meta: fresh ? row.provenance
+    : { ...row.provenance, source: "cache" as const, staleSince: row.provenance.staleSince ?? row.observedAt } };
 }
 
 /** Claude Code + Codex plan limits, cached briefly so UI polling stays cheap. */
@@ -502,9 +611,12 @@ export async function readLimits(options: { codexLiveReader?: CodexLiveLimitsRea
       ? Promise.resolve(noAccountRead("Claude"))
       : claudeAccount.provider
       ? Promise.resolve({ data: null, meta: { source: "unavailable" as const, reason: "provider limits unknown", staleSince: null } })
-      : resolveClaudeRead(claudeAccount, now, clock),
+      : scheduledLimits("claude", claudeAccount.id, now) ?? resolveClaudeRead(claudeAccount, now, clock).then(async read => {
+        await recordClaudeThrottle(claudeAccount.id, read.meta, now);
+        return read;
+      }),
     codexAccount
-      ? resolveEngineRead("codex", codexAccount.id, now, clock, () => readCodexLimits({ account: codexAccount, liveReader: options.codexLiveReader, now: clock }))
+      ? scheduledLimits("codex", codexAccount.id, now) ?? resolveEngineRead("codex", codexAccount.id, now, clock, () => readCodexLimits({ account: codexAccount, liveReader: options.codexLiveReader, now: clock }))
       : Promise.resolve(noAccountRead("Codex")),
   ]);
   return {
@@ -532,10 +644,11 @@ export async function readLimits(options: { codexLiveReader?: CodexLiveLimitsRea
 
 /* ------------------------------- Claude ------------------------------- */
 
-function resolveClaudeRead(account: Pick<ClaudeAccount, "id" | "home">, now: number, clock: () => number, force = false): Promise<ResolvedRead> {
+function resolveClaudeRead(account: Pick<ClaudeAccount, "id" | "home">, now: number, clock: () => number,
+  options: EngineReadOptions & { reset?: boolean } = {}): Promise<ResolvedRead> {
   return resolveEngineRead("claude", account.id, now, clock,
-    () => fetchClaudeLimits(path.join(account.home, ".credentials.json"), clock),
-    { windowMs: CLAUDE_REFRESH_WINDOW_MS, force });
+    () => fetchClaudeLimits(path.join(account.home, ".credentials.json"), options.responseClock ?? clock),
+    { windowMs: options.reset ? 0 : CLAUDE_REFRESH_WINDOW_MS, force: options.force, responseClock: options.responseClock, stageSnapshot: options.stageSnapshot });
 }
 
 export type ClaudeAccountLimits = {
@@ -554,11 +667,12 @@ export type ClaudeAccountLimits = {
  */
 export async function readClaudeAccountLimits(
   account: Pick<ClaudeAccount, "id" | "home" | "provider">,
-  options: { now?: () => number; force?: boolean } = {},
+  options: EngineReadOptions & { now?: () => number; reset?: boolean } = {},
 ): Promise<ClaudeAccountLimits> {
   if (account.provider) return { data: null, provenance: { source: "unavailable", reason: "provider limits unknown", staleSince: null }, observedAt: null };
   const clock = options.now ?? Date.now;
-  const resolved = await resolveClaudeRead(account, clock(), clock, options.force);
+  const now = clock();
+  const resolved = await resolveClaudeRead(account, now, clock, options);
   return { data: resolved.data, provenance: resolved.meta, observedAt: resolved.observedAt };
 }
 
@@ -579,7 +693,7 @@ export function adoptClaudeLimitsSnapshot(accountId: string, data: EngineLimits,
     data,
     baseData: data,
     provenance: throttled
-      ? { source: "cache", reason: entry!.provenance.reason, staleSince: new Date(observedAt).toISOString(), retryAt: entry!.provenance.retryAt ?? null }
+      ? { ...entry!.provenance, source: "cache", staleSince: new Date(observedAt).toISOString() }
       : { source: "live", reason: null, staleSince: null, retryAt: null },
     retryAt: throttled ? entry!.retryAt : null,
     consecutive429s: throttled ? entry!.consecutive429s ?? 0 : 0,
@@ -967,6 +1081,7 @@ export async function readCodexLimits(options: {
     const unprojected = projected ? retainCredits(transcript.data ? quotaAsEngineLimits(reconcile(transcript.data)) : live) : null;
     return {
       data: retainCredits(quotaAsEngineLimits(reconciled)),
+      ...(credits ? { creditsSource: live.credits ? "live" as const : "transcript" as const } : {}),
       ...(unprojected ? { baseData: unprojected } : {}),
       reason: transcriptWon ? "transcript-reconciled" : null,
       source: transcriptWon ? "transcript" : "live",

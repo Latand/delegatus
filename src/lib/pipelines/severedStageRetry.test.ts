@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, expect, spyOn, test } from "bun:test";
+import { releaseSimulatedWorkers } from "@/lib/state/workerSlots.fixture";
 
 /* Isolated state only: this suite seats registry rows, drives a runtime kill
    and ticks pipelines against them. The only pid it can ever signal is a child
@@ -306,6 +307,7 @@ test("a CPU-flat stage autonomously retires its exact child before one replaceme
 
   try {
     savePipelines([]);
+    await releaseSimulatedWorkers();
     const created = await createPipelineFromRequest({
       task: "Recover the CPU-flat stage",
       spec: "AC1",
@@ -389,6 +391,7 @@ test.each(["agent", "operator", "unknown"] as const)("a severed stage retries on
     /* 0. A pipeline whose one stage is running on that host, provisioned and
        spawned through the engine's own path. */
     savePipelines([]);
+    await releaseSimulatedWorkers();
     const created = await createPipelineFromRequest({
       task: "Ship the severed stage",
       spec: "AC1",
@@ -502,6 +505,7 @@ test.each(["busy", "terminal"] as const)(
     const ports = stagePorts(stage, spawns) as PipelinePorts & { advanceWallClock(ms: number): void };
 
     savePipelines([]);
+    await releaseSimulatedWorkers();
     const created = await createPipelineFromRequest({
       task: "Ship the unreadable stage",
       spec: "AC1",
@@ -597,6 +601,7 @@ async function streamedStage(directory: string, agent: { pid: number }, claimOwn
   };
 
   savePipelines([]);
+  await releaseSimulatedWorkers();
   const created = await createPipelineFromRequest({
     task: "Build behind a scope-wrapped step", spec: "AC1", repoDir: worktreeDir, src: transcript,
     stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Build it", next: null }],
@@ -830,6 +835,7 @@ async function runStreamFaultRecovery(
     },
   };
   savePipelines([]);
+  await releaseSimulatedWorkers();
   const created = await createPipelineFromRequest({
     task: "Build with a detached tool", spec: "AC1", repoDir: stage.worktreeDir, src: stage.transcript,
     stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Build it", next: null }],
@@ -1148,6 +1154,7 @@ test("a new attempt does not launch while a process captured from the earlier at
       },
     };
     savePipelines([]);
+    await releaseSimulatedWorkers();
     const created = await createPipelineFromRequest({
       task: "Build after a captured writer", spec: "AC1", repoDir: stage.worktreeDir, src: stage.transcript,
       stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Build it", next: null }],
@@ -1244,6 +1251,7 @@ async function passedStageWithCapturedTree(spawns: string[], stop: (ports: Pipel
   } as PipelinePorts & { advanceWallClock(ms: number): void };
   ports.stopSettledStageWriter = stop(ports);
   savePipelines([]);
+  await releaseSimulatedWorkers();
   const created = await createPipelineFromRequest({
     task: "Fix, then review", spec: "AC1", repoDir: stage.worktreeDir, src: options.stageIsSource ? stage.transcript : source, publication: "internal",
     stages: [
@@ -1267,6 +1275,9 @@ async function passedStageWithCapturedTree(spawns: string[], stop: (ports: Pipel
     await tickPipelines([], ports);
     expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ state: "running", conversationId: plan.conversationId });
     await pass(plan);
+    /* A live host keeps its slot, so a lane only gets two surviving agents
+       when the first one's slot was already returned. */
+    await releaseSimulatedWorkers();
     for (let tick = 0; tick < 6 && loadPipelines()[0]!.runs[1]?.attempts[0]?.state !== "running"; tick += 1) {
       await tickPipelines([endedTurnFor(plan.transcript, turnEnd.ts)], ports);
       ports.advanceWallClock(10_000);
@@ -1278,7 +1289,9 @@ async function passedStageWithCapturedTree(spawns: string[], stop: (ports: Pipel
   expect(loadPipelines()[0]!.runs[fixRun]!.attempts[0]).toMatchObject({ state: "running", conversationId: stage.conversationId });
   await pass(stage);
   if (options.engineAfterPass) {
-    /* The row now names another engine process, as a host that re-execs does. */
+    /* The row now names another engine process, and the one it replaced is gone. */
+    stage.child.kill();
+    await stage.child.exited;
     const entry = stage.registry.readOnlySnapshot().entries[rowKey]!;
     stage.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: options.engineAfterPass } });
   }
@@ -1925,6 +1938,7 @@ test.skipIf(process.platform !== "linux")("a zombie captured from the earlier at
       conversationOperatorStopped: async () => false,
     };
     savePipelines([]);
+    await releaseSimulatedWorkers();
     const created = await createPipelineFromRequest({
       task: "Build after a zombie writer", spec: "AC1", repoDir: stage.worktreeDir, src: stage.transcript,
       stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Build it", next: null }],

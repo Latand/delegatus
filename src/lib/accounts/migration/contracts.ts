@@ -224,6 +224,8 @@ export interface NativeGeneration {
 }
 
 export interface ConversationMigration {
+  /** Exact successor grant whose creation refused or whose cleanup completed. */
+  retiredWorkerGrant?: string;
   intentId: string;
   /** Who requested this move. The engine intent can outlive a manual switch
       and be reused for a different conversation on the same route. */
@@ -374,6 +376,8 @@ export interface TurnState {
 }
 
 export interface DurableQuotaObservation {
+  /** Failed automatic probe, Unix ms. Never advances either evidence clock. */
+  failedPollAt?: number;
   engine: QuotaEngine;
   accountId: string;
   /** Null with no confirmed authentication check. */
@@ -520,6 +524,8 @@ export interface HeldDelivery {
 export interface SuccessorProviderPort {
   /** Allows controlled fixtures and legacy adapters to supply a source without a filesystem transcript. */
   virtualSource?: true;
+  /** A definitive refusal leaves no running successor. Report an unresolved
+      creation as pending or unknown so recovery retains its reservation. */
   create(input: {
     engine: MigrationEngine;
     operationId: string;

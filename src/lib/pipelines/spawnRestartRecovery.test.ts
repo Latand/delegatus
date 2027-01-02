@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { releaseSimulatedWorkers } from "@/lib/state/workerSlots.fixture";
 
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "stage-spawn-restart-"));
 process.env.LLV_CODEX_HOME = path.join(process.env.LLV_STATE_DIR, "codex");
@@ -32,6 +33,8 @@ const HEAD = "a".repeat(40);
 
 async function fixture(unstaged = false, admissionRestarts = 0, sqliteMode: "off" | "sqlite" = "off", privacyConflict = false) {
   savePipelines([]);
+  // The previous case discarded its simulated host. Release the slot it held.
+  await releaseSimulatedWorkers();
   const root = fs.mkdtempSync(path.join(process.env.LLV_STATE_DIR!, "launch-"));
   // The missing-file check accepts only a native transcript root. Keep the
   // simulated account inside this test's isolated session inventory.

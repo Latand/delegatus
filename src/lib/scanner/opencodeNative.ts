@@ -55,7 +55,7 @@ export function openCodePath(session: Pick<OpenCodeSession, "id" | "cwd">, sourc
 }
 
 export function openCodeSessionId(pathname: string): string | null {
-  if (pathname !== path.join(OPENCODE_ROOT, path.basename(pathname))) return null;
+  if (!pathname.startsWith(OPENCODE_ROOT) || pathname !== path.join(OPENCODE_ROOT, path.basename(pathname))) return null;
   return LOCATOR.exec(path.basename(pathname))?.[1] ?? null;
 }
 

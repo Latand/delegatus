@@ -181,6 +181,13 @@ afterEach(async () => {
   process.kill = realKill;
   setAgentRegistryForTests(null);
   for (const created of tracked.splice(0)) await created.end();
+  // This suite deletes the lanes without a controller reap. Their hosts
+  // are now proven gone, so retire their reservations before deleting them.
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  const owners = new Set(loadPipelines().map(lane => "lane:" + lane.id));
+  for (const worker of activeWorkers()) {
+    if (owners.has(worker.owner)) await releaseWorker(worker.grant_id, "verified-exit");
+  }
   savePipelines([]);
 });
 
@@ -1318,6 +1325,9 @@ test("startup releases admission during replacement preparation and preserves ex
   fs.writeFileSync(barrier, "pause");
   const boot = successor(current);
   await settles(() => fs.existsSync(`${barrier}.reached`), "startup admission pause");
+  const { conversationWorker } = await import("@/lib/state/workerIdentity");
+  const reserved = conversationWorker(current.conversationId);
+  expect(reserved).toMatchObject({ owner: "lane:" + pipeline.id, dispatched: 0 });
   let closeSettled = false;
   const close = closeOverHttp(pipeline.id).then((value) => { closeSettled = true; return value; });
   await Bun.sleep(100);
@@ -1328,6 +1338,7 @@ test("startup releases admission during replacement preparation and preserves ex
   const booted = await boot;
   expect(booted.report.adopted).toHaveLength(1);
   expect(booted.report.published).toEqual([sessionKeyId(current.key)]);
+  expect(conversationWorker(current.conversationId)).toMatchObject({ grant_id: reserved!.grant_id, dispatched: 1 });
   expect(pipelineRecord(pipeline.id).state).toBe("closed");
   const frozen = structuredClone(pipelineRecord(pipeline.id).closeTeardown!.hosts);
   signals.length = 0;

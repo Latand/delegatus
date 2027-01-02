@@ -197,9 +197,13 @@ test("an unadopted Cloud continuation reconciles the running model receipt after
     readFinalMessage: async () => ({ message: '```json\n{"status":"pass","findings":[]}\n```', model: "gpt-6.1-sol" }),
     readDiff: async () => "",
   };
-  await f.tick(); await f.pass();
+  // Submission makes the first poll due immediately. Stop at that receipt
+  // so the fixture cannot poll before permission is withdrawn.
+  await f.tick(); await f.finishScope(); await settlePipelineControllerJobs();
   for (let n = 0; n < 4 && !submits; n++) { await f.tick(1); await settlePipelineControllerJobs(); }
   expect(submits).toBe(1);
+  expect(polls).toBe(0);
+  expect(f.current().runs[1]!.attempts.at(-1)!.cloud?.taskId).toBe("proactive-cloud-model");
   const setting = readSeatTickSettings(f.project); setting.autonomy!.proactive!.enabled = false; writeSeatTickSettings(f.project, setting);
   f.h.advanceWallClock(60_000);
   await f.tick(1); await settlePipelineControllerJobs();

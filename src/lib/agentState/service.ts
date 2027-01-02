@@ -19,8 +19,8 @@ import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
 import { AGENT_STATE_POLICY, evaluateAgentState, fact, hostMemoryTurn, unknown, type AgentFacts, type AgentProjection, type Evidence, type NativeTurn } from "./model";
 import { recoverClaudeTurnEnd, type TurnJournalClient } from "./recoveredTurnEnd";
 import { AgentTranscriptCache, fileSignature, transcriptVersionMatches } from "./transcript";
-import { acknowledgeAgentProjection, artifactRevision, commitAgentObservation, conversationRevision, entryRevision,
-  readAgentProjection, readAgentStateMetrics, readAgentStatesPage, subjectId, copyAgentStateRow, recordAgentProcessEnded, pruneTerminalAgentProjection } from "./store";
+import { acknowledgeAgentProjections, latestAgentScan, type AgentScanMetrics, artifactRevision, commitAgentObservation, conversationRevision, entryRevision,
+  readAgentProjection, readAgentStatesPage, subjectId, copyAgentStateRow, recordAgentProcessEnded, pruneTerminalAgentProjection } from "./store";
 
 const digest = (v: unknown) => crypto.createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export const AGENT_STATE_INTERVAL_MS = AGENT_STATE_POLICY.reconcileMs;
@@ -70,7 +70,12 @@ function snapshotFacts(file: RegistryFile, entry: AgentRegistryEntry) {
     obligations, obligationsRevision: digest([receipts, deliveries, owners]),
     artifactBound: Boolean(conversations.some(row => row.generations.some(g => g.id === entry.key.sessionId && g.path === entry.artifactPath))) };
 }
+const SAMPLE_INTERVAL_MS = 60_000;
+type Publication = Pick<AgentProjection, "subject" | "revision">;
+type Scan = { metrics: AgentScanMetrics; failures: number; maintenanceAfter: string | null; savedAt?: number };
+
 export class AgentStateService {
+  private scan?: Scan;
   readonly cache = new AgentTranscriptCache();
   private running: Promise<void> | null = null;
   private readonly rssSamples = new Map<string, { bytes: number; at: number }>();
@@ -96,6 +101,8 @@ export class AgentStateService {
   }
   stop(): void {
     this.stopped = true; this.generation++;
+    if (latestAgentScan.get(this.ports.registry) === this.scan?.metrics) latestAgentScan.delete(this.ports.registry);
+    this.scan = undefined;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.unlisten?.(); this.unlisten = null;
@@ -116,13 +123,15 @@ export class AgentStateService {
       const keys = [...this.invalidated].slice(0, 32);
       for (const key of keys) this.invalidated.delete(key);
       const pending = withViewerOperation("agents.reconcile", async () => {
+        const published: Publication[] = [];
         for (let offset = 0; offset < keys.length && allowed(); offset += 4) {
           const entries = this.ports.registry.agentStateRead(file => keys.slice(offset, offset + 4)
             .flatMap(key => file.entries[key]?.structuredHost?.process ? [copyAgentStateRow(file.entries[key]!)] : []));
-          const results = await Promise.allSettled(entries.map(entry => this.reconcile(entry, allowed)));
+          const results = await Promise.allSettled(entries.map(entry => this.reconcile(entry, allowed, published)));
           for (const result of results) if (result.status === "rejected") console.error("[agent state] changed subject deferred", result.reason);
           await yieldToRuntime();
         }
+        if (allowed()) await this.acknowledge(published, allowed);
       });
       this.running = pending;
       void pending.finally(() => {
@@ -156,20 +165,33 @@ export class AgentStateService {
     if (!allowed()) return;
     const { registry, now } = this.ports;
     const started = performance.now();
-    const cursor = readAgentStateMetrics(registry).afterKey;
+    // A restart resumes from a single coherent checkpoint. An older writer
+    // may have saved a cursor without its failure count. Treat it as incomplete.
+    const prior = this.scan ?? registry.agentStateRead(file => {
+      const current = file.agentStateMetrics.current;
+      const afterKey = current?.afterKey ?? null;
+      const maintenance = file.agentStateMetrics.maintenance;
+      return {
+        metrics: { afterKey, lastCompleteReconciliationAt: current?.lastCompleteReconciliationAt ?? null },
+        failures: afterKey === null ? 0 : file.agentStateMetrics.scanProgress?.subjectsDeferred ?? 1,
+        maintenanceAfter: maintenance?.afterKey ?? null, savedAt: maintenance?.at,
+      };
+    });
+    const cursor = prior.metrics.afterKey;
     const entries = registry.agentStateProcessEntries()
       .sort((a, b) => sessionKeyId(a.key).localeCompare(sessionKeyId(b.key)));
-    const after = cursor === null ? 0 : entries.findIndex(row => sessionKeyId(row.key) > cursor);
+    const after = cursor === null ? 0 : entries.findIndex(row => sessionKeyId(row.key).localeCompare(cursor) > 0);
     const start = after < 0 ? 0 : after;
     const ordered = entries.slice(start);
     let examined = 0;
     // A completed suffix cannot erase failures from the earlier pages of a
     // scan interrupted by its budget or a serving-process restart.
-    let failures = cursor === null ? 0 : registry.agentStateRead(file => file.agentStateMetrics.scanProgress?.subjectsDeferred ?? 1);
+    let failures = prior.failures;
     for (let page = 0; page < ordered.length && allowed() && performance.now() - started < 30_000; page += 32) {
       const batch = ordered.slice(page, page + 32);
+      const published: Publication[] = [];
       for (let offset = 0; offset < batch.length && allowed(); offset += 4) {
-        const results = await Promise.allSettled(batch.slice(offset, offset + 4).map(entry => this.reconcile(entry, allowed)));
+        const results = await Promise.allSettled(batch.slice(offset, offset + 4).map(entry => this.reconcile(entry, allowed, published)));
         for (const result of results) if (result.status === "rejected" || result.value === null || result.value.verdict.missing.length > 0) {
           failures++; if (result.status === "rejected") console.error("[agent state] subject deferred", result.reason);
         }
@@ -177,20 +199,15 @@ export class AgentStateService {
         await yieldToRuntime();
       }
       if (!allowed()) return;
-      await registry.deliveryWriteOrBusy({ label: "agent-state.cursor" }, () => {
-        if (!allowed()) return;
-        registry.agentStateWrite(file => {
-          const metrics = file.agentStateMetrics.current ?? readAgentStateMetrics(registry);
-          metrics.afterKey = sessionKeyId(batch.at(-1)!.key);
-          metrics.subjectsDeferred = Math.max(0, ordered.length - examined) + failures;
-          file.agentStateMetrics.current = metrics;
-          file.agentStateMetrics.scanProgress = { ...metrics, subjectsDeferred: failures };
-        });
-      });
+      try { await this.acknowledge(published, allowed); }
+      catch (error) {
+        // The entire page remains pending and can be replayed.
+        failures += published.length;
+        console.error("[agent state] publication acknowledgement deferred", error);
+      }
     }
     if (!allowed()) return;
-    const maintenanceAfter = registry.agentStateRead(file => file.agentStateMetrics.maintenance?.afterKey ?? "");
-    const maintenance = readAgentStatesPage(registry, maintenanceAfter, 32);
+    const maintenance = readAgentStatesPage(registry, prior.maintenanceAfter ?? "", 32);
     for (const row of maintenance) {
       if (!allowed()) return;
       const identity = row.facts.process.determined ? row.facts.process.value.identity : null;
@@ -208,31 +225,57 @@ export class AgentStateService {
     }
     if (!allowed()) return;
     const complete = examined === ordered.length;
-    await registry.deliveryWriteOrBusy({ label: "agent-state.cycle" }, () => {
-      if (!allowed()) return;
-      registry.agentStateWrite(file => {
-        const metrics = file.agentStateMetrics.current ?? readAgentStateMetrics(registry);
-        metrics.at = now();
-        if (complete) { metrics.afterKey = null; if (!failures) metrics.lastCompleteReconciliationAt = now(); metrics.subjectsDeferred = failures; }
-        file.agentStateMetrics.current = metrics;
-        file.agentStateMetrics.scanProgress = { ...metrics, subjectsDeferred: complete ? 0 : failures };
-        file.agentStateMetrics.maintenance = { ...metrics, afterKey: maintenance.length === 32 ? maintenance.at(-1)!.subject : null };
-        const sampleKey = `series:${String(Math.floor(now() / 60_000)).padStart(14, "0")}`;
-        file.agentStateMetrics[sampleKey] = { ...metrics };
-        // Prune a bounded page per cycle. Totals outlive journal/series rows.
-        const journalPage = registryCollectionPage(file, "agentStateJournal", file.agentStateMetrics.journalMaintenance?.afterKey ?? "", 256);
-        for (const key of journalPage) {
-          if (file.agentStateJournal[key]!.at < now() - 7 * 86400_000 || metrics.journalRows > 16384) {
-            delete file.agentStateJournal[key]; metrics.journalRows = Math.max(0, metrics.journalRows - 1);
+    const at = now();
+    const progress: AgentScanMetrics = {
+      at, afterKey: complete ? null : examined ? sessionKeyId(ordered[examined - 1].key) : cursor,
+      subjectsDeferred: ordered.length - examined + failures,
+      lastCompleteReconciliationAt: complete && !failures ? at : prior.metrics.lastCompleteReconciliationAt,
+    };
+    const next: Scan = { metrics: progress, failures: complete ? 0 : failures, savedAt: prior.savedAt,
+      maintenanceAfter: maintenance.length === 32 ? maintenance.at(-1)!.subject : null };
+    // Never use current.at as the sample clock: real state transitions
+    // independently advance it. The maintenance row belongs to this checkpoint.
+    if (prior.savedAt === undefined || at < prior.savedAt || at - prior.savedAt >= SAMPLE_INTERVAL_MS) {
+      await registry.deliveryWriteOrBusy({ label: "agent-state.cycle" }, () => {
+        if (!allowed()) return;
+        registry.agentStateWrite((file, readMetrics) => {
+          const metrics = { ...readMetrics(), ...progress };
+          file.agentStateMetrics.current = metrics;
+          file.agentStateMetrics.scanProgress = { ...metrics, subjectsDeferred: next.failures };
+          file.agentStateMetrics.maintenance = { ...metrics, afterKey: next.maintenanceAfter };
+          const sampleKey = `series:${String(Math.floor(at / SAMPLE_INTERVAL_MS)).padStart(14, "0")}`;
+          // Prune a bounded page per sample. Totals outlive journal/series rows.
+          const journalPage = registryCollectionPage(file, "agentStateJournal", file.agentStateMetrics.journalMaintenance?.afterKey ?? "", 256);
+          for (const key of journalPage) {
+            if (file.agentStateJournal[key]!.at < at - 7 * 86400_000 || metrics.journalRows > 16384) {
+              delete file.agentStateJournal[key]; metrics.journalRows = Math.max(0, metrics.journalRows - 1);
+            }
           }
-        }
-        file.agentStateMetrics.journalMaintenance = { ...metrics, afterKey: journalPage.length === 256 ? journalPage.at(-1)! : null };
-        for (const key of registryCollectionPage(file, "agentStateMetrics", "series:", 256)) {
-          if (key.startsWith("series:") && file.agentStateMetrics[key]!.at < now() - 86400_000) delete file.agentStateMetrics[key];
-        }
+          file.agentStateMetrics.journalMaintenance = { ...metrics, afterKey: journalPage.length === 256 ? journalPage.at(-1)! : null };
+          for (const key of registryCollectionPage(file, "agentStateMetrics", "series:", 256)) {
+            if (key.startsWith("series:") && file.agentStateMetrics[key]!.at < at - 86400_000) delete file.agentStateMetrics[key];
+          }
+          file.agentStateMetrics[sampleKey] = { ...metrics };
+        });
+        next.savedAt = at;
       });
+    }
+    if (!allowed()) return;
+    this.scan = next;
+    latestAgentScan.set(registry, progress);
+  }
+
+  private async acknowledge(published: Publication[], allowed: () => boolean) {
+    if (!published.length) return;
+    const { registry, now } = this.ports;
+    await registry.deliveryWriteOrBusy({ label: "agent-state.publish-ack" }, () => {
+      // Each publication was verified current when it was made. An active agent's
+      // cursor and transcript move on before the page ends, and that is owed to
+      // the next pass. Only lost custody or a newer stored revision refuses here.
+      if (allowed()) acknowledgeAgentProjections(registry, published, now());
     });
   }
+
   private armDueWake(): void {
     if (this.dueTimer) clearTimeout(this.dueTimer);
     this.dueTimer = null;
@@ -241,7 +284,7 @@ export class AgentStateService {
     this.dueTimer = setTimeout(() => { this.dueTimer = null; void this.request().catch(error => console.error("[agent state] due refresh failed", error)); }, Math.max(1, next - this.ports.now()));
     this.dueTimer.unref?.();
   }
-  async reconcile(entry: AgentRegistryEntry, allowed = () => !this.stopped && this.ports.owns()): Promise<AgentProjection | null> {
+  async reconcile(entry: AgentRegistryEntry, allowed = () => !this.stopped && this.ports.owns(), published?: Publication[]): Promise<AgentProjection | null> {
     const { registry, now } = this.ports;
     const process = entry.structuredHost?.process;
     if (!process || !allowed()) return null;
@@ -522,9 +565,9 @@ export class AgentStateService {
         return true;
       };
       if (await this.ports.publish(committed, stillCurrent) && stillCurrent()) {
-        await registry.deliveryWriteOrBusy({ label: "agent-state.publish-ack" }, () => {
-          if (stillCurrent()) acknowledgeAgentProjection(registry, committed.subject, committed.revision, now());
-        });
+        const publication = { subject: committed.subject, revision: committed.revision };
+        if (published) published.push(publication);
+        else await this.acknowledge([publication], allowed);
       }
     }
     return committed;

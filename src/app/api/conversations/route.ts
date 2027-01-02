@@ -1,3 +1,4 @@
+import { listedConversations, workspaceRecords } from "@/lib/team/workspaceRecords";
 import { requestWorkspaceScope, filterWorkspaceRows, workspaceDenied, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { compareConversationCatalogEntries, continueConversationSearch, conversationCatalogEntry, scopeConversationCatalog, catalogEntryToFileEntry, conversationCatalogReady, conversationCatalogSnapshot, ExpiredConversationCatalogCursorError, loadConversationCatalogPage, type ConversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { conversationSearchProjection } from "@/lib/scanner/conversationSearchProjection";
@@ -162,8 +163,11 @@ async function workspaceGET(request: Request): Promise<Response> {
        conversation id catches both. */
     const shown = filterWorkspaceRows(requestWorkspaceScope(request), page.items).filter((item) => !hiddenPaths.has(item.path) && !(item.conversationId && hiddenIds.has(item.conversationId)));
     if (shown.length !== page.items.length) page = { ...page, items: shown, total: Math.max(0, page.total - (page.items.length - shown.length)) };
+    // A row can name a conversation of a project the caller does not read.
+    const records = workspaceRecords(request), placed = listedConversations(page.items);
     return Response.json({
       ...page,
+      items: page.items.map((item) => records.file(item, placed)),
       ...(revision ? { revision } : {}),
       // Conversations started since the last completed scan may be missing.
       ...(catalogRefreshing ? { catalogRefreshing } : {}),

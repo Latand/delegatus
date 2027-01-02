@@ -6850,6 +6850,10 @@ describe("CodexAppServerHost", () => {
       LLV_VIEWER_PORT: String(control.port),
       ...(entry === "source" ? { LLV_SEAT_SUCCESSOR_MCP_ENTRY: path.resolve("src/lib/mcp/entry.ts") } : {}),
     };
+    // The target above represents an activated installation. Its successor
+    // must pass the same SQLite write fence as a real recovery.
+    const { publishHotStateAuthority } = await import("@/lib/state/hotStateAuthority");
+    publishHotStateAuthority(stateDirectory, "sqlite", "e".repeat(40), { activationReadyAt: "2026-07-01T10:00:00Z" });
     const hostFixture = path.join(import.meta.dir, "fixtures", "seatSuccessorHost.ts");
     type FixtureIdentity = { pid: number; startIdentity: string };
     type FixtureReady = {

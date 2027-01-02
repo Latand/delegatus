@@ -1,3 +1,5 @@
+import { buildPipeline } from "@/lib/pipelines/store";
+import type { Pipeline } from "@/lib/pipelines/types";
 import { lifecycleEventId, type LifecycleEvent, type LifecycleJournalFile } from "./journal";
 import { LIFECYCLE_STATE_FOR_EVENT, type LifecycleEventType } from "./vocabulary";
 
@@ -34,4 +36,14 @@ export function productionShapedLifecycleJournal(lastSeq = 1_483_325): Lifecycle
     retired: Array.from({ length: 8_000 }, (_, index) => lifecycleEventId(`synthetic:retired:${index}`)),
     spawnFailureKeys: Array.from({ length: 27 }, (_, index) => `spawn:launch_synthetic_${index}:failed`),
   };
+}
+
+export function mergedLane(id: string, prNumber = 1, project = "example", at = "2026-12-24T00:00:00.000Z"): Pipeline {
+  const pipeline = buildPipeline({ id, task: "sample", project, repoDir: "repo", srcPath: null, srcConversationId: null,
+    now: at, stages: [{ id: "build", kind: "run", prompt: "build", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }] });
+  return { ...pipeline, state: "completed", cursor: null, merge: { state: "merged", prNumber, mergedAt: at, by: "outside",
+    repository: "example", policyChangedAt: at, requestedAt: at, updatedAt: at, reviewedHead: "", chain: [], updates: [],
+    seenChecks: [], head: null, headSeenAt: null, lastChecks: null, readAt: null, nextReadAt: null, mergedHead: null,
+    mergeCommit: null, method: null, attempts: 1, reason: null, blockedAt: null } };
 }

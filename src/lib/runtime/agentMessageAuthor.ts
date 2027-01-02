@@ -3,20 +3,38 @@ import { orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
 import type { AgentRegistry, RegistryFile } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { projectDisplayName, readableProjectName } from "@/lib/displayNames";
-import { projectNamer } from "@/lib/projects/projectName";
+import { isOpaqueProjectKey, projectDisplayName, readableProjectName } from "@/lib/displayNames";
+import { projectAliasSnapshot, recordedProjectRemote } from "@/lib/projects/aliases";
+import { projectNamer, type ProjectNamer } from "@/lib/projects/projectName";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
 
 import { messageOriginConversationId, messageOriginRole, type MessageOrigin } from "./messageOrigin";
 
-function senderProjectName(project: string | null, cwd?: string | null): string | null {
+function senderProjectName(project: string | null, cwd?: string | null, namer?: ProjectNamer): string | null {
   const info = cwd ? projectInfoFromCwd(cwd) : null;
   if (!project) return info?.displayName ?? null;
   // The MCP process and the Viewer both derive this label and compare it, so
   // it leaves out the scan only the Viewer holds.
-  const name = projectNamer({ scan: false }).name(project);
+  const name = (namer ?? projectNamer({ scan: false })).name(project);
   if (name && name !== projectDisplayName(project)) return name.slice(0, 120).trim();
   return info?.project === project ? readableProjectName(info.displayName) ?? name : name;
+}
+
+/** Every name a message from this project may carry: the one stamped now, and
+ * those earlier rules took from the alias, the directory, the remote and the
+ * key. `cwd` is where one of its conversations works. A stored name outlives
+ * a rename, so none stands alone. */
+export function senderProjectNames(project: string, cwd?: string | null, namer?: ProjectNamer): string[] {
+  const names = new Set<string>();
+  const add = (source: () => string | null | undefined) => {
+    try { const name = source(); if (name) names.add(name); } catch { /* an unreadable store loses its names and no others */ }
+  };
+  add(() => senderProjectName(project, cwd, namer));
+  add(() => projectAliasSnapshot().displayNames[project]);
+  add(() => { const info = cwd ? projectInfoFromCwd(cwd) : null; return info?.project === project ? info.displayName : null; });
+  add(() => recordedProjectRemote(project)?.replace(/\.git$/, "").split(/[/:]/).at(-1));
+  add(() => isOpaqueProjectKey(project) ? null : projectDisplayName(project));
+  return [...names];
 }
 
 /** Capture the sender while the server still knows its registry identity.

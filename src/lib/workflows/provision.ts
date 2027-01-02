@@ -27,6 +27,8 @@ export interface ExecResult {
   code: number | null;
   stdout: string;
   stderr: string;
+  /** The lane recovery verified a transient index refusal before Git could write. */
+  indexLockWait?: true;
   /** The signal that ended the process when it had no exit status. */
   signal?: NodeJS.Signals | null;
 }
@@ -46,7 +48,10 @@ export interface ExecOptions {
   onSpawn?: (pid: number) => void;
 }
 
-export type ExecPort = (command: string, args: string[], cwd: string, env?: Partial<NodeJS.ProcessEnv>, options?: ExecOptions) => ExecResult | Promise<ExecResult>;
+export type ExecPort = ((command: string, args: string[], cwd: string, env?: Partial<NodeJS.ProcessEnv>, options?: ExecOptions) => ExecResult | Promise<ExecResult>) & {
+  /** Current lane authority, when an executor fences calls internally. */
+  authoritySignal?: () => AbortSignal | undefined;
+};
 
 /** Bounded execution shared by Viewer Git and forge calls. Cancellation waits
     for close, including transport children, before ownership can be released. */
@@ -56,7 +61,11 @@ export const realExec: ExecPort = (command, args, cwd, env, options = {}) => new
   let stderr = "";
   let bytes = 0;
   let stopped: string | null = null;
-  const budget = cpuWaitBudget({ ...process.env, GIT_TERMINAL_PROMPT: "0", ...env });
+  // Controller observations must not take the worktree index lock just to
+  // refresh Git's stat cache. Only explicit writes need lock recovery.
+  const observe = command === "git" && (args[0] === "status" || args[0] === "diff");
+  const budget = cpuWaitBudget({ ...process.env, GIT_TERMINAL_PROMPT: "0", ...env,
+    ...(observe ? { GIT_OPTIONAL_LOCKS: "0" } : {}) });
   const child = spawn(command, args, {
     cwd, detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe", ...(options.inheritFd === undefined ? [] : [options.inheritFd]), ...options.additionalInheritedFds ?? []],

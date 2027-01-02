@@ -309,7 +309,10 @@ test("a crash after recording refusal excludes downtime and releases only the fa
   const interrupted = loadPipelines()[0]!.runs[0]!.attempts[0]!;
   expect(interrupted.activation?.phase).toBe("dispatching");
   expect(interrupted.spawnAdmissionBudget?.inFlightSince).toBeTruthy();
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  expect(activeWorkers()).toMatchObject([{ grant_id: interrupted.workerGrant!.id, binding: interrupted.launchId }]);
   const next = restart("refuse");
+  expect(activeWorkers().some(worker => worker.grant_id === interrupted.workerGrant!.id)).toBeFalse();
   expect(next.dispatches).toBe(0);
   expect(next.attempt).toMatchObject({ n: 1, launchId: null, conversationId: null, snapshotLaunchRetry: { failures: 2 } });
   expect(next.attempt.spawnAdmissionBudget.spent.host).toBe(0);
@@ -323,6 +326,8 @@ test("a crash after recording refusal excludes downtime and releases only the fa
   expect(launched.dispatches).toBe(1);
   expect(launched.attempt).toMatchObject({ n: 1, state: "running" });
   expect(launched.attempt.launchId).not.toBe(interrupted.launchId);
+  expect(activeWorkers()).toMatchObject([{ grant_id: launched.attempt.workerGrant.id, binding: launched.attempt.launchId, dispatched: 1 }]);
+  expect(await releaseWorker(interrupted.workerGrant!.id, "no-dispatch")).toBeFalse();
   expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
 }, 60_000);
 

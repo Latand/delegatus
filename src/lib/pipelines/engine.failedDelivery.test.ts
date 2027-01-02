@@ -77,10 +77,35 @@ test.each([false, true])("a settled failed launch uses the owning agent's report
   const attempt = f.lane.runs[0]!.attempts[0]!;
   attempt.report = { ...recoveryReport(f.ports.now()), actor: { kind: "agent", role: "builder", conversationId: attempt.conversationId! } };
   savePipelines([f.lane]);
+  const gone = f.ports.conversationHostProcess;
   f.ports.conversationAgentActive = async () => true;
+  f.ports.conversationHostProcess = async () => ({ state: "alive", pid: process.pid });
   await tickPipelines([], f.ports);
   expect(f.attempt().verdict).toBeFalsy();
   f.ports.conversationAgentActive = async () => false;
+  f.ports.conversationHostProcess = gone;
+  await tickPipelines([], f.ports);
+  expect(f.attempt().verdict?.status).toBe("pass");
+  expect(f.attempt().roleMemoryDispatchWait).toBeUndefined();
+  expect(f.replacements).toHaveLength(0);
+});
+
+test("a report held by running background work keeps its launch wait until that work ends", async () => {
+  const f = await failedDelivery("report-held", "claude", true);
+  const attempt = f.lane.runs[0]!.attempts[0]!;
+  const at = f.ports.now(), until = new Date(Date.parse(at) + 3_600_000).toISOString();
+  attempt.report = { ...recoveryReport(at), actor: { kind: "agent", role: "builder", conversationId: attempt.conversationId! } };
+  attempt.backgroundWait = { openedAt: at, since: at, until, silentSince: null, tasks: [{ id: "task_build", kind: "command" }] };
+  const wait = attempt.roleMemoryDispatchWait!;
+  expect(wait.launchId).toBe(f.launches[0]!);
+  savePipelines([f.lane]);
+  f.ports.conversationAgentActive = async () => false;
+  let running = new Map([["task_build", process.pid]]);
+  f.ports.conversationBackgroundCommands = () => running;
+  await tickPipelines([], f.ports);
+  expect(f.attempt().verdict).toBeFalsy();
+  expect(f.attempt().roleMemoryDispatchWait).toEqual(wait);
+  running = new Map();
   await tickPipelines([], f.ports);
   expect(f.attempt().verdict?.status).toBe("pass");
   expect(f.attempt().roleMemoryDispatchWait).toBeUndefined();

@@ -9,6 +9,7 @@ const dom = new Window({ url: "http://localhost", width: 1440, height: 900 });
 installActEnv();
 Object.assign(globalThis, { window: dom, document: dom.document, navigator: dom.navigator, Node: dom.Node, HTMLElement: dom.HTMLElement, HTMLInputElement: dom.HTMLInputElement, Event: dom.Event, MouseEvent: dom.MouseEvent, PointerEvent: dom.Event, KeyboardEvent: dom.KeyboardEvent, sessionStorage: dom.sessionStorage, localStorage: dom.localStorage });
 const { WorkerLimitChip, WorkerLimitSettingsRow } = await import("./WorkerLimitChip");
+const { parseIncumbent } = await import("./incumbent");
 const originalFetch = globalThis.fetch;
 const { useOrchestratorIncumbent, resetOrchestratorIncumbentCacheForTests } = await import("./useOrchestratorIncumbent");
 let root: Root;
@@ -63,6 +64,19 @@ test("the inherited popover saves an own limit on blur, resets and closes on Esc
   popover = await open(host);
   await act(async () => { root.render(<WorkerLimitChip project="two" workers={workers} />); });
   expect(document.querySelector("[data-worker-limit-popover]")).toBeNull();
+});
+
+test("the popover leaves out the installation's count when the answer carries none", async () => {
+  await open(await mount());
+  expect(document.querySelector("[data-worker-limit-running]")!.textContent).toBe("7 running · 19 on machine");
+  act(() => root.unmount());
+  const own = { running: workers.running, limit: workers.limit, source: workers.source, machine: workers.machine };
+  const host = await mount({ workers: parseIncumbent({ project: "one", workers: own })!.workers });
+  expect(host.textContent).toBe("workers 7 / 10");
+  const popover = await open(host);
+  expect(popover.querySelector("[data-worker-limit-running]")).toBeNull();
+  expect(popover.querySelector("input")).not.toBeNull();
+  expect(parseIncumbent({ project: "one", workers: { ...own, runningMachine: "19" } })!.workers).toBeNull();
 });
 
 test("invalid and refused saves restore the stored value; clearing resets", async () => {

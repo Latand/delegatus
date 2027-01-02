@@ -192,6 +192,26 @@ for (const engine of ["codex", "claude"] as const) for (const restart of [false,
   expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
 });
 
+test("an original role-wait report cannot settle a different session at the same path", async () => {
+  const f = await fixture("report-replaced-session");
+  const entry = f.stage();
+  f.registry.failSpawn(f.launches[0]!, new RoleMemoryChanged().message);
+  nativeStart("codex", entry.artifactPath, f.h.ports.now());
+  f.h.ports.originalLaunchOperations = async () => "unknown";
+  f.h.ports.conversationAgentActive = async () => false;
+  const { reportStageCompletion } = await import("./engine");
+  const conversationId = f.attempt().conversationId!;
+  expect((await reportStageCompletion({ verdict: "pass", findings: [], summary: "Original completed" },
+    { kind: "agent", role: "builder", conversationId }, f.h.ports)).error).toBeUndefined();
+  const original = f.production.conversationGeneration!(conversationId)!;
+  expect(original.sessionId).toBe(entry.key.sessionId);
+  f.h.ports.conversationGeneration = () => ({ ...original, sessionId: "replacement" });
+  await tickPipelines([], f.h.ports);
+  expect(f.attempt().verdict).toBeNull();
+  expect(f.attempt().report?.verdict.status).toBe("pass");
+  expect(f.replacements).toHaveLength(0);
+});
+
 test("role-memory dispatch deadlines round-trip and malformed waits are refused", async () => {
   const f = await fixture("validation");
   const { savePipelines } = await import("./store");

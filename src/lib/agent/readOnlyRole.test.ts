@@ -18,6 +18,7 @@ import { CLEANER_SANDBOX_READY } from "@/lib/runtime/cleanerSandboxProbe";
 import { CodexAppServerHost } from "@/lib/runtime/codexAppServerHost";
 import { adoptStructuredHostsAtStartup, claudeStartupHostOptions, type StructuredStartupDependencies } from "@/lib/runtime/startup";
 import { claudeStructuredHostOptions, defaultStartHost, materializeStructuredHostAccess, structuredHostAccessPolicy } from "@/lib/runtime/structuredSpawn";
+import { projectForCwd } from "@/lib/scanner/describe";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { reportSpawnHeaders } from "@/lib/telegram/reportSpawn";
 import { launchAutonomousConversation, observeSpawnedTurn } from "./autonomousConversation";
@@ -79,7 +80,7 @@ afterAll(() => {
 });
 
 /** The claimed pass a curator launch must carry. */
-function curationPass(project: string) {
+function curationPass(project: string, repoDir: string) {
   const scope = roleScope(project, "builder"), at = new Date().toISOString();
   roleMemoryCollection(true)!.boundedPatch(20, tx => {
     const id = newRuleId(tx);
@@ -87,7 +88,7 @@ function curationPass(project: string) {
       source: { project, pipelineId: "fixture", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_curator_fixture" } });
     tx.put({ kind: "scope", scope, revision: 1, history: [], active: [id] });
   });
-  return claimPass({ project, repoDir: repository, now: Date.now() })!;
+  return claimPass({ project, repoDir, now: Date.now() })!;
 }
 
 /** Admits one launch through the production entry and returns its receipt. No host starts. */
@@ -101,10 +102,14 @@ async function admit(entry: "spawn_agent" | "built-in", engine: Engine, role: st
     runtimeHostClient: () => ({} as RuntimeHostClient), storeImages: () => [], recordOperatorRequest: undefined, defer: () => {},
     spawnStructuredConversation: async () => { throw new Error("fixture must not dispatch a host"); },
   };
-  const project = `read-only-role-${engine}`;
-  const pass = entry === "built-in" && role === "curator" ? curationPass(project) : null;
+  // A project's own work launches only in that project's folder.
+  const curated = entry === "built-in" && role === "curator";
+  const cwd = curated ? path.join(root, `curated-${engine}`) : repository;
+  fs.mkdirSync(cwd, { recursive: true });
+  const project = projectForCwd(cwd)!;
+  const pass = curated ? curationPass(project, cwd) : null;
   const clientAttemptId = pass?.id ?? `fixture-${entry}-${engine}-${role}`;
-  const body = { role, engine, model: engine === "codex" ? "gpt-6.1-sol" : "opus", cwd: repository, clientAttemptId,
+  const body = { role, engine, model: engine === "codex" ? "gpt-6.1-sol" : "opus", cwd, clientAttemptId,
     title: "Inspect a fixture repository", prompt: "Read the fixture tree.", mcpServers: ["viewer"], notifyLauncher: false, ...(pass ? { project } : {}), ...extra };
   let status: number, payload: unknown;
   if (entry === "built-in") {

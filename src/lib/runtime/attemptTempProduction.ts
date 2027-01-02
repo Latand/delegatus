@@ -1,3 +1,4 @@
+import { CheckoutChangeFeed } from "./checkoutChangeFeed";
 import { attemptTempRemaining, sweepMonotonicNow } from "./attemptTempDeadline";
 import { reclaimOverCapScratch, type OverCapReport } from "./attemptTempOverCap";
 import { FileTransactionBusyError, sweepAdmissionDecisions, sweepClaimRefusal, sweepLegacyRefusal } from "@/lib/state/fileTransaction";
@@ -354,6 +355,9 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     if (!stateDatabaseBusy(error)) { interrupt("failed"); throw error; }
     return interrupt("busy");
   }
+  // One queue covers every registered page of this tick. Each page still
+  // checks its own consumers, resolves each alias and reads fresh authority.
+  const checkoutFeed = CheckoutChangeFeed.open();
   try {
     let backfill: Awaited<ReturnType<typeof backfillAttemptTempRetention>> = { checked: 0, updated: 0 };
     let cleanupChildCpuSeconds = 0;
@@ -382,7 +386,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const options: AttemptTempSweepOptions = {
       runBudgetMs: attemptTempRemaining(ROOT_BUDGET_MS),
       state: recordingAttemptTempState(store), authority: attemptScratchAuthority, evidenceAuthority: attemptTempAuthority,
-      requireExpired: true, scheduledOnly: true, mode, ...ports, checkoutReads, checkoutProgress: store,
+      requireExpired: true, scheduledOnly: true, mode, ...ports, checkoutFeed, checkoutReads, checkoutProgress: store,
       rootInUse: scratchRootUseCheck(),
       accountCpuSeconds,
       prepare: async rootRemaining => {
@@ -454,7 +458,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const rootTimeLeft = () => attemptTempRemaining(Math.max(0, ROOT_BUDGET_MS - (sweepMonotonicNow() - rootsStarted)));
     const reclaim = async (capBytes: number, leads: boolean): Promise<OverCapReport | null> => {
       try {
-        return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutReads, checkoutProgress: store,
+        return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutFeed, checkoutReads, checkoutProgress: store,
           availableBytes: ports.availableBytes, totalBytes: ports.totalBytes, capBytes, configuredCapBytes,
           runBudgetMs: Math.min(rootTimeLeft(), leads ? ROOT_BUDGET_MS - EXPIRY_RESERVE_MS : ROOT_BUDGET_MS), leads,
           scratchAuthority: attemptScratchAuthority,
@@ -550,7 +554,8 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     if (observationErrors) incomplete.add("unverified");
     const errors = phaseErrors + roots.errors + (overCap?.errors ?? 0) + (backfill.errors ?? 0) + (unregistered?.errors ?? 0);
     const status = errors || copies.errors ? "failed" : incomplete.size ? "partial" : "completed";
-    const report = { ...roots, stageScratch, errors, observationErrors, copies, backfill, status, mode, ledReclaim: leading,
+    const expired = store.expiredScratch(Date.now());
+    const report = { ...roots, stageScratch, expired, errors, observationErrors, copies, backfill, status, mode, ledReclaim: leading,
       ...(legacy ? { legacyLock: legacyField(legacy) } : {}), ...(unverified ? { sweepClaim: claimField(unverified) } : {}),
       incomplete: [...incomplete], durationMs: duration(), outcomes: registered, blocked: store.blockedRoots(),
       held: live.count + evidence.count + operator.count + other.count, otherHeldBytes: other.bytes,
@@ -572,7 +577,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const noteworthy = overCap || report.rebound || unregistered?.removed || unregistered?.finishedInterrupted || unregistered?.errors || unregistered?.trigger || unregistered?.deferred
       || report.pass || report.adopted || report.operatorHeld || report.removed || copies.removed || copies.sourceAttributed || report.errors || copies.errors
       || report.spaceError || report.lowSpace || report.deferred || report.overCapBytes || changed || forecastChanged
-      || report.retention.dueBytes || report.retention.upcomingBytes || legacy || claimAlarm;
+      || expired.roots || report.retention.dueBytes || report.retention.upcomingBytes || legacy || claimAlarm;
     {
       const gb = (bytes: number) => `${(bytes / 1e9).toFixed(2)} GB`;
       const minutes = (ms: number) => `${(ms / 60000).toFixed(1)} min`;
@@ -602,7 +607,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
         + (unverified ? `${claimText(unverified)} ` : "")
         + passText + overCapText + unregisteredText + `${report.lowSpace ? "Scratch free space is below the working reserve. " : ""}`
         + `${report.spaceError ? `Scratch free-space observation failed: ${report.spaceError}. ` : ""}`
-        + `This tick checked ${report.checked} registered roots. Recorded allocation ${gb(report.bytes)}; cap ${gb(report.capBytes)}; ${mode === "dry-run" ? "would reclaim" : "reclaimed"} ${gb(report.removedBytes)} attributed (${pathText}); `
+        + `The ledger still lists ${expired.roots} expired roots (${gb(expired.bytes)}). This tick checked ${report.checked} registered roots. Recorded allocation ${gb(report.bytes)}; cap ${gb(report.capBytes)}; ${mode === "dry-run" ? "would reclaim" : "reclaimed"} ${gb(report.removedBytes)} attributed (${pathText}); `
         + `budget deferred ${gb(report.deferredBytes)}; held live ${gb(report.liveHeldBytes)}; held by evidence ${gb(report.evidenceHeldBytes)}; `
         + `held for the operator ${gb(report.operatorHeldBytes)}; other holds ${gb(report.otherHeldBytes)}; failed ${gb(report.failedBytes)}; outside this page ${gb(report.unexaminedBytes)}. `
         + `${report.blocked.roots} roots in the ledger (${gb(report.blocked.bytes)}) hold directories this user cannot remove; they are listed under "blocked". `
@@ -630,5 +635,5 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       return interrupt(attemptTempRemaining() <= 0 ? "budget" : "busy");
     interrupt("failed");
     throw error;
-  } finally { store.close(); }
+  } finally { checkoutFeed?.close(); store.close(); }
 }

@@ -211,6 +211,8 @@ test.each(["probe", "push-reply"] as const)("closing a lane during a real public
 let previousState: string | undefined;
 let previousGitConfig: Record<string, string> = {};
 let publicationState: string;
+const readlink = fs.readlinkSync;
+afterEach(() => { fs.readlinkSync = readlink; });
 beforeEach(() => {
   closeAgentRegistryForTests();
   previousGitConfig = {};
@@ -257,7 +259,13 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return result.stdout.trim();
 }
 
+/* Recovering a killed checkout's index lock needs the controller's full view
+   of processes. A test runner can have a private PID namespace, whose refusal
+   engine.indexLock.test.ts covers. */
 async function interruptedCheckoutCustody(repo: string): Promise<ProvisionCheckoutCustody> {
+  fs.readlinkSync = new Proxy(readlink, {
+    apply: (target, receiver, args) => args[0] === "/proc/self/ns/pid" ? "pid:[4026531836]" : Reflect.apply(target, receiver, args),
+  });
   return { commonDir: await git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), addAdmitted: true,
     checkpointAlternative: async () => {}, prepareInterruptedIndexRepair: async () => {}, verify: async () => {} };
 }

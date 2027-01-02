@@ -7,7 +7,7 @@ import { stripLineSuffix } from "@/lib/artifact/classify";
 import { taskAlbumNamesFile, type TaskAlbumDeps } from "./album";
 import { transcriptsNameFile } from "./namedFiles";
 import { taskAlbumTranscripts } from "./sources";
-import { productionAlbumDeps } from "./world";
+import { productionAlbumDeps, readableAlbumDeps } from "./world";
 
 type ReadScope = { canReadFile(project: string | null | undefined): boolean };
 
@@ -32,9 +32,10 @@ export async function taskFileProject(
   scope: ReadScope,
   taskId: string | null | undefined,
   file: string,
-  deps: TaskAlbumDeps = productionAlbumDeps(),
+  album: TaskAlbumDeps = productionAlbumDeps(),
   from: string | null | undefined = null,
 ): Promise<string | null> {
+  const deps = readableAlbumDeps(album, project => scope.canReadFile(project));
   const project = taskProject(scope, taskId, deps);
   if (!project || !taskId) return null;
   if (await taskNamesFile(taskId, file, deps)) return project;
@@ -52,8 +53,9 @@ export async function taskInboxProject(
   scope: ReadScope,
   taskId: string | null | undefined,
   name: string,
-  deps: TaskAlbumDeps = productionAlbumDeps(),
+  album: TaskAlbumDeps = productionAlbumDeps(),
 ): Promise<string | null> {
+  const deps = readableAlbumDeps(album, project => scope.canReadFile(project));
   const project = taskProject(scope, taskId, deps);
   if (!project || !taskId || !INBOX_NAME.test(name)) return null;
   const suffixes = INBOX_HOMES.map(home => `/${home}/${name}`);

@@ -1,3 +1,4 @@
+import { workerOccupancy } from "@/lib/state/workerSlots";
 import { agentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { statePath } from "@/lib/configDir";
@@ -50,6 +51,7 @@ function liveWorkerSeats(parents: ReadonlySet<string>, children: readonly string
   });
 }
 export function projectWorkerCounts(sources: Partial<WorkerCountSources> = {}, { resolveSeatDirectories = true } = {}) {
+  if (!Object.keys(sources).length) return workerOccupancy();
   const byProject = new Map<string, number>();
   const add = (project: string) => {
     const key = canonicalOrchestratorProject(project);

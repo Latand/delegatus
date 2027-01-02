@@ -24,12 +24,12 @@ export interface ParsedMemory {
   keywords?: string;
 }
 
-export function parseMemory(source: MemorySource, text: string): ParsedMemory[] {
-  if (source.sourceKind === "codex_memory") return parseCodexRegistry(text);
-  if (source.sourceKind === "codex_summary") return parseCodexSummary(text);
+export function parseMemory(source: MemorySource, text: string, resolve = projectForCwd): ParsedMemory[] {
+  if (source.sourceKind === "codex_memory") return parseCodexRegistry(text, resolve);
+  if (source.sourceKind === "codex_summary") return parseCodexSummary(text, resolve);
   if (source.sourceKind === "rollout_summary") {
     const cwd = /^cwd:\s*(.+)$/m.exec(text)?.[1]?.trim();
-    const project = cwd ? projectForCwd(cwd) : null;
+    const project = cwd ? resolve(cwd) : null;
     if (!project || /^polluted:\s*(?:true|yes|1)\s*$/mi.test(text)) return [];
     return bullets(text, "reference", project, /^#\s+(.+)$/m.exec(text)?.[1] ?? "Rollout summary", /^updated_at:\s*(.+)$/m.exec(text)?.[1]);
   }
@@ -74,7 +74,7 @@ function bullets(text: string, kind: MemoryKind, project: string | undefined, ti
   return result;
 }
 
-function parseCodexRegistry(text: string): ParsedMemory[] {
+function parseCodexRegistry(text: string, resolve: typeof projectForCwd): ParsedMemory[] {
   if (!/^# Task Group:\s*\S/m.test(text)) return [];
   const entries: ParsedMemory[] = [];
   // A task can have its own cwd; never grant project facts global scope on an unknown shape.
@@ -83,9 +83,9 @@ function parseCodexRegistry(text: string): ParsedMemory[] {
     const groupTitle = group.split("\n")[0].replace(/^# Task Group:\s*/, "");
     for (const task of group.split(/(?=^## Task \d+:)/m)) {
       const cwds = [...task.matchAll(/\bcwd(?:=|:)\s*([^,\n)]+)/g)].map(match => match[1].trim().replace(/^`|`$/g, ""));
-      const projects = [...new Set(cwds.map(cwd => projectForCwd(cwd)).filter(Boolean))];
-      if (!cwds.length || projects.length !== 1 || cwds.some(cwd => !projectForCwd(cwd))) continue;
-      const project = projects[0]!;
+      const projects = new Set(cwds.map(resolve));
+      const project = projects.values().next().value;
+      if (projects.size !== 1 || !project) continue;
       const title = /^## Task \d+:\s*(.+)$/m.exec(task)?.[1] ?? groupTitle;
       const writtenAt = [...task.matchAll(/\bupdated_at(?:=|:)\s*([^,\n)]+)/g)].map(match => match[1].trim()).sort().at(-1);
       const keywords = /^### keywords\r?\n([\s\S]*?)(?=^### |$(?![\s\S]))/mi.exec(task)?.[1] ?? "";
@@ -104,7 +104,7 @@ function parseCodexRegistry(text: string): ParsedMemory[] {
   return entries;
 }
 
-function parseCodexSummary(text: string): ParsedMemory[] {
+function parseCodexSummary(text: string, resolve: typeof projectForCwd): ParsedMemory[] {
   if (!/^v1\s*(?:\r?\n|$)/.test(text)) return [];
   const entries: ParsedMemory[] = [];
   let inRouting = false;
@@ -121,7 +121,7 @@ function parseCodexSummary(text: string): ParsedMemory[] {
     if (inRouting) {
       const cwd = heading.replace(/^`|`$/g, "");
       if (cwd.startsWith("/")) {
-        project = projectForCwd(cwd) ?? undefined; projectDepth = depth; projectHeading = cwd;
+        project = resolve(cwd) ?? undefined; projectDepth = depth; projectHeading = cwd;
       } else if (depth <= projectDepth) project = undefined;
     }
     const kind = inRouting ? "reference" : globalSection ? "preference" : null;

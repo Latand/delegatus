@@ -8,6 +8,7 @@ import { shortId } from "@/lib/shortIds";
 
 import type { ExecPort, ExecResult } from "@/lib/workflows/provision";
 import { hookedRepo, nestedSuffixRefusal, OUTPUT, realRefusal, writeOutput } from "./stageCommitRepairRepo.fixture";
+import { releaseSimulatedWorkers } from "@/lib/state/workerSlots.fixture";
 
 // Fixture executors clear inherited Git configuration too; keep the caller's
 // count consistent with the configuration available to their child processes.
@@ -217,6 +218,7 @@ function harness(options: { access?: "read-only" | "read-write" } = {}) {
 /** A pipeline whose first stage is running on a pane-less structured host. */
 async function runningStage(h: ReturnType<typeof harness>, access: "read-only" | "read-write" = "read-write") {
   savePipelines([]);
+  await releaseSimulatedWorkers();
   const created = await createPipelineFromRequest({
     task: "Study the wires",
     spec: "AC1",

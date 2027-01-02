@@ -4,6 +4,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import type { Stats } from "node:fs";
 import fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,11 +14,11 @@ import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { directoryProjectId, localRepositoryProjectId } from "@/lib/projects/identity";
-import { cachedProjectInfoFromCwd, claudeMemoryScopeProof, claudeMemoryDirectoryProofCurrent, type ClaudeMemoryDirectoryProof } from "@/lib/scanner/describe";
+import { projectInfoFromCwd, cachedProjectInfoFromCwd, claudeMemoryScopeProof, claudeMemoryDirectoryProofCurrent, type ClaudeMemoryDirectoryProof } from "@/lib/scanner/describe";
 import { projectResolutionStateKey } from "@/lib/scanner/projectState";
 import type { MemoryTurnReason } from "./viewTypes";
 import { hardenedRedact } from "@/lib/view/compactText";
-import { parseMemory, type MemoryKind, type MemorySource } from "./parsers";
+import { parseMemory, type ParsedMemory, type MemoryKind, type MemorySource } from "./parsers";
 import { nativeHookCursor, nativeOccurrenceAfter } from "./native";
 import { nativeMatch, queryFor, type Candidate } from "./selection";
 import { memoryQuery, rankMemory, rarestUnits, unitExpression, unitTerms, type MemoryMatch } from "./searchRank";
@@ -46,6 +47,8 @@ type InjectionName = Pick<Candidate, "id" | "title"> & { score: number };
 export const MEMORY_RESPONSE_BYTES = 16_000;
 /** Engine entries that hold any query word, read for ranking. */
 const SEARCH_CANDIDATES = 60;
+const REFRESH_BATCH = 16;
+const nativeSource = (source: MemorySource) => ["codex_memory", "codex_summary", "rollout_summary"].includes(source.sourceKind);
 /** How many index matches one search may put in order. */
 const SEARCH_REACH = 1_000;
 
@@ -223,60 +226,169 @@ export class MemoryIndex {
       return db;
     }));
     const result = { filesRead: 0, filesSkipped: 0, entriesIndexed: 0, filesFailed: 0 };
+    // Every helper starts cold. Keep the actual resolution inputs, including
+    // missing and ambiguous ones, in the opaque file identity. Older readers
+    // compare it as text and will refresh a file they do not recognize.
     const nativeResolution = performanceSpans.sync("memory.refresh", () =>
-      sources.some(source => ["codex_memory", "codex_summary", "rollout_summary"].includes(source.sourceKind)) ? projectResolutionStateKey() : null);
+      sources.some(nativeSource) ? projectResolutionStateKey() : undefined);
+    const resolved = new Map<string, string | null>();
+    const resolve = (cwd: string) => {
+      const known = resolved.get(cwd);
+      if (known !== undefined) return known;
+      const project = projectInfoFromCwd(cwd, nativeResolution)?.project ?? null;
+      if (resolved.size < 1024) resolved.set(cwd, project);
+      return project;
+    };
+    const resolution = (cwd: string) => {
+      const project = resolve(cwd);
+      return [cwd, project, project && canonicalProject(project)];
+    };
+    const identityOf = (filename: string) =>
+      db.query<{ identity: string }, [string]>("SELECT identity FROM memory_files WHERE path = ?").get(filename)?.identity;
+    const pending: { path: string; previous?: string; stat: Stats; apply: () => number }[] = [];
+    let bytes = 0;
+    const flush = async () => {
+      if (!pending.length) return;
+      // Recheck after the last file read, outside the write transaction.
+      const candidates = pending.splice(0);
+      bytes = 0;
+      const current = await Promise.all(candidates.map(async ({ path, stat }) => {
+        const after = await fs.stat(path).catch(() => undefined);
+        return after && after.size === stat.size && after.mtimeMs === stat.mtimeMs && after.ctimeMs === stat.ctimeMs;
+      }));
+      const batch = candidates.filter((_, i) => current[i]);
+      result.filesFailed += candidates.length - batch.length;
+      if (!batch.length) return;
+      try {
+        const counts = await write(() => performanceSpans.sync("memory.refresh", () => db.transaction(() => batch.map(change => {
+          // A peer may have refreshed this file during I/O or lock admission.
+          if (identityOf(change.path) !== change.previous) return null;
+          db.exec("SAVEPOINT memory_source");
+          try {
+            const count = change.apply();
+            db.exec("RELEASE memory_source");
+            return count;
+          } catch {
+            db.exec("ROLLBACK TO memory_source");
+            db.exec("RELEASE memory_source");
+            return null;
+          }
+        })).immediate()));
+        for (const count of counts) {
+          if (count === null) result.filesFailed++;
+          else if (!count) result.filesSkipped++;
+          else result.entriesIndexed += count;
+        }
+      } catch { result.filesFailed += batch.length; }
+      await yieldToRuntime();
+    };
+
     for (const source of sources) {
       try {
         const stat = await fs.stat(source.path);
-        if (!stat.isFile() || stat.size > 4 * 1024 * 1024) {
-          await write(() => performanceSpans.sync("memory.refresh", () => db.transaction(() => this.removeSource(source.path))()));
-          result.filesSkipped++; continue;
-        }
-        const { identity, previous } = performanceSpans.sync("memory.refresh", () => ({
-          identity: JSON.stringify([stat.size, stat.mtimeMs, stat.ctimeMs, source.project, source.sourceKind, source.engine, source.loadedByDefault,
-            ["codex_memory", "codex_summary", "rollout_summary"].includes(source.sourceKind) ? nativeResolution : null]),
-          previous: db.query<{ identity: string }, [string]>("SELECT identity FROM memory_files WHERE path = ?").get(source.path),
-        }));
-        if (previous?.identity === identity) { result.filesSkipped++; continue; }
-        const content = await fs.readFile(source.path, "utf8");
-        const after = await fs.stat(source.path);
-        if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) { result.filesFailed++; continue; }
-        result.filesRead++;
-        const entries = performanceSpans.sync("memory.refresh", () =>
-          [...new Map(parseMemory(source, content).map(entry => [entry.anchor, entry])).values()]);
-        await write(() => performanceSpans.sync("memory.refresh", () => db.transaction(() => {
-          this.removeSource(source.path);
-          for (const entry of entries) {
-            const id = "m_" + crypto.createHash("sha256").update(`${source.engine}\0${source.path}\0${entry.anchor}`).digest("hex").slice(0, 24);
-            const clean = (text: string, limit: number) => byteBound(hardenedRedact(text), limit);
-            const title = clean(entry.title, 160), summary = clean(entry.summary, 400), body = clean(entry.body, 2048);
-            const redacted = [entry.title, entry.summary, entry.body, entry.keywords ?? ""].some(text => hardenedRedact(text) !== text);
-            const flags = redacted ? ["redacted_secret"] : [];
-            if (source.sourceKind === "claude_index" && source.loadedByDefault === false) flags.push("deferred_index");
-            const date = entry.writtenAt ? Date.parse(entry.writtenAt) : NaN;
-            db.query("INSERT INTO memory_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(id, source.engine, entry.kind, entry.project ? "project" : "global", entry.project ? canonicalProject(entry.project) : null, source.path, source.sourceKind, title, summary, body, Number.isFinite(date) ? new Date(date).toISOString() : stat.mtime.toISOString(), JSON.stringify(flags));
-            const searchableBody = entry.keywords ? clean(entry.body + "\n" + entry.keywords, 2048) : body;
-            db.query("INSERT INTO memory_fts VALUES (?, ?, ?, ?)").run(id, title, summary, searchableBody);
+        const native = nativeSource(source);
+        const fields = [stat.size, stat.mtimeMs, stat.ctimeMs, source.project, source.sourceKind, source.engine, source.loadedByDefault];
+        const stamp = (dependencies: unknown) => JSON.stringify([...fields, dependencies]);
+        const { previous, sameFile, unchanged } = performanceSpans.sync("memory.refresh", () => {
+          const previous = identityOf(source.path);
+          if (!native) return { previous, sameFile: false, unchanged: previous === stamp(null) };
+          let prior: unknown;
+          try { if (previous) prior = parseSqliteJson(previous, db); }
+          catch { /* Rebuild an unreadable derivative from its source. */ }
+          if (!Array.isArray(prior) || JSON.stringify(prior.slice(0, 7)) !== JSON.stringify(fields)) {
+            return { previous, sameFile: false, unchanged: false };
           }
-          db.query("INSERT OR REPLACE INTO memory_files VALUES (?, ?)").run(source.path, identity);
-        })()));
-        result.entriesIndexed += entries.length;
-        if (!entries.length) result.filesSkipped++;
+          const deps: unknown = prior[7];
+          const unchanged = Array.isArray(deps) && deps.every(item => Array.isArray(item) && typeof item[0] === "string"
+            && JSON.stringify(item) === JSON.stringify(resolution(item[0])));
+          return { previous, sameFile: true, unchanged };
+        });
+        if (!stat.isFile() || stat.size > 4 * 1024 * 1024) {
+          if (previous) pending.push({ path: source.path, previous, stat, apply: () => { this.removeSource(source.path); return 0; } });
+          else result.filesSkipped++;
+        } else if (unchanged) {
+          result.filesSkipped++;
+        } else {
+          const content = await fs.readFile(source.path, "utf8");
+          result.filesRead++;
+          const { entries, identity } = performanceSpans.sync("memory.refresh", () => {
+            const cwds = new Set<string>();
+            const parsed = parseMemory(source, content, cwd => { cwds.add(cwd); return resolve(cwd); });
+            // A sensitive or unusually large dependency list is re-derived
+            // from the source. Never persist unredacted note content here.
+            const deps = native ? [...cwds].map(resolution) : null;
+            const encoded = JSON.stringify(deps);
+            const identity = stamp(encoded.length <= 64 * 1024 && deps?.every(([cwd]) => cwd && hardenedRedact(cwd) === cwd) ? deps : null);
+            return { entries: [...new Map(parsed.map(entry => [entry.anchor, entry])).values()], identity };
+          });
+          bytes += stat.size;
+          pending.push({ path: source.path, previous, stat, apply: () => {
+            const changes = this.indexSource(db, source, entries, stat.mtime, sameFile ? "resolution" : previous ? "replace" : "new");
+            if (previous !== identity) db.query("INSERT OR REPLACE INTO memory_files VALUES (?, ?)").run(source.path, identity);
+            return changes;
+          } });
+        }
+        if (pending.length >= REFRESH_BATCH || bytes >= 1024 * 1024) await flush();
       } catch { result.filesFailed++; } // Counts only: paths and personal content never enter logs.
     }
+    await flush();
     if (options.complete && !result.filesFailed) {
-      // Only absent source files leave the derivative. Disuse never removes anything.
-      await write(() => performanceSpans.sync("memory.refresh", () => {
+      const absent = performanceSpans.sync("memory.refresh", () => {
         const listed = new Set(sources.map(source => source.path));
-        db.transaction(() => {
-          for (const row of db.query<{ path: string }, []>("SELECT path FROM memory_files").all()) {
-            if (listed.has(row.path)) continue;
-            this.removeSource(row.path);
-          }
-        })();
-      }));
+        return db.query<{ path: string; identity: string }, []>("SELECT path, identity FROM memory_files").all()
+          .filter(row => !listed.has(row.path));
+      });
+      for (let i = 0; i < absent.length; i += REFRESH_BATCH) {
+        const batch = absent.slice(i, i + REFRESH_BATCH);
+        await write(() => performanceSpans.sync("memory.refresh", () => db.transaction(() => {
+          for (const row of batch) if (identityOf(row.path) === row.identity) this.removeSource(row.path);
+        }).immediate()));
+        await yieldToRuntime();
+      }
     }
     return result;
+  }
+
+  private indexSource(db: BunDatabase, source: MemorySource, entries: ParsedMemory[], mtime: Date, mode: "resolution" | "replace" | "new") {
+    // A project move leaves the anchor, ledger and searchable text intact.
+    const old = new Map<string, string | null>();
+    if (mode === "resolution") {
+      const rows = db.query<{ id: string; project: string | null }, [string, string, string]>(
+        "SELECT id, project FROM memory_entries WHERE engine = ? AND sourceKind = ? AND sourcePath = ?",
+      ).all(source.engine, source.sourceKind, source.path);
+      for (const row of rows) old.set(row.id, row.project);
+    } else if (mode === "replace") this.removeSource(source.path);
+    let changes = 0;
+    for (const entry of entries) {
+      const id = "m_" + crypto.createHash("sha256").update(`${source.engine}\0${source.path}\0${entry.anchor}`).digest("hex").slice(0, 24);
+      const project = entry.project ? canonicalProject(entry.project) : null;
+      const scope = project ? "project" : "global";
+      if (old.has(id)) {
+        const prior = old.get(id);
+        old.delete(id);
+        if (project !== prior) {
+          db.query("UPDATE memory_entries SET project = ?, scope = ? WHERE id = ?").run(project, scope, id);
+          changes++;
+        }
+        continue;
+      }
+      const clean = (text: string, limit: number) => byteBound(hardenedRedact(text), limit);
+      const title = clean(entry.title, 160), summary = clean(entry.summary, 400), body = clean(entry.body, 2048);
+      const redacted = [entry.title, entry.summary, entry.body, entry.keywords ?? ""].some(text => hardenedRedact(text) !== text);
+      const flags = redacted ? ["redacted_secret"] : [];
+      if (source.sourceKind === "claude_index" && source.loadedByDefault === false) flags.push("deferred_index");
+      const date = entry.writtenAt ? Date.parse(entry.writtenAt) : NaN;
+      db.query("INSERT INTO memory_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(id, source.engine, entry.kind, scope, project, source.path, source.sourceKind, title, summary, body, Number.isFinite(date) ? new Date(date).toISOString() : mtime.toISOString(), JSON.stringify(flags));
+      const searchableBody = entry.keywords ? clean(entry.body + "\n" + entry.keywords, 2048) : body;
+      db.query("INSERT INTO memory_fts VALUES (?, ?, ?, ?)").run(id, title, summary, searchableBody);
+      changes++;
+    }
+    if (old.size) {
+      const ids = JSON.stringify([...old.keys()]);
+      db.query("DELETE FROM memory_fts WHERE id IN (SELECT value FROM json_each(?))").run(ids);
+      db.query("DELETE FROM memory_entries WHERE id IN (SELECT value FROM json_each(?))").run(ids);
+    }
+    return changes;
   }
 
   async search(input: { query: string; project?: string; reader?: "legatus"; kind?: MemoryKind; limit?: number; maxBytes?: number }) {

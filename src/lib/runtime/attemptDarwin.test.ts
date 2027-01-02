@@ -104,10 +104,11 @@ for (const route of ["ordinary", "cleaner"] as const) {
     const remove = filesystem.removeAttemptTree;
     let final = false, injected = 0;
     const hook = spyOn(filesystem, "removeAttemptTree").mockImplementation(async (...args) => {
-      const guard = args[4]!;
-      let calls = 0;
+      const guard = args[4]!, settings = args[8]!, before = settings.beforeRemoval;
+      // The final dispatch guard follows the free-space snapshot, even
+      // when the permission proof avoided another pass over the tree.
+      settings.beforeRemoval = () => { before?.(); final = true; };
       args[4] = () => {
-        final = ++calls === 3;
         try { return guard(); } finally { final = false; }
       };
       return remove(...args);

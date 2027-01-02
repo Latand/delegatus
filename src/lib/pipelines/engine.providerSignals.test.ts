@@ -621,6 +621,9 @@ test.each([1, 2])("a returning refusal host fences the last transcript read and 
   f.advance(61_000);
   await engineModule.recoverPipelineProviderTurn(id, ports);
   expect(latest()).toMatchObject({ n: n + 1, state: "pending" });
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  const original = prior.workerGrant!.id;
+  expect(activeWorkers()).toMatchObject([{ grant_id: original }]);
   hosts.resident.add(prior.conversationId!);
   ports.stageHostTreeStillRunning = () => null;
   ports.stopStageAgent = async () => ({ outcome: "deferred" });
@@ -631,8 +634,11 @@ test.each([1, 2])("a returning refusal host fences the last transcript read and 
     f.advance(61_000);
     await tickPipelines([], ports);
     expect(f.h.spawnInputs, held).toHaveLength(held === "clear" ? n + 1 : n);
+    if (held === "resident") expect(activeWorkers()).toMatchObject([{ grant_id: original }]);
   }
   expect(latest()).toMatchObject({ state: "running", effectiveRole: { engine: n === 1 ? "codex" : "claude" } });
+  expect(await releaseWorker(original, "verified-exit")).toBeFalse();
+  expect(activeWorkers()).toMatchObject([{ grant_id: latest().workerGrant!.id, binding: latest().launchId }]);
 });
 
 async function registryRefusal(name: string, alive: boolean) {
@@ -652,6 +658,15 @@ async function registryRefusal(name: string, alive: boolean) {
     status: alive ? "idle" : "dead", host: null, structuredHost: structuredHostFixture(alive ? captureProcessIdentity(process.pid) : dead, "codex-app-server"),
     claimEpoch: 1, claimOwner: alive ? "fixture-writer" : null, pendingAction: null,
   }).kind).toBe("settled");
+  // Swap the synthetic host and its reservation together. The durable
+  // stop must refer to the launch that actually holds the worker slot.
+  const { acquireWorker, releaseWorker } = await import("@/lib/state/workerSlots");
+  await releaseWorker(attempt.workerGrant!.id, "verified-exit");
+  const decision = await acquireWorker({ project: lane.project, directory: lane.repoDir, owner: "lane:" + lane.id,
+    generation: JSON.stringify([stageId, attempt.n, "local"]), kind: "local", dispatch: true,
+    binding: launchId, conversation: conversationId, now: f.h.ports.now() });
+  expect(decision.grant).toBeDefined();
+  attempt.workerGrant = decision.grant;
   Object.assign(attempt, { launchId, conversationId, sessionId: key.sessionId, agentPath, state: "running", completedAt: null, error: null });
   attempt.providerRecoveries!.pop();
   lane.state = "running";

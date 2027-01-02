@@ -60,6 +60,57 @@ function chargeDirectoryReads(costMs: number, directory?: string) {
   };
 }
 
+if (process.argv[2] === "--snapshot-slice") {
+  const now = Number(process.argv[3]), mode = process.argv[4], directory = process.argv[5]!;
+  const store = new AttemptTempStore();
+  const names: string[] = [];
+  let elapsed = 0;
+  Object.defineProperty(performance, "now", { value: () => elapsed });
+  const charge = (name: string) => {
+    names.push(name);
+    if (mode === "listing" && names.length >= 4) elapsed = 60_000;
+  };
+  const open = fs.opendirSync;
+  fs.opendirSync = (file, options) => {
+    const dir = open(file, options);
+    if (path.basename(String(file)) === "nested") {
+      const read = dir.readSync.bind(dir);
+      dir.readSync = () => {
+        const entry = read();
+        if (entry) charge(entry.name);
+        return entry;
+      };
+    }
+    return dir;
+  };
+  const { spyOn } = await import("bun:test");
+  const discovery = await import("./attemptCopyDiscovery");
+  const page = discovery.discoverAttemptCopies;
+  spyOn(discovery, "discoverAttemptCopies").mockImplementation((...args) => {
+    if (path.basename(args[0]) !== "nested") return page(...args);
+    let remaining = 5; // Initial deadline check and four records.
+    const result = page(args[0], args[1], () => remaining-- > 0 ? 0 : 1, 1);
+    result.names.forEach(charge);
+    if (!result.done) elapsed = 60_000;
+    return result;
+  });
+  try {
+    const result = await sweepAttemptTemps(store, {
+      now: () => now, budgetNow: () => elapsed, runBudgetMs: mode === "short" ? 3000 : 40_000,
+      scheduledOnly: true, requireExpired: true, availableBytes: () => 400e9, state: async () => "expired",
+      authority: async () => ({ state: "expired", expiresAt: now - 1, revision: "fixed", isCurrent: () => true }),
+      scan: () => ({ ownNamespace: null, processes: [] }),
+      references: async (original, current) => {
+        if (original === directory && (mode === "short" || mode === "restored" && current !== original))
+          throw new AttemptTempBudgetDeferred("tick deadline exhausted; retry next tick");
+        return true;
+      },
+    });
+    process.stdout.write(JSON.stringify({ result, names }) + "\n");
+  } finally { store.close(); }
+  process.exit(0);
+}
+
 if (process.argv[2] === "--legacy-copy-tick") {
   Date.now = () => Number(process.argv[3]);
   const live = process.argv[4];

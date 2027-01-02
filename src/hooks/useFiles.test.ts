@@ -1325,6 +1325,49 @@ function summaryCache(bodies: { summary: () => unknown; tasks?: (url: string) =>
   return { cache, requests };
 }
 
+test("changed workspace access fences full records at catalog headers even when revisions stand", async () => {
+  const before = filesAuthorityStamp("member-a", "before");
+  const after = filesAuthorityStamp("member-a", "after");
+  const summary = { files: [], tasks: [summaryTask("task-1", "task-v1:r1")], pipelines: [summaryLane("lane-1", "rev-1")],
+    flows: [], workflows: [], readProjection: "board-summary" };
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { release = resolve; });
+  let finish!: () => void;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      finish = () => { controller.enqueue(new TextEncoder().encode(JSON.stringify(summary))); controller.close(); };
+    },
+  });
+  let received!: () => void;
+  const headers = new Promise<void>(resolve => { received = resolve; });
+  const lane = (spec: string) => Response.json({ pipeline: { ...creationPipeline("lane-1"), spec }, revision: "rev-1" });
+  let changed = false;
+  const cache = createFilesClientCache(async url => {
+    if (url.startsWith("/api/tasks")) return Response.json({ tasks: [summaryTask("task-1", "task-v1:r1", { omitted: undefined, details: "Earlier detail" })] });
+    if (url.startsWith("/api/pipelines/")) return changed ? lane("Current detail") : pending;
+    if (changed) return new Response(body, { headers: { [FILES_AUTHORITY_HEADER]: after } });
+    return Response.json(summary, { headers: { [FILES_AUTHORITY_HEADER]: before } });
+  }, { served: stamp => { if (stamp === after) received(); } });
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("task-1")).toBe(true);
+    await cache.revalidate();
+    expect(cache.read().tasks[0]?.details).toBe("Earlier detail");
+    const late = cache.readPipelineRecord("lane-1");
+    changed = true;
+    const refreshing = cache.revalidate();
+    await headers;
+    expect(cache.read().tasks).toEqual([]);
+    finish();
+    await refreshing;
+    expect(cache.read().tasks[0]?.omitted).toEqual({ details: true });
+    expect(await cache.readPipelineRecord("lane-1")).toBe(true);
+    release(lane("Earlier detail"));
+    expect(await late).toBe(false);
+    expect(cache.read().pipelines[0]?.spec).toBe("Current detail");
+  } finally { cache.dispose(); }
+});
+
 test("a full task record replaces its summary row only while the revisions match, and keeps the summary's derivations", async () => {
   let rows = [summaryTask("task-1", "task-v1:r1")];
   const full = { ...summaryTask("task-1", "task-v1:r1", { project: "stored-project", status: "assigned", details: "Agent context" }) } as Record<string, unknown>;

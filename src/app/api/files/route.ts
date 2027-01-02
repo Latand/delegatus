@@ -1,3 +1,4 @@
+import { timedFiles, type FilesTiming } from "@/lib/filesTiming";
 import { NextResponse } from "next/server";
 import { workspaceRoute, requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 import { createWorkspaceFilesResponder, filesAuthorityFor } from "@/lib/team/workspaceFilesResponse";
@@ -13,7 +14,7 @@ import { HEAD as operatorHEAD } from "./operatorProjection";
 
 const scopedFilesResponse = createWorkspaceFilesResponder(filesResponse, requestWorkspaceScope);
 
-async function memberFiles(request: Request): Promise<Response> {
+async function memberFiles(request: Request, timing?: FilesTiming): Promise<Response> {
   const scope = requestWorkspaceScope(request);
   const params = new URL(request.url).searchParams;
   if (params.get("view") === "phone-cards") {
@@ -33,14 +34,16 @@ async function memberFiles(request: Request): Promise<Response> {
     if (!body || filesAuthorityFor(current) !== authority || (current && !current.owner)) return empty();
     return new Response(body, { headers: { [FILES_AUTHORITY_HEADER]: authority, "content-type": "application/json", "cache-control": "private, no-store" } });
   }
-  const response = await (!scope || scope.owner ? filesResponse(request, after) : scopedFilesResponse(request, scope, after));
+  const response = await (!scope || scope.owner ? filesResponse(request, after, timing) : scopedFilesResponse(request, scope, after, timing));
   /* The scope this request was served under, so the browser keeps the body for
      that member only, whoever its views still name. */
   if (response.status === 200 || response.status === 304) response.headers.set(FILES_AUTHORITY_HEADER, filesAuthorityFor(scope));
   return response;
 }
 
-export const GET = workspaceRoute("/api/files", memberFiles, true);
+export const GET = timedFiles(workspaceRoute("/api/files", memberFiles, true, (caller, timing) => {
+  if (timing) timing.caller = caller;
+}));
 export const HEAD = workspaceRoute("/api/files", (request: Request) => {
   const scope = requestWorkspaceScope(request);
   return !scope || scope.owner ? operatorHEAD(request) : new NextResponse(null, { headers: { "cache-control": "private, no-store" } });

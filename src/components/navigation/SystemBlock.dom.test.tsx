@@ -387,3 +387,24 @@ test("folded, the block is one row with no name and no number, asks for nothing,
     mounted = null;
   }
 });
+
+test.each(["en", "uk"] as const)("a first refusal keeps live values and shows the retry time until success in %s", async locale => {
+  setLocale(locale);
+  const retryAt = new Date((NOW + 600) * 1000).toISOString();
+  const live = { source: "live", staleSince: null, reason: null, pollMinutes: 30 };
+  accounts.claude.accounts = [account("main", "Main", { weekly: week(15), checked: NOW - 120 }), account("work", "Work")];
+  limits = { ...limits, claude: { weekly: week(15), capturedAt: NOW - 120, session: null, plan: null },
+    provenance: { claude: { ...live, reason: "oauth-rate-limited", retryAt }, codex: none } };
+  const host = await mount();
+  const notice = translate(locale, "limits.rateLimitedRetry", { time: "09:34" });
+  expect(left(host, "main")).toBe("85%");
+  expect(words(host, "main")).toContain(notice);
+  expect(words(host, "main")).toContain("09:22");
+  expect(words(host, "work")).not.toContain(notice);
+  expect(line(host, "main").className).not.toContain("opacity-60");
+  expect(line(host, "main").querySelector("[data-limits-stale-dot]")?.getAttribute("title")).toContain(notice);
+  limits = { ...limits, provenance: { claude: live, codex: none } };
+  await advance(60_000);
+  expect(words(host, "main")).not.toContain(notice);
+  expect(line(host, "main").querySelector("[data-limits-stale-dot]")).toBeNull();
+});

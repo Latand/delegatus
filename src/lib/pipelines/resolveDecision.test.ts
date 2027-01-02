@@ -150,10 +150,18 @@ const attemptsOf = (stageId: string) => current().runs.find((run) => run.stageId
 
 const manager = agent("conversation_creator");
 const drainBefore = process.env.LLV_PIPELINE_ACTIVATION_DRAIN;
-afterEach(() => {
+const fixtureState = process.env.LLV_STATE_DIR;
+afterEach(async () => {
   if (drainBefore === undefined) delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN;
   else process.env.LLV_PIPELINE_ACTIVATION_DRAIN = drainBefore;
   delete process.env.LLV_PIPELINE_RESOLVE_DECISION;
+  if (process.env.LLV_STATE_DIR !== fixtureState) return;
+  // Each test discards its simulated hosts. Release their slots before
+  // the next scenario reuses the same launch IDs in this private store.
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  for (const worker of activeWorkers()) {
+    if (worker.owner.startsWith("lane:")) await releaseWorker(worker.grant_id, "verified-exit");
+  }
 });
 
 async function parked() {

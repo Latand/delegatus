@@ -40,6 +40,7 @@ test("state reopens with every declared index and preserves all table data", () 
       fixture.exec("INSERT INTO pipeline_provision_slot VALUES ('fixture',424242,'cache')");
       fixture.exec("INSERT INTO pipeline_provision_wait VALUES ('fixture','resource',9,4)");
       fixture.exec("UPDATE pipeline_tick_cursor SET row_order=4,row_key='fixture'");
+      fixture.exec("INSERT INTO pipeline_report_wait(row_key,conversation,report_seq,due_at) VALUES ('fixture','conversation_fixture',3,424242)");
       fixture.exec("INSERT INTO pipeline_ref_inputs VALUES ('pipelines','fixture','{}')");
       fixture.exec("INSERT INTO pipeline_attempt_refs VALUES ('fixture',1,'build',1,0,0,0,1,1)");
       fixture.exec("INSERT INTO pipeline_owner_refs VALUES ('pipelines','fixture','conversation','conversation_fixture',1)");
@@ -499,6 +500,7 @@ const fixtureSources: Record<string, string[]> = {
   state: [
     "lib/state/sqliteStateStore.ts", "lib/state/pipelineControllerIndex.ts", "lib/state/capacityQueue.ts",
     "lib/state/pipelineControllerSchedule.ts", "lib/state/pipelineControllerReferences.ts", "lib/state/historyProjection.ts",
+    "lib/state/pipelineReportSchedule.ts",
     "lib/state/pipelineEvidenceIndex.ts", "lib/state/taskListIndexes.ts", "lib/decisions/schema.ts",
     "lib/memory/rolePanelSchema.ts", "lib/monitor/seatAgendaSchema.ts",
     "lib/prototypeReview/legatusDecisionSchema.ts", "lib/prototypeReview/legatusTimerSchema.ts",

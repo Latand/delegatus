@@ -1,5 +1,13 @@
 import { defaultPipelinePorts, expect, test, fs, path, spawn, stopFixtureProcess, realWorktreeLane, tickPipelines, loadPipelines, savePipelines, patchPipeline } from "./engine.fixture";
 
+/** A setup that failed before its launch holds no worker, so the slot the
+ * fixture's first launch took is returned with the rest of its trace. */
+async function releaseLaunch(attempt: ReturnType<typeof loadPipelines>[number]["runs"][number]["attempts"][number]) {
+  const { releaseWorker } = await import("@/lib/state/workerSlots");
+  expect(await releaseWorker(attempt.workerGrant!.id, "verified-exit")).toBe(true);
+  delete attempt.workerGrant;
+}
+
 test.each(["deleted", "removed", "resume", "retry", "occupied", "peer", "missing-ref", "held-branch", "locked", "held-at-refusal", "locked-at-refusal", "held-reappeared", "locked-reappeared", "reappeared", "reappeared-at-refusal", "symlink-reappeared", "present-dirty", "wrong-at-list", "wrong-at-first-ref", "wrong-at-second-ref", "foreign-at-refusal"] as const)(
   "activation handles a %s lane checkout before dependency setup", async shape => {
     const f = await realWorktreeLane("missing-checkout", [
@@ -22,6 +30,7 @@ test.each(["deleted", "removed", "resume", "retry", "occupied", "peer", "missing
       // A setup failure has not reserved a host or a launch receipt.
       previous.launchId = previous.conversationId = previous.sessionId = previous.agentPath = previous.paneId = null;
       delete previous.activation;
+      await releaseLaunch(previous);
       lane.cursor = { stageId: "build", state: "pending", input: null, activatedBy: null };
       lane.state = "running";
       savePipelines([lane]);
@@ -231,6 +240,7 @@ for (const shape of ["deleted-tip", "other-stale-registration", "other-locked-re
       previous.error = "interrupted setup";
       previous.launchId = previous.conversationId = previous.sessionId = previous.agentPath = previous.paneId = null;
       delete previous.activation;
+      await releaseLaunch(previous);
       lane.cursor = { stageId: "build", state: "pending", input: null, activatedBy: null };
       lane.state = "running";
       savePipelines([lane]);
@@ -310,6 +320,7 @@ for (const shape of ["foreign-branch", "detached"] as const) {
       previous.error = "interrupted setup";
       previous.launchId = previous.conversationId = previous.sessionId = previous.agentPath = previous.paneId = null;
       delete previous.activation;
+      await releaseLaunch(previous);
       lane.cursor = { stageId: "build", state: "pending", input: null, activatedBy: null };
       lane.state = "running";
       savePipelines([lane]);
@@ -370,6 +381,7 @@ test("independent recovery probe: registration changes owner after final ref rea
     previous.error = "interrupted setup";
     previous.launchId = previous.conversationId = previous.sessionId = previous.agentPath = previous.paneId = null;
     delete previous.activation;
+    await releaseLaunch(previous);
     lane.cursor = { stageId: "build", state: "pending", input: null, activatedBy: null };
     lane.state = "running";
     savePipelines([lane]);
@@ -437,6 +449,7 @@ test.skipIf(process.platform !== "linux" || !Bun.which("cc")).each(["removed", "
       previous.error = "interrupted setup";
       previous.launchId = previous.conversationId = previous.sessionId = previous.agentPath = previous.paneId = null;
       delete previous.activation;
+      await releaseLaunch(previous);
       lane.cursor = { stageId: "build", state: "pending", input: null, activatedBy: null };
       lane.state = "running";
       savePipelines([lane]);
@@ -618,6 +631,7 @@ test("a peer taking the absent destination after the final listing retains every
     previous.error = "interrupted setup";
     previous.launchId = previous.conversationId = previous.sessionId = previous.agentPath = previous.paneId = null;
     delete previous.activation;
+    await releaseLaunch(previous);
     lane.cursor = { stageId: "build", state: "pending", input: null, activatedBy: null };
     lane.state = "running";
     savePipelines([lane]);

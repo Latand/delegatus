@@ -368,7 +368,9 @@ test("a summary rewrite that never reports expires with the original named refus
 
 
 
-test("a legacy terminal-output PR refusal rewrites the producer summary while its output commit stays local", async () => {
+for (const resident of [false, true]) test(resident
+  ? "a terminal-output summary rewrite waits for the review host to exit"
+  : "a legacy terminal-output PR refusal rewrites the producer summary while its output commit stays local", async () => {
   const f = await fixture();
   try {
     await f.commit(); f.setExisting(); await f.finish();
@@ -382,10 +384,18 @@ test("a legacy terminal-output PR refusal rewrites the producer summary while it
     fs.writeFileSync(path.join(f.worktree, "review.md"), "Review passed.\n");
     f.h.setConversationActive(false);
     const sends: string[] = [];
+    f.h.setHostsResident(resident);
     f.h.ports.resumeSeveredTurn = async input => { sends.push(input.conversationId); f.h.setConversationActive(true); return true; };
     await engineModule.reportStageCompletion({ verdict: "pass", summary: "Review passed." },
       { kind: "agent", role: "reviewer", conversationId: "conversation_stage_2" }, f.h.ports);
     await tickPipelines([finishReported(f.h, "/codex/stage-2.jsonl", "pass", "Review passed.")], f.h.ports);
+    if (resident) {
+      expect(sends).toEqual([]);
+      const waiting = loadPipelines().find(p => p.id === f.id)!;
+      expect(waiting.runs[0]!.attempts[0]!.workerHold?.reason).toBe("predecessor");
+      f.h.setHostsResident(false);
+      await tickPipelines([], f.h.ports);
+    }
     const rewriting = loadPipelines().find(p => p.id === f.id)!;
     expect(sends).toEqual(["conversation_stage_1"]);
     const accepted = rewriting.lastPassedCommit;

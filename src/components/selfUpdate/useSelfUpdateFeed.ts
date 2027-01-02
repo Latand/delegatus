@@ -1,5 +1,7 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
+
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { Snapshot } from "@/lib/selfUpdate/types";
@@ -47,6 +49,7 @@ export const DRAIN_DECISION_EVENT = "llv:auto-drain-decision";
 /** `work: false` leaves out the work in progress, which only the dialog
     shows: a background reader then never starts the reading of it. */
 export function useSelfUpdateFeed(readOnly = false, work = true): Feed {
+  const member = useOwnerReadsWithheld();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [live, setLive] = useState<Live>("connecting");
   const [offline, setOffline] = useState(false);
@@ -75,6 +78,8 @@ export function useSelfUpdateFeed(readOnly = false, work = true): Feed {
   }, [current]);
 
   useEffect(() => {
+    if (member) return;
+    let active = true;
     closed.current = false;
     const query = [readOnly ? "readOnly=1" : "", work ? "" : "work=0"].filter(Boolean).join("&");
     const suffix = query ? `?${query}` : "";
@@ -118,6 +123,12 @@ export function useSelfUpdateFeed(readOnly = false, work = true): Feed {
         const read = selfUpdateTicket();
         try {
           const response = await fetch(`/api/self-update${suffix}`, { cache: "no-store" });
+          if (!active) return;
+          if (response.status === 403 && (await response.clone().json().catch(() => null))?.code === "workspace_forbidden") {
+            if (!active) return;
+            stopPolling();
+            return;
+          }
           if (response.status === 503) {
             const body = await response.json().catch(() => null) as { code?: string; error?: string } | null;
             if (body?.code === "snapshot-failed") {
@@ -155,12 +166,13 @@ export function useSelfUpdateFeed(readOnly = false, work = true): Feed {
     connect();
     return () => {
       window.removeEventListener(DRAIN_DECISION_EVENT, onDecision);
+      active = false;
       closed.current = true;
       source.current?.close();
       source.current = null;
       stopPolling();
     };
-  }, [accept, current, readOnly, work]);
+  }, [member, accept, current, readOnly, work]);
 
   return { snapshot, live, offline, failure, accept };
 }

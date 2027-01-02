@@ -11,7 +11,7 @@ import type { PipelineStageHostRef } from "./types";
 import type { HostTerminationProgress } from "./hostTerminationProof";
 import type { IdleStopBinding } from "./stageControlCustody";
 
-export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
+export function recordedProcessTerminated(identity: ProcessIdentity, unreapedIsGone = false): boolean {
   if (!Number.isSafeInteger(identity.pid) || identity.pid <= 0) return false;
   try {
     const currentBoot = systemBootEpoch();
@@ -24,7 +24,7 @@ export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
     if (process.platform === "linux" && identity.bootEpoch && currentBoot && identity.bootEpoch !== currentBoot) {
       return differentKernelBoot(identity.bootEpoch, currentBoot);
     }
-    return processIdentityStatus(identity, {
+    const status = processIdentityStatus(identity, {
       pidAlive: pid => {
         if (process.platform !== "linux") return procBackend.pidAlive(pid);
         try { fs.statSync(`/proc/${pid}`); return true; }
@@ -42,7 +42,8 @@ export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
       },
       processIdentity: pid => procBackend.processIdentity(pid),
       bootEpoch: () => currentBoot,
-    }) === "dead";
+    });
+    return status === "dead" || unreapedIsGone && procBackend.processExited(identity.pid);
   } catch { return false; }
 }
 
@@ -52,6 +53,9 @@ export type HostTerminationProbe = { terminated: boolean; progress?: HostTermina
 export type HostTerminationInput = { owner: string; identities: readonly ProcessIdentity[]; identitySources?: readonly (readonly ProcessIdentity[])[];
   identitySourceRevision?: string; progress?: HostTerminationProgress; limit?: number;
   parkedRefusalStop?: { binding: IdleStopBinding; delivered: boolean };
+  /** Count an exited process its parent has not reaped as gone. It can run
+      nothing more, so it holds no worker slot (#2967). */
+  unreapedIsGone?: boolean;
   scopeState?: (unit: string) => Promise<string> };
 // The checkpoint token holds bounded dependency evidence, never a registry-wide
 // revision. Weak ownership makes replacing the registry object a refusal too.
@@ -86,7 +90,7 @@ function launchExitEvidence(registry: ReturnType<typeof agentRegistry>, key: Lau
   return { entry, waiters, revision };
 }
 
-export async function probePipelineStageHostTermination(target: PipelineStageHostRef, input: HostTerminationInput): Promise<HostTerminationProbe> {
+export async function probePipelineStageHostTermination(target: PipelineStageHostRef, input: HostTerminationInput, registry = agentRegistry()): Promise<HostTerminationProbe> {
   const unknown: HostTerminationProbe = { terminated: false, checked: 0 };
 
   try {
@@ -94,7 +98,6 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
     // Preparation, source reads, scope probes and PID probes share this tick
     // budget. A zero budget returns before cloning conversation history.
     if (limit < 8 || (input.identitySources?.length ?? 0) > 64) return unknown;
-    const registry = agentRegistry();
     const owner = input.owner, identitySourceRevision = input.identitySourceRevision;
     const identities = input.identities, externalSources = input.identitySources;
     const stop = input.parkedRefusalStop;
@@ -114,7 +117,7 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
     const sourceRevision = launch
       ? JSON.stringify(["launch", registryOwner(registry), launchKey, launch.revision])
       : JSON.stringify([registryOwner(registry), selectedTarget, conversation]);
-    const sourceCurrent = () => pipelineStageHostTerminationSourceCurrent(sourceRevision);
+    const sourceCurrent = () => pipelineStageHostTerminationSourceCurrent(sourceRevision, registry);
     const sequence = crypto.createHash("sha256").update(JSON.stringify(conversation
       ? ["termination-sequence-v3", owner, registry.filename, identitySourceRevision ?? null, conversation.id,
         conversation.version, conversation.aliases, target.agentPath, systemBootEpoch()]
@@ -209,7 +212,7 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
         at -= identities.length;
       }
       if (!identity) return unknown;
-      if (!recordedProcessTerminated(identity)) break;
+      if (!recordedProcessTerminated(identity, input.unreapedIsGone)) break;
       next++;
     }
     if (!inputCurrent() || !sourceCurrent()) return unknown;
@@ -229,9 +232,8 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
 
 /** Synchronous fence used inside the SQLite write checkpoint after async scope
  * evidence and all bounded process pages have completed. */
-export function pipelineStageHostTerminationSourceCurrent(sourceRevision: string): boolean {
+export function pipelineStageHostTerminationSourceCurrent(sourceRevision: string, registry = agentRegistry()): boolean {
   try {
-    const registry = agentRegistry();
     const source = JSON.parse(sourceRevision);
     if (source[0] === "launch") {
       const [, owner, key, revision] = source as [string, string, LaunchEvidenceKey, string];
@@ -242,6 +244,20 @@ export function pipelineStageHostTerminationSourceCurrent(sourceRevision: string
     return registryOwners.get(registry) === owner
       && JSON.stringify(registry.livenessConversationIdentity(target)) === JSON.stringify(evidence);
   } catch { return false; }
+}
+
+// Only a cursor. The probe rechecks the owner, source revision and boot
+// epoch on each page. Eviction or a restart simply starts the proof over.
+const workerProgress = new Map<string, HostTerminationProgress>();
+export async function workerTerminationProbe(owner: string,
+  probe: (input: HostTerminationInput) => HostTerminationProbe | Promise<HostTerminationProbe>) {
+  const result = await probe({ owner, identities: [], progress: workerProgress.get(owner), unreapedIsGone: true });
+  workerProgress.delete(owner);
+  if (!result.terminated && result.progress) {
+    if (workerProgress.size >= 512) workerProgress.delete(workerProgress.keys().next().value!);
+    workerProgress.set(owner, result.progress);
+  }
+  return result;
 }
 
 /** Point probe for callers without durable progress. */

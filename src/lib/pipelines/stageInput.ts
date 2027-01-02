@@ -9,6 +9,7 @@ import { RoleMemoryChanged, withCurrentRoleMemory, withoutStoredLessonsAsync } f
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 
 import { prepareControllerArtifactDirectory, protectExistingControllerArtifacts } from "./controllerArtifacts";
+import { withLaneIndexLockRecovery } from "./indexLock";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { publicationRefusalText } from "./publicationRefusal";
 import { isStagePromptContext, renderStagePrompt, type StagePromptContext } from "./prompts";
@@ -86,6 +87,7 @@ async function composeCurrentStageInput(
   pipeline: Pipeline, stage: PipelineStage, role: EffectivePipelineRole, previousOutput: string,
   worktreeDir: string, exec: ExecPort, reserveBytes: number, context: StagePromptContext,
 ): Promise<string> {
+  exec = withLaneIndexLockRecovery(pipeline, exec);
   const revision = storedLessonRevision();
   const assertPrivacy = () => {
     if (storedLessonRevision() !== revision) throw new RoleMemoryChanged();

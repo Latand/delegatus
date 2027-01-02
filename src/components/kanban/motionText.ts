@@ -11,6 +11,7 @@ export interface MotionInput {
   /** A lane row on the card states how its work ended. */
   laneShown?: boolean;
   taskTitle?: string;
+  workerWaitShown?: boolean;
   cpuWaiting?: boolean;
 }
 
@@ -28,14 +29,15 @@ export interface MotionParts {
 }
 
 /** What the motion line says, or null when it is not drawn. */
-export function motionParts(t: TFunction, locale: Locale, { finding, motion, working, nowMs, laneShown = false, taskTitle, cpuWaiting = false }: MotionInput): MotionParts | null {
+export function motionParts(t: TFunction, locale: Locale, { finding, motion, working, nowMs, laneShown = false, taskTitle, workerWaitShown = false, cpuWaiting = false }: MotionInput): MotionParts | null {
   const recurred = finding && finding.count > 1 ? finding : null;
   const held = cpuWaiting && motion.key === "working";
   /* A stopped task with no declared reason and a lane row under it: the row
      says how the work ended, so «no reason given» would only contradict it. */
-  const quiet = motion.key === "not-started" || motion.key === "done" || (laneShown && motion.key === "stopped" && !motion.reason) || held;
-  if (quiet && !recurred) return null;
   const hold = typeof motion.reason === "object" ? motion.reason : null;
+  const repeatedWait = workerWaitShown && hold?.kind === "worker";
+  const quiet = repeatedWait || motion.key === "not-started" || motion.key === "done" || (laneShown && motion.key === "stopped" && !motion.reason) || held;
+  if (quiet && !recurred && !(repeatedWait && hold.note)) return null;
   const dateText = (at: string) => new Date(at).toLocaleString(locale === "uk" ? "uk-UA" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   const ageSince = (at: string) => fmtAgeWith(t, Math.max(0, (nowMs - Date.parse(at)) / 1000));
   const date = hold?.until ? dateText(hold.until) : "";

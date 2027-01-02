@@ -23,10 +23,10 @@ export function fmtQuotaStaleHint(stale: boolean, observedAt: number | null, loc
 }
 
 export function fmtLimitsFailureReason(meta: LimitsProvenance, locale: Locale): string | null {
-  if (meta.source !== "unavailable" && meta.source !== "cache") return null;
   if (meta.reason === LIMITS_REAUTH_REQUIRED_REASON) return translate(locale, "limits.reauthRequired");
-  if (meta.reason !== LIMITS_RATE_LIMITED_REASON || !meta.retryAt) return null;
-  const retryAt = new Date(meta.retryAt);
+  const deadline = meta.reason === LIMITS_RATE_LIMITED_REASON ? meta.retryAt : meta.providerRetryAt;
+  if (!deadline) return null;
+  const retryAt = new Date(deadline);
   if (Number.isNaN(retryAt.getTime())) return translate(locale, "limits.rateLimited");
   return translate(locale, "limits.rateLimitedRetry", {
     time: retryAt.toLocaleTimeString(bcp47(locale), { hour: "2-digit", minute: "2-digit", hour12: false }),

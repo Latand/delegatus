@@ -132,6 +132,10 @@ const otherSeconds: Record<string, number> = {
   "src/lib/mcp/stdio.recovery.integration.test.ts": 123,
   "src/lib/pipelines/parkedPublication.test.ts": 102,
   "src/lib/pipelines/publicationProducerRepair.test.ts": 70,
+  // These two outlast the 300 second file limit on hosted runners and need its
+  // longer retry. One shard has room for one such retry.
+  "src/lib/pipelines/publicationRepairHandoff.test.ts": 465,
+  "src/lib/pipelines/runtimeSwitch.test.ts": 300,
   "src/lib/pipelines/stageAttemptPush.attemptAncestry.test.ts": 79,
   "src/lib/pipelines/stageAttemptPush.mainAncestry.test.ts": 25,
   "src/lib/runtime/structuredMessageDelivery.test.ts": 29,
