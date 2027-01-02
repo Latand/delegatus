@@ -202,7 +202,8 @@ interface ControllerState {
   activeQueue: StructuredDeliveryQueue | null;
   activeRegistry: AgentRegistry | null;
   activeHosts: Map<string, EngineHost> | null;
-  publishChains?: Map<string, Promise<void>>;
+  /** Per registry file, then per session key. */
+  publishChains?: Map<string, Map<string, Promise<void>>>;
   eventJournal?: { client: RuntimeHostClient };
   heapCounts?: (() => { registrations: number; attachments: number; pendingPublishChains: number }) | null;
   readMcpObservation?: ((conversationId: string) => ViewerMcpObservation | undefined) | null;
@@ -885,8 +886,13 @@ export const HOSTLESS_SETTLE_INTERVAL_MS = 60_000;
     to rows already read, longest ago first. */
 const HOSTLESS_SETTLE_BATCH = 64;
 
+/** The runtime host predates the coverage question, and its zero for an ACP
+    engine can mean that the receipts expired. Its successor can answer. */
+class ReplayCoverageUnansweredError extends Error {}
+
 // Live delivery and cold replay must use the same privacy projection and
-// producer keys. A turn's pending text commits before its cursor advances.
+// producer keys. A turn's pending text commits before its end does, but the
+// cursor can pass a delta whose own end is still held here.
 function journalProjection(conversationId: string, key: string, engine: SessionKey["engine"]) {
   const project = createEngineHostLedgerProjection();
   return (event: RuntimeEvent) => {
@@ -2285,7 +2291,10 @@ export async function bindStructuredDeliveryQueue(
   const inheritedRetries = new Map<string, ReturnType<typeof setTimeout>>();
   // An accepted append can outlive both its registration and a queue swap.
   // Keep the per-key tail until the last write settles across generations.
-  const publishChains = state.publishChains ??= new Map<string, Promise<void>>();
+  // Another registry can hold the same session key and owes it no order.
+  const registryChains = state.publishChains ??= new Map<string, Map<string, Promise<void>>>();
+  const publishChains = registryChains.get(registry.filename) ?? new Map<string, Promise<void>>();
+  registryChains.set(registry.filename, publishChains);
   // An explicit retry reports its own error. The next writer only waits for
   // settlement, so one refused append cannot poison a resumed conversation.
   const sequencePublication = <T>(key: string, write: () => Promise<T>): Promise<T> => {
@@ -2491,16 +2500,13 @@ export async function bindStructuredDeliveryQueue(
     let settled = 0;
     for (const [conversationId, row] of pending) {
       if (superseded()) break;
-      const previous = settledRows.get(conversationId);
-      if (previous?.replayPending) {
-        const entry = registry.hostEntry(row.key);
-        if (entry && !await sequencePublication(row.key, () => tryReplay(entry, conversationId, () => {}))) {
-          previous.sweep = settleSweep;
-          continue;
-        }
-        if (superseded()) break;
-        previous.replayPending = false;
-      }
+      const entry = registry.hostEntry(row.key);
+      /* The reaper can end a row between startups. Its output is owed from then
+         on. A replay that has to wait does not keep the turn open meanwhile. */
+      const replay = entry && (settledRows.get(conversationId)?.replayPending || entry.structuredHost?.replayOwed)
+        ? await sequencePublication(row.key, () => tryReplay(entry, conversationId, () => {})) : null;
+      if (superseded()) break;
+      if (replay === "owed") settledRows.set(conversationId, { endedAt: row.endedAt, sweep: settleSweep, replayPending: true });
       let session: RuntimeSession | null;
       /* A read that failed says nothing: the row is asked about again on the
          next sweep, and the rest of this one is left for then too. */
@@ -2519,7 +2525,8 @@ export async function bindStructuredDeliveryQueue(
         catch { break; }
         settled += 1;
       }
-      settledRows.set(conversationId, { endedAt: row.endedAt, sweep: settleSweep });
+      if (replay !== "owed") settledRows.set(conversationId, { endedAt: row.endedAt, sweep: settleSweep });
+      if (replay === "done") await settleReplay(entry!);
     }
     return settled;
   };
@@ -3126,10 +3133,10 @@ export async function bindStructuredDeliveryQueue(
   // waiting on the runtime host. After a process restart there is no adapter
   // to reattach. Recover from the file ledger under the same per-key order
   // as registration, before acknowledging the startup archive sweep.
-  const replayFinishedHost = async (entry: AgentRegistryEntry, conversationId: string, assertActive: () => void) => {
+  const replayFinishedHost = async (entry: AgentRegistryEntry, conversationId: string, assertActive: () => void): Promise<"done" | "moved"> => {
     const checkpoint = entry.structuredHost;
-    if (!checkpoint?.eventCursor || (entry.status !== "dead" && entry.status !== "unhosted")
-      || entry.claimOwner || checkpoint.process) return;
+    if (!checkpoint || (entry.status !== "dead" && entry.status !== "unhosted")
+      || entry.claimOwner || checkpoint.process) return "moved";
     const key = sessionKeyId(entry.key);
     const { engine, sessionId } = entry.key;
     const store = new FileRuntimeEventStore();
@@ -3137,7 +3144,7 @@ export async function bindStructuredDeliveryQueue(
       if (error.code === "ENOENT") return null;
       throw error;
     });
-    if (!present?.isFile()) return;
+    if (!present?.isFile()) return "done";
     const stillFinished = () => {
       assertActive();
       if (superseded() || registrations.has(key)) return false;
@@ -3147,12 +3154,39 @@ export async function bindStructuredDeliveryQueue(
         && !current.structuredHost.process && current.structuredHost.eventCursor === checkpoint.eventCursor
         && conversationIdForEntry(registry, current) === conversationId;
     };
-    if (!stillFinished()) return;
-    const cursor = await client.producerCursor(runtimeHostKindForEngine(engine), `engine-host:${key}:`);
-    if (cursor >= checkpoint.eventCursor || !stillFinished()) return;
-    const project = journalProjection(conversationId, key, engine);
-    await store.scanAfter(sessionId, cursor, async event => {
-      if (event.seq > checkpoint.eventCursor || !stillFinished()) return;
+    if (!stillFinished()) return "moved";
+    const acp = engine === "copilot" || engine === "antigravity";
+    const producer = [runtimeHostKindForEngine(engine), `engine-host:${key}:`] as const;
+    const { cursor, attested } = client.producerCoverage ? await client.producerCoverage(...producer, conversationId)
+      : { cursor: await client.producerCursor(...producer), attested: false };
+    if (!stillFinished()) return "moved";
+    // The journal cannot say what it holds. Repeating a whole conversation is
+    // worse than leaving its transcript as the only copy.
+    if (cursor === null) return "done";
+    if (cursor === 0 && acp && !attested) throw new ReplayCoverageUnansweredError();
+    // The registry's cursor can lag the file, so the file's own end bounds the
+    // replay. Most ledgers end in a status the journal never takes.
+    let owed = false;
+    await store.scanAfter(sessionId, cursor, event => { owed ||= projectEngineHostEvent(conversationId, key, event) !== null; });
+    if (!owed) return "done";
+    if (!stillFinished()) return "moved";
+    // A dead writer may have left these records unsynced. The journal must
+    // never hold output that the ledger can still lose.
+    await store.syncExisting(sessionId);
+    // ACP ledgers hold the raw text. Read them from the start, so text the live
+    // projection held back when its cursor moved is held here too. Codex and
+    // Claude ledgers were projected as they were written.
+    const project = acp ? journalProjection(conversationId, key, engine) : (event: RuntimeEvent) => {
+      const write = projectEngineHostEvent(conversationId, key, event);
+      return write ? [write] : [];
+    };
+    let moved = false;
+    await store.scanAfter(sessionId, acp ? 0 : cursor, async event => {
+      if (event.seq <= cursor) {
+        project(event);
+        return;
+      }
+      if (moved ||= !stillFinished()) return;
       if (event.kind === "item" && event.deliveryEcho) {
         const echo = event.deliveryEcho;
         observeDeliveryEcho(progressStore, conversationId, echo, !echo.memberOperationIds);
@@ -3160,23 +3194,34 @@ export async function bindStructuredDeliveryQueue(
       }
       if (engine === "codex" && entry.artifactPath) observeCodexSubagentEvent(registry, entry.artifactPath, event);
       for (const write of project(event)) {
-        if (!stillFinished()) return;
+        if (moved ||= !stillFinished()) return;
         await client.append(write);
       }
     });
+    return moved ? "moved" : "done";
   };
   // An unreadable ledger or a refused append must not hold up unrelated
   // hosts. Retry on the existing bounded hostless sweep and leave the archive
   // watermark behind so a restart discovers this work again.
   const tryReplay = async (entry: AgentRegistryEntry, conversationId: string, assertActive: () => void) => {
     try {
-      await replayFinishedHost(entry, conversationId, assertActive);
-      return true;
+      return await replayFinishedHost(entry, conversationId, assertActive);
     } catch (error) {
       assertActive();
-      controllerDiagnosticError("[structured delivery] finished host replay deferred", { conversationId, error });
-      return false;
+      // Expected for every ACP conversation until the runtime host is replaced.
+      if (!(error instanceof ReplayCoverageUnansweredError)) {
+        controllerDiagnosticError("[structured delivery] finished host replay deferred", { conversationId, error });
+      }
+      return "owed";
     }
+  };
+  /* A reap kept this row's columns only for the replay. Left uncleared after a
+     refused write, the row is found again by the next sweep. */
+  const settleReplay = async (entry: AgentRegistryEntry) => {
+    const host = entry.structuredHost;
+    if (!host?.replayOwed) return;
+    await registry.deliveryWriteOrBusy({ label: "registry.settleStructuredReplay" }, () =>
+      !superseded() && registry.settleStructuredReplay(entry.key, host.writerClaimEpoch)).catch(() => {});
   };
   let completion = Promise.resolve();
   const complete = (items: readonly StructuredDeliveryHost[], progress?: (phase: StructuredHostStartupPhase) => void, assertActive: () => void = () => {}, deferredConversationIds: ReadonlySet<string> = new Set(), prepared?: PreparedStartupPublication) => {
@@ -3285,8 +3330,8 @@ export async function bindStructuredDeliveryQueue(
         if (publishedFallbacks.get(conversation.id) === publicationKey) return;
         await sequencePublication(id, async () => {
           if (superseded() || registrations.has(id)) return;
-          const replayed = await tryReplay(entry, conversation.id, assertActive);
-          if (!replayed) {
+          const replay = await tryReplay(entry, conversation.id, assertActive);
+          if (replay === "owed") {
             replayPending = true;
             settledRows.set(conversation.id, { endedAt: entry.updatedAt, sweep: 0, replayPending: true });
           }
@@ -3296,7 +3341,8 @@ export async function bindStructuredDeliveryQueue(
           assertActive();
           if (superseded() || registrations.has(id)) return;
           await publishCurrentFallback(conversation.id, current ?? undefined);
-          if (replayed) publishedFallbacks.set(conversation.id, publicationKey);
+          if (replay !== "owed") publishedFallbacks.set(conversation.id, publicationKey);
+          if (replay === "done") await settleReplay(entry);
         });
       }, assertActive);
       if (superseded()) {

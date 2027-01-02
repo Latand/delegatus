@@ -14,19 +14,20 @@ import { FakeAppServer, installCodexHostFixture, MemoryEventStore } from "./code
 import { runtimeHostKindForEngine, type RuntimeEngine } from "./contracts";
 import { CopilotAcpHost } from "./copilotAcpHost";
 import type { HostState, RuntimeEvent } from "./engineHost";
+import { createEngineHostLedgerProjection, projectEngineHostEvent } from "./engineHostEvents";
 import { FileRuntimeEventStore, type RuntimeEventStore } from "./eventStore";
 import { FakeEngineHost } from "./fixtures/fakeEngineHost";
 import { HostEventSync } from "./hostEventWindow";
 import { PermissionRequestGuard } from "./permissionGuard";
 import {
   bindAntigravityHostPersistence, bindClaudeHostPersistence, bindCodexHostPersistence, bindCopilotHostPersistence,
-  type AdoptedCodexHost, type AdoptedClaudeHost,
+  reconcileDeadStructuredRegistryHosts, type AdoptedCodexHost, type AdoptedClaudeHost,
 } from "./registry";
 import { adoptStructuredHostsAtStartup, structuredStartupHosts } from "./startup";
 import { runtimeJournalClient } from "./startupRecipient.fixture";
 import {
   bindStructuredDeliveryQueue, hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost,
-  republishStructuredDeliveryHost, retainUnpublishedStructuredLaunchHost, structuredDeliveryHeapCounts, terminateStructuredDeliveryHost,
+  republishStructuredDeliveryHost, retainUnpublishedStructuredLaunchHost, settleHostlessSessionProjections, structuredDeliveryHeapCounts, terminateStructuredDeliveryHost,
 } from "./structuredDeliveryController";
 import { recoverStagedStructuredLaunch, spawnStructuredConversation } from "./structuredSpawn";
 
@@ -668,14 +669,17 @@ for (const mode of ["retry", "rebind", "shutdown"]) test(`a draining pump preser
 
 // Each invocation opens the same two databases in a new Viewer process.
 // The second crash is after a journal commit and before its acknowledgement.
-async function restartViewer(root: string, sessionId: string, mode: "interrupt" | "retry" | "normal") {
+// "refuse" keeps the journal refusing text for the whole process. "legacy" is
+// a runtime host that answers with its bare producer cursor.
+type RestartMode = "interrupt" | "retry" | "normal" | "refuse" | "legacy";
+async function restartViewer(root: string, sessionId: string, mode: RestartMode, engine: RuntimeEngine = "codex") {
   const script = `
     import path from "node:path";
     import { AgentRegistry } from "./src/lib/agent/registry";
     import { RuntimeJournal } from "./src/runtime-host/journal";
     import { adoptStructuredHostsAtStartup } from "./src/lib/runtime/startup";
     import { bindStructuredDeliveryQueue, settleHostlessSessionProjections } from "./src/lib/runtime/structuredDeliveryController";
-    const [root, sessionId, mode] = process.argv.slice(-3);
+    const [root, sessionId, mode, engine] = process.argv.slice(-4);
     const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
     const journal = new RuntimeJournal(path.join(root, "journal.sqlite"), { structuredHosts: true });
     let refused = false;
@@ -683,7 +687,7 @@ async function restartViewer(root: string, sessionId: string, mode: "interrupt" 
       readSession: async query => journal.readSession(query),
       snapshot: async () => journal.snapshot(),
       append: async event => {
-        if (mode === "retry" && event.kind === "delta" && !refused) {
+        if (event.kind === "delta" && (mode === "refuse" || mode === "retry" && !refused)) {
           refused = true;
           throw new Error("journal briefly unavailable");
         }
@@ -695,12 +699,13 @@ async function restartViewer(root: string, sessionId: string, mode: "interrupt" 
       effectBatch: async (kinds, after) => journal.effectBatch(100, kinds, after),
       operationStatus: async id => journal.operationResult(id),
       transitionOperation: async (...args) => journal.transitionOperation(...args),
-      producerCursor: async (...args) => journal.producerCursor(...args),
+      producerCursor: async (...args) => mode === "legacy" ? 0 : journal.producerCursor(...args),
+      ...(mode === "legacy" ? {} : { producerCoverage: async (...args) => ({ cursor: journal.producerCoverage(...args), attested: true }) }),
       filesRevision: async () => journal.filesRevision()
     };
     try {
       const adopted = await adoptStructuredHostsAtStartup({ registry, client, orchestratorSeats: () => [], refreshTranscriptState: async () => {} });
-      const entry = registry.hostEntry({ engine: "codex", sessionId });
+      const entry = registry.hostEntry({ engine, sessionId });
       if (adopted.length || entry.claimOwner) throw new Error("native host reopened");
       if (mode === "retry") {
         if (!refused || journal.replay(0).events.some(row => row.kind === "delta")) throw new Error("expected deferred tail");
@@ -712,7 +717,7 @@ async function restartViewer(root: string, sessionId: string, mode: "interrupt" 
       registry.close();
     }
   `;
-  const child = Bun.spawn([process.execPath, "-e", script, root, sessionId, mode], {
+  const child = Bun.spawn([process.execPath, "-e", script, root, sessionId, mode, engine], {
     env: { ...process.env, LLV_STATE_DIR: root, LLV_RUNTIME_JOURNAL: path.join(root, "journal.sqlite") },
     stdout: "ignore", stderr: "pipe",
   });
@@ -835,3 +840,261 @@ test("startup keeps custody after an unconfirmed release until the child closes"
     expect(f.registry.hostEntry(key)?.claimOwner).toBeNull();
   } finally { await f.cleanup(); }
 });
+
+type Setup = Awaited<ReturnType<typeof setup>>;
+
+/** Journals events the way the live pump does, with its privacy projection. */
+function deliverLive(f: Setup, conversationId: string, hostKey: string, events: RuntimeEvent[]) {
+  const project = createEngineHostLedgerProjection();
+  const append = (event: RuntimeEvent, tail = "") => {
+    const write = projectEngineHostEvent(conversationId, hostKey, event);
+    if (write) f.journal.append(tail ? { ...write, producer: { ...write.producer!, eventKey: tail } } : write);
+  };
+  for (const event of events) {
+    const safe = project(event);
+    if (event.kind === "turn-ended") for (const [index, tail] of project.flushPendingEvents(event.turnId).entries()) {
+      append(tail, `engine-host:${hostKey}:${event.seq}:tail:${index}`);
+    }
+    append(safe);
+  }
+}
+
+/** A finished host: its whole ledger on disk, the first events journalled. */
+async function finishedHost(f: Setup, engine: RuntimeEngine, texts: string[], delivered: number, published = true) {
+  const events: RuntimeEvent[] = [{ kind: "turn-started", turnId: "turn", seq: 1 },
+    ...texts.map((text, index): RuntimeEvent => ({ kind: "delta", turnId: "turn", text, seq: index + 2 })),
+    { kind: "turn-ended", turnId: "turn", status: "completed", seq: texts.length + 2 },
+    { kind: "session-status", status: "dead", seq: texts.length + 3 } as RuntimeEvent];
+  const key = keyFor(engine);
+  const hostKey = `${engine}:${key.sessionId}`;
+  seed(f, key);
+  const entry = f.registry.hostEntry(key)!;
+  const conversationId = f.registry.conversationForPath(entry.artifactPath!)!.id;
+  f.registry.upsert({ ...entry, status: "dead", host: null, claimOwner: null, pendingAction: null,
+    structuredHost: { ...entry.structuredHost!, process: null, eventCursor: events.at(-1)!.seq } });
+  const ledger = new FileRuntimeEventStore(path.join(f.root, "structured-host-events"));
+  for (const event of events) ledger.append(key.sessionId, event);
+  await ledger.syncExisting(key.sessionId);
+  if (published) f.journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status",
+    producer: { kind: runtimeHostKindForEngine(engine), eventKey: `structured-host:${hostKey}:1:0:active` },
+    payload: { conversationId, sessionKey: key, hostKind: runtimeHostKindForEngine(engine), host: "hosted", turn: "idle",
+      activeTurnId: null, writerClaim: "fixture:1" } });
+  deliverLive(f, conversationId, hostKey, events.slice(0, delivered));
+  await bindStructuredDeliveryQueue([], { client: null });
+  const rows = () => f.journal.replay(0).events.filter(row => row.scope.id === conversationId
+    && ["turn-started", "delta", "turn-ended"].includes(row.kind));
+  const text = (from = rows()) => from.filter(row => row.kind === "delta").map(row => row.payload.text).join("");
+  return { key, conversationId, rows, text };
+}
+
+/** Compacts past everything journalled so far and expires its receipts. */
+function expireReceipts(f: Setup, round: number) {
+  for (let index = 0; index < 2; index++) f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "turn-started",
+    payload: { conversationId: f.conversation.id, turnId: `later-${round}-${index}` }, producer: { kind: "viewer", eventKey: `later-${round}-${index}` } });
+  f.journal.compact(1);
+  f.journal.maintainProducerReceipts();
+}
+
+const ENGINES = ["copilot", "antigravity", "codex", "claude"] as const;
+for (const engine of ENGINES) for (const delivered of [4, 2]) test(`expired receipts neither repeat nor drop ${engine} output, delivered=${delivered} of 4`, async () => {
+  const f = await setup();
+  try {
+    const host = await finishedHost(f, engine, ["first answer. ", "second answer."], delivered);
+    expireReceipts(f, 0);
+    const since = f.journal.snapshot().snapshotSeq;
+    const later = () => f.journal.replay(since).events.filter(row => row.scope.id === host.conversationId
+      && ["turn-started", "delta", "turn-ended"].includes(row.kind)).map(row => row.payload.text ?? row.kind);
+    const owed = delivered === 4 ? [] : ["second answer.", "turn-ended"];
+    await restartViewer(f.root, host.key.sessionId, "normal", engine);
+    expect(later()).toEqual(owed);
+    await restartViewer(f.root, host.key.sessionId, "normal", engine);
+    expect(later()).toEqual(owed);
+    expireReceipts(f, 1);
+    const again = f.journal.snapshot().snapshotSeq;
+    await restartViewer(f.root, host.key.sessionId, "normal", engine);
+    expect(f.journal.replay(again).events.filter(row => row.scope.id === host.conversationId && row.kind !== "session-status")).toEqual([]);
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+for (const engine of ["copilot", "antigravity"] as const) test(`${engine} output waits for a runtime host that can state its coverage`, async () => {
+  const f = await setup();
+  try {
+    const host = await finishedHost(f, engine, ["first answer. ", "second answer."], 0);
+    await restartViewer(f.root, host.key.sessionId, "legacy", engine);
+    expect(host.rows()).toEqual([]);
+    await restartViewer(f.root, host.key.sessionId, "normal", engine);
+    expect(host.rows().map(row => row.kind)).toEqual(["turn-started", "delta", "delta", "turn-ended"]);
+  } finally { await f.cleanup(); }
+}, 30_000);
+
+for (const engine of ENGINES) test(`a journal this ${engine} host never published to is not filled from its ledger`, async () => {
+  const f = await setup();
+  try {
+    const host = await finishedHost(f, engine, ["first answer. ", "second answer."], 0, false);
+    for (let boot = 0; boot < 2; boot++) {
+      await restartViewer(f.root, host.key.sessionId, "normal", engine);
+      expect(host.rows()).toEqual([]);
+    }
+  } finally { await f.cleanup(); }
+}, 30_000);
+
+const marker = `media_${"a1b2".repeat(8)}`;
+for (const engine of ["copilot", "antigravity"] as const) for (const [name, parts, expected] of [
+  ["nothing held", ["hello world ", "and the rest."], "hello world and the rest."],
+  ["a letter", ["already committed", " tail."], "already committed tail."],
+  ["an open brace", ["run({ alpha: 1, beta: 2,", " gamma: 3 }); done."], "run({ alpha: 1, beta: 2, gamma: 3 }); done."],
+  ["a private marker", [`see ${marker.slice(0, 20)}`, `${marker.slice(20)} now.`], "see [private media] now."],
+  ["text up to the end", ["open [ bracket", " never closed"], "open [ bracket never closed"],
+] as const) test(`${engine} replay continues the privacy projection across the cursor, ${name}`, async () => {
+  const f = await setup();
+  try {
+    const host = await finishedHost(f, engine, [...parts], 2);
+    for (const mode of ["refuse", "normal", "normal"] as const) await restartViewer(f.root, host.key.sessionId, mode, engine);
+    expect(host.text()).toBe(expected);
+    expect(JSON.stringify(f.journal.replay(0).events)).not.toContain(marker.slice(6, 20));
+    expect(host.rows().at(-1)?.kind).toBe("turn-ended");
+  } finally { await f.cleanup(); }
+}, 30_000);
+
+test("held text journalled before its turn's end survives receipt expiry once", async () => {
+  const f = await setup();
+  try {
+    const host = await finishedHost(f, "copilot", ["already committed"], 2);
+    f.journal.append({ scope: { type: "session", id: host.conversationId }, kind: "delta",
+      payload: { conversationId: host.conversationId, turnId: "turn", text: "d" },
+      producer: { kind: "copilot-acp", eventKey: `engine-host:copilot:${host.key.sessionId}:3:tail:0` } });
+    expireReceipts(f, 0);
+    const since = f.journal.snapshot().snapshotSeq;
+    await restartViewer(f.root, host.key.sessionId, "normal", "copilot");
+    expect(f.journal.replay(since).events.filter(row => row.scope.id === host.conversationId && row.kind !== "session-status").map(row => row.kind))
+      .toEqual(["turn-ended"]);
+    // The end covers it, so the receipt may now expire like any other.
+    expireReceipts(f, 1);
+    expect(f.journal.producerCoverage("copilot-acp", `engine-host:copilot:${host.key.sessionId}:`, host.conversationId)).toBe(3);
+  } finally { await f.cleanup(); }
+}, 30_000);
+
+/** A Viewer that held the writer claim and died before it could record the
+    end: four synced ledger events, two of them journalled. */
+async function killWritingViewer(f: Setup, key: ReturnType<typeof keyFor>, checkpoint: number) {
+  seed(f, key);
+  const entry = f.registry.hostEntry(key)!;
+  const conversation = f.registry.conversationForPath(entry.artifactPath!)!;
+  f.registry.reconcileConversations([{ engine: key.engine, path: entry.artifactPath!, accountId: entry.accountId,
+    launchProfile: entry.launchProfile!, observedAt: "2026-01-01T00:01:00.000Z",
+    turn: { state: "terminal", source: "lifecycle", terminalAt: "2026-01-01T00:01:00.000Z" } }]);
+  f.registry.upsert({ ...entry, status: "unhosted", claimOwner: null, pendingAction: null });
+  await bindStructuredDeliveryQueue([], { client: null });
+  const script = `
+    import path from "node:path";
+    import { AgentRegistry } from "./src/lib/agent/registry";
+    import { captureProcessIdentity } from "./src/lib/processIdentity";
+    import { RuntimeJournal } from "./src/runtime-host/journal";
+    import { FileRuntimeEventStore } from "./src/lib/runtime/eventStore";
+    import { projectEngineHostEvent } from "./src/lib/runtime/engineHostEvents";
+    const [root, engine, sessionId, conversationId, checkpoint] = process.argv.slice(-5);
+    const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+    const identity = captureProcessIdentity(process.pid);
+    const claimed = registry.claimStructuredHost({ engine, sessionId }, identity, { allowUnhosted: true });
+    if (!claimed?.claimOwner) throw new Error("writer claim refused");
+    registry.upsert({ ...claimed, status: "active", pendingAction: null,
+      structuredHost: { ...claimed.structuredHost, process: identity, eventCursor: Number(checkpoint) } });
+    const journal = new RuntimeJournal(path.join(root, "journal.sqlite"), { structuredHosts: true });
+    const ledger = new FileRuntimeEventStore(path.join(root, "structured-host-events"));
+    const events = [
+      { kind: "turn-started", turnId: "turn", seq: 1 },
+      { kind: "delta", turnId: "turn", text: "committed prefix", seq: 2 },
+      { kind: "delta", turnId: "turn", text: " durable suffix", seq: 3 },
+      { kind: "turn-ended", turnId: "turn", status: "completed", seq: 4 },
+    ];
+    for (const event of events) ledger.append(sessionId, event);
+    await ledger.syncExisting(sessionId);
+    for (const event of events.slice(0, 2)) journal.append(projectEngineHostEvent(conversationId, engine + ":" + sessionId, event));
+    process.exit(42);
+  `;
+  const writer = Bun.spawn([process.execPath, "-e", script, f.root, key.engine, key.sessionId, conversation.id, String(checkpoint)], {
+    env: { ...process.env, LLV_STATE_DIR: f.root, LLV_RUNTIME_JOURNAL: path.join(f.root, "journal.sqlite") }, stdout: "ignore", stderr: "pipe",
+  });
+  const [errors, status] = await Promise.all([new Response(writer.stderr).text(), writer.exited]);
+  if (status !== 42) throw new Error(`writer exited ${status}: ${errors}`);
+  expect(f.registry.hostEntry(key)).toMatchObject({ status: "active", structuredHost: { eventCursor: checkpoint } });
+  return () => f.journal.replay(0).events.filter(row => row.scope.id === conversation.id
+    && ["turn-started", "delta", "turn-ended"].includes(row.kind)).map(row => row.payload.text ?? row.kind);
+}
+
+for (const engine of ENGINES) for (const checkpoint of engine === "codex" ? [0, 2, 4] : [2]) {
+  test(`a Viewer killed while ${engine} writes loses no output, registry cursor ${checkpoint}`, async () => {
+    const f = await setup();
+    const key = keyFor(engine);
+    try {
+      const observed = await killWritingViewer(f, key, checkpoint);
+      // The reap commits while the journal refuses the text. The debt is the
+      // row's own, so a stop of the ended conversation leaves it in place.
+      await restartViewer(f.root, key.sessionId, "refuse", engine);
+      expect(observed()).toEqual(["turn-started", "committed prefix"]);
+      const reaped = f.registry.hostEntry(key)!;
+      expect(reaped).toMatchObject({ status: "dead", claimOwner: null, structuredHost: { process: null, endpoint: "stdio:released", replayOwed: true } });
+      f.registry.terminateInactiveStructuredHost(f.registry.conversationForPath(reaped.artifactPath!)!.id, key);
+      expect(f.registry.hostEntry(key)?.structuredHost?.replayOwed).toBe(true);
+      for (let boot = 0; boot < 2; boot++) {
+        await restartViewer(f.root, key.sessionId, "normal", engine);
+        expect(observed()).toEqual(["turn-started", "committed prefix", " durable suffix", "turn-ended"]);
+        // Paid: the row reads like any other reaped conversation again.
+        expect(f.registry.hostEntry(key)).toMatchObject({ status: "dead", structuredHost: null });
+      }
+    } finally { await f.cleanup(); }
+  }, 60_000);
+}
+
+test("output of a host reaped between startups arrives with the next sweep", async () => {
+  const f = await setup();
+  const key = keyFor("codex");
+  const stateDirectory = process.env.LLV_STATE_DIR;
+  try {
+    const observed = await killWritingViewer(f, key, 2);
+    process.env.LLV_STATE_DIR = f.root;
+    await f.bind();
+    reconcileDeadStructuredRegistryHosts(f.registry, () => false);
+    expect(f.registry.hostEntry(key)?.structuredHost?.replayOwed).toBe(true);
+    for (let sweep = 0; sweep < 2; sweep++) {
+      await settleHostlessSessionProjections();
+      expect(observed()).toEqual(["turn-started", "committed prefix", " durable suffix", "turn-ended"]);
+    }
+    expect(f.registry.hostEntry(key)).toMatchObject({ status: "dead", structuredHost: null });
+  } finally {
+    if (stateDirectory === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = stateDirectory;
+    await f.cleanup();
+  }
+}, 30_000);
+
+test("an unanswered append in one registry does not hold another registry's host", async () => {
+  const key = keyFor("codex");
+  const first = await setup();
+  let answer = () => {};
+  let second: Setup | undefined;
+  let publishing: Promise<unknown> | undefined;
+  try {
+    seed(first, key);
+    const append = first.client.append;
+    const asked = new Promise<void>(resolve => {
+      first.client.append = async event => {
+        resolve();
+        await new Promise<void>(release => { answer = release; });
+        return append(event);
+      };
+    });
+    publishing = publishStructuredDeliveryHost({ key, host: (await bound(first, key)).host }).catch(() => {});
+    await asked;
+    second = await setup();
+    seed(second, key);
+    await publishStructuredDeliveryHost({ key, host: (await bound(second, key)).host });
+    expect(hasStructuredDeliveryHost(key)).toBe(true);
+  } finally {
+    first.client.append = async () => { throw new Error("fixture closed"); };
+    answer();
+    await publishing;
+    await second?.cleanup();
+    await first.cleanup();
+  }
+}, 10_000);

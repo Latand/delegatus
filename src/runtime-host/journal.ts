@@ -13,7 +13,7 @@ import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY, SESSION_HOST_EXPIRY_BY_EDGE } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
-import { nativeReceipt, otherAntigravityProducer, observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
+import { acpHostKey, nativeReceipt, otherAntigravityProducer, observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { NativeQueueJournal } from "./nativeQueueJournal";
 import type { NativeQueueCommand, NativeQueueCompactedProof, NativeQueueCompactedSettlement, NativeQueueRecord, NativeQueueTransition } from "@/lib/runtime/nativeQueueContracts";
 import { parseRuntimeCommand } from "@/lib/runtime/commands";
@@ -2633,7 +2633,28 @@ export class RuntimeJournal {
         if (Number.isSafeInteger(sequence) && sequence > cursor) cursor = sequence;
       }
     }
+    // ACP receipts expire by age; the sweep moves what they covered here.
+    const session = acpHostKey(eventKeyPrefix);
+    if (session && runtimeHostKindForEngine(session.engine) === producerKind) {
+      const checkpoint = this.db.query<{ cursor: number | null }, [string, string]>(
+        "SELECT MAX(cursor) AS cursor FROM handoff_native_cursors WHERE engine = ? AND session_id = ?",
+      ).get(session.engine, session.sessionId);
+      cursor = Math.max(cursor, checkpoint?.cursor ?? 0);
+    }
     return cursor;
+  }
+
+  /** The cursor a reader may start from, or null when this journal cannot say.
+      Zero means the host published here and none of its output arrived. A
+      replaced journal, or one that lost part of the conversation before it
+      kept cursors, has no cursor either and proves nothing by that. */
+  producerCoverage(producerKind: string, eventKeyPrefix: string, conversationId: string): number | null {
+    const cursor = this.producerCursor(producerKind, eventKeyPrefix);
+    if (cursor > 0) return cursor;
+    const session = this.entity<JournalSession>("session", conversationId);
+    const named = (key: RuntimeSession["sessionKey"]) => eventKeyPrefix === `engine-host:${key.engine}:${key.sessionId}:`;
+    if (session?.handoffWriterWorkV2?.some(named)) return 0;
+    return !acpHostKey(eventKeyPrefix) && session?.writerStatus && named(session.writerStatus.sessionKey) ? 0 : null;
   }
 
   /** Settle pending spawn/kill work after a continuous absence horizon. A
@@ -2955,6 +2976,7 @@ export class RuntimeJournal {
     const latestByPrefix = new Map<string, string>();
     const stale: number[] = [];
     const checkpoints: [string, string, string, number][] = [];
+    const coverage = new Map<string, number>();
     for (const row of rows) {
       const cursor = engineProducerCursor(row.producer_kind, row.producer_key);
       if (cursor) {
@@ -2968,10 +2990,20 @@ export class RuntimeJournal {
         }
         if (row.producer_key !== latestKey) stale.push(row.rowid);
       } else if (row.event_seq !== null && row.event_seq <= anchorSeq) {
+        const native = nativeReceipt(row);
+        // A turn's held text lands just before its end, under the end's own
+        // sequence. Until the end lands too, a replay writes both again and
+        // only this receipt stops the text from repeating.
+        if (native?.tail) {
+          const prefix = `engine-host:${native.engine}:${native.sessionId}:`;
+          const group = `${row.producer_kind}\x00${prefix}`;
+          let covered = coverage.get(group);
+          if (covered === undefined) coverage.set(group, covered = this.producerCursor(row.producer_kind, prefix));
+          if (covered < native.sequence) continue;
+        }
         // ACP receipts expire by age. Keep their native coverage and scope
         // in the same transaction that retires the idempotency evidence.
         if (row.conversation_id) {
-          const native = nativeReceipt(row);
           if (native) checkpoints.push([row.conversation_id, native.engine, native.sessionId, native.sequence]);
         }
         stale.push(row.rowid);

@@ -243,6 +243,10 @@ export interface StructuredHostColumns {
   /** Writer epoch that announced a release hand-off. Incumbent state writes at
       this epoch retain the marker; only a later claimant can complete it. */
   releaseHandoffClaimEpoch?: number;
+  /** The process died before its owner could checkpoint the end. The released
+      columns stay until the delivery controller has read the rest of the
+      host's ledger into the journal, and are cleared then. */
+  replayOwed?: true;
 }
 
 export { structuredClaimIdentity };
@@ -3513,6 +3517,7 @@ function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
     ...(Number.isSafeInteger(host.releaseHandoffClaimEpoch) && (host.releaseHandoffClaimEpoch ?? -1) >= 0
       ? { releaseHandoffClaimEpoch: host.releaseHandoffClaimEpoch }
       : {}),
+    ...(host.replayOwed === true ? { replayOwed: true as const } : {}),
   };
 }
 
@@ -12208,11 +12213,15 @@ export class AgentRegistry {
         || (structuredProcess !== null && !staleStructuredWrapper)
         || (entry.claimOwner && !staleStructuredWrapper)
         || (!staleStructuredWrapper && entry.status !== "dead" && entry.status !== "unhosted")) return false;
+      // Nobody delivered this host's last output. A later stop of the same
+      // ended conversation does not pay that debt either.
+      const replayOwed = entry.structuredHost && (expected || entry.structuredHost.replayOwed);
       const replacement = {
         ...entry,
         host: null,
-        structuredHost: domain ? { ...entry.structuredHost!, endpoint: "stdio:released", process: null, activeTurnRef: null,
-          pendingAttention: [], activeFlags: [], signalDomain: { ...domain, retired: true as const } } : null,
+        structuredHost: domain || replayOwed ? { ...entry.structuredHost!, endpoint: "stdio:released", process: null, activeTurnRef: null,
+          pendingAttention: [], activeFlags: [], ...(domain ? { signalDomain: { ...domain, retired: true as const } } : {}),
+          ...(replayOwed ? { replayOwed: true as const } : {}) } : null,
         status: "dead" as const,
         claimOwner: null,
         pendingAction: null,
@@ -12222,6 +12231,20 @@ export class AgentRegistry {
       Object.assign(entry, replacement, { updatedAt: now() });
       advanceMigrationScopeRevision(file, key.engine, readinessBefore, changedHostPaths);
       return conversation.generations.at(-1)?.id === key.sessionId ? "current" : "predecessor";
+    });
+  }
+
+  /** Clears what a reap kept for output recovery, once the journal holds the
+      output. `updatedAt` stays: it says when the host ended. */
+  settleStructuredReplay(key: SessionKey, writerClaimEpoch: number): boolean {
+    return this.mutate((file) => {
+      const entry = file.entries[sessionKeyId(key)];
+      const host = entry?.structuredHost;
+      if (!entry || !host?.replayOwed || host.process || entry.claimOwner || entry.status !== "dead"
+        || host.writerClaimEpoch !== writerClaimEpoch) return false;
+      if (host.signalDomain) delete host.replayOwed;
+      else entry.structuredHost = null;
+      return true;
     });
   }
 

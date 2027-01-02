@@ -151,6 +151,8 @@ export function withRuntimeRecoveryReads(client: RuntimeHostClient, signal: Abor
   });
 }
 
+export interface RuntimeProducerCoverage { cursor: number | null; attested: boolean }
+
 export interface RuntimeHostClient {
   readSnapshot?<K extends RuntimeSnapshotReadKind>(kind: K, conversationIds?: readonly string[], signal?: AbortSignal): Promise<RuntimeSnapshotReads[K]>;
   /** Stable listener identity; reconnecting to the same socket preserves it. */
@@ -187,6 +189,11 @@ export interface RuntimeHostClient {
   claimDeliveryAction(operationId: string, action: RuntimeDeliveryAction): Promise<RuntimeDeliveryActionClaim>;
   retryOperation(operationId: string, nextIdempotencyKey?: string, options?: RuntimeRetryOptions): Promise<RuntimeOperationResult>;
   producerCursor(producerKind: string, eventKeyPrefix: string, options?: RuntimeReadOptions): Promise<number>;
+  /** Where a replay of this host's ledger may start. `cursor` is null when the
+      journal cannot tell what it already holds. `attested` is false when the
+      runtime host predates the question and answered with its bare cursor,
+      whose zero can also mean that the receipts expired. */
+  producerCoverage?(producerKind: string, eventKeyPrefix: string, conversationId: string): Promise<RuntimeProducerCoverage>;
   effectPage?(kinds: readonly string[] | undefined, afterEventSeq: number, knownVersion?: string, options?: RuntimeReadOptions): Promise<RuntimeEffectPage>;
   effectBatch(kinds?: readonly string[], afterEventSeq?: number, options?: RuntimeReadOptions & { conversationId?: string }): Promise<RuntimePendingEffect[]>;
   transitionOperation(
@@ -344,6 +351,10 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
   }
   producerCursor(producerKind: string, eventKeyPrefix: string, options: RuntimeReadOptions = {}): Promise<number> {
     return this.call("producer-cursor", { producerKind, eventKeyPrefix }, options.timeoutMs ?? this.timeoutMs, options.signal) as Promise<number>;
+  }
+  async producerCoverage(producerKind: string, eventKeyPrefix: string, conversationId: string): Promise<RuntimeProducerCoverage> {
+    const result = await this.call("producer-cursor", { producerKind, eventKeyPrefix, conversationId }) as number | { cursor: number | null };
+    return typeof result === "number" ? { cursor: result, attested: false } : { cursor: result.cursor, attested: true };
   }
   async effectPage(kinds: readonly string[] | undefined, afterEventSeq: number, knownVersion?: string, options: RuntimeReadOptions = {}): Promise<RuntimeEffectPage> {
     const result = await this.call("effect-batch", { kinds, afterEventSeq, conditional: true, knownVersion }, options.timeoutMs ?? this.timeoutMs, options.signal);

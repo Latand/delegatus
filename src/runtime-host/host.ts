@@ -338,7 +338,14 @@ export class RuntimeHost {
           || typeof eventKeyPrefix !== "string" || !eventKeyPrefix || eventKeyPrefix.length > 512) {
           throw new Error("runtime producer cursor is invalid");
         }
-        result = this.journal.producerCursor(producerKind, eventKeyPrefix);
+        const conversationId = request.params?.conversationId;
+        if (conversationId === undefined) result = this.journal.producerCursor(producerKind, eventKeyPrefix);
+        else {
+          if (typeof conversationId !== "string" || !conversationId || conversationId.length > 512) {
+            throw new Error("runtime producer conversation is invalid");
+          }
+          result = { cursor: this.journal.producerCoverage(producerKind, eventKeyPrefix, conversationId) };
+        }
       } else if (request.method === "native-queue-read") {
         if (typeof request.params?.conversationId !== "string") throw new Error("conversationId is invalid");
         result = this.journal.nativeQueueRead(request.params.conversationId);

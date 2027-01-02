@@ -196,7 +196,7 @@ test("producer dedupe keys are isolated by producer identity", () => {
   journal.close();
 });
 
-test("ACP producer aliases replay the same receipt and retain its generation when compacted", () => {
+test("ACP producer aliases replay the same receipt and retain its generation when compacted", async () => {
   const dir = sandbox("acp-history"), filename = path.join(dir, "events.sqlite");
   const journal = new RuntimeJournal(filename, { now: () => 100 });
   const key = "antigravity:acp-fixture";
@@ -216,6 +216,22 @@ test("ACP producer aliases replay the same receipt and retain its generation whe
         { conversation_id: "acp-conversation", engine: "antigravity", session_id: "acp-fixture", cursor: 3 },
       ]);
     } finally { db.close(); }
+    const prefix = `engine-host:${key}:`;
+    expect(journal.producerCursor("antigravity-acp", prefix)).toBe(4);
+    journal.append({ scope: runtimeScope("session", "other"), kind: "turn-started", payload: { conversationId: "other", turnId: "other-turn" },
+      producer: { kind: "viewer", eventKey: "other-turn" } });
+    journal.compact(1);
+    expect(journal.maintainProducerReceipts().deleted).toBe(1);
+    expect(journal.producerCursor("antigravity-acp", prefix)).toBe(4);
+    expect(journal.producerCoverage("antigravity-acp", prefix, "acp-conversation")).toBe(4);
+    expect(journal.producerCoverage("antigravity-acp", "engine-host:antigravity:unknown:", "acp-conversation")).toBeNull();
+    // A new client asks for the coverage; an old one still gets a number.
+    const host = new RuntimeHost(journal);
+    const params = { producerKind: "antigravity-acp", eventKeyPrefix: prefix };
+    expect(await host.handle({ id: "cursor", method: "producer-cursor", params })).toMatchObject({ ok: true, result: 4 });
+    expect(await host.handle({ id: "coverage", method: "producer-cursor", params: { ...params, conversationId: "acp-conversation" } }))
+      .toMatchObject({ ok: true, result: { cursor: 4 } });
+    expect(await host.handle({ id: "invalid", method: "producer-cursor", params: { ...params, conversationId: "" } })).toMatchObject({ ok: false });
   } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -3441,6 +3457,8 @@ test("structured queue controls cross the local runtime socket", async () => {
     producer: { kind: "codex-app-server", eventKey: "engine-host:codex:thread-one:7" },
   });
   expect(await client.producerCursor("codex-app-server", "engine-host:codex:thread-one:")).toBe(7);
+  expect(await client.producerCoverage("codex-app-server", "engine-host:codex:thread-one:", "one")).toEqual({ cursor: 7, attested: true });
+  expect(await client.producerCoverage("codex-app-server", "engine-host:codex:thread-two:", "one")).toEqual({ cursor: null, attested: true });
   const operation = await client.command({
     kind: "send",
     conversationId: "one",

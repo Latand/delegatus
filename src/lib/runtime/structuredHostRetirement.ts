@@ -1813,7 +1813,8 @@ export async function runStructuredHostRetirementSweep(
       if (!entry) return denied("entry missing");
       const cleared = gone && entry.host === null && entry.status === "dead" && entry.claimOwner === null
         && !recordedScopeProcess(entry.structuredHost) && !recordedAgentScope(entry.structuredHost)
-        && (entry.structuredHost === null || entry.structuredHost?.signalDomain?.retired === true);
+        && (entry.structuredHost === null || entry.structuredHost?.signalDomain?.retired === true
+          || entry.structuredHost?.replayOwed === true);
       // Scope settlement can remove the transient unit while keeping the same
       // root and writer epoch. Accept that exact transition only on the gone
       // path; reconcileGone separately proves the unit is unloaded.

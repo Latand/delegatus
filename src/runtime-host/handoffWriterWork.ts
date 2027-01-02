@@ -26,6 +26,13 @@ export function nativeReceipt(producer: Producer) {
   return { engine, sessionId: match[2]!, sequence, tail: match[4] !== undefined };
 }
 
+/** The session behind an ACP host's receipt prefix. Codex and Claude keep
+ * their newest receipt, so only these need a separate cursor. */
+export function acpHostKey(eventKeyPrefix: string): SessionKey | null {
+  const match = /^engine-host:(copilot|antigravity):(.+):$/.exec(eventKeyPrefix);
+  return match && { engine: match[1] as SessionKey["engine"], sessionId: match[2]! };
+}
+
 interface UnpositionedObservation {
   subject: string;
   revision: number;

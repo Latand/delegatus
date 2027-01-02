@@ -487,7 +487,7 @@ async function orchestratorRestartRecoveryTargets(
     const entry = snapshot.entries[hostKey];
     /* A pane-hosted seat is somebody else's transport; only a structured seat
        has a host this Viewer severed by restarting. */
-    if (!entry?.structuredHost || entry.host !== null) continue;
+    if (!entry?.structuredHost || keptForReplayOnly(entry) || entry.host !== null) continue;
     // A surviving native callback owner keeps its turn across this restart.
     if (entry.structuredHost.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) continue;
     const liveness = await conversationTurnLiveness(registry, conversationId, { ...dependencies, snapshot });
@@ -917,7 +917,7 @@ async function restartCutTargets(
        terminal, and a row this process already claimed is its own work. The
        whole identity is compared: a predecessor whose pid this process was
        given is still a predecessor. An idle row is a Claude turn that ended. */
-    if (!entry?.structuredHost || entry.host !== null) continue;
+    if (!entry?.structuredHost || keptForReplayOnly(entry) || entry.host !== null) continue;
     // A deploy can checkpoint the engine as gone before startup observes it.
     // Its busy conversation still needs cut recognition; durable turn evidence
     // below decides whether work was interrupted or completed.
@@ -1963,6 +1963,13 @@ type TranscriptRefreshCandidate = {
   generation: RegistryFile["conversations"][string]["generations"][number];
   hostKey: string;
 };
+
+/** A reaped row whose columns stay only until its last output is read into
+    the journal. Its host is gone, and the next send recovers the conversation;
+    startup does not launch a host for it. */
+function keptForReplayOnly(entry: AgentRegistryEntry): boolean {
+  return entry.structuredHost?.replayOwed === true && !entry.structuredHost.signalDomain;
+}
 
 function transcriptRefreshCandidate(
   snapshot: RegistryFile, hostKey: string, conversationId: string,
@@ -4154,6 +4161,7 @@ async function adoptStructuredHostsPass(
       // its per-row progress callback would discard that partial result.
       try { assertActive(); } catch { return false; }
       return (!resumeDeferred || resumeDeferred.has(sessionKeyId(entry.key)))
+        && !keptForReplayOnly(entry)
         && !hasCurrentRegistration(entry)
         && !recognition.continuing.has(sessionKeyId(entry.key))
         && (!checkoutKeys.has(sessionKeyId(entry.key)) || Boolean(entry.structuredHost?.process
