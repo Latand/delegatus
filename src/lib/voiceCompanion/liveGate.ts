@@ -109,27 +109,66 @@ const MODE_NAME = /(?:\bhands[-‑ ]?free\b|(?<!\p{L})без рук(?!\p{L}))/u;
 const MODE_POLITE = /^(?:(?:can|could|will|would) you|можеш|можете|могли б ви) /u;
 const ATTRIBUTION = /^(?:(?:that|this|it)(?:'s| is| was) (?:what .+ (?:says|said|reads)|how .+ (?:reads|written)|the (?:phrase|label|name|text))|(?:the )?(?:button|label|sign) (?:says|reads)|(?:так|це) (?:написано|сказано|називається|фраза|назва|те,? що))(?!\p{L})/u;
 
-/* A mode change also needs the looser conditions people speak in a clause of its own ("Assuming I'm driving, …"). */
-const MODE_CONDITION = new RegExp([END_CONDITION.source,
-  String.raw`\b(?:assuming|provided|providing|suppose|supposing|as long as)\b|\bwhile (?:i|we)\b|^should (?:i|we)\b`,
-  String.raw`(?:^|[\s,])(?:раптом|припустимо|допустимо|[ув] разі|за умови|вдруг|в случае)(?=[\s,]|$)`,
-  String.raw`(?:^|[\s,])як(?: я| ми)? (?:буду|будемо|сяду|сядемо|поїду|поїдемо|скажу|попрошу)(?=[\s,]|$)`].join("|"), "u");
 const REPORTS = String.raw`(?:say|says|said|told me|goes|call it|calls it|called it|write|writes|wrote|каже|кажуть|сказав|сказала|сказали|говорить|говорять|пише|пишуть|написав|написала|написали|говорит|говорят|сказал|пишет)`;
-/* A clause that only names who said the words beside it, or marks them as an example. */
+/* An earlier turn that names who said the words to come, or marks them as an example. */
 const REPORTED = new RegExp(String.raw`^(?:(?:(?:as|як|как) )?(?:\p{L}+ ){0,2}${REPORTS}(?: (?:he|she|they|він|вона|вони|он|она|они))?|(?:in )?quotes?|unquote|(?:for )?example|цитую|цитата|наприклад|скажімо)$`, "u");
-/* A question about what someone said is the operator's own ("Без рук, що він сказав?"). */
-const reported = (clause: string) => !clause.includes("?") && REPORTED.test(clause.replace(/[.,:;!…]+$/u, ""));
 
-/** A missing object or label still belongs to the operator, however long
- * the voice acknowledged it. A completed mention has its object already. */
-function openIntroduction(sentence: string, answered = false): boolean {
-  if (MODE_NAME.test(sentence)) return false;
+/** An earlier turn still missing its object or label. It belongs to the operator, however long the voice acknowledged it. */
+function openIntroduction(sentence: string): boolean {
   if (sentence.endsWith(":")) return true;
   const stem = sentence.replace(/[.,:;!?…]+$/u, "");
-  if (/(?:^|\s)(?:say|says|said|saying|repeat|quote|phrase|called|reads|скажу|сказав|сказала|каже|кажу|повтори|фраза|називається|написано|не|don't|do not|['‘])$/u.test(stem)) return true;
-  if (reported(sentence)) return true;
-  if (/(?:^|\s)(?:(?:phrase|label|button|name|word|text|title) is|(?:the|these) words|(?:фраза|назва|команда) така)$/u.test(stem)) return true;
-  return !answered && !/[.!?]$/u.test(sentence) && (QUOTES.test(stem) || MODE_CONDITION.test(stem) || END_NEGATION.test(stem));
+  return /(?:^|\s)(?:say|says|said|saying|repeat|quote|phrase|called|reads|скажу|сказав|сказала|каже|кажу|повтори|фраза|називається|написано|не|don't|do not|['‘])$/u.test(stem)
+    || /(?:^|\s)(?:(?:phrase|label|button|name|word|text|title) is|(?:the|these) words|(?:фраза|назва|команда) така)$/u.test(stem)
+    || (!sentence.includes("?") && REPORTED.test(stem));
+}
+
+/* What may stand beside a mode command. Speech can quote or limit a command in more ways than a list of reporting
+   and condition words can hold, so the list is of the harmless forms and everything else refuses. The refusal says
+   which words to use, and those words alone always work. */
+const COURTESY = /^(?:(?:hey|hi|hello|ok|okay|yes|yeah|yep|sure|alright|all right|right|well|so|now|good|great|um|uh|hmm|please|thanks|thank you|delegatus|привіт|слухай|добре|окей|ок|гаразд|так|ага|угу|ну|ем|зараз|чудово|будь ласка|дякую|делегатусе)(?: |$))+$/u;
+/* A plain statement about the speaker's own situation right now. */
+const SITUATION = new RegExp(String.raw`^(?:(?:because|since|бо|тому що) )?(?:${[
+  // I'm driving to the office; we're not in the car anymore; I've been driving for a while.
+  String.raw`(?:i'm|i am|we're|we are|i've been|i have been|we've been|we have been)(?: (?:not|no longer|now|just|already|still|currently|about to|going to))* (?:driv(?:e|ing)|cycling|riding|running|jogging|walking|cooking|leaving|parked|busy|back|home|at home|at my desk|outside|away|at the wheel|behind the wheel|on the road|on my way|in the car|in my car|in traffic|on (?:a|my) bike|done driving)(?: (?:to|from) \p{L}+| (?:to|from|on|through|down|along|around) (?:the|my|our|a) \p{L}+)?(?: home)?(?: (?:anymore|any more|again|now|right now|for a while|at the moment))?`,
+  String.raw`(?:i|we)(?: just)? (?:left|parked|got (?:home|back)|stopped driving)`,
+  String.raw`(?:i|we) (?:can't|cannot|can not|don't) (?:see|look at|read|touch|hold|reach|use) (?:the|my) (?:screen|phone|board|keyboard)(?: (?:now|right now|anymore|at the moment))?`,
+  String.raw`(?:i|we) (?:need|want) (?:it|this|that)(?: now)?|i don't need (?:any )?help`,
+  String.raw`my hands are (?:full|busy|dirty|wet)`,
+  String.raw`without (?:looking at|touching|holding|seeing) (?:the|my) (?:screen|phone)|не дивлячись на (?:екран|телефон)`,
+  // Я вже не за кермом; їду на роботу; я поїхав. A past tense without "я" can be someone else's.
+  String.raw`(?:я|ми)(?: (?:вже|уже|зараз|щойно|просто|ще|знову|тепер|більше|не))* (?:за кермом|за рул[её]м|[ув] дорозі|[ув] машині|[ув] авто|в машине|на велосипеді|вдома|дома|на вулиці|зайнят(?:ий|а|і)|повернув(?:ся|сь)|повернул(?:ася|ась|ися|ись)|вернул(?:ся|ась)|(?:по|при|ви)їха(?:в|ла|ли))(?: (?:до|з|із|на|[ув]) \p{L}+| додому)?(?: зараз)?`,
+  String.raw`(?:(?:я|ми) )?(?:(?:вже|уже|зараз|ще|більше|не) )*(?:їду|їдемо|еду|кермую|веду (?:машину|авто)|йду|іду|йдемо|біжу|бігаю|гуляю|готую)(?: (?:до|з|із|на|[ув]|по) \p{L}+| додому)?(?: зараз)?`,
+  String.raw`(?:(?:я|ми) )?(?:(?:зараз|вже) )?(?:не бачу|не бачимо|не дивлюс[яь] на|не можу (?:дивити(?:ся|сь) на|бачити|взяти|тримати|торкатися)|не вижу) (?:екран|экран|телефон)\p{L}*(?: зараз)?`,
+  String.raw`(?:у мене )?(?:зайняті руки|руки (?:зайняті|мокрі|брудні))`,
+].join("|")})$`, "u");
+/* Questions with their own subject. One about the words themselves ("…, what does that mean?") leaves them a mention. */
+const QUESTION = new RegExp(String.raw`^(?!.* (?:it|that|this|це)(?: (?:mean|do|work|означає|значить|таке|працює))?\?$)(?:${[
+  String.raw`(?:what|how|who|where|why|which)(?:'s|'re)? (?!if )`,
+  String.raw`(?:is|are|do|does|did|has|have|can|could|will) (?:the|there|my|our|any|anything|all|everything|you|we) `,
+  String.raw`any(?:thing|one)? `,
+  String.raw`(?:що|хто|де|чому|скільки|як(?:ий|а|е|і)|чи) `,
+  // "Як" also opens a condition ("як поїду").
+  String.raw`як (?:справи|там|йде|іде|йдуть|ідуть|просува|пройш|працю|наш|із? |зі )`,
+].join("|")})[^,;]*\?$`, "u");
+/* A request for the companion itself; its own "when" belongs to it ("Tell me when the build is done."). */
+const REQUEST = /^(?:(?:tell|read|show|remind|notify) (?:me|us)|let (?:me|us) know|(?:скажи|розкажи|прочитай|нагадай|повідом|покажи|поясни|дай знати)(?:те|іть)?)(?= |,|$)[^,;]*(?:, (?:what|when|how|who|where|if|що|коли|як|хто|де|чи|скільки|чому|якщо) [^,;]*)?$/u;
+const SATISFIED = /^(?:(?:that's|that is|this is|it's) (?:exactly )?what (?:i|we) (?:need|want)|це (?:саме )?те, що (?:мені|нам) (?:треба|потрібно))$/u;
+
+/** Whether speech beside a mode command leaves it a command. In the command's own turn a question or a request counts
+ * only after it: one before can introduce the words as its answer ("What did he say? Hands-free."). */
+function harmless(sentence: string, place: "before" | "after" | "earlier turn"): boolean {
+  if (retractsRequest(sentence)) return false;
+  const one = (text: string) => {
+    const stem = text.replace(/[.,!…]+$/u, "");
+    if (COURTESY.test(stem) || SITUATION.test(stem)) return true;
+    if (place === "before") return false;
+    // An earlier request cut short ("Remind me when I drive") can still be waiting for these words.
+    return QUESTION.test(text) || SATISFIED.test(stem)
+      || (REQUEST.test(stem.replace(/\?$/u, "")) && (place === "after" || /[.!?]$/u.test(text)))
+      // Ukrainian asks by tone alone: "Перевірка завершена?" is a finished turn.
+      || (place === "earlier turn" && /\p{Script=Cyrillic}.*\?$/u.test(text) && !END_CONDITION.test(text));
+  };
+  return one(sentence) || sentence.split(/[,;]\s*/u).filter(Boolean).every(one);
 }
 
 /** A full answer can close an otherwise ambiguous condition ("If I'm driving").
@@ -149,13 +188,6 @@ function answeredBefore(events: readonly Payload[], itemId: string): boolean {
     if (count > 4) return true;
   }
   return false;
-}
-
-/** A follow-up can attribute, withdraw or limit the command. Negation or
- * timing inside a separate explanation or request belongs to that sentence. */
-function qualifiesCommand(text: string): boolean {
-  return ATTRIBUTION.test(text) || reported(text) || retractsRequest(text)
-    || /^(?:but |але )?(?:only|if|unless|when|once|after|until|before|not|don't|dont|do not|never|тільки|лише|якщо|коли|після|доки|поки|не|ніколи)(?!\p{L})/u.test(text);
 }
 
 function modeCommand(sentence: string): boolean | null {
@@ -179,20 +211,21 @@ function modeCommand(sentence: string): boolean | null {
 /** Keep commas inside a polite command ("вимкни, будь ласка, режим без рук")
  * before looking for a standalone command among other clauses. */
 function modeInSentence(sentence: string): boolean | null {
-  if (MODE_CONDITION.test(sentence) || END_NEGATION.test(sentence)) return null;
   const whole = modeCommand(sentence);
   if (whole !== null) return whole;
   const clauses = sentence.replace(/, ?(?:please|будь ласка), ?/gu, " ").split(/[,;]\s*/u);
   const index = clauses.findIndex(clause => MODE_NAME.test(clause));
   if (index < 0 || clauses.length === 1) return null;
-  const before = clauses.slice(0, index);
-  const after = clauses.slice(index + 1);
-  if (before.some(clause => openIntroduction(clause) || retractsRequest(clause)) || after.some(qualifiesCommand)) return null;
-  if (clauses.some((clause, i) => i !== index && MODE_NAME.test(clause))) return null;
-  if (sentence.includes("?") && !/^(?:what|how|who|where|що|як|хто|де)(?!\p{L})/u.test(after[0] ?? "")) return null;
   // Keep the direction if the transcript also split "turn off, hands-free".
-  const mode = clauses[index];
-  return modeCommand([before.at(-1), mode].join(" ")) ?? modeCommand([mode, after[0]].join(" ")) ?? modeCommand(mode);
+  for (const [from, to] of [[index - 1, index + 1], [index, index + 2], [index, index + 1]]) {
+    if (from < 0 || to > clauses.length) continue;
+    const mode = modeCommand(clauses.slice(from, to).join(" "));
+    if (mode === null) continue;
+    const before = clauses.slice(0, from).join(", ");
+    const after = clauses.slice(to).join(", ");
+    return (!before || harmless(before, "before")) && (!after || harmless(after, "after")) ? mode : null;
+  }
+  return null;
 }
 
 /** Only the latest delegated turn can grant a mode change. */
@@ -205,17 +238,16 @@ export function handsFreeRequest(inputs: readonly OperatorInput[], turn?: number
   if (turn !== undefined) {
     const previous = gateSentences(words(inputs.filter(row => row.turn === turn - 1)));
     const tail = previous.at(-1) ?? "";
-    const attributed = ATTRIBUTION.test(tail) && MODE_NAME.test(previous.at(-2) ?? "");
-    if (!attributed && openIntroduction(tail, answeredBefore(events, source[0].itemId))) return null;
+    // A completed mention has its object already, and repeating the command after a refusal must work.
+    const complete = !tail || MODE_NAME.test(tail) || (ATTRIBUTION.test(tail) && MODE_NAME.test(previous.at(-2) ?? ""));
+    if (!complete && (openIntroduction(tail) || !(answeredBefore(events, source[0].itemId) || harmless(tail, "earlier turn")))) return null;
   }
   let request: boolean | null = null;
-  const sentences = gateSentences(utterance);
-  for (const [i, sentence] of sentences.entries()) {
+  for (const sentence of gateSentences(utterance)) {
     if (!MODE_NAME.test(sentence)) {
-      if (request !== null && qualifiesCommand(sentence)) return null;
+      if (!harmless(sentence, request === null ? "before" : "after")) return null;
       continue;
     }
-    if (openIntroduction(sentences[i - 1] ?? "")) return null;
     const command = modeInSentence(sentence);
     if (command === null || (request !== null && request !== command)) return null;
     request = command;

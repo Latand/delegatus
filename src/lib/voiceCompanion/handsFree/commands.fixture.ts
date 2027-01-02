@@ -28,6 +28,14 @@ function mentions(enabled: boolean): Command[] {
     { text: "У разі чого, " + uk },
     { text: en + ", he said." },
     { text: uk + ", сказав він." },
+    { text: en + ", said John." },
+    { text: uk + ", сказав Петро." },
+    { text: "Whenever I drive, " + en },
+    { text: "За потреби, " + uk },
+    { text: en + ". Said John." },
+    { text: uk + ". За потреби." },
+    { prefix: "Whenever I drive", reply: "Mm-hm.", text: en },
+    { prefix: "Як вийду з дому", text: uk },
   ].map(row => ({ ...row, enabled, refused: true }));
 }
 

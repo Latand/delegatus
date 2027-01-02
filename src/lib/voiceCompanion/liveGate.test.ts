@@ -119,12 +119,54 @@ test("hands-free rejects looser conditions and reported or example clauses, and 
     "Hands-free off, he said.", "У разі чого, досить без рук."]) {
     expect(handsFreeRequest([said(text, 1)], 1), text).toBeNull();
   }
-  for (const text of ["Without looking at the screen, hands-free.", "Hands-free, he said the build is red.", "Hands-free. He said the build is done.",
+  for (const text of ["Without looking at the screen, hands-free.",
     "I have been driving for a while, hands-free.", "Без рук, як справи?", "Без рук, що він сказав?", "Я поїхав, без рук."]) {
     expect(handsFreeRequest([said(text, 1)], 1), text).toBe(true);
   }
   expect(handsFreeRequest([said("Що він пише?", 1), said("Без рук", 2)], 2)).toBe(true);
   for (const [before, text] of [["Assuming I drive", "hands-free"], ["У разі чого", "без рук"], ["Він говорить", "без рук"]]) {
     expect(handsFreeRequest([said(before, 1), said(text, 2)], 2), before).toBeNull();
+  }
+});
+
+test("hands-free refuses any clause it does not know, in both directions, whichever words report or limit the command", () => {
+  for (const [on, off] of [["hands-free", "hands-free off"], ["без рук", "досить без рук"]]) {
+    for (const row of [
+      // Quoted.
+      "*, said John.", "*, he replied.", "*, he told her.", "*, сказав Петро.", "*, відповів він.", "*, I quote.", "*, I was told.", "*, як я прочитав.",
+      "I said, *.", "I'm reading the label, *.", "John shouted, *.", "Петро крикнув, *.", "*. Said John.", "*. Petro told me so.", "*. Сказав Петро.",
+      "What did he say? *.", "Що він сказав? *.", "*, he said the build is red.", "*. He said the build is done.", "*, I'm driving, he said.", "*. Tell me what's going on, he said.",
+      // Conditional.
+      "Whenever I drive, *.", "In an emergency, *.", "*, the moment I start driving.", "*, як вийду з дому.", "*, як поїду.", "За потреби, *.",
+      "*. За потреби.", "*. In an emergency.", "Whenever I drive. *.", "Як поїду. *.", "*, I'm driving tomorrow.", "*, unless I'm home.", "*, як поїду?",
+      // Taken back, or about the words.
+      "*. I don't want it.", "*. Give me a second.", "*. Let me finish.", "*, what does that mean?", "*, що це?",
+      "Він їхав на велосипеді, *.",
+    ]) for (const command of [on, off]) {
+      const text = row.replace("*", command);
+      expect(handsFreeRequest([said(text, 1)], 1), text).toBeNull();
+    }
+    for (const before of ["Whenever I drive", "Whenever I drive.", "In an emergency", "За потреби", "Як вийду з дому.", "John told her", "Remind me when I drive", "Якщо я за кермом?"]) {
+      for (const command of [on, off]) expect(handsFreeRequest([said(before, 1), said(command, 2)], 2), before).toBeNull();
+    }
+  }
+  expect(handsFreeRequest([said("Turn on hands-free, he told her.", 1)], 1)).toBeNull();
+  expect(handsFreeRequest([said("Увімкни режим без рук, як поїду.", 1)], 1)).toBeNull();
+});
+
+test("hands-free keeps a command beside courtesy, the speaker's own situation, a question or a request, and repeats after a refusal", () => {
+  for (const [on, off] of [["hands-free", "hands-free off"], ["без рук", "досить без рук"]]) {
+    for (const row of ["Um, *.", "Hey Delegatus, *.", "Yes. *. Thanks.", "Так, *, дякую.", "I'm driving to the office, *.", "*, because I'm driving.", "I can't look at the screen, *.",
+      "*, I'm not driving anymore.", "My hands are full, *.", "*, бо я за кермом.", "Я їду на роботу, *.", "Їду додому. *.", "*, я не бачу екрана.", "У мене зайняті руки, *.",
+      "*. Anything for me?", "*. Is the build done?", "*, як там збірка?", "*. Чи завершена перевірка?", "*. Скажи, коли збірка завершиться.", "*, tell me when the build is done.",
+      "Okay, I'm driving. *. What's going on?"]) {
+      for (const [command, mode] of [[on, true], [off, false]] as const) {
+        const text = row.replace("*", command);
+        expect(handsFreeRequest([said(text, 1)], 1), text).toBe(mode);
+      }
+    }
+    for (const before of ["Okay.", "Is the review done?", "Перевірка завершена?", "Tell me about the build.", "Я за кермом", "Hands-free, said John.", "Без рук, як поїду."]) {
+      expect(handsFreeRequest([said(before, 1), said(on, 2)], 2), before).toBe(true);
+    }
   }
 });
