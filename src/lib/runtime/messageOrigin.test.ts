@@ -79,14 +79,8 @@ function missingAuthors(file: string, text: string) {
         if (kind && ts.isStringLiteral(kind) && kind.text === "operator") fail(node, name, "authenticated briefer");
       }
       if (name === "patchPipeline" && !file.startsWith("src/components/")) {
-        const request = node.arguments[1];
-        const action = valueOf(request, "action");
-        // Account and tier changes, close, delete and retries carry no new text.
-        const writesText = !action || !ts.isStringLiteral(action)
-          || ["add-stage", "update-draft", "resolve-decision"].includes(action.text)
-          || action.text === "override-stage" && has(request, "prompt");
         const actor = node.arguments[3]?.getText(tree);
-        if (writesText && (!actor || actor === "undefined" || actor === "null")) fail(node, name, "actor");
+        if (!actor || actor === "undefined" || actor === "null") fail(node, name, "actor");
       }
       const field = writes.get(name);
       if (field) {
@@ -168,6 +162,8 @@ test("new agent text writers must carry an author", () => {
 test.each([
   ['createPipelineFromRequest(input, ports, {briefer: {kind: "operator"}})', "createPipelineFromRequest requires authenticated briefer"],
   ['patchPipeline(id, {action: "update-draft", spec})', "patchPipeline requires actor"],
+  ['patchPipeline(id, {action: "override-stage", applyNow: true}, ports)', "patchPipeline requires actor"],
+  ['patchPipeline(id, {action: "retry-stage"}, ports, null)', "patchPipeline requires actor"],
   ['pipeline.inputContext = { taskDetails: text }', "taskDetails requires author"],
 ])("reject an unattributed writer: %s", (source, error) => {
   expect(missingAuthors("writer.ts", source)).toEqual(["writer.ts:1 " + error]);

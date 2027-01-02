@@ -195,7 +195,7 @@ export function authorizeTurboTier(project: string, episodeKey: string, conversa
   if (verdict.verdict === "hold") throw new Error(verdict.reason);
 }
 
-function productionPorts(): TurboSweepPorts {
+export function productionPorts(): TurboSweepPorts {
   return {
     now: () => Date.now(),
     sleep: unrefSleep,
@@ -254,7 +254,7 @@ function productionPorts(): TurboSweepPorts {
         if (definition !== stage.definitionTier) return { ok: false, reason: "the stage's speed was changed since; that choice is kept" };
       }
       const result = await withViewerOperation("turbo.sweep.apply", () => patchPipeline(stage.pipelineId, { action: "override-stage", stageId: stage.stageId, serviceTier: tier,
-        applyNow: true, applyNowCut: cut, expectedAttempt: stage.attempt, expectedConversationId: stage.conversationId, turbo: episode }, defaultPipelinePorts()));
+        applyNow: true, applyNowCut: cut, expectedAttempt: stage.attempt, expectedConversationId: stage.conversationId, turbo: episode }, defaultPipelinePorts(), { kind: "operator" }));
       return result.error ? { ok: false, reason: result.error } : { ok: true, ...(result.appliedNow === "already-current" ? { settled: true as const } : {}) };
     },
     stageState: async (stage, conversationId, tier) => {
@@ -274,7 +274,7 @@ function productionPorts(): TurboSweepPorts {
       const definition = pipeline?.stages.find(item => item.id === stage.stageId);
       if (!definition || (definition.serviceTier ?? null) !== expected) return;
       const { stageDigest } = await import("@/lib/pipelines/stageDigest");
-      const result = await patchPipeline(stage.pipelineId, { action: "override-stage", stageId: stage.stageId, serviceTier: from, expectedStageDigest: stageDigest(definition), turbo: episode }, defaultPipelinePorts());
+      const result = await patchPipeline(stage.pipelineId, { action: "override-stage", stageId: stage.stageId, serviceTier: from, expectedStageDigest: stageDigest(definition), turbo: episode }, defaultPipelinePorts(), { kind: "operator" });
       if (result.error) throw new Error(result.error);
     },
     notify: (project, key, text) => deliverTurboSeatNotice(project, key, text),

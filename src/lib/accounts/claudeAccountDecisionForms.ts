@@ -188,7 +188,7 @@ export async function tickClaudeAccountDecisions(ports: ClaudeAccountDecisionPor
 }
 
 /* Production ports. Each heavy graph loads on first use, in the Viewer only. */
-const productionPorts: ClaudeAccountDecisionPorts = {
+export const productionPorts: ClaudeAccountDecisionPorts = {
   now: Date.now,
   locale: () => operatorLocale() === "en" ? "en" : "uk",
   timeZone: () => operatorTimeZone(),
@@ -238,17 +238,17 @@ const productionPorts: ClaudeAccountDecisionPorts = {
     return ["running", "needs_decision", "pending", "spawning"].includes(attempt.state);
   },
   async moveStage(row, accountId) {
-    const { patchPipeline, getPipeline } = await import("@/lib/pipelines/engine");
+    const { patchPipeline, getPipeline, defaultPipelinePorts } = await import("@/lib/pipelines/engine");
     const { requestPipelineTick } = await import("@/lib/pipelines/controllerSignal");
-    const now = await patchPipeline(row.work.pipelineId, { action: "override-stage", stageId: row.work.stageId, account: accountId, applyNow: true });
+    const now = await patchPipeline(row.work.pipelineId, { action: "override-stage", stageId: row.work.stageId, account: accountId, applyNow: true }, defaultPipelinePorts(), { kind: "operator" });
     if (now.pipeline) { requestPipelineTick(); return { ok: true, detail: `stage moved to the chosen account now (override-stage applyNow)` }; }
     /* A stage that cannot switch in place takes the account from its next
        attempt, and a parked one is retried there. */
-    const pinned = await patchPipeline(row.work.pipelineId, { action: "override-stage", stageId: row.work.stageId, account: accountId });
+    const pinned = await patchPipeline(row.work.pipelineId, { action: "override-stage", stageId: row.work.stageId, account: accountId }, undefined, { kind: "operator" });
     if (!pinned.pipeline) return { ok: false, detail: `override-stage refused: ${now.error ?? "unknown"}; ${pinned.error ?? "unknown"}` };
     const parked = getPipeline(row.work.pipelineId);
     if (parked?.state === "needs_decision" && parked.cursor?.stageId === row.work.stageId) {
-      const retried = await patchPipeline(row.work.pipelineId, { action: "retry-stage", expectedStageId: row.work.stageId });
+      const retried = await patchPipeline(row.work.pipelineId, { action: "retry-stage", expectedStageId: row.work.stageId }, undefined, { kind: "operator" });
       requestPipelineTick();
       return retried.pipeline ? { ok: true, detail: "stage pinned to the chosen account and retried there" }
         : { ok: false, detail: `stage pinned to the chosen account; retry-stage refused: ${retried.error ?? "unknown"}` };

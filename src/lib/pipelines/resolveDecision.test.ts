@@ -708,9 +708,10 @@ test.each(["own", "foreign"] as const)("resolve-decision proves an earlier attem
 
 // Exercise the real lane engine, including the production launch reservation.
 // Stop at onReserved so a test can never start an external agent.
-for (const writer of ["member", "agent", "editor", "draft", "decision"] as const)
-  for (const phase of ["waiting", "booting", "recovered"] as const)
-  test.each(["revoke", "narrow"] as const)(`stage order by ${writer} survives activation and journal replay, ${phase}: %s`, async mode => {
+for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy edit", "legacy answer"] as const) {
+  const legacy = writer === "legacy edit" || writer === "legacy answer";
+  for (const phase of legacy ? ["waiting"] : ["waiting", "booting", "recovered"])
+  test.each(legacy ? ["revoke", "narrow", "keep", "owner"] : ["revoke", "narrow"])(`stage order by ${writer} survives activation and journal replay, ${phase}: %s`, async mode => {
     const { defaultPipelinePorts } = await import("./engine");
     const { accountManager } = await import("@/lib/accounts/manager");
     const { agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
@@ -738,18 +739,28 @@ for (const writer of ["member", "agent", "editor", "draft", "decision"] as const
         role, status: "active", color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: null });
       grantQueueWorkspace(f.root);
       store.insertWorkspaceProject({ project: "viewer", workspaceId: "w_queue", addedAt: at, addedBy: "m_owner" });
-      store.admitConversationMember(f.conversation.id, "m_member");
-      const decision = writer === "decision" ? await parked() : null;
+      const author = mode === "owner" ? "m_owner" : "m_member";
+      store.admitConversationMember(f.conversation.id, author);
+      const decision = writer === "decision" || writer === "legacy answer" ? await parked() : null;
       const { ports } = decision ?? harness();
       const launches: Parameters<PipelinePorts["spawnAgent"]>[0][] = [];
       const simulate = ports.spawnAgent;
       ports.spawnAgent = async (...args) => { launches.push(args[0]); return simulate(...args); };
-      if (decision) {
+      if (writer === "legacy answer" && decision) {
+        store.admitConversationMember(manager.conversationId, author);
+        const answer = await patchPipeline(decision.id, decision.request, ports, manager);
+        expect(answer.decisionAnswer?.actor).toEqual(manager);
+        const lane = structuredClone(current());
+        delete lane.decisionAnswers![0]!.origin;
+        delete lane.cursor!.inputOrigin;
+        delete lane.runs[0]!.attempts.at(-1)!.inputOrigin;
+        savePipelines([lane]);
+      } else if (decision) {
         const answer = await patchPipeline(decision.id, decision.request, ports, { kind: "operator" }, undefined, "m_member");
         expect(answer.decisionAnswer?.actor).toEqual({ kind: "member", memberId: "m_member" });
         expect(attemptsOf("build").at(-1)?.inputOrigin).toEqual(answer.decisionAnswer?.origin);
       } else {
-        const result = await createPipelineFromRequest({ task: "Verify delivery", autoStart: writer !== "draft", publication: "internal", repoDir: "/repo",
+        const result = await createPipelineFromRequest({ task: "Verify delivery", autoStart: writer !== "draft" && !legacy, publication: "internal", repoDir: "/repo",
           stages: [stage("build", "verify", { promptOrigin: { kind: "operator" } }), stage("verify", null)] as never,
           src: "/codex/creator.jsonl" }, ports, writer === "agent"
           ? { briefer: { kind: "agent", conversationId: f.conversation.id } }
@@ -761,7 +772,18 @@ for (const writer of ["member", "agent", "editor", "draft", "decision"] as const
           expect(edit.error).toBeUndefined();
           expect(current().stages[1]?.promptOrigin).toEqual({ kind: "operator" });
         }
-        if (writer === "draft") {
+        if (writer === "legacy edit") {
+          const id = result.pipeline.id;
+          expect((await patchPipeline(id, { action: "override-stage", stageId: "build", prompt: "Check the edited order" },
+            ports, agent(f.conversation.id))).error).toBeUndefined();
+          // A later runtime edit must not replace the author of the prompt.
+          expect((await patchPipeline(id, { action: "override-stage", stageId: "build", effort: "high" },
+            ports, { kind: "operator" })).error).toBeUndefined();
+          const lane = structuredClone(current());
+          delete lane.stages[0]!.promptOrigin;
+          savePipelines([lane]);
+          expect((await patchPipeline(id, { action: "start" }, ports, { kind: "operator" })).error).toBeUndefined();
+        } else if (writer === "draft") {
           const pipelineId = result.pipeline.id;
           expect((await patchPipeline(pipelineId, { action: "update-draft", spec: "Unattributed" }, ports)).status).toBe(403);
           const dependencies: Partial<ViewerMcpDomainDependencies> = {
@@ -777,15 +799,17 @@ for (const writer of ["member", "agent", "editor", "draft", "decision"] as const
         } else expect(current().stages[0]?.promptOrigin?.teammateId).toBe("m_member");
         await tickPipelines([], ports);
       }
-      store.admitConversationMember(f.conversation.id, "m_owner");
+      if (!legacy) store.admitConversationMember(f.conversation.id, "m_owner");
       for (let pass = 0; !launches.length && pass < 3; pass++) await tickPipelines([], ports);
       expect(launches.length, JSON.stringify([current().state, current().stateDetail, current().cursor])).toBe(1);
       const input = launches[0]!;
       expect(input.promptOrigin).toMatchObject({ kind: "agent", role: "pipeline" });
       if (writer === "draft") expect(input.promptOrigin?.contributors).toContain("m_member");
-      else expect(input.promptOrigin?.teammateId).toBe("m_member");
-      if (writer === "decision") expect(input.prompt).toContain("Use Markdown.");
-      if (writer === "editor") expect(input.prompt).toContain("Check the edited order");
+      else expect(input.promptOrigin?.teammateId).toBe(mode === "owner" ? undefined : "m_member");
+      // The creator is back on an owner turn when the reservation reads its workspace.
+      if (writer === "legacy answer") store.admitConversationMember(manager.conversationId, "m_owner");
+      if (decision) expect(input.prompt).toContain("Use Markdown.");
+      if (writer === "editor" || writer === "legacy edit") expect(input.prompt).toContain("Check the edited order");
       const adapter = defaultPipelinePorts();
       const stop = new Error("reservation recorded");
       await expect(adapter.spawnAgent({ ...input, cwd: f.root, parentPath: null }, () => { throw stop; })).rejects.toThrow(stop.message);
@@ -799,7 +823,7 @@ for (const writer of ["member", "agent", "editor", "draft", "decision"] as const
       const client = { ...f.client, ...runtimeJournalClient(f.journal) };
       const bind = () => bindStructuredDeliveryQueue([{ key: f.key, host: f.host }], { registry: f.registry, client,
         hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
-      const lose = () => mode === "revoke"
+      const lose = () => mode === "revoke" || mode === "owner"
         ? revokeMember(store, store.member("m_owner")!, store.member("m_member")!, Date.UTC(2026, 1, 1))
         : store.removeWorkspaceMember("w_queue", "m_member");
       if (phase === "booting") lose();
@@ -807,7 +831,7 @@ for (const writer of ["member", "agent", "editor", "draft", "decision"] as const
       const operations = ["stage"];
       f.journal.executeOperation({ kind: "send", text: input.prompt, origin, policy: "queue",
         conversationId: f.conversation.id, operationId: "stage", idempotencyKey: "stage" });
-      if (decision) {
+      if (writer === "decision") {
         const answer = current().decisionAnswers!.at(-1)!;
         const clients = await import("@/lib/runtime/client");
         const socket = process.env.LLV_RUNTIME_HOST_SOCKET;
@@ -832,13 +856,18 @@ for (const writer of ["member", "agent", "editor", "draft", "decision"] as const
       if (phase !== "booting") {
         for (const id of operations) expect(f.journal.operationResult(id)?.receipt.status).toBe("queued");
         if (phase === "recovered") await bindStructuredDeliveryQueue([], { client: null });
-        lose();
+        if (mode !== "keep") lose();
       }
       busy = false;
       if (phase === "recovered") await bind();
       await kickStructuredDeliveryQueue();
-      for (const id of operations) expect(f.journal.operationResult(id)?.receipt).toMatchObject({ status: "failed", reason: "message-author-access-lost" });
-      expect(f.host.ledger.writes).toEqual([]);
+      if (mode === "keep" || mode === "owner") {
+        expect(f.journal.operationResult("stage")?.receipt.status).toBe("delivered");
+        expect(f.host.ledger.writes).toHaveLength(1);
+      } else {
+        for (const id of operations) expect(f.journal.operationResult(id)?.receipt).toMatchObject({ status: "failed", reason: "message-author-access-lost" });
+        expect(f.host.ledger.writes).toEqual([]);
+      }
     } finally {
       resolve.mockRestore();
       if (previousCli === undefined) delete process.env.LLV_CODEX_BINARY; else process.env.LLV_CODEX_BINARY = previousCli;
@@ -848,3 +877,4 @@ for (const writer of ["member", "agent", "editor", "draft", "decision"] as const
       await f.cleanup();
     }
   }, 60000);
+}

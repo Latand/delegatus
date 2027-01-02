@@ -216,7 +216,7 @@ async function workspaceDELETE(
   if ("refusal" in admission) return admission.refusal;
   const { id } = await ctx.params;
   try {
-    const result = await patchPipeline(id, { action: "delete" });
+    const result = await patchPipeline(id, { action: "delete" }, undefined, admission.actor);
     if (!result.pipeline) return NextResponse.json({ error: result.error ?? "could not delete pipeline" }, { status: result.status ?? 400 });
     return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(withBoardPublication(result.pipeline)) });
   } catch (error) {

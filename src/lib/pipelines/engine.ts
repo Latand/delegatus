@@ -6065,17 +6065,23 @@ function pendingStageOverride(pipeline: Pipeline, stage: PipelineStage, attempt:
     && edit.appliesFromAttempt !== null && edit.appliesFromAttempt > attempt.n);
 }
 
+function pipelineActorMember(actor: PipelineBriefer | { kind: "member"; memberId: string } | undefined): string | undefined {
+  if (actor?.kind === "member") return actor.memberId;
+  if (actor?.kind === "agent" && actor.conversationId) {
+    return turnWorkspacePrincipal(id => agentRegistry().conversation(id as ViewerConversationId), actor.conversationId)?.memberId;
+  }
+}
+
 function pipelineTextAuthor(actor: PipelineBriefer | null | undefined, memberId?: string): MessageOrigin {
   if (actor?.kind !== "agent") return admitTextAuthor({ kind: "operator" }, memberId ?? null);
   if (!actor.conversationId) return admitTextAuthor({ kind: "agent" }, memberId ?? null);
-  const conversationId = actor.conversationId;
-  const member = memberId ?? turnWorkspacePrincipal(id => agentRegistry().conversation(id as ViewerConversationId), conversationId)?.memberId;
-  return admitTextAuthor({ kind: "agent", conversationId }, member ?? null);
+  return admitTextAuthor({ kind: "agent", conversationId: actor.conversationId }, memberId ?? pipelineActorMember(actor) ?? null);
 }
 
 function decisionOrigin(pipeline: Pipeline, id: string): MessageOrigin {
   const answer = pipeline.decisionAnswers?.find(row => row.clientRequestId === id);
-  return storedTextAuthor(answer?.origin, answer?.actor.kind === "member" ? answer.actor.memberId : pipeline.workspace?.memberId);
+  if (answer?.origin !== undefined) return storedTextAuthor(answer.origin);
+  return storedTextAuthor(undefined, pipelineActorMember(answer?.actor) ?? pipeline.workspace?.memberId);
 }
 
 function attemptInputAuthor(pipeline: Pipeline, attempt: PipelineStageAttempt): MessageOrigin | undefined {
@@ -6084,7 +6090,13 @@ function attemptInputAuthor(pipeline: Pipeline, attempt: PipelineStageAttempt): 
 
 function stageInputOrigin(pipeline: Pipeline, bound: PipelineStage, attempt: PipelineStageAttempt): MessageOrigin {
   const member = pipeline.workspace?.memberId;
-  const prompt = storedTextAuthor(bound.promptOrigin, member);
+  // Older overrides recorded the changed fields only in the summary. Ignore
+  // later runtime changes and edits reserved for a future attempt.
+  const edit = bound.promptOrigin === undefined ? pipeline.graphEdits?.findLast(row =>
+    row.stageId === bound.id && (row.appliesFromAttempt ?? 1) <= attempt.n &&
+    (row.action === "add-stage" || row.action === "override-stage" &&
+      /^changed (?:[a-z ]+, )*prompt(?:, | of stage )/.test(row.summary))) : undefined;
+  const prompt = storedTextAuthor(bound.promptOrigin, pipelineActorMember(edit?.actor) ?? member);
   const source = attemptInputAuthor(pipeline, attempt) ?? prompt;
   const author = withContributors(source, [prompt, storedTextAuthor(pipeline.taskOrigin, member),
     pipeline.spec ? storedTextAuthor(pipeline.specOrigin, member) : undefined]);
@@ -11093,7 +11105,7 @@ export async function drainStageActivations(ports: PipelinePorts, deferred?: Set
   }
   for (const pipeline of await selectControllerPipelines("activation-close")) {
     if (pipeline.activationCloseRequested && !pipeline.runs.some((run) => run.attempts.some((attempt) => attempt.activation))) {
-      await patchPipeline(pipeline.id, { action: "close" }, ports);
+      await patchPipeline(pipeline.id, { action: "close" }, ports, PIPELINE_CONTROLLER_ACTOR);
     }
   }
   await drainPipelineCloses(ports);

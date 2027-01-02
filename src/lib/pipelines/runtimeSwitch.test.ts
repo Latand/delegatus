@@ -2915,6 +2915,39 @@ async function inPlaceHarness() {
     answer: (value: typeof answer) => { answer = value; }, cutState: (value: typeof cutState) => { cutState = value; }, refuse: (value: string | null) => { refuse = value; } };
 }
 
+test("production Turbo records an operator tier switch on the running attempt", async () => {
+  const h = await inPlaceHarness();
+  const { productionPorts } = await import("@/lib/monitor/turboRuntime");
+  const ports = spyOn(await import("./engine"), "defaultPipelinePorts").mockReturnValue(h.ports);
+  try {
+    const result = await productionPorts().stageTier({ pipelineId: h.lane.id, stageId: "plan", attempt: 1,
+      definitionTier: null, switchOpen: false, conversationId: STAGE_CONVERSATION }, "ultrafast", "boundary", "turbo:" + h.ports.now());
+    expect(result).toEqual({ ok: true });
+    await tickPipelines([], h.ports);
+    expect(h.tierCalls).toHaveLength(1);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toMatchObject([{ n: 1, runtimeSwitches: [
+      { actor: { kind: "operator" }, inPlace: true, to: { serviceTier: "ultrafast" } },
+    ] }]);
+  } finally { ports.mockRestore(); }
+});
+
+test("production account move records an immediate operator switch on the running attempt", async () => {
+  const h = switchHarness();
+  const lane = await runningStage(h);
+  const { productionPorts } = await import("@/lib/accounts/claudeAccountDecisionForms");
+  const ports = spyOn(await import("./engine"), "defaultPipelinePorts").mockReturnValue(h.ports);
+  try {
+    const at = h.ports.now();
+    const result = await productionPorts.moveStage({ version: 1, key: "move", accountId: "default", problem: "limit",
+      resetsAt: null, requestedAt: at, updatedAt: at, state: "open",
+      work: { kind: "stage", pipelineId: lane.id, stageId: "plan", attempt: 1, project: lane.project, title: lane.task } }, "account-b");
+    expect(result.ok).toBe(true);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toMatchObject([{ n: 1, runtimeSwitches: [
+      { actor: { kind: "operator" }, phase: "requested", to: { accountId: "account-b" } },
+    ] }]);
+  } finally { ports.mockRestore(); }
+});
+
 test("in-place: a persisted cut intent recovers the interrupted turn before issuing another native switch", async () => {
   const h = await inPlaceHarness();
   await h.request();
