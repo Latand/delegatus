@@ -2551,5 +2551,5 @@ for (const phase of ["waiting", "booting", "recovered"] as const)
       const writes = phase === "recovered" ? JSON.parse(fs.readFileSync(path.join(f.root, "writes.json"), "utf8"))
         : f.host.ledger.writes.map(row => row.id);
       // Human sends precede agent sends. FIFO applies within each priority.
-      expect(writes).toEqual(["1a-operator", "1b-tick", "6c-telegram", "1c-owner-agent", "6d-controller"]);
+      expect(writes).toEqual(["1a-operator", "1b-tick", "5f-legacy", "6c-telegram", "1c-owner-agent", "6d-controller"]);
     }, false, "claude"), 60000);
