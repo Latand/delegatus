@@ -1020,6 +1020,8 @@ export interface ResourcesPayload {
   agentState?: import("./agentState/model").AgentStateMetrics;
   /** Free space on the volumes Delegatus writes to, and the open pressure episode. */
   diskPressure?: import("./state/diskPressure").DiskPressure;
+  /** Current Linux memory stalls. Absent when the kernel has no usable PSI sample. */
+  memoryStalled?: boolean;
   /** RAM and swap use, the tmpfs /tmp, and the open memory pressure episode. */
   memoryPressure?: import("./state/memoryPressure").MemoryPressure;
   /** The last worktree sweep, counts and bytes per reason. */

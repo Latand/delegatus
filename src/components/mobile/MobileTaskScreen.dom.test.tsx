@@ -391,6 +391,45 @@ test("the phone folds many conversations off the board into one line inside the 
   }
 });
 
+test("earlier pipeline conversations name their stage, attempt, date and lane from the task's own records, with no request", () => {
+  const row = (clientAttemptId: string, n: number) => ({ launchId: `launch-${n}`, clientAttemptId, path: null, conversationId: `conversation_${n}`, panePid: null, state: "linked", error: null, at: iso(9 * 86_400 - n * 3_600), engine: "codex" });
+  const subject = { ...theTask, id: "t-earlier", assignments: [
+    row("pipeline_0a1b2c3d_review_1", 1), row("pipeline_0a1b2c3d_review_2", 2), row("handshake_retry_1_pipeline_0a1b2c3d_review_2", 3), row("flow_9f8e7d6c_4b1d", 4),
+  ] } as unknown as BoardTask;
+  const own = lane("own", "completed", "passed", 3_600);
+  own.taskIds = ["t-earlier"];
+  own.runs[0]!.attempts[0]!.conversationId = "conversation_own";
+  const requests: string[] = [];
+  const fetched = G.fetch;
+  G.fetch = (input: unknown) => { requests.push(String(input)); return Promise.reject(new Error("no request before the tap")); };
+  try {
+    for (const locale of ["en", "uk"] as const) {
+      setLocale(locale);
+      const { host } = mount(taskPorts([]), noPipelinePorts, subject, { pipelines: [own] });
+      const before = requests.length;
+      click(q(host, "[data-phone-task-earlier]"));
+      const when = (ago: number) => new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date((NOW - ago) * 1000));
+      const t = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(locale, key, params);
+      const gone = t("mobile2.task.earlierLane", { id: "0a1b2c3d" });
+      expect(qa(host, "[data-phone-task-not-loaded]").map((button) => Array.from(button.querySelectorAll("span > span")).map((line) => line.textContent))).toEqual([
+        ["Implement", `${when(3_900)} · Lane own`],
+        [t("roleCopy.reviewer.name"), `${when(9 * 86_400 - 4 * 3_600)} · ${t("mobile2.task.earlierLane", { id: "9f8e7d6c" })}`],
+        ["Review · 2", `${when(9 * 86_400 - 3 * 3_600)} · ${t("mobile2.task.earlierRelaunch", { n: 1 })} · ${gone}`],
+        ["Review · 2", `${when(9 * 86_400 - 2 * 3_600)} · ${gone}`],
+        ["Review · 1", `${when(9 * 86_400 - 3_600)} · ${gone}`],
+      ]);
+      expect(requests.length).toBe(before);
+      click(qa(host, "[data-phone-task-not-loaded]")[4]!);
+      expect(dom.location.hash).toContain("conversation_1");
+      dom.location.hash = "";
+    }
+  } finally {
+    G.fetch = fetched;
+    setLocale("en");
+    dom.location.hash = "";
+  }
+});
+
 test("the phone does not claim the task has no agents while its conversations are off the board", () => {
   const wall = Array.from({ length: 12 }, (_, index) => ({
     conversationId: `conversation_wall_${index}`, path: `/elsewhere/wall-${index}.jsonl`, panePid: null, state: "linked", error: null, at: iso(3_600 - index * 60),

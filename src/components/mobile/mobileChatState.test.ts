@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import type { Pipeline } from "@/lib/pipelines/types";
-import { translate } from "@/lib/i18n";
+import { setLocale, translate, type TFunction } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 
 import { CHAT_STATE_PRECEDENCE, chatState, chatStateBits, stagePosition, type ChatStateKey } from "./mobileChatState";
@@ -281,4 +281,38 @@ test("an idle seat reads «waiting» with no chip; a form or a question keeps it
   const asked = chatStateBits(t, SIGNAL.waiting(base()), { nowMs: NOW_MS, seatWaiting: true });
   expect(asked.badge).not.toBeNull();
   expect(chatStateBits(t, SIGNAL.working(base()), { nowMs: NOW_MS, seatWaiting: true }).key).toBe("working");
+});
+
+/* The projected placeholder of a launch: no transcript, only its receipt. */
+const launchOf = (state: string, over: Partial<FileEntry> = {}) => ({
+  ...base(), path: "spawn:launch-1", mtime: Date.now() / 1000 - 120, activity: "stalled",
+  spawn: { launchId: "launch-1", clientAttemptId: null, accountId: null, conversationId: "conversation_1", state, initialMessage: "failed", retrySafe: true, error: null },
+  ...over,
+}) as unknown as FileEntry;
+const stageLineage = { kind: "spawn", role: "builder", depth: 0, parentConversationId: null, reviewsConversationId: null, memberships: [{ kind: "pipeline", containerId: "p-1", role: "builder", stageId: "build" }] };
+
+test("a launch that never started reads failed in both languages, the operator's own and a stage's, fresh and settled", () => {
+  for (const [lang, phrase] of [["en", "failed · 2m ago"], ["uk", "збій · 2 хв тому"]] as const) {
+    setLocale(lang);
+    try {
+      const t: TFunction = (key, params) => translate(lang, key, params);
+      for (const over of [{}, { activity: "idle" }, { durableLineage: stageLineage }, { durableLineage: stageLineage, activity: "idle" }] as Partial<FileEntry>[]) {
+        const bits = chatStateBits(t, launchOf("failed", over));
+        expect([bits.phrase, bits.tone]).toEqual([phrase, "danger"]);
+      }
+      /* Offline is the screen's word and still comes first. */
+      expect(chatStateBits(t, launchOf("failed"), { offline: true }).phrase).toBe(translate(lang, "mobile2.chat.stateOffline"));
+    } finally { setLocale("en"); }
+  }
+});
+
+test("a launch that did start keeps its own words, whatever its receipt says", () => {
+  const t: TFunction = (key, params) => translate("en", key, params);
+  for (const key of KEYS) {
+    const plain = SIGNAL[key]({ ...base(), mtime: Date.now() / 1000 - 120 });
+    /* A failed receipt beside a real transcript: the conversation ran. */
+    const started = { ...plain, spawn: launchOf("failed").spawn } as FileEntry;
+    expect(chatStateBits(t, started)).toEqual(chatStateBits(t, plain));
+  }
+  for (const state of ["starting", "queued", "recovered"]) expect(chatStateBits(t, launchOf(state, { activity: "recent" })).phrase).not.toContain("failed");
 });

@@ -35,7 +35,7 @@ import { emptyStore } from "@/components/runtime/runtimeModel";
  */
 
 const dom = new HappyWindow({ width: 1280, height: 800 });
-(dom as unknown as { matchMedia: (query: string) => unknown }).matchMedia = (query: string) => ({
+const desktopMedia = (query: string) => ({
   matches: false,
   media: query,
   addEventListener() {},
@@ -45,6 +45,7 @@ const dom = new HappyWindow({ width: 1280, height: 800 });
   onchange: null,
   dispatchEvent: () => false,
 });
+Object.assign(dom, { matchMedia: desktopMedia });
 
 class TestResizeObserver {
   observe() {}
@@ -110,6 +111,7 @@ mock.module("@/hooks/useToolActivityCues", () => ({
 }));
 
 const { LogFeed } = await import("./LogFeed");
+const { LaunchChips } = await import("./conversation/LaunchChips");
 const { CardStatusBadge } = await import("./CardStatusBadge");
 const { enqueueOutbox, resetOutboxForTests, seedLaunchOutbox } = await import("./conversation/outbox");
 const { createSpawnAttempt, provisionalSpawnFile } = await import("./draftSpawn");
@@ -686,6 +688,26 @@ test("failed launch: the only red is the failure sentence", () => {
   rerender(root, failed({ state: "reconciling", initialMessage: "queued", retrySafe: false, recoveryStopped: true, error: "recovery gave up after 12 checks" }));
   assertCleanFirstMessage(host, { failed: true });
   expect(host.querySelectorAll('[data-launch-chip="error"]')).toHaveLength(1);
+});
+
+test("on the phone a failed launch shows its outcome, the explanation and Retry, with no id fragment; a pending one keeps its id", () => {
+  const facts = { launchId: "launch-phone", clientAttemptId: null, accountId: null, conversationId: "conversation_phone", initialMessage: "failed", retrySafe: true, error: "host never bound" } as const;
+  Object.assign(dom, { matchMedia: (query: string) => ({ ...desktopMedia(query), matches: true }) });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    flushSync(() => root.render(<LaunchChips launch={{ ...facts, state: "failed" }} onRetry={() => {}} />));
+    expect([...host.querySelectorAll("[data-launch-chip]")].map((chip) => chip.getAttribute("data-launch-chip"))).toEqual(["state", "initial", "error"]);
+    expect(host.querySelector('[data-launch-chip="error"]')!.textContent).toBe(translate("en", "spawnCard.failedDetail"));
+    expect(host.querySelector("[data-launch-retry]")).not.toBeNull();
+    flushSync(() => root.render(<LaunchChips launch={{ ...facts, state: "queued", initialMessage: "queued" }} />));
+    expect(host.querySelector('[data-launch-chip="id"]')!.textContent).toBe("launch-p");
+  } finally {
+    flushSync(() => root.unmount());
+    host.remove();
+    Object.assign(dom, { matchMedia: desktopMedia });
+  }
 });
 
 test("seat confirm: the mandate is one card from the first paint and never the operator's bubble", () => {

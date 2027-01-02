@@ -292,6 +292,7 @@ describe("projects sheet system line", () => {
   const gib = 2 ** 30;
   const readings = {
     sessions: [],
+    memoryStalled: true,
     system: { ramTotal: 16 * gib, ramAvailable: 6 * gib, swapTotal: 8 * gib, swapUsed: 5.2 * gib, loadAverage: 3.2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z" },
     viewer: { rssBytes: 1.4 * gib, swapBytes: 0, procCount: 4, processes: [] },
     servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true },
@@ -437,7 +438,7 @@ describe("projects sheet system line", () => {
             if (await line.count() !== 1) { fail("there is no line to tap"); continue; }
             if (await line.getAttribute("aria-expanded") !== "false") fail("the line does not open folded");
             const dot = line.locator("[data-resources-attention]");
-            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot for swap past its warning line");
+            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot during memory stalls");
 
             /* The end of the list stands whole above the line. */
             await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => { body.scrollTop = body.scrollHeight; });
@@ -461,6 +462,10 @@ describe("projects sheet system line", () => {
             await body.evaluate((list) => { list.scrollTop = 0; });
             const text = (await open.textContent() ?? "").replace(/\s+/g, " ");
             for (const word of ["RAM", "CPU", "Swap", "Delegatus"]) if (!text.includes(word)) fail(`the open readings lack ${word}`);
+            const reason = translate(lang, "resources.memoryHigh");
+            if (!(await dot.getAttribute("aria-label"))?.includes(reason)) fail("the dot omits memory pressure");
+            const notes = await open.locator("[data-memory-pressure]").allTextContents();
+            if (notes.length !== 1 || notes[0] !== `${reason}: ${translate(lang, "resources.memoryStalled")}`) fail("the readings must explain current pressure without cleanup");
             /* The fixture still sends a wrong service weight and /tmp's size; the block has no reading for either. */
             for (const word of ["/tmp", "20 ·", "100 ·"]) if (text.includes(word)) fail(`the open readings show ${word}`);
             /* The last words of the block come into view by scrolling the readings alone. */
@@ -18310,6 +18315,130 @@ describe("redesign S2 the Stages window on the phone", () => {
 });
 
 describe("account burndown chart on the phone", () => {
+  browserTest("monthly usage fits ten weekly windows on desktop and phone", async () => {
+    const { accountRowRoutes } = await import("@/components/accountRowFrames");
+    const { buildBurndownMonth } = await import("@/lib/burndownMonth");
+    const now = Date.UTC(2026, 8, 24, 12) / 1000;
+    const day = 86_400;
+    const starts = [30, 27, 24, 22, 15, 13, 10, 8, 6, 2];
+    const samples = starts.flatMap((days, index) => {
+      const start = now - days * day;
+      const hours = index === 3 ? 7 * 24 - 36 + 1 : (days - (starts[index + 1] ?? 0)) * 24;
+      const spent = [73, 100, 54, 58, 48, 81, 69, 39, 78, 42][index]!;
+      return Array.from({ length: hours + (index === starts.length - 1 ? 1 : 0) }, (_, hour) => ({
+        t: start + hour * 3600, remaining: Math.max(0, 100 - Math.round(spent * (hour / (hours - 1)) ** 1.4)),
+        resetsAt: start + 7 * day,
+      }));
+    });
+    const month = buildBurndownMonth(samples, now);
+    const root = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts");
+    const out = path.join(root, "usage-month-fix");
+    fs.mkdirSync(out, { recursive: true });
+    const rows = accountRowRoutes();
+    rows.control.history = true;
+    rows.control.reset("core");
+    const history = rows.routes["/api/limits/history"]!;
+    const server = await serveEvidenceFixture(out, undefined, { ...rows.routes, "/api/limits/history": (request: Request) => {
+      const params = new URL(request.url).searchParams;
+      return params.get("view") === "month"
+        ? Response.json({ ...month, accountId: params.get("account"), engine: params.get("engine") })
+        : history(request);
+    } });
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] });
+    try {
+      for (const width of [1440, 1000, 695, 390, 320]) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width <= 390;
+        const engine = width === 1000 || (phone && theme === "dark") ? "codex" : "claude";
+        const id = engine === "codex" ? "studio" : "backup";
+        const { page, context, pageErrors } = await openFixture(browser,
+          `${server.base}?scenario=account-row&surface=${phone ? "phone" : "footer"}&engine=${engine}`,
+          { width, height: width === 320 ? 568 : phone ? 844 : 800 }, theme, lang, "reduce", phone, 1, new Date(now * 1000));
+        try {
+          const open = page.locator(`[data-account-chart${phone ? "" : "-open"}="${id}"]`);
+          if (phone) await open.tap(); else await open.click();
+          const panel = page.locator("[data-burndown-dialog]");
+          await panel.getByRole("tab", { name: translate(lang, "burndown.month") }).click();
+          await panel.locator("[data-month-row]").last().waitFor({ timeout: 5000 });
+          await page.evaluate(() => document.fonts.ready);
+          expect(await panel.locator("[data-month-row]").count()).toBe(10);
+          expect(await panel.locator("[data-month-reset=early]").count()).toBe(8);
+          expect(await panel.locator("[data-month-reset=planned], [data-burndown-hit], [data-burndown-nodata]").count()).toBe(3);
+          const partial = await panel.locator("[data-month-row]").nth(6).innerText();
+          expect(partial).toContain(lang === "uk" ? "58 %" : "58%");
+          expect(partial).toContain(lang === "uk" ? "лишалося 42 %" : "42% left");
+          expect(partial).toContain("00:00");
+          expect(partial).toContain(translate(lang, "burndown.month.unknown"));
+          const marks = await panel.evaluate((node) => {
+            const box = node.getBoundingClientRect();
+            const buttons = [...node.querySelectorAll("header button")].map(b => b.getBoundingClientRect());
+            const apart = buttons.every((b, i) => b.left >= (buttons[i - 1]?.right ?? box.left) && b.right <= box.right);
+            const chart = node.querySelector('svg[role="img"]')!;
+            const band = getComputedStyle(chart.querySelector(":scope > rect")!);
+            const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+            const paint = (color: string, opacity = "1") => {
+              canvas.globalAlpha = Number(opacity);
+              canvas.fillStyle = color;
+              canvas.fillRect(0, 0, 1, 1);
+              const [r, g, b] = Array.from(canvas.getImageData(0, 0, 1, 1).data, value => {
+                const c = value / 255;
+                return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+              });
+              return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+            };
+            const contrast = (mark: Element, tinted: boolean) => {
+              const stroke = getComputedStyle(mark);
+              const card = paint(getComputedStyle(node).backgroundColor);
+              const ground = tinted ? paint(band.fill, band.opacity) : card;
+              const ink = paint(stroke.stroke, stroke.opacity);
+              return (Math.max(ink, ground) + 0.05) / (Math.min(ink, ground) + 0.05);
+            };
+            return { apart, count: buttons.length, target: Math.min(...buttons.flatMap(b => [b.width, b.height])),
+              trace: contrast(chart.querySelector("g:last-child path")!, true),
+              planned: contrast(chart.querySelector("[data-month-reset=planned]")!, false),
+              early: contrast(chart.querySelector("[data-month-reset=early]")!, false) };
+          });
+          expect(marks.count).toBe(4);
+          expect(marks.apart).toBe(true);
+          if (phone) expect(marks.target).toBeGreaterThanOrEqual(44);
+          expect(Math.min(marks.trace, marks.planned, marks.early)).toBeGreaterThanOrEqual(3);
+          await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}.png`) });
+          if (!phone) {
+            const intersections = await panel.evaluate((node) => {
+              const box = node.getBoundingClientRect();
+              const overlaps: string[] = [];
+              for (const engine of document.querySelectorAll("[data-engine-limits]")) {
+                const walker = document.createTreeWalker(engine, NodeFilter.SHOW_TEXT);
+                const range = document.createRange();
+                for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+                  if (!text.textContent?.trim()) continue;
+                  range.selectNodeContents(text);
+                  for (const rect of range.getClientRects()) {
+                    if (rect.left < box.right && rect.right > box.left && rect.top < box.bottom && rect.bottom > box.top) {
+                      overlaps.push(text.textContent);
+                    }
+                  }
+                }
+              }
+              return overlaps;
+            });
+            expect(intersections).toEqual([]);
+          }
+          const fits = await panel.evaluate((node) => {
+            const box = node.getBoundingClientRect();
+            const rows = Array.from(node.querySelectorAll<HTMLElement>("[data-month-row]"));
+            const inside = () => rows.every((row) => row.scrollWidth <= row.clientWidth && [...row.children].every((cell) => cell.scrollWidth <= cell.clientWidth + 1));
+            const list = rows[0]!.parentElement!.parentElement!;
+            const ok = inside() && box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight && list.scrollWidth <= list.clientWidth;
+            list.scrollTop = list.scrollHeight;
+            return ok && inside() && rows.at(-1)!.getBoundingClientRect().bottom <= box.bottom;
+          });
+          expect(fits).toBe(true);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+
   /* Any account's reading on the phone's accounts screen opens that account's chart as a bottom sheet: a non-active
      account with partial history (solid readings, dashed gaps), and a signed-in account with no reading at all (axes,
      window and a dashed level). At 390 and 430 px, in both languages and schemes. Fails on a target under 44 px, a sheet
@@ -19397,3 +19526,196 @@ browserTest("folder picker above System on first open at 390 px", async () => {
     }
   } finally { await browser.close(); sockets.close(); server.stop(); }
 }, 120_000);
+
+describe("phone launch retry and earlier lane conversations", () => {
+  // The inner span contains just the glyphs and their flat background. Read
+  // the painted extremes so opacity and antialiasing both affect the result.
+  async function launchIdContrast(page: Page, frame: Buffer) {
+    const sharp = (await import("sharp")).default;
+    const box = (await page.locator('[data-launch-chip="id"] .truncate').boundingBox())!;
+    const pixels = await sharp(frame).extract({
+      left: Math.floor(box.x), top: Math.floor(box.y), width: Math.ceil(box.width), height: Math.ceil(box.height),
+    }).removeAlpha().raw().toBuffer();
+    const linear = (byte: number) => {
+      const s = byte / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    let min = 1, max = 0;
+    for (let i = 0; i < pixels.length; i += 3) {
+      const luminance = 0.2126 * linear(pixels[i]) + 0.7152 * linear(pixels[i + 1]) + 0.0722 * linear(pixels[i + 2]);
+      min = Math.min(min, luminance);
+      max = Math.max(max, luminance);
+    }
+    return (max + 0.05) / (min + 0.05);
+  }
+
+  browserTest("task history and failed receipts open by touch", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? os.tmpdir(), "phone-task");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.join(os.tmpdir(), "phone-task-bundle"));
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+    const errors: string[] = [];
+    const clock = new Date("2026-10-12T12:00:00Z");
+    try {
+      for (const width of [375, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const tag = `${width}-${lang}-${theme}`;
+        for (const [scenario, tab, id] of [
+          ["unstarted-regression", "inbox", "t-lanes-sqlite"],
+          ["ghost-tasks", "assigned", "t-ghost-failed"],
+          ["stopped-launches", "done", "t-stopped"],
+        ]) {
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=${scenario}`, { width, height: 844 }, theme, lang, "reduce", true, 1, clock);
+          page.setDefaultTimeout(5000);
+          const shot = (name: string) => page.screenshot({ path: path.join(out, `${tag}-${name}.png`) });
+          const target = async (selector: string) => {
+            const item = page.locator(selector);
+            await item.evaluate((el) => el.scrollIntoView({ block: "center" }));
+            expect(await item.evaluate((el) => {
+              const { width, height, left, right, top, bottom } = el.getBoundingClientRect();
+              return width >= 44 && height >= 44 && left >= 0 && right <= innerWidth
+                && [left + 6, right - 6].every(x => [top + 8, bottom - 8].every(y => el.contains(document.elementFromPoint(x, y))))
+                && [el, ...el.querySelectorAll("span")].every(node => node.scrollWidth <= node.clientWidth + 1);
+            }), selector).toBe(true);
+            return item;
+          };
+          try {
+            await page.locator(`[data-phone-kanban-tab="${tab}"]`).first().tap();
+            const card = page.locator(`[data-phone-card="task:${id}"]`).first();
+            await card.waitFor();
+            type Probe = { requests: string[]; writes: unknown[]; start: number; elapsed?: number; release?: () => void };
+            const probe = await page.evaluateHandle(() => {
+              const data: Probe = { requests: [], writes: [], start: 0 };
+              const answer = window.fetch;
+              window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+                const path = new URL(String(input), location.href).pathname;
+                const method = init?.method ?? "GET";
+                data.requests.push(method + " " + path);
+                if ((method === "POST" && path === "/api/spawn") || (method === "PATCH" && path.startsWith("/api/pipelines/"))) {
+                  data.writes.push({ path, ...JSON.parse(String(init?.body)) });
+                  await new Promise<void>(resolve => { data.release = resolve; });
+                  if (method === "POST") return Response.json({ ok: true, launched: true, transport: "structured", state: "path-pending",
+                    launchId: "launch-retried", conversationId: "conversation_retried", initialMessage: "queued" });
+                  return data.writes.length === 1 ? Response.json({ error: "Retry refused" }, { status: 409 }) : Response.json({ ok: true });
+                }
+                return answer(input, init);
+              }) as typeof fetch;
+              document.addEventListener("click", () => {
+                data.start = performance.now();
+                data.requests.length = 0;
+                requestAnimationFrame(function paint() {
+                  if (document.querySelector("[data-phone-task-title]")) data.elapsed = performance.now() - data.start;
+                  else requestAnimationFrame(paint);
+                });
+              }, { capture: true, once: true });
+              return data;
+            });
+            await card.tap();
+            await page.waitForFunction(data => data.elapsed !== undefined, probe);
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            if (id === "t-lanes-sqlite") {
+              const read = await probe.evaluate(({ elapsed, requests }) => ({ elapsed, requests }));
+              console.log("phone task first content", tag, JSON.stringify(read));
+              expect(read.requests).toEqual(["GET /api/attention"]);
+              const line = page.locator("[data-phone-task-earlier]");
+              await target("[data-phone-task-title]");
+              await shot("task");
+              expect(await line.count()).toBe(1);
+              expect(await line.innerText()).toContain("43");
+              expect(await line.locator("span").evaluate(el => el.clientHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1)).toBe(true);
+              expect(await page.locator("[data-phone-task-agents]").innerText()).not.toContain(translate(lang, "mobile2.kanban.noAgents"));
+              expect(await page.locator("[data-phone-task-not-loaded]").count()).toBe(0);
+              const earlier = await target("[data-phone-task-earlier]");
+              /* One set with the Files row above it: height, title, chevron. */
+              const look = (selector: string) => page.locator(selector).evaluate((row) => {
+                const title = getComputedStyle(row.querySelector("span")!);
+                const chevron = row.querySelector("svg:last-child")!.getBoundingClientRect();
+                return [row.getBoundingClientRect().height, title.fontSize, title.fontWeight, title.color, chevron.width, chevron.right];
+              });
+              expect(await look("[data-phone-task-earlier]")).toEqual(await look("[data-phone-task-files]"));
+              expect(await probe.evaluate(data => data.requests)).toEqual(["GET /api/attention"]);
+              await earlier.tap();
+              const rows = page.locator("[data-phone-task-not-loaded]");
+              expect(await rows.count()).toBe(43);
+              const words = await rows.allInnerTexts();
+              expect(new Set(words).size).toBe(43);
+              expect(words.filter((text) => text.includes("\n")).length).toBe(43);
+              /* The row under the cut shows its whole name, and its second line goes on below. */
+              expect(await rows.evaluateAll((nodes) => {
+                const edge = nodes[0]!.closest("ul")!.getBoundingClientRect().bottom;
+                const cut = nodes.find((node) => node.getBoundingClientRect().bottom > edge)!;
+                const [name, detail] = [...cut.querySelectorAll("span > span")].map((line) => line.getBoundingClientRect());
+                return name!.bottom <= edge && detail!.bottom > edge;
+              })).toBe(true);
+              await shot("list");
+              const last = await target('[data-phone-task-not-loaded="conversation_sqlite-43"]');
+              await last.tap();
+              expect(await page.evaluate(() => location.hash)).toContain("sqlite-43");
+              const chat = page.locator('[data-mobile2-screen="chat"][data-mobile2-conversation="conversation_sqlite-43"]');
+              const answer = chat.getByText(lang === "en" ? "All 43 SQLite checks passed." : "Усі 43 перевірки SQLite пройшли.", { exact: true });
+              await answer.waitFor();
+              expect(await answer.evaluate(el => {
+                const box = el.getBoundingClientRect();
+                return box.top >= 0 && box.bottom <= innerHeight && el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+              })).toBe(true);
+              await shot("chat");
+            } else {
+              const stage = id === "t-stopped";
+              if (stage) {
+                await page.locator('[data-phone-task-lane="p-needs_decision"] [data-open-conversation="build"]').first().tap();
+              } else await page.locator("[data-phone-launch-open]").tap();
+              await page.locator('[data-launch-state="failed"]').waitFor();
+              await shot(stage ? "stage" : "failed");
+              const failed = translate(lang, "mobile2.chat.stateLaunchFailed").split(" ")[0]!;
+              expect(await page.locator("[data-mobile2-chat-state]").first().innerText()).toStartWith(failed);
+              expect(await page.locator('[data-launch-chip="id"]').count()).toBe(0);
+              expect(await page.locator("[data-launch-retry]").count()).toBe(1);
+              expect(await page.locator("[data-launch-chip-line] .truncate").evaluateAll(nodes =>
+                nodes.length === 2 && nodes.every(node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
+              const retry = await target("[data-launch-retry]");
+              await retry.tap();
+              if (stage) {
+                await retry.tap();
+                expect(await probe.evaluate(data => data.writes)).toEqual([{ path: "/api/pipelines/p-needs_decision", action: "retry-stage", stageId: "build", launchId: "launch-needs_decision" }]);
+                await probe.evaluate(data => data.release?.());
+                await page.getByText("Retry refused", { exact: false }).first().waitFor();
+                await retry.tap();
+                await page.waitForFunction(data => data.writes.length === 2, probe);
+                await probe.evaluate(data => data.release?.());
+                await page.goBack();
+                await page.locator("[data-phone-task-ended]").tap();
+                await page.locator('[data-phone-task-lane="p-closed"] [data-stage="build"]').first().tap();
+                await page.locator('[data-launch-state="failed"]').waitFor();
+                expect(await retry.count()).toBe(0);
+              } else {
+                const prompt = lang === "en" ? "Check the release notes" : "Перевірити примітки до випуску";
+                expect(await page.locator("[data-draft-pane] textarea").inputValue()).toBe(prompt);
+                expect(await probe.evaluate(data => data.writes)).toEqual([]);
+                const send = await target(`[data-draft-pane] button[aria-label="${translate(lang, "composer.launchAgent")}"]`);
+                await shot("draft");
+                const box = (await send.boundingBox())!;
+                await send.tap();
+                await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+                expect(await probe.evaluate(data => data.writes)).toEqual([expect.objectContaining({ path: "/api/spawn", cwd: "/repo/release", prompt })]);
+                await probe.evaluate(data => data.release?.());
+                await page.locator("[data-draft-pane]").waitFor({ state: "detached" });
+                await page.locator("[data-launch-chips]").waitFor();
+                /* A launch still on its way keeps its id, readable. */
+                const contrast = await launchIdContrast(page, await page.screenshot());
+                console.log("phone launch ID contrast", tag, contrast.toFixed(2));
+                expect(contrast).toBeGreaterThanOrEqual(4.5);
+              }
+            }
+          } catch (error) {
+            errors.push(`${tag} ${id} ${String(error).slice(0, 400)}`);
+            await shot(id + "-error");
+          } finally {
+            errors.push(...pageErrors);
+            await context.close();
+          }
+        }
+      }
+      expect(errors).toEqual([]);
+    } finally { await browser.close(); sockets.close(); server.stop(); }
+  }, 240_000);
+});

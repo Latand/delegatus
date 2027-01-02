@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { Window } from "happy-dom";
 
 import { installActEnv } from "@/test-helpers/actEnv";
+import { buildBurndownMonth, type MonthPayload } from "@/lib/burndownMonth";
 import { getLocale, setLocale } from "@/lib/i18n";
 import type { BurndownPayload, BurndownSeries, EngineLimits } from "@/lib/types";
 
@@ -25,7 +26,7 @@ const { BurndownPanel, popoverSpot } = await import("./BurndownPanel");
 
 const NOW = Math.round(Date.now() / 1000);
 
-let payload: BurndownPayload;
+let payload: BurndownPayload | MonthPayload;
 let fetchUrls: string[] = [];
 let fetchFails = false;
 globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -160,7 +161,7 @@ test("each tab is named by the horizon its own series carries", async () => {
   };
   const host = await render();
   const labels = [...host.querySelectorAll('[role="tab"]')].map((node) => (node.textContent ?? "").trim());
-  expect(labels).toEqual(["Week", "Week"]);
+  expect(labels).toEqual(["Week", "Week", "Month"]);
 });
 
 test("a history response for another account is not charted under this one", async () => {
@@ -1012,4 +1013,42 @@ test("a popover too wide for either side stands over its column before it hides 
   expect(spot.hidden).toBe(0);
   expect(spot.left).toBeGreaterThanOrEqual(4);
   expect(spot.left + 190).toBeLessThanOrEqual(396);
+});
+
+test("a planned reset inside the month keeps its row without drawing offscreen readings", async () => {
+  payload = payloadFor("codex", "account-a", weeklySeries());
+  const host = await render();
+  const now = 21_000 * 24 * H, from = now - 30 * 24 * H;
+  payload = { engine: "codex", accountId: "account-a", ...buildBurndownMonth([
+    { t: from - 16 * H, remaining: 48, resetsAt: from + 4 * H },
+    { t: from + 5 * H, remaining: 98, resetsAt: from + 172 * H },
+  ], now) };
+  await act(async () => { tab(host, "Month").click(); });
+  const rows = host.querySelectorAll("[data-month-row]");
+  expect(rows).toHaveLength(2);
+  expect(rows[1]!.textContent).toContain("52%");
+  expect(rows[1]!.textContent).toContain("48% left");
+  await act(async () => { setLocale("uk"); });
+  const ukrainian = host.querySelectorAll("[data-month-row]")[1]!.textContent;
+  await act(async () => { setLocale("en"); });
+  expect(ukrainian).toContain("52 %");
+  expect(ukrainian).toContain("лишалося 48 %");
+  const marker = host.querySelector("[data-month-reset=planned]")!;
+  expect(Number(marker.getAttribute("x1"))).toBeGreaterThan(0);
+  expect(marker.parentElement!.querySelectorAll("path, circle")).toHaveLength(0);
+});
+
+test("the month loads on demand and never substitutes another account or the weekly fallback", async () => {
+  payload = payloadFor("codex", "account-a", weeklySeries());
+  const host = await render();
+  expect(fetchUrls).toHaveLength(1);
+  await act(async () => { tab(host, "Month").click(); });
+  expect(fetchUrls.at(-1)).toBe("/api/limits/history?engine=codex&account=account-a&view=month");
+  expect(host.textContent).toContain("Couldn't load history.");
+  expect(chartPaths(host)).toBe(0);
+  await act(async () => { tab(host, "Week").click(); });
+  expect(chartPaths(host)).toBeGreaterThan(0);
+  fetchFails = true;
+  await act(async () => { tab(host, "Month").click(); });
+  expect(host.textContent).toContain("Couldn't load history.");
 });

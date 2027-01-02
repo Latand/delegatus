@@ -2,6 +2,7 @@
 
 import { CircleCheck, CircleX, Clock3, LoaderCircle, RotateCcw } from "lucide-react";
 
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { type MessageKey, type TFunction, useLocale } from "@/lib/i18n";
 import type { StructuredSpawnCardState } from "@/lib/types";
 
@@ -49,6 +50,7 @@ export function LaunchChipsView({
   t: TFunction;
   onRetry?: () => void;
 }) {
+  const phone = useIsMobile();
   const Icon = STATE_ICON[launch.state];
   /* Every chip's full sentence stays available as its tooltip and to screen
      readers, so compacting the face never removes the explanation. */
@@ -76,7 +78,7 @@ export function LaunchChipsView({
             className={`h-3 w-3 shrink-0 ${spinning(launch.state) ? "animate-spin motion-reduce:animate-none" : ""}`}
             aria-hidden
           />
-          <span className="truncate">{t(`spawnChip.${launch.state}` as MessageKey)}</span>
+          <span className="truncate">{phone && launch.state === "failed" ? t("spawnChip.failedShort") : t(`spawnChip.${launch.state}` as MessageKey)}</span>
           <span className="sr-only">{detail}</span>
         </span>
         <span
@@ -84,18 +86,19 @@ export function LaunchChipsView({
           title={initialDetail}
           className="inline-flex min-w-0 shrink items-center rounded-full border border-border bg-sunken px-2 py-0.5 text-caption font-semibold text-muted"
         >
-          <span className="truncate">{t(`spawnChip.initial.${launch.initialMessage}` as MessageKey)}</span>
+          <span className="truncate">{phone && launch.initialMessage === "failed" ? t("spawnChip.initial.failedShort") : t(`spawnChip.initial.${launch.initialMessage}` as MessageKey)}</span>
           <span className="sr-only">{initialDetail}</span>
         </span>
         {/* The launch id is the handle an operator quotes while a launch is still
             being chased — pending, settling, or failed (issue #1138). A launch
             that worked is identified by the conversation it became, so only the
-            success states drop the id from their chips. */}
-        {launch.state !== "recovered" && launch.state !== "live-late-success" ? (
+            success states drop the id from their chips. A failed launch on the
+            phone drops it too: there it says the outcome, the reason and Retry. */}
+        {launch.state !== "recovered" && launch.state !== "live-late-success" && !(phone && launch.state === "failed") ? (
           <span
             data-launch-chip="id"
             title={t("spawnCard.launch", { id: launch.launchId })}
-            className="inline-flex min-w-0 shrink items-center rounded-full border border-border/70 px-2 py-0.5 font-mono text-caption text-muted/80"
+            className={`inline-flex min-w-0 shrink items-center rounded-full border border-border/70 px-2 py-0.5 font-mono text-caption ${phone ? "text-primary" : "text-muted/80"}`}
           >
             <span className="truncate">{launch.launchId.slice(0, 8)}</span>
           </span>

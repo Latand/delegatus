@@ -1,12 +1,13 @@
 import fs from "node:fs";
 
 import { statePath } from "@/lib/configDir";
-import { storedSample, type WindowKey } from "@/lib/burndown";
+import { MONTH_GAP_S, resetBetween, storedSample, type WindowKey } from "@/lib/burndown";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { KeyedRows, type KeyedRowsView } from "@/lib/state/keyedRows";
 import type { DocumentRow } from "@/lib/state/legacyDocumentStore";
 import { legacyDatabasePath } from "@/lib/state/legacyImport";
 import { smallStore } from "@/lib/state/smallStore";
+import { readStateCollectionSelection, readStateRowsPage } from "@/lib/state/sqliteStateStore";
 import type { EngineLimits, LimitsSource, LimitWindow, StoredLimitSample } from "@/lib/types";
 
 type LimitSample = StoredLimitSample;
@@ -29,18 +30,20 @@ type LimitSample = StoredLimitSample;
     a sample every five minutes for eight days is about 45 KB of JSON: a row
     per series made every sample rewrite all of it, and a tick that extended
     ten series cost more than rewriting the whole file had. A recorded sample
-    now rewrites its series' current day (at most about 7 KB), and a day that
-    leaves the retention window is deleted. A poll that finds every series
-    inside its five-minute gap writes nothing. Readers keep the rows per
-    collection revision (`KeyedRows`), read them once and then follow only the
-    rows the change log names; the series are put back together per revision. */
+    rewrites its current day. The first write on a new UTC day also ages
+    out completed days. Weekly days stay in the same format at hourly
+    resolution, including reset and exhaustion readings. */
 
-/** Keep just over a week so the weekly window is always fully covered. */
-export const RETENTION_S = 8 * 24 * 3600;
-/** One sample per engine/window per 5 minutes is plenty for the chart. */
+const DAY_S = 86_400;
+const HOUR_S = 3600;
+/** The chart, transcript backfill and calibration horizon. */
+export const RETENTION_S = 8 * DAY_S;
+const WEEKLY_RETENTION_S = 100 * DAY_S;
 const MIN_GAP_S = 5 * 60;
-/** Hard cap per series so a stuck poller can never grow the file unbounded. */
-const MAX_POINTS = 4000;
+// Cap the unit we write. Even a reset every poll fits in 288 slots, and
+// expiry bounds a weekly series to 101 UTC days including both partial days.
+const MAX_DAY_POINTS = DAY_S / MIN_GAP_S;
+const MAX_LEGACY_POINTS = 4000;
 
 export const LIMITS_HISTORY_COLLECTION = "limits_history";
 export const LIMITS_HISTORY_FILE_NAME = "limits-history.json";
@@ -118,8 +121,6 @@ function normalizeHistory(value: unknown): HistoryFile {
     since: typeof raw.since === "string" ? raw.since : null, series };
 }
 
-const DAY_S = 86_400;
-
 function dayOf(t: number): number {
   return Math.floor(t / DAY_S);
 }
@@ -155,7 +156,7 @@ function historyRows(history: HistoryFile): DocumentRow[] {
 }
 
 /** Bucket rows back into series, each in day order. */
-function assembleSeries(rows: Iterable<readonly [string, LimitSample[]]>): Record<string, LimitSample[]> {
+function assembleSeries(rows: Iterable<readonly [string, LimitSample[]]>, recent = false): Record<string, LimitSample[]> {
   const days = new Map<string, [number, LimitSample[]][]>();
   for (const [rowKey, samples] of rows) {
     const bucket = bucketOf(rowKey);
@@ -164,7 +165,18 @@ function assembleSeries(rows: Iterable<readonly [string, LimitSample[]]>): Recor
     if (held) held.push([bucket.day, samples]); else days.set(bucket.series, [[bucket.day, samples]]);
   }
   const series: Record<string, LimitSample[]> = {};
-  for (const [key, held] of days) series[key] = held.sort((left, right) => left[0] - right[0]).flatMap(([, samples]) => samples);
+  for (const [key, held] of days) {
+    held.sort((left, right) => left[0] - right[0]);
+    // The old writer pruned each series relative to its own newest reading.
+    // Keep that contract even for a dormant account or a replayed clock.
+    const newest = held.at(-1)?.[1].at(-1)?.t;
+    const cutoff = recent && newest !== undefined ? newest - RETENTION_S : -Infinity;
+    const first = dayOf(cutoff);
+    series[key] = held.flatMap(([day, samples]) => {
+      if (day < first) return [];
+      return day === first ? samples.filter((s) => s.t >= cutoff) : samples;
+    });
+  }
   return series;
 }
 
@@ -186,9 +198,7 @@ function historyFromRows(rows: readonly DocumentRow[]): HistoryFile {
 /** Retention and the cap, measured from the newest sample a row holds. */
 function retained(samples: LimitSample[], nowS: number): LimitSample[] {
   const cutoff = nowS - RETENTION_S;
-  let pruned = samples.filter((s) => s.t >= cutoff);
-  if (pruned.length > MAX_POINTS) pruned = pruned.slice(pruned.length - MAX_POINTS);
-  return pruned;
+  return samples.filter((s) => s.t >= cutoff).slice(-MAX_LEGACY_POINTS);
 }
 
 /** A series a rollback release extended merges with the one SQLite extended:
@@ -280,16 +290,23 @@ function assembledHistory(view: KeyedRowsView<HistoryRow>): HistoryFile {
     else if (key.startsWith(SERIES_PREFIX)) days.push([key, row.samples]);
     else history.unattributedCodexSeries[key.slice(UNATTRIBUTED_PREFIX.length)] = row.samples;
   }
-  history.series = assembleSeries(days);
+  history.series = assembleSeries(days, true);
   assembled = { rows: all, revision: view.revision, history };
   return history;
 }
 
-/** The whole history. Series arrays are shared with the store's read copy:
+/** The recent history of all accounts. Series arrays are shared with the store's read copy:
     callers read them and never change them. */
 export function readHistory(): HistoryFile {
   const view = historyView();
-  if (!view) return readLegacyHistory(limitsHistoryPath());
+  if (!view) {
+    const history = readLegacyHistory(limitsHistoryPath());
+    const series: HistoryFile["series"] = {};
+    for (const [key, samples] of Object.entries(history.series)) {
+      series[key] = retained(samples, samples.at(-1)?.t ?? 0);
+    }
+    return { ...history, series };
+  }
   try {
     return assembledHistory(view);
   } catch (error) {
@@ -303,6 +320,79 @@ export function historySamples(engine: EngineName, accountId: string, window: Wi
   const arr = readHistory().series[seriesKey(engine, accountId, window)] ?? [];
   const cutoff = now - RETENTION_S;
   return arr.filter((s) => s.t >= cutoff);
+}
+
+/** Keep both sides of a reset or an interruption in the reset clock.
+    This leaves the last known clock and the first returning one available
+    for comparison even when the interruption crosses a day boundary. */
+function weeklyBoundary(a: LimitSample, b: LimitSample): boolean {
+  return (a.resetsAt == null) !== (b.resetsAt == null) || resetBetween(a, b);
+}
+
+/** Keep the last reading per UTC hour and any lower balance it would hide.
+    The first reading of a history opens its first window, so it stays.
+    Retain the first poll after a long pause before rounding can lengthen it. */
+function hourly(samples: LimitSample[], previous?: LimitSample): LimitSample[] {
+  const keep = new Set<LimitSample>();
+  let low: LimitSample | undefined;
+  for (const [index, sample] of samples.entries()) {
+    const before = samples[index - 1] ?? previous;
+    const after = samples[index + 1];
+    if (!low || sample.remaining <= low.remaining) low = sample;
+    if (!after || Math.floor(after.t / HOUR_S) !== Math.floor(sample.t / HOUR_S)
+      || weeklyBoundary(sample, after)) {
+      keep.add(sample);
+      keep.add(low);
+      low = undefined;
+      // The month tells a stale poll from a refill by the readings on both
+      // sides of the low one. Keep the one before it, also when the day ends
+      // here and the rise may follow in the next.
+      if (before && (!after || (after.remaining > sample.remaining && resetBetween(sample, after)))) keep.add(before);
+    }
+    if (!before || sample.t - before.t > MONTH_GAP_S - HOUR_S || weeklyBoundary(before, sample)
+      || (sample.remaining === 0 && before.remaining !== 0)) keep.add(sample);
+  }
+  // Several small rises or clock adjustments can add up to a false reset.
+  // Keep the last intermediate poll before the comparison would cross it.
+  let last = previous;
+  return samples.filter((sample, index) => {
+    const after = samples[index + 1];
+    if (!keep.has(sample) && !(last && after && resetBetween(last, after))) return false;
+    last = sample;
+    return true;
+  });
+}
+
+/** One weekly series, bounded to the last 100 days. Read the day straddling
+    the eight-day cutoff at mixed resolution until the whole day can be
+    compacted. A dormant series can have several such unprocessed days. */
+export function weeklyHistorySamples(engine: EngineName, accountId: string, now = Math.round(Date.now() / 1000), days = WEEKLY_RETENTION_S / DAY_S): LimitSample[] {
+  const series = seriesKey(engine, accountId, "weekly");
+  if (!Number.isFinite(now) || !Number.isInteger(days) || days < 1) return [];
+  const start = now - Math.min(days * DAY_S, WEEKLY_RETENTION_S);
+  const first = dayOf(start);
+  const keys = Array.from({ length: dayOf(now) - first + 1 }, (_, index) => bucketKey(series, first + index));
+  try {
+    const selection = readStateCollectionSelection(legacyDatabasePath(limitsHistoryPath()), LIMITS_HISTORY_COLLECTION, { keys });
+    const samples = selection
+      ? selection.rows.flatMap(({ valueJson }) => samplesOf((JSON.parse(valueJson) as DocumentRow).value).slice(-MAX_DAY_POINTS))
+      : readLegacyHistory(limitsHistoryPath()).series[series] ?? [];
+    const latest = samples.at(-1);
+    if (!latest) return [];
+    const rawStart = dayOf(latest.t - RETENTION_S) * DAY_S;
+    const cutoff = now - RETENTION_S;
+    const stored: LimitSample[] = [], pending: LimitSample[] = [], recent: LimitSample[] = [];
+    for (const sample of samples) {
+      if (sample.t < start || sample.t > now) continue;
+      if (sample.t >= cutoff) recent.push(sample);
+      else if (sample.t < rawStart) stored.push(sample);
+      else pending.push(sample);
+    }
+    return [...stored, ...hourly(pending, stored.at(-1)), ...recent];
+  } catch (error) {
+    console.warn("[limits] weekly history unavailable", error instanceof Error ? error.message : String(error));
+    return [];
+  }
 }
 
 /* ---------------------------------------------------------------- writes */
@@ -324,49 +414,42 @@ export function recordLimitSample(engine: EngineName, accountId: string, limits:
   recordLimitSamples(engine, [{ accountId, limits, source }], nowMs);
 }
 
-/**
- * The rows that keep one series inside the retention window and the cap
- * after its newest day changed: older days are deleted, the boundary day is
- * trimmed, and past the cap the oldest samples go. `stored` lists the day
- * rows the read copy holds for the series; `day` reads one under the lease.
- */
-function retentionPatch(series: string, nowS: number, stored: ReadonlySet<number>, day: (dayNumber: number) => LimitSample[],
-  changed: Map<string, LimitSample[]>, deleteKeys: Set<string>): void {
-  const cutoff = nowS - RETENTION_S;
-  const cutoffDay = dayOf(cutoff);
-  const days = [...new Set([...stored, ...[...changed.keys()].flatMap((key) => {
+/** Called under the lease on the first write of a UTC day. The preceding
+    newest day is a durable cursor: its insertion and compaction committed
+    together. Inspect only keys for expiry, and read just the newly cold days
+    and their predecessor. The previous release kept at most eight days. */
+function rollDays(series: string, today: number, last: number, read: (key: string) => unknown,
+  changed: Map<string, LimitSample[]>, deleteKeys: string[]): void {
+  const selection = readStateCollectionSelection(legacyDatabasePath(limitsHistoryPath()), LIMITS_HISTORY_COLLECTION,
+    { keysOnly: [`${SERIES_PREFIX}${series}:`] });
+  const days = (selection?.keys ?? []).flatMap((key) => {
     const bucket = bucketOf(key);
     return bucket?.series === series ? [bucket.day] : [];
-  })])].sort((left, right) => left - right);
-  const kept: number[] = [];
-  for (const dayNumber of days) {
-    const key = bucketKey(series, dayNumber);
-    if (dayNumber < cutoffDay) { deleteKeys.add(key); changed.delete(key); continue; }
-    if (dayNumber === cutoffDay) {
-      const samples = changed.get(key) ?? day(dayNumber);
-      const inside = samples.filter((sample) => sample.t >= cutoff);
-      if (inside.length === 0) { deleteKeys.add(key); changed.delete(key); continue; }
-      if (inside.length !== samples.length) changed.set(key, inside);
+  });
+  const weekly = series.endsWith("|weekly");
+  const oldest = today - (weekly ? WEEKLY_RETENTION_S : RETENTION_S) / DAY_S;
+  const cold = today - RETENTION_S / DAY_S;
+  const wasCold = last - RETENTION_S / DAY_S;
+  let previous: LimitSample | undefined;
+  for (const [index, day] of days.entries()) {
+    const key = bucketKey(series, day);
+    if (day < oldest) deleteKeys.push(key);
+    else if (weekly && day >= wasCold && day < cold) {
+      if (!previous && index > 0) previous = samplesOf(read(bucketKey(series, days[index - 1]!))).at(-1);
+      const samples = samplesOf(read(key));
+      const kept = hourly(samples, previous);
+      if (kept.length !== samples.length) changed.set(key, kept);
+      previous = samples.at(-1);
     }
-    kept.push(dayNumber);
-  }
-  let total = kept.reduce((sum, dayNumber) => sum + (changed.get(bucketKey(series, dayNumber)) ?? day(dayNumber)).length, 0);
-  for (const dayNumber of kept) {
-    if (total <= MAX_POINTS) break;
-    const key = bucketKey(series, dayNumber);
-    const samples = changed.get(key) ?? day(dayNumber);
-    const drop = Math.min(samples.length, total - MAX_POINTS);
-    total -= drop;
-    if (drop === samples.length) { deleteKeys.add(key); changed.delete(key); }
-    else changed.set(key, samples.slice(drop));
   }
 }
 
-/** The account controller records one whole tick in one transaction. Only
-    the current day of each series a sample extends is written. */
+/** The account controller records one whole tick in one transaction. */
 export function recordLimitSamples(engine: EngineName, entries: readonly { accountId: string; limits: EngineLimits; source: LimitsSource }[], nowMs = Date.now()): void {
   if (!entries.length) return;
   const nowS = Math.round(nowMs / 1000);
+  const today = dayOf(nowS);
+  if (!Number.isFinite(today) || today < 0 || today > 999_999) return;
   const candidates: { key: string; sample: LimitSample }[] = [];
   for (const { accountId, limits, source } of entries) for (const window of WINDOWS) {
     const win = limits[window];
@@ -380,49 +463,55 @@ export function recordLimitSamples(engine: EngineName, entries: readonly { accou
   /* A poll inside every series' gap writes nothing. The read copy can only
      lag a commit, so a series it shows inside the gap is inside it. */
   const view = historyView();
-  let storedDays = new Map<string, Set<number>>();
   if (view) {
     try {
-      const history = assembledHistory(view);
-      const due = (key: string) => {
-        const last = history.series[key]?.at(-1);
-        return !last || nowS - last.t >= MIN_GAP_S;
+      const all = view.rows();
+      const last = (key: string, day: number) => {
+        const row = all.get(bucketKey(key, day));
+        return row?.kind === "samples" ? row.samples.at(-1) : undefined;
       };
-      if (!candidates.some(({ key }) => due(key))) return;
-      storedDays = new Map();
-      for (const rowKey of view.rows().keys()) {
-        const bucket = bucketOf(rowKey);
-        if (!bucket) continue;
-        const held = storedDays.get(bucket.series);
-        if (held) held.add(bucket.day); else storedDays.set(bucket.series, new Set([bucket.day]));
-      }
+      if (candidates.every(({ key }) => {
+        const sample = last(key, today) ?? last(key, today - 1);
+        return sample && nowS - sample.t < MIN_GAP_S;
+      })) return;
     } catch { /* the transaction below reads under the lease */ }
   }
   try {
     rows().write(filePath, (read) => {
       const changed = new Map<string, LimitSample[]>();
-      const deleteKeys = new Set<string>();
-      const day = (series: string, dayNumber: number) => changed.get(bucketKey(series, dayNumber)) ?? samplesOf(read(bucketKey(series, dayNumber)));
-      const touched = new Set<string>();
+      const deleteKeys: string[] = [];
       for (const { key, sample } of candidates) {
-        /* The last sample within the gap is in today's row or yesterday's,
-           both read under the lease. */
-        const today = dayOf(nowS);
-        const current = day(key, today);
-        const last = current.at(-1) ?? day(key, today - 1).at(-1);
+        const rowKey = bucketKey(key, today);
+        if (changed.has(rowKey)) continue;
+        // Recheck the latest day under the lease. A stale poll (including a
+        // clock rewind) must never append to an already compacted day.
+        const row = readStateRowsPage(legacyDatabasePath(filePath), LIMITS_HISTORY_COLLECTION, {
+          prefix: `${SERIES_PREFIX}${key}:`, limit: 1, descending: true,
+        })?.rows[0];
+        const latest = row?.valueJson ? samplesOf((JSON.parse(row.valueJson) as DocumentRow).value) : [];
+        const last = latest.at(-1);
         if (last && nowS - last.t < MIN_GAP_S) continue;
-        changed.set(bucketKey(key, today), [...current, sample]);
-        touched.add(key);
+        if (last && dayOf(last.t) < today) rollDays(key, today, dayOf(last.t), read, changed, deleteKeys);
+        const current = row?.key === rowKey ? latest : [];
+        changed.set(rowKey, [...current, sample].slice(-MAX_DAY_POINTS));
+        if (key.endsWith("|session")) {
+          // Session retention still trims the boundary at the exact second.
+          const cutoff = nowS - RETENTION_S;
+          const boundary = bucketKey(key, dayOf(cutoff));
+          const samples = samplesOf(read(boundary));
+          const kept = samples.filter((s) => s.t >= cutoff);
+          if (kept.length < samples.length) {
+            if (kept.length) changed.set(boundary, kept);
+            else deleteKeys.push(boundary);
+          }
+        }
       }
-      for (const series of touched) {
-        retentionPatch(series, nowS, storedDays.get(series) ?? new Set(), (dayNumber) => day(series, dayNumber), changed, deleteKeys);
-      }
+      if (!changed.size) return { records: [] };
       const records: DocumentRow[] = [...changed].map(([key, value]) => ({ key, value }));
-      if (!touched.size) return { records: [] };
       if (sinceOf(read(META_KEY)) === null) {
         records.push({ key: META_KEY, value: { version: 1, codexAttributionVersion: 1, since: new Date(nowMs).toISOString() } });
       }
-      return { records, deleteKeys: [...deleteKeys] };
+      return { records, deleteKeys };
     });
   } catch (err) {
     // A busy database or an unpromoted release loses this one poll's point.

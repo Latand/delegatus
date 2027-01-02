@@ -38,6 +38,10 @@ export interface PlotScale {
 
 export function plotScale(series: BurndownSeries, now: number, width: number, height = PLOT_H): PlotScale {
   const { x0, x1 } = chartXRange(series, now);
+  return rangeScale(x0, x1, width, height);
+}
+
+export function rangeScale(x0: number, x1: number, width: number, height: number): PlotScale {
   const span = x1 > x0 ? x1 - x0 : 1;
   const x = (t: number) => (clamp(t, x0, Math.max(x0, x1)) - x0) / span * width;
   const y = (remaining: number) => (100 - clamp(remaining, 0, 100)) / 100 * height;

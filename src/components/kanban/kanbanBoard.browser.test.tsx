@@ -40795,27 +40795,45 @@ describe("disk rows in the cleanup window", () => {
    weights and /tmp have no reading on either. */
 describe("memory pressure on the System block", () => {
   browserTest("RAM, the load and swap stand once each and fit, calm and warning, in the sidebar and on the phone in both languages and themes", async () => {
-    const out = path.resolve(process.env.LLV_MEMORY_PRESSURE_PNG_DIR ?? ".artifacts/memory-pressure");
+    const out = path.resolve(process.env.LLV_MEMORY_PRESSURE_PNG_DIR ?? path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "memory-pressure"));
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-memory-")));
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
     const sockets = ownedBrowserSocketEnvironment();
     const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
     const readings: unknown[] = [];
+    const sizes = [{ width: 1280, height: 800 }, { width: 390, height: 844 }, { width: 415, height: 680 }];
+    const states = ["resident", "swap", "disk", "stalls", "calm", "tmp"] as const;
     try {
-      for (const density of ["window", "full"] as const)
-        for (const state of ["calm", "swap", "tmp"] as const)
+      for (const size of sizes)
+        for (const state of states)
           for (const lang of ["en", "uk"] as const)
             for (const scheme of ["light", "dark"] as const) {
-              const size = density === "full" ? { width: 390, height: 844 } : { width: 1280, height: 800 };
-              const frame = `${density}-${state}-${lang}-${scheme}`;
-              const loadState = ({ calm: "calm", swap: "busy", tmp: "over" } as const)[state];
+              const density = size.width === 1280 ? "window" : "full";
+              const frame = `${density}-${size.width}-${state}-${lang}-${scheme}`;
+              const highSwap = state === "resident" || state === "swap" || state === "disk";
+              const loadState = state === "tmp" ? "over" : "calm";
+              const disk = state === "disk" ? "&disk-role=all" : "";
+              const memory = state === "swap" || state === "tmp" || state === "stalls";
+              const cause = state === "swap" ? translate(lang, "resources.memorySwapHigh", { percent: "50" }) : state === "tmp" ? translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }) : translate(lang, "resources.memoryStalled");
+              const reason = memory ? `${translate(lang, "resources.memoryHigh")}: ${cause}` : disk ? translate(lang, "resources.diskLow") : "";
               const { context, page, pageErrors } = await openFixture(browser,
-                `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}&service-priority=warning`, size, scheme, lang, "reduce", density === "full");
+                `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}&service-priority=io-warning${disk}`, size, scheme, lang, "reduce", density === "full", 2);
               try {
                 const block = page.locator(density === "window" ? "[data-system-readings]" : "[data-resources-footer]");
                 await block.waitFor();
-                if (density === "full") await openPhoneReadings(page);
+                const dot = block.locator("[data-resources-attention]");
+                if (density === "full") {
+                  expect(await dot.count(), frame).toBe(reason ? 1 : 0);
+                  if (reason) {
+                    expect(await dot.getAttribute("aria-label"), frame).toContain(reason);
+                    expect(await dot.getAttribute("data-resources-attention"), frame).toBe(state === "stalls" ? "warning" : "danger");
+                  }
+                  await openPhoneReadings(page);
+                  expect(await dot.count(), frame).toBe(reason ? 1 : 0);
+                }
+                const trigger = density === "window" ? block : block.locator("[data-resources-readings] button");
+                expect(await trigger.evaluate(element => document.getElementById(element.getAttribute("aria-describedby")!)?.textContent), frame).toBe(reason);
                 const reading = await block.evaluate((footer) => {
                   /* The ink of every text node, held against the window and every box that clips it. */
                   const cut: string[] = [];
@@ -40844,35 +40862,42 @@ describe("memory pressure on the System block", () => {
                       const track = line.querySelector<HTMLElement>("[data-meter-bar]");
                       const fill = track?.firstElementChild as HTMLElement | null;
                       return { label: line.querySelector("[data-meter-label]")?.textContent ?? "", value: line.querySelector("[data-meter-value]")?.textContent ?? "",
-                        bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null };
+                        color: fill?.style.backgroundColor, bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null };
                     }),
                   };
                 });
                 const of = (used: string, total: string) => translate(lang, "resources.usedOfTotal", { used, total });
-                const loadAverage = ({ calm: "5.8", busy: "18.0", over: "30.0" } as const)[loadState];
+                const loadAverage = loadState === "over" ? "30.0" : "5.8";
                 expect(reading.meters.slice(0, 3).map(({ label, value }) => [label, value]), frame).toEqual([
-                  [translate(lang, "resources.ram"), of("23 GiB", "32 GiB")],
+                  [translate(lang, "resources.ram"), highSwap ? of(state === "swap" ? "120 GiB" : "49 GiB", "126 GiB") : of("23 GiB", "32 GiB")],
                   [translate(lang, "resources.cpu"), translate(lang, "resources.cpuLoad", { load: loadAverage, cores: 24 })],
-                  [translate(lang, "resources.swap"), of(state === "swap" ? "6.0 GiB" : "1.0 GiB", "8.0 GiB")],
+                  [translate(lang, "resources.swap"), of(highSwap ? "6.0 GiB" : "1.0 GiB", "8.0 GiB")],
                 ]);
-                expect(reading.meters.slice(0, 3).map(({ bar }) => Math.round(bar! / 5) * 5), frame).toEqual([70, { calm: 25, busy: 75, over: 100 }[loadState], state === "swap" ? 75 : 15]);
-                /* Those three and no other: the fixture's server reports no memory of its own. */
-                expect(reading.meters.length, frame).toBe(3);
+                expect(reading.meters.slice(0, 3).map(({ bar }) => Math.round(bar! / 5) * 5), frame).toEqual([highSwap ? state === "swap" ? 95 : 40 : 70, loadState === "over" ? 100 : 25, highSwap ? 75 : 15]);
+                expect(reading.meters[2]!.color, frame).toBe(state === "swap" ? "var(--color-warning)" : "var(--color-muted)");
+                const ramColor = state === "swap" ? "danger" : state === "stalls" ? "warning" : "muted";
+                expect(reading.meters[0]!.color, frame).toBe(`var(--color-${ramColor})`);
+                expect(reading.meters.length, frame).toBe(disk ? 4 : 3);
+                if (disk) expect(await block.locator('[data-disk-level="critical"]').count(), frame).toBe(1);
                 expect({ frame, cut: reading.cut, overflows: reading.overflows }).toEqual({ frame, cut: [], overflows: false });
                 expect({ frame, weights: /1000|100 ·/.test(reading.text), tmp: state !== "tmp" && reading.text.includes("/tmp") }).toEqual({ frame, weights: false, tmp: false });
                 await block.screenshot({ path: path.join(out, `${frame}.png`) });
-                const notice = state === "calm" ? null : density === "window" ? await openSystemWarnings(page) : block.locator("[data-memory-pressure]");
+                const notice = !memory ? null : density === "window" ? await openSystemWarnings(page) : block.locator("[data-memory-pressure]");
                 if (notice) {
                   const words = await notice.innerText();
                   expect(words).toContain(translate(lang, "resources.memoryHigh"));
-                  expect(words).toContain(state === "swap" ? translate(lang, "resources.memorySwapHigh", { percent: "50" }) : translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
+                  expect(words).toContain(cause);
+                  if (state === "stalls") {
+                    expect(words.replace("\n", ": "), frame).toBe(reason);
+                    if (density === "window") await page.locator("[data-resources-panel]").screenshot({ path: path.join(out, `${frame}-details.png`) });
+                  }
                 } else expect(await page.locator("[data-memory-pressure]").count()).toBe(0);
                 expect(pageErrors).toEqual([]);
                 readings.push({ frame, ...reading });
               } finally { await context.close(); }
             }
-      expect(readings).toHaveLength(24);
-      const record = path.resolve("evidence/memory-pressure/system-block.json");
+      expect(readings).toHaveLength(sizes.length * states.length * 4);
+      const record = path.join(out, "system-block.json");
       fs.mkdirSync(path.dirname(record), { recursive: true });
       fs.writeFileSync(record, JSON.stringify(readings, null, 2) + "\n");
     } finally { await browser.close(); sockets.close(); server.stop(); }

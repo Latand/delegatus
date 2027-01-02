@@ -61,6 +61,11 @@ export function isLaunchPlaceholderPath(pathname: string): boolean {
   return pathname.startsWith("spawn:");
 }
 
+/** A launch that failed before any conversation started: its placeholder alone stands for it. */
+export function launchNeverStarted(file: Pick<FileEntry, "path" | "spawn">): boolean {
+  return isLaunchPlaceholderPath(file.path) && file.spawn?.state === "failed";
+}
+
 /** A placeholder whose receipt is still pending while the server's projection
     no longer counts it live: its host is gone, or its turn ended. Nothing about
     it is starting any more, so the window reads it as settled. A terminal

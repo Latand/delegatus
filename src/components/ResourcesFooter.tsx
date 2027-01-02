@@ -1,13 +1,12 @@
 "use client";
 
 import { ChevronDown, ChevronUp } from "lucide-react";
-import { startTransition, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { startTransition, useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { modelDisplayName } from "@/lib/agent/models";
 import { createFreshAwareCoalescer } from "@/lib/asyncCoalescer";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import type { DiskPressure, DiskVolume } from "@/lib/state/diskPressure";
-import type { MemoryPressure } from "@/lib/state/memoryPressure";
 import type { ResourceSession, ResourcesPayload, ResourcesViewer } from "@/lib/types";
 import { seatKey } from "@/lib/seatWords";
 
@@ -24,13 +23,6 @@ const POLL_MS = 30_000;
 const INITIAL_POLL_DELAY_MS = 1_500;
 const BULK_HOURS = [2, 6, 12] as const;
 
-/** Bar color mirrors the limit window thresholds: amber under 30% headroom, red under 10%. */
-function ramColor(availablePercent: number): string {
-  if (availablePercent < 10) return "var(--color-danger)";
-  if (availablePercent < 30) return "var(--color-warning)";
-  return "var(--color-muted)";
-}
-
 function swapColor(usedPercent: number): string {
   if (usedPercent > 85) return "var(--color-danger)";
   if (usedPercent > 60) return "var(--color-warning)";
@@ -42,6 +34,53 @@ function cpuColor(loadPercent: number): string {
   if (loadPercent >= 100) return "var(--color-danger)";
   if (loadPercent >= 70) return "var(--color-warning)";
   return "var(--color-muted)";
+}
+
+/** One verdict for both sizes of the panel. The cleanup watch can keep a
+    swap episode open long after the kernel stopped reporting stalls. */
+export function resourceMeters(data: ResourcesPayload) {
+  const { system, memoryPressure: memory, memoryStalled } = data;
+  const available = system ? 100 * system.ramAvailable / system.ramTotal : null;
+  const ram = system ? 100 * (system.ramTotal - system.ramAvailable) / system.ramTotal : null;
+  const load = system?.loadAverage !== undefined && system.cpuCores ? 100 * system.loadAverage / system.cpuCores : null;
+  const swap = system && system.swapTotal > 0 ? 100 * system.swapUsed / system.swapTotal : null;
+  const low = available !== null && available < 10;
+  const pressure = memoryStalled ?? low;
+  const muted = "var(--color-muted)";
+  // Keep the RAM meter's own headroom thresholds on hosts without PSI.
+  const warn = memoryStalled ?? (available !== null && available < 30);
+  const ramInk = low ? "var(--color-danger)" : warn ? "var(--color-warning)" : muted;
+  const swapInk = pressure && swap !== null ? swapColor(swap) : muted;
+  const cpuInk = load === null ? muted : cpuColor(load);
+  const reasons = memory?.episode ? memory.reasons.filter(reason => {
+    if (reason === "swap") return pressure && swap !== null && swap > memory.swapWarnPercent;
+    return memory.tmp?.tmpfs && memory.tmp.usedBytes > memory.tmpWarnBytes;
+  }) : [];
+  const notice = memory && reasons.length ? { ...memory, reasons } : null;
+  const memoryWarning = ramInk !== muted || !!notice;
+  /* Why the warning stands when no episode names its threshold. */
+  const memoryCause = !memoryWarning || notice ? null : memoryStalled ? "stalled" as const : low ? 10 : 30;
+  const lowDisk = lowDiskVolumes(data.diskPressure);
+  // PSI and disk space are sampled independently of the system counters.
+  const visible = !!system || data.sessions.length > 0 || memoryWarning || lowDisk.length > 0;
+  return { ram, load, swap, ramInk, cpuInk, swapInk, notice, memoryWarning, memoryCause, lowDisk, visible };
+}
+
+type MemoryWarning = Pick<ReturnType<typeof resourceMeters>, "notice" | "memoryCause">;
+
+/** The reasons of a memory warning in words; no warning stands without one. */
+function memoryReasons(t: TFunction, { notice, memoryCause }: MemoryWarning): string[] {
+  return [
+    memoryCause === "stalled" ? t("resources.memoryStalled") : memoryCause ? t("resources.memoryRamLow", { percent: memoryCause }) : null,
+    notice?.reasons.includes("swap") ? t("resources.memorySwapHigh", { percent: String(notice.swapWarnPercent) }) : null,
+    notice?.reasons.includes("tmp") ? t("resources.memoryTmpHigh", { amount: `${(notice.tmpWarnBytes / 1e9).toFixed(0)} GB` }) : null,
+  ].filter((reason) => reason !== null);
+}
+
+/** The warning with its reasons on one line; null while memory is fine. */
+export function memoryWarningText(t: TFunction, readings: MemoryWarning): string | null {
+  const reasons = memoryReasons(t, readings);
+  return reasons.length ? `${t("resources.memoryHigh")}: ${reasons.join(" · ")}` : null;
 }
 
 /** A poll that failed or lost its system probe keeps the previous numbers on
@@ -113,7 +152,9 @@ export function resetResourcesForTests(): void {
 
 /** The memory, load and session readings: one poll while something draws them.
     `reload(true)` asks the server for a fresh capture, as a kill does. */
-export function useResources(): { snap: ResourcesSnap | null; reload: (fresh?: boolean) => Promise<void> } {
+export function useResources() {
+  const { t } = useLocale();
+  const status = useId();
   const [snap, setSnap] = useState<ResourcesSnap | null>(() => lastSnap);
   const loadRef = useRef<(fresh?: boolean) => Promise<void>>(async () => {});
   useEffect(() => {
@@ -151,8 +192,19 @@ export function useResources(): { snap: ResourcesSnap | null; reload: (fresh?: b
     };
   }, []);
   const reload = useCallback((fresh?: boolean) => loadRef.current(fresh), []);
-  return { snap, reload };
+  const readings = snap && resourceMeters(snap.data);
+  const warnings = [
+    readings ? memoryWarningText(t, readings) : null,
+    readings?.lowDisk.length ? t("resources.diskLow") : null,
+  ].filter((text) => text !== null);
+  // Mount the live region before the first poll so its first warning is an update.
+  const announcement = <span id={status} role="status" className="sr-only">{warnings.join(". ")}</span>;
+  // Drop open dialogs and their listeners when the last standalone alert clears.
+  const panel = snap && readings?.visible ? { snap, reload, readings, warnings, status } : null;
+  return { announcement, panel };
 }
+
+export type ResourcePanelProps = NonNullable<ReturnType<typeof useResources>["panel"]>;
 
 /** Why the readings are old, in words; null while they are current. */
 export function resourcesStaleReason(t: TFunction, snap: ResourcesSnap): string | null {
@@ -178,20 +230,19 @@ export function readingsInWords(t: TFunction, snap: ResourcesSnap): string {
 
 /** Memory, load and swap, a line each: used of the total with a bar of that share. Without a system probe, the number
     of agent sessions. `attention` is the reason for the amber dot, which follows the name of the first line. */
-export function MeterLines({ data, attention }: { data: ResourcesPayload; attention: string | null }) {
+export function MeterLines({ data, readings, attention }: { data: ResourcesPayload; readings: ReturnType<typeof resourceMeters>; attention: string | null }) {
   const { t } = useLocale();
   const { system, sessions } = data;
   const dot = attention ? <span className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-warning align-middle" data-testid="resources-stale-dot" title={attention} /> : null;
   if (!system) return <MeterLine label={<>{t("resources.title")}{dot}</>} value={sessions.length} percent={null} color="var(--color-muted)" />;
   const usedOf = (used: number, total: number) => t("resources.usedOfTotal", { used: fmtBytes(used), total: fmtBytes(total) });
   const ramUsed = system.ramTotal - system.ramAvailable;
-  const load = system.loadAverage !== undefined && system.cpuCores ? (100 * system.loadAverage) / system.cpuCores : null;
-  const swap = system.swapTotal > 0 ? (100 * system.swapUsed) / system.swapTotal : null;
+  const { ram, load, swap, ramInk, cpuInk, swapInk } = readings;
   return (
     <>
-      <MeterLine label={<>{t("resources.ram")}{dot}</>} value={usedOf(ramUsed, system.ramTotal)} percent={(100 * ramUsed) / system.ramTotal} color={ramColor((100 * system.ramAvailable) / system.ramTotal)} />
-      {load === null ? null : <MeterLine label={t("resources.cpu")} value={t("resources.cpuLoad", { load: system.loadAverage!.toFixed(1), cores: system.cpuCores! })} percent={load} color={cpuColor(load)} />}
-      {swap === null ? null : <MeterLine label={t("resources.swap")} value={usedOf(system.swapUsed, system.swapTotal)} percent={swap} color={swapColor(swap)} />}
+      <MeterLine label={<>{t("resources.ram")}{dot}</>} value={usedOf(ramUsed, system.ramTotal)} percent={ram} color={ramInk} />
+      {load === null ? null : <MeterLine label={t("resources.cpu")} value={t("resources.cpuLoad", { load: system.loadAverage!.toFixed(1), cores: system.cpuCores! })} percent={load} color={cpuInk} />}
+      {swap === null ? null : <MeterLine label={t("resources.swap")} value={usedOf(system.swapUsed, system.swapTotal)} percent={swap} color={swapInk} />}
     </>
   );
 }
@@ -203,8 +254,12 @@ const SHEET_EDGE = "px-4";
     opens the memory, load and swap readings above it, and a press on those opens the
     per-session cleanup list. */
 export function ResourcesFooter() {
+  const { announcement, panel } = useResources();
+  return <>{announcement}{panel && <PhoneReadings {...panel} />}</>;
+}
+
+function PhoneReadings({ snap, reload, readings, warnings, status }: ResourcePanelProps) {
   const { t } = useLocale();
-  const { snap, reload } = useResources();
   const [unfolded, setUnfolded] = useState(false);
   const [open, setOpen] = useState(false);
   const [worktreesOpen, setWorktreesOpen] = useState(false);
@@ -230,15 +285,9 @@ export function ResourcesFooter() {
     };
   }, [open]);
 
-  const system = snap?.data.system ?? null;
-  const sessions = snap?.data.sessions ?? [];
-  const viewer = snap?.data.viewer ?? null;
-  const sessionsStale = snap?.data.sessionsStale === true;
-  const sessionsCapturedAt = snap?.data.sessionsCapturedAt ?? null;
-  /* No probe ever succeeded and no sessions either: nothing to show. */
-  if (!snap || (!system && sessions.length === 0)) return null;
-
+  const { system, sessions, viewer, sessionsStale, sessionsCapturedAt } = snap.data;
   const staleReason = resourcesStaleReason(t, snap);
+  const attention = (system ? null : memoryWarningText(t, readings)) ?? staleReason;
 
   return (
     <div ref={panelRef} className="relative shrink-0" data-resources-footer>
@@ -249,26 +298,27 @@ export function ResourcesFooter() {
             type="button"
             aria-expanded={open}
             aria-label={t("resources.openAria")}
+            aria-describedby={status}
             title={readingsInWords(t, snap)}
             onClick={() => setOpen((value) => !value)}
             className={`block w-full ${SHEET_EDGE} py-1 text-left hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}
           >
-            <MeterLines data={snap.data} attention={staleReason} />
+            <MeterLines data={snap.data} readings={readings} attention={attention} />
             {system && viewer ? <span className="block" data-testid="resources-viewer-line" title={t("resources.viewerHint")}><MeterLine label={t("resources.viewer")} value={viewerAmount(viewer, t)} percent={null} color="var(--color-muted)" bar={false} /></span> : null}
             {system ? <span data-meter-note="" className="block break-words pb-0.5 text-[10px] leading-[13px] text-muted">{t("resources.captured", { age: fmtAge(Date.parse(system.capturedAt) / 1000) })}</span> : null}
           </button>
-          {snap.data.memoryPressure ? <MemoryPressureNotice pressure={snap.data.memoryPressure} lines inset={SHEET_EDGE} /> : null}
+          {readings.memoryWarning ? <MemoryPressureNotice readings={readings} lines /> : null}
           {snap.data.diskPressure ? <DiskPressureNotice pressure={snap.data.diskPressure} lines inset={SHEET_EDGE} /> : null}
         </div>
       ) : null}
-      <SystemLine open={unfolded} onToggle={() => setUnfolded((value) => !value)} data={snap.data} stale={staleReason} />
+      <SystemLine open={unfolded} onToggle={() => setUnfolded((value) => !value)} readings={readings} warnings={warnings} stale={staleReason} />
       {open ? (
         <CleanupPanel
           sessions={sessions}
           now={snap.at}
-          sessionsStale={sessionsStale}
-          sessionsCapturedAt={sessionsCapturedAt}
-          viewer={viewer}
+          sessionsStale={sessionsStale === true}
+          sessionsCapturedAt={sessionsCapturedAt ?? null}
+          viewer={viewer ?? null}
           background={snap.data.background}
           onRefresh={() => reload(true)}
           onClose={() => setOpen(false)}
@@ -284,23 +334,20 @@ export function ResourcesFooter() {
 /** The folded block: its name, memory and CPU as shares, and a dot when something
     in the open readings needs attention: red past a meter's red threshold or on a
     critically low disk, amber for every other warning. */
-function SystemLine({ open, onToggle, data, stale }: { open: boolean; onToggle: () => void; data: ResourcesPayload; stale: string | null }) {
+function SystemLine({ open, onToggle, readings, warnings, stale }: {
+  open: boolean; onToggle: () => void; readings: ReturnType<typeof resourceMeters>; warnings: string[]; stale: string | null;
+}) {
   const { t } = useLocale();
-  const { system, memoryPressure: memory, diskPressure: disk } = data;
-  const ram = system ? (100 * (system.ramTotal - system.ramAvailable)) / system.ramTotal : null;
-  const load = system?.loadAverage !== undefined && system.cpuCores ? (100 * system.loadAverage) / system.cpuCores : null;
-  const swap = system && system.swapTotal > 0 ? (100 * system.swapUsed) / system.swapTotal : null;
+  const { ram, load, swap, ramInk, cpuInk, swapInk, lowDisk } = readings;
   const share = (name: string, percent: number) => `${name} ${Math.round(percent)}%`;
-  const meters = [ram === null ? null : ramColor(100 - ram), load === null ? null : cpuColor(load), swap === null ? null : swapColor(swap)];
-  const low = disk?.episode ? disk.volumes.filter((volume) => volume.level === "warning" || volume.level === "critical") : [];
+  const meters = [ramInk, cpuInk, swapInk];
   /* What the line itself does not show, for the dot's spoken name. */
   const unseen = [
-    swap !== null && swapColor(swap) !== "var(--color-muted)" ? share(t("resources.swap"), swap) : null,
-    memory?.episode ? t("resources.memoryHigh") : null,
-    low.length ? t("resources.diskLow") : null,
+    swap !== null && swapInk !== "var(--color-muted)" ? share(t("resources.swap"), swap) : null,
+    ...warnings,
     stale,
   ].filter((value): value is string => Boolean(value));
-  const level = meters.includes("var(--color-danger)") || low.some((volume) => volume.level === "critical") ? "danger"
+  const level = meters.includes("var(--color-danger)") || lowDisk.some((volume) => volume.level === "critical") ? "danger"
     : meters.includes("var(--color-warning)") || unseen.length ? "warning" : null;
   const Arrow = open ? ChevronDown : ChevronUp;
   return (
@@ -366,24 +413,23 @@ async function killSession(
   }
 }
 
-/** The thresholds a memory pressure episode crossed and the temp cleanup that started; nothing outside an episode.
-    `inset` is the side padding; `lines` draws it as a note under the phone's meter lines. */
-export function MemoryPressureNotice({ pressure, lines = false, inset = "" }: { pressure: MemoryPressure; lines?: boolean; inset?: string }) {
+/** A current warning can precede a cleanup episode. Only an episode supplies thresholds and cleanup details. */
+export function MemoryPressureNotice({ readings, lines = false }: { readings: MemoryWarning; lines?: boolean }) {
   const { t } = useLocale();
-  if (!pressure.episode) return null;
-  const warnings = [
-    ...(pressure.reasons.includes("swap") ? [t("resources.memorySwapHigh", { percent: String(pressure.swapWarnPercent) })] : []),
-    ...(pressure.reasons.includes("tmp") ? [t("resources.memoryTmpHigh", { amount: `${(pressure.tmpWarnBytes / 1e9).toFixed(0)} GB` })] : []),
-  ];
+  const pressure = readings.notice;
+  const warnings = memoryReasons(t, readings);
   if (warnings.length === 0) return null;
+  const cleanup = pressure ? t("resources.memorySweep") : undefined;
   if (lines) return (
-    <div role="status" data-memory-pressure="" data-meter-note="" className={`${inset} break-words pb-1 text-[10px] leading-[13px] text-warning`} title={t("resources.memorySweep")}>{t("resources.memoryHigh")}: {warnings.join(" · ")}</div>
+    <div role={pressure ? "status" : undefined} data-memory-pressure="" data-meter-note="" className="mx-4 break-words pb-1 text-[10px] leading-[13px] text-warning" title={cleanup}>
+      <strong>{t("resources.memoryHigh")}</strong>{`: ${warnings.join(" · ")}`}
+    </div>
   );
   return (
-    <div role="status" data-memory-pressure="" className={`${inset} pb-2 text-xs leading-relaxed text-warning`}>
+    <div role={pressure ? "status" : undefined} data-memory-pressure="" className="pb-2 text-xs leading-relaxed text-warning">
       <strong className="block">{t("resources.memoryHigh")}</strong>
       {warnings.map(warning => <div key={warning}>{warning}</div>)}
-      <div>{t("resources.memorySweep")}</div>
+      {cleanup ? <div>{cleanup}</div> : null}
     </div>
   );
 }
