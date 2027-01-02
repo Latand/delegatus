@@ -45,8 +45,8 @@ import { accountManager } from "@/lib/accounts/manager";
 import { claudeSettingsPath } from "@/lib/accounts/claude";
 import { claudeValidityFromLimitRead } from "@/lib/accounts/spawnHealth";
 import { explicitLaunchProfileSandbox, launchProfileEngineReadOnly, type LaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { codexLaunchMemory, learnedRulesForLaunchProfile, memoryStartIdentity } from "@/lib/memory/roleLaunch";
-import { confirmMemoryDelivery, priorCodexRules, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
+import { learnedRulesForLaunchProfile, memoryStartIdentity } from "@/lib/memory/roleLaunch";
+import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import type { SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
@@ -103,12 +103,11 @@ import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { roleMemoryDeferralReason, RoleMemoryChanged, RoleMemoryPreparationDeferred, withCurrentRoleMemory, withoutStoredLessonsAsync } from "@/lib/memory/privacy";
 import { AttemptTempStore, type AttemptTempOwner } from "./attemptTempRetention";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
+import { roleMemoryEnabled } from "@/lib/memory/settings";
 import { roleMemoryRevisionToken, ROLE_MEMORY_CHANGED_MESSAGE } from "@/lib/memory/roleStore";
 import { cleanerAttemptMayStart } from "@/lib/cleaner/store";
 
 export type SpawnedStructuredHost = EngineHost & {
-  /** Withhold credit while the native host still needs input evidence. */
-  readonly roleMemoryUnconfirmed?: boolean;
   /** Effective MCP transport when account config constrained the preference. */
   readonly viewerMcpTransport?: "stdio" | "http" | null;
   identity: { threadId: string; path: string | null } | { sessionId: string };
@@ -2141,7 +2140,7 @@ async function releaseAdoptionClaim(
 }
 
 export interface StructuredSpawnDependencies {
-  startHost?(input: StructuredSpawnInput, capability: string, mcpInitializeDeadline: number, onMemoryPrepared: (receipt: MemoryDeliveryReceipt) => void): Promise<SpawnedStructuredHost>;
+  startHost?(input: StructuredSpawnInput, capability: string, mcpInitializeDeadline: number): Promise<SpawnedStructuredHost>;
   bindHost?(
     registry: AgentRegistry,
     key: SessionKey,
@@ -2878,6 +2877,7 @@ export async function defaultStartHost(
   if (mcpInitializeDeadline !== undefined) env[MCP_INITIALIZE_DEADLINE_ENV] = String(mcpInitializeDeadline);
   if (input.engine === "codex") {
     const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.account.home, profile.allowSubagents, profile.cleanMemory === true);
+    let hasLearnedRules = false;
     const options: CodexAppServerHostOptions = {
       cwd: input.spec.cwd,
       codexHome: input.account.home,
@@ -2893,8 +2893,8 @@ export async function defaultStartHost(
       nativeMemoryEnabled,
       ...(profile.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
       omitSkillsInstructions: profile.omitSkillsInstructions === true || sessionOriginFor(input.receipt) === "delegated",
-      priorCodexRules: priorCodexRules(input.registry, input.receipt.conversationId),
-      ...await codexLaunchMemory(profile, { engine: "codex", resume: !!resumeSessionId, ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env, nativeMemoryEnabled }, onMemoryPrepared),
+      developerInstructions: await learnedRulesForLaunchProfile(profile, { engine: "codex", resume: !!resumeSessionId, ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env, nativeMemoryEnabled },
+        (receipt, hasBlock) => { hasLearnedRules = hasBlock; onMemoryPrepared?.(receipt); }),
       mcpServers: profile.mcpServers,
       validateTelegramGrant,
       /* Plugin grant from the durable profile (issue #687): present only for
@@ -2906,7 +2906,10 @@ export async function defaultStartHost(
       initialEventCursor,
       env,
       ...engineProcess.codex,
-      assertCurrent: () => assertMemoryPreparedStartCurrent(input),
+      assertCurrent: () => {
+        assertMemoryPreparedStartCurrent(input);
+        if (hasLearnedRules && !roleMemoryEnabled()) throw Error("Role memory was disabled during Codex startup. Retry the launch.");
+      },
       ...(memoryCell ? { memoryCell } : {}),
     };
     try {
@@ -4047,11 +4050,10 @@ export async function spawnStructuredConversation(
       if (state.pid && state.pid > 1) await writeSetupCustodyOffLoop(captureProcessIdentity(state.pid, undefined, state.processStartIdentity));
     };
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
-    const onMemoryPrepared = (receipt: MemoryDeliveryReceipt) => { memoryDelivery = receipt; };
     const mcpInitializeDeadline = Math.min(durableSetupDeadline, admissionDeadline ?? Infinity);
     const startingHost = withStructuredSetupCustody(setupCustody, () => dependencies.startHost
-      ? dependencies.startHost(input, capability, mcpInitializeDeadline, onMemoryPrepared)
-      : defaultStartHost(input, capability, {}, onMemoryPrepared, mcpInitializeDeadline));
+      ? dependencies.startHost(input, capability, mcpInitializeDeadline)
+      : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }, mcpInitializeDeadline));
     void startingHost.then(async (lateHost) => {
       if (!durableSetupTimedOut) { nativeSetupPending = false; return; }
       try {
@@ -4081,16 +4083,6 @@ export async function spawnStructuredConversation(
       }
     });
     host = await withinDurableSetup(startingHost);
-    // Native input can arrive on either side of identity staging. Keep the
-    // exact context private until both staging and observation have finished.
-    const pending = host.roleMemoryUnconfirmed ? memoryDelivery : undefined;
-    let observedBeforeStaging = false;
-    if (pending) {
-      memoryDelivery = undefined;
-      if (input.engine === "codex" && pending.contextDelivery && input.receipt.launchProfile.startContext) {
-        pending.onConfirmed = async () => { observedBeforeStaging = true; };
-      }
-    }
     await withinDurableSetup(retainHost(host));
     assertMemberCurrent();
     if (host.viewerMcpTransport) (await input.registry.deliveryWriteOrBusy({ label: "registry.setReceiptViewerMcpTransport" }, input.registry.setReceiptViewerMcpTransport.bind(input.registry, input.receipt.launchId, host.viewerMcpTransport)));
@@ -4119,12 +4111,6 @@ export async function spawnStructuredConversation(
       pendingAction: "spawn",
     }, memoryDelivery?.contextDelivery ?? (input.engine === "copilot" ? { rules: [], engineMemory: true } : undefined))));
     if (staged.kind === "conflict") throw new Error(`structured spawn registry conflict: ${staged.code}`);
-    if (pending?.onConfirmed && pending.contextDelivery) {
-      const { launchId, conversationId } = staged.receipt;
-      const delivery = pending.contextDelivery;
-      pending.onConfirmed = () => input.registry.confirmCodexSpawnContext(launchId, conversationId, identity.key, delivery);
-      if (observedBeforeStaging) await withinDurableSetup(pending.onConfirmed());
-    }
     const stagedPath = identityMaterializationFence().allowsReceipt(staged.receipt, { structured: true })
       ? identity.path
       : null;

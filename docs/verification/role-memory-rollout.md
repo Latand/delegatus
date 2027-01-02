@@ -22,16 +22,15 @@ journal, lock file or rollout settings file.
    model request capture. Keep rule text, ids and paths out of public reports.
 2. Record the current rules, selection counts and scope revisions. Start a
    role with a large readable set on the old release and keep the attempt.
-3. With the new release, resume that attempt and compare the delivered ids.
-   Launch a new attempt and a fresh seat. Compare exact rule ids and hashes
-   with the current readable set, including the project boundary. Check one
-   clean review start, opt-outs and consent. Measure bytes, estimated model
-   context and launch time for each intended role.
-4. Repeat with a withdrawn rule and with automatic memory disabled. On
-   Codex test both a resumed process and reconnection to a surviving socket.
-   Include a pending queue item. Refuse an unverified withdrawal before a
-   turn starts. After the next successful verification the same item must
-   run once. Confirm the host still accepts a normal manual message.
+3. With the new release, start a new thread for that attempt. Compare its
+   selection with the original. Launch a new attempt and a fresh seat.
+   Compare exact ids and hashes with the readable set. Check clean review
+   starts, opt-outs, consent and deletion. Measure bytes and launch time.
+4. Switch memory off while a Codex conversation is open. Resume it in a
+   new process and reconnect to a surviving socket. Send a manual message
+   and check that a queued message runs once. Expect no learned-rule
+   injection, withdrawal, history check or new delivery row. Verify an
+   authorized `search_memory` query and direct open after a rule changes.
 5. Restore a disposable copy to the earlier release and exercise the
    downgrade check below. Verify that the original rule rows, scope
    membership and history survive. Record separate results for each engine.
@@ -45,23 +44,19 @@ before an engine starts or a new selection is saved. Review the active set
 and retry. Standing orders and other launch guidance are separate. The
 Claude transport threshold below applies to the combined prompt.
 
-A fresh Codex receipt waits until the exact learned section appears in native
-developer input. On reconnect, both startup and explicit recovery resolve
-the eligible set again, including a frozen attempt. A required refresh has
-to appear in history before manual dispatch or idle queue recovery. A
-failure leaves the original queue item in place. Changing adjacent
-instructions alone does not append another copy of the learned rules.
+Fresh Codex confirmation means the host accepted the launch with the
+prepared instructions and Delegatus staged its identity. It makes no
+claim about model input. The host reads no rollout for learned rules.
+Resumes, including account moves and recovery with a retained queue, skip
+selection and create no receipt. Changes to standing orders use the same
+path as main.
 
-Codex can receive a current developer instruction when it resumes. This
-supersedes earlier learned-rule blocks. Previous messages remain part of
-the conversation. A socket reconnection keeps the existing process and
-its queue. When history is unavailable, the host checks prior confirmed
-Codex delivery for this conversation and its aliases. A missing or locked
-ledger cannot establish delivery. An ordinary conversation with no new
-rules can reopen without credit when earlier rules cannot be established. When earlier delivery is established, an idle host tries
-to supersede it. If verification fails, no new turn starts. Restore
-history access or enable memory and retry the connection. A fresh
-conversation is also possible. Check the retained queue before resending.
+Switching memory off while a Codex thread is open leaves its existing
+history intact, as on main. Earlier rules can remain visible. Neither a
+reconnect nor switching back on refreshes those instructions. For current
+local rules, use `search_memory` with the project, kind `instruction`
+and keywords, then open a result by id. Start a new thread for a new
+automatic block.
 
 Claude Code accepts small additions through its existing argument. Over
 24,000 UTF-8 bytes the broker sends the complete text on standard input

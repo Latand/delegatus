@@ -217,10 +217,22 @@ test("search_memory finds and opens every rendered role rule by exact id, near i
     }
     expect(await call({ query: "receipt", project: "project-a", kind: "preference" })).toMatchObject({ ok: true, items: [] });
     expect(await call({ query: "receipt", project: "project-a", limit: 2 })).toMatchObject({ ok: true, items: [{ id: ids[0] }, { id: ids[1] }], truncated: true });
-    // A peer rewrite is visible immediately; no discovery or refresh is needed.
+    // Resume carries no new rules. Explicit reads still see the current
+    // wording even with automatic delivery off and no engine index.
+    const { learnedRulesForLaunchProfile } = await import("@/lib/memory/roleLaunch");
+    const start = { engine: "codex" as const, conversationId: "conversation_search", cwd: root, resume: true };
+    const previousSwitch = process.env.LLV_ROLE_MEMORY;
     store.boundedPatch(1, tx => { tx.put(rule(ids[0], scopes[0], "Verify the emerald receipt before replaying its durable operation.")); });
     expect(await call({ query: "amber", project: "project-a" })).toMatchObject({ ok: true, items: [] });
-    expect(await call({ query: "emerald", project: "project-a" })).toMatchObject({ ok: true, items: [{ id: ids[0] }] });
+    try {
+      process.env.LLV_ROLE_MEMORY = "off";
+      expect(await learnedRulesForLaunchProfile({ learnedRules: { project: "project-a", roleId: "builder" } }, start)).toBeUndefined();
+      expect(await call({ query: "emerald", project: "project-a", kind: "instruction" })).toMatchObject({ ok: true, items: [{ id: ids[0] }] });
+      expect(await call({ id: ids[0], project: "project-a" })).toMatchObject({ ok: true, item: { body: expect.stringContaining("emerald") } });
+      expect(await call({ id: ids[0], project: "project-b" })).toMatchObject({ ok: false });
+    } finally {
+      if (previousSwitch === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previousSwitch;
+    }
     const { persistProjectAliases } = await import("@/lib/projects/aliases");
     const { joinMovedScopes } = await import("@/lib/memory/roleStore");
     expect(persistProjectAliases([{ source: "project-a", target: "project-renamed", displayName: "Renamed fixture" }])).toBe(true);

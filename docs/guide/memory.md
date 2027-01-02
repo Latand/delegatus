@@ -31,10 +31,15 @@ apply. Reviewers, verifiers, issue reporters and curators stay clean.
 If the complete learned rules exceed 256 KiB of UTF-8 text, Delegatus
 stops the launch. Review the active rules before trying again.
 
-An existing stage keeps its first selection when it resumes. A deleted
-rule drops out. A new attempt gets the current set. Large sets use more
+A new launch for the same stage attempt keeps its first selection, minus
+deleted rules. A new attempt gets the current set. Large sets use more
 model context. Your own root conversations and explicitly selected roles
 in clean sessions retain their bounded selection.
+
+An open Codex thread keeps its history when you turn memory off. Earlier
+rules can still influence replies. Reconnecting adds no rules and removes
+none. Ask the agent to look up current local rules with `search_memory`,
+or start a new conversation for a fresh set.
 
 A role can keep 20,000 characters of rules for this project and 30,000
 across projects. The project and machine each have a target of 15,000.

@@ -126,7 +126,7 @@ test("resuming Claude cannot confirm a changed rule set or a withdrawal by ackno
   }
 });
 
-test("both engines prepare and reopen all 2600 rules before a project alias joins and only observed input receives credit", async () => {
+test("both engines prepare and reopen all 2600 rules before a project alias joins and only the fresh Codex launch confirms", async () => {
   const project = profile.learnedRules.project, old = "earlier-ledger-project";
   const at = new Date().toISOString();
   const source = { project, pipelineId: "earlier", stageId: "run", attempt: 1, roleId: "builder", fixRound: false, conversationId: "prior-writer" };
@@ -470,14 +470,14 @@ test.each(["symlink", "hardlink"] as const)("an existing %s cannot redirect priv
   expect(fs.readFileSync(target)).toEqual(before);
 });
 
-test("an ordinary disabled Codex resume can prepare without a locked ledger", async () => {
+test.each(["on", "off"])("Codex resume bypasses the locked ledger with memory %s", async mode => {
   const prior = process.env.LLV_ROLE_MEMORY;
   await prepareDeliveryLedgerIndexes();
   const writer = new Database(path.join(process.env.LLV_STATE_DIR!, "role-memory", "delivery.sqlite"));
   try {
     writer.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
-    process.env.LLV_ROLE_MEMORY = "off";
-    const input = { ...start(), attempt: undefined, resume: true };
+    process.env.LLV_ROLE_MEMORY = mode;
+    const input = { ...start(), resume: true };
     const receipts: MemoryDeliveryReceipt[] = [];
     expect(await learnedRulesForLaunchProfile(profile, input, value => receipts.push(value))).toBeUndefined();
     expect(receipts).toHaveLength(0);

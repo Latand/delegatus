@@ -7,8 +7,9 @@ version `2` and reason `all-active` in `state.sqlite`. Every competing
 start uses the winning selection. These launches perform no task scoring
 and make no selection provider requests.
 
-Resuming a pipeline attempt replays its original selection, including an
-older bounded start. Deletion, unresolved wording and swarm consent still
+A new launch for the same attempt replays its original selection, including
+an older bounded start. Existing Codex threads skip selection and delivery
+on resume, boot adoption, migration and socket reconnection. Deletion, unresolved wording and swarm consent still
 govern withdrawals. A historical shadow row converts to its chosen ids.
 The retired version-1 whole bypass upgrades on its next start.
 `LLV_ROLE_MEMORY_SHADOW` has no effect.

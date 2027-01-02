@@ -6,7 +6,7 @@ import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { roleIsClean } from "./eligibility";
 import { learnedRulesSnapshot } from "./roleStore";
 import type { AgentRegistry, DurableConversationMembership, RegistryConversation } from "@/lib/agent/registry";
-import { confirmMemoryDelivery, recordMemoryDelivery, type MemoryDeliveryReceipt, type MemoryEngineStart } from "./deliveryLedger";
+import { recordMemoryDelivery, type MemoryDeliveryReceipt, type MemoryEngineStart } from "./deliveryLedger";
 import { roleMemoryEnabled } from "./settings";
 import { applyOperatorMemorySelector, operatorMemoryEnabled, storedOperatorRoot } from "./operatorMemory";
 import { prepareRoleSelection, fullAttemptSelection, selectedSnapshot } from "./roleSelection";
@@ -39,7 +39,7 @@ export function roleMemoryProfileForIdentity(
   };
 }
 
-/** Boot, explicit recovery and account succession share the same identity proof. */
+/** Boot and account succession share the same identity proof. */
 export function storedRoleMemoryProfile(profile: LaunchProfile | undefined | null, conversation: RegistryConversation | null | undefined,
   memberships: readonly DurableConversationMembership[] | undefined) {
   const role = conversation?.agentRole;
@@ -59,31 +59,17 @@ export function memoryStartIdentity(registry: AgentRegistry, conversationId: str
 }
 
 type MemoryProfile = Pick<LaunchProfile, "cleanMemory" | "learnedRules" | "startContext"> & Partial<Pick<LaunchProfile, "title" | "goal">> | null | undefined;
-type Prepared = (receipt: MemoryDeliveryReceipt) => void;
+type Prepared = (receipt: MemoryDeliveryReceipt, hasBlock: boolean) => void;
 
 export async function learnedRulesForLaunchProfile(profile: MemoryProfile, start?: MemoryEngineStart, onPrepared?: Prepared) {
-  return (await launchInstructions(profile, start, onPrepared)).developerInstructions;
-}
-
-/** Keep the exact learned section separate from standing orders and launch guidance.
- * A retained socket has no new native account prompt to capture or replace. */
-export async function codexLaunchMemory(profile: MemoryProfile, start: MemoryEngineStart, onPrepared?: Prepared, retained = false) {
-  let receipt: MemoryDeliveryReceipt | undefined;
-  const prepared = (value: MemoryDeliveryReceipt) => { receipt = value; onPrepared?.(value); };
-  if (retained && (!roleMemoryEnabled() || !profile?.learnedRules || profile.cleanMemory || profile.startContext?.clean)) {
-    return { roleMemoryBlock: null, developerInstructions: await seatOrders(profile, start) };
-  }
-  const instructions = await launchInstructions(profile, retained ? { ...start, nativeMemoryEnabled: false } : start, prepared);
-  return { ...instructions, onRoleMemoryObserved: () => confirmMemoryDelivery(receipt) };
-}
-
-async function launchInstructions(profile: MemoryProfile, start?: MemoryEngineStart, onPrepared?: Prepared) {
+  // Codex owns an existing thread's history. Keep ordinary launch guidance
+  // separate and skip selection, freezing and the ledger on every resume.
+  const resumeCodex = start?.engine === "codex" && start.resume;
   const guidance = profile?.learnedRules?.roleId === "legatus" && !profile.cleanMemory && roleMemoryEnabled() ? LEGATUS_GUIDANCE : undefined;
-  const learned = await launchMemory(profile, start, onPrepared);
+  const learned = resumeCodex ? undefined : await launchMemory(profile, start, onPrepared);
   // Standing orders have a separate limit and must reach a seat in full.
   const own = start?.engine === "antigravity" ? [] : profile?.startContext?.rules ?? [];
-  const developerInstructions = [await seatOrders(profile, start), learned, guidance, ...own].filter(Boolean).join("\n\n") || undefined;
-  return { developerInstructions, roleMemoryBlock: learned || null };
+  return [await seatOrders(profile, start), learned, guidance, ...own].filter(Boolean).join("\n\n") || undefined;
 }
 const LEGATUS_GUIDANCE = "For each form, search_memory with the form's project and subject. Decide each form using your judgment. If a remembered rule guided the choice, cite at most one active rule you received or opened and keep the reason to one line.";
 
@@ -148,28 +134,19 @@ async function launchMemory(profile: MemoryProfile, start?: MemoryEngineStart, o
     }
     return result;
   };
-  const record = async (selection: Parameters<typeof recordMemoryDelivery>[2], options?: { waitMs: number }) => {
+  const record = async (selection: Parameters<typeof recordMemoryDelivery>[2]) => {
     const { block, receipt } = await recordMemoryDelivery(profile?.startContext ? { ...start!, captureContext: true } : start!, clean, () => {
       const current = selection();
       checkBlock(current?.block);
       return current;
-    }, options);
-    onPrepared?.(receipt);
+    });
+    onPrepared?.(receipt, !!block);
     return block;
   };
   // A start admitted without rules stays empty even if the switch changes
   // while its delivery receipt waits for the writer.
   if (!marker || excluded || roleIsClean(marker.roleId) || !roleMemoryEnabled()) {
     if (!start) return undefined;
-    if (start.engine === "codex" && start.resume && !start.attempt) {
-      // An unavailable ledger cannot establish previous use. The host still
-      // checks native history and requires proof of a known withdrawal.
-      try { return await record(() => undefined, { waitMs: 0 }); }
-      catch {
-        console.warn("[role-memory] Empty Codex resume could not record preparation. Delivery remains unconfirmed.");
-        return undefined;
-      }
-    }
     return record(() => undefined);
   }
   const fullSnapshot = () => {

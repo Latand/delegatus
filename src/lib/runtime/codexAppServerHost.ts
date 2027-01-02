@@ -9,8 +9,6 @@ import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity"
 import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, type HostStopDiagnostic } from "./hostExit";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { engineMemoryOff } from "@/lib/memory/source";
-import { roleMemoryEnabled } from "@/lib/memory/settings";
-import { legacyRoleMemoryBlock, CLEARED_ROLE_MEMORY, codexMemoryEvidence, codexRoleContext } from "./codexRoleMemory";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
 import type { LaunchedWorker } from "@/lib/agent/launchedWorker";
 import { codexNativeToolPolicy } from "@/lib/agent/operatorQuestionPolicy";
@@ -271,12 +269,7 @@ export interface CodexAppServerHostOptions {
   ownerRelayHandoffOnly?: boolean;
   /** Effective native-memory decision shared with the delivery ledger. */
   nativeMemoryEnabled?: boolean;
-  /** Optional proof for a resume whose saved history cannot be read. */
-  priorCodexRules?: () => boolean;
   developerInstructions?: string;
-  /** Exact section before composition. Null means the selector produced no block. */
-  roleMemoryBlock?: string | null;
-  onRoleMemoryObserved?: () => Promise<void>;
   /** Launch observations must reach the report even when memory is disabled. */
   runtimeInstructions?: string;
   /** Enforce returned cwd identity for the cleaner's disposable workspace. */
@@ -1333,10 +1326,6 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private readonly compactEvidenceTimeoutMs: number;
   private readonly shutdownGraceMs: number;
   private readonly eventStore: RuntimeEventStore;
-  /** A fresh thread acknowledges its options before it builds model input. */
-  private pendingRoleMemory?: { block: string; observed?: () => Promise<void> };
-  private unconfirmedRoleMemory = false;
-  get roleMemoryUnconfirmed(): boolean { return this.unconfirmedRoleMemory; }
   private readonly eventSync = new HostEventSync(
     seq => this.eventStore.pendingSync?.(this.identity.threadId, seq),
     error => {
@@ -1864,12 +1853,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
          the model only what changed, so there the line goes into its history
          below, where the next turn reads it. An engine too old to take a
          history item still gets the instructions. */
-      // An earlier launch option can survive across a stop and a resume.
-      const block = options.roleMemoryBlock === undefined
-        ? legacyRoleMemoryBlock(options.developerInstructions)
-        : options.roleMemoryBlock;
-      const stopped = !!block && !roleMemoryEnabled();
-      const learnedInstructions = (options.cleanMemory && !clean) || stopped ? undefined : options.developerInstructions;
+      const learnedInstructions = options.cleanMemory && !clean ? undefined : options.developerInstructions;
       const noticeIntoHistory = !clean && !options.socketOwner && telegram.unavailable && Boolean(threadId) && provisional.supportsNativeHistory() && !learnedInstructions;
       /* The thread parameter replaces the account's own developer
          instructions; keep those before this run's learned rules and notice. */
@@ -1950,27 +1934,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       options.assertCurrent?.();
       await provisional.negotiateHistoryCapability();
       options.assertCurrent?.();
-      // A retained process ignores new thread options. Verify the same exact
-      // section on both transports before opening either dispatch path.
-      const enabled = !stopped && roleMemoryEnabled();
-      const active = enabled && (!options.cleanMemory || (clean && options.startContext?.role)) ? block : null;
-      let pending = active;
-      if (threadId && !clean && (!options.socketOwner || options.roleMemoryBlock !== undefined || active || !enabled)) {
-        const admission = await provisional.refreshRoleMemory(active || CLEARED_ROLE_MEMORY,
-          resumedTurns(result).length > 0, options.priorCodexRules, !!options.socketOwner, learnedInstructions);
-        if (admission === "placed" && !active && !block) pending = CLEARED_ROLE_MEMORY;
-        provisional.unconfirmedRoleMemory = admission === "unknown";
-        options.assertCurrent?.();
-      }
-      if (block || pending) provisional.unconfirmedRoleMemory = true;
-      if (pending) {
-        provisional.pendingRoleMemory = { block: pending, observed: options.onRoleMemoryObserved };
-      }
+      /* Before the queue's head can start a turn, so the first turn of this
+         run already reads it. */
       if (noticeIntoHistory) await provisional.injectRunNotice(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       options.assertCurrent?.();
-      if (block && !stopped && !roleMemoryEnabled() && (!threadId || active)) {
-        throw new Error("Role memory was disabled during Codex startup. Reconnect before dispatching a turn.");
-      }
       if (threadId && !deliberatelyPaused && threadStatus(result)?.type === "idle") await provisional.recoverIdleNativeQueue();
       options.assertCurrent?.();
       await provisional.eventSync.through();
@@ -2075,65 +2042,6 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       return;
     }
     if (this.imageInputSupport === "supported") this.setSessionStatus(this.engineStatus, this.activeFlags);
-  }
-
-  /** Observe the first materialized developer input. The first turn can be
-   * manual or queued, and the rollout can lag the native notification. */
-  private observeRoleMemory(turnId: string): void {
-    const pending = this.pendingRoleMemory;
-    if (!pending) return;
-    this.pendingRoleMemory = undefined;
-    void (async () => {
-      if (!this.identity.path) await this.recoverIdentityPath();
-      for (const delay of [0, 25, 75, 150, 500]) {
-        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-        if (await codexMemoryEvidence(this.identity.path, pending.block, true, turnId) !== "current") continue;
-        await pending.observed?.();
-        this.unconfirmedRoleMemory = false;
-        return;
-      }
-    })().catch(() => {
-      console.warn("[role-memory] Codex input could not be confirmed.");
-    });
-  }
-
-  /** Only a stdio thread with no materialized turns can still consume the
-   * supplied developer instructions when its first turn starts. */
-  private async refreshRoleMemory(text: string, hasTurns: boolean, priorRules?: () => boolean, retained = false,
-    instructions?: string): Promise<"placed" | "empty" | "unknown"> {
-    const path = this.identity.path;
-    const withdrawal = text === CLEARED_ROLE_MEMORY;
-    const prior = await codexRoleContext(path, text, hasTurns || !path, instructions);
-    if (prior.memory === "unavailable" && withdrawal && !priorRules?.()) return "unknown";
-    if (!prior.materialized && prior.memory === "empty" && !retained) return "empty";
-    const needsBlock = prior.memory !== "current" && !(withdrawal && prior.memory === "empty");
-    if (!needsBlock && !prior.guidance) return prior.memory === "current" ? "placed" : "empty";
-    const unverified = (): never => {
-      if (!needsBlock) throw new Error("Codex resume could not verify current standing orders and launch instructions. No new turn was dispatched.");
-      if (withdrawal) {
-        throw new Error("Codex resume could not verify removal of previous learned rules. No new turn was dispatched. Restore history access or re-enable memory and retry the connection, or open a fresh conversation.");
-      }
-      throw new Error("Codex resume could not verify the required learned rules. No new turn was dispatched. Restore history access and reconnect with a supported idle Codex host, or open a fresh conversation.");
-    };
-    if (prior.memory === "unavailable" && !withdrawal) return unverified();
-    if (this.injectCapability !== "supported" || !this.idleQueueRecoveryAllowed()) return unverified();
-    const update = prior.restore ?? "Use this current Delegatus role memory in place of earlier learned-rule blocks. Keep later operator corrections in force.\n\n" + text;
-    const sections = [...(needsBlock ? [update] : []), ...(prior.guidance ? [prior.guidance] : [])];
-    try {
-      await this.rpc("thread/inject_items", {
-        threadId: this.identity.threadId,
-        items: sections.map(text => ({ type: "message", role: "developer", content: [{ type: "input_text", text }] })),
-      }, this.requestTimeoutMs, true);
-    } catch {
-      // A lost reply can still mean the write reached history. Never resend.
-    }
-    for (const delay of [0, 25, 75, 150]) {
-      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-      const after = await codexRoleContext(path, text, true, instructions);
-      if (!after.guidance && after.memory === "current") return "placed";
-      if (!after.guidance && !needsBlock && withdrawal && after.memory === "empty") return "empty";
-    }
-    return unverified();
   }
 
   /**
@@ -5479,12 +5387,6 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         phase: method.endsWith("/started") ? "started" : "completed",
       });
       return;
-    }
-    // A turn start can still be abandoned before the model receives anything.
-    // Bind native output to the same turn's materialized developer context.
-    if (turnId && !reconcileBufferedLifecycle && stringField(params, "threadId") === this.identity.threadId
-      && (method === "thread/tokenUsage/updated" || (method === "turn/completed" && record(params.turn)?.status === "completed"))) {
-      this.observeRoleMemory(turnId);
     }
     if (method === "turn/started" && turnId) {
       if (reconcileBufferedLifecycle) {

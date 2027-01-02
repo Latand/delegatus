@@ -7,6 +7,31 @@ commit. This lane wrote this document and the frame manifest and nothing else
 in the repository; the prototype frames live outside it, under
 `~/Pictures/delegatus-review/role-memory/`.
 
+## Current launch and resume behavior
+
+A new eligible agent on Codex or Claude receives every readable active rule
+for its role here and across projects, the project and the machine, plus
+any eligible shared rules under the current consent settings. The complete
+block must fit in 262,144 UTF-8 bytes. Exceeding that limit stops launch
+before a new selection is saved. Clean roles and opt-outs still apply.
+Personal conversations and explicit clean role selections keep their
+bounded policy. See [role memory layers](role-memory-layers.md).
+
+A new engine launch for the same attempt reuses its first selection subject
+to deletion, exact version availability and consent. Resuming an existing
+Codex thread, including after a restart or account move, skips learned rule
+selection and delivery. A retained socket keeps its queue. No learned rule
+check gates a message or earns delivery credit. Standing orders and
+operator-supplied launch instructions keep their ordinary paths.
+
+As on main, switching automatic memory off leaves an open Codex conversation
+alone. Rules already in its history can still influence later turns. There
+is no erasure or replacement on reconnect, and enabling memory again does
+not refresh the thread. Start a new conversation for a new automatic set.
+For current local rules use `search_memory` with the project, kind
+`instruction` and keywords, then open a hit by id. Explicit reads retain
+their existing access checks. Shipped swarm rules are outside this search.
+
 ## Operator corrections (2026-10-22 amendment)
 
 The shipped seat mandate and every role scaffold require a lesson in the same

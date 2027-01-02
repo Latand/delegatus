@@ -1004,7 +1004,8 @@ test.each(["codex", "claude"] as const)("a %s migration successor keeps its memo
   const cells: Array<AgentMemoryCell | null> = [];
   const capture = async (sessionId: string, options: { memoryCell?: AgentMemoryCell | null; developerInstructions?: string; appendSystemPrompt?: string; nativeMemoryEnabled?: boolean; omitSkillsInstructions?: boolean }) => {
     cells.push(options.memoryCell ?? null);
-    expect(engine === "codex" ? options.developerInstructions : options.appendSystemPrompt).toContain(rule);
+    if (engine === "claude") expect(options.appendSystemPrompt).toContain(rule);
+    else expect(options.developerInstructions ?? "").not.toContain(rule);
     if (engine === "codex") {
       expect(options.nativeMemoryEnabled).toBe(false);
       expect(options.omitSkillsInstructions).toBe(true);
@@ -1052,15 +1053,13 @@ test.each(["codex", "claude"] as const)("a %s migration successor keeps its memo
   const registrations: string[] = [];
   const checkDelivery = (conversationId: string) => {
     const entries = memoryDeliveries().filter(row => row.delivery.conversationId === conversationId);
-    expect(entries).toHaveLength(1);
-    const { delivery } = entries[0]!;
-    expect(delivery.rules).toContainEqual({ id, hash });
-    // The Claude double accepts the prompt but never observes model input.
-    // A verified Codex successor can confirm its instructions before registration.
-    expect(delivery.confirmed).toBe(engine === "codex");
-    expect(delivery.pendingObservation).toBe(engine === "claude" ? "claude-input" : undefined);
-    expect(deliveredRuleToConversation(conversationId, id, hash)).toBe(engine === "codex");
-    if (engine === "codex") expect(delivery.engineMemory).toEqual([]);
+    expect(deliveredRuleToConversation(conversationId, id, hash)).toBe(false);
+    if (engine === "codex") expect(entries).toEqual([]);
+    else {
+      expect(entries).toHaveLength(1);
+      expect(entries[0]!.delivery.rules).toContainEqual({ id, hash });
+      expect(entries[0]!.delivery).toMatchObject({ confirmed: false, pendingObservation: "claude-input" });
+    }
   };
   controller.registerActiveHost = async () => {
     const conversationId = publishedConversations.at(-1)!;

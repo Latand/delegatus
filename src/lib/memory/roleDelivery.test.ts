@@ -33,7 +33,7 @@ test("the host renders its text-free launch marker into instructions without wri
   expect(fs.existsSync(path.join(process.env.LLV_STATE_DIR!, "role-memory", "launch"))).toBe(false);
 });
 
-test.each(["codex", "claude"] as const)("%s fresh and resumed starts freeze rules from a profile saved in engines mode", async engine => {
+test.each(["codex", "claude"] as const)("%s freezes launch rules from a saved profile only when supplying a new block", async engine => {
   for (const resumed of [false, true]) {
     const cwd = fs.mkdtempSync(path.join(sandbox, "host-"));
     const project = `delivery-${engine}-${resumed}`;
@@ -68,6 +68,12 @@ test.each(["codex", "claude"] as const)("%s fresh and resumed starts freeze rule
       leaveLessons({ request: next, source: next, none: null, lessons: [], rewrite: { id: rule.id, rule: rewritten, why: "The general rule now covers receipts from changed owners." } });
       await expect(defaultStartHost(input, "fixture-capability")).rejects.toThrow("captured delivery options");
       const channel = engine === "codex" ? "developerInstructions" : "appendSystemPrompt";
+      if (engine === "codex" && resumed) {
+        expect(adopt.mock.calls).toHaveLength(2);
+        for (const options of seen) expect((options as Record<string, string>)[channel]).toBeUndefined();
+        expect(memoryDeliveries().filter(row => row.delivery.conversationId === begun.receipt.conversationId)).toEqual([]);
+        continue;
+      }
       expect((seen[0] as Record<string, string>)[channel]).toContain(text);
       expect((seen[1] as Record<string, string>)[channel]).toBe((seen[0] as Record<string, string>)[channel]);
       expect(resumed ? adopt.mock.calls.length : start.mock.calls.length).toBe(2);
@@ -85,7 +91,7 @@ test.each(["codex", "claude"] as const)("%s fresh and resumed starts freeze rule
 test.each(SOURCE_STATES.flatMap(state => [
   { resumed: false, allowSubagents: false }, { resumed: true, allowSubagents: false },
   { resumed: false, allowSubagents: true }, { resumed: true, allowSubagents: true },
-].map(row => ({ ...row, state }))))("Codex starts share the effective native-memory decision with the ledger (resumed: $resumed, allowed: $allowSubagents, source: $state)", async ({ resumed, allowSubagents, state }) => {
+].map(row => ({ ...row, state }))))("Codex keeps native memory policy and records only fresh launches (resumed: $resumed, allowed: $allowSubagents, source: $state)", async ({ resumed, allowSubagents, state }) => {
   const cwd = fs.mkdtempSync(path.join(sandbox, "codex-memory-policy-"));
   const project = `codex-memory-policy-${resumed}-${allowSubagents}-${state}`;
   const source = { project, pipelineId: project, stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: `conversation_${project}` };
@@ -120,18 +126,35 @@ test.each(SOURCE_STATES.flatMap(state => [
       spec: { command: "codex", engine: "codex", cwd, windowName: "memory-policy", transcript: transcript ?? undefined, launchProfile },
       account: { engine: "codex", accountId: "account-a", kind: "managed", home: codexHome, transcriptRoot: cwd, env: { NODE_ENV: "test" } },
       ...{ prompt }, client: {} as import("@/lib/runtime/client").RuntimeHostClient }, "fixture-capability")).rejects.toThrow("captured Codex memory-policy start");
-    const delivery = memoryDeliveries().find(row => row.delivery.conversationId === begun.receipt.conversationId)!.delivery;
+    const row = memoryDeliveries().find(row => row.delivery.conversationId === begun.receipt.conversationId);
+    const check = seen[0]!.assertCurrent as () => void;
+    check();
+    const previous = process.env.LLV_ROLE_MEMORY;
+    try {
+      process.env.LLV_ROLE_MEMORY = "off";
+      if (!resumed && state !== "engines") expect(check).toThrow("disabled during Codex startup");
+      else check();
+    } finally {
+      if (previous === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = previous;
+    }
     const enabled = allowSubagents && !sourceTurnsEnginesOff(state);
     expect(seen[0]?.nativeMemoryEnabled).toBe(enabled);
+    if (resumed) {
+      expect(adopt.mock.calls).toHaveLength(1);
+      expect(row).toBeUndefined();
+      expect(seen[0]?.developerInstructions).toBeUndefined();
+      return;
+    }
+    const delivery = row!.delivery;
     if (state === "engines") expect(seen[0]?.developerInstructions).toBeUndefined();
     else expect(seen[0]?.developerInstructions).toContain(text);
     expect(delivery.engineMemory).toEqual(enabled ? [{ kind: "codex-summary", hash: crypto.createHash("sha256").update(summary).digest("hex"), bytes: Buffer.byteLength(summary), loadedBytes: Buffer.byteLength(summary) }] : []);
     if (enabled) expect(engineMemoryVersion(delivery.engineMemory[0]!.hash)?.toString()).toBe(summary);
-    expect((resumed ? adopt.mock.calls.length : start.mock.calls.length)).toBe(1);
+    expect(start.mock.calls).toHaveLength(1);
   } finally { chooseSource("unchosen"); start.mockRestore(); adopt.mockRestore(); registry.close(); }
 });
 
-test.each(["codex", "claude"] as const)("%s receives a seat-written rule on fresh and resumed engine starts from another account", async engine => {
+test.each(["codex", "claude"] as const)("%s follows seat rule delivery policy across accounts", async engine => {
   const { leaveLessonForSeat } = await import("./roleStage");
   for (const resumed of [false, true]) {
     const cwd = fs.mkdtempSync(path.join(sandbox, "seat-host-"));
@@ -162,7 +185,10 @@ test.each(["codex", "claude"] as const)("%s receives a seat-written rule on fres
     try {
       await expect(defaultStartHost({ engine, registry, receipt: begun.receipt, spec: { command: engine, engine, cwd, windowName: "seat", transcript: transcript ?? undefined, launchProfile }, account: { engine, accountId: "reader-account", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }, prompt: "Seat mandate", client: {} as import("@/lib/runtime/client").RuntimeHostClient }, "fixture-capability")).rejects.toThrow("captured seat start");
       const channel = engine === "codex" ? "developerInstructions" : "appendSystemPrompt";
-      expect(delivered[channel]).toContain(rule);
+      if (engine === "codex" && resumed) {
+        expect(delivered[channel]).toContain("Orders in force");
+        expect(delivered[channel]).not.toContain(rule);
+      } else expect(delivered[channel]).toContain(rule);
       const builder = await learnedRulesForLaunchProfile({ learnedRules: { project, roleId: "builder" } })!;
       expect(builder).not.toContain(rule);
       expect(builder).toContain("Check the pinned acceptance criteria");
@@ -252,9 +278,9 @@ test("all production host start sites go through the declared option builders", 
   const runtime = path.resolve(import.meta.dir, "../runtime");
   const declared = new Map([
     // Fresh launches also pass memory to the Antigravity host.
-    ["structuredSpawn.ts", 3], ["startup.ts", 3], ["structuredRecovery.ts", 1], ["../accounts/migration/provider.ts", 2],
+    ["structuredSpawn.ts", 3], ["startup.ts", 2], ["structuredRecovery.ts", 0], ["../accounts/migration/provider.ts", 2],
   ]);
-  for (const [file, count] of declared) expect((fs.readFileSync(path.join(runtime, file), "utf8").match(/await (?:learnedRulesForLaunchProfile|codexLaunchMemory)\(/g) ?? []).length).toBe(count);
+  for (const [file, count] of declared) expect((fs.readFileSync(path.join(runtime, file), "utf8").match(/await learnedRulesForLaunchProfile\(/g) ?? []).length).toBe(count);
   const callers: { file: string; count: number }[] = [];
   const hostNames = new Set(["ClaudeStreamBrokerHost", "CodexAppServerHost"]);
   const wrapperNames = new Set(["startCodexStructuredHost", "startClaudeStructuredHost"]);

@@ -6,6 +6,14 @@ describes eligibility, freezing and the readers that still use a bounded
 selector. The historical design and measurements below explain the earlier
 budgets. Storage targets and curator page limits still apply.
 
+A complete learned block may occupy up to 262,144 UTF-8 bytes. The frozen
+selection applies when a launch supplies a block. Codex resume, boot
+adoption, migration and retained sockets skip that step and create no
+delivery row. Switching memory off leaves earlier instructions in the
+open thread, as on main. The launch notice points to `search_memory` for
+current local rules even when the block has no omissions. See the
+[rehearsal procedure](../verification/role-memory-rollout.md).
+
 ## Store and reader behavior
 
 - **Store targets** (§4.2) come from one table by scope kind,
@@ -27,7 +35,7 @@ budgets. Storage targets and curator page limits still apply.
   that originally started under the bounded policy.
 - **What was left out is said**: a block that holds fewer rules than its reader
   has names the number and how to read them with `search_memory`. A frozen
-  block keeps its number across resumes.
+  block keeps its number when reused.
 - **Cut order** (§5.1): curated rules leave first, then operator-kept ones,
   then lessons no pass has read, oldest first.
 - A rule is rendered indented under its principle when both are delivered,
@@ -992,9 +1000,8 @@ content.
   ids the selector would have delivered, which the first start's ledger row
   also carries for the recall of §5.6; and `removed`, the operator deletions
   below.
-- **Every later start of the attempt** (fresh, resume, boot adoption,
-  account migration: the six builders that call
-  `learnedRulesForLaunchProfile`) delivers the stored string byte for byte.
+- **Later launches that supply rules** reuse the stored block. Codex
+  reconnects and resumes bypass this selection entirely.
   Rewrites, curator passes, moves, merges, splits, budget archives and
   approvals that happen in between do not reach it; each start's ledger row
   carries the frozen ids and hashes and the reason `frozen`.
@@ -1010,8 +1017,8 @@ content.
   curator's apply uses it too, `apply.ts:206`); an entry that no longer
   resolves is dropped the same way with the reason `unresolved`. The block
   only loses lines, so it never grows.
-- **Not frozen.** Seats and maintainers have no attempt; they render at each
-  start as today.
+- **Seats and maintainers** have no attempt and render at each eligible
+  launch that supplies rules.
 - **Retention.** A selection row is removed one day after its attempt
   settles; the ledger keeps the ids, hashes and reason. The stored strings
   are rule texts that already live in `role_memory`, so the stored-lesson

@@ -14,17 +14,13 @@ working directory, environment, and pipeline/stage/attempt when durable
 membership provides it. A required set that cannot be read, recorded or
 delivered whole stops the launch. The learned section has a 262,144-byte
 UTF-8 limit. Clean and role-free starts also prepare an empty selection.
-An ordinary Codex resume with no automatic input can continue unconfirmed
-if its ledger is unavailable. Reconnecting to an eligible retained socket
-prepares the current or frozen selection without capturing native files
-from an account that has already started.
+An existing Codex thread bypasses selection and the ledger on resume,
+boot adoption, account migration and retained socket recovery.
 
-Producers are the fresh/resumed builders in `runtime/structuredSpawn.ts`, the
-boot and reconnect builders in `runtime/startup.ts` and
-`runtime/structuredRecovery.ts`, and both successor builders in
-`accounts/migration/provider.ts`. Each engine start goes through one of
-these builders. Launch profiles and receipts retain their text-free selector;
-no ledger fields are added to those launch contracts. Optional `applied` and
+Fresh launches use `runtime/structuredSpawn.ts`. Claude also prepares
+receipts at restart in `runtime/startup.ts` and for account successors in
+`accounts/migration/provider.ts`. Launch profiles retain a text-free selector.
+No ledger fields are added to those launch contracts. Optional `applied` and
 `misled` ids on MCP lesson answers are checked against this attempt and
 conversation's indexed delivery records, never against current readability
 or shadow membership. The answer and its measurement commit together.
@@ -50,8 +46,8 @@ ordered rule ids with SHA-256 hashes, exact UTF-8 instruction bytes, and native
 memory descriptors (`kind`, full-file SHA-256, file bytes, loaded-prefix bytes).
 The renderer supplies text and ordered metadata for the same set of rules.
 Stage attempts freeze their first full block in `role_memory_selection`
-with reason `all-active`. Resumes, boot adoption and account migration
-reuse that selection. Historical bounded selections also survive restarts.
+with reason `all-active`. Later launches that prepare a block for that
+attempt reuse its selection. Historical bounded selections also survive restarts.
 Later starts record `frozen`. Their scope keys stay fixed and
 their revision arrays are empty, since no current scope revision rendered
 that replay. Operator deletion or an unresolved exact version removes the
@@ -62,14 +58,11 @@ its version rows; timestamps cannot distinguish same-instant rewrites.
 No rule text or explanation is duplicated into the ledger. Existing rule
 egress checks and known-value sources keep their current contracts.
 
-A new Codex thread waits for matching developer input in its rollout
-before confirming learned rules. A thread acknowledgement or an abandoned
-launch leaves the prepared receipt unconfirmed. A resumed host checks
-the latest developer block independently of other launch guidance. A
-required update must be verified before a turn starts, including on a
-surviving socket. If history is unavailable during withdrawal, a confirmed
-Codex delivery for the conversation or an alias establishes prior use.
-An unknown prior set leaves ordinary conversations available without credit.
+For a fresh Codex thread, confirmation records a successful launch with
+the prepared developer instructions. The host must accept `thread/start`
+and the spawn must reach identity staging. This proves neither a first
+turn nor model use. No rollout is read for this receipt. Resuming a thread
+creates no new receipt and leaves existing launch evidence intact.
 
 Claude can retain its original prompt after a resume, even when the new
 profile has no selector. Every resumed receipt and every prepared Claude

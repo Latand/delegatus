@@ -131,7 +131,7 @@ test.each(["full", "restricted"] as const)(`startup replays durable Codex sandbo
   }
 });
 
-test.each([false, true])("startup socket adoption prepares current rules and preserves skills policy (delegated=%s)", async (delegated) => {
+test.each([false, true])("startup socket adoption skips learned rules and preserves skills policy (delegated=%s)", async (delegated) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-skills-"));
   const socket = path.join(directory, "rpc.sock");
   const server = net.createServer(connection => connection.end());
@@ -160,8 +160,7 @@ test.each([false, true])("startup socket adoption prepares current rules and pre
       adopt: async (store, optionsFor) => {
         const options = await optionsFor(store.readOnlySnapshot().entries["codex:skills-socket"]!);
         expect(options.omitSkillsInstructions).toBe(delegated);
-        expect(options.roleMemoryBlock).toContain(rule);
-        expect(options.developerInstructions).toContain("Orders in force");
+        expect(options.developerInstructions).toBeUndefined();
         expect(options.mcpServers).toEqual(["viewer"]);
         expect(options.plugins).toEqual([]);
         observed = true;
@@ -177,7 +176,7 @@ test.each([false, true])("startup socket adoption prepares current rules and pre
   }
 });
 
-test.each(["codex", "claude"] as const)("legacy %s seat profiles receive the current orchestrator rules on boot", async (engine) => {
+test.each(["codex", "claude"] as const)("legacy %s seat profiles preserve orders and follow the engine resume policy", async (engine) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), `llv-startup-seat-memory-${engine}-`));
   const previousState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(directory, "state");
@@ -228,12 +227,12 @@ test.each(["codex", "claude"] as const)("legacy %s seat profiles receive the cur
     else process.env.LLV_STATE_DIR = previousState;
     fs.rmSync(directory, { recursive: true, force: true });
   }
-  expect(instructions).toContain(rule);
+  expect(instructions).toContain("Orders in force");
+  if (engine === "claude") expect(instructions).toContain(rule);
+  else expect(instructions).not.toContain(rule);
 });
 
-test.each(["codex", "claude", "unconfirmed Codex"] as const)("a replacement %s boot host only credits confirmed rule delivery", async kind => {
-  const unconfirmed = kind !== "codex";
-  const engine = kind === "unconfirmed Codex" ? "codex" : kind;
+test.each(["codex", "claude"] as const)("a replacement %s boot host earns no rule credit", async engine => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-legatus-"));
   const savedState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(directory, "state");
@@ -263,9 +262,13 @@ test.each(["codex", "claude", "unconfirmed Codex"] as const)("a replacement %s b
   });
   const opened: string[] = [];
   const open = async (text: string | undefined) => {
-    expect(text).toContain(instruction);
-    if (kind === "unconfirmed Codex") Object.assign(host, { roleMemoryUnconfirmed: true });
-    expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ conversationId: conversation.id, confirmed: false });
+    if (engine === "codex") {
+      expect(text ?? "").not.toContain(instruction);
+      expect(memoryDeliveries()).toEqual([]);
+    } else {
+      expect(text).toContain(instruction);
+      expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ conversationId: conversation.id, confirmed: false });
+    }
     expect(() => legatusDecisionRule(project, conversation.id, left.id)).toThrow("received or opened");
     opened.push(left.id);
     return host as never;
@@ -286,9 +289,9 @@ test.each(["codex", "claude", "unconfirmed Codex"] as const)("a replacement %s b
     });
     expect(adopted.map(item => item.key)).toEqual([key]);
     expect(opened).toEqual([left.id]);
-    expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ conversationId: conversation.id, confirmed: !unconfirmed });
-    if (unconfirmed) expect(() => legatusDecisionRule(project, conversation.id, left.id)).toThrow("received or opened");
-    else expect(legatusDecisionRule(project, conversation.id, left.id)?.ruleId).toBe(left.id);
+    if (engine === "codex") expect(memoryDeliveries()).toEqual([]);
+    else expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ confirmed: false, pendingObservation: "claude-input" });
+    expect(() => legatusDecisionRule(project, conversation.id, left.id)).toThrow("received or opened");
   } finally {
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close(); registry.close();

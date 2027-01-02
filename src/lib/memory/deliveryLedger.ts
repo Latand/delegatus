@@ -70,8 +70,6 @@ export type MemoryDeliveryReceipt = {
   token: string;
   pendingObservation?: "claude-input";
   contextDelivery?: import("@/lib/agent/startContext").ContextDelivery;
-  /** In-process settlement of the launch that prepared this exact receipt. */
-  onConfirmed?: () => Promise<void>;
 };
 const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
 async function optionalFile(file: string): Promise<Buffer | null> {
@@ -214,7 +212,7 @@ export async function prepareDeliveryLedgerIndexes(options: { workerStartedBarri
 /** One owner, no module cache: rows, private content-addressed copies and their
  * eviction commit together. Readers page by sequence. No ledger content is
  * included in prompts, known values, or public API responses. */
-export async function recordMemoryDelivery(start: MemoryEngineStart, clean: boolean, select: () => Selection | undefined, options: { waitMs?: number } = {}): Promise<{ block: string | undefined; receipt: MemoryDeliveryReceipt }> {
+export async function recordMemoryDelivery(start: MemoryEngineStart, clean: boolean, select: () => Selection | undefined): Promise<{ block: string | undefined; receipt: MemoryDeliveryReceipt }> {
   return withViewerOperation("memory.engine-start", async () => {
     await prepareDeliveryLedgerIndexes();
     const directory = statePath("role-memory");
@@ -285,28 +283,27 @@ export async function recordMemoryDelivery(start: MemoryEngineStart, clean: bool
           } catch (error) { db.exec("ROLLBACK"); throw error; }
         } finally { db.close(); }
       });
-    }, options);
+    });
   });
 }
 
-/** Engines without a model-input observation retain only a preparation record.
- * Check the durable row too, so a reconstructed receipt cannot give credit. */
+/** A successful fresh start confirms the launch instructions. Claude may
+ * reuse a cached prompt, so also check the durable pending flag. */
 export async function confirmMemoryDelivery(receipt: MemoryDeliveryReceipt | undefined): Promise<void> {
   if (!receipt || receipt.pendingObservation) return;
   const filename = statePath("role-memory", "delivery.sqlite");
   if (!fs.existsSync(filename)) return;
-  const confirmed = await waitForStateLock("memory.delivery-confirm", () => stateLockAttempt("memory.delivery-confirm", () => {
+  await waitForStateLock("memory.delivery-confirm", () => stateLockAttempt("memory.delivery-confirm", () => {
     const Database = sqliteDatabase();
     const db = new Database(filename);
     try {
       db.exec("PRAGMA busy_timeout=0");
-      return db.query(`UPDATE deliveries SET body=json_set(body,'$.confirmed',json('true'))
+      db.query(`UPDATE deliveries SET body=json_set(body,'$.confirmed',json('true'))
         WHERE sequence=? AND json_extract(body,'$.receiptToken')=? AND json_extract(body,'$.confirmed')=0
           AND json_extract(body,'$.pendingObservation') IS NULL`)
-        .run(receipt.sequence, receipt.token).changes === 1;
+        .run(receipt.sequence, receipt.token);
     } finally { db.close(); }
   }));
-  if (confirmed) await receipt.onConfirmed?.();
 }
 
 /** Private analysis seam. A sequence cursor never materializes the full ledger. */
@@ -341,35 +338,6 @@ export function deliveredRuleIds(attempt: NonNullable<MemoryEngineStart["attempt
     }));
   } finally { db.close(); }
 }
-/** Only an unreadable rollout needs a second source of evidence. Resolve
- * previous conversation ids lazily, including after an account migration.
- * A failed lookup cannot establish that this thread received any rules. */
-export function priorCodexRules(registry: Pick<import("@/lib/agent/registry").AgentRegistry, "workerConversationAliases">,
-  conversationId: string | null | undefined): () => boolean {
-  return () => {
-    if (!conversationId) return false;
-    const file = statePath("role-memory", "delivery.sqlite");
-    if (!fs.existsSync(file)) return false;
-    try {
-      const ids = [...registry.workerConversationAliases([conversationId]).keys()];
-      const Database = sqliteDatabase();
-      const db = new Database(file, { readonly: true });
-      try {
-        db.exec("PRAGMA busy_timeout=0");
-        const row = db.query<{ n: number }, [string]>(`
-          SELECT json_array_length(body,'$.rules') AS n FROM deliveries
-          WHERE json_extract(body,'$.conversationId') IN (SELECT value FROM json_each(?))
-            AND json_extract(body,'$.engine')='codex' AND json_extract(body,'$.confirmed')=1
-          ORDER BY sequence DESC LIMIT 1`).get(JSON.stringify(ids));
-        return (row?.n ?? 0) > 0;
-      } finally { db.close(); }
-    } catch {
-      console.warn("[role-memory] prior Codex delivery unavailable. Current input remains unconfirmed.");
-      return false;
-    }
-  };
-}
-
 /** Only confirmed starts of this conversation can prove one of the requested rules. */
 export function* deliveredRuleVersions(conversationId: string, ids: string[]) {
   const filename = statePath("role-memory", "delivery.sqlite");

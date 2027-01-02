@@ -21,7 +21,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { readOnlyRoleProfile } from "@/lib/agent/readOnlyRole";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
-import { codexLaunchMemory, learnedRulesForLaunchProfile, memoryStartIdentity, storedRoleMemoryProfile } from "@/lib/memory/roleLaunch";
+import { learnedRulesForLaunchProfile, memoryStartIdentity, storedRoleMemoryProfile } from "@/lib/memory/roleLaunch";
 import type { MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import fs from "node:fs";
@@ -4392,9 +4392,6 @@ async function adoptStructuredHostsPass(
         const memberships = startupHostSnapshot(registry, entry.key, true).memberships[conversation.id];
         const launchProfile = readOnlyRoleProfile(conversation.agentRole, "codex",
           storedRoleMemoryProfile(entry.launchProfile, conversation, memberships));
-        const start = { engine: "codex" as const, resume: true, ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd };
-        let memoryDelivery: MemoryDeliveryReceipt | undefined;
-        const prepared = (value: MemoryDeliveryReceipt) => { memoryDelivery = value; };
         const owner = resolveCodexOwner(entry);
         const omitSkillsInstructions = launchProfile?.omitSkillsInstructions === true || sessionOriginFor(conversation) === "delegated";
         const stageEnvironment = { ...startupEnvironment, ...await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd) };
@@ -4402,7 +4399,6 @@ async function adoptStructuredHostsPass(
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
-            ...await codexLaunchMemory(launchProfile, start, prepared, true), memoryDelivery,
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }
@@ -4430,8 +4426,7 @@ async function adoptStructuredHostsPass(
           omitSkillsInstructions,
           nativeMemoryEnabled,
           ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
-          ...await codexLaunchMemory(launchProfile, { ...start, home: owner?.home, env: access.env, nativeMemoryEnabled }, prepared),
-          memoryDelivery,
+          developerInstructions: await learnedRulesForLaunchProfile(launchProfile, { engine: "codex", resume: true, ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd }),
           mcpServers: launchProfile?.mcpServers ?? ["viewer"],
           validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id,
             !interruptionHostKeys.has(sessionKeyId(entry.key)) && !recognition.settled.has(sessionKeyId(entry.key))
