@@ -2,6 +2,8 @@ import { readOnlyConversationLookupFromSnapshot, type RegistryFile } from "@/lib
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { conversationAgentRole } from "@/lib/agent/spawnAdmission";
 import { UNRESOLVED_PROJECT } from "@/lib/projects/identity";
+import path from "node:path";
+import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
 import { claudeMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
 import { submissionIdentities } from "@/lib/runtime/submissionIdentity";
 import { deliveryDedupToken, NATIVE_QUEUE_DELIVERY_KEY } from "@/lib/runtime/deliveryDedup";
@@ -112,6 +114,13 @@ export function conversationResolver(
       conversation: conversation.id,
       usageAttribution: usageAttribution(facts, conversation, memberOf(conversation.id, snapshot, mode)),
       deliveryOrigin,
+      ...(facts.engine === "claude" && { async prepareDeliveryOrigin() {
+        if (claude || !facts.path.endsWith(".jsonl")) return;
+        const states = await new FileClaudeDeliveryLedger().loadDurable(path.basename(facts.path, ".jsonl"));
+        claude = claudeMessageProvenance(facts.path, {
+          ledger: { load: () => states }, registrySnapshot: provenanceSnapshot,
+        });
+      } }),
       agent: {
         role: conversationAgentRole(snapshot, conversation.id) ?? NO_ROLE,
         pipelineId: stage?.containerId ?? null,

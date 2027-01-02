@@ -89,6 +89,30 @@ const inboxEntries = () => (fs.existsSync(inboxFilesDir()) ? fs.readdirSync(inbo
 
 beforeEach(() => { fs.rmSync(inboxFilesDir(), { recursive: true, force: true }); });
 
+test("queue admission waits for image publication and refuses a failed scan before journaling", async () => {
+  const journal = makeJournal();
+  const image = { mime: "image/png" as const, sha256: "b".repeat(64), bytes: 42 };
+  const publish = Promise.withResolvers<typeof image[]>();
+  const started = Promise.withResolvers<void>();
+  const queue = (key: string, storeImages: () => Promise<typeof image[]>) => handleNativeQueue(
+    new NextRequest("http://localhost/api/runtime/queue", {
+      method: "POST", headers: { host: "localhost", "content-type": "application/json" },
+      body: JSON.stringify(add(key, { images: [{ base64: "picture" }] })),
+    }), {
+      client: () => clientFor(journal), enabled: () => true, kick: () => {},
+      admitImages: () => ({ images: [], error: null }), storeImages,
+    });
+  try {
+    const pending = queue("image-queued", () => { started.resolve(); return publish.promise; });
+    await started.promise;
+    expect((await queue("image-refused", async () => { throw new Error("reachability unavailable"); })).status).toBe(503);
+    expect(journal.nativeQueueRead(conversationId)).toHaveLength(0);
+    publish.resolve([image]);
+    expect((await pending).status).toBe(202);
+    expect(journal.nativeQueueRead(conversationId).map(row => row.versions[0]?.images)).toEqual([[image]]);
+  } finally { journal.close(); }
+});
+
 test("a queued message carries its files as inbox paths in the queued text", async () => {
   const journal = makeJournal();
   const response = await post(add("queue-files", { files: [attachment("trace.bin", binary), attachment("notes.txt", Buffer.from("invented notes"))] }), journal);

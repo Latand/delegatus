@@ -246,6 +246,7 @@ export async function ingestTranscripts(sources: readonly IngestSource[], option
             break;
           }
           if (records.length) {
+            await resolution.prepareDeliveryOrigin?.();
             const classified = classifyRecords(records, transcriptContext("local", transcript, resolution), prompted);
             candidates = classified.candidates;
             excluded = classified.excluded;

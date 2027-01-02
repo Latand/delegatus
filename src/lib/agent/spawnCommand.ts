@@ -76,7 +76,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { runtimeHostClient, isRuntimeHostTransportFailure } from "@/lib/runtime/client";
 import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
 import { publishFilesRevision } from "@/lib/runtime/filesRevision";
-import { runtimeImageCapability, runtimeImageStore, type RuntimeImageUpload } from "@/lib/runtime/runtimeImageStore";
+import { runtimeImageCapability, storeRuntimeImages, type RuntimeImageUpload } from "@/lib/runtime/runtimeImageStore";
 import { assertStructuredTextEnvelope, StructuredEnvelopeTooLargeError, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import { composeStructuredFirstMessage } from "@/lib/runtime/structuredFirstMessage";
 import { withRuntimeAdmissionRetry, queuedPinnedSpawnTitle, reconcileStructuredSpawnReplay, resolvePinnedSpawnAdmission, spawnStructuredConversation, structuredClaudePermissionMode } from "@/lib/runtime/structuredSpawn";
@@ -203,7 +203,7 @@ export interface SpawnCommandDependencies {
   runtimeAdmissionRetry?: Parameters<typeof withRuntimeAdmissionRetry>[1];
   assertStructuredRuntime: typeof assertDarwinStructuredRuntime;
   defer(work: () => Promise<void>): void;
-  storeImages(images: readonly RuntimeImageUpload[]): StructuredImageRef[];
+  storeImages(images: readonly RuntimeImageUpload[]): StructuredImageRef[] | Promise<StructuredImageRef[]>;
   adoptPipelineAttemptFromSource?: typeof adoptPipelineAttemptFromSource;
   pipelineAttemptTargetForSource?: typeof pipelineAttemptTargetForSource;
   /** Task context of a server-attributed stage caller; historical lineage
@@ -281,7 +281,7 @@ export const productionSpawnCommandDependencies: SpawnCommandDependencies = {
   spawnStructuredConversation,
   assertStructuredRuntime: assertDarwinStructuredRuntime,
   defer: deferSpawnWork,
-  storeImages: (images) => runtimeImageStore().putMany(images),
+  storeImages: storeRuntimeImages,
   adoptPipelineAttemptFromSource,
   pipelineAttemptTargetForSource,
   pipelineTaskIdsForCaller: (conversationId) => [...new Set(loadPipelines()
@@ -1504,7 +1504,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       if (existingQueue) {
         queuedImageRefs = existingQueue.imageRefs;
       } else {
-        try { queuedImageRefs = dependencies.storeImages(images); }
+        try { queuedImageRefs = await dependencies.storeImages(images); }
         catch (error) { throw new RuntimeImageStorageError(error instanceof Error ? error.message : String(error)); }
       }
       queuedReceipt = (await registry.deliveryWriteOrBusy({ label: "registry.queuePinnedSpawn" }, registry.queuePinnedSpawn.bind(registry, begun.receipt.launchId, {
@@ -1694,7 +1694,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     const persistStructuredPayload = async (receipt: SpawnReceipt): Promise<SpawnReceipt> => {
       if (receipt.queuedPinnedSpawn) return receipt;
       let imageRefs: StructuredImageRef[];
-      try { imageRefs = dependencies.storeImages(images); }
+      try { imageRefs = await dependencies.storeImages(images); }
       catch (error) { throw new RuntimeImageStorageError(error instanceof Error ? error.message : String(error)); }
       const now = dependencies.runtimeAdmissionRetry?.now?.() ?? Date.now();
       const queued = await registry.deliveryWriteOrBusy({ label: "registry.queueStructuredAdmission", operationId: receipt.launchId }, () => {

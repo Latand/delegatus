@@ -771,7 +771,9 @@ export async function confirmedClaudeWakeDelivery(wake: SeatTickOutstandingWake,
   const { FileClaudeDeliveryLedger } = await import("@/lib/runtime/claudeStreamBrokerHost");
   const ledger = new FileClaudeDeliveryLedger();
   for (const generation of generations) {
-    const entry = ledger.load(generation.id).find(candidate => candidate.entry.id === operationId);
+    const states = await ledger.loadForConfirmation(generation.id).catch(() => null);
+    if (!states) return false;
+    const entry = states.find(candidate => candidate.entry.id === operationId);
     if (entry?.native || entry?.nativeUnverified) {
       const { confirmedSend } = await import("@/lib/runtime/confirmedSend");
       return confirmedSend(file, operationId, false);

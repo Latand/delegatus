@@ -1,6 +1,9 @@
+import { deliveryDatabase, scanDeliverySessions } from "./claudeDeliveryStore";
 import { parseDeliveryRecords, replayClaudeDeliveries } from "./claudeNativeDelivery";
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import crypto from "node:crypto";
+import { Worker } from "node:worker_threads";
+import { attachReadAttributionWorker } from "@/lib/readAttribution";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -236,6 +239,9 @@ function collectJsonDirectory(directory: string, digests: Set<string>, retireBef
     entry's refs stay reachable until its delivered marker ages past the
     retirement grace. Undelivered (crash-pending) entries never retire. */
 function collectClaudeLedgerDigests(directory: string, digests: Set<string>, retireBefore: number): void {
+  const database = deliveryDatabase(path.dirname(directory));
+  if (scanDeliverySessions(database, (session, contents) =>
+    collectClaudeSessionDigests(contents, database, session, digests, retireBefore))) return;
   let entries: fs.Dirent[];
   try { entries = fs.readdirSync(directory, { withFileTypes: true }); }
   catch (error) {
@@ -251,44 +257,48 @@ function collectClaudeLedgerDigests(directory: string, digests: Set<string>, ret
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
     }
-    if (!contents.trim()) continue;
-    const queued = new Map<string, Set<string>>();
-    const deliveredAt = new Map<string, number>();
-    const records = readJsonlRecords(contents, filename);
-    const nativeIds = new Set(records.flatMap(value => {
-      const row = value && typeof value === "object" ? value as Record<string, unknown> : null;
-      const entry = row?.kind === "queued" && row.entry && typeof row.entry === "object" ? row.entry as Record<string, unknown> : null;
-      return entry && typeof entry.id === "string" && row?.native !== undefined ? [entry.id] : [];
-    }));
-    // Delivered markers cannot retire an unknown native schema or an input
-    // whose exact proof is missing. This is the same reducer as receipt recovery.
-    const nativeClosed = nativeIds.size ? new Set(replayClaudeDeliveries(parseDeliveryRecords(contents), decodeURIComponent(entry.name.slice(0, -6)))
-      .filter(state => state.native && state.delivered && (state.nativeResult || state.nativeTerminal))
-      .map(state => state.entry.id)) : new Set<string>();
-    for (const record of records) {
-      const row = record && typeof record === "object" && !Array.isArray(record) ? record as Record<string, unknown> : null;
-      const queuedEntry = row?.kind === "queued" && row.entry && typeof row.entry === "object"
-        ? (row.entry as Record<string, unknown>)
-        : null;
-      if (queuedEntry && typeof queuedEntry.id === "string") {
-        const bucket = queued.get(queuedEntry.id) ?? new Set<string>();
-        collectDigests(row, bucket, retireBefore);
-        queued.set(queuedEntry.id, bucket);
-        continue;
-      }
-      if (row?.kind === "delivered" && typeof row.entryId === "string") {
-        if (nativeIds.has(row.entryId) && !nativeClosed.has(row.entryId)) continue;
-        const at = typeof row.deliveredAt === "string" ? Date.parse(row.deliveredAt) : Number.NaN;
-        if (Number.isFinite(at)) deliveredAt.set(row.entryId, at);
-        continue;
-      }
-      collectDigests(record, digests, retireBefore);
+    collectClaudeSessionDigests(contents, filename, decodeURIComponent(entry.name.slice(0, -6)), digests, retireBefore);
+  }
+}
+
+function collectClaudeSessionDigests(contents: string, filename: string, session: string, digests: Set<string>, retireBefore: number): void {
+  if (!contents.trim()) return;
+  const queued = new Map<string, Set<string>>();
+  const deliveredAt = new Map<string, number>();
+  const records = readJsonlRecords(contents, filename);
+  const nativeIds = new Set(records.flatMap(value => {
+    const row = value && typeof value === "object" ? value as Record<string, unknown> : null;
+    const entry = row?.kind === "queued" && row.entry && typeof row.entry === "object" ? row.entry as Record<string, unknown> : null;
+    return entry && typeof entry.id === "string" && row?.native !== undefined ? [entry.id] : [];
+  }));
+  // Delivered markers cannot retire an unknown native schema or an input
+  // whose exact proof is missing. This is the same reducer as receipt recovery.
+  const nativeClosed = nativeIds.size ? new Set(replayClaudeDeliveries(parseDeliveryRecords(contents), session)
+    .filter(state => state.native && state.delivered && (state.nativeResult || state.nativeTerminal))
+    .map(state => state.entry.id)) : new Set<string>();
+  for (const record of records) {
+    const row = record && typeof record === "object" && !Array.isArray(record) ? record as Record<string, unknown> : null;
+    const queuedEntry = row?.kind === "queued" && row.entry && typeof row.entry === "object"
+      ? (row.entry as Record<string, unknown>)
+      : null;
+    if (queuedEntry && typeof queuedEntry.id === "string") {
+      const bucket = queued.get(queuedEntry.id) ?? new Set<string>();
+      collectDigests(row, bucket, retireBefore);
+      queued.set(queuedEntry.id, bucket);
+      continue;
     }
-    for (const [id, bucket] of queued) {
-      const terminalAt = deliveredAt.get(id);
-      if (terminalAt !== undefined && terminalAt <= retireBefore) continue;
-      for (const digest of bucket) digests.add(digest);
+    if (row?.kind === "delivered" && typeof row.entryId === "string") {
+      if (nativeIds.has(row.entryId) && !nativeClosed.has(row.entryId)) continue;
+      const at = typeof row.deliveredAt === "string" ? Date.parse(row.deliveredAt) : Number.NaN;
+      if (Number.isFinite(at)) deliveredAt.set(row.entryId, at);
+      continue;
     }
+    collectDigests(record, digests, retireBefore);
+  }
+  for (const [id, bucket] of queued) {
+    const terminalAt = deliveredAt.get(id);
+    if (terminalAt !== undefined && terminalAt <= retireBefore) continue;
+    for (const digest of bucket) digests.add(digest);
   }
 }
 
@@ -981,4 +991,37 @@ let defaultStore: RuntimeImageStore | null = null;
 
 export function runtimeImageStore(): RuntimeImageStore {
   return defaultStore ??= new RuntimeImageStore();
+}
+
+// Keep acquisition, reachability, deletion and publication on the same
+// pinned root under one writer lock. Bound concurrent copies of large uploads.
+let activeUploads = 0;
+export async function storeRuntimeImages(uploads: readonly RuntimeImageUpload[], root = statePath("runtime-images"),
+  maxBytes = configuredMaxBytes()): Promise<StructuredImageRef[]> {
+  if (!uploads.length) return [];
+  if (activeUploads >= 4) throw new RuntimeImageWriterBusyError();
+  const bundle = path.join(process.cwd(), ".next/server/runtime-image-worker.js");
+  const source = path.join(process.cwd(), "src/lib/runtime/runtimeImage.worker.ts");
+  const entry = process.env.NODE_ENV === "production" && fs.existsSync(bundle) ? bundle : source;
+  const worker = new Worker(entry, { name: "runtime-image", workerData: { root, uploads, maxBytes } });
+  activeUploads++;
+  const detach = attachReadAttributionWorker(worker, "runtime-image");
+  return new Promise((resolve, reject) => {
+    // A timeout cannot tear down a worker inside its critical section.
+    // Keep counting it until exit and let its finally release the lock.
+    const timer = setTimeout(() => reject(new Error("runtime image upload deadline exceeded")), 30000);
+    worker.on("message", (reply: { refs?: StructuredImageRef[]; error?: string; busy?: boolean }) => {
+      if (!reply.refs && !reply.error) return;
+      void worker.terminate().catch(() => undefined);
+      if (reply.refs) resolve(reply.refs);
+      else if (reply.error) reject(reply.busy ? new RuntimeImageWriterBusyError() : new Error(reply.error));
+    });
+    worker.once("error", reject);
+    worker.once("exit", () => {
+      clearTimeout(timer);
+      activeUploads--;
+      detach();
+      reject(new Error("runtime image worker exited without a result"));
+    });
+  });
 }

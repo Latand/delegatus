@@ -56,7 +56,7 @@ import { republishStructuredDeliveryHost } from "./structuredDeliveryController"
 import { admitAgentInput } from "./telegramAuthority";
 import { deadStageHostReason, recoverDeadStructuredConversation, waitingForOrchestrator, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError, StructuredResumeUnpublishedError } from "./structuredRecovery";
 import { STAGE_ATTEMPT_SETTLED_CODE, StageAttemptSettledError } from "./stageGitEnvironment";
-import { runtimeImageCapability, runtimeImageRefsForUploads, runtimeImageStore, type RuntimeImageUpload } from "./runtimeImageStore";
+import { runtimeImageCapability, runtimeImageRefsForUploads, storeRuntimeImages, type RuntimeImageUpload } from "./runtimeImageStore";
 import { admitRuntimeImagePayload } from "./runtimeImageAdmission";
 import {
   assertStructuredTextEnvelope,
@@ -828,7 +828,8 @@ async function holdDuringRuntimeSynchronization(
         commandInput(request, conversation.engine),
       );
       if (raced) return raced;
-      (admission.storeImages ?? ((images) => runtimeImageStore().putMany(images)))(rawImages);
+      if (admission.storeImages) admission.storeImages(rawImages);
+      else await storeRuntimeImages(rawImages);
       return admission.withImageAdmissionLock ? admission.withImageAdmissionLock(place) : place();
     });
     if (reservation.state === "delivered") {
@@ -1950,7 +1951,8 @@ export async function enqueueStructuredMessage(
     if (request.admissionGuard
       && registry.deliveryAdmissionForKey(conversation.id, idempotencyKey).outcome !== "admitted") request.admissionGuard();
     if (rawImages.length > 0 && !publishedImages) {
-      (dependencies.storeImages ?? ((images) => runtimeImageStore().putMany(images)))(rawImages);
+      if (dependencies.storeImages) dependencies.storeImages(rawImages);
+      else await storeRuntimeImages(rawImages);
       publishedImages = true;
     }
     /* A reservation race can follow publication when another process runs

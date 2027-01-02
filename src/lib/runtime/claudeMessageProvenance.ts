@@ -28,7 +28,7 @@ export type { DeliveredMessageProvenance };
  */
 
 export interface ClaudeMessageProvenanceDependencies {
-  ledger?: ClaudeDeliveryLedger;
+  ledger?: Pick<ClaudeDeliveryLedger, "load">;
   registrySnapshot?: () => RegistryFile;
   orchestratorSeats?: typeof readOrchestratorSeatFile;
 }
@@ -103,9 +103,17 @@ function entryProvenance(
   return null;
 }
 
+/** One durable snapshot for the feed's authorship and memory joins. */
+export async function claudeTranscriptEvidence(transcriptPath: string) {
+  const sessionId = path.basename(transcriptPath, ".jsonl");
+  const states = sessionId && transcriptPath.endsWith(".jsonl")
+    ? await new FileClaudeDeliveryLedger().loadDurable(sessionId).catch(() => []) : [];
+  return { states, provenance: claudeMessageProvenance(transcriptPath, { ledger: { load: () => states } }) };
+}
+
 /**
  * `engineMessageId → provenance` for one Claude transcript. Reads only that
- * conversation's own ledger file; every failure (no ledger, malformed ledger,
+ * conversation's own ledger; every failure (no ledger, malformed ledger,
  * unavailable registry) degrades to an empty or partial map, never an error —
  * missing provenance renders as today's system row.
  */

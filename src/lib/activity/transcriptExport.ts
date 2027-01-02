@@ -55,6 +55,7 @@ export interface ConversationResolution {
   /** A stable identity for the fan-out rule, when the registry has one. */
   conversation?: string;
   deliveryOrigin?: TranscriptContext["deliveryOrigin"];
+  prepareDeliveryOrigin?(): Promise<void>;
   /** The registry's role and pipeline stage for the agent axis. */
   agent?: { role: string; pipelineId: string | null; stageId: string | null };
   usageAttribution?(at: number): UsageAttribution;

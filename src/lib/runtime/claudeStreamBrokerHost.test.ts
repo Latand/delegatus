@@ -1443,6 +1443,9 @@ describe("ClaudeStreamBrokerHost", () => {
     const killSpy = spyOn(process, "kill").mockImplementation(() => true);
     try {
       for (let seq = 1; seq <= seeded; seq++) events.append(sessionId, { kind: "session-status", status: "idle", seq });
+      // Finish the fixture writer before unlinking its path. Otherwise its
+      // fsync callback races the broker's own pinned-ledger check.
+      await events.pendingSync(sessionId);
       const filename = events.ledgerPath(sessionId);
       let rewritten: Buffer<ArrayBuffer> | undefined;
       const registryCursor = cursor ?? seeded;
@@ -9799,6 +9802,245 @@ describe("native evidence with admission contained", () => {
     change?.(options, ledger, child);
     return { host: await ClaudeStreamBrokerHost.start(options), child, ledger, store };
   }
+  test("a broker opened before activation refuses a competing native allocation before stdin", async () => {
+    const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "activation-"));
+    const database = path.join(directory, "runtime-events.sqlite");
+    const open = () => new FileClaudeDeliveryLedger(path.join(directory, "claude-delivery-ledger"), false, database);
+    const { host, child } = await openNative(directory, options => { options.nativeQueuedSend = true; }, open());
+    try {
+      await importClaudeDeliveries(directory, database);
+      const entry = { id: "claimed", text: "once" };
+      await open().recordNativeIntent(sessionId, entry, "turn-started", { version: 1, sessionId,
+        writerId: resultUuid(31), process: { pid: 4100, startIdentity: "4100:fixture" },
+        inputUuid: resultUuid(32), intent: "may-have-written" });
+      const outcome = await Promise.race([host.send(entry).catch(error => String(error)),
+        child.userFrameWritten.then(() => "unexpected stdin")]);
+      expect(String(outcome)).toContain("persistence-uncertain");
+      expect(users(child)).toHaveLength(0);
+      expect((await open().loadDurable(sessionId)).map(row => row.native?.inputUuid)).toEqual([resultUuid(32)]);
+    } finally { await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  test.each(["predecessor", "competitor", "restart", "rollback"])("imported legacy dispatch excludes a %s retry", async scenario => {
+    const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
+    const { exportClaudeDeliveries } = await import("../../../scripts/export-claude-deliveries");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-retry-"));
+    const database = path.join(directory, "runtime-events.sqlite");
+    const source = path.join(directory, "claude-delivery-ledger");
+    const rollback = path.join(directory, "rollback");
+    const entry = { id: "retry", text: "send once" };
+    const legacy = new FileClaudeDeliveryLedger(source, false, "");
+    const current = () => new FileClaudeDeliveryLedger(source, false, database);
+    const opened = new Set<ClaudeStreamBrokerHost>();
+    const open = async (ledger: FileClaudeDeliveryLedger) => {
+      // Each host has its own event sequence. Only delivery is shared.
+      const broker = await openNative(directory, options => {
+        options.eventStore = new FileRuntimeEventStore(path.join(directory, "events-" + opened.size));
+      }, ledger);
+      opened.add(broker.host);
+      return broker;
+    };
+    try {
+      legacy.recordQueued(sessionId, entry, "turn-started");
+      let retry = scenario === "predecessor" ? await open(legacy) : null;
+      await importClaudeDeliveries(directory, database);
+      const first = await open(current());
+      if (scenario === "competitor") retry = await open(current());
+      const receipt = first.host.send(entry).catch(error => String(error));
+      const frame = await Promise.race([first.child.userFrameWritten, receipt.then(reason => { throw new Error(String(reason)); })]);
+      if (scenario === "predecessor") {
+        first.child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+        expect(await receipt).toMatchObject({ turnId: entry.id });
+        expect((await current().loadDurable(sessionId))[0]?.delivered).toBeTrue();
+      } else if (scenario !== "competitor") {
+        first.child.kill("SIGKILL");
+        await receipt;
+        if (scenario === "rollback") exportClaudeDeliveries(database, rollback);
+        retry = await open(scenario === "rollback" ? new FileClaudeDeliveryLedger(rollback) : current());
+      }
+      const result = await Promise.race([retry!.host.send(entry).catch(error => String(error)),
+        retry!.child.userFrameWritten.then(() => "unexpected stdin")]);
+      expect([users(first.child).length, users(retry!.child).length]).toEqual([1, 0]);
+      expect(String(result)).toMatch(/ledger failed|uncertain/);
+      if (scenario === "competitor") {
+        first.child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+        const confirmed = await receipt;
+        expect(confirmed, String(confirmed)).toMatchObject({ turnId: entry.id });
+      }
+    } finally {
+      for (const host of opened) await host.release();
+      if (fs.statSync(source, { throwIfNoEntry: false })?.isDirectory()) fs.chmodSync(source, 0o700);
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  /** A legacy CLI on an activated journal, with the first input in its turn. */
+  async function legacyTurn(run: (broker: Awaited<ReturnType<typeof openNative>>, frame: Record<string, unknown>,
+    first: Promise<unknown>, competitor: FileClaudeDeliveryLedger) => Promise<void>) {
+    const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-turn-"));
+    const database = path.join(directory, "runtime-events.sqlite");
+    const ledger = () => new FileClaudeDeliveryLedger(path.join(directory, "claude-delivery-ledger"), false, database);
+    try {
+      await importClaudeDeliveries(directory, database);
+      const broker = await openNative(directory, options => {
+        options.readAuthStatus = () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "legacy" });
+      }, ledger());
+      try {
+        const first = broker.host.send({ id: "first", text: "first input" }).catch(error => String(error));
+        const frame = await Promise.race([broker.child.userFrameWritten, first.then(reason => { throw new Error(String(reason)); })]);
+        await run(broker, frame, first, ledger());
+      } finally { await broker.host.release(); }
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  }
+
+  test("an echo and another process may append while the next input is claimed", () => legacyTurn(async ({ host, child, ledger }, frame, first, competitor) => {
+    const second = host.send({ id: "second", text: "second input" }).catch(error => String(error));
+    child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+    await competitor.queueDurable(sessionId, { id: "elsewhere", text: "other input" }, "queued-next-turn");
+    expect(await first).toMatchObject({ outcome: "turn-started", turnId: "first" });
+    await until(() => users(child).length === 2);
+    child.emitJson({ ...users(child)[1]!, uuid: resultUuid(13), isReplay: true });
+    expect(await second).toMatchObject({ outcome: "steered", turnId: "first" });
+    expect((await ledger.loadDurable(sessionId)).map(row => [row.entry.id, row.delivered]).sort())
+      .toEqual([["elsewhere", false], ["first", true], ["second", true]]);
+  }));
+
+  test("an input claimed while the turn ended was never written and is sent by its retry", () => legacyTurn(async ({ host, child, ledger }, frame, first) => {
+    child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+    expect(await first).toMatchObject({ turnId: "first" });
+    const entry = { id: "second", text: "second input" };
+    const refused = host.send(entry);
+    child.emitJson({ type: "result", subtype: "success", is_error: false, session_id: sessionId, uuid: resultUuid(14), result: "done" });
+    expect(await refused).toMatchObject({ outcome: "rejected", reason: "stale-turn" });
+    expect(users(child)).toHaveLength(1);
+    expect((await ledger.loadDurable(sessionId)).find(row => row.entry.id === entry.id)?.legacyDispatch).toBeTrue();
+    while ((await host.health()).activeTurnRef !== null) await Bun.sleep(1);
+    // Two retries at once: one spends the proof, the other joins its receipt.
+    const retries = [host.send(entry), host.send(entry)].map(receipt => receipt.catch(error => String(error)));
+    await until(() => users(child).length >= 2);
+    child.emitJson({ ...users(child)[1]!, uuid: resultUuid(15), isReplay: true });
+    for (const retry of retries) expect(await retry).toMatchObject({ outcome: "turn-started", turnId: entry.id });
+    expect(await host.send(entry)).toMatchObject({ turnId: entry.id });
+    expect(users(child)).toHaveLength(2);
+  }));
+
+  /** Claims `second` under the running turn and refuses it before stdin. */
+  async function refusedClaim({ host, child }: Awaited<ReturnType<typeof openNative>>, frame: Record<string, unknown>,
+    first: Promise<unknown>, by: "turn end" | "authorization") {
+    child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+    expect(await first).toMatchObject({ turnId: "first" });
+    const entry = { id: "second", text: "second input", expectedTurnId: "first" };
+    const result = { type: "result", subtype: "success", is_error: false, session_id: sessionId, uuid: resultUuid(14), result: "done" };
+    if (by === "turn end") {
+      const refused = host.send(entry);
+      child.emitJson(result);
+      expect(await refused).toMatchObject({ outcome: "rejected", reason: "stale-turn" });
+    } else {
+      let checks = 0;
+      const refuse = () => { if (++checks === 2) throw new Error("fixture withdrew authority"); };
+      expect(String(await host.send(entry, undefined, refuse).catch(error => error))).toContain("withdrew authority");
+      child.emitJson(result);
+    }
+    while ((await host.health()).activeTurnRef !== null) await Bun.sleep(1);
+    expect(users(child)).toHaveLength(1);
+    return { ...entry, expectedTurnId: null };
+  }
+
+  test.each(["turn end", "authorization"] as const)("a claim refused by %s before stdin moves to the retry's turn fence once", by =>
+    legacyTurn(async (broker, frame, first, competitor) => {
+      const { host, child } = broker;
+      const retry = await refusedClaim(broker, frame, first, by);
+      // Another message under this id refuses itself. It costs the host and the proof nothing.
+      expect(String(await host.send({ ...retry, text: "other" }).catch(error => error))).toContain("different payload");
+      // A writer without the proof cannot move the fence.
+      expect(String(await competitor.queueDurable(sessionId, retry, "turn-started").catch(error => error))).toContain("different payload");
+      const retries = [host.send(retry), host.send(retry)].map(receipt => receipt.catch(error => String(error)));
+      await until(() => users(child).length >= 2);
+      const stored = (await competitor.loadDurable(sessionId)).find(row => row.entry.id === retry.id);
+      expect(stored).toMatchObject({ entry: { expectedTurnId: null }, disposition: "turn-started", legacyDispatch: true });
+      child.emitJson({ ...users(child)[1]!, uuid: resultUuid(15), isReplay: true });
+      for (const receipt of retries) expect(await receipt).toMatchObject({ outcome: "turn-started", turnId: retry.id });
+      expect(await host.send(retry)).toMatchObject({ turnId: retry.id });
+      expect(users(child)).toHaveLength(2);
+      expect((await host.health()).status).not.toBe("dead");
+    }));
+
+  test("a claim another broker stored under an older turn fence refuses the send and keeps the host", () =>
+    legacyTurn(async ({ host, child }, frame, first, competitor) => {
+      child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+      await first;
+      await competitor.queueDurable(sessionId, { id: "second", text: "second input", expectedTurnId: "elsewhere" }, "queued-next-turn");
+      expect(String(await host.send({ id: "second", text: "second input", expectedTurnId: "first" }).catch(error => error)))
+        .toContain("different payload");
+      expect(users(child)).toHaveLength(1);
+      expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: "first" });
+      expect((await competitor.loadDurable(sessionId)).find(row => row.entry.id === "second")?.entry.expectedTurnId).toBe("elsewhere");
+    }));
+
+  test("a legacy CLI receives one input across a SQLite broker restart", async () => {
+    const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-delivery-"));
+    const database = path.join(directory, "runtime-events.sqlite");
+    const open = () => openNative(directory, options => {
+      options.readAuthStatus = () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "legacy" });
+    }, new FileClaudeDeliveryLedger(path.join(directory, "claude-delivery-ledger"), false, database));
+    const entry = { id: "original", text: "send once" };
+    try {
+      await importClaudeDeliveries(directory, database);
+      const first = await open();
+      try {
+        const receipt = first.host.send(entry);
+        const frame = await Promise.race([first.child.userFrameWritten, receipt.then(() => { throw new Error("Missing input"); })]);
+        expect((await first.ledger.loadDurable(sessionId))[0]?.entry.id).toBe(entry.id);
+        first.child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+        expect(await receipt).toMatchObject({ turnId: entry.id });
+        expect(users(first.child)).toHaveLength(1);
+      } finally { await first.host.release(); }
+      const second = await open();
+      try {
+        expect(await second.host.send(entry)).toMatchObject({ turnId: entry.id });
+        expect(users(second.child)).toHaveLength(0);
+      } finally { await second.host.release(); }
+      expect(fs.statSync(path.join(directory, "claude-delivery-ledger")).isFile()).toBeTrue();
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  test("adoption after upgrade and offline rollback fences a possible write and reuses a proven result", async () => {
+    const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
+    const { exportClaudeDeliveries } = await import("../../../scripts/export-claude-deliveries");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-upgrade-"));
+    const legacy = path.join(directory, "claude-delivery-ledger");
+    const journal = path.join(directory, "runtime-events.sqlite");
+    const rollback = path.join(directory, "rollback");
+    const input = { version: 1 as const, sessionId, writerId: resultUuid(40), process: { pid: 4195150, startIdentity: "4195150:fixture" },
+      inputUuid: resultUuid(41), intent: "may-have-written" as const };
+    const entry = { id: "interrupted", text: "once" };
+    const newer = { id: "newer", text: "also once" };
+    try {
+      await new FileClaudeDeliveryLedger(legacy).recordNativeIntent(sessionId, entry, "turn-started", input);
+      await importClaudeDeliveries(directory, journal);
+      const current = new FileClaudeDeliveryLedger(legacy, false, journal);
+      await current.recordNativeIntent(sessionId, newer, "turn-started", { ...input, writerId: resultUuid(44), inputUuid: resultUuid(42) });
+      expect(await current.confirmNativeResult(sessionId, { ...input, writerId: resultUuid(44), resultUuid: resultUuid(43), inputUuids: [resultUuid(42)],
+        turnId: newer.id, status: "completed" })).toBe("accepted");
+      exportClaudeDeliveries(journal, rollback);
+      expect(() => exportClaudeDeliveries(journal, legacy)).toThrow();
+      for (const ledger of [new FileClaudeDeliveryLedger(legacy, false, journal), new FileClaudeDeliveryLedger(rollback)]) {
+        const { host, child } = await openNative(directory, undefined, ledger);
+        try {
+          expect(String(await host.send(entry).catch(error => error))).toContain("input remains fenced");
+          expect(await host.send(newer)).toMatchObject({ turnId: newer.id });
+          expect(users(child)).toHaveLength(0);
+        } finally { await host.release(); }
+      }
+    } finally {
+      if (fs.statSync(legacy, { throwIfNoEntry: false })?.isDirectory()) fs.chmodSync(legacy, 0o700);
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   async function until(check: () => boolean) {
     for (let i = 0; i < 1000 && !check(); i++) await Bun.sleep(1);
     expect(check()).toBe(true);
