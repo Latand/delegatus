@@ -1,3 +1,4 @@
+import { launchPersistentRefusal } from "@/lib/accounts/codexPersistent";
 import { collectProviderOpen, type ProviderOpen } from "@/lib/externalRelay/providerOpens";
 import fs from "node:fs";
 import path from "node:path";
@@ -27,7 +28,8 @@ import {
 } from "@/lib/externalRelay/progress";
 
 export class EphemeralProfileError extends Error {
-  constructor(message: string) {
+  /** `explained`: the message is for the relay's own record, and says what to change. */
+  constructor(message: string, readonly explained = false) {
     super(message);
     this.name = "EphemeralProfileError";
   }
@@ -343,6 +345,10 @@ export async function runEphemeralAgent(
   request: EphemeralAgentRequest,
 ): Promise<EphemeralAgentRun> {
   let built: EphemeralCommand;
+  /* A relay's stored target, a retry and a fallback all arrive here. The CLI behind one
+     path changes without a trace, so it is asked before every launch in the mode. */
+  const refusal = await launchPersistentRefusal([{ id: request.account.accountId, home: request.account.home }], request.engine, request.model, request.effort, resolveBinary("codex"));
+  if (refusal) throw new EphemeralProfileError(refusal, true);
   try {
     built = buildEphemeralCommand(request);
   } catch (error) {

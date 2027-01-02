@@ -238,12 +238,13 @@ test("unchanged guard polls read no settled interruption history", async () => {
 });
 
 
-test("the guard persists one cut before attempting to stop its source host", async () => {
+test.each(["high", "persistent"])("the guard persists one cut before attempting to stop its source host, whatever mode its turn sleeps in (%s)", async effort => {
   const f = migrationDeliveryFixture();
+  f.registry.updateConversationLaunchProfile(f.conversation.id, { model: "gpt-6.3-astra", effort, fast: false });
   const directory = interruptionObligationDirectory(f.registry.filename);
   observe(f.registry, "account-a", 99);
   const health = f.host.health.bind(f.host);
-  f.host.health = async () => ({ ...await health(), status: "active", activeTurnRef: "guarded-turn" });
+  f.host.health = async () => ({ ...await health(), status: "active", activeTurnRef: "guarded-turn", ...(effort === "persistent" ? { activeTurnEffort: effort } : {}) });
   const keys: string[] = [];
   const stop = async () => {
     const records = fs.readdirSync(directory).filter(name => name.endsWith(".json"));

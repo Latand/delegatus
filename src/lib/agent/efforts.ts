@@ -30,7 +30,61 @@ const EFFORT_ORDER: readonly string[] = ["none", "minimal", "low", "medium", "hi
     sol/terra's `ultra` exceeds the base engine list, and pre-guessing it
     here would silently downgrade a legitimate selection). */
 export function isKnownEffortTier(value: string): boolean {
-  return EFFORT_ORDER.includes(value);
+  return EFFORT_ORDER.includes(value) || value === PERSISTENT_EFFORT;
+}
+
+/** Codex's persistent mode (CLI 0.177+), sent as a reasoning effort. It is a
+    mode and no rung of the ladder, so {@link effortScale} never carries it: no
+    default, clamp, meter or picker built on a scale can reach it, and a caller
+    that takes an explicit choice asks {@link acceptsEffort}. */
+export const PERSISTENT_EFFORT = "persistent";
+const PERSISTENT_MODELS: readonly string[] = ["gpt-6.3-astra"];
+/** What a conversation goes back to when nothing remembers an earlier effort. */
+export const EFFORT_AFTER_PERSISTENT = "high";
+
+/** Whether Codex lists persistent mode for the model. Each account's own
+    catalog still decides (`src/lib/accounts/codexPersistent.ts`). */
+export function modelHasPersistent(engine: string, model: string | null | undefined): boolean {
+  return engine === "codex" && PERSISTENT_MODELS.includes((model ?? "").trim());
+}
+
+/** Whether an explicitly chosen or stored effort is one the model can run at. */
+export function acceptsEffort(engine: string, model: string | null | undefined, effort: string, catalogEfforts?: readonly string[] | null): boolean {
+  return effort === PERSISTENT_EFFORT ? modelHasPersistent(engine, model) : !!effortScale(engine, model, catalogEfforts)?.includes(effort);
+}
+
+/** The refusal of persistent mode on a model without it; null for any other effort. */
+export function persistentModelRefusal(engine: string, model: string | null | undefined, effort: unknown): string | null {
+  return effort === PERSISTENT_EFFORT && !modelHasPersistent(engine, model)
+    ? `persistent mode is not available for ${model || `the default ${engine} model`}; Codex lists it only for ${PERSISTENT_MODELS.join(", ")}` : null;
+}
+
+/** The effort work takes when nobody chose the mode for it: a role row, a native
+    default or an earlier turn in persistent mode passes on an ordinary effort. */
+export function effortWithoutMode<T extends string | null | undefined>(effort: T): T | typeof EFFORT_AFTER_PERSISTENT {
+  return effort === PERSISTENT_EFFORT ? EFFORT_AFTER_PERSISTENT : effort;
+}
+
+/** A transcript is history. An earlier turn in persistent mode never becomes a
+    conversation's own choice, so nothing resumes in the mode because of one. */
+export function observedEffortChoice(effort: string | null | undefined): string | null {
+  return effort === PERSISTENT_EFFORT ? null : effort ?? null;
+}
+
+/** What a conversation is seen running at. `effort` alone is the choice its next turn takes. */
+export function shownEffort(file: { effort?: string | null; turnEffort?: string | null }): string | null {
+  return file.turnEffort ?? file.effort ?? null;
+}
+
+/** The effort a launch or a resume says the mode replaced, as a caller or a store hands it
+    over: an ordinary level of the model, and only beside the mode itself. */
+export function rememberedEffort(engine: string, model: string | null | undefined, effort: unknown, before: unknown): string | undefined {
+  return effort === PERSISTENT_EFFORT && typeof before === "string" && effortScale(engine, model)?.includes(before) ? before : undefined;
+}
+
+/** The effort a conversation leaves persistent mode with: the one it had before, where the model has it. */
+export function effortAfterPersistent(scale: readonly string[], before?: string | null): string {
+  return before && scale.includes(before) ? before : scale.includes(EFFORT_AFTER_PERSISTENT) ? EFFORT_AFTER_PERSISTENT : scale.at(-1)!;
 }
 
 /* Codex reasoning scales vary per model (`supported_reasoning_levels` in
@@ -174,6 +228,7 @@ export function clampEffortToScale(
   if (!scale || scale.length === 0) return null;
   const tier = (effort ?? "").trim().toLowerCase();
   if (scale.includes(tier)) return tier;
+  if (tier === PERSISTENT_EFFORT) return modelHasPersistent(engine, model) ? tier : effortAfterPersistent(scale);
   const { level } = effortMeter(engine, model, tier);
   return level > 0 ? scale[level - 1]! : scale[0]!;
 }
@@ -186,8 +241,11 @@ export function reasoningFromBody(
   body: { effort?: unknown; fast?: unknown; model?: unknown },
 ): { effort: string | null; fast: boolean | null; error?: string } {
   const rawEffort = typeof body.effort === "string" ? body.effort.trim() : "";
-  const scale = effortScale(engine, typeof body.model === "string" ? body.model : null)!;
-  if (rawEffort && !scale.includes(rawEffort)) {
+  const model = typeof body.model === "string" ? body.model : null;
+  const refusal = persistentModelRefusal(engine, model, rawEffort);
+  if (refusal) return { effort: null, fast: null, error: refusal };
+  const scale = effortScale(engine, model)!;
+  if (rawEffort && !acceptsEffort(engine, model, rawEffort)) {
     return { effort: null, fast: null, error: `effort for ${engine} must be one of: ${scale.join(", ")}` };
   }
   const fast = engine === "codex" && typeof body.fast === "boolean" ? body.fast : null;

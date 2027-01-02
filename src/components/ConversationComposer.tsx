@@ -182,7 +182,7 @@ import {
 
 /** The persisted "on resume" runtime profile as a POST body fragment (issue
     #241 §4). `fast` is a codex-only service-tier override. */
-function resumeProfileBody(file: FileEntry): { model?: string; effort?: string; fast?: boolean } {
+function resumeProfileBody(file: FileEntry): { model?: string; effort?: string; effortBeforePersistent?: string; fast?: boolean } {
   // Only an *explicitly applied* profile overrides the resume — absent one, the
   // send carries zero model/effort/fast so the native resume boots with the
   // conversation's own recorded runtime (finding 4).
@@ -191,6 +191,7 @@ function resumeProfileBody(file: FileEntry): { model?: string; effort?: string; 
   return {
     ...(draft.model ? { model: draft.model } : {}),
     ...(draft.effort ? { effort: draft.effort } : {}),
+    ...(draft.effortBeforePersistent ? { effortBeforePersistent: draft.effortBeforePersistent } : {}),
     ...(file.engine === "codex" ? { fast: draft.fast } : {}),
   };
 }

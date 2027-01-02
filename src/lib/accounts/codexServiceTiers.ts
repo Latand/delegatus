@@ -9,12 +9,16 @@ type SlimCatalogModel = {
   slug: string;
   service_tiers?: CodexTierOffer[];
   additional_speed_tiers?: string[];
+  efforts?: string[];
 };
 const cache = new MeasuredCache<string, { key: string; models: SlimCatalogModel[] }>("models", "accounts/codexServiceTiers");
 
 function slimCatalogModel(value: unknown): SlimCatalogModel | null {
   if (!catalogRow(value) || typeof value.slug !== "string") return null;
   const slim: SlimCatalogModel = { slug: value.slug };
+  if (Array.isArray(value.supported_reasoning_levels)) {
+    slim.efforts = value.supported_reasoning_levels.flatMap(level => catalogRow(level) && typeof level.effort === "string" ? [level.effort] : []);
+  }
   if (Array.isArray(value.service_tiers)) {
     slim.service_tiers = value.service_tiers
       .filter((tier): tier is Record<string, unknown> & { id: string } => catalogRow(tier) && typeof tier.id === "string")
@@ -64,10 +68,15 @@ export function codexModelServiceTiers(home: string, model: string): CodexTierOf
     .map(tier => ({ id: tier.id, name: typeof tier.name === "string" ? tier.name : tier.id }));
 }
 
-export function codexServiceTierCatalog(home: string): { slug: string; tiers: CodexTierOffer[] | null }[] {
+/** The reasoning efforts this account's catalog lists for the model; null without a readable row. */
+export function codexModelEfforts(home: string, model: string): string[] | null {
+  return catalogModels(home)?.find(row => row.slug === model)?.efforts ?? null;
+}
+
+export function codexServiceTierCatalog(home: string): { slug: string; tiers: CodexTierOffer[] | null; efforts?: string[] }[] {
   return (catalogModels(home) ?? []).filter(catalogRow)
     .filter((row): row is Record<string, unknown> & { slug: string } => typeof row.slug === "string")
-    .map(row => ({ slug: row.slug, tiers: codexModelServiceTiers(home, row.slug) }));
+    .map(row => ({ slug: row.slug, tiers: codexModelServiceTiers(home, row.slug), ...(row.efforts ? { efforts: row.efforts as string[] } : {}) }));
 }
 
 export type TierDiagnosticAccount = {

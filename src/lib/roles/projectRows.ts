@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { statePath } from "@/lib/configDir";
+import { EFFORT_AFTER_PERSISTENT, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { withFileTransactionSync } from "@/lib/state/fileTransaction";
 
@@ -60,7 +61,19 @@ function parse(text: string): ProjectRoleRowsFile {
     || !Object.values(raw.projects).every((rows) => isRecord(rows) && Object.values(rows).every(isRow))) {
     throw new ProjectRoleRowsError("the project role rows are not readable by this release");
   }
-  return raw as ProjectRoleRowsFile;
+  return withStoredPersistent(raw as ProjectRoleRowsFile, (row) => row.persistent ? { ...row, effort: PERSISTENT_EFFORT } : row);
+}
+
+/* A row in persistent mode is stored with an ordinary effort and this mark: a
+   release that predates the mode refuses every role of the project over an
+   effort it does not know, and runs the row at that effort instead. */
+type StoredRow = ProjectRoleRow & { persistent?: true };
+function withStoredPersistent(file: ProjectRoleRowsFile, change: (row: StoredRow) => StoredRow): ProjectRoleRowsFile {
+  return { ...file, projects: Object.fromEntries(Object.entries(file.projects).map(([project, rows]) =>
+    [project, Object.fromEntries(Object.entries(rows).map(([key, row]) => {
+      const { persistent, ...held } = change(row);
+      return [key, persistent && held.effort !== PERSISTENT_EFFORT ? { ...held, persistent } : held];
+    }))])) };
 }
 
 /** One stat per read; the parsed file is kept until it changes. Callers never write into it. */
@@ -109,7 +122,8 @@ export function writeProjectRoleRows<T>(project: string, now: number, change: (r
     if (Object.keys(outcome.rows).length) projects[key] = outcome.rows;
     const temporary = path.join(path.dirname(file), `.role-project-rows.${crypto.randomUUID()}.tmp`);
     try {
-      fs.writeFileSync(temporary, `${JSON.stringify({ schemaVersion: 1, projects } satisfies ProjectRoleRowsFile)}\n`, { mode: 0o600 });
+      fs.writeFileSync(temporary, `${JSON.stringify(withStoredPersistent({ schemaVersion: 1, projects }, (row) =>
+        row.effort === PERSISTENT_EFFORT ? { ...row, effort: EFFORT_AFTER_PERSISTENT, persistent: true } : row))}\n`, { mode: 0o600 });
       fs.renameSync(temporary, file);
     } finally {
       fs.rmSync(temporary, { force: true });

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -576,5 +577,31 @@ test("a settings import whose audit record cannot be stored is refused when the 
     fs.mkdirSync(path.join(state, AUDIT));
     const append = prepareImportedRoleAudit([{ id: "reviewer", override: { config: codex } }], TRANSFER_ROLE_WRITER)!;
     expect(append).toThrow(RoleAuditError);
+  });
+});
+
+test("a role row keeps persistent mode and is stored so that a release without the mode still reads the table", () => {
+  withStateDir("llv-persistent-role-", (directory) => {
+    const row: RoleConfig = { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" };
+    saveRoleMapping({ builder: { config: row, variants: { frontend: row } }, reviewer: { config: { ...row, effort: "high" } } });
+    const read = () => loadRoleDefinitions().filter((role) => role.id === "builder" || role.id === "reviewer").map((role) => role.config.effort);
+    expect(read()).toEqual(expect.arrayContaining(["persistent", "high"]));
+    expect(loadRoleDefinitions().find((role) => role.id === "builder")).toMatchObject({ config: row, variants: { frontend: row } });
+    // Work that names no effort takes the row's model at an ordinary one.
+    expect(resolveSpawnRole({ role: "builder" })).toMatchObject({ ok: true, value: { config: { ...row, effort: "high" } } });
+    expect(resolveSpawnRole({ role: "builder", effort: "persistent" })).toMatchObject({ ok: true, value: { config: row } });
+
+    const db = new Database(path.join(directory, "state.sqlite"), { readonly: true });
+    const stored = db.query<{ record_json: string }, []>("SELECT value_json AS record_json FROM state_rows WHERE collection = 'role_presets'").all().map((item) => JSON.parse(item.record_json) as { key: string; value: unknown });
+    db.close();
+    const roles = stored.filter((item) => item.key.startsWith("role:"));
+    expect(roles).toHaveLength(2);
+    expect(JSON.stringify(roles)).not.toContain("persistent");
+    expect(stored.find((item) => item.key === "persistent")?.value).toEqual(["builder", "builder:frontend"]);
+
+    // Leaving the mode is an ordinary edit, and a row nobody named is never in it.
+    saveRoleMapping({ builder: { config: { ...row, effort: "high" }, variants: { frontend: null } } });
+    expect(JSON.stringify(loadRoleDefinitions())).not.toContain('"effort":"persistent"');
+    expect(() => saveRoleMapping({ builder: { config: { ...row, model: "gpt-6.2-sol" } } })).toThrow("gpt-6.2-sol");
   });
 });

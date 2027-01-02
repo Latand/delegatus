@@ -61,3 +61,10 @@ export function recordsValue(value: unknown): Record<string, unknown>[] {
       )
     : [];
 }
+
+/** The reasoning effort a Codex `turn_context` record names. */
+export function codexTurnEffort(record: Record<string, unknown>): string | null {
+  const payload = recordValue(record.payload);
+  return stringValue(payload?.effort)
+    || stringValue(recordValue(recordValue(payload?.collaboration_mode)?.settings)?.reasoning_effort);
+}

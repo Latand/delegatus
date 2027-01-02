@@ -2,7 +2,7 @@ import { configForParams, listRoles, roleFenceBlock, roleScaffoldBody, validateR
 import { OPERATOR_CORRECTION_RULE, ORCHESTRATOR_WITHOUT_MANDATE_RULES } from "@/lib/roles/defaults";
 import { MAX_SCAFFOLD_LENGTH } from "@/lib/roles/store";
 import { codexLaunchTier } from "@/lib/accounts/codexServiceTiers";
-import { effortScale } from "@/lib/agent/efforts";
+import { acceptsEffort, effortScale, persistentModelRefusal } from "@/lib/agent/efforts";
 import { validateLaunchModel } from "@/lib/agent/models";
 import { isReadOnlyLockedRole, roleEngineRefusal } from "@/lib/roles/locks";
 import { defaultRoleParameterValue } from "@/lib/roles/parameters";
@@ -183,9 +183,9 @@ export function resolvePipelineRole(
     const validation = validateLaunchModel(engine, model);
     if ("error" in validation) return { error: validation.error, field: "model" };
   }
-  const scale = effortScale(engine, model)!;
-  if (effort && !scale.includes(effort)) {
-    return { error: `stage effort for ${engine}/${model ?? "default"} must be one of: ${scale.join(", ")}` };
+  if (effort && !acceptsEffort(engine, model, effort)) {
+    const scale = effortScale(engine, model)!;
+    return { error: persistentModelRefusal(engine, model, effort) ?? `stage effort for ${engine}/${model ?? "default"} must be one of: ${scale.join(", ")}` };
   }
   /* The store refuses to load a referenced role without a scaffold, so an
      empty resolution must fail the create instead of persisting a record
