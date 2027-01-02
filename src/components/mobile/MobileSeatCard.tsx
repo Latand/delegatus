@@ -369,7 +369,7 @@ export function MobileSeatCard({
           ...(payload.model ? { model: payload.model } : {}),
           ...effortBody(payload.effort, payload.effortBeforePersistent ?? ""),
           ...speedBody(payload.engine, payload.speed),
-          ...(payload.accountId ? { accountId: payload.accountId } : {}),
+          ...(payload.accountId ? { accountId: payload.accountId, outsideAccountId: payload.outsideAccountId } : {}),
           ...(projectCwd ? { cwd: projectCwd } : {}),
           /* Only an UNEDITED mandate is a version of the approved prompt; an
              edited one is bespoke and records no version. */

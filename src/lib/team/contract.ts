@@ -7,6 +7,9 @@
  * reaches it through `src/lib/team/index.ts` only (§11, the seam).
  */
 
+/** HEAD carries no JSON body. Mirror the workspace refusal code in its headers. */
+export const WORKSPACE_ERROR_HEADER = "x-llv-workspace-error";
+
 export const MEMBER_COLORS = ["coral", "amber", "lime", "teal", "sky", "violet", "pink", "slate"] as const;
 export type MemberColor = (typeof MEMBER_COLORS)[number];
 

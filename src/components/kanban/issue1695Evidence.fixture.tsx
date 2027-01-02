@@ -5085,6 +5085,16 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (answer) return answer;
   }
   const url = new URL(String(input), location.origin);
+  const pool = (ORCH_FIRST || SEAT_HEAD) && SPEED_PARAMS_FETCH.get("pool");
+  if (pool && url.pathname === "/api/files" && (init?.method === "HEAD" || url.searchParams.has("path")) && pool === "denied") return new Response(null, { status: 403, headers: { "x-llv-workspace-error": "workspace_forbidden" } });
+  if (pool && url.pathname === "/api/accounts") {
+    const accounts = [{ id: "primary", label: "Account A" }, { id: "spare", label: "Account B", authPresent: !pool.endsWith("login") }];
+    return json({ claude: { active: "primary", accounts }, codex: { active: "primary", accounts } });
+  }
+  if (pool && url.pathname === "/api/account-project-bindings") {
+    const policy = { restricted: true, allowed: [{ accountId: pool === "missing" ? "absent" : "spare" }] };
+    return json({ engines: { claude: policy, codex: policy } });
+  }
   if (url.pathname === "/api/activity/year" || url.href === "http://127.0.0.1:8898/api/ready") return serverFetch(input, init);
   if (CLOUD_PAIR && (url.pathname === "/api/logs" || url.pathname.endsWith("/transcript"))) return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")

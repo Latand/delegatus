@@ -1,5 +1,6 @@
 "use client";
 
+import { SeatAccountWarning, useSeatLaunchDraft } from "@/components/orchestrator/seatAccount";
 import { SeatBlockedNotice } from "@/components/orchestrator/SeatBlockedNotice";
 import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { useOpenDecisionCount } from "@/components/decisions/DecisionColumn";
@@ -12,7 +13,6 @@ import {
   AgentLaunchControls,
   launchEngineLabel,
   openLaunchSignIn,
-  useAgentLaunchDraft,
   useLaunchReadiness,
   type LaunchAccountCatalog,
   type LaunchEngine,
@@ -146,6 +146,7 @@ export interface SeatConfirmPayload {
   effortBeforePersistent?: string;
   speed: SpeedChoice;
   accountId: string;
+  outsideAccountId?: string;
   /** Replay an EXISTING durable intent by its own key, for a designation whose
       accepting request died. The seat command completes THAT intent with its
       original mandate, so nothing here can become a second variant of it. */
@@ -254,7 +255,7 @@ interface SeatSheetProps {
 
 /** The draft's own launch state, on the create keys the desktop dock uses. */
 function useCreateDraft(project: string) {
-  const launch = useAgentLaunchDraft({
+  const launch = useSeatLaunchDraft(project, {
     storage: {
       read: (name) => readSeatDraftField(project, name),
       write: (name, value) => writeSeatDraftField(project, name, value),
@@ -517,6 +518,7 @@ function SeatDraftSheet({
   const mode = rotating ? "rotate" : state.kind === "live" ? "live" : "create";
 
   const submitDraft = () => {
+    if (launch.accountPending || launch.accountMissing) return;
     const text = mandate.trim();
     if (!text) {
       setFormError(t("orchPanel.mandateRequired"));
@@ -530,6 +532,7 @@ function SeatDraftSheet({
       effortBeforePersistent: launch.effortBeforePersistent,
       speed: launch.speed,
       accountId: launch.launchAccountId,
+      outsideAccountId: launch.outsideAccountId,
       mandate: text,
     });
   };
@@ -621,6 +624,7 @@ function SeatDraftSheet({
             submitting={rotate.submitting}
             failure={rotate.failure}
             onConfirm={rotate.onConfirm}
+            onSignIn={onClose}
             onCancel={rotate.onCancel}
           />
         ) : !drafting ? (
@@ -653,6 +657,7 @@ function SeatDraftSheet({
               {/* The runtime in one card, the shared launch module behind its
                   Change, at the phone's 44px targets (#2166). */}
               <RunsOnRow draft={launch} disabled={submitting} phone />
+              <SeatAccountWarning draft={launch} onSignIn={onClose} />
 
               <MandateField
                 folded
@@ -696,7 +701,7 @@ function SeatDraftSheet({
                   <button
                     type="submit"
                     data-orchestrator-confirm
-                    disabled={primary.busy}
+                    disabled={primary.busy || launch.accountPending || launch.accountMissing}
                     className="inline-flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-control border border-brand bg-brand px-3 text-body font-semibold text-on-brand shadow-1 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60"
                   >
                     {primary.busy
@@ -741,6 +746,7 @@ function RotateDraft({
   submitting,
   failure,
   onConfirm,
+  onSignIn,
   onCancel,
 }: {
   project: string;
@@ -754,6 +760,7 @@ function RotateDraft({
   submitting: boolean;
   failure: SeatSubmitFailure | null;
   onConfirm: SeatRotateFlow["onConfirm"];
+  onSignIn: () => void;
   onCancel: () => void;
 }) {
   const { t } = useSeatLocale(project);
@@ -779,7 +786,7 @@ function RotateDraft({
     effort: incumbent?.effort === PERSISTENT_EFFORT ? "" : incumbent?.effort ?? "",
     accountId: incumbent?.accountId ?? "",
   };
-  const launch = useAgentLaunchDraft({
+  const launch = useSeatLaunchDraft(project, {
     storage: {
       read: (name) => readSeatFlowField("Rotate", project, name) || (inherited[name] ?? ""),
       write: (name, value) => writeSeatFlowField("Rotate", project, name, value),
@@ -812,7 +819,7 @@ function RotateDraft({
         ...(launch.model ? { model: launch.model } : {}),
         ...effortBody(launch.effort, launch.effortBeforePersistent),
         ...speedBody(launch.engine, launch.speed),
-        ...(launch.launchAccountId ? { accountId: launch.launchAccountId } : {}),
+        ...(launch.launchAccountId ? { accountId: launch.launchAccountId, outsideAccountId: launch.outsideAccountId } : {}),
       },
       launch: { draft: launch, cwd: cwd ?? "", firstMessage: mandate },
     });
@@ -842,6 +849,7 @@ function RotateDraft({
           <AgentLaunchControls draft={launch} disabled={submitting} stacked inheritSpeed />
         </div>
 
+        <SeatAccountWarning draft={launch} onSignIn={onSignIn} />
         <RotateMandateSection
           id="mobile-orchestrator-rotate-mandate"
           seat={seat}
@@ -880,7 +888,7 @@ function RotateDraft({
             type="button"
             data-orchestrator-confirm
             onClick={confirm}
-            disabled={submitting}
+            disabled={submitting || launch.accountPending || launch.accountMissing}
             className="inline-flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-control border border-brand bg-brand px-3 text-body font-semibold text-on-brand shadow-1 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60"
           >
             {submitting ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden /> : <RefreshCw className="h-4 w-4" aria-hidden />}
