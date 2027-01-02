@@ -272,6 +272,76 @@ test("completed retry retains unresolved stop custody across a fresh request (#2
   } finally { await f.close(); }
 });
 
+/** The recorded 2027-01-01 shape behind the MCP action: a completed receipt and a host that outlived the verdict. */
+async function residentFailure(stop: (tries: number) => Awaited<ReturnType<import("./engine").PipelinePorts["stopStageAgent"]>>) {
+  const f = await completedFailureRetry("completed", "internal", true, true);
+  const state = { alive: true, keys: [] as Array<string | undefined>, monotonic: 0 };
+  f.h.ports.conversationHostProcess = async () => ({ state: state.alive ? "alive" : "gone", pid: 4242 });
+  f.h.ports.conversationAgentActive = async () => false;
+  f.h.ports.monotonicNow = () => state.monotonic;
+  f.h.ports.stopStageAgent = async (target, options) => {
+    expect(target).toMatchObject({ stageId: "build", attempt: 1, launchId: f.old.launchId, conversationId: f.old.conversationId, agentPath: f.old.agentPath });
+    expect(options).toMatchObject({ onlyIfIdle: true, requireIdleEvidence: true });
+    state.keys.push(options?.operationId);
+    const result = stop(state.keys.length);
+    if (result.outcome === "stopped") state.alive = false;
+    return result;
+  };
+  return { f, state };
+}
+
+test("one retry request sent twice stops the idle host once and starts one attempt", async () => {
+  const { f, state } = await residentFailure(() => ({ outcome: "stopped" }));
+  try {
+    const request = { action: "retry-stage", stageId: "build", clientRequestId: "resident-retry" };
+    const [first, second] = await Promise.all([f.call(request), f.call(request)]);
+    expect([first.isError, second.isError], first.raw + second.raw).toEqual([false, false]);
+    expect((await f.call(request)).answer.replayed).toBe(true);
+    for (let i = 0; i < 3; i++) await tickPipelines([], f.h.ports);
+    expect((await f.call(request)).answer.replayed).toBe(true);
+    expect(state.keys).toHaveLength(1);
+    expect(f.h.spawnInputs).toHaveLength(2);
+    expect(retryLane().runs[0]!.attempts).toHaveLength(2);
+  } finally { await f.close(); }
+});
+
+test("one retry waits through a withdrawn and an unconfirmed stop of the same host", async () => {
+  const { f, state } = await residentFailure(tries => tries === 1 ? { outcome: "deferred", operationId: "stop-1", detail: "idle revision moved" }
+    : tries === 2 ? { outcome: "unconfirmed", operationId: "stop-2", detail: "kill accepted as delivering but termination was not confirmed" } : { outcome: "stopped" });
+  try {
+    const result = await f.call({ action: "retry-stage", stageId: "build" });
+    expect(result.isError, result.raw).toBe(false);
+    expect(new Set(state.keys).size).toBe(1);
+    expect(state.keys).toHaveLength(3);
+  } finally { await f.close(); }
+});
+
+test.each([
+  { name: "an unconfirmed exit", result: { outcome: "unconfirmed", operationId: "stop-1", detail: "termination was not confirmed" } as const,
+    reason: "the exit is not confirmed yet", next: "Use retry-stage again, which confirms the same stop" },
+  { name: "a failed stop", result: { outcome: "failed", error: "signal refused" } as const,
+    reason: "its stop did not finish (signal refused)", next: "Stop the agent, then use retry-stage again" },
+])("a retry ends its wait on $name and the next one carries on", async ({ result, reason, next }) => {
+  let finished = false;
+  const { f, state } = await residentFailure(() => {
+    state.monotonic += 6_000;
+    return finished ? { outcome: "stopped" } : result;
+  });
+  try {
+    const before = structuredClone(retryLane());
+    const refused = await f.call({ action: "retry-stage", stageId: "build" });
+    expect(refused.isError, refused.raw).toBe(true);
+    expect(refused.raw).toContain(reason);
+    expect(refused.raw).toContain(next);
+    expect(state.keys).toHaveLength(1);
+    expect(retryLane()).toEqual(before);
+    finished = true;
+    const accepted = await f.call({ action: "retry-stage", stageId: "build" });
+    expect(accepted.isError, accepted.raw).toBe(false);
+    expect(new Set(state.keys).size).toBe(1);
+  } finally { await f.close(); }
+});
+
 test.each(["transcript read", "host stop", "shutdown read"] as const)("completed retry rechecks ownership and native completion after %s (#2034)", async boundary => {
   for (const change of ["delivery", "transcript"] as const) {
     const f = await completedFailureRetry();
