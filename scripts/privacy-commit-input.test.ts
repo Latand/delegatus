@@ -96,18 +96,105 @@ test("copied text blobs share classification while retaining each path and hunk"
     f.write(name, storedRule);
     f.commit();
   }
-  const blob = f.git("rev-parse", "HEAD:first.txt");
+  const result = await f.scan();
+  refuses(result, "known_value");
+  expect(result.stdout.toString()).toContain("known_value: 3");
+});
+
+test("one patch batch and two object batches suffice for many distinct paths", async () => {
+  const f = fixture();
+  for (let i = 0; i < 32; i++) f.write(`item-${i}`, `line ${i}\n${storedRule}\n`);
+  f.commit();
   const trace = join(f.root, "git-events");
   f.env.GIT_TRACE2_EVENT = trace;
   const result = await f.scan();
   refuses(result, "known_value");
-  expect(result.stdout.toString()).toContain("known_value: 3");
+  expect(result.stdout.toString()).toContain("known_value: 32");
   const calls = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line))
     .filter(event => event.event === "start").map(event => event.argv as string[]);
-  for (const kind of ["-s", "blob"]) {
-    expect(calls.filter(args => args.slice(-3).join(" ") === `cat-file ${kind} ${blob}`)).toHaveLength(1);
-  }
-  expect(calls.filter(args => args.slice(-2).join(" ") === "cat-file --batch")).toHaveLength(1);
+  expect(calls.filter(args => args.includes("--batch-check"))).toHaveLength(1);
+  expect(calls.filter(args => args.includes("--batch"))).toHaveLength(2); // blobs and commit messages
+  expect(calls.filter(args => args.includes("diff-tree") && args.includes("-p"))).toHaveLength(1);
+});
+
+test("copies promoted by attributes keep traversal order within a batch", () => {
+  const f = fixture();
+  f.write(".gitattributes", "middle -diff\n");
+  for (const name of ["first", "middle", "third"]) f.write(name, "same\n");
+  f.commit();
+  expect(f.inputs().map(input => [input.path, input.kind])).toEqual([
+    [".gitattributes", "text"], ["first", "text"], ["middle", "blob"], ["third", "blob"],
+  ]);
+});
+
+test("a missing later blob does not erase the findings that precede it", async () => {
+  const f = fixture();
+  f.write("first", home); f.write("missing", "missing bytes"); f.write("third", mailbox); f.commit();
+  const blob = f.git("rev-parse", "HEAD:missing");
+  rmSync(join(f.repo, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
+  const result = await f.scan();
+  refuses(result, "inspection_error");
+  expect(result.stdout.toString()).toContain("home_path: 1");
+  expect(result.stdout.toString()).not.toContain("email_address:");
+});
+
+for (const fault of ["size", "header", "truncated", "trailing"]) test(`bad batch ${fault} refuses inspection`, async () => {
+  const f = fixture();
+  f.write("first", "safe\n"); f.write("second", "also safe\n"); f.commit();
+  const nativeGit = Bun.which("git", { PATH: f.env.PATH });
+  if (!nativeGit) throw new Error("fixture requires Git");
+  const bin = join(f.root, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "git"), `#!/bin/sh
+case " $* " in
+  *" --literal-pathspecs "*" cat-file --batch-check "*) if [ "$FAULT" = size ]; then printf 'bad size\\n'; exit 0; fi ;;
+  *" --literal-pathspecs "*" cat-file --batch "*)
+    case "$FAULT" in
+      header) printf 'bad header\\n'; exit 0 ;;
+      truncated) "$FIXTURE_GIT" "$@" | head -c 60; exit 0 ;;
+      trailing) "$FIXTURE_GIT" "$@" && printf 'extra'; exit $? ;;
+    esac ;;
+esac
+exec "$FIXTURE_GIT" "$@"
+`, { mode: 0o700 });
+  Object.assign(f.env, { FIXTURE_GIT: nativeGit, FAULT: fault, PATH: `${bin}:${f.env.PATH}` });
+  refuses(await f.scan(), "inspection_error");
+});
+
+test("a wide commit batches literal paths and separates patches from file contents", () => {
+  const f = fixture();
+  const names = ["-first", ":(exclude)*", "empty", "odd\n\t\"name", "unicode-☃"];
+  const bodies = ["diff --git a/name b/name\n@@ -1 +1 @@\n", "punctuation", "", "embedded\rline", "last"];
+  for (const [i, name] of names.entries()) f.write(name, bodies[i]);
+  f.write("z-binary", Buffer.from("body\0with\nframing\n"));
+  f.commit();
+  const inputs = f.inputs();
+  expect(inputs.map(input => input.path)).toEqual([...names, "z-binary"]);
+  expect(inputs.slice(0, names.length).map(input => input.kind === "text" && input.hunks))
+    .toEqual(bodies.map(body => body ? [{ line: 1, text: body.trimEnd() }] : []));
+  expect(inputs.at(-1)?.kind).toBe("blob");
+});
+
+test("an invalid old-side patch preserves earlier notices and stops at the failed path", async () => {
+  const f = fixture();
+  f.write("middle", Buffer.from([255, 10])); f.commit(); f.rebase();
+  f.write("first", home); f.write("middle", "safe\n"); f.write("third", mailbox); f.commit();
+  const result = await f.scan();
+  refuses(result, "inspection_error");
+  expect(result.stdout.toString()).toContain("home_path: 1");
+  expect(result.stdout.toString()).not.toContain("email_address:");
+});
+
+test("a directory replaced by a file retains the original pathspec context", async () => {
+  const f = fixture();
+  mkdirSync(join(f.repo, "folder"));
+  f.write("folder/child", "removed\n"); f.commit(); f.rebase();
+  f.git("rm", "-r", "folder");
+  f.write("folder", home); f.write("next", mailbox); f.commit();
+  const result = await f.scan();
+  refuses(result, "home_path");
+  refuses(result, "email_address");
+  expect(result.stdout.toString()).not.toContain("inspection_error:");
 });
 
 test("a waiting local gate resumes after the holding process dies", async () => {
